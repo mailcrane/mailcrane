@@ -229,6 +229,7 @@ fun MessageListScreen(
         }
     }
     MessageListContent(
+        banner = banner,
         state = state,
         title = title,
         snackbar = snackbar,
@@ -270,6 +271,8 @@ fun MessageListContent(
     swipe: SwipeHandlers = SwipeHandlers(),
     onOpenSearch: (() -> Unit)? = null,
     selection: SelectionHandlers = SelectionHandlers(),
+    /** Shown under the top bar, above the messages: "Sign in again" (#663). */
+    banner: (@Composable () -> Unit)? = null,
 ) {
     // Back ends selection before it leaves the screen (M4-14).
     BackHandler(enabled = state.selecting) { selection.onClear() }

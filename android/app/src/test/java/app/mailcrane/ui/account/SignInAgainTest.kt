@@ -16,7 +16,7 @@ import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -70,6 +70,8 @@ class SignInAgainTest {
             // #663: Re-auth updates the stored token for the same account id.
             val core = SignInAgainCore()
             val vm = SignInAgainViewModel(core)
+            val signedIn = mutableListOf<Long>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
             assertEquals("google", vm.start(7)?.id)
             assertEquals(SignInAgainStep.WAITING, vm.step.value)
             vm.onResult(OAuthResult.Returned)
@@ -77,7 +79,7 @@ class SignInAgainTest {
             vm.onResult(OAuthResult.SignedIn("signin-1"))
             assertEquals(listOf("signin-1" to 7L), core.calls)
             assertEquals(SignInAgainStep.IDLE, vm.step.value)
-            assertEquals(7L, vm.signedIn.first())
+            assertEquals(listOf(7L), signedIn)
         }
 
     @Test
