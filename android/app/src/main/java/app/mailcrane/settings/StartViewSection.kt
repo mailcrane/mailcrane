@@ -37,8 +37,9 @@ class StartViewSettingsViewModel
     constructor(
         private val settings: AppSettings,
     ) : ViewModel() {
-        val startView: StateFlow<StartView> =
-            settings.startView.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StartView.Last)
+        /** Null until the setting is read, so no choice shows before the stored one (#581). */
+        val startView: StateFlow<StartView?> =
+            settings.startView.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setStartView(view: StartView) {
             viewModelScope.launch { settings.setStartView(view) }
@@ -65,12 +66,14 @@ internal fun startViewChoices(accounts: List<AccountSummary>): List<StartView> =
 @Composable
 internal fun StartViewContent(
     accounts: List<AccountSummary>,
-    current: StartView,
+    /** Null until the setting is read: then no choice is selected and none can be picked (#581). */
+    current: StartView?,
     onChange: (StartView) -> Unit,
 ) {
     // A setting for an account that no longer exists reads as Last used (the app falls back to it).
     val shown =
         if (current is StartView.Account && accounts.none { it.id == current.accountId }) StartView.Last else current
+    val read = current != null
     Column(Modifier.fillMaxWidth().selectableGroup()) {
         Text(
             text = stringResource(R.string.settings_start_view),
@@ -80,10 +83,11 @@ internal fun StartViewContent(
         )
         for (choice in startViewChoices(accounts)) {
             ListItem(
-                leadingContent = { RadioButton(selected = shown == choice, onClick = null) },
+                leadingContent = { RadioButton(selected = shown == choice, onClick = null, enabled = read) },
                 modifier =
                     Modifier.selectable(
                         selected = shown == choice,
+                        enabled = read,
                         role = Role.RadioButton,
                         onClick = { onChange(choice) },
                     ),

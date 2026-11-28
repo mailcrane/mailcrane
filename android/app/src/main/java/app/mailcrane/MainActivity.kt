@@ -85,6 +85,7 @@ class MainActivity : FragmentActivity() {
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
         applySystemBarStyle(systemDark)
         super.onCreate(savedInstanceState)
+        StartLog.activityRecreated = savedInstanceState != null
         if (savedInstanceState == null) readOpenRequest(intent)
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
         // user allowed screenshots.

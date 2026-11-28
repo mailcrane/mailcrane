@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -12,7 +14,16 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.ui.theme.MailcraneTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -71,4 +82,45 @@ class StartViewSettingsTest {
         compose.setContent { MailcraneTheme { StartViewContent(listOf(ann), StartView.Account(2)) {} } }
         compose.onNodeWithText("Last used").assertIsSelected()
     }
+
+    @Test
+    fun beforeTheSettingIsReadNoChoiceIsSelectedOrCanBePicked() {
+        // #581: "Last used" showed selected until DataStore's first value, then flipped to the stored choice.
+        var picked: StartView? = null
+        compose.setContent {
+            MailcraneTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    StartViewContent(listOf(ann, bob), null) { picked = it }
+                }
+            }
+        }
+        for (row in listOf("All inboxes", "ann@example.org inbox", "bob@example.com inbox", "Last used")) {
+            compose
+                .onNodeWithText(row)
+                .performScrollTo()
+                .assertIsNotSelected()
+                .assertIsNotEnabled()
+        }
+        compose.onNodeWithText("Last used").performClick()
+        assertNull(picked)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun theViewModelShowsNothingUntilTheStoredChoiceIsRead() =
+        runTest {
+            Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+            try {
+                val settings = GatedAppSettings().apply { stored.start.value = StartView.Account(2) }
+                val vm = StartViewSettingsViewModel(settings)
+                backgroundScope.launch { vm.startView.collect {} }
+                runCurrent()
+                assertNull("not read yet, not Last used", vm.startView.value)
+                settings.open()
+                runCurrent()
+                assertEquals(StartView.Account(2), vm.startView.value)
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
 }
