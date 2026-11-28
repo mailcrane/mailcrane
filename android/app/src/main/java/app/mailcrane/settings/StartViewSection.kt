@@ -66,7 +66,10 @@ internal fun startViewChoices(accounts: List<AccountSummary>): List<StartView> =
 @Composable
 internal fun StartViewContent(
     accounts: List<AccountSummary>,
-    /** Null until the setting is read: then no choice is selected and none can be picked (#581). */
+    /**
+     * Null until the setting is read: then no choice is selected and a tap picks nothing (#581). The rows stay
+     * enabled, so they don't flash grey on every visit (#684 review).
+     */
     current: StartView?,
     onChange: (StartView) -> Unit,
 ) {
@@ -83,13 +86,12 @@ internal fun StartViewContent(
         )
         for (choice in startViewChoices(accounts)) {
             ListItem(
-                leadingContent = { RadioButton(selected = shown == choice, onClick = null, enabled = read) },
+                leadingContent = { RadioButton(selected = shown == choice, onClick = null) },
                 modifier =
                     Modifier.selectable(
                         selected = shown == choice,
-                        enabled = read,
                         role = Role.RadioButton,
-                        onClick = { onChange(choice) },
+                        onClick = { if (read) onChange(choice) },
                     ),
             ) {
                 Text(

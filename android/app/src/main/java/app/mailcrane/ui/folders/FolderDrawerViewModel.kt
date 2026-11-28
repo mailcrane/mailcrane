@@ -85,7 +85,7 @@ class FolderDrawerViewModel
         private var pendingStart: Long? = startFolderId?.takeIf { it != UNIFIED_FOLDER_ID }
 
         init {
-            StartLog.drawerCreated(accountId, startFolderId, _state.value.selectedFolderId)
+            StartLog.drawerCreated(startFolderId, _state.value.selectedFolderId)
             viewModelScope.launch {
                 // Unread counts follow message and folder changes. A sync sends many events; one
                 // re-read after a burst is enough.

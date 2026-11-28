@@ -99,7 +99,12 @@ class AccountsViewModel
                         settings.lastAccountId.first(),
                         settings.lastFolderId.first(),
                     )
-                StartLog.choice(StartView.encode(view), choice.accountId, choice.unified, choice.folderId)
+                StartLog.choice(
+                    StartView.encode(view).substringBefore(':'),
+                    choice.accountId != null,
+                    choice.unified,
+                    choice.folderId,
+                )
                 if (choice.resetToLast) settings.setStartView(StartView.Last)
                 // In the same state update as the account, so no frame shows the inbox first (#373 review).
                 reload(

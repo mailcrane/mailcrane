@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -84,7 +84,7 @@ class StartViewSettingsTest {
     }
 
     @Test
-    fun beforeTheSettingIsReadNoChoiceIsSelectedOrCanBePicked() {
+    fun beforeTheSettingIsReadNoChoiceIsSelectedAndATapPicksNothing() {
         // #581: "Last used" showed selected until DataStore's first value, then flipped to the stored choice.
         var picked: StartView? = null
         compose.setContent {
@@ -99,7 +99,8 @@ class StartViewSettingsTest {
                 .onNodeWithText(row)
                 .performScrollTo()
                 .assertIsNotSelected()
-                .assertIsNotEnabled()
+                // Enabled, so the rows don't flash grey on every visit (#684 review).
+                .assertIsEnabled()
         }
         compose.onNodeWithText("Last used").performClick()
         assertNull(picked)
