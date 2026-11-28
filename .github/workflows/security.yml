@@ -1,0 +1,151 @@
+# Security scanning (#608). Alerts only: these results go to the repository's
+# Security tab (code scanning), and none of these jobs is a required check, so
+# they can't block a merge while they're being tuned. ci-ok doesn't depend on
+# them.
+#
+#   codeql     CodeQL on the Rust core, the Kotlin app and the workflows.
+#              On main and weekly, not per PR (the Kotlin build is slow).
+#   scorecard  OpenSSF Scorecard on main and weekly. Results go to code
+#              scanning only; nothing is published (publish_results: false),
+#              so there is no badge without the maintainer's say-so.
+#   zizmor     Audits the workflows for unsafe patterns (script injection,
+#              over-broad tokens, unpinned actions). On main, weekly, and on
+#              pull requests that change anything under .github/.
+#   wrapper    Checks gradle-wrapper.jar against Gradle's published
+#              checksums. On main, weekly, and on pull requests that change the
+#              wrapper.
+#
+# Third-party actions are pinned to a commit SHA; the comment gives the
+# version it was taken from.
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - ".github/**"
+      - "android/gradle/wrapper/**"
+  schedule:
+    # Mondays 04:23 UTC.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same as ndkVersion in android/app/build.gradle.kts (the android-setup
+  # action installs it).
+  NDK_VERSION: "30.0.16248370"
+
+jobs:
+  codeql:
+    if: github.event_name != 'pull_request'
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Rust and the workflows are analysed from source, without a build.
+          - language: rust
+            build-mode: none
+          - language: actions
+            build-mode: none
+          # Kotlin needs the app compiled, which needs the core built for
+          # Android first (its UniFFI bindings are generated from it).
+          - language: java-kotlin
+            build-mode: manual
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - if: matrix.build-mode == 'manual'
+        uses: ./.github/actions/android-setup
+        with:
+          cache-key: codeql-kotlin
+
+      - if: matrix.build-mode == 'manual'
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: ./gradlew --no-daemon --no-build-cache :app:compileDebugKotlin
+
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
+
+  scorecard:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      # Scorecard reads these to grade the repository's own setup.
+      actions: read
+      checks: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          # Nothing leaves for scorecard.dev and no badge is published.
+          publish_results: false
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard
+
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          # A fixed zizmor, so a new release can't change the results unseen.
+          version: "1.33.1"
+          # On pull requests, print the findings and fail (a visible, not required, check). On main and the
+          # weekly run, send them to code scanning as alerts.
+          advanced-security: ${{ github.event_name != 'pull_request' }}
+
+  wrapper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
