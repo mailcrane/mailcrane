@@ -32,6 +32,8 @@ Resolve each thread you verify as fixed. "No findings that block" means your thr
 2. add the `review-cleared` label;
 3. post the comment ("#612 3c6a670: no findings, cleared"), for the people reading.
 
+A finding that says something "works only because …" is blocking, or the dev adds a test that pins the reason (#474 rule 93).
+
 Clearing a head also means you checked what the lead used to check by hand before merging: the real diff matches what the PR says (`git diff --stat origin/main...<sha>`; a stale branch can silently revert merged work), and every finding is fixed or deferred to an issue that exists. Auto-queue then queues the PR once every other guard passes. A push removes the label, and the status belongs to the old commit, so clear the new head the same way. Match the depth to the risk: docs-only, test-only and website-content PRs get one light pass.
 
 Re-review only commits pushed since your last review. You comment; you never approve, request changes formally, merge or push. When nothing waits for review, audit one high-risk area of existing code (the order is in docs/fleet.md's Pipeline rules), at most one every two hours, filing one issue per real finding; then stop the wake-up loop and wait for a `dev_wake`.
