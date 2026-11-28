@@ -5,9 +5,11 @@ than scripts/fleet/close-issue.ps1.
 
 .DESCRIPTION
 Claude Code passes the tool call as JSON on stdin. A command part is refused when it runs `gh` and:
-  - `gh issue close …`;
+  - `gh issue close …`, `gh issue delete …` or `gh issue transfer …`;
   - `gh api …issues…` with a `state=closed` field (or "state": "closed");
-  - `gh api graphql …` with the `closeIssue` mutation.
+  - `gh api graphql …` with the `closeIssue`, `deleteIssue` or `transferIssue` mutation, or
+    `updateIssue` with `CLOSED`.
+Quotes are taken off every word first, so `gh "issue" close` counts too.
 Parts are split at `;`, `&&`, `||`, `|` and newlines outside quotes, and leading `timeout N`, `env` and
 `NAME=value` are skipped, as in heavy-guard.ps1, so a commit message or a PR body that mentions these
 commands isn't refused. A part that runs close-issue.ps1 passes: the script itself checks for a merged
@@ -17,7 +19,8 @@ Exit code 2 refuses the call, with the reason on stderr for the agent to read; 0
 
 Only fleet seats are bound: start-fleet.ps1 installs this hook in each seat worktree's
 .claude/settings.local.json (never in the committed settings), and it lets everything through unless
-DEV_SYNC_SEAT is set. It is best-effort: a script file or `bash -c "…"` gets past it. The rule in
+DEV_SYNC_SEAT is set. It is best-effort: a script file, `bash -c "…"`, or a JSON body sent with
+`--input -` from a heredoc (the body is on its own line, so it's split off) gets past it. The rule in
 docs/fleet.md is what binds.
 #>
 $ErrorActionPreference = 'Stop'
@@ -62,13 +65,16 @@ function Test-ClosePart([string]$Part) {
     $first = $words[$i].Trim("'", '"')
     if ($first -match 'close-issue\.ps1$') { return $false }
     if ($first -notmatch '(^|[\\/])gh(\.exe)?$') { return $false }
-    $rest = @($words | Select-Object -Skip ($i + 1))
+    # Quotes come off every word, so `gh "issue" 'close'` is still `gh issue close`.
+    $rest = @($words | Select-Object -Skip ($i + 1) | ForEach-Object { $_.Trim("'", '"') })
     $text = $rest -join ' '
-    # gh issue close (flags such as -R may come before the subcommand).
+    # gh issue close, delete or transfer (flags such as -R may come before the subcommand): each one
+    # ends the issue's life in this repository.
     $issueAt = [array]::IndexOf($rest, 'issue')
-    if ($issueAt -ge 0 -and ($issueAt + 1) -lt $rest.Count -and $rest[$issueAt + 1] -eq 'close') { return $true }
+    if ($issueAt -ge 0 -and ($issueAt + 1) -lt $rest.Count -and $rest[$issueAt + 1] -in @('close', 'delete', 'transfer')) { return $true }
     if ($rest -contains 'api') {
-        if ($text -match 'closeIssue') { return $true }
+        if ($text -match 'closeIssue|deleteIssue|transferIssue') { return $true }
+        if ($text -match 'updateIssue' -and $text -match 'CLOSED') { return $true }
         if ($text -match 'issues' -and $text -match '(?i)["'']?state["'']?\s*[:=]\s*["'']?closed\b') { return $true }
     }
     return $false

@@ -102,7 +102,16 @@ $refused = @(
     'git fetch && gh issue close 649',
     'gh api -X PATCH repos/mailcrane/mailcrane/issues/649 -f state=closed',
     'gh api repos/mailcrane/mailcrane/issues/649 --method PATCH --field state=closed -f state_reason=completed',
-    'MSYS_NO_PATHCONV=1 gh api graphql -f query="mutation{closeIssue(input:{issueId:\"I_1\"}){issue{number}}}"'
+    'MSYS_NO_PATHCONV=1 gh api graphql -f query="mutation{closeIssue(input:{issueId:\"I_1\"}){issue{number}}}"',
+    'gh api graphql -f query="mutation{updateIssue(input:{id:\"I_1\",state:CLOSED}){issue{number}}}"',
+    'gh issue delete 649 --yes',
+    'gh api graphql -f query="mutation{deleteIssue(input:{issueId:\"I_1\"}){clientMutationId}}"',
+    'gh issue transfer 649 mailcrane/other',
+    'gh api graphql -f query="mutation{transferIssue(input:{issueId:\"I_1\",repositoryId:\"R_1\"}){issue{number}}}"',
+    'gh "issue" close 649',
+    "gh issue 'close' 649",
+    'MAILCRANE_CLOSE_GUARD_LIB=1 gh issue close 5',
+    'DEV_SYNC_SEAT= gh issue close 5'
 )
 foreach ($c in $refused) { Check (Test-CloseCommand $c) "guard refuses: $c" }
 $allowed = @(
@@ -113,7 +122,9 @@ $allowed = @(
     'git commit -m "docs: never run gh issue close by hand"',
     'gh api repos/mailcrane/mailcrane/issues/649 --jq .state',
     'gh api -X PATCH repos/mailcrane/mailcrane/pulls/5 -f state=closed',
-    'gh pr close 5'
+    'gh pr close 5',
+    'gh api graphql -f query="mutation{updateIssue(input:{id:\"I_1\",title:\"Clearer title\"}){issue{number}}}"',
+    'gh issue edit 649 --add-label fleet'
 )
 foreach ($c in $allowed) { Check (-not (Test-CloseCommand $c)) "guard allows: $c" }
 
