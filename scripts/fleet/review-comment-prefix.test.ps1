@@ -22,7 +22,8 @@ $comments = @(
     @{ id = 2; body = 'This test never fails.'; created_at = '2026-11-28T23:00:06Z'; pull_request_review_id = 900; login = 'fleet-account' },
     @{ id = 3; body = '**mailbot.review:** already signed.'; created_at = '2026-11-28T23:00:07Z'; pull_request_review_id = 900; login = 'fleet-account' },
     @{ id = 4; body = 'A person asking a question.'; created_at = '2026-11-28T23:00:08Z'; pull_request_review_id = 901; login = 'someone-else' },
-    @{ id = 5; body = 'From an earlier run.'; created_at = '2026-11-28T21:00:00Z'; pull_request_review_id = 800; login = 'fleet-account' }
+    @{ id = 5; body = 'From an earlier run.'; created_at = '2026-11-28T21:00:00Z'; pull_request_review_id = 800; login = 'fleet-account' },
+    @{ id = 6; body = '**mailbot.dev1:** fixed in abc1234.'; created_at = '2026-11-28T23:00:09Z'; pull_request_review_id = 902; login = 'fleet-account' }
 )
 $commentsFile = Join-Path $dir 'comments.txt'
 ($comments | ForEach-Object { $_ | ConvertTo-Json -Compress }) -join "`n" | Set-Content -LiteralPath $commentsFile -Encoding utf8
@@ -73,6 +74,7 @@ Check ($r.Code -eq 0 -and $r.Calls -match 'PATCH 1 \*\*mailbot\.review:\*\* Off 
 Check ($r.Calls -notmatch 'PATCH 3') 'an already prefixed comment is untouched'
 Check ($r.Calls -notmatch 'PATCH 4') "a person's comment is never edited"
 Check ($r.Calls -notmatch 'PATCH 5') "an earlier run's comment is untouched"
+Check ($r.Calls -notmatch 'PATCH 6') "a dev seat's reply posted as the fleet account in the window keeps its own prefix"
 
 # 4. Idempotent: a second run changes nothing.
 $r = Invoke-Prefix @('-Pr', '7', '-Since', '2026-11-28T23:00:00Z')

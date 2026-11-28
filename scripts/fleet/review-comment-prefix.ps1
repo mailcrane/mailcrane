@@ -9,7 +9,8 @@ ones that:
   - the fleet account wrote (`gh api user`): a person's comment is never touched;
   - came from this run: in review -ReviewId, or created at or after -Since (pass the time you started
     the skill);
-  - don't start with the prefix yet, so a second run changes nothing.
+  - don't start with any seat's prefix yet (`**mailbot.<seat>:**`): a second run changes nothing, and
+    another seat's reply posted as the same account in the window is never re-signed.
 Each gets "<prefix> " in front of its body (`gh api -X PATCH repos/<repo>/pulls/comments/<id>`).
 
 Exit codes: 0 done (or nothing to do), 1 an error. -DryRun lists the edits without making them.
@@ -71,7 +72,9 @@ foreach ($line in @("$raw" -split "`n" | Where-Object { $_.Trim() })) {
     if ($ReviewId -gt 0 -and [long]$c.pull_request_review_id -eq $ReviewId) { $inRun = $true }
     if ($sinceTime -and ([datetime]$c.created_at).ToUniversalTime() -ge $sinceTime) { $inRun = $true }
     if (-not $inRun) { continue }
-    if ("$($c.body)".StartsWith($Prefix)) { continue }
+    # Already signed, by review or by another seat: every seat posts as the same account, so a dev's
+    # "**mailbot.dev1:** fixed in …" reply in the window must stay as it is.
+    if ("$($c.body)" -match '^\*\*mailbot\.[\w-]+:\*\*') { continue }
     $body = "$Prefix $($c.body)"
     if ($DryRun) { Write-Output "review-comment-prefix: would prefix comment $($c.id)"; $edited++; continue }
     if ($null -eq (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/pulls/comments/$($c.id)", '-f', "body=$body"))) {
