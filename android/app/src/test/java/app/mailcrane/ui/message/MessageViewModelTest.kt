@@ -24,7 +24,9 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
 import app.mailcrane.core.UnsubscribeMailto
+import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.compose.ComposePrefill
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +57,7 @@ private val MarkingCleaner = LinkCleaner { "cleaned:$it" }
 
 private fun messageViewModel(
     core: MessageCore = FakeMessageCore(),
-    settings: FakeAppSettings = FakeAppSettings(),
+    settings: AppSettings = FakeAppSettings(),
     cleaner: LinkCleaner = NoCleaning,
     checker: LinkChecker = NoWarnings,
     trust: SenderTrustChanges = SenderTrustChanges(),
@@ -632,6 +634,39 @@ class MessageViewModelTest {
             val core = FakeMessageCore()
             val vm = messageViewModel(core)
             assertTrue("markRead" in core.calls)
+            assertTrue(ready(vm).message.isSeen)
+        }
+
+    @Test
+    fun beforeTheSettingIsReadNoMarkReadModeIsAssumed() =
+        runTest {
+            // #654: markReadMode started as ON_OPEN, so anything acting before DataStore's first value followed
+            // the default instead of the user's "Manually".
+            val core = FakeMessageCore()
+            val settings = GatedAppSettings().apply { stored.markRead.value = MarkReadMode.MANUAL }
+            val vm = messageViewModel(core, settings)
+            runCurrent()
+            assertNull("not read yet", vm.markReadMode.value)
+            assertFalse("not marked read", "markRead" in core.calls)
+
+            settings.open()
+            runCurrent()
+            assertEquals(MarkReadMode.MANUAL, vm.markReadMode.value)
+            assertFalse("still not marked read", "markRead" in core.calls)
+            assertFalse(ready(vm).message.isSeen)
+        }
+
+    @Test
+    fun openedBeforeTheSettingIsReadMarksReadOnceItSaysWhenOpened() =
+        runTest {
+            val core = FakeMessageCore()
+            val settings = GatedAppSettings()
+            val vm = messageViewModel(core, settings)
+            runCurrent()
+            assertFalse("waits for the setting", "markRead" in core.calls)
+            settings.open()
+            runCurrent()
+            assertEquals(1, core.calls.count { it == "markRead" })
             assertTrue(ready(vm).message.isSeen)
         }
 

@@ -1,0 +1,19 @@
+# A fresh debug app with the synthetic test fixtures loaded (#607): the
+# welcome screen's "Load test mail" (part 1), never a server or a real account.
+appId: app.mailcrane.debug
+---
+- launchApp:
+    clearState: true
+    permissions:
+      # No notification prompt over the list.
+      notifications: deny
+# A cold start can take a while on CI's emulator.
+- extendedWaitUntil:
+    visible: "Load test mail"
+    timeout: 60000
+- tapOn: "Load test mail"
+# The Fixtures account's Inbox opens once the fixtures are in; it's long, so the
+# flows scroll to the rows they need.
+- extendedWaitUntil:
+    notVisible: "Load test mail"
+    timeout: 60000

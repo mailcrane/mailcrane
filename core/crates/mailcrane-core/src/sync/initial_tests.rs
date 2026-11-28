@@ -66,7 +66,40 @@ async fn connect(imap: &FakeImap) -> Session {
 }
 
 fn setup() -> (Store, AccountId, FolderId) {
-    let store = Store::open_in_memory().expect("store");
+    setup_in(Store::open_in_memory().expect("store"))
+}
+
+/// [`setup_synced`] on a file, so a test can make SQLite reuse a deleted
+/// row's id as it did before migration 0027 ([`forget_deleted_ids`]): the
+/// guards #503 added still matter for ids reused before the upgrade.
+fn setup_reusing() -> (tempfile::TempDir, Store, AccountId, FolderId) {
+    let (dir, store, account, folder) = setup_reusing_unsynced();
+    store
+        .reset_folder_reporting(folder, UV, 1)
+        .expect("uidvalidity");
+    (dir, store, account, folder)
+}
+
+/// [`setup`] on a file, for [`forget_deleted_ids`], with no IMAP folder
+/// state: for a JMAP test (#658 review).
+fn setup_reusing_unsynced() -> (tempfile::TempDir, Store, AccountId, FolderId) {
+    let dir = tempfile::tempdir().expect("dir");
+    let (store, account, folder) = setup_in(Store::open(dir.path().join("m.db")).expect("store"));
+    (dir, store, account, folder)
+}
+
+/// Makes the next message row take the highest deleted id again, as a plain
+/// INTEGER PRIMARY KEY did before migration 0027 (#631).
+fn forget_deleted_ids(dir: &tempfile::TempDir) {
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.execute(
+        "UPDATE sqlite_sequence SET seq = (SELECT coalesce(max(id), 0) FROM messages)          WHERE name = 'messages'",
+        [],
+    )
+    .expect("sequence");
+}
+
+fn setup_in(store: Store) -> (Store, AccountId, FolderId) {
     let account = store
         .insert_account(&NewAccount {
             display_name: "Alice".into(),
@@ -853,12 +886,13 @@ fn a_sync_writing_the_header_again_keeps_a_stored_body() {
 
 #[test]
 fn a_jmap_open_never_saves_into_a_row_that_took_its_id() {
-    // #488 review: row ids are reused (INTEGER PRIMARY KEY). The sync
+    // #488 review: row ids were reused before migration 0027. The sync
     // deletes the newest row and inserts another email, which gets the same
     // id; the open still holding the old id must not write its body there.
-    let (store, account, folder) = setup();
+    let (dir, store, account, folder) = setup_reusing_unsynced();
     let old = stored_header(&store, folder, 1);
     store.delete_message_row(old).expect("the sync removes it");
+    forget_deleted_ids(&dir);
     let new = stored_header(&store, folder, 2);
     assert_eq!(new, old, "the id was reused");
     let email = RowIdentity::Jmap {
@@ -879,9 +913,10 @@ fn an_imap_save_never_lands_in_a_row_that_took_its_id() {
     // #503: the sync deletes UID 1 and stores UID 2, which gets the same row
     // id. An open or a background download still holding the old id must
     // not write UID 1's body there.
-    let (store, _, folder) = setup_synced();
+    let (dir, store, _, folder) = setup_reusing();
     let old = stored_header(&store, folder, 1);
     store.delete_message_row(old).expect("the sync removes it");
+    forget_deleted_ids(&dir);
     let new = stored_header(&store, folder, 2);
     assert_eq!(new, old, "the id was reused");
     assert!(matches!(
@@ -901,11 +936,12 @@ fn an_imap_save_never_lands_in_a_row_that_took_its_id() {
 fn an_imap_save_never_lands_in_a_renumbered_folder() {
     // #503: same folder and UID, but the server renumbered the folder
     // (RFC 9051 §2.3.1.1), so UID 1 is another message now.
-    let (store, _, folder) = setup_synced();
+    let (dir, store, _, folder) = setup_reusing();
     let old = stored_header(&store, folder, 1);
     store
         .reset_folder_reporting(folder, UV + 1, 1)
         .expect("renumbered");
+    forget_deleted_ids(&dir);
     let new = stored_header(&store, folder, 1);
     assert_eq!(new, old, "the id was reused");
     assert!(matches!(
