@@ -26,8 +26,9 @@ if ($args[0] -eq 'issue' -and $args[1] -eq 'view') {
     if ($args[2] -eq $env:FAKE_MISSING) { exit 1 }
     $env:FAKE_ISSUE; exit 0
 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'search\(') { $env:FAKE_SEARCH; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { $env:FAKE_LINKED; exit 0 }
-if ($args[0] -eq 'pr' -and $args[1] -eq 'list') { $env:FAKE_SEARCH; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $all"; exit 0 }
 if ($args[0] -eq 'api' -and $all -match 'PATCH') { Add-Content -LiteralPath $log -Value "close $all"; exit 0 }
 exit 1
@@ -38,7 +39,7 @@ function Invoke-Close([string[]] $Arguments, [string] $Linked = '[]', [string] $
     $env:FAKE_DIR = $dir
     $env:FAKE_ISSUE = (@{ state = $State; title = 't' } | ConvertTo-Json -Compress)
     $env:FAKE_LINKED = '{"data":{"repository":{"issue":{"closedByPullRequestsReferences":{"nodes":' + $Linked + '}}}}}'
-    $env:FAKE_SEARCH = $Search
+    $env:FAKE_SEARCH = '{"data":{"search":{"nodes":' + $Search + '}}}'
     $env:FAKE_MISSING = $Missing
     Remove-Item -Force (Join-Path $dir 'calls.txt') -ErrorAction SilentlyContinue
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
@@ -88,7 +89,18 @@ Check ($r.Code -eq 2) 'two reasons at once are refused'
 $r = Invoke-Close @('5') -State 'CLOSED'
 Check ($r.Code -eq 0 -and -not $r.Calls) 'an issue already closed is left alone'
 
-# 9. -DryRun writes nothing.
+# 9. Rule 96 (#730): an outside PR whose body was edited after the merge isn't trusted; one edited
+#    before the merge is, and so is the fleet account's own PR, edited or not.
+$r = Invoke-Close @('703') -Search '[{"number":800,"mergedAt":"2026-11-28T20:00:00Z","lastEditedAt":"2026-11-28T22:00:00Z","author":{"login":"outsider"},"baseRefName":"main","body":"Closes #703"}]'
+Check ($r.Code -eq 2 -and $r.Out -match 'rule 96' -and -not $r.Calls) 'an outside PR edited after the merge is refused'
+$r = Invoke-Close @('703') -Search '[{"number":801,"mergedAt":"2026-11-28T20:00:00Z","lastEditedAt":"2026-11-28T19:00:00Z","author":{"login":"outsider"},"baseRefName":"main","body":"Closes #703"}]'
+Check ($r.Code -eq 0 -and $r.Calls -match 'fixed by #801') 'an outside PR that said Closes before the merge closes it'
+$r = Invoke-Close @('703') -Search '[{"number":802,"mergedAt":"2026-11-28T20:00:00Z","lastEditedAt":"2026-11-28T22:00:00Z","author":{"login":"fleet-account"},"baseRefName":"website","body":"Closes #703"}]'
+Check ($r.Code -eq 0 -and $r.Calls -match 'fixed by #802') "the fleet account's PR is trusted even when edited later"
+$r = Invoke-Close @('703') -Linked '[{"number":803,"mergedAt":"2026-11-28T20:00:00Z","lastEditedAt":"2026-11-28T22:00:00Z","author":{"login":"outsider"},"baseRefName":"main"}]'
+Check ($r.Code -eq 2) 'a GitHub-linked outside PR edited after the merge is refused too'
+
+# 10. -DryRun writes nothing.
 $r = Invoke-Close @('649', '-DryRun') -Linked '[{"number":686,"mergedAt":"2026-11-28T21:00:00Z","baseRefName":"main"}]'
 Check ($r.Code -eq 0 -and -not $r.Calls -and $r.Out -match 'would close') '-DryRun writes nothing'
 

@@ -10,7 +10,9 @@ It re-reads the issue and its pull requests from GitHub in the same call, never 
 
   (default)                 a PR with mergedAt set, into any base (main, website or a stacked parent),
                             that references the issue: GitHub links it as closing the issue, or its
-                            body says "Closes #n", "Fixes #n" or "Resolves #n". Closing as completed.
+                            body says "Closes #n", "Fixes #n" or "Resolves #n". Because a body can be
+                            edited after the merge, the PR must be the fleet account's, or its body
+                            unedited since the merge (rule 96, #730). Closing as completed.
   -Duplicate <m>            issue #m exists. Closing as duplicate.
   -NotPlanned -Reason "…"   Closing as not planned.
   -Done -Evidence "…"       for a task with no code change (a measurement, a setting). Closing as completed.
@@ -94,17 +96,29 @@ if ($Duplicate -gt 0) {
     # PRs GitHub links as closing this issue (any state), plus merged PRs whose body names it with a
     # closing keyword: GitHub links those only for the default branch, so a PR into website or a
     # stacked parent would otherwise be missed (#703).
-    $query = 'query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){issue(number:$n){closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{number mergedAt baseRefName}}}}}'
+    $fields = 'number mergedAt baseRefName lastEditedAt author{login}'
+    $query = "query(`$owner:String!,`$name:String!,`$n:Int!){repository(owner:`$owner,name:`$name){issue(number:`$n){closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{$fields}}}}}"
     $linkedJson = Invoke-Gh @('api', 'graphql', '-f', "query=$query", '-f', "owner=$owner", '-f', "name=$name", '-F', "n=$Issue")
     if (-not $linkedJson) { Exit-Error "the PRs linked to #$Issue couldn't be read" }
     $prs = @(($linkedJson | ConvertFrom-Json).data.repository.issue.closedByPullRequestsReferences.nodes)
 
-    $searchJson = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "$Issue in:body",
-        '--limit', '50', '--json', 'number,mergedAt,baseRefName,body')
+    $search = "query(`$q:String!){search(type:ISSUE,first:50,query:`$q){nodes{... on PullRequest{$fields body}}}}"
+    $searchJson = Invoke-Gh @('api', 'graphql', '-f', "query=$search", '-f', "q=repo:$Repo is:pr is:merged $Issue in:body")
     if (-not $searchJson) { Exit-Error "merged PRs naming #$Issue couldn't be searched" }
     $keyword = "(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s*:?\s+#$Issue\b"
-    foreach ($pr in @($searchJson | ConvertFrom-Json)) {
-        if ($pr.body -match $keyword) { $prs += $pr }
+    foreach ($pr in @(($searchJson | ConvertFrom-Json).data.search.nodes)) {
+        if ($pr -and $pr.body -match $keyword) { $prs += $pr }
+    }
+
+    # Rule 96 (#730): which issue a PR fixes comes from its body, which its author can edit after the
+    # merge. Trust it only from the fleet account's PRs, or from a body nobody edited after the merge,
+    # so the closing line was there when a maintainer merged it.
+    $fleet = Invoke-Gh @('api', 'user', '--jq', '.login')
+    $trusted = {
+        param($Pr)
+        if ($fleet -and $Pr.author -and $Pr.author.login -eq $fleet.Trim()) { return $true }
+        if (-not $Pr.lastEditedAt) { return $true }
+        return ([datetime]$Pr.lastEditedAt) -le ([datetime]$Pr.mergedAt)
     }
 
     $merged = @($prs | Where-Object { $_ -and $_.mergedAt } | Sort-Object { [datetime]$_.mergedAt })
@@ -112,6 +126,12 @@ if ($Duplicate -gt 0) {
         $open = @($prs | Where-Object { $_ -and -not $_.mergedAt } | ForEach-Object { "#$($_.number)" } | Select-Object -Unique)
         $which = if ($open.Count -gt 0) { " ($($open -join ', ') not merged yet)" } else { '' }
         Exit-Refused "no merged PR references it$which. Wait for the merge, or give -Duplicate, -NotPlanned -Reason or -Done -Evidence."
+    }
+    $untrusted = @($merged | Where-Object { -not (& $trusted $_) })
+    $merged = @($merged | Where-Object { & $trusted $_ })
+    if ($merged.Count -eq 0) {
+        $list = ($untrusted | ForEach-Object { "#$($_.number)" } | Select-Object -Unique) -join ', '
+        Exit-Refused "$list merged, but it isn't the fleet account's PR and its body was edited after the merge, so its closing line can't be trusted (rule 96). Check it, then use -Done -Evidence `"…`"."
     }
     $fix = $merged[0]
     $when = ([datetime]$fix.mergedAt).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
