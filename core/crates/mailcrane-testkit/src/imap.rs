@@ -26,7 +26,8 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce` faults that have fired.
+    /// The `DropAfterCommandOnce` and `MalformedReplyOnce` faults that have
+    /// fired.
     fired: std::sync::Mutex<Vec<String>>,
 }
 use tokio::task::JoinHandle;
@@ -548,6 +549,27 @@ async fn handle_imap_command(
             if in_folder && line.contains(&text.to_ascii_uppercase()) {
                 stream
                     .write_all(format!("{tag} NO refused by the test\r\n").as_bytes())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                stream.flush().await.map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        }
+    }
+    for fault in faults {
+        if let Fault::MalformedReplyOnce(text) = fault {
+            let key = format!("malformed:{text}");
+            let first = line.contains(&text.to_ascii_uppercase())
+                && match shared.fired.lock() {
+                    Ok(mut fired) if !fired.contains(&key) => {
+                        fired.push(key);
+                        true
+                    }
+                    _ => false,
+                };
+            if first {
+                stream
+                    .write_all(b"\xFF\xFEgarbage\r\n")
                     .await
                     .map_err(|error| error.to_string())?;
                 stream.flush().await.map_err(|error| error.to_string())?;
@@ -1691,13 +1713,20 @@ async fn handle_uid_command(
                 .filter(
                     |m| match args.first().map(|p| p.to_ascii_uppercase()).as_deref() {
                         Some("UID") => in_uid_set(args.get(1).copied().unwrap_or(""), m.uid, max),
-                        // `HEADER <name> <value>`: a substring match on that
-                        // header, case-insensitive (RFC 9051 §6.4.4).
-                        Some("HEADER") => header_contains(
-                            &m.raw,
-                            args.get(1).copied().unwrap_or(""),
-                            args.get(2).copied().unwrap_or("").trim_matches('"'),
-                        ),
+                        // `HEADER <name> <value> [DELETED]`: a substring match
+                        // on that header, case-insensitive, and with `DELETED`
+                        // only among messages flagged \Deleted (RFC 9051
+                        // §6.4.4).
+                        Some("HEADER") => {
+                            header_contains(
+                                &m.raw,
+                                args.get(1).copied().unwrap_or(""),
+                                args.get(2).copied().unwrap_or("").trim_matches('"'),
+                            ) && (!args
+                                .get(3)
+                                .is_some_and(|k| k.eq_ignore_ascii_case("DELETED"))
+                                || m.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
+                        }
                         // `CHARSET UTF-8 <keys>`: every key must match.
                         Some(_) if charset => search_keys_match(m, args),
                         _ => true,

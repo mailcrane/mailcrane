@@ -39,7 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -51,8 +51,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -64,6 +64,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -264,11 +265,12 @@ fun MessageListContent(
     // The compose button's height, so the list's end can scroll clear of it at any font scale (#464);
     // the Scaffold already keeps both above the navigation bar. Saved, so a list restored at its end
     // (Back, another folder, rotation) has the space on its first frame; until the first measure,
-    // the button's minimum height, which it keeps up to the largest font scale Android offers.
-    var fabHeightPx by rememberSaveable { mutableIntStateOf(0) }
+    // the button's minimum height, which it keeps up to the largest font scale Android offers. Saved in
+    // dp, so a restore after a density change (Display size, another display) gives the same space (#497).
+    var fabHeightDp by rememberSaveable { mutableFloatStateOf(0f) }
     // Seen inside a lookahead scope (the shared transition into Compose): only its pass counts.
     var lookahead by remember { mutableStateOf(false) }
-    val fabHeight = with(LocalDensity.current) { if (fabHeightPx > 0) fabHeightPx.toDp() else FAB_MIN_HEIGHT }
+    val fabHeight = if (fabHeightDp > 0f) fabHeightDp.dp else FAB_MIN_HEIGHT
     // Kept while selecting, so the rows don't jump under the finger when a long-press starts it.
     val listEndPadding = if (onCompose != null) fabHeight + FAB_MARGIN else 0.dp
     Scaffold(
@@ -319,7 +321,7 @@ fun MessageListContent(
                             .layout { measurable, constraints ->
                                 val placeable = measurable.measure(constraints)
                                 if (isLookingAhead) lookahead = true
-                                if (isLookingAhead || !lookahead) fabHeightPx = placeable.height
+                                if (isLookingAhead || !lookahead) fabHeightDp = savedFabHeight(placeable.height, this)
                                 layout(placeable.width, placeable.height) { placeable.place(0, 0) }
                             }.then(fabModifier)
                             .clearAndSetSemantics {
@@ -378,6 +380,15 @@ private val FAB_MARGIN = 16.dp
 
 /** Material 3's minimum floating action button height, used until the button has been measured. */
 private val FAB_MIN_HEIGHT = 56.dp
+
+/**
+ * The compose button's measured height as it is saved for a restored list: in dp, so a restore at another
+ * density (Display size, another display) gives the same end space (#497).
+ */
+internal fun savedFabHeight(
+    heightPx: Int,
+    density: Density,
+): Float = with(density) { heightPx.toDp().value }
 
 @Composable
 private fun Messages(
@@ -618,7 +629,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.TIMEOUT -> R.string.sync_error_timeout
         SyncErrorKind.STORAGE -> R.string.sync_error_storage
         SyncErrorKind.NOT_FOUND -> R.string.sync_error_not_found
-        SyncErrorKind.FOLDER_RESET -> R.string.sync_error_folder_reset
+        SyncErrorKind.FOLDER_RESET, SyncErrorKind.FOLDER_RESET_UNFINISHED -> R.string.sync_error_folder_reset
         SyncErrorKind.BUSY -> R.string.sync_error_busy
     }
 
@@ -661,6 +672,13 @@ internal fun SwipeableRow(
     /** TalkBack's label for an action on this row. */
     a11yLabel: (SwipeAction) -> Int,
     onSwipe: (SwipeAction) -> Unit,
+    /**
+     * For Settings' sample row (#553): when set, a swipe reports its direction (`true` for start to end)
+     * instead of running [onSwipe], the row always springs straight back, and TalkBack gets one action per
+     * direction labelled by [directionLabel], even when both directions have the same action.
+     */
+    onSwipeToward: ((startToEnd: Boolean) -> Unit)? = null,
+    directionLabel: ((startToEnd: Boolean) -> String)? = null,
     content: @Composable () -> Unit,
 ) {
     // Not saved: material3's dismiss effect runs onDismiss whenever the state isn't Settled, so a row
@@ -671,10 +689,24 @@ internal fun SwipeableRow(
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
     val actions =
-        listOf(right, left).distinct().filter { it != SwipeAction.NONE }.map { action ->
-            CustomAccessibilityAction(resources.getString(a11yLabel(action))) {
-                onSwipe(action)
-                true
+        if (onSwipeToward != null) {
+            // The same condition as a swipe's (onDismiss below): with onSwipeToward set, TalkBack
+            // never runs a mail action either (#594 review).
+            listOf(true to right, false to left)
+                .filter { it.second != SwipeAction.NONE }
+                .map { (startToEnd, action) ->
+                    val label = directionLabel?.invoke(startToEnd) ?: resources.getString(a11yLabel(action))
+                    CustomAccessibilityAction(label) {
+                        onSwipeToward(startToEnd)
+                        true
+                    }
+                }
+        } else {
+            listOf(right, left).distinct().filter { it != SwipeAction.NONE }.map { action ->
+                CustomAccessibilityAction(resources.getString(a11yLabel(action))) {
+                    onSwipe(action)
+                    true
+                }
             }
         }
     // SwipeToDismissBox keys its dismiss effect on this callback as well as on the settled value, so a
@@ -686,13 +718,16 @@ internal fun SwipeableRow(
     val currentRight by rememberUpdatedState(right)
     val currentLeft by rememberUpdatedState(left)
     val currentOnSwipe by rememberUpdatedState(onSwipe)
+    val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
             { value ->
-                val action = if (value == SwipeToDismissBoxValue.StartToEnd) currentRight else currentLeft
-                currentOnSwipe(action)
+                val startToEnd = value == SwipeToDismissBoxValue.StartToEnd
+                val action = if (startToEnd) currentRight else currentLeft
+                val toward = currentOnSwipeToward
+                if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
-                    if (swipeRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                    if (toward == null && swipeRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
                     state.reset()
                 }
             }
@@ -743,9 +778,13 @@ private fun SwipeBackground(
             painter = painterResource(swipeIcon(action)),
             contentDescription = null,
             tint = onContainer,
+            modifier = Modifier.testTag(swipeIconTag(action)),
         )
     }
 }
+
+/** The tag of a swipe background's icon, for tests. */
+internal fun swipeIconTag(action: SwipeAction): String = "swipe-icon-${action.name}"
 
 private fun swipeIcon(action: SwipeAction): Int =
     when (action) {

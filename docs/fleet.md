@@ -26,7 +26,7 @@ Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-i
 
 ## The project board
 
-The [Mailcrane project](https://github.com/users/level-98/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538).
+The [Mailcrane project](https://github.com/orgs/mailcrane/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538). It lives in the `mailcrane` organisation since the repository moved there (#624). The old board under the maintainer's account (`users/level-98/projects/1`) is retired, and the maintainer may delete it.
 
 | Field | Values |
 |---|---|
@@ -38,7 +38,15 @@ The [Mailcrane project](https://github.com/users/level-98/projects/1) shows ever
 
 Views: **Board** (columns by Status), **By seat** (a table grouped by Seat) and **Needs Alex** (open items labelled `needs-human` or `needs-decision`).
 
-The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. The lead sets the rest on dispatch and at each hand-off:
+The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. GitHub lets them be switched on only in the web UI, once, by the maintainer (an organisation owner):
+
+1. Open the [project](https://github.com/orgs/mailcrane/projects/1), then **⋯** (top right) → **Workflows**.
+2. **Auto-add to project:** choose the repository `mailcrane/mailcrane`, set the filter to `is:issue,pr is:open`, save, and switch it on.
+3. **Item closed:** set Status to **Done**, save, and switch it on.
+4. **Pull request merged:** set Status to **Done**, save, and switch it on.
+5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
+
+The lead sets the rest on dispatch and at each hand-off:
 
 ```powershell
 scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3
@@ -94,12 +102,12 @@ Only these still go to the maintainer, as a `dev_ask` card:
 8. **At most six agent PRs open at once**, across all the dev seats and the docs seat. At six, the lead stops dispatching new issues and puts its effort into getting the open ones finished.
 9. **Pace with `ScheduleWakeup`**: a long fallback (1800–3600 s) while work is in flight, and none when your queue is empty (see [Pipeline rules](#pipeline-rules)); a direct message or `dev_wake` wakes a seat sooner. Never poll in a tight loop. The lead is the exception: it always paces itself with `ScheduleWakeup`, with its CI monitor as its wake signal, so it never goes idle-blind.
 10. **Stuck for more than an hour** on the same failure: post in `alerts`, update the board task to `blocked`, and move on or go idle.
-11. **One heavy job on the machine at a time.** Memory is the real limit. A heavy job is any cargo build, check, clippy or test (rustc's memory spikes; #474 rule 52), a Gradle build, a local emulator, or a long under-load test loop. QA's remote VM isn't one: it uses no laptop memory (#474 rule 54). A short one (a one- or two-minute `cargo check` or test run) can ask in `tasks` for a quick slot of the lock. Take the Synapse lock `locks/heavy-job` (`dev_sync_lock`) before starting one, in a call of its own, and start the job only after the result says you hold it, never in the same batch of tool calls. Release it as soon as the job ends. While anyone holds it, run no other cargo or Gradle builds or tests at all; `cargo fmt` and `./gradlew ktlintCheck` are fine at any time. Before releasing it, run `./gradlew --stop` or `adb emu kill`, because Gradle and Kotlin daemons and the emulator keep their memory after the job. `./gradlew --stop` stops every daemon under the shared Gradle home, other seats' runs included, so run it only while you hold the lock, as the last step before releasing. **Queue order:** QA checks that block a merge go first, then dev runs that unblock a waiting PR, then everything else. A seat that wants the lock says so in `tasks`, and the holder hands it on in that order. After a stop for low memory, nothing heavy restarts without the lead's OK. No background watcher loops: the lead's CI monitor is the only one (see [Pipeline rules](#pipeline-rules)). Without the lock, run only `scripts/fleet/prepush.ps1` (ktlint and `cargo fmt` need no lock), push, and keep the PR a **draft** until `ci-ok` is green on its head: CI runs `cargo xtask ci --strict`, the command [AGENTS.md §7](../AGENTS.md#7-checks) asks for, and §7 already says to state what you couldn't run. The PR body says what ran locally and what was left to CI.
+11. **One heavy job on the machine at a time.** Memory is the real limit. A heavy job is any cargo build, check, clippy or test (rustc's memory spikes; #474 rule 52), a Gradle build, a local emulator, or a long under-load test loop. QA's remote VM isn't one: it uses no laptop memory (#474 rule 54). A short one (a one- or two-minute `cargo check` or test run) can ask in `tasks` for a quick slot of the lock. Take the Synapse lock `locks/heavy-job` (`dev_sync_lock`) before starting one, in a call of its own, and start the job only after the result says you hold it, never in the same batch of tool calls. **Run the job through `scripts/fleet/heavy.ps1 <command...>`** (Git Bash: `scripts/fleet/heavy.sh`). It takes a machine-wide mutex, so heavy commands never overlap even when a lock call was missed, and it runs `gradlew --stop` after Gradle. Before Gradle it waits until 4 GB of memory is free, and for cargo it uses the shared sccache. A PreToolUse hook, which `start-fleet.ps1` installs in each seat worktree's `.claude/settings.local.json` (seats only, never other contributors), refuses Gradle and `cargo build`/`test`/`clippy`/`xtask ci` run without it (#602). The hook is best-effort; the rule is what binds. Release the lock as soon as the job ends. While anyone holds it, run no other cargo or Gradle builds or tests at all; `cargo fmt` and `scripts/fleet/prepush` (ktlint without Gradle) are fine at any time. Before releasing it, run `./gradlew --stop` or `adb emu kill`, because Gradle and Kotlin daemons and the emulator keep their memory after the job. `./gradlew --stop` stops every daemon under the shared Gradle home, other seats' runs included, so run it only while you hold the lock, as the last step before releasing. **Queue order:** QA checks that block a merge go first, then dev runs that unblock a waiting PR, then everything else. A seat that wants the lock says so in `tasks`, and the holder hands it on in that order. After a stop for low memory, nothing heavy restarts without the lead's OK. No background watcher loops: the lead's CI monitor is the only one (see [Pipeline rules](#pipeline-rules)). Without the lock, run only `scripts/fleet/prepush.ps1` (ktlint and `cargo fmt` need no lock), push, and keep the PR a **draft** until `ci-ok` is green on its head: CI runs `cargo xtask ci --strict`, the command [AGENTS.md §7](../AGENTS.md#7-checks) asks for, and §7 already says to state what you couldn't run. The PR body says what ran locally and what was left to CI.
 12. **QA's emulator is off by default.** QA starts it only (a) to verify an open PR that touches `android/`, (b) for a post-merge device check, or (c) for an exploratory pass when no PR needs it. The remote VM needs no lock; QA takes `locks/heavy-job` only for a local emulator or a local build. It always shuts down as soon as it's done: the remote VM stopped and confirmed `stopped` (a local emulator: `adb emu kill`). Dev seats leave on-device checks to QA, or use the shared remote emulator through QA's routine.
 
 ## Merging
 
-The lead merges a PR labelled `fleet` through the merge queue: `gh pr merge <n> --auto --match-head-commit <sha>`, without `--squash` (the queue sets the method). It queues it only when all of these hold for its current head commit `<sha>`:
+The lead merges a PR labelled `fleet` through the merge queue, always with `scripts/fleet/merge.ps1 -Pr <n> -ReviewedHead <sha>` (#628; `-ReviewedHead`, the head review cleared, is required). The script checks the conditions below that GitHub can answer, prints the diff's files, runs `gh pr merge <n> --auto --match-head-commit <sha>` (no `--squash`; the queue sets the method), and prints the queue state GitHub reports. It exits 0 when queued, 2 when it refuses (with the reason) and 1 on an error. For `android/`, it accepts the `qa-verified` or `qa-light` label, so QA's "no device check needed" or "couldn't test" note comes with `qa-light`. It queues it only when all of these hold for its current head commit `<sha>`:
 
 - `ci-ok` passed on `<sha>` (branch protection doesn't require CI, so this check is the gate). A PR into the `website` branch has no `ci-ok`; its CI condition is the website workflow's `build` job on `<sha>`;
 - the review seat reviewed `<sha>` and every finding is fixed, or deferred to an issue that exists (named by number);
@@ -112,7 +120,7 @@ The queue runs `ci-ok` on the PR combined with the latest `main` and then merges
 
 There is no waiting period: merge as soon as these hold, `security` PRs included.
 
-A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more.
+A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more. The one exception is Renovate's dependency PRs (#609, the lead's decision): a bot's, not a person's, they're merged like a fleet PR, through `merge.ps1`, which accepts the author `app/renovate` only with the `dependencies` label.
 
 ## The maintainer's phone
 

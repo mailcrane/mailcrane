@@ -138,6 +138,13 @@ android {
     // Robolectric (Compose UI tests on the JVM) needs the app's resources.
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // One test JVM with a capped heap (#618): without a cap each worker
+        // may take a quarter of the machine's memory, and several seats share
+        // one laptop.
+        unitTests.all {
+            it.maxHeapSize = "1g"
+            it.maxParallelForks = 1
+        }
     }
 
     sourceSets.getByName("main") {

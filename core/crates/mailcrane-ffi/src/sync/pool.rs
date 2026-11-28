@@ -201,8 +201,7 @@ impl ConnectionPool {
             };
             match conn.runtime.block_on(job(&mut conn.session, ctx)) {
                 Ok(value) => {
-                    conn.last_used = Instant::now();
-                    slot.conn = Some(conn);
+                    keep_unless_poisoned(&mut slot, conn);
                     return Ok(value);
                 }
                 Err(error) if breaks_connection(&error) => {
@@ -215,8 +214,7 @@ impl ConnectionPool {
                     return Err(PoolError::Job(error));
                 }
                 Err(error) => {
-                    conn.last_used = Instant::now();
-                    slot.conn = Some(conn);
+                    keep_unless_poisoned(&mut slot, conn);
                     return Err(PoolError::Job(error));
                 }
             }
@@ -375,11 +373,31 @@ impl PoolError {
     }
 }
 
-/// The slot's connection if it can be used: not idle for too long, and,
-/// after a minute's idleness, answering `NOOP`. A connection that fails
-/// the check is dropped.
+/// Puts `conn` back in the slot for the next job, unless a command on it
+/// ended in a way that leaves it in an unknown state (#614): a job can
+/// swallow a timeout or a dropped connection (replay defers the action) and
+/// still return `Ok`, and the next job would then get a dead socket or the
+/// abandoned command's late reply. Such a connection is dropped instead.
+fn keep_unless_poisoned(slot: &mut Slot, mut conn: Pooled) {
+    if conn.session.is_poisoned() {
+        tracing::debug!(
+            command = conn.session.last_command(),
+            "dropping a pooled connection a job left in an unknown state"
+        );
+        return;
+    }
+    conn.last_used = Instant::now();
+    slot.conn = Some(conn);
+}
+
+/// The slot's connection if it can be used: not left in an unknown state
+/// (#614), not idle for too long, and, after a minute's idleness, answering
+/// `NOOP`. A connection that fails the check is dropped.
 fn take_healthy(slot: &mut Slot, config: &PoolConfig) -> Option<Pooled> {
     let mut conn = slot.conn.take()?;
+    if conn.session.is_poisoned() {
+        return None;
+    }
     let idle = conn.last_used.elapsed();
     if idle > config.close_after {
         conn.close(CloseReason::Background);
