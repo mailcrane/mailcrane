@@ -1,0 +1,43 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "timezone": "UTC",
+  "schedule": ["before 6am on monday"],
+  "prConcurrentLimit": 3,
+  "prHourlyLimit": 0,
+  "labels": ["fleet", "dependencies"],
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
+  "packageRules": [
+    {
+      "description": "Android and Gradle libraries and plugins, minor and patch, in one PR (AndroidX and Kotlin have their own).",
+      "matchManagers": ["gradle", "gradle-wrapper"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Android and Gradle (minor and patch)"
+    },
+    {
+      "description": "AndroidX libraries move together.",
+      "matchManagers": ["gradle"],
+      "matchPackageNames": ["/^androidx\\./"],
+      "groupName": "AndroidX"
+    },
+    {
+      "description": "Kotlin, its Compose compiler plugin and KSP must match each other.",
+      "matchManagers": ["gradle"],
+      "matchPackageNames": ["/^org\\.jetbrains\\.kotlin/", "/^com\\.google\\.devtools\\.ksp/"],
+      "groupName": "Kotlin"
+    },
+    {
+      "description": "Rust crates, minor and patch, in one PR (core/Cargo.toml and its lock file).",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "Rust crates (minor and patch)"
+    },
+    {
+      "description": "GitHub Actions stay pinned to a commit SHA; one PR for every action's new digest and version comment.",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions"
+    }
+  ]
+}
