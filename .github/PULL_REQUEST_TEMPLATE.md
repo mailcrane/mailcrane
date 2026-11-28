@@ -1,4 +1,6 @@
 Closes #
+Owner: mailbot.<seat>
+<!-- Fleet PRs: the seat that opened it (dev1, dev2, dev3, docs...). The project board's Seat comes from this line (#753); people's PRs can drop it. -->
 <!-- For a stacked PR, also add: Builds on #<n> -->
 
 ## What this changes
