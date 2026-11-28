@@ -13,7 +13,8 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
 2. **Retro.** Run `scripts/fleet/retro.ps1` and turn each repeated item into a #474 rule.
 3. **Is `main` green?** `gh run list --branch main --workflow ci.yml --limit 3`. If the latest run failed: post in `alerts` with the failing job and step. If it is a flaky test, find or open its issue and dispatch it ahead of everything else. If `main` is still red on your next wake-up, `dev_notify_human` (priority `urgent`).
 4. **Fleet PRs** (`gh pr list --label fleet --json number,title,isDraft,labels,reviewDecision,statusCheckRollup,headRefName,files`):
-   - `ci-ok` finished (pass or fail) on a head since your last wake-up → tell the owner;
+   - `ci-ok` finished (pass or fail) on a head since your last wake-up → tell the owner. If every job shows cancelled, find the step that really failed before calling it a hiccup (docs/fleet.md, Pipeline rules; #474 rule 82);
+   - ready, with no CI run on its head after 5 minutes → `gh workflow run ci.yml --ref <branch>` (#474 rule 76);
    - a new head whose parents are the reviewed commit and main's tip, and whose tree equals `git merge-tree --write-tree <reviewed> <main>` → counts as reviewed; only a conflict resolved by hand goes back to review;
    - ready, not reviewed by `mailbot.review` yet → `dev_wake` review with the PR number;
    - ready, touches `android/`, no `qa-verified` label and no QA comment yet → `dev_wake` qa;
@@ -30,11 +31,12 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
    - needs a decision (CONTRIBUTING.md list, or a design choice) → make it yourself as `docs/fleet.md` "Who decides" says: comment the decision and why, then spec it. Only the items listed there go to the maintainer as a `dev_ask` card;
    - needs a real device, real account or provider → `needs-human`;
    - duplicate → say which, and leave it for the maintainer to close.
-6. **Dispatch**, only if fewer than six agent PRs are open and a dev seat is idle (no `in-progress` board task):
+6. **Dispatch** when a dev seat is idle (no `in-progress` board task). First check the stage caps (docs/fleet.md rule 8): when 4 or more PRs wait on QA, prefer fixes for open PRs, pipeline work and non-UI issues over new UI features. There is no cap on open PRs.
    - pick the next issue: open, `agent-ready`, unassigned, no open PR (`gh pr list --search "<n>"`), not `needs-human`/`post-1.0`. Order: flaky tests and crashes, then other bugs, then the lowest milestone first, then oldest;
-   - avoid giving two dev seats issues that will touch the same files;
+   - dispatch by file cluster: check open PRs for file overlap, and give an issue that touches a file already in an open PR to that PR's owner (#474 rule 73);
+   - dispatch the siblings a spec lists under "Same root cause elsewhere" as one group to one seat (rule 5);
    - docs, website and changelog issues go to `mailbot.docs` when it is running; every dev seat takes any other issue, Android included;
-   - `dev_task_create` (title `#<n> <title>`, owner the dev seat), post in `tasks`, and `dev_wake` the dev seat with the issue number.
+   - `dev_task_create` (title `#<n> <title>`, owner the dev seat; one task per issue, created only here, #474 rule 79) and `dev_wake` the dev seat with the issue number. No separate post in `tasks`: Synapse posts the board change itself.
 7. **Hourly report**, once per clock hour (check `reports` history for this hour's), and only if something happened since the last one: post in `reports`:
    - merged (with one line each on what it does for users);
    - PRs opened, and where each stands (CI, review, QA, hours until it can merge);
