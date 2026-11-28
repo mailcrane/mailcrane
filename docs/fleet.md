@@ -120,6 +120,8 @@ The queue runs `ci-ok` on the PR combined with the latest `main` and then merges
 
 There is no waiting period: merge as soon as these hold, `security` PRs included.
 
+**Auto-queue** (#690): `.github/workflows/auto-queue.yml` does this step without the lead once review has cleared the head. Review clears a head with a comment that names its short SHA and says "cleared", plus the `review-cleared` label (a push removes the label). On the label, when CI finishes, and every 5 minutes, `scripts/fleet/auto-queue.ps1` takes each open PR with `review-cleared`, checks the `fleet` label, no `wip` or `hold`, review's comment for the current head, and closed "Depends on #N" items, then runs `merge.ps1` itself, with the same guards as by hand. It uses the roadmap app's token (the built-in token's queue entries don't start merge_group CI) and needs the repository variable `FLEET_ACCOUNT`. The lead still uses `merge.ps1` by hand for anything the workflow skips, and checks its log for refusals.
+
 A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more. The one exception is Renovate's dependency PRs (#609, the lead's decision): a bot's, not a person's, they're merged like a fleet PR, through `merge.ps1`, which accepts the author `app/renovate` only with the `dependencies` label.
 
 ## The maintainer's phone

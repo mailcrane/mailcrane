@@ -93,7 +93,9 @@ if ($info.baseRefName -ne 'main') {
     Exit-Refused "its base is '$($info.baseRefName)', not main. Merge the parent first, then retarget it (rule 42)."
 }
 if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fleet merges only its own PRs.' }
-$me = Invoke-Gh @('api', 'user', '--jq', '.login')
+# The fleet's account: who gh is signed in as, or MERGE_FLEET_ACCOUNT where gh runs as an app that has
+# no user (the auto-queue workflow, #690).
+$me = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { Invoke-Gh @('api', 'user', '--jq', '.login') }
 if (-not $me) { Exit-Error "can't tell who gh is signed in as." }
 # Renovate's dependency PRs (#609) are a bot's, not a person's: accepted only with the dependencies label,
 # and, like every PR, only once review cleared the head and ci-ok passed (checked below).
