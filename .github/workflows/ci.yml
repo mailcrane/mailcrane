@@ -163,7 +163,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   test:
     needs: changes
@@ -196,7 +201,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-lint:
     needs: changes
@@ -225,7 +235,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-test:
     needs: changes
@@ -254,7 +269,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-apk:
     needs: changes
@@ -292,7 +312,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   windows:
     needs: changes
@@ -328,13 +353,22 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   ci-ok:
     if: always()
     needs: [changes, lint, test, android-lint, android-test, android-apk, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # To read this run's jobs and name the step that failed (#681).
+      actions: read
     steps:
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
@@ -366,6 +400,27 @@ jobs:
             check "$NEED_LINUX" "$result"
           done
           check "$NEED_WINDOWS" "$WINDOWS"
+
+      # A failed job cancels the rest of the run (fast fail), and that marks the
+      # failed job itself cancelled as well, so the results above can all say
+      # "cancelled". This names the step that really failed (#681). Read-only.
+      - name: Name the first failed step
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          first=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"' \
+            | head -n 1)
+          if [ -n "$first" ]; then
+            echo "First failed step: $first"
+            echo "::error title=First failure::$first"
+          else
+            echo "No step failed: a needed job was cancelled or skipped (see the results above)."
+          fi
 
   # Marks a fleet draft ready for review as soon as ci-ok passes on its head
   # (#639), so a green draft doesn't wait for someone to notice it. Only for

@@ -65,6 +65,15 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
+# The first step that failed in the workflow run behind a check. A failed CI job
+# cancels the rest of the run, which marks the failed job itself cancelled too,
+# so the check alone can't say what failed (#681). $null if it can't tell.
+function Get-FirstFailedStep($Check) {
+    if ("$($Check.detailsUrl)" -notmatch '/actions/runs/(\d+)') { return $null }
+    $jq = '[.jobs[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty'
+    return Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])/jobs?filter=latest", '--jq', $jq)
+}
+
 $owner, $name = $Repo.Split('/', 2)
 
 $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
@@ -107,7 +116,12 @@ if ($ciOk.Count -eq 0) { Exit-Refused 'ci-ok on the head is missing, not success
 if ($bad.Count -gt 0) {
     $ciState = "$($bad[0].conclusion)"
     if (-not $ciState) { $ciState = 'running' }
-    Exit-Refused "ci-ok on the head is $($ciState.ToLowerInvariant()), not success."
+    $why = "ci-ok on the head is $($ciState.ToLowerInvariant()), not success."
+    if ($ciState -in @('FAILURE', 'CANCELLED')) {
+        $first = Get-FirstFailedStep $bad[0]
+        if ($first) { $why += " First failed step: $first." }
+    }
+    Exit-Refused $why
 }
 if ($info.mergeable -eq 'CONFLICTING') { Exit-Refused 'it has a merge conflict.' }
 $threadQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { reviewThreads(first: 100) { nodes { isResolved } } } } }'
