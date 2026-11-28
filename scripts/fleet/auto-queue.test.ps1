@@ -62,13 +62,13 @@ function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [
     }
 }
 function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-account', [string] $Base = 'main',
-    [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs')) {
+    [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '') {
     @{
         number = $N; state = 'OPEN'; isDraft = $false; baseRefName = $Base; headRefOid = (Head $N)
         labels = @(@{ name = 'fleet' }, @{ name = 'review-cleared' }); author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
         statusCheckRollup = @(@{ name = $Check; conclusion = $Ci; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/1' })
-        mergeable = 'MERGEABLE'
+        mergeable = 'MERGEABLE'; body = $Body
     } | ConvertTo-Json -Depth 5 -Compress | Set-Content -Encoding utf8 (Join-Path $dir "pr-$N.json")
 }
 
@@ -94,6 +94,8 @@ foreach ($n in 1..14) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
+Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
+Write-Pr 7 -Body 'Depends on #98 and depends on other/repo#5'
 foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13) { Write-Status (Head $n) }
 Write-Status (Head 3) -By 'an-outsider'
 Write-Status (Head 12) -At '2026-11-28T19:30:00Z'
@@ -122,7 +124,7 @@ try {
     Check ($out -match '#3 skipped: review-cleared, but no mailbot-review/cleared status') "an outsider's status is not a clearance"
     Check ($out -match '#4 skipped: labelled wip') 'wip is skipped'
     Check ($out -match '#5 skipped: no fleet label') 'a PR without the fleet label is skipped'
-    Check ($out -match '#6 skipped: depends on #99, not closed yet') 'every number in a Depends on list is checked'
+    Check ($out -match '#6 \| merge: #6 refused: it depends on #99, not merged or closed yet') 'merge.ps1 checks every number in a Depends on list'
     Check ($out -match '#8 skipped: already queued') 'a queued PR is not queued again'
     Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
     Check ($out -match "#10 \| merge: #10 refused: it was opened by a-contributor") "a contributor's PR is refused"

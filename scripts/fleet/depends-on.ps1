@@ -1,0 +1,37 @@
+<#
+.SYNOPSIS
+"Depends on #N" in a PR body (#647), shared by merge.ps1 and anything else that needs it.
+
+.DESCRIPTION
+The PR template's line reads "Depends on #<n>, #<m>". Every number in it counts: "Depends on #12, #13
+and #14", with ",", "and" or "&", and "owner/repo#N", which is looked up in that repository. A
+dependency is done when it's a merged PR or a closed issue. The body is the PR author's own field, so
+reading it fits rule 96.
+
+Dot-source this file. It needs Invoke-Gh (gh's stdout, or $null when gh fails) in the caller's scope.
+#>
+
+# The dependencies in $Body that aren't done yet, as "#N" (or "owner/repo#N"), in order.
+function Get-OpenDependencies([string] $Repo, [string] $Body) {
+    $refs = @()
+    foreach ($m in [regex]::Matches($Body, '(?im)\bdepends\s+on\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
+        foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
+            $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
+            $refs += , @($where, $ref.Groups[2].Value)
+        }
+    }
+    $open = @()
+    $seen = @{}
+    foreach ($dep in $refs) {
+        $label = if ($dep[0] -eq $Repo) { "#$($dep[1])" } else { "$($dep[0])#$($dep[1])" }
+        if ($seen.ContainsKey($label)) { continue }
+        $seen[$label] = $true
+        $raw = Invoke-Gh @('api', "repos/$($dep[0])/issues/$($dep[1])")
+        if (-not $raw) { $open += "$label (unreadable)"; continue }
+        $item = $raw | ConvertFrom-Json
+        $done = $item.state -eq 'closed'
+        if ($item.pull_request) { $done = [bool]$item.pull_request.merged_at }
+        if (-not $done) { $open += $label }
+    }
+    return , $open
+}
