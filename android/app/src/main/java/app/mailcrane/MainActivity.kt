@@ -33,8 +33,10 @@ import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
 import app.mailcrane.security.LockUi
 import app.mailcrane.settings.ThemeMode
+import app.mailcrane.settings.WelcomeTestMailButton
 import app.mailcrane.ui.MailHome
 import app.mailcrane.ui.account.AccountsViewModel
+import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
 import app.mailcrane.ui.components.WelcomeState
 import app.mailcrane.ui.theme.FollowSystemBars
@@ -160,6 +162,8 @@ class MainActivity : FragmentActivity() {
         when {
             addingAccount -> {
                 BackHandler { addingAccount = false }
+                // Debug builds only: never a real account (#559).
+                DebugAccountWarning()
                 ManualSetupScreen(onAccountAdded = {
                     addingAccount = false
                     accountsModel.added(it)
@@ -178,11 +182,19 @@ class MainActivity : FragmentActivity() {
                         onAccountsChanged = accountsModel::refresh,
                         openMessageId = openRequest?.takeIf { it.first == id }?.second,
                         onMessageOpened = { openRequest = null },
+                        startInUnified = accounts.startInUnified,
+                        startFolderId = accounts.startFolderId,
+                        onStartShown = accountsModel::startShown,
+                        onFolderShown = accountsModel::folderShown,
                     )
                 }
             else ->
                 Surface(color = MaterialTheme.colorScheme.surface) {
-                    WelcomeState(onAddAccount = { addingAccount = true })
+                    WelcomeState(
+                        onAddAccount = { addingAccount = true },
+                        // Debug builds only (#607): the test fixtures without adding an account first.
+                        extra = { WelcomeTestMailButton(onAccountsChanged = accountsModel::refresh) },
+                    )
                 }
         }
     }

@@ -23,6 +23,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -151,6 +153,7 @@ private class FakeMailbox(
 
     val bulkCalls = mutableListOf<Triple<BulkSelection, MessageAction, Boolean>>()
     var deletedForGood = false
+    var skippedWaking = 0u
 
     override suspend fun bulkAction(
         selection: BulkSelection,
@@ -159,7 +162,13 @@ private class FakeMailbox(
     ): BulkApplied {
         actionFailure?.let { throw it }
         bulkCalls += Triple(selection, action, undoable)
-        return BulkApplied(listOf(1L), selection.messageIds, deletedForGood)
+        // A conversation row stands for its messages: here, thread n holds message n * 10.
+        return BulkApplied(
+            listOf(1L),
+            selection.messageIds + selection.threadIds.map { it * 10 },
+            deletedForGood,
+            skippedWaking,
+        )
     }
 
     val undoBulkCalls = mutableListOf<List<Long>>()
@@ -306,6 +315,32 @@ class MessageListViewModelTest {
             vm.actionsUndone.first()
             assertEquals(3, vm.state.value.messages.size)
         }
+
+    @Test
+    fun aFolderResetNoticeIsNotReplacedByALaterOneAndShowsOnce() =
+        runTest {
+            // #541: a reset drops several changes at once, and a refusal can follow before the snackbar shows.
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val reset = CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.FOLDER_RESET)
+            core.events.tryEmit(reset)
+            core.events.tryEmit(reset.copy(messageIds = listOf(8L)))
+            core.events.tryEmit(CoreEvent.ActionFailed(1, ActionKind.FLAG, listOf(9L), SyncErrorKind.PROTOCOL))
+            val shown = vm.actionsUndone.take(2).toList()
+            assertEquals(listOf(R.string.action_dropped_folder_reset, R.string.action_undone), shown)
+            // Shown: the same notice can come again later.
+            core.events.tryEmit(reset)
+            assertEquals(R.string.action_dropped_folder_reset, vm.actionsUndone.first())
+        }
+
+    @Test
+    fun eachFolderResetReasonHasItsOwnNotice() {
+        val failed = CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.PROTOCOL)
+        val notice = { reason: SyncErrorKind -> undoneMessage(failed.copy(reason = reason)) }
+        assertEquals(R.string.action_dropped_folder_reset, notice(SyncErrorKind.FOLDER_RESET))
+        assertEquals(R.string.action_unfinished_folder_reset, notice(SyncErrorKind.FOLDER_RESET_UNFINISHED))
+        assertEquals(R.string.action_undone, notice(SyncErrorKind.PROTOCOL))
+    }
 
     @Test
     fun eventsForOtherFoldersAreIgnored() {
@@ -550,6 +585,17 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun aBulkActionThatLeftWakingMessagesSaysSo() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { skippedWaking = 1u }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.toggleMessage(2)
+            vm.toggleMessage(3)
+            vm.bulk(BulkAction.ARCHIVE)
+            assertEquals(R.string.bulk_skipped_waking, vm.notices.first())
+        }
+
+    @Test
     fun aRefusedBulkActionSaysWhy() =
         runTest {
             val core = FakeMailbox(stored = 3)
@@ -671,4 +717,131 @@ class MessageListViewModelTest {
         vm.clearSelection()
         assertEquals(0, vm.state.value.confirmDeleteForGood)
     }
+
+    /** #552: a conversation row of thread 4 (message 40), unread or flagged as asked. */
+    private fun swipedThread(
+        unread: UInt = 0u,
+        flagged: Boolean = false,
+    ) = ThreadSummary(
+        threadId = 4,
+        subject = "Subject 4",
+        participants = listOf("Ana", "Bob"),
+        messageCount = 3u,
+        unreadCount = unread,
+        lastDate = 4,
+        hasAttachments = false,
+        isFlagged = flagged,
+        newestMessageId = 40,
+    )
+
+    @Test
+    fun anArchiveSwipeOnAConversationArchivesItsMessagesWithUndo() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipeThread(swipedThread(), SwipeAction.ARCHIVE)
+            val (selection, action, undoable) = core.bulkCalls.single()
+            assertEquals(listOf(4L), selection.threadIds)
+            assertEquals(FOLDER, selection.folderId)
+            assertTrue(selection.messageIds.isEmpty())
+            assertEquals(MessageAction.Archive, action)
+            assertTrue("waits for a possible undo", undoable)
+            val offer = vm.bulkUndoOffers.first()
+            assertEquals(BulkUndoKind.ARCHIVED, offer.kind)
+            assertEquals(listOf(40L), offer.messageIds)
+            assertFalse("a swipe doesn't start selection", vm.state.value.selecting)
+        }
+
+    @Test
+    fun readAndFlagSwipesOnAConversationGoByTheRow() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipeThread(swipedThread(unread = 2u), SwipeAction.READ_UNREAD)
+            vm.swipeThread(swipedThread(unread = 0u), SwipeAction.READ_UNREAD)
+            vm.swipeThread(swipedThread(flagged = false), SwipeAction.FLAG)
+            vm.swipeThread(swipedThread(flagged = true), SwipeAction.FLAG)
+            assertEquals(
+                listOf(MessageAction.MarkRead, MessageAction.MarkUnread, MessageAction.Flag, MessageAction.Unflag),
+                core.bulkCalls.map { it.second },
+            )
+            assertTrue("no undo for read and flag", core.bulkCalls.none { it.third })
+        }
+
+    @Test
+    fun aDeleteSwipeOnAConversationThatWouldBePermanentAsksFirst() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { forGood = 3 }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipeThread(swipedThread(), SwipeAction.DELETE)
+            assertEquals(3, vm.state.value.confirmDeleteForGood)
+            assertTrue("nothing deleted before the answer", core.bulkCalls.isEmpty())
+            vm.cancelDeleteForGood()
+            assertTrue(core.bulkCalls.isEmpty())
+
+            vm.swipeThread(swipedThread(), SwipeAction.DELETE)
+            vm.confirmDeleteForGood()
+            val (selection, action, undoable) = core.bulkCalls.single()
+            assertEquals("deletes the swiped conversation", listOf(4L), selection.threadIds)
+            assertEquals(MessageAction.Delete, action)
+            assertFalse(undoable)
+        }
+
+    @Test
+    fun aDeleteSwipeOnAConversationToTrashOffersUndo() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipeThread(swipedThread(), SwipeAction.DELETE)
+            assertEquals(0, vm.state.value.confirmDeleteForGood)
+            assertEquals(MessageAction.Delete, core.bulkCalls.single().second)
+            assertEquals(BulkUndoKind.DELETED, vm.bulkUndoOffers.first().kind)
+        }
+
+    @Test
+    fun aMoveSwipeOnAConversationMovesItsMessagesWithUndo() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipeThread(swipedThread(), SwipeAction.MOVE)
+            assertTrue("the screen asks for the folder first", core.bulkCalls.isEmpty())
+            vm.moveThread(4, 9)
+            val (selection, action, _) = core.bulkCalls.single()
+            assertEquals(listOf(4L), selection.threadIds)
+            assertEquals(MessageAction.Move(9), action)
+            assertEquals(BulkUndoKind.MOVED, vm.bulkUndoOffers.first().kind)
+        }
+
+    /** #504: a swipe or bulk action on a message coming back from snooze says so, not a generic error. */
+    @Test
+    fun actionsOnAWakingMessageSayItIsComingBack() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { actionFailure = ActionFailure.Waking() }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipe(core.messages.first(), SwipeAction.ARCHIVE)
+            assertEquals(R.string.action_waking, vm.notices.first())
+            vm.toggleMessage(3)
+            vm.bulk(BulkAction.ARCHIVE)
+            assertEquals(R.string.action_waking, vm.notices.first())
+            vm.swipeThread(swipedThread(), SwipeAction.ARCHIVE)
+            assertEquals(R.string.action_waking, vm.notices.first())
+        }
+
+    /** #560 review: a reload (new mail, a sync) doesn't close a swiped conversation's "Delete for good?". */
+    @Test
+    fun aSwipedConversationsDeleteQuestionOutlivesAReload() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { forGood = 3 }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.swipeThread(swipedThread(), SwipeAction.DELETE)
+            assertEquals(3, vm.state.value.confirmDeleteForGood)
+            core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+            assertEquals("still asking after the reload", 3, vm.state.value.confirmDeleteForGood)
+            // A second swiped delete while the first waits doesn't replace it.
+            vm.swipeThread(swipedThread().copy(threadId = 6), SwipeAction.DELETE)
+            vm.confirmDeleteForGood()
+            val (selection, _, _) = core.bulkCalls.single()
+            assertEquals(listOf(4L), selection.threadIds)
+            assertEquals(0, vm.state.value.confirmDeleteForGood)
+        }
 }

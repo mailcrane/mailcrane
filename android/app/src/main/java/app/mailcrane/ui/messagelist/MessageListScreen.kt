@@ -1,5 +1,6 @@
 package app.mailcrane.ui.messagelist
 
+import android.content.res.Resources
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -38,7 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -50,8 +51,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -63,6 +64,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -122,16 +124,7 @@ fun MessageListScreen(
     }
     LaunchedEffect(viewModel) {
         viewModel.undoOffers.collect { offer ->
-            val label = if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived
-            val result =
-                withTimeoutOrNull(UNDO_WINDOW_MS) {
-                    snackbar.showSnackbar(
-                        message = resources.getString(label),
-                        actionLabel = resources.getString(R.string.undo_send_undo),
-                        duration = SnackbarDuration.Indefinite,
-                    )
-                }
-            if (result == SnackbarResult.ActionPerformed) viewModel.undo(offer.messageId)
+            if (showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
         }
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
@@ -146,12 +139,30 @@ fun MessageListScreen(
             onDismiss = { moving = null },
         )
     }
+    var movingThread by rememberSaveable { mutableStateOf<Long?>(null) }
+    movingThread?.let { threadId ->
+        MoveDialog(
+            folders = folders.filter { it.id != folderId && it.takesMoves },
+            onPick = {
+                movingThread = null
+                viewModel.moveThread(threadId, it)
+            },
+            onDismiss = { movingThread = null },
+        )
+    }
     val swipeHandlers =
         SwipeHandlers(
             right = swipes.first,
             left = swipes.second,
             onSwipe = { message, action ->
                 if (action == SwipeAction.MOVE) moving = message.id else viewModel.swipe(message, action)
+            },
+            onSwipeThread = { thread, action ->
+                if (action == SwipeAction.MOVE) {
+                    movingThread = thread.threadId
+                } else {
+                    viewModel.swipeThread(thread, action)
+                }
             },
         )
     LaunchedEffect(viewModel) {
@@ -222,11 +233,12 @@ fun MessageListScreen(
     )
 }
 
-/** What swiping a row does, and the code that runs it. */
+/** What swiping a row does, and the code that runs it: on a message row, or on a conversation row (#552). */
 data class SwipeHandlers(
     val right: SwipeAction = SwipeAction.NONE,
     val left: SwipeAction = SwipeAction.NONE,
     val onSwipe: (MessageSummary, SwipeAction) -> Unit = { _, _ -> },
+    val onSwipeThread: (ThreadSummary, SwipeAction) -> Unit = { _, _ -> },
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -253,11 +265,12 @@ fun MessageListContent(
     // The compose button's height, so the list's end can scroll clear of it at any font scale (#464);
     // the Scaffold already keeps both above the navigation bar. Saved, so a list restored at its end
     // (Back, another folder, rotation) has the space on its first frame; until the first measure,
-    // the button's minimum height, which it keeps up to the largest font scale Android offers.
-    var fabHeightPx by rememberSaveable { mutableIntStateOf(0) }
+    // the button's minimum height, which it keeps up to the largest font scale Android offers. Saved in
+    // dp, so a restore after a density change (Display size, another display) gives the same space (#497).
+    var fabHeightDp by rememberSaveable { mutableFloatStateOf(0f) }
     // Seen inside a lookahead scope (the shared transition into Compose): only its pass counts.
     var lookahead by remember { mutableStateOf(false) }
-    val fabHeight = with(LocalDensity.current) { if (fabHeightPx > 0) fabHeightPx.toDp() else FAB_MIN_HEIGHT }
+    val fabHeight = if (fabHeightDp > 0f) fabHeightDp.dp else FAB_MIN_HEIGHT
     // Kept while selecting, so the rows don't jump under the finger when a long-press starts it.
     val listEndPadding = if (onCompose != null) fabHeight + FAB_MARGIN else 0.dp
     Scaffold(
@@ -308,7 +321,7 @@ fun MessageListContent(
                             .layout { measurable, constraints ->
                                 val placeable = measurable.measure(constraints)
                                 if (isLookingAhead) lookahead = true
-                                if (isLookingAhead || !lookahead) fabHeightPx = placeable.height
+                                if (isLookingAhead || !lookahead) fabHeightDp = savedFabHeight(placeable.height, this)
                                 layout(placeable.width, placeable.height) { placeable.place(0, 0) }
                             }.then(fabModifier)
                             .clearAndSetSemantics {
@@ -367,6 +380,15 @@ private val FAB_MARGIN = 16.dp
 
 /** Material 3's minimum floating action button height, used until the button has been measured. */
 private val FAB_MIN_HEIGHT = 56.dp
+
+/**
+ * The compose button's measured height as it is saved for a restored list: in dp, so a restore at another
+ * density (Display size, another display) gives the same end space (#497).
+ */
+internal fun savedFabHeight(
+    heightPx: Int,
+    density: Density,
+): Float = with(density) { heightPx.toDp().value }
 
 @Composable
 private fun Messages(
@@ -459,7 +481,12 @@ private fun Messages(
                         item(key = message.id, contentType = "message") {
                             // Rows that leave or arrive move the others smoothly (#341).
                             Column(Modifier.animateItem()) {
-                                SwipeableRow(message, swipe) {
+                                SwipeableRow(
+                                    right = swipe.right,
+                                    left = swipe.left,
+                                    a11yLabel = { swipeA11yLabel(it, message) },
+                                    onSwipe = { swipe.onSwipe(message, it) },
+                                ) {
                                     MessageRow(
                                         message = message,
                                         now = now,
@@ -502,7 +529,12 @@ private fun ThreadItem(
 ) {
     val single = byId[thread.newestMessageId]?.takeIf { thread.messageCount <= 1u }
     if (single != null) {
-        SwipeableRow(single, swipe) {
+        SwipeableRow(
+            right = swipe.right,
+            left = swipe.left,
+            a11yLabel = { swipeA11yLabel(it, single) },
+            onSwipe = { swipe.onSwipe(single, it) },
+        ) {
             MessageRow(
                 message = single,
                 now = now,
@@ -514,23 +546,30 @@ private fun ThreadItem(
             )
         }
     } else {
-        ThreadRow(
-            thread = thread,
-            newest = byId[thread.newestMessageId],
-            now = now,
-            locale = locale,
-            onClick = {
-                when {
-                    state.selecting -> selection.onToggleThread(thread.threadId)
-                    thread.messageCount <= 1u -> onOpenMessage(thread.newestMessageId)
-                    else -> onOpenThread(thread.threadId, thread.subject)
-                }
-            },
-            onLongClick = { selection.onToggleThread(thread.threadId) },
-            selecting = state.selecting,
-            selected = thread.threadId in state.selectedThreads,
-            onAvatarClick = { selection.onToggleThread(thread.threadId) },
-        )
+        SwipeableRow(
+            right = swipe.right,
+            left = swipe.left,
+            a11yLabel = { threadSwipeA11yLabel(it, thread) },
+            onSwipe = { swipe.onSwipeThread(thread, it) },
+        ) {
+            ThreadRow(
+                thread = thread,
+                newest = byId[thread.newestMessageId],
+                now = now,
+                locale = locale,
+                onClick = {
+                    when {
+                        state.selecting -> selection.onToggleThread(thread.threadId)
+                        thread.messageCount <= 1u -> onOpenMessage(thread.newestMessageId)
+                        else -> onOpenThread(thread.threadId, thread.subject)
+                    }
+                },
+                onLongClick = { selection.onToggleThread(thread.threadId) },
+                selecting = state.selecting,
+                selected = thread.threadId in state.selectedThreads,
+                onAvatarClick = { selection.onToggleThread(thread.threadId) },
+            )
+        }
     }
     RowDivider()
 }
@@ -590,9 +629,27 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.TIMEOUT -> R.string.sync_error_timeout
         SyncErrorKind.STORAGE -> R.string.sync_error_storage
         SyncErrorKind.NOT_FOUND -> R.string.sync_error_not_found
-        SyncErrorKind.FOLDER_RESET -> R.string.sync_error_folder_reset
+        SyncErrorKind.FOLDER_RESET, SyncErrorKind.FOLDER_RESET_UNFINISHED -> R.string.sync_error_folder_reset
         SyncErrorKind.BUSY -> R.string.sync_error_busy
     }
+
+/** Shows "Archived · Undo" or "Deleted · Undo" for [offer] for [UNDO_WINDOW_MS]; true if Undo was tapped. */
+internal suspend fun showSwipeUndo(
+    snackbar: SnackbarHostState,
+    resources: Resources,
+    offer: UndoOffer,
+): Boolean {
+    val label = if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived
+    val result =
+        withTimeoutOrNull(UNDO_WINDOW_MS) {
+            snackbar.showSnackbar(
+                message = resources.getString(label),
+                actionLabel = resources.getString(R.string.undo_send_undo),
+                duration = SnackbarDuration.Indefinite,
+            )
+        }
+    return result == SnackbarResult.ActionPerformed
+}
 
 /** Whether swiping [action] takes the message out of the list it's in (archive, delete). */
 internal fun swipeRemovesRow(action: SwipeAction): Boolean =
@@ -609,9 +666,19 @@ internal const val SWIPE_REMOVE_TIMEOUT_MS = 3_000L
  * Other actions (read, flag, move) spring back at once: the row stays.
  */
 @Composable
-private fun SwipeableRow(
-    message: MessageSummary,
-    swipe: SwipeHandlers,
+internal fun SwipeableRow(
+    right: SwipeAction,
+    left: SwipeAction,
+    /** TalkBack's label for an action on this row. */
+    a11yLabel: (SwipeAction) -> Int,
+    onSwipe: (SwipeAction) -> Unit,
+    /**
+     * For Settings' sample row (#553): when set, a swipe reports its direction (`true` for start to end)
+     * instead of running [onSwipe], the row always springs straight back, and TalkBack gets one action per
+     * direction labelled by [directionLabel], even when both directions have the same action.
+     */
+    onSwipeToward: ((startToEnd: Boolean) -> Unit)? = null,
+    directionLabel: ((startToEnd: Boolean) -> String)? = null,
     content: @Composable () -> Unit,
 ) {
     // Not saved: material3's dismiss effect runs onDismiss whenever the state isn't Settled, so a row
@@ -622,27 +689,45 @@ private fun SwipeableRow(
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
     val actions =
-        listOf(swipe.right, swipe.left).distinct().filter { it != SwipeAction.NONE }.map { action ->
-            CustomAccessibilityAction(resources.getString(swipeA11yLabel(action, message))) {
-                swipe.onSwipe(message, action)
-                true
+        if (onSwipeToward != null) {
+            // The same condition as a swipe's (onDismiss below): with onSwipeToward set, TalkBack
+            // never runs a mail action either (#594 review).
+            listOf(true to right, false to left)
+                .filter { it.second != SwipeAction.NONE }
+                .map { (startToEnd, action) ->
+                    val label = directionLabel?.invoke(startToEnd) ?: resources.getString(a11yLabel(action))
+                    CustomAccessibilityAction(label) {
+                        onSwipeToward(startToEnd)
+                        true
+                    }
+                }
+        } else {
+            listOf(right, left).distinct().filter { it != SwipeAction.NONE }.map { action ->
+                CustomAccessibilityAction(resources.getString(a11yLabel(action))) {
+                    onSwipe(action)
+                    true
+                }
             }
         }
     // SwipeToDismissBox keys its dismiss effect on this callback as well as on the settled value, so a
     // new lambda on every recomposition runs the action again. A read or flag swipe changes the row,
     // the row recomposes while it is still springing back, and the action ran again: the message
     // flipped read, unread, read… and each run restarted the spring from rest, so the row crawled back
-    // over seconds (#368). One callback for the row's lifetime, reading the latest message and handlers.
-    val currentMessage by rememberUpdatedState(message)
-    val currentSwipe by rememberUpdatedState(swipe)
+    // over seconds (#368). One callback for the row's lifetime, reading the latest actions and handler
+    // (which holds the latest message or conversation).
+    val currentRight by rememberUpdatedState(right)
+    val currentLeft by rememberUpdatedState(left)
+    val currentOnSwipe by rememberUpdatedState(onSwipe)
+    val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
             { value ->
-                val handlers = currentSwipe
-                val action = if (value == SwipeToDismissBoxValue.StartToEnd) handlers.right else handlers.left
-                handlers.onSwipe(currentMessage, action)
+                val startToEnd = value == SwipeToDismissBoxValue.StartToEnd
+                val action = if (startToEnd) currentRight else currentLeft
+                val toward = currentOnSwipeToward
+                if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
-                    if (swipeRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                    if (toward == null && swipeRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
                     state.reset()
                 }
             }
@@ -650,8 +735,8 @@ private fun SwipeableRow(
     SwipeToDismissBox(
         state = state,
         modifier = Modifier.semantics { customActions = actions },
-        enableDismissFromStartToEnd = swipe.right != SwipeAction.NONE,
-        enableDismissFromEndToStart = swipe.left != SwipeAction.NONE,
+        enableDismissFromStartToEnd = right != SwipeAction.NONE,
+        enableDismissFromEndToStart = left != SwipeAction.NONE,
         // Only a row at rest takes a swipe. material3 1.5.0 already disables dragging until the state is
         // Settled; this only says so here, in case a later version stops doing it: a swipe caught mid-reset
         // would settle at the same value, run nothing, and leave the row swiped away for good (#368, #369 review).
@@ -660,8 +745,8 @@ private fun SwipeableRow(
         backgroundContent = {
             val action =
                 when (state.dismissDirection) {
-                    SwipeToDismissBoxValue.StartToEnd -> swipe.right
-                    SwipeToDismissBoxValue.EndToStart -> swipe.left
+                    SwipeToDismissBoxValue.StartToEnd -> right
+                    SwipeToDismissBoxValue.EndToStart -> left
                     SwipeToDismissBoxValue.Settled -> SwipeAction.NONE
                 }
             SwipeBackground(action, state.dismissDirection)
@@ -693,9 +778,13 @@ private fun SwipeBackground(
             painter = painterResource(swipeIcon(action)),
             contentDescription = null,
             tint = onContainer,
+            modifier = Modifier.testTag(swipeIconTag(action)),
         )
     }
 }
+
+/** The tag of a swipe background's icon, for tests. */
+internal fun swipeIconTag(action: SwipeAction): String = "swipe-icon-${action.name}"
 
 private fun swipeIcon(action: SwipeAction): Int =
     when (action) {
@@ -704,6 +793,24 @@ private fun swipeIcon(action: SwipeAction): Int =
         SwipeAction.READ_UNREAD -> R.drawable.ic_mc_mail
         SwipeAction.FLAG -> R.drawable.ic_mc_star
         SwipeAction.MOVE, SwipeAction.NONE -> R.drawable.ic_mc_folder
+    }
+
+/**
+ * What TalkBack offers for [action] on a conversation row: read and flag go by the row, as the swipe
+ * does (#552).
+ */
+internal fun threadSwipeA11yLabel(
+    action: SwipeAction,
+    thread: ThreadSummary,
+): Int =
+    when (action) {
+        SwipeAction.ARCHIVE -> R.string.message_archive
+        SwipeAction.DELETE -> R.string.message_delete
+        SwipeAction.READ_UNREAD ->
+            if (thread.unreadCount > 0u) R.string.message_mark_read else R.string.message_mark_unread
+        SwipeAction.FLAG -> if (thread.isFlagged) R.string.message_unflag else R.string.message_flag
+        SwipeAction.MOVE -> R.string.message_move
+        SwipeAction.NONE -> R.string.swipe_none
     }
 
 /** What TalkBack offers for [action] on [message], e.g. "Mark as unread" for a read one. */

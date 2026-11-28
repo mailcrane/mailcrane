@@ -12,7 +12,7 @@ Date: 2026-11-27
 - **UnifiedPush wake-ups** register with the distributor app the user installed and chose; its push server can then wake the app (#359).
 - **JMAP push** gives the user's own JMAP server a PushSubscription with the push endpoint and the keys to encrypt what it sends there (RFC 8620 §7.2; #374, #387).
 
-Not covered here, because they're already allowed elsewhere: OAuth sign-in and token refresh at the user's own provider (Google, #376), which is the mail provider; remote images, which [AGENTS.md §4.6](../../AGENTS.md#4-privacy-and-hostile-content) allows only when the user asks, without cookies or referrer; and links, which open in the user's browser.
+Not covered here, because they're already allowed elsewhere: OAuth sign-in and token refresh at the user's own provider (Google, #376), which is the mail provider; remote images, which [AGENTS.md §4.6](../../AGENTS.md#4-privacy-and-hostile-content) allows only when the user asks, without cookies or referrer; and links, which open in the user's browser. Not allowed: Safe Browsing lookups from the message WebView, which send URL hash prefixes to Google; it's turned off in the manifest and in `lockDown` (#617).
 
 The maintainer handed this decision to the fleet lead (docs/fleet.md, "Who decides"), who made it on 2026-11-27 (#479).
 

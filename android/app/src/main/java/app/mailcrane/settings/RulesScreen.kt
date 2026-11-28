@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,6 +33,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,6 +49,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -67,6 +73,7 @@ import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -420,6 +427,8 @@ fun RulesScreen(
     accountId: Long,
     onBack: () -> Unit,
     startWith: RuleDraft? = null,
+    /** The account the rules belong to, shown in the top bar (#500): its name, or its address. */
+    accountName: String? = null,
     viewModel: RulesViewModel =
         hiltViewModel<RulesViewModel, RulesViewModel.Factory>(
             key = "rules-$accountId",
@@ -471,6 +480,7 @@ fun RulesScreen(
         onEnabled = viewModel::setEnabled,
         onMove = viewModel::move,
         onUseServerRules = viewModel::useServerRules,
+        accountName = accountName,
     )
 }
 
@@ -485,6 +495,7 @@ internal fun RulesList(
     onEnabled: (Long, Boolean) -> Unit,
     onMove: (Long, Int) -> Unit,
     onUseServerRules: () -> Unit = {},
+    accountName: String? = null,
 ) {
     var confirmSwitch by rememberSaveable { mutableStateOf(false) }
     val notice = state.notice
@@ -508,7 +519,22 @@ internal fun RulesList(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.rules_title)) },
+                title = {
+                    // Which account's rules these are (#500): "this account only" rules are saved to it.
+                    Column {
+                        Text(stringResource(R.string.rules_title))
+                        accountName?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("rules-account"),
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -574,13 +600,25 @@ internal fun RulesList(
                             TextButton(onClick = { onMove(rule.id, 1) }, enabled = index < state.rules.lastIndex) {
                                 Text("↓")
                             }
-                            Switch(
-                                checked = rule.rule.enabled,
-                                onCheckedChange = { onEnabled(rule.id, it) },
-                                // A rule with nothing left to do stays off until it's edited (#323).
-                                enabled = rule.rule.enabled || rule.rule.actions.isNotEmpty(),
-                                modifier = Modifier.testTag("rule-switch-${rule.id}"),
-                            )
+                            // A rule with nothing left to do stays off until it's edited (#323).
+                            val canSwitch = rule.rule.enabled || rule.rule.actions.isNotEmpty()
+                            // One toggleable element named after its rule, so TalkBack says which rule it turns
+                            // on or off (#506); the Switch only draws it. The name sits on the focusable node.
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier =
+                                    Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .toggleable(
+                                            value = rule.rule.enabled,
+                                            enabled = canSwitch,
+                                            role = Role.Switch,
+                                            onValueChange = { onEnabled(rule.id, it) },
+                                        ).semantics { contentDescription = rule.rule.name }
+                                        .testTag("rule-switch-${rule.id}"),
+                            ) {
+                                Switch(checked = rule.rule.enabled, onCheckedChange = null, enabled = canSwitch)
+                            }
                         }
                     },
                     modifier = Modifier.clickable { onOpen(rule) }.testTag("rule-${rule.id}"),
@@ -736,7 +774,10 @@ internal fun RuleEditor(
                     }
                 }
             }
-            OutlinedButton(onClick = { onChange(draft.copy(conditions = draft.conditions + ConditionDraft())) }) {
+            OutlinedButton(
+                onClick = { onChange(draft.copy(conditions = draft.conditions + ConditionDraft())) },
+                border = outlinedButtonBorder(),
+            ) {
                 Text(stringResource(R.string.rules_add_condition))
             }
             Text(stringResource(R.string.rules_then), style = MaterialTheme.typography.titleSmall)
@@ -776,7 +817,10 @@ internal fun RuleEditor(
                     }
                 }
             }
-            OutlinedButton(onClick = { onChange(draft.copy(actions = draft.actions + ActionDraft())) }) {
+            OutlinedButton(
+                onClick = { onChange(draft.copy(actions = draft.actions + ActionDraft())) },
+                border = outlinedButtonBorder(),
+            ) {
                 Text(stringResource(R.string.rules_add_action))
             }
             SwitchLine(
