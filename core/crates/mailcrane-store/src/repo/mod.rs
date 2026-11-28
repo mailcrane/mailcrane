@@ -25,7 +25,7 @@ pub use notify::NewMail;
 pub use outbox::{
     NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
 };
-pub use pending_ops::{CancelReport, NewOp, OpId, OpKind, OpMessage, PendingOp};
+pub use pending_ops::{CancelReport, DroppedOp, NewOp, OpId, OpKind, OpMessage, PendingOp};
 pub use push::PushSubscriptionRow;
 pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId};
 pub use search::SearchFilter;
@@ -34,7 +34,9 @@ pub use settings::{
     is_valid_authserv_id, SignatureSetting, ACCOUNT_COLOR_COUNT, MAX_AUTHSERV_ID_LEN,
     MAX_SIGNATURE_BYTES,
 };
-pub use snooze::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeState, Snoozing};
+pub use snooze::{
+    KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing,
+};
 pub use threads::{ThreadSummary, UnthreadedMessage};
 
 use crate::error::StoreError;

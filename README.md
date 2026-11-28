@@ -14,21 +14,48 @@
   Fast, private, and built in the open by people and AI agents working together.
 </p>
 
----
+<p align="center">
+  <a href="https://mailcrane.app">Website</a> ·
+  <a href="https://mailcrane.app/download/">Download a test build</a> ·
+  <a href="ROADMAP.md">Roadmap</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a> ·
+  <a href="docs/privacy.md">Privacy</a>
+</p>
 
+> [!WARNING]
 > **Status: pre-alpha.** Not ready for everyday use yet. The foundations (**M0**), reading mail (**M1**) and sending mail (**M2**) are built, along with JMAP accounts and most of the everyday features (**M4**), including push wake-ups through UnifiedPush. Sign in with Google is built and waiting for Google to verify the app; Sign in with Microsoft and OpenPGP are still to come. Much of the Android UI has not yet been tested on a real device. Nightly test builds are on the [Download page](https://mailcrane.app/download/). This is a good time to join and help shape it.
 
 ## What Mailcrane will be
 
-- **Works with any email provider.** IMAP and SMTP for everyone, JMAP where providers support it, and OAuth sign-in for Gmail, Outlook and Microsoft 365.
-- **Private by default.** No tracking, analytics or ads, and no servers of ours reading your mail. Remote images and tracking pixels are blocked until you allow them.
-- **Fast and works offline.** Mail is cached on the device, search works without a connection, and messages written offline wait in the outbox.
-- **Lots of features.** A unified inbox, conversation threads, full-text search, swipe actions, snooze, scheduled send, multiple accounts, and OpenPGP encryption.
-- **Native Android app.** Material 3 Expressive on top of one engine written in Rust.
+| | |
+|---|---|
+| **Works with any email provider** | IMAP and SMTP for everyone, JMAP where providers support it, and OAuth sign-in for Gmail, Outlook and Microsoft 365. |
+| **Private by default** | No tracking, analytics or ads, and no servers of ours reading your mail. Remote images and tracking pixels are blocked until you allow them. |
+| **Fast, and works offline** | Mail is cached on the device, search works without a connection, and messages written offline wait in the outbox. |
+| **Lots of features** | A unified inbox, conversation threads, full-text search, swipe actions, snooze, scheduled send, multiple accounts, and OpenPGP encryption. |
+| **A native Android app** | Material 3 Expressive on top of one engine written in Rust. |
 
-**iPhone: not before 1.0.** There's no iOS app planned before Mailcrane 1.0 ([decision 0005](docs/decisions/0005-no-ios-before-1-0.md)). The Rust engine stays platform-neutral, so one can follow later.
+> [!NOTE]
+> **iPhone: not before 1.0.** There's no iOS app planned before Mailcrane 1.0 ([decision 0005](docs/decisions/0005-no-ios-before-1-0.md)). The Rust engine stays platform-neutral, so one can follow later.
+
+## Try it
+
+Mailcrane is pre-alpha: expect rough edges, and don't rely on it for mail you can't lose.
+
+| Build | Where to get it | Good to know |
+|---|---|---|
+| **Nightly test build** | The [Download page](https://mailcrane.app/download/) links the newest one, built from `main` every night ([docs/releasing.md](docs/releasing.md#nightly-test-builds)). | Signed with a development key, so it updates earlier test builds but not a store or release version. |
+| **Debug build** | Every CI run except a docs-only one uploads `android-debug-apk` (see [CONTRIBUTING.md](CONTRIBUTING.md#ci)). | It's `app.mailcrane.debug`, so it installs alongside the release app (#406). Its Settings has **Load test mail**, which adds made-up messages that never touch a server. **Never add a real account to it:** its signing key is public ([ADR 0011](docs/decisions/0011-shared-debug-signing-key.md)), so anyone can publish an update for it that can read whatever it holds. |
+
+**What's built:** IMAP and SMTP accounts with automatic setup, JMAP accounts, reading, sending, search, rules and notifications.<br>
+**Not yet:** Sign in with Google for everyone (waiting for Google), Sign in with Microsoft, and OpenPGP.
+
+> [!IMPORTANT]
+> **Reporting a bug:** never include real addresses, message content or passwords. For screenshots, use Load test mail in a debug build.
 
 ## Project status
+
+🟢 done · 🟡 in progress
 
 | Area | State |
 |---|---|
@@ -38,21 +65,35 @@
 | Rust core: sending mail (SMTP) | 🟢 SMTP over implicit TLS or STARTTLS; reply and forward, attachments, drafts, offline outbox, save to Sent |
 | JMAP | 🟢 Connected: sync, actions, sending and folders for JMAP accounts (#266, #272), and push through the account's own server (#387). Not yet tested with a real provider |
 | OAuth sign-in (Gmail, Microsoft) | 🟡 Sign in with Google built (#376), waiting for Google's app verification (#44). Microsoft not started (#45) |
-| Android app (Kotlin + Jetpack Compose) | 🟡 Message list and view, folders, compose, multiple accounts, threads, search, swipe actions, snooze, scheduled and undo send, rules, widget, tablet layouts, app lock, new-mail notifications (periodic or always-on). push wake-ups through UnifiedPush (#359). Much of it not yet tested on a real device |
+| Android app (Kotlin + Jetpack Compose) | 🟡 Message list and view, folders, compose, multiple accounts, threads, search, swipe actions, snooze, scheduled and undo send, rules, widget, tablet layouts, app lock, new-mail notifications (periodic or always-on), push wake-ups through UnifiedPush (#359). Much of it not yet tested on a real device |
 | Privacy features | 🟡 Remote content and tracking pixels blocked, tracking parameters stripped from links, one-tap unsubscribe. OpenPGP and S/MIME to come (M5) |
 | Website and user docs | 🟢 [mailcrane.app](https://mailcrane.app) (M6-07) |
-| Brand and design | 🟢 v1 done (see below) |
+| Brand and design | 🟢 v1 done (see [Brand and design](#brand-and-design)) |
 
 The plan is in [ROADMAP.md](ROADMAP.md). The live to-do list is the [issues](../../issues).
 
-## Try it
+## Get involved
 
-Mailcrane is pre-alpha: expect rough edges, and don't rely on it for mail you can't lose.
+You don't need to be an expert, and AI tools are welcome. Three steps:
 
-- **Nightly test build:** the [Download page](https://mailcrane.app/download/) links the newest one, built from `main` every night ([docs/releasing.md](docs/releasing.md#nightly-test-builds)). It's signed with a development key, so it updates earlier test builds but not a store or release version.
-- **Debug build:** every CI run except a docs-only one uploads `android-debug-apk` (see [CONTRIBUTING.md](CONTRIBUTING.md#ci)). It's `app.mailcrane.debug`, so it installs alongside the release app (#406). Its Settings has **Load test mail**, which adds made-up messages that never touch a server.
-- **What's built:** IMAP and SMTP accounts with automatic setup, JMAP accounts, reading, sending, search, rules and notifications. **Not yet:** Sign in with Google for everyone (waiting for Google), Sign in with Microsoft, and OpenPGP.
-- **Reporting a bug:** never include real addresses, message content or passwords. For screenshots, use Load test mail in a debug build.
+1. Find an unassigned issue, such as a [`good first issue`](../../labels/good%20first%20issue) or [`agent-ready`](../../labels/agent-ready).
+2. Comment **`/claim`** on it.
+3. Open a PR that says `Closes #<issue>`.
+
+Fixed a bug already? Just open the report and the PR together.
+
+| If you are… | Start here |
+|---|---|
+| A contributor | **[CONTRIBUTING.md](CONTRIBUTING.md)** |
+| Using an AI coding agent | Point it at **[AGENTS.md](AGENTS.md)** |
+| A translator | Mailcrane will be translated on Weblate, but the Weblate project isn't open yet. See [docs/translations.md](docs/translations.md). |
+| Reporting a security problem | Please don't use public issues. See [SECURITY.md](SECURITY.md). |
+
+We'd especially like Rust developers (sync and storage), Android developers, people who can test with lots of email providers, designers, translators and accessibility testers.
+
+## Privacy
+
+Mailcrane collects nothing and has no servers of its own: your mail goes only to the mail servers you add. The details, including every other connection the app can make, are in the [privacy policy](docs/privacy.md) (a draft until the first release).
 
 ## How it works
 
@@ -79,17 +120,39 @@ Mail logic is written in Rust; the app has a native UI on top. Details and reaso
 | `docs/` | Architecture, decisions and changelog fragments |
 | `tests/fixtures/` | Made-up test emails. Never real mail. |
 
+## Building
+
+**You need:** Rust via `rustup` (`rust-toolchain.toml` picks the version). For the app, JDK 17+, the Android SDK and NDK, the Android Rust targets and `cargo-ndk` (details in [android/README.md](android/README.md)). No Docker or test accounts needed: tests use built-in fake mail servers.
+
+```bash
+git clone https://github.com/mailcrane/mailcrane.git
+cd mailcrane
+
+cargo xtask ci          # every check CI runs, in one command
+cd android && ./gradlew assembleDebug                    # Android
+```
+
 ## Brand and design
 
-<p>
-  <img src="design/illustrations/empty-inbox.svg" width="150" alt="Empty inbox">
-  <img src="design/illustrations/no-results.svg" width="150" alt="No results">
-  <img src="design/illustrations/welcome.svg" width="150" alt="Welcome">
-</p>
+<table>
+  <tr>
+    <td align="center"><img src="design/illustrations/empty-inbox.svg" width="150" alt="Empty inbox"></td>
+    <td align="center"><img src="design/illustrations/no-results.svg" width="150" alt="No results"></td>
+    <td align="center"><img src="design/illustrations/welcome.svg" width="150" alt="Welcome"></td>
+  </tr>
+  <tr>
+    <td align="center">Empty inbox</td>
+    <td align="center">No results</td>
+    <td align="center">Welcome</td>
+  </tr>
+</table>
 
 **The mark** is a geometric origami crane in flat folds: one shape for both the bird and folded mail. On the app icon it's white on Crane blue.
 
 **Style:** flat UI with a single blue accent, and 24 px line icons with a 1.75 stroke and round caps. **Typeface:** [DM Sans](https://fonts.google.com/specimen/DM+Sans) (Open Font License); the wordmark is DM Sans Bold converted to outlines.
+
+<details>
+<summary><b>Colour tokens</b></summary>
 
 | Token | Light | Dark |
 |---|---|---|
@@ -103,9 +166,14 @@ Mail logic is written in Rust; the app has a native UI on top. Details and reaso
 | outline | `#D5DBEA` | `#2A3350` |
 | error / success | `#C62828` / `#157A4C` | `#F28B82` / `#3DBE83` |
 
+</details>
+
 The colours live in [`design/colors.json`](design/colors.json), and apps read them from there. Never hard-code a colour.
 
-**What's in [`design/`](design/)** (all generated by `design/build.py`):
+<details>
+<summary><b>What's in <code>design/</code></b> (all generated by <code>design/build.py</code>)</summary>
+
+The folder: [`design/`](design/).
 
 | Asset | Path |
 |---|---|
@@ -116,41 +184,9 @@ The colours live in [`design/colors.json`](design/colors.json), and apps read th
 | 25 UI icons (SVG and Android VectorDrawable) | `design/ui-icons/` |
 | Empty-state illustrations | `design/illustrations/` |
 
+</details>
+
 See [design/README.md](design/README.md) for where each file goes and how to rebuild them.
-
-## Building
-
-**You need:** Rust via `rustup` (`rust-toolchain.toml` picks the version). For the app, JDK 17+, the Android SDK and NDK, the Android Rust targets and `cargo-ndk` (details in [android/README.md](android/README.md)). No Docker or test accounts needed: tests use built-in fake mail servers.
-
-```bash
-git clone https://github.com/level-98/mailcrane.git
-cd mailcrane
-
-cargo xtask ci          # every check CI runs, in one command
-cd android && ./gradlew assembleDebug                    # Android
-```
-
-## Want to help?
-
-You don't need to be an expert, and AI tools are welcome. Three steps:
-
-1. Find an unassigned issue, such as a [`good first issue`](../../labels/good%20first%20issue) or [`agent-ready`](../../labels/agent-ready).
-2. Comment **`/claim`** on it.
-3. Open a PR that says `Closes #<issue>`.
-
-Fixed a bug already? Just open the report and the PR together. More in **[CONTRIBUTING.md](CONTRIBUTING.md)**. Using an AI coding agent? Point it at **[AGENTS.md](AGENTS.md)**.
-
-We'd especially like Rust developers (sync and storage), Android developers, people who can test with lots of email providers, designers, translators and accessibility testers.
-
-Translators: Mailcrane will be translated on Weblate, but the Weblate project isn't open yet. See [docs/translations.md](docs/translations.md).
-
-## Privacy
-
-Mailcrane collects nothing and has no servers of its own: your mail goes only to the mail servers you add. The details, including every other connection the app can make, are in the [privacy policy](docs/privacy.md) (a draft until the first release).
-
-## Security
-
-Please don't report security problems in public issues. See [SECURITY.md](SECURITY.md).
 
 ## Licence
 

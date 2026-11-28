@@ -26,7 +26,8 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce` faults that have fired.
+    /// The `DropAfterCommandOnce` and `MalformedReplyOnce` faults that have
+    /// fired.
     fired: std::sync::Mutex<Vec<String>>,
 }
 use tokio::task::JoinHandle;
@@ -548,6 +549,27 @@ async fn handle_imap_command(
             if in_folder && line.contains(&text.to_ascii_uppercase()) {
                 stream
                     .write_all(format!("{tag} NO refused by the test\r\n").as_bytes())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                stream.flush().await.map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        }
+    }
+    for fault in faults {
+        if let Fault::MalformedReplyOnce(text) = fault {
+            let key = format!("malformed:{text}");
+            let first = line.contains(&text.to_ascii_uppercase())
+                && match shared.fired.lock() {
+                    Ok(mut fired) if !fired.contains(&key) => {
+                        fired.push(key);
+                        true
+                    }
+                    _ => false,
+                };
+            if first {
+                stream
+                    .write_all(b"\xFF\xFEgarbage\r\n")
                     .await
                     .map_err(|error| error.to_string())?;
                 stream.flush().await.map_err(|error| error.to_string())?;
@@ -1745,12 +1767,46 @@ async fn handle_uid_command(
             }
             let max = max_uid(mailbox, folder).await;
             let pick = |uid| in_uid_set(set, uid, max);
+            // COPYUID (RFC 4315 §3), with UIDPLUS: the copies get the
+            // target's next UIDs, in order. For MOVE it comes in an untagged
+            // OK before the tagged one (RFC 6851 §4.3).
+            let picked: Vec<u32> = mailbox
+                .messages(folder)
+                .await
+                .iter()
+                .map(|m| m.uid)
+                .filter(|uid| pick(*uid))
+                .collect();
+            let first = mailbox.uidnext(to).await;
+            let copyuid = (!quirks.contains(&Quirk::NoUidplus) && !picked.is_empty()).then(|| {
+                let last = first
+                    .saturating_add(u32::try_from(picked.len()).unwrap_or(1))
+                    .saturating_sub(1);
+                let targets = if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}:{last}")
+                };
+                let sources = picked
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("[COPYUID {} {sources} {targets}] ", mailbox.uidvalidity())
+            });
             if subcommand == "MOVE" {
                 mailbox.move_messages(folder, pick, to).await;
+                match copyuid {
+                    Some(code) => format!("* OK {code}moved\r\n{tag} OK UID MOVE completed\r\n"),
+                    None => format!("{tag} OK UID MOVE completed\r\n"),
+                }
             } else {
                 mailbox.copy(folder, pick, to).await;
+                format!(
+                    "{tag} OK {}UID COPY completed\r\n",
+                    copyuid.unwrap_or_default()
+                )
             }
-            format!("{tag} OK UID {subcommand} completed\r\n")
         }
         "EXPUNGE" => {
             if quirks.contains(&Quirk::NoUidplus) {

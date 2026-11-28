@@ -6,10 +6,13 @@
 //! again fetches only what is missing.
 
 use super::convert::header_row;
+use super::incremental::Strategy;
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
 use mailcrane_imap::{ImapError, SelectInfo, Session};
 use mailcrane_mime::Disposition;
-use mailcrane_store::{BodyState, MessageId, NewAttachment, Store, StoreError};
+use mailcrane_store::{
+    BodyState, FetchedBody, MessageId, NewAttachment, RowIdentity, Store, StoreError,
+};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -218,11 +221,15 @@ impl<'a> FolderSyncer<'a> {
         }
     }
 
-    /// Syncs a folder: records `UIDVALIDITY` and `UIDNEXT`, then fetches
-    /// headers for the newest `initial_count` messages that are not stored
-    /// yet, newest batch first. If `UIDVALIDITY` changed, the folder's
-    /// cached messages are deleted first (RFC 9051 §2.3.1.1). Returns how
-    /// many messages were stored. On failure a `SyncError` event is sent.
+    /// Syncs a folder, as a pull-to-refresh does: brings it up to date with
+    /// the server (new messages stored, messages moved or deleted elsewhere
+    /// deleted, flags changed elsewhere applied, through
+    /// [`Self::sync_changes`]), then fetches headers for any of the newest
+    /// `initial_count` messages still missing, newest batch first. The first
+    /// sync of a folder records `UIDVALIDITY` and `UIDNEXT`; if
+    /// `UIDVALIDITY` changed, the folder's cached messages are deleted first
+    /// (RFC 9051 §2.3.1.1). Returns how many new messages were stored. On
+    /// failure a `SyncError` event is sent.
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let result = self.sync_folder_inner(folder).await;
         self.report(result)
@@ -285,13 +292,17 @@ impl<'a> FolderSyncer<'a> {
                     "UIDVALIDITY changed, clearing the folder"
                 );
             }
-            self.store.reset_folder(
-                folder,
-                i64::from(info.uidvalidity),
-                i64::from(info.uidnext),
-            )?;
-            self.listener
-                .on_event(CoreEvent::FolderChanged { folder_id: folder });
+            let dropped = self
+                .store
+                .reset_folder_reporting(
+                    folder,
+                    i64::from(info.uidvalidity),
+                    i64::from(info.uidnext),
+                )?
+                .unwrap_or_default();
+            // With no stored UIDVALIDITY (first sync) no action can be queued
+            // for the folder: actions need its messages, which need a sync.
+            crate::actions::report_folder_reset(self.listener, self.account, folder, dropped);
         }
         Ok(changed)
     }
@@ -306,12 +317,31 @@ impl<'a> FolderSyncer<'a> {
         Ok(row.details.selectable)
     }
 
+    /// A refresh brings the folder fully up to date: new messages, and also
+    /// messages moved or deleted elsewhere and flags changed elsewhere
+    /// (#612), through [`Self::sync_changes`]'s best strategy. Before #612 it
+    /// only fetched new messages, so a pull-to-refresh never noticed a move,
+    /// and the list stayed wrong until the app restarted. A folder with
+    /// nothing stored, or renumbered, still gets a first sync there; a
+    /// `\Noselect` folder still does nothing.
+    ///
+    /// The incremental strategies only look above and within what is
+    /// stored, so the refresh then also fills in any of the newest
+    /// [`SyncConfig::initial_count`] that are missing, with one windowed
+    /// `UID SEARCH` (#282), as every refresh did before #612: a first sync
+    /// cut short, a window shrunk by deletions, or a message whose headers
+    /// couldn't be read last time.
     async fn sync_folder_inner(&mut self, folder: FolderId) -> Result<usize, SyncError> {
-        if !self.selectable(folder)? {
-            return Ok(0);
+        let report = self.sync_changes_inner(folder).await?;
+        if matches!(report.strategy, Strategy::NotSelectable | Strategy::Initial) {
+            // Nothing to do, or the first sync just filled the newest.
+            return Ok(report.new);
         }
-        let (_, info, _) = self.select(folder).await?;
-        self.fill_newest(folder, &info).await
+        let Some(info) = self.session.selected_info() else {
+            return Ok(report.new);
+        };
+        let filled = self.fill_newest(folder, &info).await?;
+        Ok(report.new.saturating_add(filled))
     }
 
     /// With the folder selected: fetches the newest `initial_count`
@@ -453,7 +483,12 @@ impl<'a> FolderSyncer<'a> {
             .uid_fetch_body(header.details.uid)
             .await?
             .ok_or(SyncError::MessageGone)?;
-        save_opened_body(self.store, message, None, &raw)?;
+        let identity = RowIdentity::Imap {
+            folder,
+            uidvalidity: i64::from(info.uidvalidity),
+            uid: header.details.uid,
+        };
+        save_opened_body(self.store, message, identity, &raw)?;
         self.listener
             .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         Ok(())
@@ -468,34 +503,26 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The JMAP email an opened body belongs to (#488): the save applies only
-/// while the row is still that email of that account, since row ids are
-/// reused. (IMAP opens don't carry one yet: #503.)
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct JmapEmail<'a> {
-    pub(crate) account: AccountId,
-    pub(crate) email_id: &'a str,
-}
-
 /// [`save_body`] for a message the user opened (#294, #472, #473). The body
 /// is parsed first; only its writes run under the store's urgent mark, made
 /// on this thread, so other writers give it the next turn for SQLite's write
 /// lock, but not while the opener waits for a connection, downloads or
 /// parses (#473, #488 review). It writes only the body and its parts, never
 /// the flags, folder or state columns a sync owns, so it can run beside a
-/// sync. A message the sync removed meanwhile, or (with `jmap`) a row that
-/// is another email now, is dropped quietly: nothing is written (#472, #488).
+/// sync. A message the sync removed meanwhile, or a row that holds another
+/// message than `identity` now (row ids are reused), is dropped quietly:
+/// nothing is written (#472, #488, #503).
 pub(crate) fn save_opened_body(
     store: &Store,
     message: MessageId,
-    jmap: Option<JmapEmail<'_>>,
+    identity: RowIdentity<'_>,
     raw: &[u8],
 ) -> Result<(), SyncError> {
     let parsed = parse_body(message, raw);
     let saved = store.urgent(|| {
         #[cfg(test)]
         OPENED_SAVES.with(|s| s.borrow_mut().push(store.urgent_here()));
-        store_body_parts(store, message, jmap, raw, &parsed)
+        store_body_parts(store, message, Some(identity), raw, &parsed)
     });
     match saved {
         Err(SyncError::UnknownMessage) => {
@@ -548,13 +575,14 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
     }
 }
 
-/// Writes a parsed body: the raw bytes, snippet and parts in one
-/// transaction, then the search text. `UnknownMessage` if the row is gone
-/// (or, with `jmap`, another email now).
+/// Writes a parsed body: the raw bytes, snippet, parts and search text.
+/// `UnknownMessage` if the row is gone or (with `identity`) holds another
+/// message now (#503). Only local fixtures, which no sync can touch, pass
+/// no identity.
 fn store_body_parts(
     store: &Store,
     message: MessageId,
-    jmap: Option<JmapEmail<'_>>,
+    identity: Option<RowIdentity<'_>>,
     raw: &[u8],
     parsed: &ParsedBody,
 ) -> Result<(), SyncError> {
@@ -563,36 +591,49 @@ fn store_body_parts(
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .unwrap_or(0);
-    let stored = match jmap {
-        None => store.store_parsed_body(
+    let stored = match identity {
+        None => {
+            store.store_parsed_body(
+                message,
+                raw,
+                fetched_at,
+                &parsed.snippet,
+                &parsed.attachments,
+            )? && store.index_body_text(message, &parsed.body_text)?
+        }
+        // One transaction, so the search text can't land on another
+        // message either.
+        Some(identity) => store.store_parsed_body_for(
             message,
-            raw,
-            fetched_at,
-            &parsed.snippet,
-            &parsed.attachments,
-        )?,
-        Some(email) => store.store_parsed_body_for_jmap_email(
-            message,
-            (email.account, email.email_id),
-            raw,
-            fetched_at,
-            &parsed.snippet,
-            &parsed.attachments,
+            identity,
+            &FetchedBody {
+                raw,
+                fetched_at,
+                snippet: &parsed.snippet,
+                attachments: &parsed.attachments,
+                body_text: &parsed.body_text,
+            },
         )?,
     };
     if !stored {
         return Err(SyncError::UnknownMessage);
     }
-    store.index_body_text(message, &parsed.body_text)?;
     Ok(())
 }
 
 /// Stores a downloaded message: the raw bytes, its snippet and attachment
 /// list, and its text for search. A message that can't be parsed is still
-/// kept, so it can be opened as source. Shared by IMAP and JMAP.
-pub(crate) fn save_body(store: &Store, message: MessageId, raw: &[u8]) -> Result<(), SyncError> {
+/// kept, so it can be opened as source. Shared by IMAP and JMAP. With
+/// `identity`, only while the row still holds that message (#503);
+/// `UnknownMessage` otherwise. Downloads always pass one.
+pub(crate) fn save_body(
+    store: &Store,
+    message: MessageId,
+    identity: Option<RowIdentity<'_>>,
+    raw: &[u8],
+) -> Result<(), SyncError> {
     let parsed = parse_body(message, raw);
-    store_body_parts(store, message, None, raw, &parsed)
+    store_body_parts(store, message, identity, raw, &parsed)
 }
 
 #[cfg(test)]

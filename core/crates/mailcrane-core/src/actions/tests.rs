@@ -403,9 +403,11 @@ async fn without_move_or_uidplus_it_never_sends_a_bare_expunge() {
     assert!(!received.iter().any(|c| c == "EXPUNGE"), "{received:?}");
     assert!(!received.iter().any(|c| c == "UID EXPUNGE"));
     // The original stays flagged \Deleted on the server, hidden locally.
+    // So does the other client's message: it survives on the server, and
+    // like any \Deleted message it isn't listed (#519).
     assert_eq!(server_flags(&imap, "INBOX", 1).await, ["\\Deleted"]);
     assert!(server_uids(&imap, "INBOX").await.contains(&3));
-    assert_eq!(s.visible_uids(s.inbox), [2, 3]);
+    assert_eq!(s.visible_uids(s.inbox), [2]);
     assert_eq!(s.store.list_uids(s.inbox).expect("uids"), [1, 2, 3]);
 }
 
@@ -690,4 +692,120 @@ async fn a_rule_moving_into_a_virtual_folder_cant_be_saved() {
     };
     assert!(!crate::rules::targets_take_moves(&s.store, &rule(starred)).expect("check"));
     assert!(crate::rules::targets_take_moves(&s.store, &rule(s.inbox)).expect("check"));
+}
+
+#[tokio::test]
+async fn a_renumbered_folder_drops_its_queued_actions_and_says_so() {
+    // #517: the server reset the inbox's UIDVALIDITY, so UIDs 1-3 are other
+    // messages now. Changes queued against the old UIDs must not touch them.
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    apply_action(&s.store, &[s.message(1)], Action::Archive, NOW, &events).expect("archive");
+    apply_action(&s.store, &[s.message(2)], Action::Delete, NOW, &events).expect("delete");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 2);
+    imap.mailbox().set_uidvalidity(2);
+    imap.mailbox()
+        .replace_folder("INBOX", (1..=3).map(|n| raw(n + 100)).collect())
+        .await;
+
+    // Replay first, as a sync does: the renumbered folder applies nothing;
+    // replay resets it and drops the actions, saying why.
+    let report = replay_now(&imap, &s, &events, NOW + 1).await;
+    assert_eq!((report.done, report.failed), (0, 2));
+    // The folder's sync then refills it from the server.
+    let mut session = connect(&imap).await;
+    FolderSyncer::new(
+        &s.store,
+        &mut session,
+        &events,
+        s.account,
+        SyncConfig::default(),
+    )
+    .sync_folder(s.inbox)
+    .await
+    .expect("sync");
+    session.logout().await;
+
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(
+        imap.mailbox().messages("Archive").await.is_empty(),
+        "nothing archived"
+    );
+    assert!(
+        imap.mailbox().messages("Trash").await.is_empty(),
+        "nothing deleted"
+    );
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 3);
+    let dropped: Vec<ActionKind> = events
+        .all()
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::ActionFailed {
+                action,
+                reason: SyncErrorKind::FolderReset,
+                ..
+            } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dropped,
+        [ActionKind::Move, ActionKind::Move],
+        "archive and delete (to Trash)"
+    );
+}
+
+#[tokio::test]
+async fn a_renumbered_folder_does_not_hold_up_other_folders_actions() {
+    // #517 review: an action in a renumbered folder must not stall the
+    // account's queue until that folder happens to be synced.
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    imap.mailbox().replace_folder("Work", vec![raw(50)]).await;
+    // The server renumbers its folders; Work is synced after that, the
+    // inbox not yet.
+    imap.mailbox().set_uidvalidity(2);
+    let work = s.folder("Work");
+    let mut session = connect(&imap).await;
+    FolderSyncer::new(
+        &s.store,
+        &mut session,
+        &events,
+        s.account,
+        SyncConfig::default(),
+    )
+    .sync_folder(work)
+    .await
+    .expect("sync");
+    session.logout().await;
+    let work_message = s
+        .store
+        .list_messages(work, 10, 0)
+        .expect("list")
+        .first()
+        .map(|m| m.id)
+        .expect("synced");
+
+    // Queued first: an archive in the stale inbox; then a flag in Work.
+    act(&s, 1, Action::Archive, &events);
+    apply_action(&s.store, &[work_message], Action::Flag, NOW, &events).expect("flag");
+
+    let report = replay_now(&imap, &s, &events, NOW + 1).await;
+    assert_eq!((report.done, report.failed, report.remaining), (1, 1, 0));
+    assert_eq!(server_flags(&imap, "Work", 1).await, ["\\Flagged"]);
+    assert!(
+        imap.mailbox().messages("Archive").await.is_empty(),
+        "nothing archived"
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(events.all().iter().any(|e| matches!(
+        e,
+        CoreEvent::ActionFailed {
+            action: ActionKind::Move,
+            reason: SyncErrorKind::FolderReset,
+            ..
+        }
+    )));
 }

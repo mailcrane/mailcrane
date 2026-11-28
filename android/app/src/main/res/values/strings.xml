@@ -359,6 +359,18 @@
     <string name="accounts_cancel">Cancel</string>
     <string name="accounts_remove_title">Remove %1$s?</string>
     <string name="accounts_remove_text">Its mail, drafts and password are deleted from this device. Nothing is deleted on the mail server.</string>
+    <!-- TalkBack's action on an account row in Settings, which opens that account's own settings page (#396). -->
+    <string name="accounts_open_settings">open account settings</string>
+    <!-- The button at the bottom of an account's settings page (#396). -->
+    <string name="accounts_remove_account">Remove account</string>
+    <!-- Settings: heading above the two link switches (#394). -->
+    <string name="settings_links_header">Links</string>
+    <!-- Settings › Appearance: label above the three theme choices (#394). -->
+    <string name="settings_theme_label">Theme</string>
+    <!-- Settings: heading above the Rules row, so it doesn't read as a security setting (#394). -->
+    <string name="settings_rules_header">Rules</string>
+    <!-- Settings: heading above the About row at the bottom, so it isn't read as part of Advanced (#394). -->
+    <string name="settings_about_header">About</string>
 
     <!-- Attachments (M2-04) -->
     <string name="compose_attach">Attach files</string>
@@ -495,11 +507,18 @@
     <string name="snooze_no_message_id">This message can’t be snoozed.</string>
     <string name="snooze_waking">Waking…</string>
     <string name="snooze_waking_try_again">This message is on its way back from snooze. You can snooze it again once it’s back.</string>
+    <string name="action_waking">This message is on its way back from snooze. You can move, archive or delete it once it’s back.</string>
     <string name="snooze_channel_name">Snoozed messages</string>
     <string name="snooze_channel_description">When a snoozed message comes back</string>
     <string name="snooze_woken_title">Back from snooze</string>
     <string name="snooze_woken_no_subject">(no subject)</string>
     <string name="action_undone">The server didn’t accept a change, so it was undone</string>
+    <string name="action_dropped_folder_reset">Some changes made offline couldn’t be applied, because the server reset that folder</string>
+
+    <!-- Account setup, debug builds only (#559): their signing key is public, so they must never hold a real account -->
+    <string name="debug_account_warning_title">This is a debug build</string>
+    <string name="debug_account_warning_text">Don’t add a real email account. Debug builds are signed with a public key, so another app could take over their data. Use a test account, or Load test mail in Settings.</string>
+    <string name="debug_account_warning_ok">I understand</string>
 
     <!-- Reply and forward (M2-03) -->
     <string name="message_reply">Reply</string>

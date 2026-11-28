@@ -67,6 +67,19 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
+    // One shared debug key (ADR 0011, #545), committed, so every debug APK, local
+    // or from CI, has the same signature and installs over the last with
+    // `adb install -r`. It signs the debug build type only: release stays
+    // unsigned (docs/fdroid.md), checked below.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = rootProject.file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         // Debug builds are a separate app, app.mailcrane.debug (#405), so they
         // install beside the release app on a real phone instead of replacing it
@@ -77,6 +90,7 @@ android {
         // the release app. Password sign-in still works.
         debug {
             applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             buildConfigField("boolean", "GOOGLE_SIGN_IN", "true")
@@ -123,6 +137,13 @@ android {
     // Robolectric (Compose UI tests on the JVM) needs the app's resources.
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // One test JVM with a capped heap (#618): without a cap each worker
+        // may take a quarter of the machine's memory, and several seats share
+        // one laptop.
+        unitTests.all {
+            it.maxHeapSize = "1g"
+            it.maxParallelForks = 1
+        }
     }
 
     sourceSets.getByName("main") {
@@ -412,6 +433,18 @@ abstract class CheckOAuthRedirect : DefaultTask() {
             )
         }
         report.get().asFile.writeText("$scheme: routed to $receivers\n")
+    }
+}
+
+// The shared debug key must never sign a release (ADR 0011): the release build
+// type has no signing config, so `assembleRelease` gives an unsigned APK that
+// the release workflow or F-Droid signs. Giving it one fails the build.
+androidComponents {
+    finalizeDsl { android ->
+        check(android.buildTypes.getByName("release").signingConfig == null) {
+            "The release build type must have no signing config: release builds are signed " +
+                "outside Gradle, never with the debug key (ADR 0011, docs/releasing.md)."
+        }
     }
 }
 
@@ -795,6 +828,9 @@ tasks.matching { it.name.startsWith("runKtlint") }.configureEach {
 // ktlint must not look at generated bindings. Compare with "/" on every OS,
 // since Windows paths use backslashes.
 ktlint {
+    // Pinned, and the same in scripts/fleet/prepush.{sh,ps1}, which run the standalone CLI before a
+    // push (#564); `cargo xtask ci` checks they match.
+    version.set("1.5.0")
     filter {
         exclude { it.file.invariantSeparatorsPath.contains("/build/") }
     }

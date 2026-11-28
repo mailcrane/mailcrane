@@ -24,6 +24,12 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <!-- No Safe Browsing in any WebView (#617): its lookups send URL hash
+             prefixes to Google, a connection ADR 0006 and the privacy policy
+             don't allow. lockDown in SafeWebView.kt turns it off too. -->
+        <meta-data
+            android:name="android.webkit.WebView.EnableSafeBrowsing"
+            android:value="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

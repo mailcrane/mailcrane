@@ -1,0 +1,148 @@
+<#
+.SYNOPSIS
+The lead's merge step (#628): checks every condition in docs/fleet.md
+"Merging" for one fleet PR, and only then queues it.
+
+.DESCRIPTION
+Read-only except the final `gh pr merge`. In order, it refuses when:
+
+1. the PR isn't open, its base isn't `main` (rule 42), it lacks the `fleet`
+   label, or someone other than the maintainer opened it (the fleet acts as
+   the maintainer; a contributor's PR is never the fleet's to merge);
+2. it is a draft, `ci-ok` hasn't passed on its head, it has a merge
+   conflict, or a review thread is unresolved;
+3. its diff touches `android/` without `qa-verified` or `qa-light`
+   (rule 53);
+4. the head isn't -ReviewedHead (the commit review cleared), which is
+   required.
+
+It prints the diff's file list first (rule 36). If everything holds it runs
+`gh pr merge <n> --auto --match-head-commit <head>` (no --squash: the merge
+queue sets the method), then prints the queue state GitHub reports, never a
+fixed line (rule 46).
+
+Exit codes: 0 queued (or merged), 2 refused (the reason is printed), 1 an
+error (gh failed, or the PR doesn't exist).
+
+The `gh` it runs can be swapped for a fake through $env:MERGE_PS1_GH (a
+script path), which is how merge.test.ps1 checks each refusal.
+
+.EXAMPLE
+scripts/fleet/merge.ps1 -Pr 613 -ReviewedHead b46823c
+#>
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Mandatory)] [int] $Pr,
+    # The head commit review cleared (a full SHA or its start). Required: without it nothing would
+    # stop a merge of a commit review never saw.
+    [Parameter(Mandatory)] [string] $ReviewedHead,
+    [string] $Repo = 'mailcrane/mailcrane',
+    # Check everything, print what it would do, and don't queue.
+    [switch] $DryRun
+)
+
+# Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a
+# terminating error. Exit codes are checked instead.
+
+$gh = if ($env:MERGE_PS1_GH) { $env:MERGE_PS1_GH } else { 'gh' }
+
+function Exit-Refused([string] $Why) {
+    Write-Output "merge: #$Pr refused: $Why"
+    exit 2
+}
+
+function Exit-Error([string] $Why) {
+    Write-Output "merge: error: $Why"
+    exit 1
+}
+
+# gh, with its output as text; $null when it failed.
+function Invoke-Gh([string[]] $Arguments) {
+    $out = & $gh @Arguments 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($out -join "`n")
+}
+
+$owner, $name = $Repo.Split('/', 2)
+
+$json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
+    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable')
+if (-not $json) { Exit-Error "can't read #$Pr (gh pr view failed)." }
+$info = $json | ConvertFrom-Json
+$head = $info.headRefOid
+$labels = @($info.labels | ForEach-Object { $_.name })
+$files = @($info.files | ForEach-Object { $_.path })
+
+Write-Output "merge: #$Pr at $($head.Substring(0, [Math]::Min(12, $head.Length))), $($files.Count) file(s):"
+foreach ($f in $files) { Write-Output "  $f" }
+
+# 1. Whose PR, and into what.
+if ($info.state -ne 'OPEN') { Exit-Refused "it is $($info.state.ToLowerInvariant()), not open." }
+if ($info.baseRefName -ne 'main') {
+    Exit-Refused "its base is '$($info.baseRefName)', not main. Merge the parent first, then retarget it (rule 42)."
+}
+if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fleet merges only its own PRs.' }
+$me = Invoke-Gh @('api', 'user', '--jq', '.login')
+if (-not $me) { Exit-Error "can't tell who gh is signed in as." }
+if ($info.author.login -ne $me.Trim()) {
+    Exit-Refused "it was opened by $($info.author.login), not by the fleet's account ($($me.Trim()))."
+}
+
+# 2. Ready, green, mergeable, every thread resolved.
+if ($info.isDraft) { Exit-Refused 'it is a draft.' }
+# Every ci-ok run on the head must have passed (a head can have several, such as a label run).
+$ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq 'ci-ok' })
+$bad = @($ciOk | Where-Object { "$($_.conclusion)" -ne 'SUCCESS' })
+if ($ciOk.Count -eq 0) { Exit-Refused 'ci-ok on the head is missing, not success.' }
+if ($bad.Count -gt 0) {
+    $ciState = "$($bad[0].conclusion)"
+    if (-not $ciState) { $ciState = 'running' }
+    Exit-Refused "ci-ok on the head is $($ciState.ToLowerInvariant()), not success."
+}
+if ($info.mergeable -eq 'CONFLICTING') { Exit-Refused 'it has a merge conflict.' }
+$threadQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { reviewThreads(first: 100) { nodes { isResolved } } } } }'
+$threads = Invoke-Gh @('api', 'graphql', '-f', "query=$threadQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
+    '--jq', '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)] | length')
+if ($null -eq $threads) { Exit-Error "can't read #$Pr's review threads." }
+if ([int]$threads -gt 0) { Exit-Refused "$threads review thread(s) are unresolved." }
+
+# 3. android/ needs QA (rule 53), checked against the files, not the title.
+$android = @($files | Where-Object { $_ -like 'android/*' })
+if ($android.Count -gt 0) {
+    $qa = @($labels | Where-Object { $_ -in 'qa-verified', 'qa-light' })
+    if ($qa.Count -eq 0) {
+        Exit-Refused "it changes $($android.Count) file(s) under android/ and has neither qa-verified nor qa-light."
+    }
+    Write-Output "merge: android/ changed; QA: $($qa -join ', ')."
+}
+
+# 4. The head review cleared.
+if (-not $head.StartsWith($ReviewedHead, [StringComparison]::OrdinalIgnoreCase)) {
+    Exit-Refused "the head moved: review cleared $ReviewedHead, the head is now $head."
+}
+
+if ($DryRun) {
+    Write-Output "merge: #$Pr passes every check (dry run: not queued)."
+    exit 0
+}
+
+# Queue it on exactly this head.
+$merged = Invoke-Gh @('pr', 'merge', "$Pr", '--repo', $Repo, '--auto', '--match-head-commit', $head)
+if ($null -eq $merged) { Exit-Error "gh pr merge failed for #$Pr (see gh's message by running it by hand)." }
+
+# What GitHub says now (rule 46).
+$stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'
+$now = Invoke-Gh @('api', 'graphql', '-f', "query=$stateQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
+    '--jq', '.data.repository.pullRequest')
+if (-not $now) { Exit-Error "#$Pr's merge was requested, but its state couldn't be read; check it by hand." }
+$s = $now | ConvertFrom-Json
+if ($s.state -eq 'MERGED') {
+    Write-Output "merge: #$Pr is merged."
+} elseif ($s.mergeQueueEntry) {
+    Write-Output "merge: #$Pr is in the merge queue: $($s.mergeQueueEntry.state.ToLowerInvariant()), position $($s.mergeQueueEntry.position)."
+} elseif ($s.autoMergeRequest) {
+    Write-Output "merge: #$Pr has auto-merge on and isn't in the queue yet; GitHub adds it when its checks allow."
+} else {
+    Exit-Error "#$Pr is $($s.state.ToLowerInvariant()), not in the queue and without auto-merge: the request didn't take."
+}
+exit 0
