@@ -1199,8 +1199,8 @@ fn new_mail_never_takes_the_id_of_a_message_moved_away_in_the_same_refresh() {
             .await
             .expect("fake imap")
     });
-    let path = std::env::temp_dir().join(format!("mailcrane-ffi-ids-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db");
     let store = Store::open(&path).expect("store");
     let account = store
         .insert_account(&NewAccount {
@@ -1276,5 +1276,4 @@ fn new_mail_never_takes_the_id_of_a_message_moved_away_in_the_same_refresh() {
     );
     let store = Store::open(&path).expect("store");
     assert!(store.get_body(arrived.id).expect("body").is_none());
-    let _ = std::fs::remove_file(&path);
 }

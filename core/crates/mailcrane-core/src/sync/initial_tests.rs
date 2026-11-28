@@ -73,11 +73,18 @@ fn setup() -> (Store, AccountId, FolderId) {
 /// row's id as it did before migration 0027 ([`forget_deleted_ids`]): the
 /// guards #503 added still matter for ids reused before the upgrade.
 fn setup_reusing() -> (tempfile::TempDir, Store, AccountId, FolderId) {
-    let dir = tempfile::tempdir().expect("dir");
-    let (store, account, folder) = setup_in(Store::open(dir.path().join("m.db")).expect("store"));
+    let (dir, store, account, folder) = setup_reusing_unsynced();
     store
         .reset_folder_reporting(folder, UV, 1)
         .expect("uidvalidity");
+    (dir, store, account, folder)
+}
+
+/// [`setup`] on a file, for [`forget_deleted_ids`], with no IMAP folder
+/// state: for a JMAP test (#658 review).
+fn setup_reusing_unsynced() -> (tempfile::TempDir, Store, AccountId, FolderId) {
+    let dir = tempfile::tempdir().expect("dir");
+    let (store, account, folder) = setup_in(Store::open(dir.path().join("m.db")).expect("store"));
     (dir, store, account, folder)
 }
 
@@ -882,7 +889,7 @@ fn a_jmap_open_never_saves_into_a_row_that_took_its_id() {
     // #488 review: row ids were reused before migration 0027. The sync
     // deletes the newest row and inserts another email, which gets the same
     // id; the open still holding the old id must not write its body there.
-    let (dir, store, account, folder) = setup_reusing();
+    let (dir, store, account, folder) = setup_reusing_unsynced();
     let old = stored_header(&store, folder, 1);
     store.delete_message_row(old).expect("the sync removes it");
     forget_deleted_ids(&dir);

@@ -16,7 +16,7 @@ With a reused id, all of that can attach a removed account's state to a new one.
 ## Decision
 Account ids are never reused. Migration 0026 rebuilds `accounts` with `INTEGER PRIMARY KEY AUTOINCREMENT`, keeping every row, id and constraint. From then on, SQLite records the highest id ever used (in `sqlite_sequence`) and never hands it out again, even after a delete or a restart.
 
-SQLite can't add `AUTOINCREMENT` to an existing table, so the migration rebuilds it, following SQLite's documented procedure. Sixteen tables reference `accounts` with `ON DELETE CASCADE`, so it runs with foreign keys off, or dropping the old table would empty them. The migration runner supports that for a migration whose first line is `-- migrate: foreign_keys off`: it turns the keys off around the migration's transaction, runs `PRAGMA foreign_key_check` before committing (rolling back if anything is broken), and turns them back on.
+SQLite can't add `AUTOINCREMENT` to an existing table, so the migration rebuilds it, following SQLite's documented procedure. Sixteen tables reference `accounts` with `ON DELETE CASCADE`, so it runs with foreign keys off, or dropping the old table would empty them. The migration runner supports that for a migration whose first line is `-- migrate: foreign_keys off`: it turns the keys off around the migration's transaction and back on after it. It runs `PRAGMA foreign_key_check` before and after the migration, and rolls back if the migration broke any foreign key that wasn't already broken.
 
 ## Why
 The core decides (AGENTS.md §9). Fixing the id at its source covers every consumer, now and later, without each one having to remember to.
@@ -45,7 +45,7 @@ A refresh that removes a message moved away elsewhere and then stores new mail c
 - **How it's built:** the migration is generated from `sqlite_master` at schema v26, so every column, constraint, index and trigger is copied exactly.
 - **Oracle test:** the indexes and triggers are byte for byte as before, each table differs only by `AUTOINCREMENT`, and the search index and sender counts are unchanged.
 - **Triggers:** the five triggers on `messages` (full-text search and correspondents) are created last, so copying the rows doesn't fire them.
-- **Counters:** each counter starts 1000 past the highest id left, as for accounts, and only for tables with rows.
+- **Counters:** each counter starts 1000 past the highest id left, as for accounts. Only a new install starts at 1; on an upgrade a table emptied before it gets the margin too (#658 review).
 
 Tables whose ids stay inside the core (`attachments`, `snoozes`, `correspondents` and the mapping tables) are left as they are.
 

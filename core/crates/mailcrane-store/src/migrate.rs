@@ -1,7 +1,8 @@
 //! Migration runner using `PRAGMA user_version`.
 
 use crate::error::StoreError;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use std::collections::HashSet;
 
 /// Migrations in order. Entry `n` upgrades the schema from v`n` to v`n+1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
@@ -67,9 +68,46 @@ pub(crate) fn check_version(conn: &Connection, migrations: &[&str]) -> Result<i6
 /// and must break no foreign key that wasn't broken before, or it is rolled
 /// back. Ones already broken (an old orphan row anywhere) don't stop it:
 /// that would fail every launch after (#630 review).
+///
+/// While it runs, `temp.migrate_start` holds the `user_version` it started
+/// from, so a migration can tell a new install (0) from an upgrade, even one
+/// whose tables are empty (#658 review). Running out of space is
+/// [`StoreError::DiskFull`].
 pub(crate) fn run(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
     let current = check_version(conn, migrations)?;
     let start = usize::try_from(current).unwrap_or(usize::MAX);
+    if start >= migrations.len() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS migrate_start (user_version INTEGER NOT NULL);
+         DELETE FROM temp.migrate_start;",
+    )?;
+    conn.execute(
+        "INSERT INTO temp.migrate_start (user_version) VALUES (?1)",
+        [current],
+    )?;
+    let result = run_from(conn, migrations, start);
+    let dropped = conn.execute_batch("DROP TABLE IF EXISTS temp.migrate_start");
+    result.map_err(disk_full)?;
+    dropped?;
+    Ok(())
+}
+
+/// [`StoreError::DiskFull`] for SQLite's "database or disk is full".
+fn disk_full(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == ErrorCode::DiskFull =>
+        {
+            StoreError::DiskFull
+        }
+        other => other,
+    }
+}
+
+/// The migrations from index `start` on.
+fn run_from(conn: &mut Connection, migrations: &[&str], start: usize) -> Result<(), StoreError> {
     for (index, sql) in migrations.iter().enumerate().skip(start) {
         let target = i64::try_from(index)
             .ok()
@@ -106,10 +144,10 @@ fn apply(
     if user_version(&tx)? >= target {
         return Ok(());
     }
-    let before = if check_keys {
-        broken_keys(&tx)?
+    let before: HashSet<BrokenKey> = if check_keys {
+        broken_keys(&tx)?.into_iter().collect()
     } else {
-        Vec::new()
+        HashSet::new()
     };
     tx.execute_batch(sql)?;
     if check_keys && broken_keys(&tx)?.iter().any(|k| !before.contains(k)) {
@@ -614,6 +652,140 @@ mod tests {
         drop(store);
         let conn = Connection::open(&path)?;
         assert!(conn.execute("UPDATE snoozes SET step = 5", []).is_err());
+        Ok(())
+    }
+
+    /// An account, its inbox (folder 1) and `messages` messages, at the
+    /// schema `run` left `conn` at.
+    fn fill(conn: &Connection, messages: i64) -> R {
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','i',993,'tls','s',465,'tls','a'); \
+             INSERT INTO folders (id, account_id, remote_name, display_name, role) \
+             VALUES (1, 1, 'INBOX', 'Inbox', 'inbox');",
+        )?;
+        let mut insert = conn.prepare(
+            "INSERT INTO messages (folder_id, uid, subject, date, internal_date, size, from_addr) \
+             VALUES (1, ?1, ?2, ?1, ?1, 1, 'bob@example.com')",
+        )?;
+        for uid in 1..=messages {
+            insert.execute(rusqlite::params![
+                uid,
+                format!("Subject {uid} {}", "x".repeat(80))
+            ])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tables_emptied_before_the_upgrade_still_get_the_margin() -> R {
+        // #658 review: with every account (and so every folder and message)
+        // removed on v25, the next ones got id 1 again: the margin was only
+        // for tables with rows. Only a new install starts at 1.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("CREATE TABLE accounts_new")?)?;
+        fill(&conn, 1)?;
+        conn.execute("DELETE FROM accounts", [])?;
+        let left: i64 = conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(left, 0);
+        run(&mut conn, MIGRATIONS)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('B','b@example.org','i',993,'tls','s',465,'tls','b');",
+        )?;
+        let account = conn.last_insert_rowid();
+        assert_eq!(account, ID_MARGIN + 1, "account");
+        conn.execute(
+            "INSERT INTO folders (account_id, remote_name, display_name) VALUES (?1, 'INBOX', 'Inbox')",
+            [account],
+        )?;
+        let folder = conn.last_insert_rowid();
+        assert_eq!(folder, ID_MARGIN + 1, "folder");
+        conn.execute(
+            "INSERT INTO messages (folder_id, uid, subject, date, internal_date, size) \
+             VALUES (?1, 1, 's', 1, 1, 1)",
+            [folder],
+        )?;
+        assert_eq!(conn.last_insert_rowid(), ID_MARGIN + 1, "message");
+        let left: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_temp_master WHERE name = 'migrate_start'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, 0, "the runner's temp table is gone");
+        Ok(())
+    }
+
+    #[test]
+    fn running_out_of_space_mid_rebuild_is_disk_full_and_changes_nothing() -> R {
+        // #658 review: SQLITE_FULL during 0027 is a typed error the app can
+        // show, and the rollback leaves v26 with every row.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Message, folder, conversation")?)?;
+        fill(&conn, 300)?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        conn.pragma_update(None, "max_page_count", pages + 2)?;
+        let result = run(&mut conn, MIGRATIONS);
+        assert!(matches!(result, Err(StoreError::DiskFull)), "{result:?}");
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())? - 1);
+        let count: i64 = conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
+        assert_eq!(count, 300);
+        let keys_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert!(keys_on, "foreign keys are back on");
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_waits_for_a_write_lock_held_longer_than_the_busy_timeout_while_migrating() -> R {
+        // #658 review: while one connection holds the write lock (as a long
+        // 0027 rebuild does), an open of a file that still needs migrating
+        // waited 5 s and failed with "database is locked".
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        {
+            let mut conn = Connection::open(&path)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            run(&mut conn, before("-- Message, folder, conversation")?)?;
+        }
+        let holder = Connection::open(&path)?;
+        holder.execute_batch("BEGIN IMMEDIATE")?;
+        let release = std::thread::spawn(move || -> Result<(), rusqlite::Error> {
+            std::thread::sleep(crate::BUSY_TIMEOUT + std::time::Duration::from_secs(1));
+            holder.execute_batch("COMMIT")
+        });
+        let store = crate::Store::open(&path);
+        release.join().map_err(|_| "holder thread")??;
+        assert_eq!(store?.schema_version()?, i64::try_from(MIGRATIONS.len())?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test -p mailcrane-store --release -- --ignored --nocapture"]
+    fn measure_the_id_rebuild_on_100k_messages() -> R {
+        // #658 review: how long 0027 holds the write lock on a big mailbox.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        let mut conn = Connection::open(&path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Message, folder, conversation")?)?;
+        conn.execute_batch("BEGIN")?;
+        fill(&conn, 100_000)?;
+        conn.execute_batch("COMMIT")?;
+        let size = std::fs::metadata(&path)?.len();
+        let started = std::time::Instant::now();
+        run(&mut conn, MIGRATIONS)?;
+        let took = started.elapsed();
+        let wal = std::fs::metadata(dir.path().join("m.db-wal")).map_or(0, |m| m.len());
+        println!(
+            "0027 on 100k messages: {took:?}; database {} MB, WAL after {} MB",
+            size / 1_000_000,
+            wal / 1_000_000
+        );
         Ok(())
     }
 }
