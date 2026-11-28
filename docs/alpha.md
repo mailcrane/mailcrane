@@ -29,7 +29,7 @@ Gmail accounts use **Sign in with Google**. Your password goes to Google in your
 - **You must be added as a test user first.** Google lets an app that isn't verified yet sign in only the accounts its developer has listed. Send the maintainer the Gmail address you'll test with, through a private channel, never in a public issue, and wait until they confirm.
 - **Google shows a warning the first time.** You'll see **"Google hasn't verified this app"**. That's expected: Google's review of Mailcrane isn't finished yet. Tap **Advanced**, then **Go to Mailcrane (unsafe)**, and then allow the access it asks for.
 - **What Mailcrane can access:** your Gmail mailbox (Google's "read, compose, send and permanently delete" mail permission, the one every IMAP email app needs). Mailcrane uses it to sync, send and move your mail, and talks only to Gmail's own servers. Nothing else in your Google account is touched.
-- **The sign-in lasts 7 days.** While the app is unverified, Google ends its sign-ins after a week. Gmail then stops syncing, and the app says **"The mail server didn't accept your login details."** To fix it, remove the account (Settings → your account → Remove account) and add it again with Sign in with Google. Removing it deletes only the copy on your phone; your mail stays in Gmail.
+- **The sign-in lasts 7 days.** While the app is unverified, Google ends its sign-ins after a week. Gmail then stops syncing, and the app says **"The mail server didn't accept your login details."** To fix it, remove the account (Settings → your account → Remove account) and add it again with Sign in with Google. Removing it deletes only the copy on your phone; your mail stays in Gmail. A proper **Sign in again** button that keeps the account is on its way ([#663](https://github.com/mailcrane/mailcrane/issues/663)); this page will change when it lands.
 
 ## Other email providers
 
@@ -46,7 +46,7 @@ Signing in with a Microsoft account (Outlook.com, Hotmail, Microsoft 365) isn't 
 3. Add your phone's model and Android version, your email provider (its name only, such as "Gmail" or "Fastmail"), and the Mailcrane version from **Settings → About**.
 4. A screenshot helps, as long as it shows no real mail.
 
-**Never paste a password, a real email address or the content of a real message** into a bug report, a screenshot or a log: issues on GitHub are public. If the bug only shows with one particular message, describe it (for example "an HTML newsletter with a big table") instead of attaching it. Use **Load test mail** in a debug build if you want made-up messages to show the problem with.
+**Never paste a password, a real email address or the content of a real message** into a bug report, a screenshot or a log: issues on GitHub are public. If the bug only shows with one particular message, describe it (for example "an HTML newsletter with a big table") instead of attaching it. If you can, send a made-up test message from another account of your own that shows the same problem, and screenshot that.
 
 For a security problem, don't open a public issue: use GitHub's private reporting, as [SECURITY.md](../SECURITY.md) explains.
 
