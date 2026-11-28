@@ -149,7 +149,12 @@ pub fn messages_still_listed(
     message_ids: Vec<i64>,
 ) -> Result<Vec<i64>, SyncFailure> {
     let store = Store::open(&db_path).map_err(|_| storage())?;
-    let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
+    // A handful in practice (the open message's neighbours); capped like the page calls (AGENTS.md §3).
+    let ids: Vec<MessageId> = message_ids
+        .into_iter()
+        .take(usize::try_from(MAX_PAGE).unwrap_or(usize::MAX))
+        .map(MessageId)
+        .collect();
     let listed = store
         .still_listed(&ids, folder_id.map(FolderId))
         .map_err(|_| storage())?;

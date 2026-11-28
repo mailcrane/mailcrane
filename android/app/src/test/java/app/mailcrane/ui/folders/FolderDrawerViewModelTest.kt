@@ -275,7 +275,7 @@ class FolderDrawerViewModelTest {
         }
 
     @Test
-    fun aConversationNeighbourComesFromTheWholeConversation() =
+    fun aConversationIsStillReadWhole() =
         runTest {
             val core = FakeFolders(stored = listOf(INBOX))
             core.threadMessages = listOf(5L, 6L).map(::summaryOf)

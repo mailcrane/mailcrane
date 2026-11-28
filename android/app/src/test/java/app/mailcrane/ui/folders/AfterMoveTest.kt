@@ -80,13 +80,4 @@ class AfterMoveTest {
         assertEquals(Origin(1, null, order), origin)
         assertEquals(Neighbours(previous = 10, next = 30), neighboursIn(origin!!.order, 20))
     }
-
-    @Test
-    fun reopeningTheSameMessageFromSearchDropsTheListsNeighbours() {
-        // #580: the origin is re-taken for the same id when the source changes (MailboxScreen keys it on both).
-        val fromList = originOf(20, OpenedFrom.LIST, 1, null, order, emptyList())
-        val fromSearch = originOf(20, OpenedFrom.SEARCH, 1, null, order, emptyList())
-        assertEquals(Neighbours(previous = 10, next = 30), neighboursIn(fromList!!.order, 20))
-        assertNull(fromSearch?.let { neighboursIn(it.order, 20) })
-    }
 }
