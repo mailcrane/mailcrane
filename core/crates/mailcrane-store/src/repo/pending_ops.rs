@@ -115,6 +115,16 @@ pub struct CancelReport {
     pub folders: Vec<FolderId>,
 }
 
+/// What [`Store::queue_ops`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueuedOps {
+    /// Each op in order, `None` where every message cancelled out or was
+    /// skipped.
+    pub ids: Vec<Option<OpId>>,
+    /// Messages left out because a wake is moving them (#544).
+    pub skipped_waking: Vec<MessageId>,
+}
+
 /// Whether `message` is a copy that a wake of `account` is moving back right
 /// now (past its first step): the one in Snoozed, or the one in the wake's
 /// destination (its original folder, or the Inbox). Move and expunge of such
@@ -153,12 +163,28 @@ fn queue_in_tx(
 ) -> Result<Option<OpId>, StoreError> {
     // Read in this transaction, before anything changes, so no wake can
     // start in between (lead's decision on G6).
-    for m in messages {
-        let waking = waking_copy(tx, m.message_id, account)?;
-        if waking && matches!(kind, OpKind::Move | OpKind::Expunge) {
-            return Err(StoreError::Waking);
+    if matches!(kind, OpKind::Move | OpKind::Expunge) {
+        for m in messages {
+            if waking_copy(tx, m.message_id, account)? {
+                return Err(StoreError::Waking);
+            }
         }
     }
+    apply_and_queue_in_tx(tx, account, kind, folder, dest, messages, now)
+}
+
+/// [`queue_in_tx`] after its waking check: applies the action locally and
+/// queues it. [`Store::queue_ops`] calls it directly for messages it has
+/// already checked in the same transaction (#544 review).
+fn apply_and_queue_in_tx(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    kind: OpKind,
+    folder: FolderId,
+    dest: Option<FolderId>,
+    messages: &[OpMessage],
+    now: i64,
+) -> Result<Option<OpId>, StoreError> {
     let mut kept: Vec<OpMessage> = Vec::new();
     for m in messages {
         apply_local(tx, kind, folder, *m)?;
@@ -464,24 +490,42 @@ impl Store {
 
     /// Several [`Store::queue_op`]s (e.g. one per folder for a multi-select
     /// action, M4-14) in one transaction: all are applied and queued, or on
-    /// error none is. Returns each op in order, `None` where every message
-    /// cancelled out.
-    pub fn queue_ops(&self, ops: &[NewOp], now: i64) -> Result<Vec<Option<OpId>>, StoreError> {
+    /// error none is. A move or delete leaves out the messages a wake is
+    /// moving and reports them in [`QueuedOps::skipped_waking`], so one
+    /// waking message doesn't refuse the whole selection (#544); only when
+    /// every message is waking does it fail, with [`StoreError::Waking`],
+    /// and change nothing.
+    pub fn queue_ops(&self, ops: &[NewOp], now: i64) -> Result<QueuedOps, StoreError> {
         let tx = self.write_tx()?;
-        let mut ids = Vec::with_capacity(ops.len());
+        let mut out = QueuedOps {
+            ids: Vec::with_capacity(ops.len()),
+            skipped_waking: Vec::new(),
+        };
+        let mut total = 0usize;
         for op in ops {
-            ids.push(queue_in_tx(
-                &tx,
-                op.account,
-                op.kind,
-                op.folder,
-                op.dest,
-                &op.messages,
-                now,
-            )?);
+            total = total.saturating_add(op.messages.len());
+            let mut messages = Vec::with_capacity(op.messages.len());
+            for m in &op.messages {
+                if matches!(op.kind, OpKind::Move | OpKind::Expunge)
+                    && waking_copy(&tx, m.message_id, op.account)?
+                {
+                    out.skipped_waking.push(m.message_id);
+                } else {
+                    messages.push(*m);
+                }
+            }
+            out.ids.push(if messages.is_empty() {
+                None
+            } else {
+                apply_and_queue_in_tx(&tx, op.account, op.kind, op.folder, op.dest, &messages, now)?
+            });
+        }
+        if total > 0 && out.skipped_waking.len() == total {
+            // Dropped without commit: nothing changed.
+            return Err(StoreError::Waking);
         }
         tx.commit()?;
-        Ok(ids)
+        Ok(out)
     }
 
     /// The account's queued actions in the order they were made, including

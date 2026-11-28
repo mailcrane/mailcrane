@@ -390,6 +390,8 @@ class MessageListViewModel
                                 BulkUndoOffer(applied.messageIds, BulkUndoKind.DELETED_FOR_GOOD, clock.now())
                         undo != null -> _undoOffer.value = BulkUndoOffer(applied.messageIds, undo, clock.now())
                     }
+                    // Messages a wake is moving right now were left out (#544): say so, never silently.
+                    if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
                 } catch (e: ActionFailure.NoArchiveFolder) {
                     _notices.send(R.string.action_no_archive_folder)
                 } catch (e: ActionFailure.MixedAccounts) {
