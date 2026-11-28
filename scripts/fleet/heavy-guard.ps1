@@ -12,6 +12,11 @@ goes through heavy.ps1 or heavy.sh passes. `cargo fmt`, `cargo check`, the prepu
 never refused.
 
 Exit code 2 refuses the call, with the reason on stderr for the agent to read; 0 lets it run.
+
+Only fleet seats are bound: start-fleet.ps1 installs this hook in each seat worktree's
+.claude/settings.local.json (never in the committed settings), and it lets everything through unless
+DEV_SYNC_SEAT is set, which start-fleet gives every seat. It is best-effort: `bash -c "cargo test"`,
+`cargo +stable test` or an alias like `cargo t` get past it.
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -72,6 +77,8 @@ function Test-HeavyCommand([string]$Text) {
 
 # Tests call the functions above directly (scripts/fleet/test-heavy.ps1).
 if ($env:MAILCRANE_HEAVY_GUARD_LIB -eq '1') { return }
+# Not a fleet seat: the fleet's rules don't bind anyone else.
+if (-not $env:DEV_SYNC_SEAT) { exit 0 }
 
 $raw = [Console]::In.ReadToEnd()
 if (-not $raw) { exit 0 }
