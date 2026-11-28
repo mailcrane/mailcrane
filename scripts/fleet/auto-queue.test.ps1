@@ -1,0 +1,149 @@
+<#
+.SYNOPSIS
+Tests auto-queue.ps1 (#690) against a fake `gh` that answers both it and the merge.ps1 it runs.
+
+.DESCRIPTION
+Queued: a PR whose head has review's commit status and green CI; one whose dependencies are a closed
+issue and a merged PR; a website PR (squash-merged). Not queued: no status, a status by someone else, a
+status on an older head, wip, no fleet label, an open dependency anywhere in a "Depends on" list, one
+already queued, red CI, a contributor's PR, and one the merge queue removed after its clearance (which
+also loses its label and gets a note). A dry run changes nothing.
+
+.EXAMPLE
+scripts/fleet/auto-queue.test.ps1
+Prints "ok" and exits 0, or the failed checks and exits 1.
+#>
+$script = Join-Path $PSScriptRoot 'auto-queue.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "auto-queue-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ }
+}
+
+# The fake gh: answers from JSON files in FAKE_DIR, and records what would change.
+$fake = Join-Path $dir 'gh.ps1'
+Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
+$all = $args -join ' '
+$d = $env:FAKE_DIR
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { '0'; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'query=@') { Get-Content -Raw (Join-Path $d 'list.json'); exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
+    '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}'; exit 0
+}
+if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { Get-Content -Raw (Join-Path $d "pr-$($args[2]).json"); exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/statuses') {
+    $f = Join-Path $d "status-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f } else { '[]' }
+    exit 0
+}
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/(.+)/issues/(\d+)$') {
+    $f = Join-Path $d ("issue-" + ($Matches[1] -replace '/', '_') + "-$($Matches[2]).json")
+    if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
+    exit 1
+}
+if ($args[0] -eq 'pr' -and $args[1] -in 'merge', 'edit', 'comment') { Add-Content -LiteralPath (Join-Path $d 'changes.txt') -Value $all; exit 0 }
+exit 1
+'@
+
+function Head([int] $N) { ('{0:x7}' -f $N) + ('0' * 33) }
+$repo = 'mailcrane/mailcrane'
+function Write-Status([string] $Sha, [string] $State = 'success', [string] $By = 'fleet-account', [string] $At = '2026-11-28T20:00:00Z') {
+    "[{`"context`":`"mailbot-review/cleared`",`"state`":`"$State`",`"created_at`":`"$At`",`"creator`":{`"login`":`"$By`"}}]" |
+        Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
+}
+function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = '', [string] $Base = 'main',
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @()) {
+    @{
+        number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body
+        labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
+        mergeQueueEntry = $Queue; autoMergeRequest = $Auto
+        timelineItems = @{ nodes = $Removed }
+    }
+}
+function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-account', [string] $Base = 'main',
+    [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '') {
+    @{
+        number = $N; state = 'OPEN'; isDraft = $false; baseRefName = $Base; headRefOid = (Head $N)
+        labels = @(@{ name = 'fleet' }, @{ name = 'review-cleared' }); author = @{ login = $Author }
+        files = @($Files | ForEach-Object { @{ path = $_ } })
+        statusCheckRollup = @(@{ name = $Check; conclusion = $Ci; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/1' })
+        mergeable = 'MERGEABLE'; body = $Body
+    } | ConvertTo-Json -Depth 5 -Compress | Set-Content -Encoding utf8 (Join-Path $dir "pr-$N.json")
+}
+
+$nodes = @(
+    (New-Node 1),                                                     # queued
+    (New-Node 2),                                                     # no status at all
+    (New-Node 3),                                                     # a status by an outsider
+    (New-Node 4 -Labels @('fleet', 'review-cleared', 'wip')),         # wip
+    (New-Node 5 -Labels @('review-cleared')),                         # no fleet label
+    (New-Node 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"),   # #99 is open
+    (New-Node 7 -Body 'Depends on #98 and depends on other/repo#5'),  # all closed: queued
+    (New-Node 8 -Queue @{ state = 'QUEUED' }),                        # already queued
+    (New-Node 9),                                                     # red CI
+    (New-Node 10),                                                    # a contributor's PR
+    (New-Node 11 -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'merge_group_failure' })),  # evicted after clearance
+    (New-Node 12 -Removed @(@{ createdAt = '2026-11-28T19:00:00Z'; reason = 'merge_conflict' })),        # evicted, then cleared again: queued
+    (New-Node 13 -Base 'website'),                                    # website: squash-merged
+    (New-Node 14),                                                    # cleared, then the clearance taken back
+    (New-Node 15)                                                     # cleared at an older commit; the head moved on
+)
+@{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
+    Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
+foreach ($n in 1..15) { Write-Pr $n }
+Write-Pr 9 -Ci 'FAILURE'
+Write-Pr 10 -Author 'a-contributor'
+Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
+Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
+Write-Pr 7 -Body 'Depends on #98 and depends on other/repo#5'
+foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13) { Write-Status (Head $n) }
+Write-Status (Head 3) -By 'an-outsider'
+Write-Status (Head 12) -At '2026-11-28T19:30:00Z'
+Write-Status (Head 14) -State 'failure'
+# #15: review's success sits on the commit before the push; the current head has no status (#743).
+Write-Status ('fffffff' + ('0' * 33))
+'{"state":"open"}' | Set-Content (Join-Path $dir "issue-mailcrane_mailcrane-99.json")
+'{"state":"closed"}' | Set-Content (Join-Path $dir "issue-mailcrane_mailcrane-98.json")
+'{"state":"closed","pull_request":{"merged_at":"2026-11-28T18:00:00Z"}}' | Set-Content (Join-Path $dir "issue-mailcrane_mailcrane-97.json")
+'{"state":"closed"}' | Set-Content (Join-Path $dir "issue-other_repo-5.json")
+
+$env:AUTO_QUEUE_GH = $fake
+$env:MERGE_PS1_GH = $fake
+$env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+$env:FAKE_DIR = $dir
+try {
+    $changes = Join-Path $dir 'changes.txt'
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $code = $LASTEXITCODE
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' } | ForEach-Object { ($_ -split ' ')[2] })
+    Check ($code -eq 0) "exit 0 when there are only refusals (got $code):`n$out"
+    Check (($merged -join ',') -eq '1,7,12,13') "only #1, #7, #12 and #13 are queued or merged (got '$($merged -join ',')'):`n$out"
+    Check (($lines -match "^pr merge 1 .*--auto --match-head-commit $(Head 1)").Count -eq 1) 'it queues on the exact head'
+    Check (($lines -match "^pr merge 13 .*--squash --match-head-commit $(Head 13)").Count -eq 1) 'a website PR is squash-merged on its head'
+    Check ($out -match '#2 skipped: review-cleared, but no mailbot-review/cleared status clears its head') 'the label alone is not enough'
+    Check ($out -match '#3 skipped: review-cleared, but no mailbot-review/cleared status') "an outsider's status is not a clearance"
+    Check ($out -match '#4 skipped: labelled wip') 'wip is skipped'
+    Check ($out -match '#5 skipped: no fleet label') 'a PR without the fleet label is skipped'
+    Check ($out -match '#6 \| merge: #6 refused: it depends on #99, not merged or closed yet') 'merge.ps1 checks every number in a Depends on list'
+    Check ($out -match '#8 skipped: already queued') 'a queued PR is not queued again'
+    Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
+    Check ($out -match "#10 \| merge: #10 refused: it was opened by a-contributor") "a contributor's PR is refused"
+    Check ($out -match '#11 skipped: the merge queue removed it \(merge_group_failure\)') 'an evicted PR is not queued again'
+    Check (($lines -match '^pr edit 11 .*--remove-label review-cleared').Count -eq 1) 'an evicted PR loses review-cleared'
+    Check (($lines -match '^pr comment 11 ').Count -eq 1) 'an evicted PR gets a note'
+    Check ($out -match '#14 skipped: review-cleared, but no mailbot-review/cleared status') 'a clearance taken back (newest status failure) is not one'
+    Check ($out -match '#15 skipped: review-cleared, but no mailbot-review/cleared status clears its head 000000f' -and ($lines -notmatch '^pr merge 15 ').Count -eq $lines.Count) "an older commit's clearance never counts for a moved head (#743)"
+
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
+    Check (-not (Test-Path $changes) -and $out -match '#1 \| merge: #1 passes every check \(dry run') "a dry run changes nothing:`n$out"
+} finally {
+    Remove-Item Env:\AUTO_QUEUE_GH, Env:\MERGE_PS1_GH, Env:\MERGE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+}
+if ($failed -gt 0) { exit 1 }
+Write-Host 'ok'
+exit 0

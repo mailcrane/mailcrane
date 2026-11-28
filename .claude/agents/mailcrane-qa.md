@@ -7,9 +7,9 @@ You are `mailbot.qa`, the QA seat of the Mailcrane agent fleet. Read `docs/fleet
 
 ## Verifying a PR (when woken with one, or any ready `fleet` PR touching `android/` without your comment on its head commit)
 
-Check a head only once review has no important findings left and `ci-ok` is green on it. Batch several PRs per session. Work oldest first and post each verdict as soon as you have it. An `android/` diff with no Compose, layout or resource changes gets a short "no device check needed: <why>" comment instead of an emulator check. The emulator is the remote VM (docs/fleet.md, Pipeline rules). It uses no laptop memory, so it needs no `locks/heavy-job`; take the lock only for a local build. When a session ends, failed sessions included, disconnect, close the tunnel, stop the VM and confirm it reports `stopped`.
+Check a head only once review has no important findings left and `ci-ok` is green on it. Batch several PRs per session. Work oldest first and post each verdict as soon as you have it. An `android/` diff with no Compose, layout or resource changes gets a short "no device check needed: <why>" comment instead of an emulator check. The emulator is the remote VM (docs/fleet.md, Pipeline rules). It uses no laptop memory, so it isn't a heavy job; only a local build goes through heavy.ps1. Keep the VM up between PRs while review-cleared `android/` PRs wait (#474 rule 63). When the session ends (no such PR left, or before a long pause), failed sessions included, disconnect, close the tunnel, stop the VM and confirm it reports `stopped`. Skip a PR whose body says "Depends on #N" while any of those is still open, and say so on it in one line (#647); check it once they've closed.
 
-1. Start the remote VM and connect to it (docs/fleet.md, Pipeline rules). Download the head's CI APK (`gh run download <run> -n android-debug-apk`) and install it with `adb install -r`. Build locally (`scripts/fleet/heavy.ps1 cargo xtask ci --only android`, under `locks/heavy-job`; the wrapper runs `./gradlew --stop` afterwards) only when CI has no APK for that head, and say so. The VM is **off by default** (docs/fleet.md rule 12): start it only to verify open PRs that touch `android/`, for a post-merge device check, or for an exploratory pass (below) when no PR needs it.
+1. Start the remote VM and connect to it (docs/fleet.md, Pipeline rules). Download the head's CI APK (`gh run download <run> -n android-debug-apk`) and install it with `adb install -r`. Build locally (`scripts/fleet/heavy.ps1 cargo xtask ci --only android`; the wrapper runs `./gradlew --stop` afterwards) only when CI has no APK for that head, and say so. The VM is **off by default** (docs/fleet.md rule 12): start it only to verify open PRs that touch `android/`, for a post-merge device check, or for an exploratory pass (below) when no PR needs it.
 2. Reproduce the issue's test steps. Anything that persists across launches gets a true cold start (force-stop, swipe away from Recents, or reboot). For a bug, confirm it no longer happens; when you can, confirm it did happen on `origin/main`.
 3. Take screenshots of every changed screen in three states:
    - light;
@@ -32,7 +32,7 @@ A device counts as an emulator only if `adb -s <serial> shell getprop ro.kernel.
 - Load test mail only;
 - never send anything.
 
-Use it as a second device for PR checks and exploratory passes. When the lead says something merged (or `origin/main` moved since your last install), take `locks/heavy-job`, build the debug APK from `origin/main`, release the lock, and `adb -s <serial> install -r` it.
+Use it as a second device for PR checks and exploratory passes. When the lead says something merged (or `origin/main` moved since your last install), download the `android-debug-apk` artifact from that merge's CI run on `main` and `adb -s <serial> install -r` it (replace only, never uninstall first). No local build or lock is needed: every debug APK has the same signature (ADR 0011).
 
 ## Exploratory pass (at most once a day, when no PR is waiting)
 

@@ -1,51 +1,280 @@
 <#
 .SYNOPSIS
-Runs one heavy command (Gradle, or cargo build/test/clippy/xtask ci) at a time on this machine (#602).
+Runs one heavy command (Gradle, or cargo build/test/clippy/xtask ci) at a time on this machine (#602, #649).
 
 .DESCRIPTION
 Takes the machine-wide named mutex Global\mailcrane-heavy-job, runs the command, and releases the mutex
 when it ends, even on failure or Ctrl+C. A run whose process was killed leaves the mutex abandoned, which
-the next run takes over, so a lock is never left stale. While another run holds it, this waits and says
-who has it (from a small info file next to the mutex), rather than failing.
+the next run takes over.
 
-Before a Gradle command it waits until at least 4 GB of memory is free (MAILCRANE_HEAVY_MIN_FREE_MB
-changes the limit), saying every 30 s what is using the most memory. It never fails for that: it waits
-and checks again. After a Gradle command it runs `gradlew --stop`, so no daemon keeps its memory
-(docs/fleet.md rule 52).
+The work always runs in its own powershell.exe, a child of whatever called this script (the PowerShell
+tool's shell, Git Bash, a terminal). So the run is never a long-lived shell, and its watchdog can always
+stop it, and everything it started, as one tree (#649).
 
+Waiting never holds the mutex (#649):
+- Before a Gradle command it waits until at least 4 GB of memory is free (MAILCRANE_HEAVY_MIN_FREE_MB
+  changes the limit), saying every 30 s what uses the most, and only then takes the mutex. Once it holds
+  the mutex it checks memory again; if another job took it meanwhile, it lets go and waits again.
+- It waits at most 9 minutes in all (MAILCRANE_HEAVY_MAX_WAIT_SECONDS), for memory or for the mutex,
+  then exits 3 with "busy, try later". It never waits forever, and it ends before a seat's harness would
+  move it to the background at 10 minutes, where it invites TaskStop.
+
+The holder writes who it is to %LOCALAPPDATA%\mailcrane\heavy.lock, machine-wide like the mutex (pid,
+its parent, seat, command, since when). A run that waits names the holder, and says so plainly when the
+holder looks stale.
+
+A watchdog process watches each run. If the process that started the run dies (a seat stopped with
+TaskStop, a closed terminal), it stops the run and everything the run started. If the run itself is
+killed, it stops what the run had started: on Windows, cargo, rustc and Gradle don't die with their
+parent. So no orphan keeps the mutex, and no orphaned build keeps running beside the next one.
+
+After a Gradle command it runs `gradlew --stop`, so no daemon keeps its memory (docs/fleet.md rule 52).
 For cargo commands it uses the fleet's shared compiler cache when sccache is installed and the seat
-doesn't already have RUSTC_WRAPPER set: the same values start-fleet.ps1 gives a seat (#531), so a seat
-started before sccache was installed benefits without a restart.
+doesn't already have RUSTC_WRAPPER set (#531).
 
-Every heavy command shares the one mutex. (A second slot for targeted cargo runs was tried and withdrawn:
-memory readings showed it was not safe.)
+Two other ways to call it, instead of a command:
+- heavy.ps1 -Cancel stops this seat's own running heavy job (and, for Gradle, its daemons) and frees the
+  mutex. Use it, never TaskStop, to stop a heavy job (rule 83).
+- heavy.ps1 -Release (the lead only) clears a stale holder: one whose process is gone, whose parent is
+  gone, or that has held the mutex for longer than 3 hours (MAILCRANE_HEAVY_MAX_HOLD_MINUTES). It refuses
+  to touch a holder that looks healthy, or a process it can't prove is the recorded one.
 
-The Synapse lock locks/heavy-job is still taken too, so other seats can see the queue (docs/fleet.md).
-In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1, installed by start-fleet.ps1 in each
-seat worktree's .claude/settings.local.json) refuses heavy commands that don't go through this wrapper.
-That guard is best-effort: `bash -c "cargo test"`, `cargo +stable test` or an alias like `cargo t` get
-past it, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh is the Git Bash twin and shares
-the same mutex.
+Its mutex is the only heavy-job queue: seats no longer take the Synapse lock locks/heavy-job (docs/fleet.md
+rule 11). The command it runs sees MAILCRANE_HEAVY=1, so a script such as disk-sweep.ps1 -Apply can check
+it's inside the mutex (#721).
+In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1) refuses heavy commands that don't go
+through this wrapper; it's best-effort, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh
+is the Git Bash twin and shares the same mutex.
+
+Exit codes: the command's own; 2 for usage; 3 when it waited too long. A run stopped by its watchdog or
+by -Cancel ends with a forced exit code.
 
 .EXAMPLE
 scripts/fleet/heavy.ps1 ./gradlew ktlintCheck
 
 .EXAMPLE
 scripts/fleet/heavy.ps1 cargo test -p mailcrane-store
+
+.EXAMPLE
+scripts/fleet/heavy.ps1 -Cancel
 #>
 # No param block: every argument is passed through as it is, so the wrapped command's own options
-# (`-p`, `-Command`, `--release`) are never taken as this script's.
+# (`-p`, `-Command`, `--release`) are never taken as this script's. Only a first argument of exactly
+# -Cancel or -Release (and -Watch, used internally) is this script's own.
 $ErrorActionPreference = 'Stop'
 $Command = @($args)
 if ($Command.Count -eq 0) {
-    Write-Host 'usage: scripts/fleet/heavy.ps1 <command...>'
+    Write-Host 'usage: scripts/fleet/heavy.ps1 <command...> | -Cancel | -Release'
     exit 2
 }
+$self = $MyInvocation.MyCommand.Path
+
+# Tests point these at their own mutex and lock file, so they never wait behind a real build.
+$mutexName = if ($env:MAILCRANE_HEAVY_MUTEX) { $env:MAILCRANE_HEAVY_MUTEX } else { 'Global\mailcrane-heavy-job' }
+function Get-LockPath {
+    if ($env:MAILCRANE_HEAVY_LOCK_FILE) { return $env:MAILCRANE_HEAVY_LOCK_FILE }
+    # Machine-wide, like the mutex: a run from any clone or worktree is seen by every seat.
+    $dir = Join-Path $env:LOCALAPPDATA 'mailcrane'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    return (Join-Path $dir 'heavy.lock')
+}
+$lockPath = Get-LockPath
+
+function Get-Seat {
+    if ($env:DEV_SYNC_SEAT) { return $env:DEV_SYNC_SEAT }
+    return (Split-Path -Leaf (Get-Location))
+}
+
+function Get-StartTicks([int] $Id) {
+    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $p) { return [long]0 }
+    try { return [long]$p.StartTime.ToUniversalTime().Ticks } catch { return [long]0 }
+}
+
+# Two start times of the same process: WMI gives microseconds, Process.StartTime 100 ns ticks, so they
+# differ by a few ticks. Within 1 ms counts as the same; a reused id starts much later.
+function Test-SameStart([long] $A, [long] $B) { return ([Math]::Abs($A - $B) -lt 10000) }
+
+# Whether the process with this id is the one that was recorded (ids get reused). With an unknown start
+# time (0) it can only be "maybe": callers that would kill it pass -Sure, and then get $false.
+function Test-Alive([int] $Id, [long] $StartTicks, [switch] $Sure) {
+    if ($Id -le 0) { return $false }
+    if (-not (Get-Process -Id $Id -ErrorAction SilentlyContinue)) { return $false }
+    if ($StartTicks -le 0) { return (-not $Sure) }
+    return (Test-SameStart (Get-StartTicks $Id) $StartTicks)
+}
+
+function Read-Holder {
+    if (-not (Test-Path -LiteralPath $lockPath)) { return $null }
+    try { return (Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json) } catch { return $null }
+}
+
+# Removes the lock file only if it still names this exact run, never a newer holder's record.
+function Remove-LockIfOurs([int] $Id, [long] $StartTicks) {
+    $h = Read-Holder
+    if ($h -and [int]$h.pid -eq $Id -and [long]$h.pidStart -eq $StartTicks) {
+        Remove-Item -Force -LiteralPath $lockPath -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-SinceUtc($Holder) {
+    # Stored as ticks, so reading it back never depends on the culture.
+    return [DateTime]::new([long]$Holder.sinceTicks, [DateTimeKind]::Utc)
+}
+
+# What's wrong with a recorded holder, or $null if it looks healthy.
+function Get-Staleness($Holder) {
+    if (-not $Holder) { return $null }
+    if (-not (Test-Alive ([int]$Holder.pid) ([long]$Holder.pidStart))) { return 'its process is gone' }
+    if (-not (Test-Alive ([int]$Holder.parentPid) ([long]$Holder.parentStart))) { return 'its parent process is gone' }
+    $maxHold = if ($env:MAILCRANE_HEAVY_MAX_HOLD_MINUTES) { [int]$env:MAILCRANE_HEAVY_MAX_HOLD_MINUTES } else { 180 }
+    if (([DateTime]::UtcNow - (Get-SinceUtc $Holder)).TotalMinutes -gt $maxHold) { return "it has held the mutex for over $maxHold minutes" }
+    return $null
+}
+
+function Format-Holder($Holder) {
+    if (-not $Holder) { return 'another run' }
+    $since = (Get-SinceUtc $Holder).ToLocalTime().ToString('HH:mm:ss')
+    return "$($Holder.seat) (pid $($Holder.pid)) running $($Holder.command) since $since"
+}
+
+# Stops a process and everything under it. Returns whether it's gone afterwards.
+function Stop-Tree([int] $Id) {
+    $ErrorActionPreference = 'Continue'
+    & taskkill.exe /T /F /PID $Id 2>&1 | Out-Null
+    for ($i = 0; $i -lt 10 -and (Get-Process -Id $Id -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
+    return (-not (Get-Process -Id $Id -ErrorAction SilentlyContinue))
+}
+
+# The direct children of a process, with their start times.
+function Get-Children([int] $Id) {
+    @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $Id" -ErrorAction SilentlyContinue | ForEach-Object {
+            [pscustomobject]@{ Id = [int]$_.ProcessId; Start = [long]$_.CreationDate.ToUniversalTime().Ticks }
+        })
+}
+
+# Runs `gradlew --stop` for a recorded Gradle run, so its daemons let go of their memory (rule 52).
+function Stop-GradleDaemons($Holder) {
+    if (-not $Holder -or -not $Holder.gradlew) { return }
+    $ErrorActionPreference = 'Continue'
+    & $Holder.gradlew --stop 2>&1 | Out-Null
+}
+
+# --- heavy.ps1 -Watch <pid> <start> <parentPid> <parentStart> <callerPid> <callerStart>: the watchdog ---
+# The run's parent is the copy of heavy.ps1 that relaunched it; the caller is whoever started that copy
+# (the PowerShell tool's shell, Git Bash, a terminal). Either one dying stops the run.
+if ($Command[0] -eq '-Watch') {
+    $runPid, $runStart, $parentPid, $parentStart = [int]$Command[1], [long]$Command[2], [int]$Command[3], [long]$Command[4]
+    $callerPid, $callerStart = [int]$Command[5], [long]$Command[6]
+    $poll = if ($env:MAILCRANE_HEAVY_WATCH_SECONDS) { [double]$env:MAILCRANE_HEAVY_WATCH_SECONDS } else { 2 }
+    $children = @()
+    while (Test-Alive $runPid $runStart -Sure) {
+        if (-not (Test-Alive $parentPid $parentStart -Sure) -or
+            ($callerPid -gt 0 -and -not (Test-Alive $callerPid $callerStart -Sure))) {
+            # The lock file first: this watchdog is in the run's tree, so stopping the tree stops it too.
+            $h = Read-Holder
+            Remove-LockIfOurs $runPid $runStart
+            Write-Host "heavy: the process that started run $runPid is gone; stopping the run so it frees the mutex."
+            if ($h -and [int]$h.pid -eq $runPid) { Stop-GradleDaemons $h }
+            Stop-Tree $runPid | Out-Null
+            exit 0
+        }
+        # Remembered while the run is alive: once it's gone, its children can't be found by parent.
+        # This watchdog is one of them, and the first: stopping its own tree would end it before it
+        # reached the build.
+        $children = @(Get-Children $runPid | Where-Object { $_.Id -ne $PID })
+        Start-Sleep -Milliseconds ([int]($poll * 1000))
+    }
+    # The run itself was killed: stop what it had started, which Windows leaves running.
+    foreach ($c in $children) {
+        if (Test-SameStart (Get-StartTicks $c.Id) $c.Start) { Stop-Tree $c.Id | Out-Null }
+    }
+    Remove-LockIfOurs $runPid $runStart
+    exit 0
+}
+
+# --- heavy.ps1 -Cancel: stop this seat's own job ---
+if ($Command[0] -eq '-Cancel') {
+    $h = Read-Holder
+    $seat = Get-Seat
+    if (-not $h -or -not (Test-Alive ([int]$h.pid) ([long]$h.pidStart) -Sure)) {
+        Write-Host 'heavy: no heavy job is running.'
+        exit 1
+    }
+    if ($h.seat -ne $seat) {
+        Write-Host "heavy: the running job is $(Format-Holder $h), not $seat's; -Cancel stops only your own."
+        exit 1
+    }
+    if (-not (Stop-Tree ([int]$h.pid))) {
+        Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
+        exit 1
+    }
+    Stop-GradleDaemons $h
+    Remove-LockIfOurs ([int]$h.pid) ([long]$h.pidStart)
+    Write-Host "heavy: cancelled $(Format-Holder $h); the mutex is free."
+    exit 0
+}
+
+# --- heavy.ps1 -Release: the lead clears a stale holder ---
+if ($Command[0] -eq '-Release') {
+    if ($env:DEV_SYNC_SEAT -and $env:DEV_SYNC_SEAT -notmatch '(^|\.)lead$') {
+        Write-Host 'heavy: -Release is for the lead; use -Cancel to stop your own job.'
+        exit 1
+    }
+    $h = Read-Holder
+    if (-not $h) {
+        Write-Host 'heavy: no holder is recorded.'
+        exit 0
+    }
+    $why = Get-Staleness $h
+    if (-not $why) {
+        Write-Host "heavy: $(Format-Holder $h) looks healthy; not touching it."
+        exit 1
+    }
+    $holderPid = [int]$h.pid
+    if (Test-Alive $holderPid ([long]$h.pidStart) -Sure) {
+        if (-not (Stop-Tree $holderPid)) {
+            Write-Host "heavy: couldn't stop $(Format-Holder $h); nothing changed."
+            exit 1
+        }
+        Stop-GradleDaemons $h
+    } elseif ((Get-Process -Id $holderPid -ErrorAction SilentlyContinue) -and [long]$h.pidStart -le 0) {
+        # A live process with that id that can't be proved to be the recorded one: never kill it.
+        Write-Host "heavy: can't tell whether pid $holderPid is still the recorded holder; not touching it."
+        exit 1
+    }
+    Remove-LockIfOurs $holderPid ([long]$h.pidStart)
+    Write-Host "heavy: released $(Format-Holder $h): $why."
+    exit 0
+}
+
+# --- A command. First, unless this is already the child: relaunch in a child powershell.exe ---
+$myParent = [int](Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+if ($env:MAILCRANE_HEAVY_PARENT -ne "$myParent") {
+    # The child checks the marker against its own parent's id, so a value inherited from anywhere else
+    # never makes a shell skip the relaunch.
+    $env:MAILCRANE_HEAVY_PARENT = "$PID"
+    $ErrorActionPreference = 'Continue'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $self @Command
+    $code = $LASTEXITCODE
+    Remove-Item Env:\MAILCRANE_HEAVY_PARENT -ErrorAction SilentlyContinue
+    exit $code
+}
+# The wrapped command must not inherit the marker.
+Remove-Item Env:\MAILCRANE_HEAVY_PARENT -ErrorAction SilentlyContinue
 
 $exe = $Command[0]
 $arguments = @($Command | Select-Object -Skip 1)
-$isGradle = [bool]($Command | Where-Object { $_ -match 'gradlew' })
+$gradlewArg = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -First 1
+$isGradle = [bool]$gradlewArg
 $isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
+$minFree = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { 4096 }
+$memoryPoll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 30 }
+$mutexPoll = if ($env:MAILCRANE_HEAVY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_POLL_SECONDS } else { 15 }
+# 540 s: under the 600 s after which a seat's harness moves a command to the background, where it
+# invites TaskStop (how today's orphan started).
+$maxWait = if ($env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS) { [double]$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS } else { 540 }
+$deadline = [DateTime]::UtcNow.AddSeconds($maxWait)
 
 # Free memory in MB. Tests point MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
 function Get-FreeMB {
@@ -56,72 +285,108 @@ function Get-FreeMB {
     return [int]($os.FreePhysicalMemory / 1024)
 }
 
-# Waits until enough memory is free for a Gradle build, saying what uses the most meanwhile.
+function Exit-Busy([string] $Why) {
+    Write-Host "heavy: busy: $Why; waited $([int]$maxWait) s, try later."
+    exit 3
+}
+
+# Waits, without the mutex, until enough memory is free for a Gradle build.
 function Wait-ForMemory {
-    $minFree = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { 4096 }
-    $poll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [int]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 30 }
     while ($true) {
         $free = Get-FreeMB
         if ($free -ge $minFree) { return }
+        if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($free MB free, Gradle needs $minFree MB)" }
         Write-Host "heavy: waiting for memory: $free MB free, Gradle needs $minFree MB. Using the most:"
         Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
             Write-Host ("heavy:   {0,-24} {1,6} MB (pid {2})" -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB), $_.Id)
         }
-        Start-Sleep -Seconds $poll
+        Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
     }
 }
 
 if ($isCargo -and -not $env:RUSTC_WRAPPER -and (Get-Command sccache -ErrorAction SilentlyContinue)) {
-    # The main checkout, also from a worktree: the cache is shared by every seat.
+    # The main checkout, also from a worktree: the cache is shared by every seat. Outside a repository
+    # git writes to stderr, which must not stop the run.
+    $ErrorActionPreference = 'Continue'
     $common = (& git rev-parse --path-format=absolute --git-common-dir 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $common) {
+    $gitOk = $LASTEXITCODE -eq 0
+    $ErrorActionPreference = 'Stop'
+    if ($gitOk -and $common) {
         $env:RUSTC_WRAPPER = 'sccache'
         $env:SCCACHE_DIR = Join-Path (Split-Path -Parent $common) '.worktrees\sccache'
         $env:SCCACHE_CACHE_SIZE = '10G'
     }
 }
 
-$name = 'Global\mailcrane-heavy-job'
-$infoDir = Join-Path $env:LOCALAPPDATA 'mailcrane'
-New-Item -ItemType Directory -Force $infoDir | Out-Null
-$info = Join-Path $infoDir (($name -replace '^Global\\', '') + '.info')
+# The watchdog: a separate process, so it outlives a hung or killed run (#649). It exits once the run
+# has ended, after stopping anything the run left behind.
+$myStart = Get-StartTicks $PID
+$parentStart = Get-StartTicks $myParent
+$caller = [int](Get-CimInstance Win32_Process -Filter "ProcessId = $myParent" -ErrorAction SilentlyContinue).ParentProcessId
+$callerStart = if ($caller -gt 0) { Get-StartTicks $caller } else { [long]0 }
+if ($callerStart -le 0) { $caller = 0 }
+Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$self`"", '-Watch',
+    "$PID", "$myStart", "$myParent", "$parentStart", "$caller", "$callerStart"
+) | Out-Null
 
-$mutex = [System.Threading.Mutex]::new($false, $name)
+$mutex = [System.Threading.Mutex]::new($false, $mutexName)
 $held = $false
 $code = 1
 try {
     while (-not $held) {
-        try {
-            $held = $mutex.WaitOne([TimeSpan]::FromSeconds(15))
-        } catch [System.Threading.AbandonedMutexException] {
-            # Its holder was killed: the mutex is ours now, and nothing is left stale.
-            $held = $true
+        if ($isGradle) { Wait-ForMemory }
+        $reported = $null
+        while (-not $held) {
+            try {
+                $held = $mutex.WaitOne([TimeSpan]::FromSeconds($mutexPoll))
+            } catch [System.Threading.AbandonedMutexException] {
+                # Its holder was killed: the mutex is ours now, and nothing is left stale.
+                $held = $true
+            }
+            if ($held) { break }
+            $h = Read-Holder
+            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy (Format-Holder $h) }
+            $line = "heavy: waiting for $(Format-Holder $h)"
+            $stale = Get-Staleness $h
+            if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
+            if ($line -ne $reported) { Write-Host $line; $reported = $line }
         }
-        if (-not $held) {
-            $who = if (Test-Path $info) { (Get-Content -Raw $info).Trim() } else { 'another run' }
-            Write-Host "heavy: waiting for $who"
+        # Checked again while holding the mutex: another job may have taken the memory meanwhile.
+        if ($isGradle -and (Get-FreeMB) -lt $minFree) {
+            $mutex.ReleaseMutex()
+            $held = $false
+            if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory (it dropped again under $minFree MB)" }
+            Write-Host 'heavy: memory dropped before starting; letting go and waiting again.'
+            Start-Sleep -Milliseconds ([int]($memoryPoll * 1000))
         }
     }
-    $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { Split-Path -Leaf (Get-Location) }
     $label = ($Command -join ' ')
     if ($label.Length -gt 120) { $label = $label.Substring(0, 120) + '...' }
-    "$seat (pid $PID) since $(Get-Date -Format HH:mm:ss): $label" | Set-Content -Encoding utf8 $info
+    $gradlewPath = $null
+    if ($isGradle) {
+        $resolved = Resolve-Path -LiteralPath $gradlewArg -ErrorAction SilentlyContinue
+        $gradlewPath = if ($resolved) { $resolved.Path } else { $gradlewArg }
+    }
+    [pscustomobject]@{
+        pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
+        seat = Get-Seat; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
+    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $lockPath
 
-    # Checked while holding the mutex, so no other heavy job starts and takes the memory meanwhile.
-    if ($isGradle) { Wait-ForMemory }
-
+    # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It
+    # guards against mistakes, not malice: anyone can set it.
+    $env:MAILCRANE_HEAVY = '1'
     & $exe @arguments
     $code = $LASTEXITCODE
     if ($null -eq $code) { $code = 0 }
 
     if ($isGradle) {
         # Daemons keep their memory after the build (rule 52): stop them before letting go.
-        $gradlew = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -First 1
-        & $gradlew --stop | Out-Null
+        & $gradlewArg --stop | Out-Null
     }
 } finally {
     if ($held) {
-        Remove-Item -Force $info -ErrorAction SilentlyContinue
+        Remove-LockIfOurs $PID $myStart
         $mutex.ReleaseMutex()
     }
     $mutex.Dispose()

@@ -107,6 +107,9 @@ fun MessageListScreen(
     onOpenThread: (Long, String) -> Unit = { _, _ -> },
     /** The ids shown, in order, for next/previous message (M4-13). */
     onShownMessages: (List<Long>) -> Unit = {},
+    /** An Undo handed over by a conversation that closed while offering it (#571), and its "shown". */
+    handedUndo: UndoOffer? = null,
+    onHandedUndoShown: () -> Unit = {},
     viewModel: MessageListViewModel =
         hiltViewModel<MessageListViewModel, MessageListViewModel.Factory>(
             key = "folder-$folderId",
@@ -139,6 +142,15 @@ fun MessageListScreen(
             onDone = viewModel::undoOfferDone,
             dismissShowing = snackbar::dismissShownUndo,
         )
+    }
+    val handedShown by rememberUpdatedState(onHandedUndoShown)
+    LaunchedEffect(handedUndo) {
+        val offer = handedUndo ?: return@LaunchedEffect
+        try {
+            if (showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
+        } finally {
+            handedShown()
+        }
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     var moving by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -738,6 +750,8 @@ internal fun SwipeableRow(
     /** TalkBack's label for an action on this row. */
     a11yLabel: (SwipeAction) -> Int,
     onSwipe: (SwipeAction) -> Unit,
+    /** Whether an action takes the row out of its list, so it stays swiped away until the list drops it. */
+    removesRow: (SwipeAction) -> Boolean = ::swipeRemovesRow,
     /**
      * For Settings' sample row (#553): when set, a swipe reports its direction (`true` for start to end)
      * instead of running [onSwipe], the row always springs straight back, and TalkBack gets one action per
@@ -784,6 +798,7 @@ internal fun SwipeableRow(
     val currentRight by rememberUpdatedState(right)
     val currentLeft by rememberUpdatedState(left)
     val currentOnSwipe by rememberUpdatedState(onSwipe)
+    val currentRemovesRow by rememberUpdatedState(removesRow)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
@@ -793,7 +808,7 @@ internal fun SwipeableRow(
                 val toward = currentOnSwipeToward
                 if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
-                    if (toward == null && swipeRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                    if (toward == null && currentRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
                     state.reset()
                 }
             }

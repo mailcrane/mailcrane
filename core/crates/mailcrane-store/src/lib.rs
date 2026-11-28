@@ -45,12 +45,24 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let urgent_key = Some(path.as_ref().to_string_lossy().into_owned());
         let mut conn = Connection::open(path.as_ref())?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         // Check before any pragma that could write to the file.
-        migrate::check_version(&conn, migrate::MIGRATIONS)?;
+        let found = migrate::check_version(&conn, migrate::MIGRATIONS)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        migrate::run(&mut conn, migrate::MIGRATIONS)?;
+        if found < i64::try_from(migrate::MIGRATIONS.len()).unwrap_or(i64::MAX) {
+            // An upgrade: one store of this process migrates at a time, and
+            // every open waits for it as long as a big rebuild takes, rather
+            // than failing after the usual timeout while it holds the write
+            // lock (#658 review). The others then find nothing left to do.
+            let _one_at_a_time = MIGRATING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            conn.busy_timeout(MIGRATION_BUSY_TIMEOUT)?;
+            let migrated = migrate::run(&mut conn, migrate::MIGRATIONS);
+            conn.busy_timeout(BUSY_TIMEOUT)?;
+            migrated?;
+        }
         // After opening, so the file exists and its canonical path is known.
         let scope = if is_memory_path(path.as_ref()) {
             memory_scope()
@@ -67,7 +79,7 @@ impl Store {
     /// Opens a fresh in-memory database at the newest schema.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate::run(&mut conn, migrate::MIGRATIONS)?;
         Ok(Store {
@@ -141,6 +153,17 @@ impl Store {
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 }
+
+/// How long a statement waits for another connection's lock.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
+
+/// How long an open waits for the write lock while the schema is being
+/// upgraded: a rebuild of a big mailbox can take far longer than
+/// [`BUSY_TIMEOUT`] on a slow phone (#658 review).
+const MIGRATION_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Held while a store of this process runs pending migrations.
+static MIGRATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// For each database (by the path it was opened with), how many threads
 /// in this process are writing something the user waits for right now (see
@@ -288,4 +311,35 @@ pub(crate) fn is_busy(error: &rusqlite::Error) -> bool {
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{others_urgent, urgent_writes};
+
+    /// The property behind "urgent writes on one database never delay another" (#673), without a
+    /// clock: a write yields exactly when [`others_urgent`] is true for its own database.
+    #[test]
+    fn an_urgent_write_marks_only_its_own_database() {
+        let (inside_tx, inside) = std::sync::mpsc::channel();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let urgent = std::thread::spawn(move || {
+            urgent_writes("/tmp/urgent-673-a.db", || {
+                let _ = inside_tx.send(());
+                let _ = done.recv_timeout(std::time::Duration::from_secs(10));
+            });
+        });
+        let entered = inside.recv().is_ok();
+        let own = others_urgent("/tmp/urgent-673-a.db");
+        let other = others_urgent("/tmp/urgent-673-b.db");
+        let _ = done_tx.send(());
+        let joined = urgent.join().is_ok();
+        assert!(entered && joined);
+        assert!(own, "writes on the same database yield");
+        assert!(!other, "writes on another database never yield");
+        assert!(
+            !others_urgent("/tmp/urgent-673-a.db"),
+            "cleared once it's done"
+        );
+    }
 }

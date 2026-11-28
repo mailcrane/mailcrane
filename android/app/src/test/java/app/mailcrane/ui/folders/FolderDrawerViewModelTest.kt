@@ -47,6 +47,23 @@ private class FakeFolders(
     var refreshFailure: SyncErrorKind? = null
     var listFailure: SyncErrorKind? = null
     var messagesFailure: SyncErrorKind? = null
+
+    /** The ids each folder (null: the Unified Inbox) still lists, for `stillListed`, and what was asked. */
+    var listed: Map<Long?, Set<Long>> = emptyMap()
+    val stillListedAsked = mutableListOf<Pair<Long?, List<Long>>>()
+    var threadMessages: List<MessageSummary> = emptyList()
+
+    override suspend fun stillListed(
+        folderId: Long?,
+        messageIds: List<Long>,
+    ): List<Long> {
+        messagesFailure?.let { throw SyncFailure.Failed(it) }
+        stillListedAsked += folderId to messageIds
+        return messageIds.filter { it in listed[folderId].orEmpty() }
+    }
+
+    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = threadMessages
+
     var refreshCalls = 0
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
@@ -301,6 +318,51 @@ class FolderDrawerViewModelTest {
             val core = FakeFolders(stored = listOf(INBOX))
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             core.messagesFailure = SyncErrorKind.STORAGE
-            assertEquals(emptyList<Long>(), vm.idsNow(Origin(INBOX.id, null, listOf(10L, 20L))))
+            assertEquals(emptyList<Long>(), vm.idsNow(Origin(INBOX.id, null, listOf(10L, 20L)), listOf(10L)))
+        }
+
+    @Test
+    fun aFolderNeighbourIsAskedAboutDirectlyHoweverMuchMailArrived() =
+        runTest {
+            // #580: the neighbour (id 7) now sits under more than 50 new messages; the old window of the newest
+            // `shown + 50` missed it. Asked about by id, it is still there; the one moved away (8) isn't.
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.listed = mapOf(INBOX.id to setOf(7L) + (100L..200L).toSet())
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(listOf(7L), vm.idsNow(Origin(INBOX.id, null, listOf(7L, 9L, 8L)), listOf(7L, 8L)))
+            assertEquals(listOf(INBOX.id to listOf(7L, 8L)), core.stillListedAsked)
+        }
+
+    @Test
+    fun aUnifiedInboxNeighbourIsAskedAboutAcrossTheInboxes() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.listed = mapOf(null to setOf(3L))
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(listOf(3L), vm.idsNow(Origin(UNIFIED_FOLDER_ID, null, listOf(3L, 4L)), listOf(3L)))
+            assertEquals(listOf<Pair<Long?, List<Long>>>(null to listOf(3L)), core.stillListedAsked)
+        }
+
+    @Test
+    fun aConversationIsStillReadWhole() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.threadMessages = listOf(5L, 6L).map(::summaryOf)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(listOf(5L, 6L), vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 20L, 6L)), listOf(5L, 6L)))
+            assertTrue("a conversation is read whole, not asked about", core.stillListedAsked.isEmpty())
         }
 }
+
+private fun summaryOf(id: Long) =
+    MessageSummary(
+        id = id,
+        fromName = "Ann",
+        fromAddr = "ann@example.org",
+        subject = "Message $id",
+        snippet = "",
+        date = id,
+        isSeen = true,
+        isFlagged = false,
+        hasAttachments = false,
+    )

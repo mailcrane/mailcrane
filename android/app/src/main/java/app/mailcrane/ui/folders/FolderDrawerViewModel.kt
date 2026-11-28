@@ -2,6 +2,7 @@ package app.mailcrane.ui.folders
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.StartLog
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -84,6 +85,7 @@ class FolderDrawerViewModel
         private var pendingStart: Long? = startFolderId?.takeIf { it != UNIFIED_FOLDER_ID }
 
         init {
+            StartLog.drawerCreated(startFolderId, _state.value.selectedFolderId)
             viewModelScope.launch {
                 // Unread counts follow message and folder changes. A sync sends many events; one
                 // re-read after a burst is enough.
@@ -123,26 +125,25 @@ class FolderDrawerViewModel
         }
 
         /**
-         * The messages of [origin]'s list as they are now, read from the store: the conversation's, or the
-         * newest of the folder (the Unified Inbox too), as many as it showed and a page more. For "After
-         * deleting or moving": one pane, the list isn't shown while a message is open, so the order it last
-         * reported may still hold a message that left meanwhile (#514). Empty when the list can't be read, so
-         * the list shows instead of a neighbour (#566 review).
+         * Which of [candidates] (the open message's neighbours) [origin]'s list still holds, read from the store:
+         * the conversation's messages, or for a folder or the Unified Inbox, the candidates themselves asked
+         * about, however much mail arrived since (#580). For "After deleting or moving": one pane, the list isn't
+         * shown while a message is open, so the order it last reported may still hold a message that left
+         * meanwhile (#514). Empty when the list can't be read, so the list shows instead (#566 review).
          */
-        suspend fun idsNow(origin: Origin): List<Long> {
-            val window = origin.order.size + ORIGIN_SLACK
-            val messages =
-                try {
-                    when {
-                        origin.threadId != null -> core.listThreadMessages(origin.threadId)
-                        origin.folderId == UNIFIED_FOLDER_ID -> core.listUnifiedInbox(0, window)
-                        else -> core.listMessages(origin.folderId, 0, window)
-                    }
-                } catch (e: SyncFailure) {
-                    return emptyList()
+        suspend fun idsNow(
+            origin: Origin,
+            candidates: List<Long>,
+        ): List<Long> =
+            try {
+                when {
+                    origin.threadId != null -> core.listThreadMessages(origin.threadId).map { it.id }
+                    origin.folderId == UNIFIED_FOLDER_ID -> core.stillListed(null, candidates)
+                    else -> core.stillListed(origin.folderId, candidates)
                 }
-            return messages.map { it.id }
-        }
+            } catch (e: SyncFailure) {
+                emptyList()
+            }
 
         /** Tries again after the folder list couldn't be loaded. */
         fun retry() {
@@ -202,9 +203,6 @@ class FolderDrawerViewModel
             }
         }
     }
-
-/** How many messages past the shown ones [FolderDrawerViewModel.idsNow] reads, for mail that arrived since. */
-private const val ORIGIN_SLACK = 50
 
 /** The folder to open when none is: the inbox, else [preferred], else the first one. */
 internal fun defaultFolder(

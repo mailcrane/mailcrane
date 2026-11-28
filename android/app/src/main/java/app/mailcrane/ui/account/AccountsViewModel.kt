@@ -2,6 +2,7 @@ package app.mailcrane.ui.account
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.StartLog
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.RemoveAccountFailure
@@ -90,13 +91,20 @@ class AccountsViewModel
         init {
             viewModelScope.launch {
                 val accounts = core.listAccounts()
+                val view = settings.startView.first()
                 val choice =
                     startChoice(
-                        settings.startView.first(),
+                        view,
                         accounts.map { it.id },
                         settings.lastAccountId.first(),
                         settings.lastFolderId.first(),
                     )
+                StartLog.choice(
+                    StartView.encode(view).substringBefore(':'),
+                    choice.accountId != null,
+                    choice.unified,
+                    choice.folderId,
+                )
                 if (choice.resetToLast) settings.setStartView(StartView.Last)
                 // In the same state update as the account, so no frame shows the inbox first (#373 review).
                 reload(

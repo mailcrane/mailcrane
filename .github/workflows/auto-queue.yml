@@ -1,0 +1,117 @@
+# Queues a fleet PR as soon as review has cleared its head and every merge
+# guard passes, so a green, cleared PR doesn't wait for the lead (#690).
+#
+#   uncleared  A push to a PR makes its clearance stale: it removes the
+#              `review-cleared` label. Built-in token, nothing checked out.
+#   queue      Runs scripts/fleet/auto-queue.ps1 from main: for each open PR
+#              with `review-cleared`, it checks the fleet label, no wip/hold,
+#              not already queued, review's `mailbot-review/cleared` commit
+#              status on the current head (only a writer can set one; a
+#              comment on this public repository proves nothing), no
+#              merge-queue removal since that clearance, and closed "Depends
+#              on" items, then hands over to merge.ps1, the same guards the
+#              lead runs by hand. It queues PRs into main and squash-merges
+#              PRs into website, both with --match-head-commit.
+#
+# Triggers: review's status, the label being added, CI finishing
+# (workflow_run), every 5 minutes as a fallback, and by hand. The queue job always runs main's own
+# code: it checks out `main`, never a PR's branch, and runs nothing from a PR.
+#
+# Token: the roadmap GitHub App's (ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY;
+# #599), which now does two jobs: the roadmap sync PR, and queueing here (the
+# lead's decision on #690). Queue entries made with the built-in token don't
+# start merge_group CI, so the queue would stall. The app token is minted only
+# in the queue job, with contents and pull-requests write only, and the action
+# masks it and revokes it when the job ends. Without the app (a fork, or before
+# setup) the job says so and queues nothing.
+#
+# The fleet's account (the author merge.ps1 accepts) comes from the repository
+# variable FLEET_ACCOUNT, since an app token has no user. Without it the job
+# queues nothing.
+name: Auto-queue
+
+on:
+  # The trigger has to see label events on PRs. It checks out no PR code and
+  # runs nothing from the PR (see above); the uncleared job only edits a label.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [labeled, synchronize]
+  # Review sets mailbot-review/cleared with the fleet's own token, so this fires.
+  status:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  uncleared:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'synchronize' &&
+      contains(github.event.pull_request.labels.*.name, 'review-cleared')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: A new head isn't cleared yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: gh pr edit "$PR" --repo "$REPO" --remove-label review-cleared
+
+  queue:
+    if: >-
+      github.repository == 'mailcrane/mailcrane' && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'status' && github.event.context == 'mailbot-review/cleared' &&
+          github.event.state == 'success') ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
+          github.event.label.name == 'review-cleared'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One run at a time: two runs could otherwise both queue the same PR.
+    concurrency:
+      group: auto-queue
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      # Secrets can't be tested in `if:`; this says only whether one is set.
+      HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
+      FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+    steps:
+      - name: Get the roadmap app's token
+        id: app
+        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true' && env.FLEET_ACCOUNT != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ROADMAP_APP_ID }}
+          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Say why nothing is queued
+        if: steps.app.outcome != 'success'
+        run: echo "::notice::Auto-queue needs ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY and the FLEET_ACCOUNT variable; until they're set, nothing is queued and the lead queues by hand."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.app.outcome == 'success'
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Queue every cleared PR that passes the guards
+        if: steps.app.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          REPO: ${{ github.repository }}
+        run: scripts/fleet/auto-queue.ps1 -Repo $env:REPO

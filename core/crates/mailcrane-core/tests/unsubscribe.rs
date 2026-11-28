@@ -102,8 +102,9 @@ async fn http_urls_are_never_posted_to() {
 
 #[tokio::test]
 async fn a_server_that_never_answers_times_out() {
+    const SERVER_DELAY: Duration = Duration::from_secs(60);
     let server = FakeHttps::builder()
-        .delay(Duration::from_secs(60))
+        .delay(SERVER_DELAY)
         .start()
         .await
         .expect("server");
@@ -114,8 +115,10 @@ async fn a_server_that_never_answers_times_out() {
         .expect_err("timeout");
     assert!(matches!(err, UnsubscribeError::Timeout), "{err:?}");
     let took = started.elapsed();
+    // Our own timeout, not the server's answer: no sooner than it, and before the server (#673: no
+    // tight upper bound, which a loaded runner can miss).
     assert!(
-        took >= Duration::from_secs(14) && took < Duration::from_secs(20),
+        took >= Duration::from_secs(14) && took < SERVER_DELAY,
         "{took:?}"
     );
 }

@@ -6,22 +6,28 @@ The lead's merge step (#628): checks every condition in docs/fleet.md
 .DESCRIPTION
 Read-only except the final `gh pr merge`. In order, it refuses when:
 
-1. the PR isn't open, its base isn't `main` (rule 42), it lacks the `fleet`
-   label, or someone other than the maintainer opened it (the fleet acts as
-   the maintainer; a contributor's PR is never the fleet's to merge). The
-   one exception is Renovate (`app/renovate`) with the `dependencies` label
-   (#609);
-2. it is a draft, `ci-ok` hasn't passed on its head, it has a merge
-   conflict, or a review thread is unresolved;
-3. its diff touches `android/` without `qa-verified` or `qa-light`
-   (rule 53);
-4. the head isn't -ReviewedHead (the commit review cleared), which is
+1. the PR isn't open, its base isn't `main` (rule 42) or `website`, it
+   lacks the `fleet` label, or someone other than the maintainer opened it
+   (the fleet acts as the maintainer; a contributor's PR is never the
+   fleet's to merge). The one exception is Renovate (`app/renovate`) with
+   the `dependencies` label (#609);
+2. review hasn't cleared the head: no `mailbot-review/cleared` commit
+   status set to success on it by the fleet's account (#690); or a
+   "Depends on #N" in its body isn't merged or closed yet (#647);
+3. it is a draft, its CI hasn't passed on its head (`ci-ok` into main,
+   `build` into website), it has a merge conflict, or a review thread is
+   unresolved;
+4. its diff touches `android/` without `qa-verified` or `qa-light`
+   (rule 53); into website, anything outside `website/` and
+   `docs/changelog.d/`;
+5. the head isn't -ReviewedHead (the commit review cleared), which is
    required.
 
 It prints the diff's file list first (rule 36). If everything holds it runs
-`gh pr merge <n> --auto --match-head-commit <head>` (no --squash: the merge
-queue sets the method), then prints the queue state GitHub reports, never a
-fixed line (rule 46).
+`gh pr merge <n> --auto --match-head-commit <head>` into main (no --squash:
+the merge queue sets the method), or `gh pr merge <n> --squash
+--match-head-commit <head>` into website (no queue there), then prints the
+state GitHub reports, never a fixed line (rule 46).
 
 Exit codes: 0 queued (or merged), 2 refused (the reason is printed), 1 an
 error (gh failed, or the PR doesn't exist).
@@ -70,14 +76,25 @@ function Invoke-Gh([string[]] $Arguments) {
 # so the check alone can't say what failed (#681). $null if it can't tell.
 function Get-FirstFailedStep($Check) {
     if ("$($Check.detailsUrl)" -notmatch '/actions/runs/(\d+)') { return $null }
-    $jq = '[.jobs[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty'
-    return Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])/jobs?filter=latest", '--jq', $jq)
+    # Filtered here, not with --jq: Windows PowerShell splits a native argument that holds double
+    # quotes, so a jq filter with strings never reached gh intact (#687).
+    $raw = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])/jobs?filter=latest")
+    if (-not $raw) { return $null }
+    foreach ($job in ($raw | ConvertFrom-Json).jobs) {
+        foreach ($step in $job.steps) {
+            if ($step.conclusion -eq 'failure') { return "$($job.name) > $($step.name)" }
+        }
+    }
+    return $null
 }
+
+. (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'depends-on.ps1')
 
 $owner, $name = $Repo.Split('/', 2)
 
 $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
-    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable')
+    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable,body')
 if (-not $json) { Exit-Error "can't read #$Pr (gh pr view failed)." }
 $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
@@ -89,11 +106,14 @@ foreach ($f in $files) { Write-Output "  $f" }
 
 # 1. Whose PR, and into what.
 if ($info.state -ne 'OPEN') { Exit-Refused "it is $($info.state.ToLowerInvariant()), not open." }
-if ($info.baseRefName -ne 'main') {
+$website = $info.baseRefName -eq 'website'
+if ($info.baseRefName -ne 'main' -and -not $website) {
     Exit-Refused "its base is '$($info.baseRefName)', not main. Merge the parent first, then retarget it (rule 42)."
 }
 if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fleet merges only its own PRs.' }
-$me = Invoke-Gh @('api', 'user', '--jq', '.login')
+# The fleet's account: who gh is signed in as, or MERGE_FLEET_ACCOUNT where gh runs as an app that has
+# no user (the auto-queue workflow, #690).
+$me = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { Invoke-Gh @('api', 'user', '--jq', '.login') }
 if (-not $me) { Exit-Error "can't tell who gh is signed in as." }
 # Renovate's dependency PRs (#609) are a bot's, not a person's: accepted only with the dependencies label,
 # and, like every PR, only once review cleared the head and ci-ok passed (checked below).
@@ -107,16 +127,28 @@ if ($renovate) {
     Exit-Refused "it was opened by $($info.author.login), not by the fleet's account ($($me.Trim()))."
 }
 
-# 2. Ready, green, mergeable, every thread resolved.
+# 2. Review cleared this exact head: a commit status only a writer can set (#690).
+$clearedAt = Get-ReviewClearance $Repo $head $me.Trim()
+if (-not $clearedAt) {
+    Exit-Refused "review hasn't cleared this head: no $ReviewStatusContext status set to success on $($head.Substring(0, 7)) by $($me.Trim())."
+}
+
+# Every "Depends on #N" in the body is done (#647): merged PRs and closed issues.
+$deps = Get-OpenDependencies $Repo "$($info.body)"
+if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not merged or closed yet." }
+
+# 3. Ready, green, mergeable, every thread resolved.
 if ($info.isDraft) { Exit-Refused 'it is a draft.' }
-# Every ci-ok run on the head must have passed (a head can have several, such as a label run).
-$ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq 'ci-ok' })
+# Every run of the head's CI check must have passed (a head can have several, such as a label run):
+# ci-ok into main, the site's build into website.
+$ciName = if ($website) { 'build' } else { 'ci-ok' }
+$ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq $ciName })
 $bad = @($ciOk | Where-Object { "$($_.conclusion)" -ne 'SUCCESS' })
-if ($ciOk.Count -eq 0) { Exit-Refused 'ci-ok on the head is missing, not success.' }
+if ($ciOk.Count -eq 0) { Exit-Refused "$ciName on the head is missing, not success." }
 if ($bad.Count -gt 0) {
     $ciState = "$($bad[0].conclusion)"
     if (-not $ciState) { $ciState = 'running' }
-    $why = "ci-ok on the head is $($ciState.ToLowerInvariant()), not success."
+    $why = "$ciName on the head is $($ciState.ToLowerInvariant()), not success."
     if ($ciState -in @('FAILURE', 'CANCELLED')) {
         $first = Get-FirstFailedStep $bad[0]
         if ($first) { $why += " First failed step: $first." }
@@ -130,7 +162,14 @@ $threads = Invoke-Gh @('api', 'graphql', '-f', "query=$threadQuery", '-f', "o=$o
 if ($null -eq $threads) { Exit-Error "can't read #$Pr's review threads." }
 if ([int]$threads -gt 0) { Exit-Refused "$threads review thread(s) are unresolved." }
 
-# 3. android/ needs QA (rule 53), checked against the files, not the title.
+# 4. Into website: only the site and changelog fragments. android/ needs QA (rule 53). Both are checked
+#    against the files, not the title.
+if ($website) {
+    $outside = @($files | Where-Object { $_ -notlike 'website/*' -and $_ -notlike 'docs/changelog.d/*' })
+    if ($outside.Count -gt 0) {
+        Exit-Refused "it goes into website but changes $($outside.Count) file(s) outside website/ and docs/changelog.d/ ($($outside[0]))."
+    }
+}
 $android = @($files | Where-Object { $_ -like 'android/*' })
 if ($android.Count -gt 0) {
     $qa = @($labels | Where-Object { $_ -in 'qa-verified', 'qa-light' })
@@ -140,7 +179,7 @@ if ($android.Count -gt 0) {
     Write-Output "merge: android/ changed; QA: $($qa -join ', ')."
 }
 
-# 4. The head review cleared.
+# 5. The head review cleared.
 if (-not $head.StartsWith($ReviewedHead, [StringComparison]::OrdinalIgnoreCase)) {
     Exit-Refused "the head moved: review cleared $ReviewedHead, the head is now $head."
 }
@@ -150,8 +189,9 @@ if ($DryRun) {
     exit 0
 }
 
-# Queue it on exactly this head.
-$merged = Invoke-Gh @('pr', 'merge', "$Pr", '--repo', $Repo, '--auto', '--match-head-commit', $head)
+# Queue it on exactly this head (into website: merge it, squashed; that branch has no queue).
+$how = if ($website) { @('--squash') } else { @('--auto') }
+$merged = Invoke-Gh (@('pr', 'merge', "$Pr", '--repo', $Repo) + $how + @('--match-head-commit', $head))
 if ($null -eq $merged) { Exit-Error "gh pr merge failed for #$Pr (see gh's message by running it by hand)." }
 
 # What GitHub says now (rule 46).

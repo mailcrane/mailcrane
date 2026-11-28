@@ -4,7 +4,7 @@ mod suite {
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::{ClientConfig, RootCertStore};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -430,14 +430,16 @@ mod suite {
         stream.write_all(b"a1 IDLE\r\n").await.expect("idle");
         let continuation = imap_read_line(&mut stream).await;
         assert!(continuation.contains("idling"));
-        let start = Instant::now();
         server
             .mailbox()
             .deliver("INBOX", b"From: bob@example.com\r\n\r\nB".to_vec())
             .await;
-        let notification = imap_read_line(&mut stream).await;
+        // Pushed: the client sent nothing after IDLE. Only a hang guard on the wait (#673).
+        let notification =
+            tokio::time::timeout(Duration::from_secs(60), imap_read_line(&mut stream))
+                .await
+                .expect("EXISTS pushed during IDLE");
         assert!(notification.contains("EXISTS"));
-        assert!(start.elapsed() < Duration::from_secs(1));
         server.shutdown().await;
     }
 

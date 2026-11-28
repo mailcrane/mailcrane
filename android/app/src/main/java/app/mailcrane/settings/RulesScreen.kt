@@ -49,6 +49,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -596,10 +597,19 @@ internal fun RulesList(
                     },
                     trailingContent = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { onMove(rule.id, -1) }, enabled = index > 0) { Text("↑") }
-                            TextButton(onClick = { onMove(rule.id, 1) }, enabled = index < state.rules.lastIndex) {
-                                Text("↓")
-                            }
+                            // Named after the rule they move, with the arrow left out of what TalkBack reads (#593).
+                            val moveUp = moveLabel(rule.rule.name, index + 1, up = true)
+                            val moveDown = moveLabel(rule.rule.name, index + 1, up = false)
+                            TextButton(
+                                onClick = { onMove(rule.id, -1) },
+                                enabled = index > 0,
+                                modifier = Modifier.semantics { contentDescription = moveUp },
+                            ) { Text("↑", Modifier.clearAndSetSemantics {}) }
+                            TextButton(
+                                onClick = { onMove(rule.id, 1) },
+                                enabled = index < state.rules.lastIndex,
+                                modifier = Modifier.semantics { contentDescription = moveDown },
+                            ) { Text("↓", Modifier.clearAndSetSemantics {}) }
                             // A rule with nothing left to do stays off until it's edited (#323).
                             val canSwitch = rule.rule.enabled || rule.rule.actions.isNotEmpty()
                             // One toggleable element named after its rule, so TalkBack says which rule it turns
@@ -869,11 +879,35 @@ private fun SwitchLine(
     checked: Boolean,
     onChange: (Boolean) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    // One toggleable element, so TalkBack reads the label with the switch and a tap on the label toggles it
+    // (#593); the Switch only draws it.
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(label, Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
+
+/**
+ * What TalkBack reads for a rule's move up or down button (#593): "Move <name> up", or the rule's [position] when
+ * its name is blank (one saved by an older build or from the server).
+ */
+@Composable
+private fun moveLabel(
+    name: String,
+    position: Int,
+    up: Boolean,
+): String =
+    if (name.isBlank()) {
+        stringResource(if (up) R.string.rules_move_up_position else R.string.rules_move_down_position, position)
+    } else {
+        stringResource(if (up) R.string.rules_move_up else R.string.rules_move_down, name)
+    }
 
 @Composable
 private fun <T> KindMenu(

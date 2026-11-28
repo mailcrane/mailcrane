@@ -1,0 +1,136 @@
+<#
+.SYNOPSIS
+Tests pr-sweep.ps1 (#687) on a fixture of open PRs shaped like today's: a PR ejected from the merge
+queue for a conflict (#619 at 17:29), a red run whose jobs all read "cancelled" (#679), conflicts, a
+head with no CI, a PR cleared in a review comment and waiting for the lead (#671), and quiet ones.
+
+.EXAMPLE
+scripts/fleet/pr-sweep.test.ps1
+Prints "ok" and exits 0, or the failed checks and exits 1.
+#>
+$ErrorActionPreference = 'Stop'
+$env:PR_SWEEP_LIB = '1'
+. (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json 'unused'
+Remove-Item Env:\PR_SWEEP_LIB
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ }
+}
+
+$now = [datetime]::Parse('2026-11-28T19:30:00Z').ToUniversalTime()
+$head = 'abcdef1234567890abcdef1234567890abcdef12'
+function New-Pr {
+    param([int] $Number, [string] $Merge = 'CLEAN', [string] $Mergeable = 'MERGEABLE', [bool] $Draft = $false,
+        [string[]] $Labels = @('fleet'), [string[]] $Files = @('core/src/lib.rs'), $Checks = $null,
+        [object[]] $Timeline = @(), $Queue = $null, [object[]] $Comments = @(), [object[]] $Reviews = @(),
+        [string] $Updated = '2026-11-28T19:25:00Z', [string] $Pushed = '2026-11-28T19:00:00Z', [bool] $Cleared = $false)
+    if ($null -eq $Checks) {
+        $Checks = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
+    }
+    @{
+        number = $Number; title = "PR $Number"; isDraft = $Draft; headRefOid = $head
+        mergeable = $Mergeable; mergeStateStatus = $Merge; updatedAt = $Updated
+        labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
+        files = @{ nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
+        mergeQueueEntry = $Queue
+        clearedAtHead = $Cleared
+        # Present so the tests show they're ignored: text never clears anything (rule 96).
+        reviews = @{ nodes = $Reviews }
+        comments = @{ nodes = $Comments }
+        timelineItems = @{ nodes = @(@{ __typename = 'PullRequestCommit'; commit = @{ committedDate = $Pushed; pushedDate = $Pushed } }) + $Timeline }
+        commits = @{ nodes = @(@{ commit = @{ committedDate = $Pushed; statusCheckRollup = @{ contexts = @{ nodes = $Checks } } } }) }
+    }
+}
+
+$cleared = @{ body = "**mailbot.review:** #671 abcdef1 (alpha guide): no findings. Cleared."; createdAt = '2026-11-28T19:02:00Z' }
+$prs = @(
+    # 1. Ejected from the queue for a conflict after the last push (#619).
+    (New-Pr 619 -Timeline @(
+        @{ __typename = 'AddedToMergeQueueEvent'; createdAt = '2026-11-28T17:28:45Z' },
+        @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T17:29:00Z'; reason = 'merge_conflict' }
+    ) -Pushed '2026-11-28T17:00:00Z' -Cleared $true),
+    # 2. ci-ok red; every job reads cancelled after the fast fail (#679).
+    (New-Pr 679 -Checks @(
+        @{ name = 'android-test'; status = 'COMPLETED'; conclusion = 'CANCELLED' },
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/9/job/1' }
+    )),
+    # 3. A conflict.
+    (New-Pr 572 -Merge 'DIRTY' -Mergeable 'CONFLICTING'),
+    # 4. Pushed 20 minutes ago and no CI at all (rule 76).
+    (New-Pr 543 -Checks @() -Pushed '2026-11-28T19:10:00Z'),
+    # 5. Cleared in a review comment naming the head, green, no android/: ready to queue (#671).
+    (New-Pr 671 -Cleared $true),
+    # 6. Cleared, but it touches android/ and has no qa-verified: waiting on QA, not ready.
+    (New-Pr 648 -Files @('android/app/src/main/x.kt') -Cleared $true),
+    # 7. The same with qa-verified: ready.
+    (New-Pr 630 -Files @('android/app/src/main/x.kt') -Labels @('fleet', 'qa-verified') -Cleared $true),
+    # 8. A clearing comment, even naming the head, isn't a clearance (rule 96): waiting on review.
+    (New-Pr 684 -Comments @($cleared)),
+    # 9. Nor is an approving GitHub review: only review's commit status counts.
+    (New-Pr 690 -Reviews @(@{ state = 'APPROVED'; commit = @{ oid = $head }; submittedAt = '2026-11-28T19:00:00Z' })),
+    # 10. In the queue: nothing to do.
+    (New-Pr 644 -Queue @{ state = 'QUEUED'; position = 1 } -Cleared $true),
+    # 11. A wip design draft, quiet for 3 hours: not idle-flagged.
+    (New-Pr 674 -Draft $true -Labels @('fleet', 'wip') -Updated '2026-11-28T16:30:00Z'),
+    # 12. Ready for review, nobody has looked for 2 hours: idle.
+    (New-Pr 662 -Updated '2026-11-28T17:30:00Z'),
+    # 13. Removed from the queue, then pushed again: not ejected any more.
+    (New-Pr 641 -Timeline @(
+        @{ __typename = 'AddedToMergeQueueEvent'; createdAt = '2026-11-28T17:00:00Z' },
+        @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T17:05:00Z'; reason = 'merge_conflict' }
+    ) -Pushed '2026-11-28T18:00:00Z')
+)
+$data = @{ data = @{ repository = @{ pullRequests = @{ nodes = $prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead }
+function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }
+
+Check ((Row 619).Flags -match 'QUEUE-EJECTED \(merge_conflict at 17:29 UTC\)') "#619's ejection is flagged with its reason and time (got '$((Row 619).Flags)')"
+Check ((Row 619).Flags -notmatch 'READY-TO-QUEUE') 'an ejected PR is not also ready to queue'
+Check ((Row 679).Flags -match 'CI-FAIL' -and (Row 679).CI -eq 'red' -and (Row 679).Waiting -eq 'owner') "#679's red ci-ok is CI-FAIL, waiting on its owner (got '$((Row 679).Flags)')"
+Check ((Row 572).Flags -match 'CONFLICT' -and (Row 572).Waiting -eq 'owner') 'a conflict is flagged, waiting on its owner'
+Check ((Row 543).Flags -match 'NO-CI') 'a head with no CI for 20 minutes is NO-CI'
+Check ((Row 671).Flags -match 'READY-TO-QUEUE' -and (Row 671).Waiting -eq 'lead') "a comment clearance at the head, green, makes #671 READY-TO-QUEUE (got '$((Row 671).Flags)')"
+Check ((Row 648).Waiting -eq 'QA' -and (Row 648).Flags -notmatch 'READY') 'cleared android/ work without qa-verified waits on QA'
+Check ((Row 630).Flags -match 'READY-TO-QUEUE') 'cleared android/ work with qa-verified is ready to queue'
+Check ((Row 684).Waiting -eq 'review') 'a clearing comment is not a clearance (rule 96)'
+Check ((Row 690).Waiting -eq 'review' -and (Row 690).Flags -notmatch 'READY') 'an approving review is not a clearance either'
+Check ((Row 644).Waiting -eq 'queue' -and -not (Row 644).Flags) 'a queued PR has no flags'
+Check ((Row 674).Waiting -eq 'owner (wip)' -and -not (Row 674).Flags) 'a quiet wip draft is not flagged idle'
+Check ((Row 662).Flags -match 'IDLE' -and (Row 662).Waiting -eq 'review') 'two hours waiting on review is IDLE'
+Check ((Row 641).Flags -notmatch 'QUEUE-EJECTED') 'a push after the removal clears the ejection'
+
+# #716's issue flags, read-only.
+function New-Closed([int] $N, [string] $Reason = 'COMPLETED', [string] $At = '2026-11-28T18:00:00Z', [object[]] $Events = @()) {
+    @{ number = $N; title = "issue $N"; stateReason = $Reason; closedAt = $At; timelineItems = @{ nodes = $Events } }
+}
+$byHand = @{ __typename = 'ClosedEvent'; closer = $null }
+$issueData = @{
+    data = @{ repository = @{
+            mergedPrs = @{ nodes = @(
+                    @{ number = 714; baseRefName = 'website'; body = 'Closes #703, fixes #704'; mergedAt = '2026-11-28T19:00:00Z' },
+                    @{ number = 690; baseRefName = 'main'; body = 'Closes #705'; mergedAt = '2026-11-28T19:00:00Z' },
+                    @{ number = 600; baseRefName = 'main'; body = 'Fixes #611'; mergedAt = '2026-11-28T17:00:00Z' }) }
+            closedIssues = @{ nodes = @(
+                    # #649 closed by hand while its fix #686 was still open: flagged.
+                    (New-Closed 649 -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 686; merged = $false } }, $byHand)),
+                    # A measurement, closed by hand with no linked PR (#623): not flagged.
+                    (New-Closed 623 -Events @($byHand)),
+                    # Closed by a merged PR: fine.
+                    (New-Closed 610 -Events @(@{ __typename = 'ClosedEvent'; closer = @{ __typename = 'PullRequest'; number = 590; merged = $true } })),
+                    # Closed by hand, but a merged PR closes it with a keyword: fine.
+                    (New-Closed 611 -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 599; merged = $false } }, $byHand)),
+                    # A duplicate, and a closure 10 days ago: not looked at.
+                    (New-Closed 672 -Reason 'NOT_PLANNED' -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 1; merged = $false } })),
+                    (New-Closed 500 -At '2026-11-18T12:00:00Z' -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 2; merged = $false } }))) }
+        } }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$states = @{ 703 = 'OPEN'; 704 = 'CLOSED'; 705 = 'OPEN' }
+$issueRows = Get-IssueRows $issueData $now { param($n) $states[[int]$n] }
+$flags = ($issueRows | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
+Check ($flags -eq '703:ISSUE-OPEN-AFTER-MERGE,649:ISSUE-CLOSED-WITHOUT-FIX') "the issue flags are #703 open after a website merge and #649 closed without its fix (got '$flags')"
+Check (($issueRows | Where-Object { $_.Issue -eq 649 }).Detail -match '#686, meant to close it, isn''t merged') '#649 names the unmerged PR'
+Check (($issueRows | Where-Object { $_.Issue -eq 703 }).Detail -match '#714 merged into website') '#703 names the website merge'
+
+if ($failed -gt 0) { exit 1 }
+Write-Host 'ok'
+exit 0
