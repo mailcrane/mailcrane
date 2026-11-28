@@ -1,6 +1,7 @@
 package app.mailcrane.ui.messagelist
 
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
@@ -12,6 +13,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -163,40 +165,53 @@ internal fun Modifier.dragToSelect(
         }
     }
 
+    // Watched in the Initial pass, before the rows and the list see the touch: once the long-press has
+    // started a selection, every later event of that touch is consumed, so the release isn't a row's tap
+    // (which would toggle the row straight back) and the moves don't scroll the list.
     return pointerInput(listState) {
-        var dragging = false
-        detectDragGesturesAfterLongPress(
-            onDragStart = { offset ->
-                val target = targetAt(offset.y) ?: return@detectDragGesturesAfterLongPress
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                dragging = true
-                fingerY = offset.y
-                currentOnStart(target)
-            },
-            onDragEnd = {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            // Up or moved away before the timeout: a tap, a swipe or a scroll, left to the rows and the list.
+            val notLong =
+                withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                    var over = false
+                    while (!over) {
+                        val change =
+                            awaitPointerEvent(
+                                PointerEventPass.Initial,
+                            ).changes.firstOrNull { it.id == down.id }
+                        over = change == null ||
+                            !change.pressed ||
+                            (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                    }
+                    true
+                }
+            if (notLong != null) return@awaitEachGesture
+            val target = targetAt(down.position.y) ?: return@awaitEachGesture
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            fingerY = down.position.y
+            currentOnStart(target)
+            try {
+                while (true) {
+                    val change =
+                        awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
+                    change.consume()
+                    if (!change.pressed) break
+                    fingerY = change.position.y
+                    speed =
+                        edgeScrollSpeed(
+                            fingerY,
+                            listState.layoutInfo.viewportSize.height
+                                .toFloat(),
+                            edge,
+                            maxSpeed,
+                        )
+                    targetAt(fingerY)?.let { currentOnDragTo(it) }
+                }
+            } finally {
                 speed = 0f
-                if (dragging) currentOnEnd()
-                dragging = false
-            },
-            onDragCancel = {
-                speed = 0f
-                if (dragging) currentOnEnd()
-                dragging = false
-            },
-            onDrag = { change, _ ->
-                if (!dragging) return@detectDragGesturesAfterLongPress
-                change.consume()
-                fingerY = change.position.y
-                speed =
-                    edgeScrollSpeed(
-                        fingerY,
-                        listState.layoutInfo.viewportSize.height
-                            .toFloat(),
-                        edge,
-                        maxSpeed,
-                    )
-                targetAt(fingerY)?.let { currentOnDragTo(it) }
-            },
-        )
+                currentOnEnd()
+            }
+        }
     }
 }

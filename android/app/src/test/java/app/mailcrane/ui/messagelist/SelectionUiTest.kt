@@ -7,7 +7,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -17,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
@@ -122,14 +122,17 @@ class SelectionUiTest {
      * drag detector, so the clock must move while the finger is down (one injected batch doesn't).
      */
     private fun pressAndHold(id: Long) {
-        row(id).performTouchInput { down(center) }
+        compose.onRoot().performTouchInput { down(centerOf(id)) }
         compose.mainClock.advanceTimeBy(ViewConfiguration.getLongPressTimeout() + 100L)
     }
+
+    /** Where row [id] is now, in the root's coordinates. */
+    private fun centerOf(id: Long) = row(id).fetchSemanticsNode().boundsInRoot.center
 
     /** A long-press on [id]: press, hold past the timeout, lift. */
     private fun longPress(id: Long) {
         pressAndHold(id)
-        row(id).performTouchInput { up() }
+        compose.onRoot().performTouchInput { up() }
         compose.waitForIdle()
     }
 
@@ -181,24 +184,19 @@ class SelectionUiTest {
     /** #554: long-press a row and, without lifting, drag down: every row passed is selected; back up, fewer. */
     @Test
     fun aLongPressThenADragSelectsTheRowsPassed() {
-        state = state.copy(messages = (1L..5L).map(::message))
+        state = state.copy(messages = (1L..8L).map(::message))
         show()
-        val rowHeight =
-            row(2)
-                .fetchSemanticsNode()
-                .size.height
-                .toFloat()
         pressAndHold(2)
         assertEquals(setOf(2L), state.selectedMessages)
-        // Three rows down, in steps, to row 5.
-        row(2).performTouchInput {
-            repeat(3) { moveBy(Offset(0f, rowHeight)) }
+        // Down over rows 3 and 4, each at its centre as laid out now (the top bar changes with selection).
+        for (id in 3L..4L) {
+            compose.onRoot().performTouchInput { moveTo(centerOf(id)) }
         }
         compose.waitForIdle()
-        assertEquals(setOf(2L, 3L, 4L, 5L), state.selectedMessages)
-        row(2).performTouchInput {
-            // Back two rows, to row 3, then lift.
-            repeat(2) { moveBy(Offset(0f, -rowHeight)) }
+        assertEquals(setOf(2L, 3L, 4L), state.selectedMessages)
+        // Back up to row 3, then lift.
+        compose.onRoot().performTouchInput {
+            moveTo(centerOf(3))
             up()
         }
         compose.waitForIdle()
