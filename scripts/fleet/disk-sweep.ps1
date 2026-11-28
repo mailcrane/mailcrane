@@ -38,8 +38,13 @@ param(
     # Ignored since #721 (the Synapse lock is retired; -Apply checks it runs inside heavy.ps1). Kept so
     # older command lines still parse.
     [switch] $HeavyJobHeld,
-    # Hash directories younger than this are kept.
+    # Hash directories younger than this are kept: 24 h, or 6 h while the drive has under
+    # -LowSpaceGB free (#761). Giving -KeepHours yourself overrides both.
     [double] $KeepHours = 24,
+    [double] $LowSpaceGB = 50,
+    [double] $LowSpaceKeepHours = 6,
+    # For the tests: the free space to assume, in GB, instead of measuring the drive.
+    [double] $FreeGB = -1,
     # How many of the newest hash directories of each crate or target are kept, whatever their age.
     [int] $KeepNewest = 8,
     # For the tests: another .worktrees folder, and the crate and target names to treat as the workspace's.
@@ -133,6 +138,17 @@ if ($Apply) {
     }
 }
 
+# Under -LowSpaceGB free, today's build output is fair game too (#761): a 24-h cutoff freed only 2.7 GB
+# while the drive sat near 49 GB. The newest -KeepNewest of each crate or target always stay.
+$freeNow = $FreeGB
+if ($freeNow -lt 0) {
+    $letter = ([IO.Path]::GetPathRoot($worktrees)).Substring(0, 1)
+    $d = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+    $freeNow = if ($d) { $d.Free / 1GB } else { [double]::MaxValue }
+}
+$lowSpace = $freeNow -lt $LowSpaceGB
+if ($lowSpace -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $LowSpaceKeepHours }
+if ($lowSpace) { Write-Output ('disk-sweep: under {0} GB free ({1:n1} GB), so the cutoff is {2} h.' -f $LowSpaceGB, $freeNow, $KeepHours) }
 $cutoff = [datetime]::UtcNow.AddHours(-$KeepHours)
 $report = [ordered]@{}
 $deleted = 0.0

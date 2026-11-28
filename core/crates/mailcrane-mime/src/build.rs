@@ -256,26 +256,13 @@ fn write_attachment(out: &mut Vec<u8>, a: &OutgoingAttachment) {
     }
 }
 
-/// A file name fit for a header parameter: no control characters (line
-/// breaks included), no quotes or backslashes, at most 255 bytes;
-/// `attachment` if nothing is left.
+/// A file name fit for a header parameter: the same rules as a received
+/// attachment's ([`crate::safe_filename`]: no control or bidi characters, the
+/// last path component only, at most 255 bytes, never empty), which also
+/// leaves no quote or backslash to break the quoted parameter (#711). Every
+/// outgoing name comes through here, a forwarded original's included.
 fn clean_filename(name: &str) -> String {
-    let mut out = String::new();
-    for c in name
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\'))
-    {
-        if out.len() + c.len_utf8() > 255 {
-            break;
-        }
-        out.push(c);
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        "attachment".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    crate::safe_filename(name)
 }
 
 /// `type/subtype` made of token characters (RFC 2045 §5.1), lower-case;

@@ -1,0 +1,273 @@
+//! File names that came from a sender, made safe: one set of rules for a
+//! received attachment saved to disk and for every attachment name that goes
+//! out, forwarded ones included (#711). Before, the two directions had their
+//! own copies, and the outgoing one let bidi controls through.
+
+use crate::bidi::is_bidi_control;
+
+/// Windows device names, with or without an extension (`CON.txt` too),
+/// the superscript-digit ports and console names included (#755 review).
+const RESERVED: &[&str] = &[
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "com5",
+    "com6",
+    "com7",
+    "com8",
+    "com9",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "lpt4",
+    "lpt5",
+    "lpt6",
+    "lpt7",
+    "lpt8",
+    "lpt9",
+    "com\u{b9}",
+    "com\u{b2}",
+    "com\u{b3}",
+    "lpt\u{b9}",
+    "lpt\u{b2}",
+    "lpt\u{b3}",
+    "conin$",
+    "conout$",
+];
+
+/// A character that shows as nothing, so it can hide what a name really is
+/// (#755 review): Unicode format characters (general category Cf, which
+/// includes the bidi controls, zero-width spaces and joiners, the soft
+/// hyphen, word joiner and tag characters), plus the fillers and the
+/// combining grapheme joiner, which render blank.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        // Cf (Unicode 15).
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+            // Fillers and the combining grapheme joiner: blank, not Cf.
+            | '\u{34f}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{ffa0}'
+    )
+}
+
+/// Most bytes in a file name (common file systems allow 255).
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// A safe file name made from a sender's: only its last path component; no
+/// control characters and nothing invisible ([`is_invisible`]: format
+/// characters such as the bidi controls, zero-width characters, the BOM and
+/// fillers) that could disguise the extension; every run of blanks one space,
+/// so blanks can't push the real extension out of sight; none of
+/// `< > : " | ? *`; no leading dots or spaces, no trailing spaces or dots; not
+/// a Windows reserved name; at most [`MAX_NAME_BYTES`] with the extension
+/// kept; `attachment` if nothing is left.
+pub fn safe_filename(name: &str) -> String {
+    // Only the last path component counts.
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut cleaned = String::with_capacity(last.len());
+    for c in last.chars() {
+        if c.is_control()
+            || is_bidi_control(c)
+            || is_invisible(c)
+            || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        {
+            continue;
+        }
+        // One space for any run of blanks (#755 review).
+        if c.is_whitespace() {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+        } else {
+            cleaned.push(c);
+        }
+    }
+    cleaned = cleaned
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned();
+    if cleaned.is_empty() {
+        return "attachment".to_owned();
+    }
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if RESERVED.contains(&stem.as_str()) {
+        cleaned = format!("_{cleaned}");
+    }
+    fit_filename(&cleaned)
+}
+
+/// `name` cut to at most [`MAX_NAME_BYTES`], keeping a sensible extension
+/// (short, and after some name) and never splitting a character.
+pub fn fit_filename(name: &str) -> String {
+    if name.len() <= MAX_NAME_BYTES {
+        return name.to_owned();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let room = MAX_NAME_BYTES.saturating_sub(ext.len());
+    let mut out = String::new();
+    for c in stem.chars() {
+        if out.len() + c.len_utf8() > room {
+            break;
+        }
+        out.push(c);
+    }
+    out.push_str(ext);
+    // A cut can leave a dot or space at the end (#755 review).
+    let trimmed = out.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// `name` with ` (n)` before its extension, at most [`MAX_NAME_BYTES`]: the
+/// stem is cut, never the number or the extension (#755 review), so a long
+/// name saved twice gets a different name.
+pub fn numbered_filename(name: &str, n: u32) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let suffix = format!(" ({n}){ext}");
+    let room = MAX_NAME_BYTES.saturating_sub(suffix.len());
+    let mut out = String::new();
+    for c in stem.chars() {
+        if out.len() + c.len_utf8() > room {
+            break;
+        }
+        out.push(c);
+    }
+    out.push_str(&suffix);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn a_bidi_override_cant_disguise_the_extension() {
+        assert_eq!(safe_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(safe_filename("\u{2067}\u{202E}\u{200F}"), "attachment");
+    }
+
+    #[test]
+    fn paths_reserved_names_and_dots() {
+        assert_eq!(safe_filename("../../etc/passwd"), "passwd");
+        assert_eq!(safe_filename("a/b\\c.pdf"), "c.pdf");
+        assert_eq!(safe_filename("CON.txt"), "_CON.txt");
+        assert_eq!(safe_filename("..hidden. "), "hidden");
+        assert_eq!(safe_filename(""), "attachment");
+    }
+
+    #[test]
+    fn invisible_and_blank_characters_cant_hide_the_extension() {
+        // #755 review: each of these survived, and `invoice.pdf` + a long run of blanks + `.exe` showed as a
+        // PDF in a one-line row.
+        for hidden in [
+            '\u{200b}',
+            '\u{2060}',
+            '\u{ad}',
+            '\u{3164}',
+            '\u{2800}',
+            '\u{e0041}',
+            '\u{34f}',
+        ] {
+            assert_eq!(
+                safe_filename(&format!("invoice{hidden}.exe")),
+                "invoice.exe",
+                "{hidden:?}"
+            );
+        }
+        let fillers = format!("invoice.pdf{}.exe", "\u{3164}".repeat(200));
+        assert_eq!(safe_filename(&fillers), "invoice.pdf.exe");
+        let blanks = format!("invoice.pdf{}.exe", "\u{2003}".repeat(200));
+        assert_eq!(safe_filename(&blanks), "invoice.pdf .exe");
+        assert_eq!(safe_filename("a  \t b.txt"), "a b.txt");
+    }
+
+    #[test]
+    fn more_reserved_names() {
+        for name in ["COM\u{b9}.txt", "lpt\u{b3}", "CONIN$", "conout$.log"] {
+            assert!(safe_filename(name).starts_with('_'), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cut_leaves_no_trailing_dot_or_space() {
+        let name = format!("{}. x", "a".repeat(254));
+        let out = fit_filename(&name);
+        assert!(!out.ends_with('.') && !out.ends_with(' '), "{out:?}");
+    }
+
+    #[test]
+    fn a_numbered_long_name_keeps_its_number_and_extension() {
+        let long = format!("{}.pdf", "é".repeat(300));
+        let two = numbered_filename(&long, 2);
+        assert!(two.len() <= MAX_NAME_BYTES);
+        assert!(two.ends_with(" (2).pdf"), "{two}");
+        assert_ne!(two, numbered_filename(&long, 3));
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_extension() {
+        let long = format!("{}.pdf", "é".repeat(300));
+        let out = safe_filename(&long);
+        assert!(out.len() <= MAX_NAME_BYTES);
+        assert!(out.ends_with(".pdf"));
+    }
+
+    proptest! {
+        // #711: for any name, nothing that could break a header, a path or
+        // the displayed extension survives, and something is always left.
+        #[test]
+        fn any_name_comes_out_safe(name in any::<String>()) {
+            let out = safe_filename(&name);
+            prop_assert!(!out.is_empty());
+            prop_assert!(out.len() <= MAX_NAME_BYTES);
+            prop_assert!(!out.chars().any(|c| c.is_control() || is_bidi_control(c) || is_invisible(c)));
+            prop_assert!(!out.contains("  "));
+            prop_assert!(!out.contains(['/', '\\', '"']));
+        }
+    }
+}
