@@ -39,6 +39,7 @@ import app.mailcrane.settings.accountName
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.MailPanes
 import app.mailcrane.ui.NoMessageSelected
+import app.mailcrane.ui.account.SignInAgainBanner
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.DraftRequest
 import app.mailcrane.ui.compose.LocalDraftsScreen
@@ -392,7 +393,25 @@ fun MailboxScreen(
                         )
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {
+                            // Accounts whose sign-in expired (#663): this one, or in All inboxes every one.
+                            val needing =
+                                accounts.filter {
+                                    it.needsSignIn && (selected.id == UNIFIED_FOLDER_ID || it.id == accountId)
+                                }
                             MessageListScreen(
+                                banner =
+                                    if (needing.isEmpty()) {
+                                        null
+                                    } else {
+                                        {
+                                            Column {
+                                                needing.forEach { account ->
+                                                    SignInAgainBanner(account, onSignedIn = onAccountsChanged)
+                                                }
+                                            }
+                                        }
+                                    },
+                                onSignInExpired = onAccountsChanged,
                                 folderId = selected.id,
                                 title =
                                     if (selected.id == UNIFIED_FOLDER_ID) {

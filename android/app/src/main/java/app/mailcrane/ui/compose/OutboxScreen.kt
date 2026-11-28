@@ -224,6 +224,7 @@ internal fun outboxStatus(entry: OutboxEntry): Int =
         OutboxEntryState.FAILED ->
             when (entry.lastError) {
                 "auth", "missing_credentials" -> R.string.outbox_failed_auth
+                "sign_in_again" -> R.string.outbox_failed_sign_in_again
                 "recipients_rejected" -> R.string.outbox_failed_recipients
                 "too_large" -> R.string.outbox_failed_too_large
                 else -> R.string.outbox_failed

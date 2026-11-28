@@ -65,6 +65,9 @@ enum class ComposeError {
     ACCOUNT_NOT_FOUND,
     INVALID_SENDER,
     MISSING_CREDENTIALS,
+
+    /** The account's sign-in (Google) is no longer accepted: sign in again (#663). */
+    SIGN_IN_AGAIN,
     STORAGE,
     CANNOT_CONNECT,
     TLS,
@@ -1030,6 +1033,7 @@ internal fun SendFailure.toComposeError(): ComposeError =
         is SendFailure.AccountNotFound -> ComposeError.ACCOUNT_NOT_FOUND
         is SendFailure.InvalidSender -> ComposeError.INVALID_SENDER
         is SendFailure.MissingCredentials -> ComposeError.MISSING_CREDENTIALS
+        is SendFailure.SignInAgain -> ComposeError.SIGN_IN_AGAIN
         is SendFailure.Storage -> ComposeError.STORAGE
         is SendFailure.CannotConnect -> ComposeError.CANNOT_CONNECT
         is SendFailure.TlsFailure -> ComposeError.TLS

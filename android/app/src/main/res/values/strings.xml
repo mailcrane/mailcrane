@@ -236,6 +236,7 @@
     <string name="sync_error_network">Couldn’t reach the mail server. Check your connection.</string>
     <string name="sync_error_tls">Couldn’t make a secure connection to the mail server.</string>
     <string name="sync_error_auth">The mail server didn’t accept your login details.</string>
+    <string name="sync_error_sign_in_again">Your sign-in for this account has expired. Sign in again to keep getting mail.</string>
     <string name="sync_error_protocol">The mail server sent something unexpected.</string>
     <string name="sync_error_timeout">The mail server took too long to answer.</string>
     <string name="sync_error_storage">Couldn’t read or save mail on this device.</string>
@@ -279,6 +280,7 @@
     <string name="compose_error_account_not_found">This account no longer exists on this device.</string>
     <string name="compose_error_invalid_sender">This account’s email address can’t be used to send mail.</string>
     <string name="compose_error_missing_credentials">The login details for this account are missing on this device.</string>
+    <string name="compose_error_sign_in_again">Your sign-in for this account has expired. Sign in again, then send.</string>
     <string name="compose_error_storage">Couldn’t read this account’s settings on this device.</string>
     <string name="compose_error_cannot_connect">Couldn’t reach the outgoing mail server. Check your connection.</string>
     <string name="compose_error_tls">Couldn’t make a secure connection to the outgoing mail server.</string>
@@ -577,6 +579,7 @@
     <string name="outbox_will_retry">Couldn’t send yet. Trying again automatically.</string>
     <string name="outbox_failed">Not sent: the server refused it.</string>
     <string name="outbox_failed_auth">Not sent: the server didn’t accept your login details.</string>
+    <string name="outbox_failed_sign_in_again">Not sent: your sign-in for this account has expired. Sign in again, then retry.</string>
     <string name="outbox_failed_recipients">Not sent: the server refused every recipient.</string>
     <string name="outbox_failed_too_large">Not sent: the message is too large.</string>
     <string name="outbox_retry">Retry</string>
@@ -796,4 +799,11 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="push_check_channel">Push checks</string>
     <string name="push_check_notification">Checking for new mail</string>
     <string name="push_setup_notification">Setting up push from your mail server</string>
+    <!-- The "Sign in again" banner (#663): the account's Google sign-in expired or was revoked. %1$s is its address. -->
+    <string name="sign_in_again_banner">The sign-in for %1$s has expired, so mail isn’t syncing.</string>
+    <string name="sign_in_again_action">Sign in again</string>
+    <string name="sign_in_again_waiting">Finish signing in in your browser…</string>
+    <string name="sign_in_again_failed">Couldn’t sign in again. Make sure you choose the same account, then try again.</string>
+    <!-- Under an account in the account list when it must sign in again (#663). -->
+    <string name="account_needs_sign_in">Sign in again</string>
 </resources>
