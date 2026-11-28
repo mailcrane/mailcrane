@@ -810,6 +810,8 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="sign_in_again_banner">The sign-in for %1$s has expired, so mail isn’t syncing.</string>
     <string name="sign_in_again_action">Sign in again</string>
     <string name="sign_in_again_waiting">Finish signing in in your browser…</string>
+    <string name="sign_in_again_checking">Checking your sign-in…</string>
+    <string name="sign_in_again_unreachable">Couldn’t reach the mail server to check your sign-in. Check your connection, then try again.</string>
     <string name="sign_in_again_failed">Couldn’t sign in again. Make sure you choose the same account, then try again.</string>
     <!-- Under an account in the account list when it must sign in again (#663). -->
     <string name="account_needs_sign_in">Sign in again</string>

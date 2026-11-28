@@ -10,7 +10,7 @@ use mailcrane_imap::{save_folder_list, ImapAuth, ImapConfig, ImapSecurity, Secre
 use mailcrane_store::{AccountId, FolderId, FolderRole, Security, Store, StoreError};
 
 use crate::account::credentials::{
-    credential, needs_sign_in, refresh_if_needed, Credential, CredentialError,
+    credential, needs_sign_in, refresh_if_needed, refresh_refused, Credential, CredentialError,
 };
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::secrets::SecretStore;
@@ -43,11 +43,15 @@ pub fn imap_login(
         Err(CredentialError::ReauthRequired) => {
             return Err(match needs_sign_in(store, secrets, account) {
                 Ok(true) => SyncErrorKind::SignInAgain,
+                // Refused by the provider: permanent (#740 review).
+                Ok(false) if refresh_refused(store, account) => SyncErrorKind::Auth,
                 Ok(false) => SyncErrorKind::Network,
                 Err(_) => SyncErrorKind::Storage,
-            })
+            });
         }
-        Err(CredentialError::Missing) => return Err(SyncErrorKind::Auth),
+        Err(CredentialError::Missing | CredentialError::Refused) => {
+            return Err(SyncErrorKind::Auth)
+        }
     };
     let security = match row.details.imap_security {
         Security::Tls => ImapSecurity::ImplicitTls,
@@ -98,7 +102,18 @@ pub async fn connect(
     match refresh_if_needed(store, secrets, account, &[], OAUTH_TIMEOUT).await {
         // The provider refused the refresh token (and it was deleted): no
         // login is tried, and the app asks the user to sign in again (#663).
-        Err(CredentialError::ReauthRequired) => return Err(SyncErrorKind::SignInAgain),
+        // Sign in again only if the refresh token is really gone (#740
+        // review): an unknown provider, say, is a permanent login error.
+        Err(CredentialError::ReauthRequired) => {
+            return Err(match needs_sign_in(store, secrets, account) {
+                Ok(true) => SyncErrorKind::SignInAgain,
+                Ok(false) => SyncErrorKind::Auth,
+                Err(_) => SyncErrorKind::Storage,
+            })
+        }
+        // The provider refused the refresh (not invalid_grant): permanent,
+        // so live updates stop instead of retrying (#740 review).
+        Err(CredentialError::Refused) => return Err(SyncErrorKind::Auth),
         Err(CredentialError::Storage) => return Err(SyncErrorKind::Storage),
         // Not reachable now: try the cached token.
         Err(CredentialError::Missing) | Ok(()) => {}

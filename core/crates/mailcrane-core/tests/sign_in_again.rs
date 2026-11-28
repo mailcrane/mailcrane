@@ -111,3 +111,76 @@ fn sending_says_sign_in_again_only_when_the_refresh_token_is_gone() {
         Some(SendError::CannotConnect)
     );
 }
+
+#[tokio::test]
+async fn a_refused_refresh_is_a_permanent_login_error_not_offline() {
+    // #740 review: the provider refusing a refresh with something other than invalid_grant (here
+    // invalid_client) keeps the refresh token, so it isn't "sign in again", and it isn't a connection
+    // problem to retry forever either.
+    use mailcrane_core::account::credentials::{refresh_refused, refresh_token, CredentialError};
+    use mailcrane_core::oauth::{begin, complete, OAuthProvider};
+    use mailcrane_testkit::FakeTokenEndpoint;
+    use std::time::Duration;
+    const REDIRECT: &str = "app.mailcrane:/oauth2redirect";
+    let server = FakeTokenEndpoint::start().await.expect("server");
+    let provider = OAuthProvider {
+        id: "test".into(),
+        authorization_endpoint: url::Url::parse("https://auth.example.org/authorize").expect("url"),
+        token_endpoint: url::Url::parse(&server.token_url()).expect("url"),
+        client_id: "client-1".into(),
+        scopes: vec!["mail".into()],
+        redirect_uri: REDIRECT.into(),
+        extra_auth_params: vec![],
+    };
+    let roots = [server.root_cert_der().to_vec()];
+    let (request, pending) = begin(&provider, None).expect("begin");
+    let challenge = request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "code_challenge")
+        .map(|(_, v)| v.into_owned())
+        .expect("challenge");
+    let code = server.authorize(&challenge, REDIRECT, "client-1");
+    let redirect = format!("{REDIRECT}?code={code}&state={}", request.state);
+    let tokens = complete(&pending, &redirect, &roots, Duration::from_secs(10))
+        .await
+        .expect("tokens");
+    let (store, secrets, account) = oauth_account();
+    secrets
+        .put(
+            &SecretKey::oauth_refresh_token(account.0),
+            &Secret::from_string(tokens.refresh_token.clone().expect("refresh token")),
+        )
+        .expect("token");
+    let scope = store.cache_scope().to_owned();
+    let t = Duration::from_secs(10);
+
+    server.refuse_refreshes(Some("invalid_client"));
+    assert_eq!(
+        refresh_token(&secrets, &scope, account, &provider, &roots, t).await,
+        Err(CredentialError::Refused)
+    );
+    assert!(refresh_refused(&store, account));
+    assert!(
+        !needs_sign_in(&store, &secrets, account).expect("read"),
+        "the token is kept"
+    );
+    assert_eq!(
+        stored::imap_login(&store, &secrets, account, None).err(),
+        Some(SyncErrorKind::Auth),
+        "permanent, not Network"
+    );
+    assert_eq!(
+        prepare_send(&store, &secrets, &draft(account), &SendOptions::default()).err(),
+        Some(SendError::AuthFailed)
+    );
+
+    // Once the provider answers again, it's forgotten and the login works.
+    server.refuse_refreshes(None);
+    assert_eq!(
+        refresh_token(&secrets, &scope, account, &provider, &roots, t).await,
+        Ok(())
+    );
+    assert!(!refresh_refused(&store, account));
+    assert!(stored::imap_login(&store, &secrets, account, None).is_ok());
+}

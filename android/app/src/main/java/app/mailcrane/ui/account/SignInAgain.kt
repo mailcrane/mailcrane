@@ -25,13 +25,18 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AddAccountException
+import app.mailcrane.core.LiveUpdatesEngine
+import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -39,6 +44,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /** Where signing an account in again stands (#663). */
@@ -48,19 +54,28 @@ enum class SignInAgainStep {
     /** The provider's page is open in the browser; nothing has come back yet. */
     WAITING,
 
-    /** The browser sign-in or the check of the new token failed; the user can try again. */
+    /** The new sign-in is being checked against the account's servers. */
+    CHECKING,
+
+    /** The sign-in was refused or wasn't for this account; the user can try again. */
     FAILED,
+
+    /** The account's servers couldn't be reached to check it; the user can try again (#740 review). */
+    UNREACHABLE,
 }
 
 /**
  * Signs an account in again after its provider stopped accepting it (#663): opens the provider's page, and
- * when the browser comes back, has the core check the new sign-in against this account and keep it.
+ * when the browser comes back, has the core check the new sign-in against this account and keep it, then
+ * restarts the account's live updates and syncs its inbox.
  */
 @HiltViewModel
 class SignInAgainViewModel
     @Inject
     constructor(
         private val core: MailcraneCore,
+        private val mailbox: MailboxCore,
+        private val live: LiveUpdatesEngine,
     ) : ViewModel() {
         private val _step = MutableStateFlow(SignInAgainStep.IDLE)
         val step: StateFlow<SignInAgainStep> = _step.asStateFlow()
@@ -70,11 +85,21 @@ class SignInAgainViewModel
         /** An account id, once it is signed in again: re-read the accounts. */
         val signedIn: SharedFlow<Long> = _signedIn.asSharedFlow()
 
-        /** The account the open sign-in is for; null when none is open, so other sign-ins are ignored. */
+        /** For the blocking live-update calls; tests swap it. */
+        internal var io: CoroutineDispatcher = Dispatchers.IO
+
+        /** The account the open sign-in is for; null when none is open. */
         private var forAccount: Long? = null
 
-        /** The provider page to open for [accountId], or null (and [SignInAgainStep.FAILED]) if there is none. */
+        /** The [OAuthSignIn.owner] this view model's sign-ins carry, so it ignores other screens' (#740 review). */
+        fun ownerFor(accountId: Long) = "sign-in-again-$accountId"
+
+        /**
+         * The provider page to open for [accountId], or null if there is none ([SignInAgainStep.FAILED]) or a
+         * sign-in is being checked right now (a second tap then waits for it).
+         */
         fun start(accountId: Long): OAuthProviderConfig? {
+            if (_step.value == SignInAgainStep.CHECKING) return null
             val provider =
                 try {
                     core.googleOAuthProvider()
@@ -93,30 +118,63 @@ class SignInAgainViewModel
             _step.value = SignInAgainStep.FAILED
         }
 
-        /** How the browser sign-in ended ([OAuthSignIn.results]). */
-        fun onResult(result: OAuthResult) {
+        /** How a browser sign-in ended ([OAuthSignIn.results]); [owner] is who started it. */
+        fun onResult(
+            result: OAuthResult,
+            owner: String? = OAuthSignIn.owner,
+        ) {
             val account = forAccount ?: return
+            // Another screen's sign-in, or another account's banner (#740 review).
+            if (owner != ownerFor(account)) return
             when (result) {
                 OAuthResult.Returned -> {}
                 is OAuthResult.Failed -> {
                     forAccount = null
                     _step.value = SignInAgainStep.FAILED
                 }
-                is OAuthResult.SignedIn ->
-                    viewModelScope.launch {
-                        try {
-                            core.signInAgain(result.signInId, account)
-                            forAccount = null
-                            _step.value = SignInAgainStep.IDLE
-                            _signedIn.tryEmit(account)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: AddAccountException) {
-                            // Another account chosen in the browser, or its servers couldn't be reached.
-                            forAccount = null
-                            _step.value = SignInAgainStep.FAILED
-                        }
+                is OAuthResult.SignedIn -> {
+                    forAccount = null
+                    _step.value = SignInAgainStep.CHECKING
+                    viewModelScope.launch { check(result.signInId, account) }
+                }
+            }
+        }
+
+        private suspend fun check(
+            signInId: String,
+            account: Long,
+        ) {
+            try {
+                core.signInAgain(signInId, account)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AddAccountException) {
+                _step.value =
+                    when (e) {
+                        // Another Google account chosen, or no lasting sign-in came back.
+                        is AddAccountException.AuthFailed, is AddAccountException.SaveFailed -> SignInAgainStep.FAILED
+                        else -> SignInAgainStep.UNREACHABLE
                     }
+                return
+            }
+            _step.value = SignInAgainStep.IDLE
+            _signedIn.tryEmit(account)
+            resume(account)
+        }
+
+        /**
+         * Live updates stopped when the sign-in was refused, and the browser's return may have restarted them
+         * before the new token was kept (#740 review): start them again, and fetch what arrived meanwhile.
+         */
+        private suspend fun resume(account: Long) {
+            withContext(io) {
+                live.stop(account)
+                live.start(account)
+            }
+            try {
+                mailbox.refreshFolders(account)?.let { mailbox.syncFolder(it) }
+            } catch (e: SyncFailure) {
+                // The next sync tries again; the account is signed in.
             }
         }
     }
@@ -143,7 +201,9 @@ fun SignInAgainBanner(
         canSignIn = OAuthSignIn.AVAILABLE,
         onSignIn = {
             viewModel.start(account.id)?.let { provider ->
-                if (!OAuthSignIn.start(context, provider, account.email)) viewModel.notStarted()
+                if (!OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))) {
+                    viewModel.notStarted()
+                }
             }
         },
     )
@@ -167,7 +227,9 @@ internal fun SignInAgainContent(
             val status =
                 when (step) {
                     SignInAgainStep.WAITING -> R.string.sign_in_again_waiting
+                    SignInAgainStep.CHECKING -> R.string.sign_in_again_checking
                     SignInAgainStep.FAILED -> R.string.sign_in_again_failed
+                    SignInAgainStep.UNREACHABLE -> R.string.sign_in_again_unreachable
                     SignInAgainStep.IDLE -> null
                 }
             if (status != null) {
@@ -181,7 +243,7 @@ internal fun SignInAgainContent(
                             .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
-            if (canSignIn) {
+            if (canSignIn && step != SignInAgainStep.CHECKING) {
                 // Still offered while waiting: a browser closed without finishing would otherwise leave no way on.
                 TextButton(onClick = onSignIn) { Text(stringResource(R.string.sign_in_again_action)) }
             }

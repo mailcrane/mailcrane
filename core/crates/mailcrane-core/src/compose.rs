@@ -352,14 +352,19 @@ pub(crate) fn smtp_settings(
     }
     // The password, or an OAuth access token (M3-02) that the caller
     // refreshed first.
-    use crate::account::credentials::{credential, needs_sign_in, Credential, CredentialError};
+    use crate::account::credentials::{
+        credential, needs_sign_in, refresh_refused, Credential, CredentialError,
+    };
     let credential = credential(store, secrets, account_id).map_err(|e| match e {
         CredentialError::Storage => SendError::Storage,
         CredentialError::Missing => SendError::MissingCredentials,
+        CredentialError::Refused => SendError::AuthFailed,
         // No access token: sign in again only if the refresh token is gone
         // (#663); otherwise it couldn't be refreshed just now (offline).
         CredentialError::ReauthRequired => match needs_sign_in(store, secrets, account_id) {
             Ok(true) => SendError::SignInAgain,
+            // Refused by the provider: permanent, not "couldn't connect" (#740 review).
+            Ok(false) if refresh_refused(store, account_id) => SendError::AuthFailed,
             Ok(false) => SendError::CannotConnect,
             Err(_) => SendError::Storage,
         },

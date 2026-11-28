@@ -42,6 +42,38 @@ pub enum CredentialError {
     /// no fresh access token: the user must sign in again.
     #[error("sign in again")]
     ReauthRequired,
+    /// The provider refused the refresh for another reason than
+    /// `invalid_grant` (a bad answer, `invalid_client`, an unknown
+    /// provider…): the refresh token is kept, but retrying won't help, so
+    /// it's permanent, not a connection problem (#740 review).
+    #[error("refresh refused")]
+    Refused,
+}
+
+/// The accounts (by database scope) whose last refresh the provider refused
+/// ([`CredentialError::Refused`]): a later "no access token" is then
+/// permanent, not "offline" (#740 review). Cleared by a refresh that works or
+/// ends in sign in again.
+static REFUSED: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_refused(scope: &str, account: AccountId, refused: bool) {
+    let mut set = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.retain(|(s, a)| !(s == scope && *a == account.0));
+    if refused {
+        set.push((scope.to_owned(), account.0));
+    }
+}
+
+/// Whether the account's last token refresh was refused by the provider (not
+/// `invalid_grant`, and not merely unreachable).
+pub fn refresh_refused(store: &Store, account: AccountId) -> bool {
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(s, a)| s == store.cache_scope() && *a == account.0)
 }
 
 fn now() -> i64 {
@@ -153,7 +185,7 @@ pub async fn refresh_token(
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<(), CredentialError> {
-    token_cache()
+    let result = token_cache()
         .access_token(
             secrets,
             scope,
@@ -170,8 +202,17 @@ pub async fn refresh_token(
             // Couldn't reach Google now: a cached token may still work, and
             // the connection will say if not.
             OAuthError::Network | OAuthError::Tls => CredentialError::Missing,
-            _ => CredentialError::ReauthRequired,
-        })
+            // `invalid_grant` (the refresh token is deleted) or none at all.
+            OAuthError::ReauthRequired => CredentialError::ReauthRequired,
+            _ => CredentialError::Refused,
+        });
+    match &result {
+        Ok(()) | Err(CredentialError::ReauthRequired) => note_refused(scope, account, false),
+        Err(CredentialError::Refused) => note_refused(scope, account, true),
+        // Nothing learnt about the provider's answer.
+        Err(CredentialError::Missing | CredentialError::Storage) => {}
+    }
+    result
 }
 
 #[cfg(test)]

@@ -8,14 +8,21 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.mailcrane.R
 import app.mailcrane.core.AddAccountException
+import app.mailcrane.core.CoreEvent
+import app.mailcrane.core.FolderSummary
+import app.mailcrane.core.LiveUpdatesEngine
 import app.mailcrane.core.MailServer
+import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MailcraneCore
+import app.mailcrane.core.MessageAction
+import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -46,6 +53,67 @@ private class SignInAgainCore(
     }
 }
 
+/** Records live-update restarts. */
+private class FakeLive : LiveUpdatesEngine {
+    val calls = mutableListOf<String>()
+
+    override fun accountIds() = emptyList<Long>()
+
+    override fun start(accountId: Long): Boolean {
+        calls += "start $accountId"
+        return true
+    }
+
+    override fun stop(accountId: Long) {
+        calls += "stop $accountId"
+    }
+}
+
+/** Gives inbox 10 for any account and records syncs. */
+private class FakeInbox : MailboxCore {
+    override val events = MutableSharedFlow<CoreEvent>()
+    val synced = mutableListOf<Long>()
+
+    override suspend fun listMessages(
+        folderId: Long,
+        offset: Int,
+        limit: Int,
+    ) = emptyList<MessageSummary>()
+
+    override suspend fun syncFolder(folderId: Long) {
+        synced += folderId
+    }
+
+    override suspend fun loadOlder(
+        folderId: Long,
+        count: Int,
+    ) = 0
+
+    override suspend fun refreshFolders(accountId: Long): Long? = 10
+
+    override suspend fun listFolders(accountId: Long) = emptyList<FolderSummary>()
+
+    override suspend fun swipeAction(
+        messageId: Long,
+        action: MessageAction,
+        undoable: Boolean,
+    ) = Unit
+
+    override suspend fun undoAction(messageId: Long) = false
+
+    override suspend fun searchMessages(
+        accountId: Long,
+        folderId: Long?,
+        query: String,
+        limit: Int,
+    ) = emptyList<MessageSummary>()
+
+    override suspend fun searchServer(
+        folderId: Long,
+        query: String,
+    ) = 0
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
@@ -64,47 +132,70 @@ class SignInAgainTest {
         Dispatchers.resetMain()
     }
 
+    private val live = FakeLive()
+    private val inbox = FakeInbox()
+
+    private fun viewModel(core: MailcraneCore) =
+        SignInAgainViewModel(core, inbox, live).apply { io = UnconfinedTestDispatcher() }
+
     @Test
     fun aFinishedSignInIsKeptForTheSameAccountAndTheAccountsAreReadAgain() =
         runTest {
             // #663: Re-auth updates the stored token for the same account id.
             val core = SignInAgainCore()
-            val vm = SignInAgainViewModel(core)
+            val vm = viewModel(core)
             val signedIn = mutableListOf<Long>()
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
             assertEquals("google", vm.start(7)?.id)
             assertEquals(SignInAgainStep.WAITING, vm.step.value)
-            vm.onResult(OAuthResult.Returned)
+            val mine = vm.ownerFor(7)
+            vm.onResult(OAuthResult.Returned, mine)
             assertEquals(SignInAgainStep.WAITING, vm.step.value)
-            vm.onResult(OAuthResult.SignedIn("signin-1"))
+            vm.onResult(OAuthResult.SignedIn("signin-1"), mine)
             assertEquals(listOf("signin-1" to 7L), core.calls)
             assertEquals(SignInAgainStep.IDLE, vm.step.value)
             assertEquals(listOf(7L), signedIn)
+            // #740 review: live updates had stopped; they start again, and the inbox syncs.
+            assertEquals(listOf("stop 7", "start 7"), live.calls)
+            assertEquals(listOf(10L), inbox.synced)
         }
 
     @Test
     fun aSignInNobodyAskedForIsIgnored() {
         // Another screen's sign-in (adding an account) must not be attached to this account.
         val core = SignInAgainCore()
-        val vm = SignInAgainViewModel(core)
-        vm.onResult(OAuthResult.SignedIn("signin-other"))
+        val vm = viewModel(core)
+        vm.onResult(OAuthResult.SignedIn("signin-other"), null)
         assertTrue(core.calls.isEmpty())
         assertEquals(SignInAgainStep.IDLE, vm.step.value)
+        // #740 review: with two banners waiting (All inboxes), account 8's sign-in isn't fed to account 7's.
+        vm.start(7)
+        vm.onResult(OAuthResult.SignedIn("signin-for-8"), vm.ownerFor(8))
+        assertTrue(core.calls.isEmpty())
+        assertEquals(SignInAgainStep.WAITING, vm.step.value)
     }
 
     @Test
     fun anotherAccountOrABrowserFailureSaysSoAndCanBeTriedAgain() {
         val core = SignInAgainCore(refusal = AddAccountException.AuthFailed(MailServer.IMAP))
-        val vm = SignInAgainViewModel(core)
+        val vm = viewModel(core)
+        val mine = vm.ownerFor(7)
         vm.start(7)
-        vm.onResult(OAuthResult.SignedIn("signin-wrong-account"))
+        vm.onResult(OAuthResult.SignedIn("signin-wrong-account"), mine)
         assertEquals(SignInAgainStep.FAILED, vm.step.value)
         // Once failed, a late result for the closed sign-in does nothing.
-        vm.onResult(OAuthResult.SignedIn("signin-late"))
+        vm.onResult(OAuthResult.SignedIn("signin-late"), mine)
         assertEquals(1, core.calls.size)
+        assertTrue("no restart after a failure", live.calls.isEmpty())
+
+        // #740 review: the servers couldn't be reached is not "choose the same account".
+        core.refusal = AddAccountException.CannotConnect(MailServer.IMAP)
+        vm.start(7)
+        vm.onResult(OAuthResult.SignedIn("signin-offline"), mine)
+        assertEquals(SignInAgainStep.UNREACHABLE, vm.step.value)
 
         vm.start(7)
-        vm.onResult(OAuthResult.Failed(null))
+        vm.onResult(OAuthResult.Failed(null), mine)
         assertEquals(SignInAgainStep.FAILED, vm.step.value)
         vm.start(7)
         vm.notStarted()

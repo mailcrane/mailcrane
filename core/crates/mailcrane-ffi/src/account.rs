@@ -429,6 +429,10 @@ pub(crate) async fn sign_in_again_with(
         crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
             server: MailServer::Imap,
         })?;
+    // No refresh token: it would need signing in again within the hour.
+    if !crate::oauth::finished_has_refresh_token(sign_in_id) {
+        return Err(AddAccountError::SaveFailed);
+    }
     // The account's own servers and user. The store is dropped before the
     // await: it isn't `Sync`.
     let config = {
@@ -469,6 +473,19 @@ pub(crate) async fn sign_in_again_with(
         }
     };
     core::check_oauth_account(&config, &token, options).await?;
+    // Removed during the check (#740 review): attach nothing, or its secret
+    // would be left behind.
+    {
+        let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+        let account = mailcrane_store::AccountId(account_id);
+        let still = store
+            .oauth_provider(account)
+            .map_err(|_| AddAccountError::SaveFailed)?
+            .is_some();
+        if !still {
+            return Err(AddAccountError::SaveFailed);
+        }
+    }
     crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, account_id)
         .map_err(|_| AddAccountError::SaveFailed)
 }

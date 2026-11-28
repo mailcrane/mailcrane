@@ -28,6 +28,8 @@ struct State {
     next: u32,
     /// Every grant_type seen, in order.
     grants: Vec<String>,
+    /// Refuse every refresh with this error code (not `invalid_grant`).
+    refuse: Option<String>,
 }
 
 impl State {
@@ -128,6 +130,12 @@ impl FakeTokenEndpoint {
         lock(&self.state).refresh_tokens.clear();
     }
 
+    /// Refuse every refresh with the OAuth error `code` (for example
+    /// `invalid_client`), or answer normally again with `None`.
+    pub fn refuse_refreshes(&self, code: Option<&str>) {
+        lock(&self.state).refuse = code.map(str::to_owned);
+    }
+
     /// Issue a new refresh token on every refresh.
     pub fn rotate_refresh_tokens(&self) {
         lock(&self.state).rotate = true;
@@ -172,6 +180,9 @@ fn answer(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
             )
         }
         "refresh_token" => {
+            if let Some(code) = s.refuse.clone() {
+                return error(&code);
+            }
             let old = field("refresh_token");
             if !s.refresh_tokens.contains(&old) {
                 return error("invalid_grant");
