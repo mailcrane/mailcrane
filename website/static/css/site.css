@@ -1440,12 +1440,23 @@ a.store-button:hover {
   }
 }
 
-/* /features/ (#688): each card opens in place. The summary keeps the card's
-   look; the marker is replaced by a "Show more" / "Show less" hint. */
+/* /features/ (#688): each card opens in place. The title and text stay
+   outside the summary; the summary is a "Show more" / "Show less" control. */
 .feature-more summary {
-  display: block;
+  display: inline-block;
   cursor: pointer;
   list-style: none;
+}
+
+/* Read by screen readers, not shown. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .feature-more summary::-webkit-details-marker {

@@ -35,12 +35,10 @@
       {%- elif group.status == "planned" %}{% set item_status = "Planned" %}{% set item_class = "stage-later" %}
       {%- else %}{% set item_status = "Works" %}{% set item_class = "stage-done" %}{% endif %}
       <li class="feature-card{% if item.soon or item.tag %} is-soon{% endif %}" id="{{ item.title | slugify }}">
+        <h3>{{ item.title }} <span class="stage-tag {{ item_class }}">{{ item_status }}</span></h3>
+        <p>{{ item.text }}</p>
         <details class="feature-more">
-          <summary>
-            <h3>{{ item.title }} <span class="stage-tag {{ item_class }}">{{ item_status }}</span></h3>
-            <p>{{ item.text }}</p>
-            <span class="feature-more-hint" aria-hidden="true">Show more</span>
-          </summary>
+          <summary><span class="feature-more-hint">Show more</span><span class="sr-only"> about {{ item.title }}</span></summary>
           <div class="feature-more-body">
             {% if item.screens %}
             <ul class="feature-shots">
