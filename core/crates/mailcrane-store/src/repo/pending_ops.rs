@@ -449,19 +449,21 @@ impl Store {
     /// error none is. Returns each op in order, `None` where every message
     /// cancelled out.
     pub fn queue_ops(&self, ops: &[NewOp], now: i64) -> Result<Vec<Option<OpId>>, StoreError> {
-        self.queue_ops_due(ops, now, now)
+        self.queue_ops_due(ops, now, &[])
     }
 
-    /// [`Store::queue_ops`], not due before `due` (see [`Store::queue_op_due`]).
+    /// [`Store::queue_ops`], each op not due before its entry in `dues` (see
+    /// [`Store::queue_op_due`]); a missing entry means `now`.
     pub fn queue_ops_due(
         &self,
         ops: &[NewOp],
         now: i64,
-        due: i64,
+        dues: &[i64],
     ) -> Result<Vec<Option<OpId>>, StoreError> {
         let tx = self.write_tx()?;
         let mut ids = Vec::with_capacity(ops.len());
-        for op in ops {
+        for (i, op) in ops.iter().enumerate() {
+            let due = dues.get(i).copied().unwrap_or(now);
             ids.push(queue_in_tx(
                 &tx,
                 op.account,
@@ -638,6 +640,18 @@ impl Store {
         }
         tx.commit()?;
         Ok(report)
+    }
+
+    /// When the account's next queued action may be sent (Unix seconds): the
+    /// earliest `next_attempt_at`, a held Undo window or a back-off, or
+    /// `None` with nothing queued. The app schedules its replay for it, also
+    /// after a restart (#644 review).
+    pub fn next_action_due(&self, account: AccountId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT min(next_attempt_at) FROM pending_ops WHERE account_id = ?1",
+            params![account.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// How many actions are queued for the account.
