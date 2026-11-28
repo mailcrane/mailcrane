@@ -1,6 +1,8 @@
 package app.mailcrane.ui.components
 
 import androidx.compose.material3.SnackbarHostState
+import app.mailcrane.core.UNDO_HOLD_MS
+import app.mailcrane.core.UNDO_WINDOW_MS
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -185,6 +187,13 @@ class UndoSnackbarTest {
             assertTrue(screen.undone.isEmpty())
             screen.job.cancel()
         }
+
+    @Test
+    fun anUndoShownIsAlwaysOneTheCoreCanStillTakeBack() {
+        // The core holds an undoable action for UNDO_HOLD_MS from when it was queued (#640); the snackbar
+        // lasts at most UNDO_WINDOW_MS from the same moment (#656).
+        assertTrue(UNDO_WINDOW_MS < UNDO_HOLD_MS)
+    }
 
     @Test
     fun timeLeftRunsFromTheActionAndNeverExceedsTheWindow() {
