@@ -11,7 +11,7 @@ On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no com
 
 1. `gh pr checkout <pr>` in your worktree.
 2. Run the code review on it: the `code-review` skill at `high` effort with the PR number and `--comment`, so findings land as inline PR comments.
-3. Then check the AGENTS.md rules the generic review may miss:
+3. For a UI PR, check its strings and screens against `docs/design/ux-principles.md`, the principles its spec cites first; a miss is a finding (#771). Then check the AGENTS.md rules the generic review may miss:
    - no `unwrap`/`expect`/`panic!`/indexing on outside data;
    - a test that fails without the fix;
    - fixture for MIME/protocol changes;
