@@ -115,6 +115,8 @@ fun MessageListScreen(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Each time the list comes back on screen, it catches up on what it missed (#745).
+    LaunchedEffect(viewModel) { viewModel.onShown() }
     val shown by rememberUpdatedState(onShownMessages)
     LaunchedEffect(state.messages) { shown(state.messages.map { it.id }) }
     val snackbar = remember { SnackbarHostState() }

@@ -198,6 +198,7 @@ mod tests {
 
     fn msg(id: Option<&str>, irt: Option<&str>, refs: &str, subject: &str) -> UnthreadedMessage {
         UnthreadedMessage {
+            folder_id: mailcrane_store::FolderId(1),
             id: mailcrane_store::MessageId(1),
             account_id: mailcrane_store::AccountId(1),
             message_id_header: id.map(Into::into),

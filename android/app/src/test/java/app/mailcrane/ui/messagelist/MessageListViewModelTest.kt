@@ -39,6 +39,10 @@ import org.junit.Test
 
 private const val FOLDER = 7L
 
+private fun threadCounts(vm: MessageListViewModel): List<UInt> =
+    vm.state.value.threads
+        .map { it.messageCount }
+
 private fun summary(id: Long) =
     MessageSummary(
         id = id,
@@ -415,6 +419,21 @@ class MessageListViewModelTest {
             vm.swipe(unread, SwipeAction.DELETE)
             assertEquals(UndoOffer(1, SwipeAction.DELETE), vm.undoOffers.first())
             assertEquals(listOf(MessageAction.Archive to true, MessageAction.Delete to true), core.swiped.takeLast(2))
+        }
+
+    @Test
+    fun theListCatchesUpWhenItIsShownAgain() =
+        runTest {
+            // #745: a conversation replaced the list and archived one of its messages; the list missed the
+            // change. Back on screen, it re-reads its conversations.
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            core.threads = listOf(thread(4, count = 3u))
+            vm.onShown()
+            assertEquals(listOf(3u), threadCounts(vm))
+            core.threads = listOf(thread(4, count = 2u))
+            vm.onShown()
+            assertEquals("the count after the archive", listOf(2u), threadCounts(vm))
         }
 
     @Test

@@ -380,3 +380,53 @@ fn ten_thousand_messages_under_a_second() {
     );
     assert!(took.as_millis() < 1_000, "{took:?}");
 }
+
+/// Records the folders of `MessagesChanged` events, in order.
+#[derive(Default)]
+struct Changed(std::sync::Mutex<Vec<FolderId>>);
+
+impl mailcrane_core::events::EventListener for Changed {
+    fn on_event(&self, event: mailcrane_core::events::CoreEvent) {
+        if let mailcrane_core::events::CoreEvent::MessagesChanged { folder_id } = event {
+            self.0.lock().expect("lock").push(folder_id);
+        }
+    }
+}
+
+/// #745: sync stores and announces headers before threading them, so a
+/// conversation that read in between missed its new member. Threading now
+/// announces each folder it placed messages in, once, and nothing when it
+/// had nothing to do.
+#[test]
+fn threading_announces_each_changed_folder_once() {
+    let (store, account, inbox, sent) = setup();
+    insert(&store, inbox, &fx(1, "a@x", None, &[], "Plans", NOW));
+    insert(
+        &store,
+        inbox,
+        &fx(2, "b@x", Some("a@x"), &["a@x"], "Re: Plans", NOW + 60),
+    );
+    insert(
+        &store,
+        sent,
+        &fx(
+            1,
+            "c@x",
+            Some("b@x"),
+            &["a@x", "b@x"],
+            "Re: Plans",
+            NOW + 120,
+        ),
+    );
+    let changed = Changed::default();
+    mailcrane_core::threading::assign_new_and_announce(&store, account, &changed);
+    let mut folders = changed.0.lock().expect("lock").clone();
+    folders.sort_by_key(|f| f.0);
+    let mut want = vec![inbox, sent];
+    want.sort_by_key(|f| f.0);
+    assert_eq!(folders, want, "each folder once");
+    // Nothing new: no event storm on every sync.
+    changed.0.lock().expect("lock").clear();
+    mailcrane_core::threading::assign_new_and_announce(&store, account, &changed);
+    assert!(changed.0.lock().expect("lock").is_empty());
+}

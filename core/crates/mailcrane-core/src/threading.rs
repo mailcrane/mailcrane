@@ -30,22 +30,62 @@ pub use links::{
     normalize_subject, thread_links, ThreadLinks, MAX_REFERENCES, SUBJECT_WINDOW_SECS,
 };
 
-use mailcrane_store::{AccountId, Store, StoreError, ThreadId, UnthreadedMessage};
+use crate::events::{CoreEvent, EventListener};
+use mailcrane_store::{AccountId, FolderId, Store, StoreError, ThreadId, UnthreadedMessage};
+use std::collections::BTreeSet;
 
 /// Puts every message without a thread (of `account`, or every account)
 /// into one, merging threads a message links. One transaction. Returns how
 /// many messages were placed.
 pub fn assign_new(store: &Store, account: Option<AccountId>) -> Result<usize, StoreError> {
+    Ok(assign_new_in(store, account)?.len())
+}
+
+/// [`assign_new`], returning the folders of the messages it placed, each once
+/// (none when nothing was unthreaded). Sync stores headers and announces them
+/// before threading them, so a conversation that read in between misses its
+/// new members: callers send `MessagesChanged` for these folders (#745).
+pub fn assign_new_folders(
+    store: &Store,
+    account: Option<AccountId>,
+) -> Result<BTreeSet<FolderId>, StoreError> {
+    Ok(assign_new_in(store, account)?
+        .into_iter()
+        .map(|m| m.folder_id)
+        .collect())
+}
+
+/// After a sync: threads the account's new messages, then sends
+/// `MessagesChanged` once for each folder that gained threaded messages, so a
+/// conversation that read before threading reads again (#745). Nothing is
+/// sent when nothing was unthreaded. A failure only leaves the messages
+/// unthreaded until the next sync, as before.
+pub fn assign_new_and_announce(store: &Store, account: AccountId, listener: &dyn EventListener) {
+    match assign_new_folders(store, Some(account)) {
+        Ok(folders) => {
+            for folder in folders {
+                listener.on_event(CoreEvent::MessagesChanged { folder_id: folder });
+            }
+        }
+        Err(e) => tracing::warn!(account = account.0, error = %e, "threading new messages failed"),
+    }
+}
+
+fn assign_new_in(
+    store: &Store,
+    account: Option<AccountId>,
+) -> Result<Vec<UnthreadedMessage>, StoreError> {
     let pending = store.unthreaded_messages(account)?;
     if pending.is_empty() {
-        return Ok(0);
+        return Ok(pending);
     }
     store.in_transaction(|s| {
         for m in &pending {
             assign_one(s, m)?;
         }
-        Ok(pending.len())
-    })
+        Ok(())
+    })?;
+    Ok(pending)
 }
 
 /// Forgets the account's threads and threads every message again.

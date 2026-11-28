@@ -591,6 +591,15 @@ class MessageListViewModel
             }
         }
 
+        /**
+         * The list is on screen again (back from a message or a conversation, which replace it in single
+         * pane): re-reads what it shows, so a change it missed meanwhile, such as a conversation's count
+         * after archiving one of its messages, is caught up (#745).
+         */
+        fun onShown() {
+            viewModelScope.launch { reload() }
+        }
+
         /** Syncs the folder with the server; progress shows until it finishes or fails. */
         fun refresh() {
             if (_state.value.isRefreshing) return

@@ -550,7 +550,8 @@ impl Conn for ImapConn<'_> {
                 self.sync_inbox().await?;
             }
         }
-        let _ = crate::threading::assign_new(self.store, Some(self.account));
+        // Announced once threaded, so an open conversation picks them up (#745).
+        crate::threading::assign_new_and_announce(self.store, self.account, self.listener);
         Ok(())
     }
 
