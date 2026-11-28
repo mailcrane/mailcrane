@@ -128,7 +128,8 @@ foreach ($pr in ($prs | Sort-Object number)) {
         Write-Output "auto-queue: #$n skipped: the merge queue removed it ($($removed.reason)) after review cleared $short; it needs a fix and a new clearance."
         if (-not $DryRun) {
             Invoke-Gh @('pr', 'edit', "$n", '--repo', $Repo, '--remove-label', 'review-cleared') | Out-Null
-            $note = "**auto-queue:** the merge queue removed this PR ($($removed.reason)) after review cleared $short, so it isn't queued again. Fix it, then review clears the new head (#690)."
+            # The one note about an eviction (the rebase fan-out, #701, posts none).
+            $note = "**auto-queue:** the merge queue removed this PR ($($removed.reason)) after review cleared $short. Fix it and push; review re-clears the new head, and auto-queue re-queues it (#690)."
             Invoke-Gh @('pr', 'comment', "$n", '--repo', $Repo, '--body', $note) | Out-Null
         }
         continue
