@@ -38,7 +38,7 @@ function New-Pr {
         labels = @($Labels | ForEach-Object { @{ name = $_ } })
         author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
-        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }, @{ name = 'ci-ok'; conclusion = $Ci })
+        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }, @{ name = 'ci-ok'; conclusion = $Ci }, @{ name = 'ci-ok'; conclusion = 'SUCCESS' })
         mergeable = $Mergeable
     } | ConvertTo-Json -Depth 5 -Compress
 }
@@ -52,6 +52,7 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
     $env:FAKE_THREADS = $Threads
     $env:FAKE_STATE = $State
     Remove-Item -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue
+    if ($Extra -notcontains '-ReviewedHead') { $Extra = @('-ReviewedHead', 'abcdef1') + $Extra }
     $out = (& powershell -NoProfile -File $merge -Pr 7 @Extra) -join "`n"
     $exit = $LASTEXITCODE
     $queued = Test-Path -LiteralPath (Join-Path $dir 'merged.txt')
@@ -74,6 +75,14 @@ try {
     Test-Merge 'conflict' (New-Pr -Mergeable 'CONFLICTING') 2 'merge conflict'
     Test-Merge 'closed' (New-Pr -State 'CLOSED') 2 'is closed'
     Test-Merge 'dry run' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # -ReviewedHead is required: without it, nothing stops a merge of a head review never saw.
+    $env:MERGE_PS1_GH = $fake
+    $env:FAKE_PR = (New-Pr)
+    & powershell -NoProfile -NonInteractive -File $merge -Pr 7 -DryRun 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host 'FAIL: ran without -ReviewedHead' -ForegroundColor Red
+        $failed++
+    }
 
     # android/ with QA, the reviewed head given by its start: queued, and the real queue state is printed.
     Test-Merge 'queued' (New-Pr -Files @('android/app/src/main/A.kt') -Labels @('fleet', 'qa-verified')) 0 'in the merge queue: queued, position 2' -Extra @('-ReviewedHead', 'abcdef1')
@@ -94,3 +103,4 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Output 'ok'
+exit 0

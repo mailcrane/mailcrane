@@ -13,8 +13,8 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    conflict, or a review thread is unresolved;
 3. its diff touches `android/` without `qa-verified` or `qa-light`
    (rule 53);
-4. -ReviewedHead is given and isn't the current head (the commit review
-   cleared).
+4. the head isn't -ReviewedHead (the commit review cleared), which is
+   required.
 
 It prints the diff's file list first (rule 36). If everything holds it runs
 `gh pr merge <n> --auto --match-head-commit <head>` (no --squash: the merge
@@ -33,8 +33,9 @@ scripts/fleet/merge.ps1 -Pr 613 -ReviewedHead b46823c
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)] [int] $Pr,
-    # The head commit review cleared (a full SHA or its start).
-    [string] $ReviewedHead,
+    # The head commit review cleared (a full SHA or its start). Required: without it nothing would
+    # stop a merge of a commit review never saw.
+    [Parameter(Mandatory)] [string] $ReviewedHead,
     [string] $Repo = 'mailcrane/mailcrane',
     # Check everything, print what it would do, and don't queue.
     [switch] $DryRun
@@ -89,9 +90,15 @@ if ($info.author.login -ne $me.Trim()) {
 
 # 2. Ready, green, mergeable, every thread resolved.
 if ($info.isDraft) { Exit-Refused 'it is a draft.' }
+# Every ci-ok run on the head must have passed (a head can have several, such as a label run).
 $ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq 'ci-ok' })
-$ciState = if ($ciOk.Count -gt 0) { "$($ciOk[-1].conclusion)" } else { 'missing' }
-if ($ciState -ne 'SUCCESS') { Exit-Refused "ci-ok on the head is $($ciState.ToLowerInvariant()), not success." }
+$bad = @($ciOk | Where-Object { "$($_.conclusion)" -ne 'SUCCESS' })
+if ($ciOk.Count -eq 0) { Exit-Refused 'ci-ok on the head is missing, not success.' }
+if ($bad.Count -gt 0) {
+    $ciState = "$($bad[0].conclusion)"
+    if (-not $ciState) { $ciState = 'running' }
+    Exit-Refused "ci-ok on the head is $($ciState.ToLowerInvariant()), not success."
+}
 if ($info.mergeable -eq 'CONFLICTING') { Exit-Refused 'it has a merge conflict.' }
 $threadQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { reviewThreads(first: 100) { nodes { isResolved } } } } }'
 $threads = Invoke-Gh @('api', 'graphql', '-f', "query=$threadQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
@@ -110,7 +117,7 @@ if ($android.Count -gt 0) {
 }
 
 # 4. The head review cleared.
-if ($ReviewedHead -and -not $head.StartsWith($ReviewedHead, [StringComparison]::OrdinalIgnoreCase)) {
+if (-not $head.StartsWith($ReviewedHead, [StringComparison]::OrdinalIgnoreCase)) {
     Exit-Refused "the head moved: review cleared $ReviewedHead, the head is now $head."
 }
 
