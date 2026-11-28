@@ -573,7 +573,8 @@ async fn fake(count: usize, quirk: Option<Quirk>) -> FakeImap {
 }
 
 /// Runs live updates while `body` runs, then stops them and checks that
-/// they ended within 2 seconds.
+/// they ended, well before an IDLE would have been renewed (#673: not by a
+/// wall-clock bound, which a loaded runner can miss).
 async fn with_live<F: Future<Output = ()>>(
     imap: &FakeImap,
     store: &Store,
@@ -604,11 +605,20 @@ async fn with_live<F: Future<Output = ()>>(
         }
     );
     let took = stopped_at.get().expect("stopped").elapsed();
-    assert!(took < Duration::from_secs(2), "stopping took {took:?}");
+    assert!(took < HANG_GUARD, "stopping took {took:?}");
+}
+
+/// Why "before [`HANG_GUARD`]" proves a change came by IDLE push, and a stop
+/// ended IDLE at once: every other route (a poll, a renewed IDLE) takes longer.
+#[test]
+fn every_route_but_push_takes_longer_than_the_hang_guard() {
+    let config = fast();
+    assert!(config.poll_every > HANG_GUARD);
+    assert!(config.reissue_after > HANG_GUARD);
 }
 
 #[tokio::test]
-async fn a_delivered_message_is_stored_and_announced_within_2_seconds() {
+async fn a_delivered_message_is_stored_and_announced_by_push() {
     let imap = fake(3, None).await;
     let (store, account, inbox) = setup();
     let events = Events::default();
@@ -623,11 +633,11 @@ async fn a_delivered_message_is_stored_and_announced_within_2_seconds() {
         .await;
         events.clear();
         imap.mailbox().deliver("INBOX", raw(4)).await;
-        let took = wait_for(Duration::from_secs(2), || {
+        // By push: on the one connection (asserted below), before any poll.
+        wait_for(HANG_GUARD, || {
             stored(&store, inbox).len() == 4 && changed(&events, inbox)
         })
         .await;
-        assert!(took < Duration::from_secs(2), "{took:?}");
     })
     .await;
     let commands = imap.received_commands().await;
@@ -640,7 +650,7 @@ async fn a_delivered_message_is_stored_and_announced_within_2_seconds() {
 }
 
 #[tokio::test]
-async fn an_expunged_message_leaves_the_store_within_2_seconds() {
+async fn an_expunged_message_leaves_the_store_by_push() {
     let imap = fake(3, None).await;
     let (store, account, inbox) = setup();
     let events = Events::default();
@@ -648,13 +658,13 @@ async fn an_expunged_message_leaves_the_store_within_2_seconds() {
         wait_for(HANG_GUARD, || stored(&store, inbox).len() == 3).await;
         wait_for(HANG_GUARD, || idling(&imap)).await;
         imap.mailbox().expunge("INBOX", 2).await;
-        let took = wait_for(Duration::from_secs(2), || {
+        wait_for(HANG_GUARD, || {
             stored(&store, inbox) == [1, 3] && changed(&events, inbox)
         })
         .await;
-        assert!(took < Duration::from_secs(2), "{took:?}");
     })
     .await;
+    assert_eq!(imap.connections_accepted(), 1, "by push, not a reconnect");
 }
 
 #[tokio::test]

@@ -312,3 +312,34 @@ pub(crate) fn is_busy(error: &rusqlite::Error) -> bool {
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{others_urgent, urgent_writes};
+
+    /// The property behind "urgent writes on one database never delay another" (#673), without a
+    /// clock: a write yields exactly when [`others_urgent`] is true for its own database.
+    #[test]
+    fn an_urgent_write_marks_only_its_own_database() {
+        let (inside_tx, inside) = std::sync::mpsc::channel();
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let urgent = std::thread::spawn(move || {
+            urgent_writes("/tmp/urgent-673-a.db", || {
+                let _ = inside_tx.send(());
+                let _ = done.recv_timeout(std::time::Duration::from_secs(10));
+            });
+        });
+        let entered = inside.recv().is_ok();
+        let own = others_urgent("/tmp/urgent-673-a.db");
+        let other = others_urgent("/tmp/urgent-673-b.db");
+        let _ = done_tx.send(());
+        let joined = urgent.join().is_ok();
+        assert!(entered && joined);
+        assert!(own, "writes on the same database yield");
+        assert!(!other, "writes on another database never yield");
+        assert!(
+            !others_urgent("/tmp/urgent-673-a.db"),
+            "cleared once it's done"
+        );
+    }
+}
