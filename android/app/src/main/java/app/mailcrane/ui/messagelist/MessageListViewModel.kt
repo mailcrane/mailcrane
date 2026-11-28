@@ -35,7 +35,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -126,10 +125,10 @@ class MessageListViewModel
          */
         val errors: Flow<SyncErrorKind> = _errors.receiveAsFlow().filter { it != SyncErrorKind.BUSY }
 
-        // Buffered, so a later notice never replaces an earlier one (#541); [noticesQueued] keeps the same
-        // notice from queueing twice, as when a folder reset drops several changes at once.
-        private val _actionsUndone = Channel<Int>(Channel.BUFFERED)
-        private val noticesQueued = mutableSetOf<Int>()
+        // In order, so a later notice never replaces an earlier one (#541), and each once while waiting, as
+        // when a folder reset drops several changes at once. State, not a one-shot event: a notice whose
+        // snackbar the list left mid-way (opening a message) is shown again on return (#680).
+        private val _actionsUndone = MutableStateFlow<List<Int>>(emptyList())
 
         /** The swipe settings (right, left). */
         val swipes: StateFlow<Pair<SwipeAction, SwipeAction>> =
@@ -506,8 +505,16 @@ class MessageListViewModel
             }
         }
 
-        /** What to tell the user when a queued change couldn't be applied: a string resource. */
-        val actionsUndone: Flow<Int> = _actionsUndone.receiveAsFlow().onEach { noticesQueued.remove(it) }
+        /**
+         * What to tell the user when queued changes couldn't be applied, as string resources, oldest first.
+         * The screen shows the first and hands it back with [actionUndoneShown].
+         */
+        val actionsUndone: StateFlow<List<Int>> = _actionsUndone.asStateFlow()
+
+        /** [notice]'s snackbar has been shown; the same notice can come again later. */
+        fun actionUndoneShown(notice: Int) {
+            _actionsUndone.update { it - notice }
+        }
 
         /** How many of the newest messages the list holds; grows as you scroll. */
         private var window = PAGE_SIZE
@@ -524,7 +531,7 @@ class MessageListViewModel
                     .filter { it is CoreEvent.ActionFailed }
                     .collect {
                         val notice = undoneMessage(it as CoreEvent.ActionFailed)
-                        if (noticesQueued.add(notice)) _actionsUndone.send(notice)
+                        _actionsUndone.update { if (notice in it) it else it + notice }
                     }
             }
             viewModelScope.launch {

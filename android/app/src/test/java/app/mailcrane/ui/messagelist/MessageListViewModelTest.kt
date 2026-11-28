@@ -25,8 +25,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.take
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -324,8 +322,21 @@ class MessageListViewModelTest {
             val core = FakeMailbox(stored = 3)
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             core.events.tryEmit(CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.PROTOCOL))
-            vm.actionsUndone.first()
+            assertEquals(listOf(R.string.action_undone), vm.actionsUndone.first { it.isNotEmpty() })
             assertEquals(3, vm.state.value.messages.size)
+        }
+
+    @Test
+    fun anUndoneNoticeWaitsUntilItsSnackbarWasShown() =
+        runTest {
+            // #680: the list left mid-snackbar (a message opened) and comes back: the notice is still there.
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            core.events.tryEmit(CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.PROTOCOL))
+            assertEquals(listOf(R.string.action_undone), vm.actionsUndone.first { it.isNotEmpty() })
+            assertEquals("not shown yet: still waiting", listOf(R.string.action_undone), vm.actionsUndone.value)
+            vm.actionUndoneShown(R.string.action_undone)
+            assertTrue(vm.actionsUndone.value.isEmpty())
         }
 
     @Test
@@ -338,11 +349,13 @@ class MessageListViewModelTest {
             core.events.tryEmit(reset)
             core.events.tryEmit(reset.copy(messageIds = listOf(8L)))
             core.events.tryEmit(CoreEvent.ActionFailed(1, ActionKind.FLAG, listOf(9L), SyncErrorKind.PROTOCOL))
-            val shown = vm.actionsUndone.take(2).toList()
-            assertEquals(listOf(R.string.action_dropped_folder_reset, R.string.action_undone), shown)
+            val waiting = vm.actionsUndone.first { it.size == 2 }
+            assertEquals(listOf(R.string.action_dropped_folder_reset, R.string.action_undone), waiting)
             // Shown: the same notice can come again later.
+            vm.actionUndoneShown(R.string.action_dropped_folder_reset)
+            vm.actionUndoneShown(R.string.action_undone)
             core.events.tryEmit(reset)
-            assertEquals(R.string.action_dropped_folder_reset, vm.actionsUndone.first())
+            assertEquals(listOf(R.string.action_dropped_folder_reset), vm.actionsUndone.first { it.isNotEmpty() })
         }
 
     @Test

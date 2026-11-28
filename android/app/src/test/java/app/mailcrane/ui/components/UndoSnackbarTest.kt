@@ -2,6 +2,7 @@ package app.mailcrane.ui.components
 
 import androidx.compose.material3.SnackbarHostState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -26,14 +27,17 @@ private data class Offer(
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class UndoSnackbarTest {
+    /** The list: [offers] lives in its ViewModel; [job] is the list's composition, which can [leave]. */
     private class Screen(
-        scope: TestScope,
+        private val scope: TestScope,
     ) {
         val snackbar = SnackbarHostState()
         val offers = MutableStateFlow<Offer?>(null)
         val undone = mutableListOf<Offer>()
         val done = mutableListOf<Offer>()
-        val job =
+        var job = open()
+
+        fun open(): Job =
             scope.launch {
                 followUndoOffers(
                     offers = offers,
@@ -46,6 +50,13 @@ class UndoSnackbarTest {
                     },
                 )
             }
+
+        /** Another screen replaces the list (single pane: a message opened). */
+        fun leave() = job.cancel()
+
+        fun comeBack() {
+            job = open()
+        }
 
         val showing: String? get() = snackbar.currentSnackbarData?.visuals?.message
     }
@@ -114,6 +125,64 @@ class UndoSnackbarTest {
             runCurrent()
             assertNull(screen.showing)
             assertEquals(listOf(Offer("late", 0)), screen.done)
+            screen.job.cancel()
+        }
+
+    @Test
+    fun anOfferComesBackForWhatIsLeftWhenTheListDoes() =
+        runTest {
+            // #680: swipe-delete, open a message at 1 s, Back at 3 s.
+            val screen = Screen(this)
+            screen.offers.value = Offer("deleted", 0)
+            runCurrent()
+            advanceTimeBy(1_000)
+            screen.leave()
+            runCurrent()
+            assertNull("gone with the list", screen.showing)
+            assertTrue("not handed back: it never finished", screen.done.isEmpty())
+            advanceTimeBy(2_000)
+            screen.comeBack()
+            runCurrent()
+            assertEquals("shown again on return", "deleted", screen.showing)
+            advanceTimeBy(WINDOW - 3_000 - 1)
+            runCurrent()
+            assertEquals("deleted", screen.showing)
+            advanceTimeBy(1)
+            runCurrent()
+            assertNull("only for the 2 s left", screen.showing)
+            screen.job.cancel()
+        }
+
+    @Test
+    fun undoAfterComingBackTakesTheActionBack() =
+        runTest {
+            val screen = Screen(this)
+            screen.offers.value = Offer("deleted", 0)
+            runCurrent()
+            advanceTimeBy(1_000)
+            screen.leave()
+            advanceTimeBy(2_000)
+            screen.comeBack()
+            runCurrent()
+            screen.snackbar.currentSnackbarData?.performAction()
+            runCurrent()
+            assertEquals(listOf(Offer("deleted", 0)), screen.undone)
+            screen.job.cancel()
+        }
+
+    @Test
+    fun comingBackAfterTheWindowShowsNothing() =
+        runTest {
+            val screen = Screen(this)
+            screen.offers.value = Offer("deleted", 0)
+            runCurrent()
+            advanceTimeBy(1_000)
+            screen.leave()
+            advanceTimeBy(WINDOW)
+            screen.comeBack()
+            runCurrent()
+            assertNull(screen.showing)
+            assertTrue(screen.undone.isEmpty())
             screen.job.cancel()
         }
 

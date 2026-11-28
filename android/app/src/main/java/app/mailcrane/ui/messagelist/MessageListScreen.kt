@@ -79,6 +79,9 @@ import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -173,8 +176,13 @@ fun MessageListScreen(
                 }
             },
         )
+    // Handed back only once shown: if the list leaves mid-way (opening a message), it shows on return (#680).
     LaunchedEffect(viewModel) {
-        viewModel.actionsUndone.collect { message -> snackbar.showSnackbar(resources.getString(message)) }
+        viewModel.actionsUndone.map { it.firstOrNull() }.distinctUntilChanged().collectLatest { notice ->
+            if (notice == null) return@collectLatest
+            snackbar.showSnackbar(resources.getString(notice))
+            viewModel.actionUndoneShown(notice)
+        }
     }
     // Multi-select (M4-14): its Undo offers come with the swipes' above.
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
