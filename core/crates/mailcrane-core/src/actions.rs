@@ -110,6 +110,46 @@ pub fn apply_action(
     now: i64,
     listener: &dyn EventListener,
 ) -> Result<Option<Applied>, ActionError> {
+    apply_action_due(store, messages, action, now, now, listener)
+}
+
+/// How long an action the user can undo stays in the queue before any
+/// replay may send it (#640): the app's 5 s Undo snackbar plus a second's
+/// margin for the time before it shows.
+pub const UNDO_HOLD_MS: i64 = 6_000;
+
+/// When an action applied at `now_ms` (Unix milliseconds) and offered with
+/// Undo may be sent: [`UNDO_HOLD_MS`] later, rounded **up** to the queue's
+/// whole seconds, so the real hold is never shorter (#644 review).
+pub fn undo_due(now_ms: i64) -> i64 {
+    let due_ms = now_ms.saturating_add(UNDO_HOLD_MS);
+    due_ms.saturating_add(999).div_euclid(1000)
+}
+
+/// [`apply_action`] for an action offered with Undo (a swipe): queued, but
+/// not sent by any replay before `due` (see [`undo_due`]), so Undo works for
+/// the whole window whichever path replays meanwhile (#640). Before, only
+/// the app's own delayed replay waited; the live session's sync, a refresh
+/// or a send could send the action at once.
+pub fn apply_undoable_action(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<Option<Applied>, ActionError> {
+    apply_action_due(store, messages, action, now, due, listener)
+}
+
+fn apply_action_due(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<Option<Applied>, ActionError> {
     let mut headers = Vec::with_capacity(messages.len());
     for id in messages {
         let header = store
@@ -134,13 +174,14 @@ pub fn apply_action(
     }
     let kind = plan.kind;
     let count = plan.messages.len();
-    let op = store.queue_op(
+    let op = store.queue_op_due(
         account,
         plan.kind,
         plan.folder,
         plan.dest,
         &plan.messages,
         now,
+        due,
     )?;
     listener.on_event(CoreEvent::MessagesChanged { folder_id });
     tracing::debug!(
@@ -265,6 +306,31 @@ pub fn apply_bulk_action(
     now: i64,
     listener: &dyn EventListener,
 ) -> Result<BulkApplied, ActionError> {
+    apply_bulk_action_due(store, messages, action, now, now, listener)
+}
+
+/// [`apply_bulk_action`] offered with Undo ("3 archived · Undo"): held in
+/// the queue until `due`, as [`apply_undoable_action`] (#640). A delete for
+/// good isn't held: no Undo is offered for it.
+pub fn apply_undoable_bulk_action(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<BulkApplied, ActionError> {
+    apply_bulk_action_due(store, messages, action, now, due, listener)
+}
+
+fn apply_bulk_action_due(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<BulkApplied, ActionError> {
     if messages.len() > MAX_BULK {
         return Err(ActionError::TooMany);
     }
@@ -293,7 +359,12 @@ pub fn apply_bulk_action(
     if ops.is_empty() {
         return Ok(applied);
     }
-    let queued = store.queue_ops(&ops, now)?;
+    // A delete for good is offered no Undo, so it isn't held (#644 review).
+    let dues: Vec<i64> = ops
+        .iter()
+        .map(|op| if op.kind == OpKind::Expunge { now } else { due })
+        .collect();
+    let queued = store.queue_ops_due(&ops, now, &dues)?;
     let skipped: std::collections::HashSet<MessageId> =
         queued.skipped_waking.iter().copied().collect();
     for (op, id) in ops.iter().zip(&queued.ids) {

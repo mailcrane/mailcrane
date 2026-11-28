@@ -151,7 +151,9 @@ fn waking_copy(
     )?)
 }
 
-/// [`Store::queue_op`]'s work inside an open transaction.
+/// [`Store::queue_op`]'s work inside an open transaction, the op due at
+/// `due` (#640).
+#[allow(clippy::too_many_arguments)]
 fn queue_in_tx(
     tx: &Transaction<'_>,
     account: AccountId,
@@ -160,6 +162,7 @@ fn queue_in_tx(
     dest: Option<FolderId>,
     messages: &[OpMessage],
     now: i64,
+    due: i64,
 ) -> Result<Option<OpId>, StoreError> {
     // Read in this transaction, before anything changes, so no wake can
     // start in between (lead's decision on G6).
@@ -170,12 +173,13 @@ fn queue_in_tx(
             }
         }
     }
-    apply_and_queue_in_tx(tx, account, kind, folder, dest, messages, now)
+    apply_and_queue_in_tx(tx, account, kind, folder, dest, messages, now, due)
 }
 
 /// [`queue_in_tx`] after its waking check: applies the action locally and
-/// queues it. [`Store::queue_ops`] calls it directly for messages it has
+/// queues it, due at `due` (#640). [`Store::queue_ops`] calls it directly for messages it has
 /// already checked in the same transaction (#544 review).
+#[allow(clippy::too_many_arguments)]
 fn apply_and_queue_in_tx(
     tx: &Transaction<'_>,
     account: AccountId,
@@ -184,6 +188,7 @@ fn apply_and_queue_in_tx(
     dest: Option<FolderId>,
     messages: &[OpMessage],
     now: i64,
+    due: i64,
 ) -> Result<Option<OpId>, StoreError> {
     let mut kept: Vec<OpMessage> = Vec::new();
     for m in messages {
@@ -235,8 +240,15 @@ fn apply_and_queue_in_tx(
     } else {
         tx.execute(
             "INSERT INTO pending_ops (account_id, kind, folder_id, dest_folder_id, \
-                 next_attempt_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![account.0, kind.as_str(), folder.0, dest.map(|d| d.0), now],
+                 next_attempt_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account.0,
+                kind.as_str(),
+                folder.0,
+                dest.map(|d| d.0),
+                due.max(now),
+                now
+            ],
         )?;
         let op = tx.last_insert_rowid();
         let mut insert = tx.prepare(
@@ -482,8 +494,27 @@ impl Store {
         messages: &[OpMessage],
         now: i64,
     ) -> Result<Option<OpId>, StoreError> {
+        self.queue_op_due(account, kind, folder, dest, messages, now, now)
+    }
+
+    /// [`Store::queue_op`] for an action the user can still undo (#640): the
+    /// op isn't due before `due`, so no replay sends it during the Undo
+    /// window, whichever path replays (the live session, a refresh, a
+    /// send). Set in the same transaction as the queueing, so no replay can
+    /// slip in between. A `due` before `now` counts as `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_op_due(
+        &self,
+        account: AccountId,
+        kind: OpKind,
+        folder: FolderId,
+        dest: Option<FolderId>,
+        messages: &[OpMessage],
+        now: i64,
+        due: i64,
+    ) -> Result<Option<OpId>, StoreError> {
         let tx = self.write_tx()?;
-        let id = queue_in_tx(&tx, account, kind, folder, dest, messages, now)?;
+        let id = queue_in_tx(&tx, account, kind, folder, dest, messages, now, due)?;
         tx.commit()?;
         Ok(id)
     }
@@ -496,13 +527,25 @@ impl Store {
     /// every message is waking does it fail, with [`StoreError::Waking`],
     /// and change nothing.
     pub fn queue_ops(&self, ops: &[NewOp], now: i64) -> Result<QueuedOps, StoreError> {
+        self.queue_ops_due(ops, now, &[])
+    }
+
+    /// [`Store::queue_ops`], each op not due before its entry in `dues` (see
+    /// [`Store::queue_op_due`]); a missing entry means `now`.
+    pub fn queue_ops_due(
+        &self,
+        ops: &[NewOp],
+        now: i64,
+        dues: &[i64],
+    ) -> Result<QueuedOps, StoreError> {
         let tx = self.write_tx()?;
         let mut out = QueuedOps {
             ids: Vec::with_capacity(ops.len()),
             skipped_waking: Vec::new(),
         };
         let mut total = 0usize;
-        for op in ops {
+        for (i, op) in ops.iter().enumerate() {
+            let due = dues.get(i).copied().unwrap_or(now);
             total = total.saturating_add(op.messages.len());
             let mut messages = Vec::with_capacity(op.messages.len());
             for m in &op.messages {
@@ -517,7 +560,9 @@ impl Store {
             out.ids.push(if messages.is_empty() {
                 None
             } else {
-                apply_and_queue_in_tx(&tx, op.account, op.kind, op.folder, op.dest, &messages, now)?
+                apply_and_queue_in_tx(
+                    &tx, op.account, op.kind, op.folder, op.dest, &messages, now, due,
+                )?
             });
         }
         if total > 0 && out.skipped_waking.len() == total {
@@ -757,6 +802,18 @@ impl Store {
         }
         tx.commit()?;
         Ok(report)
+    }
+
+    /// When the account's next queued action may be sent (Unix seconds): the
+    /// earliest `next_attempt_at`, a held Undo window or a back-off, or
+    /// `None` with nothing queued. The app schedules its replay for it, also
+    /// after a restart (#644 review).
+    pub fn next_action_due(&self, account: AccountId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT min(next_attempt_at) FROM pending_ops WHERE account_id = ?1",
+            params![account.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// How many actions are queued for the account.
