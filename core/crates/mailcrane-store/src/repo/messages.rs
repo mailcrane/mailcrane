@@ -224,13 +224,12 @@ impl Store {
                 "UPDATE messages SET seen = ?3, flagged = ?4, answered = ?5, draft = ?6,                  deleted = ?7, keywords_json = ?8                  WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4                  OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7                  OR keywords_json IS NOT ?8) \
                  AND NOT {HAS_QUEUED_OP}"
             ))?;
-            // The same rows the update leaves alone because of a queued op,
-            // when the server's flags differ: a change held back (#632).
+            // A reported change to a row with a queued op is held back (#632),
+            // even when the server's flags equal the row's: an Undo puts the row
+            // back as it was before the op, away from the server's, and only a
+            // change asked for again brings the server's flags (#659 oracle).
             let mut held = tx.prepare(&format!(
-                "SELECT count(*) FROM messages \
-                 WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4 \
-                 OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7 \
-                 OR keywords_json IS NOT ?8) \
+                "SELECT count(*) FROM messages WHERE folder_id = ?1 AND uid = ?2 \
                  AND {HAS_QUEUED_OP}"
             ))?;
             // A folder with nothing queued holds nothing back: skip the count (#659 review).
@@ -240,18 +239,8 @@ impl Store {
                 |r| r.get(0),
             )?;
             for f in flags {
-                let row = params![
-                    folder.0,
-                    f.uid,
-                    f.flags.seen,
-                    f.flags.flagged,
-                    f.flags.answered,
-                    f.flags.draft,
-                    f.flags.deleted,
-                    f.keywords_json
-                ];
                 if folder_has_ops {
-                    let n: i64 = held.query_row(row, |r| r.get(0))?;
+                    let n: i64 = held.query_row(params![folder.0, f.uid], |r| r.get(0))?;
                     held_back = held_back.saturating_add(usize::try_from(n).unwrap_or(0));
                 }
                 changed = changed.saturating_add(update.execute(params![

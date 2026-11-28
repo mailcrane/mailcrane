@@ -280,11 +280,13 @@ fn a_sync_does_not_undo_a_queued_flag_change() -> R {
     // modseq and asks again; b's was applied.
     assert_eq!(applied.held_back, 1);
     assert_eq!(applied.changed, 1);
-    // The server agreeing with the queued change holds nothing back.
+    // The server agreeing with the queued change is still held back: an Undo
+    // would put the row back to unread, and only asking again brings the
+    // server's read (#659 oracle).
     let agreed = f
         .store
         .apply_remote_changes(f.inbox, &[], &[stale(a.uid, true)])?;
-    assert_eq!(agreed.held_back, 0);
+    assert_eq!(agreed.held_back, 1);
     Ok(())
 }
 

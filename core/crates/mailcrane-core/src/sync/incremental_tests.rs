@@ -959,6 +959,39 @@ async fn a_held_back_message_expunged_elsewhere_is_removed() {
     }
 }
 
+/// #659 oracle (CI's JMAP case, on IMAP): read elsewhere, then marked read
+/// here (queued), a sync, then the mark-read is undone. The server's read
+/// agreed with the row, but the Undo put the row back to unread, so the
+/// modseq mustn't have moved past the change.
+#[tokio::test]
+async fn an_agreeing_change_is_still_asked_for_again_after_an_undo() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        imap.mailbox().add_flag(INBOX, 2, "\\Seen").await;
+        let id = message_id(&store, folder, 2);
+        crate::actions::apply_action(
+            &store,
+            &[id],
+            crate::actions::Action::MarkRead,
+            ACTION_NOW,
+            &events,
+        )
+        .expect("applies");
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert!(crate::actions::undo(&store, id, &events).expect("undo"));
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{quirk:?}"
+        );
+    }
+}
+
 /// One step of the #659 oracle: local actions and their undo and replay,
 /// interleaved with other clients' changes, syncs and a server that loses
 /// its mod-sequences.

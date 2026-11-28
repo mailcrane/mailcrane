@@ -281,7 +281,9 @@ pub struct RemoteApplied {
     /// Rows deleted or whose flags were overwritten.
     pub changed: usize,
     /// Flag changes left out because the message has a queued action (its
-    /// local state wins until the action is done). The caller mustn't record
+    /// local state wins until the action is done), counted even when they
+    /// agree with it: an Undo can still move the row away (#659). The caller
+    /// mustn't record
     /// the server's state as fully applied: keep the old `HIGHESTMODSEQ`, so
     /// the change is asked for again (#632).
     pub held_back: usize,

@@ -178,9 +178,10 @@ fn an_upsert_keeps_a_queued_flag_change_until_its_op_is_done() -> R {
     let upserted = store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1")?;
     assert!(seen(&store)?, "the queued mark-read isn't reverted");
     assert!(upserted.held_back, "reported, so the state isn't advanced");
-    // The server already agreeing is nothing held back.
+    // The server already agreeing is held back too: an Undo would still put
+    // the row back to unread (#659 oracle).
     assert!(
-        !store
+        store
             .upsert_jmap_email_checked(&header(inbox, true), "e1", "b1")?
             .held_back
     );

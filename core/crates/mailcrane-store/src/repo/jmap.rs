@@ -21,8 +21,9 @@ pub enum Protocol {
 pub struct JmapUpserted {
     /// The row, new or existing.
     pub id: MessageId,
-    /// The server's flags differ from the row's, which has a queued action,
-    /// so they were left out (#652). The caller mustn't record the server's
+    /// The row has a queued action, so the server's flags were left out (#652),
+    /// even if they agree: an Undo can still move the row away from them
+    /// (#659). The caller mustn't record the server's
     /// Email state as fully applied: it keeps the old one, so the change is
     /// asked for again once the action is done (#659 review), as IMAP keeps
     /// its `HIGHESTMODSEQ`.
@@ -202,14 +203,13 @@ impl Store {
                 f.deleted,
                 header.keywords_json
             ];
+            // Held even when the flags already agree: an Undo can still put the
+            // row back away from them (#659 oracle, as `apply_remote_changes`).
             held_back = tx.query_row(
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1 \
-                     AND (seen IS NOT ?2 OR flagged IS NOT ?3 OR answered IS NOT ?4 \
-                     OR draft IS NOT ?5 OR deleted IS NOT ?6 OR keywords_json IS NOT ?7) \
-                     AND {HAS_QUEUED_OP})"
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND {HAS_QUEUED_OP})"
                 ),
-                row,
+                params![id],
                 |r| r.get(0),
             )?;
             tx.execute(

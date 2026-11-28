@@ -1324,3 +1324,38 @@ proptest! {
         prop_assert!(outcome.is_ok(), "{:?} after {:?}", outcome, steps);
     }
 }
+
+/// #659 oracle (CI's case): read elsewhere, then marked read here (queued),
+/// a sync, then the mark-read is undone. The server's read agreed with the
+/// row, but the Undo put the row back to unread, so the change must still
+/// be asked for again.
+#[tokio::test]
+async fn an_agreeing_change_is_still_asked_for_again_after_an_undo() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    elsewhere(&s, "m2", "$seen", true).await;
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    j.sync_folder(inbox).await.expect("sync while queued");
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m2"),
+        (true, false),
+        "read, as on the server"
+    );
+}
