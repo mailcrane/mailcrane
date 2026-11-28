@@ -2,6 +2,7 @@ package app.mailcrane.ui.folders
 
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -87,7 +88,19 @@ fun FolderDrawer(
                 }
                 items(items = accounts, key = { "account-${it.id}" }) { account ->
                     NavigationDrawerItem(
-                        label = { Text(account.email, maxLines = 1) },
+                        label = {
+                            Column {
+                                Text(account.email, maxLines = 1)
+                                // Its sign-in expired (#663): the inbox shows the way back.
+                                if (account.needsSignIn) {
+                                    Text(
+                                        stringResource(R.string.account_needs_sign_in),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        },
                         icon = { AccountDot(account.color.toInt()) },
                         selected = account.id == currentAccountId && selectedFolderId != UNIFIED_FOLDER_ID,
                         onClick = { onSwitchAccount(account.id) },

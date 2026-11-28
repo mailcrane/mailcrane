@@ -57,6 +57,16 @@ interface MailcraneCore {
     /** The saved accounts, oldest first (M4-01). */
     suspend fun listAccounts(): List<AccountSummary> = emptyList()
 
+    /**
+     * Signs account [accountId] in again after its provider stopped accepting it (#663): [signInId] is what
+     * the redirect returned. The core checks the new token logs in to that account's own servers, then keeps it
+     * for the same account (settings, signature, rules and mail stay). @throws AddAccountException
+     */
+    suspend fun signInAgain(
+        signInId: String,
+        accountId: Long,
+    ): Unit = throw AddAccountException.NotReady()
+
     /** Removes an account, its password and all its mail from this device. @throws RemoveAccountFailure */
     suspend fun removeAccount(accountId: Long) {}
 }
@@ -101,6 +111,11 @@ class UniffiMailcraneCore(
         email: String,
         displayName: String,
     ): Long = app.mailcrane.core.addAccountGoogle(dbPath, signInId, email, displayName)
+
+    override suspend fun signInAgain(
+        signInId: String,
+        accountId: Long,
+    ) = app.mailcrane.core.signInAgain(dbPath, signInId, accountId)
 
     override suspend fun listAccounts(): List<AccountSummary> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

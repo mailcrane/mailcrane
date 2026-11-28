@@ -107,6 +107,10 @@ fun MessageListScreen(
     onOpenThread: (Long, String) -> Unit = { _, _ -> },
     /** The ids shown, in order, for next/previous message (M4-13). */
     onShownMessages: (List<Long>) -> Unit = {},
+    /** Shown under the top bar, above the messages: "Sign in again" (#663). */
+    banner: (@Composable () -> Unit)? = null,
+    /** A sync found the account's sign-in expired (#663): re-read the accounts, so the banner shows. */
+    onSignInExpired: () -> Unit = {},
     /** An Undo handed over by a conversation that closed while offering it (#571), and its "shown". */
     handedUndo: UndoOffer? = null,
     onHandedUndoShown: () -> Unit = {},
@@ -121,8 +125,12 @@ fun MessageListScreen(
     LaunchedEffect(state.messages) { shown(state.messages.map { it.id }) }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    val signInExpired by rememberUpdatedState(onSignInExpired)
     LaunchedEffect(viewModel) {
-        viewModel.errors.collect { kind -> snackbar.showSnackbar(resources.getString(errorText(kind))) }
+        viewModel.errors.collect { kind ->
+            if (kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
+            snackbar.showSnackbar(resources.getString(errorText(kind)))
+        }
     }
     LaunchedEffect(viewModel) {
         viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
@@ -237,6 +245,7 @@ fun MessageListScreen(
         }
     }
     MessageListContent(
+        banner = banner,
         state = state,
         title = title,
         snackbar = snackbar,
@@ -278,6 +287,8 @@ fun MessageListContent(
     swipe: SwipeHandlers = SwipeHandlers(),
     onOpenSearch: (() -> Unit)? = null,
     selection: SelectionHandlers = SelectionHandlers(),
+    /** Shown under the top bar, above the messages: "Sign in again" (#663). */
+    banner: (@Composable () -> Unit)? = null,
 ) {
     // Back ends selection before it leaves the screen (M4-14).
     BackHandler(enabled = state.selecting) { selection.onClear() }
@@ -356,40 +367,43 @@ fun MessageListContent(
             }
         },
     ) { padding ->
-        PullToRefreshBox(
-            isRefreshing = state.isRefreshing,
-            onRefresh = onRefresh,
-            modifier = Modifier.fillMaxSize().padding(padding),
-        ) {
-            when {
-                state.isLoading -> Centered { CircularProgressIndicator() }
-                state.loadError != null && state.messages.isEmpty() ->
-                    Centered {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(errorText(state.loadError)))
-                            TextButton(onClick = onRefresh) { Text(stringResource(R.string.message_list_retry)) }
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            banner?.invoke()
+            PullToRefreshBox(
+                isRefreshing = state.isRefreshing,
+                onRefresh = onRefresh,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
+                when {
+                    state.isLoading -> Centered { CircularProgressIndicator() }
+                    state.loadError != null && state.messages.isEmpty() ->
+                        Centered {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(stringResource(errorText(state.loadError)))
+                                TextButton(onClick = onRefresh) { Text(stringResource(R.string.message_list_retry)) }
+                            }
                         }
-                    }
-                state.messages.isEmpty() && state.isRefreshing ->
-                    Centered {
-                        Text(
-                            text = stringResource(R.string.message_list_loading),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    state.messages.isEmpty() && state.isRefreshing ->
+                        Centered {
+                            Text(
+                                text = stringResource(R.string.message_list_loading),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    state.messages.isEmpty() -> EmptyFolderState()
+                    else ->
+                        Messages(
+                            state = state,
+                            listState = listState,
+                            onLoadMore = onLoadMore,
+                            onOpenMessage = onOpenMessage,
+                            // No swipes while selecting: a stray swipe would act on one row only.
+                            swipe = if (state.selecting) SwipeHandlers() else swipe,
+                            onOpenThread = onOpenThread,
+                            selection = selection,
+                            endPadding = listEndPadding,
                         )
-                    }
-                state.messages.isEmpty() -> EmptyFolderState()
-                else ->
-                    Messages(
-                        state = state,
-                        listState = listState,
-                        onLoadMore = onLoadMore,
-                        onOpenMessage = onOpenMessage,
-                        // No swipes while selecting: a stray swipe would act on one row only.
-                        swipe = if (state.selecting) SwipeHandlers() else swipe,
-                        onOpenThread = onOpenThread,
-                        selection = selection,
-                        endPadding = listEndPadding,
-                    )
+                }
             }
         }
     }
@@ -696,6 +710,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.NETWORK -> R.string.sync_error_network
         SyncErrorKind.TLS -> R.string.sync_error_tls
         SyncErrorKind.AUTH -> R.string.sync_error_auth
+        SyncErrorKind.SIGN_IN_AGAIN -> R.string.sync_error_sign_in_again
         SyncErrorKind.PROTOCOL -> R.string.sync_error_protocol
         SyncErrorKind.TIMEOUT -> R.string.sync_error_timeout
         SyncErrorKind.STORAGE -> R.string.sync_error_storage
