@@ -81,6 +81,7 @@
     <string name="message_a11y_selected">Selected.</string>
     <!-- TalkBack's name for long-press on a message row (M4-14). -->
     <string name="message_select">Select</string>
+    <string name="message_select_to_here">Select to here</string>
     <!-- Multi-select in the message list (M4-14). -->
     <plurals name="bulk_selected_count">
         <item quantity="one">%d selected</item>
