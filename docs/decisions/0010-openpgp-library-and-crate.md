@@ -101,7 +101,7 @@ Limits (input size, key count, nesting depth and decompressed size) are checked 
 
 - New dependencies: `pgp` and whatever it pulls in, all checked by `cargo deny`. A licence outside the allow list goes to the lead before it's added. The first build is a cold build, run through `heavy.ps1`.
 - A new store migration, `pgp_keys` (#525), append-only like every migration.
-- **#525 ships the `KeyWrap` trait (with both policies), the `secret_at_rest` helper and the in-Rust implementation** (core only, no emulator). The Android implementation over the two aliases, with an instrumented test (Robolectric has no AndroidKeyStore), is its own small issue for a seat with an emulator, and lands before any crypto reaches the app.
+- **#525 ships the `KeyWrap` trait (with both policies), the `secret_at_rest` helper and the in-Rust implementation** (core only, no emulator). The Android implementation over the two aliases, with an instrumented test (Robolectric has no AndroidKeyStore), is its own issue (#675) for a seat with an emulator, and lands before any crypto reaches the app.
 - **Restoring or transferring onto a new phone loses the secret keys:** the Keystore keys don't travel. Users move their keys with the passphrase-protected export (#529), which says this plainly.
 - The pre-1.0 independent security review (#67) covers this design and all five parts.
 - All crypto UI stays behind a feature flag that is off in every build until the lead turns it on.
