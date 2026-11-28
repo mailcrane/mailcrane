@@ -29,6 +29,7 @@ $d = $env:FAKE_DIR
 $q = ''
 foreach ($a in $args) { if ($a -match '^query=@(.+)$') { $q = Get-Content -Raw $Matches[1] } }
 $vars = ($args | Where-Object { $_ -match '^[a-z]=' }) -join ' '
+if ($env:FAKE_FAIL_WRITES -and $q -match 'mutation') { exit 1 }
 if ($q -match 'addProjectV2ItemById') {
     Add-Content (Join-Path $d 'writes.txt') "add $vars"
     $c = ($args | Where-Object { $_ -match '^c=' } | Select-Object -First 1).Substring(2)
@@ -110,6 +111,13 @@ try {
     Check ($out -match '#102 -> Status Ready \(issue: agent-ready\)') 'an agent-ready issue -> Ready'
     Check (-not ($out -match '#103 ')) 'a Status set by hand on an issue is left alone'
     Check ($out -match '#104 -> Status Backlog') 'an issue with no Status -> Backlog'
+
+    # Without Projects write (#753), the first refused write warns once and the run passes.
+    $env:FAKE_FAIL_WRITES = '1'
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account) -join "`n"
+    $code = $LASTEXITCODE
+    Remove-Item Env:\FAKE_FAIL_WRITES
+    Check ($code -eq 0 -and @($out -split "`n" | Where-Object { $_ -match '^::warning::' }).Count -eq 1 -and $out -match 'see #753') "a refused write warns once and exits 0 (exit $code)"
 
     Remove-Item -LiteralPath $writes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account -DryRun) -join "`n"

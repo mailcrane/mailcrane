@@ -20,7 +20,9 @@ For an open issue:
 - otherwise, labelled `agent-ready` -> Ready, and with no Status yet -> Backlog. A Status set by hand
   (In progress, In review, QA) is left alone, so a lead's correction isn't undone.
 
-Every decision is printed. Exit code: 0, or 1 when GitHub couldn't be read or a write failed.
+Every decision is printed. Exit code: 0, or 1 when the board has no option for a value. When the
+project can't be read or a write is refused (the token lacks Projects write, #753), it warns once and
+exits 0, so a missing permission doesn't fail every run.
 
 The `gh` it runs can be swapped through $env:BOARD_SYNC_GH, which is how board-sync.test.ps1 checks it.
 It needs a token with Projects (read and write) on the organisation and read access to the repository:
@@ -160,10 +162,11 @@ if ($env:BOARD_SYNC_LIB) { return }
 
 $owner, $name = $Repo.Split('/', 2)
 $raw = Invoke-GraphQL $query @('-f', "o=$owner", '-f', "n=$name", '-F', "p=$Project")
-if (-not $raw) { Write-Output "board-sync: can't read $Repo or project $Owner/$Project."; exit 1 }
+# Without Projects permission the read fails: one warning, and the run passes (#753).
+if (-not $raw) { Write-Output "::warning::board-sync: can't read $Repo or project $Owner/$Project (Projects permission missing? see #753): nothing synced."; exit 0 }
 $data = $raw | ConvertFrom-Json
 $board = $data.data.organization.projectV2
-if (-not $board) { Write-Output "board-sync: project $Owner/$Project isn't readable with this token."; exit 1 }
+if (-not $board) { Write-Output "::warning::board-sync: project $Owner/$Project isn't readable with this token (Projects permission missing? see #753): nothing synced."; exit 0 }
 
 $statusField = $board.fields.nodes | Where-Object { $_.name -eq 'Status' }
 $seatField = $board.fields.nodes | Where-Object { $_.name -eq 'Seat' }
@@ -197,14 +200,14 @@ foreach ($w in (Get-Desired $data $FleetAccount $seatOptions $current)) {
     if ($DryRun) { continue }
     if (-not $itemId.ContainsKey($n)) {
         $added = Invoke-GraphQL $addItem @('-f', "p=$($board.id)", '-f', "c=$($w.NodeId)")
-        if (-not $added) { Write-Output "board-sync: #$n couldn't be added to the board."; $errors++; continue }
+        if (-not $added) { Write-Output "::warning::board-sync: #$n couldn't be added to the board (Projects write permission missing? see #753): stopping."; exit 0 }
         $itemId[$n] = ($added | ConvertFrom-Json).data.addProjectV2ItemById.item.id
     }
     foreach ($c in $changes) {
         $option = $c[1].options | Where-Object { $_.name -eq $c[2] } | Select-Object -First 1
         if (-not $option) { Write-Output "board-sync: #$n $($c[0]) has no option '$($c[2])'."; $errors++; continue }
         $ok = Invoke-GraphQL $setField @('-f', "p=$($board.id)", '-f', "i=$($itemId[$n])", '-f', "f=$($c[1].id)", '-f', "o=$($option.id)")
-        if (-not $ok) { Write-Output "board-sync: #$n couldn't set $($c[0])."; $errors++ }
+        if (-not $ok) { Write-Output "::warning::board-sync: #$n couldn't set $($c[0]) (Projects write permission missing? see #753): stopping."; exit 0 }
     }
 }
 if ($errors -gt 0) { exit 1 }

@@ -48,6 +48,10 @@ jobs:
       - name: Get the roadmap app's token
         id: app
         if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        # Until the app has Projects (read and write) the token can't be minted with
+        # that permission: then this step fails, the next one warns once, and the
+        # run passes (#753).
+        continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.ROADMAP_APP_ID }}
@@ -59,7 +63,7 @@ jobs:
 
       - name: Say why nothing is synced
         if: steps.app.outcome != 'success'
-        run: echo "::notice::Board sync needs ROADMAP_APP_ID and ROADMAP_APP_PRIVATE_KEY, and the app needs Projects (read and write) on the organisation."
+        run: echo "::warning::Projects permission missing on the roadmap app (or its id or key isn't set), see #753: nothing synced."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.app.outcome == 'success'
