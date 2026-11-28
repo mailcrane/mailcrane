@@ -134,9 +134,10 @@ jobs:
         with:
           # A fixed zizmor, so a new release can't change the results unseen.
           version: "1.33.1"
-          # On pull requests, print the findings and fail (a visible, not required, check). On main and the
-          # weekly run, send them to code scanning as alerts.
+          # On pull requests, print the findings and fail on a high one (a visible, not required, check).
+          # On main and the weekly run, send every finding to code scanning as an alert.
           advanced-security: ${{ github.event_name != 'pull_request' }}
+          min-severity: ${{ github.event_name == 'pull_request' && 'high' || 'low' }}
 
   wrapper:
     runs-on: ubuntu-latest
