@@ -146,6 +146,12 @@ impl Session {
         Ok(info)
     }
 
+    /// What the `SELECT` of the folder selected now reported (with or without
+    /// QRESYNC), or `None` when no folder is selected. No command is sent.
+    pub fn selected_info(&self) -> Option<SelectInfo> {
+        self.selected.as_ref().map(|(_, info)| *info)
+    }
+
     /// Like [`Session::select`], but when `raw_name` is already the selected
     /// folder of this session, returns what its `SELECT` reported without
     /// sending anything. For a reused connection that opens messages one

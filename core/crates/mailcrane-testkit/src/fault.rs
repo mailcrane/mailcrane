@@ -8,6 +8,10 @@ pub enum Fault {
     /// without the reply, as if it dropped just then. Only once per server,
     /// so a retry works.
     DropAfterCommandOnce(String),
+    /// IMAP: the first command (on any connection) whose line contains this
+    /// text, ignoring case, is answered with bytes that aren't IMAP instead
+    /// of its reply, and not carried out. Only once per server.
+    MalformedReplyOnce(String),
     /// IMAP: every command whose line contains `text`, ignoring case, is
     /// answered `NO` (a permanent refusal) and not carried out; with a
     /// `folder`, only while that folder is selected.
