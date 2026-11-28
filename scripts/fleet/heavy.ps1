@@ -39,7 +39,9 @@ Two other ways to call it, instead of a command:
   gone, or that has held the mutex for longer than 3 hours (MAILCRANE_HEAVY_MAX_HOLD_MINUTES). It refuses
   to touch a holder that looks healthy, or a process it can't prove is the recorded one.
 
-The Synapse lock locks/heavy-job is still taken too, so other seats can see the queue (docs/fleet.md).
+Its mutex is the only heavy-job queue: seats no longer take the Synapse lock locks/heavy-job (docs/fleet.md
+rule 11). The command it runs sees MAILCRANE_HEAVY=1, so a script such as disk-sweep.ps1 -Apply can check
+it's inside the mutex (#721).
 In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1) refuses heavy commands that don't go
 through this wrapper; it's best-effort, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh
 is the Git Bash twin and shares the same mutex.
@@ -371,6 +373,9 @@ try {
         seat = Get-Seat; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
     } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $lockPath
 
+    # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It
+    # guards against mistakes, not malice: anyone can set it.
+    $env:MAILCRANE_HEAVY = '1'
     & $exe @arguments
     $code = $LASTEXITCODE
     if ($null -eq $code) { $code = 0 }
