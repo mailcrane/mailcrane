@@ -293,12 +293,13 @@ END;
 -- The copies seeded each counter with the highest id left. An id deleted
 -- before this upgrade isn't recorded anywhere, so each counter starts 1000
 -- past it instead, as 0026 does for accounts: a margin for ids deleted
--- before 0027, a guarantee after it.
+-- before 0027, a guarantee after it. Only for tables with rows: a new
+-- install starts each at 1.
 DELETE FROM sqlite_sequence WHERE name IN ('messages', 'messages_new', 'folders', 'folders_new', 'threads', 'threads_new', 'drafts', 'drafts_new', 'outbox', 'outbox_new', 'rules', 'rules_new', 'pending_ops', 'pending_ops_new');
-INSERT INTO sqlite_sequence (name, seq) SELECT 'messages', coalesce(max(id), 0) + 1000 FROM messages;
-INSERT INTO sqlite_sequence (name, seq) SELECT 'folders', coalesce(max(id), 0) + 1000 FROM folders;
-INSERT INTO sqlite_sequence (name, seq) SELECT 'threads', coalesce(max(id), 0) + 1000 FROM threads;
-INSERT INTO sqlite_sequence (name, seq) SELECT 'drafts', coalesce(max(id), 0) + 1000 FROM drafts;
-INSERT INTO sqlite_sequence (name, seq) SELECT 'outbox', coalesce(max(id), 0) + 1000 FROM outbox;
-INSERT INTO sqlite_sequence (name, seq) SELECT 'rules', coalesce(max(id), 0) + 1000 FROM rules;
-INSERT INTO sqlite_sequence (name, seq) SELECT 'pending_ops', coalesce(max(id), 0) + 1000 FROM pending_ops;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'messages', max(id) + 1000 FROM messages HAVING count(*) > 0;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'folders', max(id) + 1000 FROM folders HAVING count(*) > 0;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'threads', max(id) + 1000 FROM threads HAVING count(*) > 0;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'drafts', max(id) + 1000 FROM drafts HAVING count(*) > 0;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'outbox', max(id) + 1000 FROM outbox HAVING count(*) > 0;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'rules', max(id) + 1000 FROM rules HAVING count(*) > 0;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'pending_ops', max(id) + 1000 FROM pending_ops HAVING count(*) > 0;
