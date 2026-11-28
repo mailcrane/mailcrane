@@ -168,6 +168,15 @@ interface MailboxCore {
     /** Every message of a conversation across folders, oldest first. */
     suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = emptyList()
 
+    /**
+     * Which of [messageIds] are still listed in folder [folderId] (null: the Unified Inbox), not moved away,
+     * deleted or flagged deleted (#580). None when unknown. @throws SyncFailure
+     */
+    suspend fun stillListed(
+        folderId: Long?,
+        messageIds: List<Long>,
+    ): List<Long> = emptyList()
+
     /** The next time a snoozed message wakes (Unix seconds), or null. @throws SnoozeFailure */
     suspend fun nextSnoozeWake(): Long? = null
 }
@@ -423,6 +432,11 @@ class UniffiMailboxCore(
 
     override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> =
         withContext(io) { listThreadMessages(dbPath, threadId) }
+
+    override suspend fun stillListed(
+        folderId: Long?,
+        messageIds: List<Long>,
+    ): List<Long> = withContext(io) { messagesStillListed(dbPath, folderId, messageIds) }
 
     override suspend fun searchMessages(
         accountId: Long,

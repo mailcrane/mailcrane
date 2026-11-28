@@ -478,3 +478,44 @@ fn messages_flagged_deleted_are_not_listed_or_counted() -> R {
     assert_eq!(s.count_unread(f)?, 0);
     Ok(())
 }
+
+#[test]
+fn still_listed_asks_about_the_ids_themselves() -> R {
+    // #580: whether an open message's neighbours are still in its folder, or
+    // in any inbox for the Unified Inbox, however much newer mail there is.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account())?;
+    let inbox = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Inbox),
+        ..folder(account, "INBOX")
+    })?;
+    let work = store.upsert_folder(&folder(account, "Work"))?;
+    let old = store.upsert_message_header(&header(inbox, 1, 100))?;
+    let moving = store.upsert_message_header(&header(inbox, 2, 200))?;
+    for uid in 3..80 {
+        store.upsert_message_header(&header(inbox, uid, 1_000 + i64::from(uid)))?;
+    }
+    let elsewhere = store.upsert_message_header(&header(work, 1, 300))?;
+    // A queued move hides it: gone from the list, though the row is there.
+    store.queue_op(
+        account,
+        OpKind::Move,
+        inbox,
+        Some(work),
+        &[OpMessage {
+            message_id: moving,
+            uid: 2,
+        }],
+        0,
+    )?;
+    let asked = [old, moving, elsewhere, MessageId(9_999)];
+    assert_eq!(store.still_listed(&asked, Some(inbox))?, [old]);
+    assert_eq!(store.still_listed(&asked, Some(work))?, [elsewhere]);
+    assert_eq!(
+        store.still_listed(&asked, None)?,
+        [old],
+        "the Unified Inbox: inboxes only"
+    );
+    assert!(store.still_listed(&[], None)?.is_empty());
+    Ok(())
+}

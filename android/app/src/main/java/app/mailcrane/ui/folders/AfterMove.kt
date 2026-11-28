@@ -29,14 +29,30 @@ data class Origin(
     val order: List<Long>,
 )
 
-/** The open message's [Origin], or null when it has none: nothing open, or opened from search. */
+/**
+ * Where a message was opened from (#580), recorded with each opening: the folder list (a tap, or J/K, which
+ * step through it), a conversation, or search, which isn't a list to step through.
+ */
+enum class OpenedFrom { LIST, THREAD, SEARCH }
+
+/**
+ * The open message's [Origin], or null when it has none: nothing open, or opened from search. Its list is the
+ * one it was opened from: [threadOrder] for a conversation, [listOrder] otherwise, even with a conversation
+ * still open beside it (J/K, #580).
+ */
 fun originOf(
     messageId: Long?,
-    openedFromSearch: Boolean,
+    from: OpenedFrom,
     folderId: Long?,
     threadId: Long?,
-    order: List<Long>,
-): Origin? = if (messageId == null || openedFromSearch || folderId == null) null else Origin(folderId, threadId, order)
+    listOrder: List<Long>,
+    threadOrder: List<Long>,
+): Origin? =
+    when {
+        messageId == null || folderId == null || from == OpenedFrom.SEARCH -> null
+        from == OpenedFrom.THREAD && threadId != null -> Origin(folderId, threadId, threadOrder)
+        else -> Origin(folderId, null, listOrder)
+    }
 
 /** [id]'s neighbours in [order], or null if it isn't there (opened from search, or from elsewhere). */
 fun neighboursIn(
@@ -50,8 +66,8 @@ fun neighboursIn(
 
 /**
  * The message to show after the open one was archived, deleted or moved (M4-15), or null for the list.
- * [neighbours] are the open message's, from when it opened; [current] is the same list as it is now, read
- * from the store (#514). A neighbour that list no longer holds is gone too, so the list shows instead.
+ * [neighbours] are the open message's, from when it opened; [current] holds those of them still in that list
+ * now, read from the store (#514, #580). A neighbour the list no longer holds is gone too, so the list shows.
  */
 fun messageAfterLeaving(
     neighbours: Neighbours?,

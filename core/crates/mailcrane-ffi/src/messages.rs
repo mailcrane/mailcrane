@@ -137,6 +137,25 @@ pub fn list_messages(
     Ok(rows.into_iter().map(MessageSummary::from).collect())
 }
 
+/// Which of `message_ids` are still listed (#580): in folder `folder_id`,
+/// or with `None` in the Unified Inbox, and not hidden by a queued move or
+/// flagged `\Deleted`. For "After deleting or moving": whether the open
+/// message's neighbours are still there, however much mail arrived since.
+/// Reads only the local database.
+#[uniffi::export]
+pub fn messages_still_listed(
+    db_path: String,
+    folder_id: Option<i64>,
+    message_ids: Vec<i64>,
+) -> Result<Vec<i64>, SyncFailure> {
+    let store = Store::open(&db_path).map_err(|_| storage())?;
+    let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
+    let listed = store
+        .still_listed(&ids, folder_id.map(FolderId))
+        .map_err(|_| storage())?;
+    Ok(listed.into_iter().map(|m| m.0).collect())
+}
+
 /// The Unified Inbox (M4-01): every account's inbox, newest first, `limit`
 /// (capped at [`MAX_PAGE`]) after skipping `offset`. Each row names its
 /// account and marker colour. Reads only the local database.
