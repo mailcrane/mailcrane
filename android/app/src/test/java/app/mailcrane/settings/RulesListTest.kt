@@ -2,9 +2,12 @@ package app.mailcrane.settings
 
 import android.app.Application
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -72,6 +75,28 @@ class RulesListTest {
         // With no actions left it can't be switched on; the other rule can be switched.
         compose.onNodeWithTag("rule-switch-1", useUnmergedTree = true).assertIsNotEnabled()
         compose.onNodeWithTag("rule-switch-2", useUnmergedTree = true).assertIsEnabled()
+    }
+
+    @Test
+    fun eachRuleSwitchIsNamedAfterItsRule() {
+        // #506: TalkBack read every switch as just "Switch, on".
+        compose.setContent {
+            MailcraneTheme {
+                RulesList(
+                    state = RulesState(rules = listOf(rule(1, null), rule(2, null)), loading = false),
+                    snackbar = SnackbarHostState(),
+                    onBack = {},
+                    onAdd = {},
+                    onOpen = {},
+                    onEnabled = { _, _ -> },
+                    onMove = { _, _ -> },
+                )
+            }
+        }
+        // On the merged tree, as TalkBack sees it: the toggleable node itself carries the name (#591 QA).
+        compose.onNode(isToggleable() and hasContentDescription("Rule 1")).assertExists()
+        compose.onNode(isToggleable() and hasContentDescription("Rule 2")).assertExists()
+        compose.onNodeWithTag("rule-switch-1").assertContentDescriptionEquals("Rule 1")
     }
 
     private val inbox =
