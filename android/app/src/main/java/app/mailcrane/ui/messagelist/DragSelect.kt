@@ -196,16 +196,17 @@ internal fun Modifier.dragToSelect(
         )
 
     // While the finger rests near an edge, the list keeps scrolling, one step a frame, and the rows passing
-    // under it join in.
-    LaunchedEffect(dragging) {
-        if (!dragging) return@LaunchedEffect
+    // under it join in. Frames are asked for only while there is a speed: a finger resting elsewhere asks for
+    // none, so the screen can go idle.
+    val scrolling = dragging && speed != 0f
+    LaunchedEffect(scrolling) {
+        if (!scrolling) return@LaunchedEffect
         while (isActive) {
             withFrameNanos { }
             val step = speed
-            if (step != 0f) {
-                listState.scrollBy(step)
-                targetAt(fingerY)?.let { currentOnDragTo(it) }
-            }
+            if (step == 0f) break
+            listState.scrollBy(step)
+            targetAt(fingerY)?.let { currentOnDragTo(it) }
         }
     }
 
