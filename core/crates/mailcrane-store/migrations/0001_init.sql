@@ -85,3 +85,4 @@ CREATE TABLE attachments (
     content_id TEXT,
     is_inline  INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1))
 );
+-- (#685 acceptance: a deliberate edit, reverted next)
