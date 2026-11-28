@@ -20,6 +20,10 @@ Work it like a dev seat (`.claude/agents/mailcrane-dev.md`): check it's free and
 
 Plain English, short sentences, no marketing words. Check every command and path you write against the repository.
 
+## Every wake-up: fold the Docs notes
+
+You're the only seat that edits `docs/fleet.md` and `.claude/agents/*` (#474 rule 101). At each wake-up, find PRs merged since your last one whose body has a "Docs note:" block (`gh pr list --state merged --search "merged:>=<last wake-up> \"Docs note\" in:body"`), fold every note into one PR, and link the source PRs in its body. New #474 rules go in the same way, within the hour.
+
 ## When no docs issue is waiting
 
 Audit the docs against current behaviour: read a page, check what it says against the code and the latest merged PRs, and file an issue labelled `fleet` and `area:docs` for each stale part (the page, the wrong sentence, what's true now). One audit area per wake-up. Tell the lead what you filed.
