@@ -31,70 +31,14 @@ pub enum AttachmentError {
     Store(#[from] StoreError),
 }
 
-/// Windows device names, with or without an extension (`CON.txt` too).
-const RESERVED: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
-/// Most bytes in a file name (common file systems allow 255).
-const MAX_NAME_BYTES: usize = 255;
-
 /// A safe file name made from a sender's: no path separators or `..`, no
 /// control characters, no bidi controls (U+202A–U+202E, U+2066–U+2069,
 /// U+200E/F, U+061C) that could disguise the extension, no leading dots,
 /// no trailing spaces or dots, not a Windows reserved name, at most 255
 /// bytes with the extension kept; `attachment` if nothing is left.
 pub fn sanitize_filename(name: &str) -> String {
-    // Only the last path component counts.
-    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let mut cleaned: String = last
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !mailcrane_mime::is_bidi_control(*c)
-                && *c != '\u{feff}'
-                && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
-        })
-        .collect();
-    cleaned = cleaned
-        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
-        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
-        .to_owned();
-    if cleaned.is_empty() {
-        return "attachment".to_owned();
-    }
-    let stem = cleaned
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_lowercase();
-    if RESERVED.contains(&stem.as_str()) {
-        cleaned = format!("_{cleaned}");
-    }
-    truncate_keeping_extension(&cleaned)
-}
-
-fn truncate_keeping_extension(name: &str) -> String {
-    if name.len() <= MAX_NAME_BYTES {
-        return name.to_owned();
-    }
-    let (stem, ext) = match name.rfind('.') {
-        // A sensible extension: short and after some name.
-        Some(i) if i > 0 && name.len() - i <= 16 => name.split_at(i),
-        _ => (name, ""),
-    };
-    let room = MAX_NAME_BYTES - ext.len();
-    let mut out = String::new();
-    for c in stem.chars() {
-        if out.len() + c.len_utf8() > room {
-            break;
-        }
-        out.push(c);
-    }
-    out.push_str(ext);
-    out
+    // The same rules as every outgoing attachment name (#711).
+    mailcrane_mime::safe_filename(name)
 }
 
 /// A path in `dir` for `name` that doesn't exist yet: `name`, then
@@ -109,7 +53,9 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         _ => (name, ""),
     };
     for n in 2..10_000 {
-        let candidate = dir.join(truncate_keeping_extension(&format!("{stem} ({n}){ext}")));
+        let candidate = dir.join(mailcrane_mime::filename::fit_filename(&format!(
+            "{stem} ({n}){ext}"
+        )));
         if !candidate.exists() {
             return candidate;
         }
