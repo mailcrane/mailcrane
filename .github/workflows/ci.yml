@@ -13,6 +13,8 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   ci-ok         passes only if every job above passed or was rightly skipped
+#   auto-ready    marks a green fleet draft ready for review, unless it has the
+#                 wip label (#639)
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step, and
@@ -364,3 +366,40 @@ jobs:
             check "$NEED_LINUX" "$result"
           done
           check "$NEED_WINDOWS" "$WINDOWS"
+
+  # Marks a fleet draft ready for review as soon as ci-ok passes on its head
+  # (#639), so a green draft doesn't wait for someone to notice it. Only for
+  # pull requests from this repository (a fork's token can't, and its PRs aren't
+  # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
+  # still pushing adds it). It reads the PR's current state with gh and checks
+  # out nothing.
+  auto-ready:
+    needs: ci-ok
+    if: >-
+      !cancelled() &&
+      needs.ci-ok.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Mark a green fleet draft ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          TESTED: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          draft=$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft)
+          head=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(" ")')
+          echo "draft=$draft head=$head labels=$labels"
+          if [ "$draft" != true ]; then echo "Not a draft: nothing to do."; exit 0; fi
+          if [ "$head" != "$TESTED" ]; then echo "Pushed to since this run: its own CI decides."; exit 0; fi
+          case " $labels " in *" fleet "*) ;; *) echo "No fleet label: left as it is."; exit 0 ;; esac
+          case " $labels " in *" wip "*) echo "Labelled wip: stays a draft."; exit 0 ;; esac
+          gh pr ready "$PR" --repo "$REPO"
+          echo "Marked #$PR ready: ci-ok passed on $TESTED."
