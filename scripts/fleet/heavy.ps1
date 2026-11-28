@@ -12,9 +12,9 @@ tool's shell, Git Bash, a terminal). So the run is never a long-lived shell, and
 stop it, and everything it started, as one tree (#649).
 
 Waiting never holds the mutex (#649):
-- Before a Gradle command it waits until at least 3 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
-  changes the limit), and before any other heavy command until at least 1 GB is (a floor;
-  MAILCRANE_HEAVY_MIN_FREE_MB_OTHER), saying every 30 s what uses the most, and only then takes the mutex.
+- Before a Gradle command it waits until at least 5.5 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
+  changes the limit), and before any other heavy command until at least 1.5 GB is
+  (MAILCRANE_HEAVY_MIN_FREE_MB_OTHER), saying every 30 s what uses the most, and only then takes the mutex.
   Once it holds the mutex it checks memory again; if another job took it meanwhile, it lets go and waits
   again. "Available" counts the standby cache, which Windows hands back at once, as the memory that's
   really usable; "free" alone left out 1.5 GB or more and refused builds that fit (#763).
@@ -271,10 +271,14 @@ $arguments = @($Command | Select-Object -Skip 1)
 $gradlewArg = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -First 1
 $isGradle = [bool]$gradlewArg
 $isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
-# Available memory each kind of command waits for (#763): Gradle with -Xmx2g and Kotlin in-process peaks
-# at about 2.7 GB; cargo and the rest only need a floor.
-$minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { 3072 }
-$minOther = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER } else { 1024 }
+# Available memory each kind of command waits for (#763).
+# A Gradle run takes about 3 GB of available memory, and the seat harness's low-memory guard kills idle
+# waiters at about 2.4 GB available, so Gradle starts only with room above that (the coach's measurements,
+# 22:58). Both are parameters, to lower with data.
+$DefaultMinGradleMB = 5632   # 5.5 GB
+$DefaultMinOtherMB = 1536    # 1.5 GB
+$minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { $DefaultMinGradleMB }
+$minOther = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER } else { $DefaultMinOtherMB }
 $minFree = if ($isGradle) { $minGradle } else { $minOther }
 $needs = if ($isGradle) { 'Gradle needs' } else { 'the floor is' }
 $memoryPoll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 30 }
