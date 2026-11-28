@@ -149,6 +149,13 @@ class MessageListViewModel
         /** What is left of [offer]'s Undo window now; 0 when it has passed. */
         fun undoTimeLeft(offer: ListUndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
 
+        /** An offer made elsewhere (a conversation that closed, #571), unless a newer one is on offer. */
+        fun takeOffer(offer: ListUndoOffer) {
+            _undoOffer.update { current ->
+                if (current == null || current.offeredAt <= offer.offeredAt) offer else current
+            }
+        }
+
         /** The screen is done with [offer]; a newer offer made meanwhile stays. */
         fun undoOfferDone(offer: ListUndoOffer) {
             _undoOffer.compareAndSet(offer, null)

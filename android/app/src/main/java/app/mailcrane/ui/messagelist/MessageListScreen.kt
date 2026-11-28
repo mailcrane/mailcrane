@@ -144,13 +144,12 @@ fun MessageListScreen(
         )
     }
     val handedShown by rememberUpdatedState(onHandedUndoShown)
+    // A conversation's last Undo, handed over when it closed (#571): it joins the list's own offers, shown for
+    // what is left of its window like any other (#656).
     LaunchedEffect(handedUndo) {
         val offer = handedUndo ?: return@LaunchedEffect
-        try {
-            if (showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
-        } finally {
-            handedShown()
-        }
+        viewModel.takeOffer(offer)
+        handedShown()
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     var moving by rememberSaveable { mutableStateOf<Long?>(null) }

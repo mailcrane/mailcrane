@@ -13,6 +13,7 @@ import app.mailcrane.core.SearchFlag
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoOffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -24,7 +25,6 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -158,11 +158,11 @@ class ConversationViewModelTest {
     fun aDeleteSwipeRunsThroughTheCoreAndOffersUndoOnce() =
         runTest {
             val core = FakeThreadCore()
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.swipe(threadMessage(2), SwipeAction.DELETE)
             assertEquals(listOf(Triple(2L, MessageAction.Delete, true)), core.swiped)
             val offer = vm.undo.value.offer
-            assertEquals(UndoOffer(2, SwipeAction.DELETE), offer)
+            assertEquals(UndoOffer(2, SwipeAction.DELETE, 0), offer)
             assertEquals("nothing still waiting for the core", 0, vm.undo.value.inFlight)
             vm.offerDone(offer!!)
             assertNull("shown once, then gone: nothing left for the next opening", vm.undo.value.offer)
@@ -172,7 +172,7 @@ class ConversationViewModelTest {
     fun readAndFlagSwipesGoByTheMessage() =
         runTest {
             val core = FakeThreadCore()
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.swipe(threadMessage(1), SwipeAction.READ_UNREAD)
             vm.swipe(threadMessage(1).copy(isFlagged = true), SwipeAction.FLAG)
             assertEquals(
@@ -187,7 +187,7 @@ class ConversationViewModelTest {
     fun aMoveSwipeOffersTheMessagesAccountFoldersExceptItsOwnThenMoves() =
         runTest {
             val core = FakeThreadCore()
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.swipe(threadMessage(2), SwipeAction.MOVE)
             assertEquals(listOf(ACCOUNT), core.foldersAsked)
             val (messageId, offered) = vm.moveTargets.value!!
@@ -208,7 +208,7 @@ class ConversationViewModelTest {
     fun archiveMovesAnInboxMessageAndLeavesAnArchivedOneAlone() =
         runTest {
             val core = FakeThreadCore()
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.swipe(threadMessage(1, folder = ARCHIVE), SwipeAction.ARCHIVE)
             assertEquals(R.string.conversation_already_archived, vm.notices.first())
             assertTrue("the core isn't asked", core.swiped.isEmpty())
@@ -216,7 +216,7 @@ class ConversationViewModelTest {
 
             vm.swipe(threadMessage(2), SwipeAction.ARCHIVE)
             assertEquals(listOf(Triple(2L, MessageAction.Archive, true)), core.swiped)
-            assertEquals(UndoOffer(2, SwipeAction.ARCHIVE), vm.undo.value.offer)
+            assertEquals(UndoOffer(2, SwipeAction.ARCHIVE, 0), vm.undo.value.offer)
         }
 
     /** #572 review: folders are read fresh, so one created after the first Move is offered on the next. */
@@ -224,7 +224,7 @@ class ConversationViewModelTest {
     fun aFolderCreatedAfterTheFirstMoveIsOffered() =
         runTest {
             val core = FakeThreadCore()
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.swipe(threadMessage(2), SwipeAction.MOVE)
             vm.cancelMove()
             core.folders = core.folders + FolderSummary(14, "Receipts", null, 0u, 0u, canTakeMoves = true)
@@ -233,20 +233,23 @@ class ConversationViewModelTest {
             assertTrue(offered.any { it.id == 14L })
         }
 
-    /** #572 review: an Undo left over from an earlier visit, past the window, isn't shown. */
+    /** #572 review, on the monotonic clock (#656): an Undo left over past its window has no time left. */
     @Test
     fun anOfferPastTheUndoWindowIsStale() {
-        val undo = SwipeUndo(offer = UndoOffer(2, SwipeAction.DELETE), offeredAt = 1_000)
-        assertTrue(undo.fresh(now = 1_000 + UNDO_WINDOW_MS - 1))
-        assertFalse(undo.fresh(now = 1_000 + UNDO_WINDOW_MS))
-        assertFalse("no offer is never fresh", SwipeUndo().fresh(now = 1_000))
+        val clock = TestUndoClock(1_000)
+        val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, clock)
+        val offer = UndoOffer(2, SwipeAction.DELETE, 1_000)
+        clock.now = 1_000 + UNDO_WINDOW_MS - 1
+        assertEquals(1L, vm.undoTimeLeft(offer))
+        clock.now = 1_000 + UNDO_WINDOW_MS
+        assertEquals(0L, vm.undoTimeLeft(offer))
     }
 
     @Test
     fun aRefusedSwipeSaysWhyAndOffersNoUndo() =
         runTest {
             val core = FakeThreadCore().apply { actionFailure = ActionFailure.NoArchiveFolder() }
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             vm.swipe(threadMessage(1), SwipeAction.ARCHIVE)
             assertEquals(R.string.action_no_archive_folder, vm.notices.first())
             assertNull(vm.undo.value.offer)
