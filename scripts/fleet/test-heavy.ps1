@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-Tests heavy.ps1 and heavy-guard.ps1 (#602): two runs started at once take turns, the guard refuses bare
-heavy commands in a fleet seat and lets the rest through, a killed run leaves no stale lock, and Gradle
-waits for free memory.
+Tests heavy.ps1 and heavy-guard.ps1 (#602, #649): two runs started at once take turns, the guard refuses
+bare heavy commands in a fleet seat and lets the rest through, a killed run leaves no stale lock, Gradle
+waits for free memory without holding the mutex, every wait ends after the maximum wait (exit 3), a run
+whose parent dies is stopped, and -Cancel and -Release do what they say and no more.
 
 .DESCRIPTION
 Uses short sleeps, never a real build. Exits 1 on the first failure.
@@ -11,6 +12,10 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $heavy = Join-Path $here 'heavy.ps1'
 $failed = $false
+# Its own mutex and lock file, so the tests never wait behind (or block) a real build.
+$env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-heavy-test-$PID"
+$env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-$PID.lock"
+$env:MAILCRANE_HEAVY_WATCH_SECONDS = '1'
 function Check([bool]$ok, [string]$what) {
     if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed = $true }
 }
@@ -131,8 +136,99 @@ $started = Get-Date
 '1000' | Set-Content $freeFile
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
 Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 15) 'a non-Gradle command does not wait for memory'
+# 5. Waiting for memory doesn't hold the mutex: another command runs meanwhile (#649).
+'1000' | Set-Content $freeFile
+Remove-Item -Force $built -ErrorAction SilentlyContinue
+$run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+    'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
+)
+Start-Sleep -Seconds 3
+$started = Get-Date
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
+Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10 -and -not $run.HasExited) 'a run waiting for memory does not hold the mutex'
+'8000' | Set-Content $freeFile
+$run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+
+# 6. Waiting for memory gives up after the maximum wait, with exit 3.
+'1000' | Set-Content $freeFile
+$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fakeGradlew assembleDebug) -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory') "memory that never frees up ends in exit 3, 'busy: memory' (exit $LASTEXITCODE)"
 Remove-Item Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS
 Remove-Item -Force $freeFile, $built, $outLog, $fakeGradlew -ErrorAction SilentlyContinue
+
+# A long holder for the next tests: heavy.ps1 running a 60 s sleep, as seat 'test-seat'.
+function Start-Holder {
+    $env:DEV_SYNC_SEAT = 'test-seat'
+    $p = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
+        'powershell.exe', '-NoProfile', '-Command', 'Start-Sleep -Seconds 60'
+    )
+    Remove-Item Env:\DEV_SYNC_SEAT
+    $until = (Get-Date).AddSeconds(15)
+    while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+    return $p
+}
+function Test-MutexFree {
+    $started = Get-Date
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
+    return ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10)
+}
+
+# 7. Waiting for the mutex gives up after the maximum wait, naming the holder.
+$holder = Start-Holder
+$started = Get-Date
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0') -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: test-seat \(pid \d+\) running powershell.exe' -and ((Get-Date) - $started).TotalSeconds -lt 30) "a busy mutex ends in exit 3 naming its holder (exit $LASTEXITCODE)"
+Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
+
+# 8. -Cancel stops only your own job, and frees the mutex.
+$env:DEV_SYNC_SEAT = 'other-seat'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
+Check ($LASTEXITCODE -eq 1 -and -not $holder.HasExited) "-Cancel refuses another seat's job"
+$env:DEV_SYNC_SEAT = 'test-seat'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
+$cancelCode = $LASTEXITCODE
+Remove-Item Env:\DEV_SYNC_SEAT
+Start-Sleep -Seconds 1
+Check ($cancelCode -eq 0 -and $holder.HasExited -and -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE)) '-Cancel stops your own job and clears the lock file'
+Check (Test-MutexFree) 'after -Cancel the mutex is free at once'
+
+# 9. A run whose parent dies is stopped by its watchdog, and frees the mutex (#649).
+$parent = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
+    '-NoProfile', '-Command',
+    "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$heavy' powershell.exe -NoProfile -Command 'Start-Sleep -Seconds 60'"
+)
+$until = (Get-Date).AddSeconds(15)
+while (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 200 }
+$runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid)
+Stop-Process -Id $parent.Id -Force
+$until = (Get-Date).AddSeconds(15)
+while ((Get-Process -Id $runPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+Check (-not (Get-Process -Id $runPid -ErrorAction SilentlyContinue)) 'a run whose parent died is stopped'
+Check (-not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE)) "the orphan's lock file is cleared"
+Check (Test-MutexFree) "an orphan's mutex is free at once"
+
+# 10. -Release: the lead only, a stale holder only.
+$holder = Start-Holder
+$env:DEV_SYNC_SEAT = 'mailbot.dev3'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Release | Out-Null
+Check ($LASTEXITCODE -eq 1 -and -not $holder.HasExited) '-Release is refused for a seat that is not the lead'
+$env:DEV_SYNC_SEAT = 'mailbot.lead'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Release) -join "`n"
+Check ($LASTEXITCODE -eq 1 -and $out -match 'looks healthy' -and -not $holder.HasExited) '-Release leaves a healthy holder alone'
+$env:DEV_SYNC_SEAT = 'test-seat'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
+'{"pid":999999,"pidStart":1,"parentPid":999998,"parentStart":1,"seat":"gone-seat","command":"cargo test","since":"2026-01-01T00:00:00Z"}' |
+    Set-Content -Encoding utf8 $env:MAILCRANE_HEAVY_LOCK_FILE
+$env:DEV_SYNC_SEAT = 'mailbot.lead'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Release) -join "`n"
+$releaseCode = $LASTEXITCODE
+Remove-Item Env:\DEV_SYNC_SEAT
+Check ($releaseCode -eq 0 -and $out -match 'its process is gone' -and -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE)) '-Release clears a holder whose process is gone'
+
+Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS -ErrorAction SilentlyContinue
 
 if ($failed) { exit 1 }
 Write-Host 'all heavy.ps1 tests passed'
