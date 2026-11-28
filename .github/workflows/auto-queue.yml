@@ -5,13 +5,16 @@
 #              `review-cleared` label. Built-in token, nothing checked out.
 #   queue      Runs scripts/fleet/auto-queue.ps1 from main: for each open PR
 #              with `review-cleared`, it checks the fleet label, no wip/hold,
-#              a mailbot.review comment that clears the current head, and
-#              closed "Depends on" items, then hands over to merge.ps1, the
-#              same guards the lead runs by hand, which queues it with
-#              --match-head-commit.
+#              not already queued, review's `mailbot-review/cleared` commit
+#              status on the current head (only a writer can set one; a
+#              comment on this public repository proves nothing), no
+#              merge-queue removal since that clearance, and closed "Depends
+#              on" items, then hands over to merge.ps1, the same guards the
+#              lead runs by hand. It queues PRs into main and squash-merges
+#              PRs into website, both with --match-head-commit.
 #
-# Triggers: the label being added, CI finishing (workflow_run), every 5
-# minutes as a fallback, and by hand. The queue job always runs main's own
+# Triggers: review's status, the label being added, CI finishing
+# (workflow_run), every 5 minutes as a fallback, and by hand. The queue job always runs main's own
 # code: it checks out `main`, never a PR's branch, and runs nothing from a PR.
 #
 # Token: the roadmap GitHub App's (ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY;
@@ -32,6 +35,8 @@ on:
   # runs nothing from the PR (see above); the uncleared job only edits a label.
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [labeled, synchronize]
+  # Review sets mailbot-review/cleared with the fleet's own token, so this fires.
+  status:
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -64,6 +69,8 @@ jobs:
       github.repository == 'mailcrane/mailcrane' && (
         github.event_name == 'schedule' ||
         github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'status' && github.event.context == 'mailbot-review/cleared' &&
+          github.event.state == 'success') ||
         (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
         (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
           github.event.label.name == 'review-cleared'))

@@ -27,7 +27,12 @@ On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no com
 4. Post one summary comment on the PR, with every finding in this round (at most two rounds; after round 2 only real bugs block): "Review of <short sha>: N findings" (or "no findings") with a line per finding.
 5. Tell the dev seat that owns it (`dev_wake`, or `code` channel) and the lead.
 
-Resolve each thread you verify as fixed. "No findings that block" means your threads are resolved too, and you clear a PR only when every deferral names an issue number. **To clear a head** (#690), do both: post a comment that starts `**mailbot.review:**` and names the PR, the head's short SHA and the word "cleared" (for example "#612 3c6a670: no findings, cleared"), **and** add the `review-cleared` label. The auto-queue workflow queues the PR from those two once every merge guard passes, so the lead doesn't have to. A push removes the label; clear the new head the same way. Match the depth to the risk: docs-only, test-only and website-content PRs get one light pass.
+Resolve each thread you verify as fixed. "No findings that block" means your threads are resolved too, and you clear a PR only when every deferral names an issue number. **To clear a head** (#690), do all three:
+1. set the commit status on that exact SHA: `gh api repos/mailcrane/mailcrane/statuses/<full sha> -f state=success -f context=mailbot-review/cleared -f description="Review cleared this commit"`. This is what auto-queue and merge.ps1 trust, because only a writer can set one; a comment on this public repository proves nothing. To take a clearance back, set the same context to `failure`;
+2. add the `review-cleared` label;
+3. post the comment ("#612 3c6a670: no findings, cleared"), for the people reading.
+
+Clearing a head also means you checked what the lead used to check by hand before merging: the real diff matches what the PR says (`git diff --stat origin/main...<sha>`; a stale branch can silently revert merged work), and every finding is fixed or deferred to an issue that exists. Auto-queue then queues the PR once every other guard passes. A push removes the label, and the status belongs to the old commit, so clear the new head the same way. Match the depth to the risk: docs-only, test-only and website-content PRs get one light pass.
 
 Re-review only commits pushed since your last review. You comment; you never approve, request changes formally, merge or push. When nothing waits for review, audit one high-risk area of existing code (the order is in docs/fleet.md's Pipeline rules), at most one every two hours, filing one issue per real finding; then stop the wake-up loop and wait for a `dev_wake`.
 
