@@ -31,6 +31,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0024_virtual_folder_role.sql"),
     include_str!("../migrations/0025_snooze_copy_uid.sql"),
     include_str!("../migrations/0026_account_ids_never_reused.sql"),
+    include_str!("../migrations/0027_ids_never_reused.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -283,6 +284,107 @@ mod tests {
         assert_eq!(folders, 0, "rolled back");
         let keys_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         assert!(keys_on);
+        Ok(())
+    }
+
+    /// `(type, name, sql)` of every schema object.
+    fn schema(conn: &Connection) -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
+        conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect()
+    }
+
+    /// A table's CREATE statement without AUTOINCREMENT and the quotes a
+    /// rename puts around its name.
+    fn normalized(sql: &str) -> String {
+        let mut out = sql.replace(" AUTOINCREMENT", "");
+        for name in [
+            "messages",
+            "folders",
+            "threads",
+            "drafts",
+            "outbox",
+            "rules",
+            "pending_ops",
+        ] {
+            out = out.replace(&format!("\"{name}\""), name);
+        }
+        out
+    }
+
+    #[test]
+    fn the_id_rebuild_changes_nothing_but_autoincrement_and_keeps_every_row() -> R {
+        // #631, #638, #651: the oracle. Every index and trigger is byte for
+        // byte as it was at v26, each rebuilt table differs only by
+        // AUTOINCREMENT, ids, search rows and sender counts are kept, nothing
+        // dangles, and the triggers still work.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Message, folder, conversation")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,              smtp_host, smtp_port, smtp_security, username) VALUES              ('A','a@example.org','i',993,'tls','s',465,'tls','a');              INSERT INTO folders (id, account_id, remote_name, display_name, role)              VALUES (1, 1, 'INBOX', 'Inbox', 'inbox'), (3, 1, 'Work', 'Work', NULL);              INSERT INTO threads (id, account_id, subject, last_date) VALUES (5, 1, 's', 1);              INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size,              thread_id, from_addr, from_name) VALUES              (10, 1, 1, 'Hello there', 1, 1, 1, 5, 'bob@example.com', 'Bob'),              (12, 3, 1, 'Other', 2, 2, 1, NULL, 'carol@example.net', 'Carol');              INSERT INTO pending_ops (id, account_id, kind, folder_id, next_attempt_at, created_at)              VALUES (7, 1, 'flag', 1, 0, 0);              INSERT INTO pending_op_messages (op_id, message_id, uid) VALUES (7, 10, 1);              INSERT INTO rules (id, account_id, name, position) VALUES (4, 1, 'r', 0);",
+        )?;
+        let before_schema = schema(&conn)?;
+        let fts = |c: &Connection| -> Result<Vec<(i64, String)>, rusqlite::Error> {
+            c.prepare("SELECT rowid, subject FROM messages_fts ORDER BY rowid")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        };
+        let senders = |c: &Connection| -> Result<Vec<(String, i64)>, rusqlite::Error> {
+            c.prepare("SELECT email, received_from_count FROM correspondents ORDER BY email")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        };
+        let fts_before = fts(&conn)?;
+        let senders_before = senders(&conn)?;
+
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        let after_schema = schema(&conn)?;
+        for (kind, name, sql) in &before_schema {
+            let after = after_schema
+                .iter()
+                .find(|(k, n, _)| k == kind && n == name)
+                .ok_or(format!("{kind} {name} is gone"))?;
+            match (kind.as_str(), sql, &after.2) {
+                ("table", Some(b), Some(a)) => assert_eq!(normalized(a), normalized(b), "{name}"),
+                (_, b, a) => assert_eq!(a, b, "{kind} {name}"),
+            }
+        }
+        assert_eq!(fts(&conn)?, fts_before, "search rows kept");
+        assert_eq!(senders(&conn)?, senders_before, "no sender counted twice");
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM messages ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(ids, [10, 12]);
+        let keys_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        assert!(keys_on);
+        // The triggers work, and the next message id is past the margin.
+        conn.execute(
+            "INSERT INTO messages (folder_id, uid, subject, date, internal_date, size, from_addr)              VALUES (1, 2, 'New mail', 3, 3, 1, 'bob@example.com')",
+            [],
+        )?;
+        let new = conn.last_insert_rowid();
+        assert_eq!(new, 12 + 1000 + 1);
+        let indexed: String = conn.query_row(
+            "SELECT subject FROM messages_fts WHERE rowid = ?1",
+            [new],
+            |r| r.get(0),
+        )?;
+        assert_eq!(indexed, "New mail");
+        let count: i64 = conn.query_row(
+            "SELECT received_from_count FROM correspondents WHERE email = 'bob@example.com'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 2);
+        // The cascade still runs through the rebuilt folders.
+        conn.execute("DELETE FROM folders WHERE id = 3", [])?;
+        let left: i64 = conn.query_row("SELECT count(*) FROM messages WHERE id = 12", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(left, 0);
         Ok(())
     }
 
