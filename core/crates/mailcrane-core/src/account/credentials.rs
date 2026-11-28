@@ -199,9 +199,13 @@ pub async fn refresh_token(
         .map(|_| ())
         .map_err(|e| match e {
             OAuthError::Storage => CredentialError::Storage,
-            // Couldn't reach Google now: a cached token may still work, and
-            // the connection will say if not.
-            OAuthError::Network | OAuthError::Tls => CredentialError::Missing,
+            // Couldn't reach the provider now, or it answered with something
+            // that isn't a token reply (an outage): a cached token may still
+            // work, and the connection will say if not. Only a clear refusal
+            // is permanent (#740 review).
+            OAuthError::Network | OAuthError::Tls | OAuthError::Malformed => {
+                CredentialError::Missing
+            }
             // `invalid_grant` (the refresh token is deleted) or none at all.
             OAuthError::ReauthRequired => CredentialError::ReauthRequired,
             _ => CredentialError::Refused,

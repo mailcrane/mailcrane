@@ -175,8 +175,42 @@ async fn a_refused_refresh_is_a_permanent_login_error_not_offline() {
         Some(SendError::AuthFailed)
     );
 
-    // Once the provider answers again, it's forgotten and the login works.
+    // #740 review, round 2: an outage (503 with an HTML page) is not a refusal. It's transient, and it
+    // doesn't change what's remembered.
     server.refuse_refreshes(None);
+    server.outage(true);
+    assert_eq!(
+        refresh_token(&secrets, &scope, account, &provider, &roots, t).await,
+        Err(CredentialError::Missing)
+    );
+    assert!(
+        refresh_refused(&store, account),
+        "an outage teaches nothing new"
+    );
+    server.outage(false);
+    assert_eq!(
+        refresh_token(&secrets, &scope, account, &provider, &roots, t).await,
+        Ok(())
+    );
+    mailcrane_core::oauth::token_cache().forget(&scope, account.0);
+    server.outage(true);
+    assert_eq!(
+        refresh_token(&secrets, &scope, account, &provider, &roots, t).await,
+        Err(CredentialError::Missing)
+    );
+    assert!(!refresh_refused(&store, account));
+    assert_eq!(
+        stored::imap_login(&store, &secrets, account, None).err(),
+        Some(SyncErrorKind::Network),
+        "an outage is retried, not permanent"
+    );
+    assert_eq!(
+        prepare_send(&store, &secrets, &draft(account), &SendOptions::default()).err(),
+        Some(SendError::CannotConnect)
+    );
+    server.outage(false);
+
+    // Once the provider answers again, it's forgotten and the login works.
     assert_eq!(
         refresh_token(&secrets, &scope, account, &provider, &roots, t).await,
         Ok(())
