@@ -176,8 +176,15 @@ class MessageListViewModel
         /** "3 archived · Undo" after a bulk Archive, Delete or Move, shown for [UNDO_WINDOW_MS]. */
         val bulkUndoOffers: Flow<BulkUndoOffer> = _bulkUndoOffers.receiveAsFlow()
 
+        /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
+        private var anchor: RowTarget? = null
+
+        /** A drag to select under way (#554): the selection when it began, and whether it selects. */
+        private var drag: Pair<Selected, Boolean>? = null
+
         /** Long-press, or a tap while selecting: selects or deselects a message row. */
-        fun toggleMessage(id: Long) =
+        fun toggleMessage(id: Long) {
+            anchor = RowTarget.Message(id)
             _state.update {
                 it.copy(
                     selectedMessages =
@@ -190,9 +197,11 @@ class MessageListViewModel
                         },
                 )
             }
+        }
 
         /** Selects or deselects a conversation row. */
-        fun toggleThread(threadId: Long) =
+        fun toggleThread(threadId: Long) {
+            anchor = RowTarget.Thread(threadId)
             _state.update {
                 it.copy(
                     selectedThreads =
@@ -205,10 +214,56 @@ class MessageListViewModel
                         },
                 )
             }
+        }
+
+        /**
+         * A long-press that may become a drag (#554): selects [target], or deselects it when it was
+         * selected, and the drag that follows does the same to every row it passes.
+         */
+        fun startDragSelect(target: RowTarget) {
+            val s = _state.value
+            val base = Selected(s.selectedMessages, s.selectedThreads)
+            val select =
+                when (target) {
+                    is RowTarget.Message -> target.id !in base.messages
+                    is RowTarget.Thread -> target.id !in base.threads
+                }
+            anchor = target
+            drag = base to select
+            dragSelectTo(target)
+        }
+
+        /** The finger is over [target]: the rows from the long-pressed one to it follow the drag. */
+        fun dragSelectTo(target: RowTarget) {
+            val (base, select) = drag ?: return
+            val from = anchor ?: return
+            setSelected(rangeSelection(rowTargets(_state.value), base, from, target, select))
+        }
+
+        /** The finger lifted. */
+        fun endDragSelect() {
+            drag = null
+        }
+
+        /**
+         * TalkBack's "Select to here" (#554): selects every row from the one last tapped or long-pressed to
+         * [target], so a range can be chosen without dragging.
+         */
+        fun selectTo(target: RowTarget) {
+            val from = anchor ?: target
+            val s = _state.value
+            setSelected(rangeSelection(rowTargets(s), Selected(s.selectedMessages, s.selectedThreads), from, target, true))
+            anchor = target
+        }
+
+        private fun setSelected(selected: Selected) =
+            _state.update { it.copy(selectedMessages = selected.messages, selectedThreads = selected.threads) }
 
         /** Back or the top bar's Clear: ends selection. */
         fun clearSelection() {
             pendingDelete = null
+            anchor = null
+            drag = null
             _state.update {
                 it.copy(
                     selectedMessages = emptySet(),
