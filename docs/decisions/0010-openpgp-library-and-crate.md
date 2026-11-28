@@ -1,6 +1,6 @@
 # 0010: OpenPGP with rPGP in its own crate, secret keys wrapped at rest
 
-Status: proposed
+Status: accepted
 Date: 2026-11-28
 
 ## Context
@@ -40,7 +40,11 @@ Limits we work within:
 - **If the Keystore key is gone or invalidated** (`Invalidated`, or the alias is missing while wrapped rows exist, which counts as invalidated and never as first use: a device transfer onto a new phone, or the user removed the screen lock), the user's secret keys can't be used, and the API reports a typed error (`KeysUnavailable`). Public keys keep working, and signatures still verify. A policy's Keystore key is recreated only when no row holds a secret wrapped under it, so wrapped rows are never orphaned silently. Until then, importing or generating a secret key reports `KeysUnavailable` too. The way out is a **"Remove unusable secret keys"** call (#525's API) and action (#529): it clears the wrapped secrets, keeps the public keys, and then a new Keystore key can be made.
 - Types that hold secret material (`SecretKeyMaterial`) keep their bytes in `Zeroizing`. They have no `Clone`, `Display` or `Serialize`, and their `Debug` prints only the fingerprint.
 - **Memory, honestly:** a decrypted message's text passes through mail-parser, the sanitiser and the FFI into Kotlin `String`s, which can't be zeroized. Plaintext in process memory is accepted (someone with the unlocked phone is out of scope). `Zeroizing` covers key material, passphrases and our own buffers.
-- **Debug builds** are signed with a public, committed key (ADR 0011), so anyone could build an update that reads a debug install's data. Keys in a debug build are test keys only: the app's existing warning against real accounts in debug builds covers keys too, and is shown again before generating or importing a secret key. (Review asked for generation and import to be off in debug builds; that would leave QA, which tests debug builds on the emulator, unable to check #529. The lead settles it.)
+- **Debug builds** are signed with a public, committed key (ADR 0011), so any debug APK can update an installed debug app and read its data. A real secret key must never live there. The lead's ruling on #674:
+  - **Generating** a key is allowed in debug builds: a throwaway key, labelled **TEST** in the UI, so QA can test #529 end to end.
+  - **Importing** a secret key in a debug build is allowed only when every one of its user ids is on a reserved test domain (`example.org`, `example.com`, `example.net`; RFC 2606), and is refused with a clear message otherwise. Release builds allow any import.
+  - **Exporting** (re-locked with a passphrase) works the same in both.
+  - Each rule gets a test. The build type reaches the core as a flag from the app; the domain check is in the core, with the import.
 - **Exporting a secret key** comes with the UI (#529, the lead's decision on #674): only **re-locked with a passphrase the user chooses**, as an armored, passphrase-protected key file through the system picker, behind a clear warning. There is never an unprotected secret export. #525 has no secret export at all.
 
 ### Where plaintext could land: the checklist
