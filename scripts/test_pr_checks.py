@@ -110,3 +110,39 @@ class MainTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CiPassedTests(unittest.TestCase):
+    def test_only_ci_workflow_jobs_count(self):
+        runs = [
+            {"id": 1, "path": ".github/workflows/ci.yml"},
+            # Another workflow with a job named like CI's: it must not count (#606 review, rule 93).
+            {"id": 2, "path": ".github/workflows/other.yml"},
+        ]
+        jobs = {
+            "1": [{"name": "lint", "conclusion": "success"}, {"name": "test", "conclusion": "failure"}],
+            "2": [{"name": "test", "conclusion": "success"}],
+        }
+        self.assertEqual(pr_checks.ci_passed_jobs(runs, jobs), {"lint"})
+
+    def test_a_job_that_passed_in_any_ci_run_for_the_head_counts(self):
+        runs = [{"id": 1, "path": ".github/workflows/ci.yml"}, {"id": 3, "path": ".github/workflows/ci.yml"}]
+        jobs = {"1": [{"name": "test", "conclusion": "cancelled"}], "3": [{"name": "test", "conclusion": "success"}]}
+        self.assertEqual(pr_checks.ci_passed_jobs(runs, jobs), {"test"})
+
+    def test_the_command_reads_runs_and_jobs_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "runs.json"), "w", encoding="utf-8") as f:
+                json.dump([{"id": 7, "path": ".github/workflows/ci.yml"}, {"id": 8, "path": ".github/workflows/x.yml"}], f)
+            with open(os.path.join(d, "7.json"), "w", encoding="utf-8") as f:
+                json.dump([{"name": "windows", "conclusion": "success"}], f)
+            with open(os.path.join(d, "8.json"), "w", encoding="utf-8") as f:
+                json.dump([{"name": "test", "conclusion": "success"}], f)
+            import io
+            from contextlib import redirect_stdout
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = pr_checks.main(["ci-passed", os.path.join(d, "runs.json"), d])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue().split(), ["windows"])

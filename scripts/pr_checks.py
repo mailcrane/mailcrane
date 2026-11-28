@@ -17,6 +17,7 @@ Fragment names and types are checked separately by `release_notes.py check`.
 
 import fnmatch
 import json
+import os
 import sys
 
 # Labels a run may add. A PR's other labels (fleet, bug, ...) are never touched.
@@ -123,6 +124,26 @@ def qa_is_stale(pr_files, pushed_files):
     return any(f in pushed for f in app)
 
 
+CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+
+
+def ci_passed_jobs(runs, jobs_by_run):
+    """The job names that passed in this repository's own CI workflow for one head (#606 review).
+
+    `runs` is the `workflow_runs` list from `GET /actions/runs?head_sha=...&event=pull_request`;
+    `jobs_by_run` maps a run id to that run's `jobs` list. Only runs of ci.yml count: a job another
+    workflow names `test` or `lint` must never stand in for CI's own (rule 93).
+    """
+    passed = set()
+    for run in runs:
+        if run.get("path") != CI_WORKFLOW_PATH:
+            continue
+        for job in jobs_by_run.get(str(run.get("id")), []):
+            if job.get("conclusion") == "success":
+                passed.add(job.get("name"))
+    return passed
+
+
 def _read_files(path):
     with open(path, encoding="utf-8") as f:
         return [line.strip() for line in f]
@@ -142,6 +163,19 @@ def main(argv=None):
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))
     elif command == "qa-gate" and len(rest) == 1:
         problem = qa_gate_problem(set(json.loads(rest[0])))
+    elif command == "ci-passed" and len(rest) == 2:
+        # ci-passed RUNS_JSON JOBS_DIR: one name per line. JOBS_DIR holds <run id>.json, each a jobs list.
+        with open(rest[0], encoding="utf-8") as f:
+            runs = json.load(f)
+        jobs = {}
+        for run in runs:
+            path = os.path.join(rest[1], f"{run.get('id')}.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    jobs[str(run.get("id"))] = json.load(f)
+        for name in sorted(ci_passed_jobs(runs, jobs)):
+            print(name)
+        return 0
     elif command == "qa-stale" and len(rest) == 2:
         try:
             pushed = _read_files(rest[1])

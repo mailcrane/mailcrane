@@ -90,8 +90,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # On a label change: whether the builds already passed for this commit.
-      checks: read
+      # On a label change: whether CI's own jobs already passed for this commit.
+      actions: read
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
@@ -210,8 +210,16 @@ jobs:
           # already passed for this commit aren't run again. Every job this
           # change needs must have passed, or they all run.
           if [ "$EVENT" = pull_request ] && { [ "$ACTION" = labeled ] || [ "$ACTION" = unlabeled ]; }; then
-            passed="$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs" --paginate \
-              --jq '.check_runs[] | select(.conclusion == "success") | .name' || true)"
+            # Only this repository's CI workflow counts: a job another workflow
+            # names `test` must never stand in for CI's own (#606 review).
+            jobs_dir="$RUNNER_TEMP/ci-jobs"
+            mkdir -p "$jobs_dir"
+            gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=50" \
+              --jq '.workflow_runs' > "$jobs_dir/runs.json" || echo '[]' > "$jobs_dir/runs.json"
+            for id in $(jq -r '.[] | select(.path == ".github/workflows/ci.yml") | .id' "$jobs_dir/runs.json"); do
+              gh api "repos/$REPO/actions/runs/$id/jobs" --paginate --jq '.jobs[]' | jq -s . > "$jobs_dir/$id.json" || true
+            done
+            passed="$(python3 scripts/pr_checks.py ci-passed "$jobs_dir/runs.json" "$jobs_dir" || true)"
             has() { printf '%s\n' "$passed" | grep -qx "$1"; }
             ok=true
             [ "$lint" = false ] || has lint || ok=false
