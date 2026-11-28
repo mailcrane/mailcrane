@@ -644,7 +644,7 @@ class MessageListViewModelTest {
     fun aBulkActionThatLeftWakingMessagesSaysSo() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { skippedWaking = 1u }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleMessage(2)
             vm.toggleMessage(3)
             vm.bulk(BulkAction.ARCHIVE)
