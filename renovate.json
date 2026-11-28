@@ -9,7 +9,6 @@
   "semanticCommits": "enabled",
   "semanticCommitType": "chore",
   "semanticCommitScope": "deps",
-  "dependencyDashboard": true,
   "packageRules": [
     {
       "description": "Android and Gradle libraries and plugins, minor and patch, in one PR (AndroidX and Kotlin have their own).",
