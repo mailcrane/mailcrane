@@ -33,6 +33,7 @@ import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
 import app.mailcrane.security.LockUi
 import app.mailcrane.settings.ThemeMode
+import app.mailcrane.settings.WelcomeTestMailButton
 import app.mailcrane.ui.MailHome
 import app.mailcrane.ui.account.AccountsViewModel
 import app.mailcrane.ui.account.DebugAccountWarning
@@ -85,6 +86,7 @@ class MainActivity : FragmentActivity() {
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
         applySystemBarStyle(systemDark)
         super.onCreate(savedInstanceState)
+        StartLog.activityRecreated = savedInstanceState != null
         if (savedInstanceState == null) readOpenRequest(intent)
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
         // user allowed screenshots.
@@ -189,7 +191,11 @@ class MainActivity : FragmentActivity() {
                 }
             else ->
                 Surface(color = MaterialTheme.colorScheme.surface) {
-                    WelcomeState(onAddAccount = { addingAccount = true })
+                    WelcomeState(
+                        onAddAccount = { addingAccount = true },
+                        // Debug builds only (#607): the test fixtures without adding an account first.
+                        extra = { WelcomeTestMailButton(onAccountsChanged = accountsModel::refresh) },
+                    )
                 }
         }
     }

@@ -1,0 +1,31 @@
+package app.mailcrane.settings
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+
+/**
+ * [FakeAppSettings] whose "Open the app on", "Mark as read" and "After deleting or moving" emit nothing until
+ * [open], as DataStore before its first read on a cold start (#581, #654).
+ */
+class GatedAppSettings(
+    val stored: FakeAppSettings = FakeAppSettings(),
+) : AppSettings by stored {
+    private val gate = CompletableDeferred<Unit>()
+
+    /** The settings file has been read. */
+    fun open() {
+        gate.complete(Unit)
+    }
+
+    private fun <T> gated(values: Flow<T>): Flow<T> =
+        flow {
+            gate.await()
+            emitAll(values)
+        }
+
+    override val startView: Flow<StartView> = gated(stored.startView)
+    override val markReadMode: Flow<MarkReadMode> = gated(stored.markReadMode)
+    override val afterMoveAction: Flow<AfterMoveAction> = gated(stored.afterMoveAction)
+}

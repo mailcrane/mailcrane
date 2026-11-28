@@ -180,9 +180,13 @@ class MessageViewModel
 
         private val confirmLinks = settings.confirmLinks.stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
-        /** "Mark as read" (M4-15). The screen runs the delay for [MarkReadMode.AFTER_DELAY]. */
-        val markReadMode: StateFlow<MarkReadMode> =
-            settings.markReadMode.stateIn(viewModelScope, SharingStarted.Eagerly, MarkReadMode.ON_OPEN)
+        /**
+         * "Mark as read" (M4-15). The screen runs the delay for [MarkReadMode.AFTER_DELAY]. Null until the setting
+         * is read, so nothing follows the default instead of the user's choice on a cold start (#654); opening
+         * reads it itself.
+         */
+        val markReadMode: StateFlow<MarkReadMode?> =
+            settings.markReadMode.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         private val _linkPreview = MutableStateFlow<LinkPreview?>(null)
 

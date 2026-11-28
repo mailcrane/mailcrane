@@ -32,6 +32,11 @@ pub enum StoreError {
     /// changed; the user acts again once it lands, a few seconds later.
     #[error("the message is being woken")]
     Waking,
+    /// The device ran out of space while the database was being upgraded to
+    /// a new schema (#658 review). Nothing was changed; it is tried again at
+    /// the next open, once there is room.
+    #[error("not enough free space to upgrade the database")]
+    DiskFull,
 }
 
 impl StoreError {
@@ -43,6 +48,7 @@ impl StoreError {
             StoreError::Invalid { .. } => "Invalid",
             StoreError::Sqlite(_) => "Sqlite",
             StoreError::Waking => "Waking",
+            StoreError::DiskFull => "DiskFull",
         }
     }
 

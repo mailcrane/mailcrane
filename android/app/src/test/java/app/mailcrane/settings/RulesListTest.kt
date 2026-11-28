@@ -3,13 +3,16 @@ package app.mailcrane.settings
 import android.app.Application
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -20,6 +23,7 @@ import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -100,6 +104,37 @@ class RulesListTest {
         compose.onNode(isToggleable() and hasContentDescription("Rule 1")).assertExists()
         compose.onNode(isToggleable() and hasContentDescription("Rule 2")).assertExists()
         compose.onNodeWithTag("rule-switch-1").assertContentDescriptionEquals("Rule 1")
+    }
+
+    @Test
+    fun eachReorderButtonSaysWhichRuleItMovesAndWhere() {
+        // #593: TalkBack read "up arrow" / "down arrow" without the rule.
+        val moved = mutableListOf<Pair<Long, Int>>()
+        val blank = rule(3, null).let { it.copy(rule = it.rule.copy(name = " ")) }
+        compose.setContent {
+            MailcraneTheme {
+                RulesList(
+                    state = RulesState(rules = listOf(rule(1, null), rule(2, null), blank), loading = false),
+                    snackbar = SnackbarHostState(),
+                    onBack = {},
+                    onAdd = {},
+                    onOpen = {},
+                    onEnabled = { _, _ -> },
+                    onMove = { id, by -> moved += id to by },
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("Move Rule 1 up").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Move Rule 1 down").assertIsEnabled()
+        compose.onNodeWithContentDescription("Move Rule 2 up").assertIsEnabled().performClick()
+        assertEquals(listOf(2L to -1), moved)
+        // A rule with a blank name goes by its position; the last one can't move down.
+        compose.onNodeWithContentDescription("Move rule 3 up").assertIsEnabled()
+        compose.onNodeWithContentDescription("Move rule 3 down").assertIsNotEnabled()
+        // The arrows themselves are drawn but not read.
+        compose
+            .onAllNodes(hasText("↑") or hasText("↓") or hasContentDescription("↑") or hasContentDescription("↓"))
+            .assertCountEquals(0)
     }
 
     private val inbox =

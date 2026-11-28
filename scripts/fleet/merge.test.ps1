@@ -20,6 +20,7 @@ $all = $args -join ' '
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/.+/statuses') { $env:FAKE_STATUSES; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { $env:FAKE_THREADS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'mergeQueueEntry') { $env:FAKE_STATE; exit 0 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'merge') {
@@ -29,10 +30,13 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'merge') {
 exit 1
 '@
 
+# Review's clearance of the head, as GitHub lists commit statuses (newest first; #690).
+$cleared = '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]'
+
 function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
-        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN')
+        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok')
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
         headRefOid = 'abcdef1234567890abcdef1234567890abcdef12'
@@ -40,16 +44,18 @@ function New-Pr {
         author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
         statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' },
-            @{ name = 'ci-ok'; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
-            @{ name = 'ci-ok'; conclusion = 'SUCCESS' })
+            @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
+            @{ name = $Checks; conclusion = 'SUCCESS' })
         mergeable = $Mergeable
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
 # Runs merge.ps1 in its own process (it calls exit) and checks the exit code and a line of its output.
 function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect, [string[]] $Extra = @(),
-    [string] $Threads = '0', [string] $State = '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":2},"autoMergeRequest":null}') {
+    [string] $Threads = '0', [string] $State = '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":2},"autoMergeRequest":null}',
+    [string] $Statuses = $cleared) {
     $env:MERGE_PS1_GH = $fake
+    $env:FAKE_STATUSES = $Statuses
     $env:FAKE_DIR = $dir
     $env:FAKE_PR = $Pr
     $env:FAKE_THREADS = $Threads
@@ -66,11 +72,26 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
 }
 
 try {
+    # #690: review clears a head with a commit status; only the newest for the context counts.
+    Test-Merge 'no clearance status' (New-Pr) 2 "review hasn't cleared this head: no mailbot-review/cleared status" -Statuses '[]'
+    Test-Merge 'clearance set by someone else' (New-Pr) 2 "review hasn't cleared this head" -Statuses '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"an-outsider"}}]'
+    Test-Merge 'clearance taken back' (New-Pr) 2 "review hasn't cleared this head" -Statuses ('[{"context":"mailbot-review/cleared","state":"failure","created_at":"2026-11-28T20:10:00Z","creator":{"login":"fleet-account"}},' +
+        '{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]')
+    Test-Merge 'another context is not a clearance' (New-Pr) 2 "review hasn't cleared" -Statuses '[{"context":"ci/other","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]'
+    # Into website: the build check, only site files, squash-merged.
+    Test-Merge 'website: outside the site' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'core/x.rs')) 2 'outside website/ and docs/changelog.d/ \(core/x.rs\)' -Statuses $cleared
+    Test-Merge 'website: no build check' (New-Pr -Base 'website' -Files @('website/index.html')) 2 'build on the head is missing'
+    Test-Merge 'website: merged' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'docs/changelog.d/9.docs.md')) 0 'is merged' -State '{"state":"MERGED","mergeQueueEntry":null,"autoMergeRequest":null}'
+    $call = Get-Content -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue
+    if ("$call" -notmatch '--squash --match-head-commit abcdef1234567890' -or "$call" -match '--auto') {
+        Write-Host "FAIL: the website merge call was '$call'" -ForegroundColor Red
+        $failed++
+    }
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
     $env:FAKE_JOBS = ''
     Test-Merge 'red CI' (New-Pr -Ci 'FAILURE') 2 'ci-ok on the head is failure'
     # The fast fail marks the failed job cancelled; the refusal still names the step (#681).
-    $env:FAKE_JOBS = 'test > Run the core tests'
+    $env:FAKE_JOBS = '{"jobs":[{"name":"lint","steps":[{"name":"Set up","conclusion":"success"}]},{"name":"test","steps":[{"name":"Checkout","conclusion":"success"},{"name":"Run the core tests","conclusion":"failure"},{"name":"Cancel the rest of the run","conclusion":"success"}]}]}'
     Test-Merge 'red CI names the first failed step' (New-Pr -Ci 'CANCELLED') 2 'is cancelled, not success\. First failed step: test > Run the core tests\.'
     $env:FAKE_JOBS = ''
     Test-Merge 'CI still running' (New-Pr -Ci '') 2 'ci-ok on the head is'
@@ -106,7 +127,7 @@ try {
     Test-Merge 'request not taken' (New-Pr) 1 "didn't take" -State '{"state":"OPEN","mergeQueueEntry":null,"autoMergeRequest":null}'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item Env:\MERGE_PS1_GH, Env:\FAKE_DIR, Env:\FAKE_PR, Env:\FAKE_THREADS, Env:\FAKE_STATE -ErrorAction SilentlyContinue
+    Remove-Item Env:\MERGE_PS1_GH, Env:\FAKE_DIR, Env:\FAKE_PR, Env:\FAKE_THREADS, Env:\FAKE_STATE, Env:\FAKE_STATUSES -ErrorAction SilentlyContinue
 }
 
 if ($failed -gt 0) {

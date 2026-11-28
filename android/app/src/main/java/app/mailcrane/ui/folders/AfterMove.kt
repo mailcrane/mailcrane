@@ -1,13 +1,10 @@
 package app.mailcrane.ui.folders
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
 import app.mailcrane.settings.AfterMoveAction
 import app.mailcrane.settings.AppSettings
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.first
 import javax.inject.Inject
 
 /**
@@ -72,8 +69,11 @@ fun messageAfterLeaving(
 class AfterMoveViewModel
     @Inject
     constructor(
-        settings: AppSettings,
+        private val settings: AppSettings,
     ) : ViewModel() {
-        val action: StateFlow<AfterMoveAction> =
-            settings.afterMoveAction.stateIn(viewModelScope, SharingStarted.Eagerly, AfterMoveAction.LIST)
+        /**
+         * The stored choice, read when a message has left: waits for the setting rather than taking the default,
+         * so a move right after a cold start follows the user's choice (#654).
+         */
+        suspend fun action(): AfterMoveAction = settings.afterMoveAction.first()
     }

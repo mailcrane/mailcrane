@@ -430,22 +430,36 @@ fn urgent_writes_on_one_database_never_delay_another() -> R {
     let other = Store::open(dir.path().join("other.db"))?;
     let acc = other.insert_account(&account())?;
     let f = other.upsert_folder(&folder(acc, "INBOX"))?;
+    // A first write to a new file pays for creating it (and, on Windows, a virus scan): not what's tested.
+    other.upsert_message_headers(&[header(f, 1, 10)])?;
     let urgent_key = dir.path().join("urgent.db").to_string_lossy().into_owned();
     let (inside_tx, inside) = std::sync::mpsc::channel();
     let (done_tx, done) = std::sync::mpsc::channel::<()>();
+    // Whether the urgent write let go by itself: only after its whole hold, never while the test waits.
+    let gave_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let urgent_gave_up = std::sync::Arc::clone(&gave_up);
     let urgent = std::thread::spawn(move || {
         urgent_writes(&urgent_key, || {
             let _ = inside_tx.send(());
-            let _ = done.recv_timeout(std::time::Duration::from_secs(10));
+            if done
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_err()
+            {
+                urgent_gave_up.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         })
     });
     inside.recv()?;
-    let started = std::time::Instant::now();
-    other.upsert_message_headers(&[header(f, 1, 10)])?;
-    let took = started.elapsed();
+    // Ordering, not a time bound (#673): the write on the other database is done while the urgent
+    // write still holds, since only the test lets it go, after this. The bounded yield itself (at most
+    // URGENT_WAIT) is checked without a clock by the unit test `an_urgent_write_marks_only_its_own_database`.
+    other.upsert_message_headers(&[header(f, 2, 20)])?;
     let _ = done_tx.send(());
     urgent.join().map_err(|_| "urgent thread")?;
-    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+    assert!(
+        !gave_up.load(std::sync::atomic::Ordering::SeqCst),
+        "the write on another database waited for the urgent write"
+    );
     Ok(())
 }
 

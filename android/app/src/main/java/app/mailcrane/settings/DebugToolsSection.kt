@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -70,6 +72,45 @@ class DebugToolsViewModel
             }
         }
     }
+
+/**
+ * "Load test mail" on the first-run screen (#607), for debug builds only: a fresh install reaches the
+ * synthetic fixtures without adding an account first, so scripted UI flows (Maestro) and QA can start
+ * from them. It never connects to a server. Release builds show nothing: their [DebugTools] is
+ * [app.mailcrane.debug.NoDebugTools], which isn't [DebugTools.available].
+ */
+@Composable
+fun WelcomeTestMailButton(
+    onAccountsChanged: () -> Unit,
+    viewModel: DebugToolsViewModel = hiltViewModel(),
+) {
+    if (!viewModel.available) return
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    OutlinedButton(
+        onClick = { viewModel.loadFixtures(onAccountsChanged) },
+        enabled = state != TestMailState.Loading,
+        modifier = Modifier.padding(top = 8.dp).testTag("welcome-load-test-mail"),
+    ) {
+        Text(
+            stringResource(
+                if (state ==
+                    TestMailState.Loading
+                ) {
+                    R.string.settings_load_test_mail_loading
+                } else {
+                    R.string.settings_load_test_mail
+                },
+            ),
+        )
+    }
+    if (state == TestMailState.Failed) {
+        Text(
+            stringResource(R.string.settings_load_test_mail_failed),
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
 
 /** "Debug tools" (#289), shown only in debug builds: "Load test mail". */
 @Composable
