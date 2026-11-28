@@ -254,7 +254,7 @@ pub fn inline_part(raw: &[u8], content_id: &str) -> Result<Option<InlinePart>, M
 }
 
 /// One attached part, decoded, with its file name (as sent; not safe to
-/// use as a path, see the core's `sanitize_filename`).
+/// use as a path, see [`safe_filename`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttachmentData {
     pub filename: Option<String>,

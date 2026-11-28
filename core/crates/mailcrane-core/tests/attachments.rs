@@ -193,14 +193,14 @@ fn forwarding_takes_the_attachments_along_and_sending_includes_new_ones() {
 #[test]
 fn a_forwarded_attachment_name_loses_its_direction_tricks() {
     // #711: the sender's raw name went out as is, so `invoice<RLO>fdp.exe` reached the next recipient,
-    // under the user's name, displayed as `invoiceexe.pdf`. Written by hand: building it would clean it.
+    // under the user's name, displayed as `invoiceexe.pdf`.
     let (store, _, folder) = setup();
-    let raw = "From: Bob <bob@example.net>\r\nTo: alice@example.org\r\nSubject: Invoice\r\n\
-               MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
-               --b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n\
-               --b\r\nContent-Type: application/octet-stream\r\n\
-               Content-Disposition: attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe\r\n\
-               Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n";
+    // A synthetic fixture: building it ourselves would clean the name (AGENTS.md section 7).
+    let raw = std::fs::read_to_string(format!(
+        "{}/../../../tests/fixtures/mime/attachment-rlo-filename.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
     let id = stored(&store, folder, raw.as_bytes());
     let original = parse_message(raw.as_bytes()).expect("parse");
     assert_eq!(

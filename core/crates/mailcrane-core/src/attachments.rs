@@ -31,11 +31,8 @@ pub enum AttachmentError {
     Store(#[from] StoreError),
 }
 
-/// A safe file name made from a sender's: no path separators or `..`, no
-/// control characters, no bidi controls (U+202A–U+202E, U+2066–U+2069,
-/// U+200E/F, U+061C) that could disguise the extension, no leading dots,
-/// no trailing spaces or dots, not a Windows reserved name, at most 255
-/// bytes with the extension kept; `attachment` if nothing is left.
+/// A safe file name made from a sender's: [`mailcrane_mime::safe_filename`],
+/// the one set of rules for received and outgoing names (#711).
 pub fn sanitize_filename(name: &str) -> String {
     // The same rules as every outgoing attachment name (#711).
     mailcrane_mime::safe_filename(name)
@@ -48,19 +45,18 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
     if !first.exists() {
         return first;
     }
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => name.split_at(i),
-        _ => (name, ""),
-    };
     for n in 2..10_000 {
-        let candidate = dir.join(mailcrane_mime::filename::fit_filename(&format!(
-            "{stem} ({n}){ext}"
-        )));
+        // The stem is cut, never ` (n)`: a long name saved twice used to
+        // come out the same and fail (#755 review).
+        let candidate = dir.join(mailcrane_mime::filename::numbered_filename(name, n));
         if !candidate.exists() {
             return candidate;
         }
     }
-    dir.join(format!("{stem}-{}{ext}", std::process::id()))
+    dir.join(mailcrane_mime::filename::numbered_filename(
+        name,
+        std::process::id(),
+    ))
 }
 
 /// Decodes attachment `part_id` of `message` from its stored body and
