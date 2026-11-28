@@ -72,6 +72,9 @@ try {
     Test-Merge 'head moved' (New-Pr) 2 'the head moved' -Extra @('-ReviewedHead', '1234567')
     Test-Merge 'no fleet label' (New-Pr -Labels @()) 2 'no fleet label'
     Test-Merge 'a person''s PR' (New-Pr -Author 'someone-else') 2 'opened by someone-else'
+    # #609: Renovate's PRs pass only with the dependencies label.
+    Test-Merge 'Renovate with dependencies' (New-Pr -Author 'app/renovate' -Labels @('fleet', 'dependencies')) 0 'a Renovate dependency PR' -Extra @('-DryRun')
+    Test-Merge 'Renovate without dependencies' (New-Pr -Author 'app/renovate') 2 'app/renovate without the dependencies label'
     Test-Merge 'conflict' (New-Pr -Mergeable 'CONFLICTING') 2 'merge conflict'
     Test-Merge 'closed' (New-Pr -State 'CLOSED') 2 'is closed'
     Test-Merge 'dry run' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')

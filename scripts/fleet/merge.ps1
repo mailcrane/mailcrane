@@ -8,7 +8,9 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
 
 1. the PR isn't open, its base isn't `main` (rule 42), it lacks the `fleet`
    label, or someone other than the maintainer opened it (the fleet acts as
-   the maintainer; a contributor's PR is never the fleet's to merge);
+   the maintainer; a contributor's PR is never the fleet's to merge). The
+   one exception is Renovate (`app/renovate`) with the `dependencies` label
+   (#609);
 2. it is a draft, `ci-ok` hasn't passed on its head, it has a merge
    conflict, or a review thread is unresolved;
 3. its diff touches `android/` without `qa-verified` or `qa-light`
@@ -84,7 +86,15 @@ if ($info.baseRefName -ne 'main') {
 if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fleet merges only its own PRs.' }
 $me = Invoke-Gh @('api', 'user', '--jq', '.login')
 if (-not $me) { Exit-Error "can't tell who gh is signed in as." }
-if ($info.author.login -ne $me.Trim()) {
+# Renovate's dependency PRs (#609) are a bot's, not a person's: accepted only with the dependencies label,
+# and, like every PR, only once review cleared the head and ci-ok passed (checked below).
+$renovate = $info.author.login -eq 'app/renovate'
+if ($renovate) {
+    if ($labels -notcontains 'dependencies') {
+        Exit-Refused "it was opened by app/renovate without the dependencies label."
+    }
+    Write-Output 'merge: a Renovate dependency PR (#609).'
+} elseif ($info.author.login -ne $me.Trim()) {
     Exit-Refused "it was opened by $($info.author.login), not by the fleet's account ($($me.Trim()))."
 }
 

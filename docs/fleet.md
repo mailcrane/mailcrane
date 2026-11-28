@@ -112,7 +112,7 @@ The queue runs `ci-ok` on the PR combined with the latest `main` and then merges
 
 There is no waiting period: merge as soon as these hold, `security` PRs included.
 
-A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more.
+A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more. The one exception is Renovate's dependency PRs (#609, the lead's decision): a bot's, not a person's, they're merged like a fleet PR, through `merge.ps1`, which accepts the author `app/renovate` only with the `dependencies` label.
 
 ## The maintainer's phone
 
