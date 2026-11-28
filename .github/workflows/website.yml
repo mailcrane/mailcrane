@@ -1,12 +1,11 @@
 name: Website
 
 on:
+  # Every PR into website gets a build, even one outside website/ (a plan
+  # in docs/, say): the website ruleset requires the build check (#703).
   pull_request:
     branches:
       - website
-    paths:
-      - website/**
-      - .github/workflows/website.yml
   push:
     branches:
       - website
