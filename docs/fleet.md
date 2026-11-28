@@ -142,6 +142,8 @@ Every seat acts as the maintainer, through their existing `gh` and git sign-in o
 
 Never print or log a token, and never change the maintainer's git or `gh` configuration.
 
+**Closing issues** (#716): a seat closes an issue only with `scripts/fleet/close-issue.ps1 <n>`. It re-reads GitHub and closes only when a PR that references the issue ("Closes #n", or linked by GitHub) has merged, into any base: `main`, `website` or a stacked parent. GitHub closes issues by itself only for PRs into `main`, so issues fixed on `website` need this. Without a merged fix it needs an explicit reason: `-Duplicate <m>`, `-NotPlanned -Reason "…"`, or `-Done -Evidence "…"` for a task with no code. It posts the evidence as the closing comment. Never close on prose such as "fixed in #686" before that PR merges: an issue closed too early is never caught again. A PreToolUse hook (`close-guard.ps1`, installed by `start-fleet.ps1` like the heavy-job guard) refuses `gh issue close` and its API forms in seat sessions.
+
 PR bodies follow the template, tick **AI-assisted** with `Claude Code (<model>)`, and leave "I have read the whole diff myself" unticked: that box is the maintainer's.
 
 ## Pipeline rules
