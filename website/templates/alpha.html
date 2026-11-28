@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+{#- /alpha/ (#688): the tester's page. Its text comes from content/alpha.md, which follows docs/alpha.md on main. -#}
+{#- Written at build time by scripts/update_nightly.py (#425): the page never calls GitHub. -#}
+{% set nightly = load_data(path="data/nightly.json", required=false) %}
+<main class="page-wrap section-wrap" id="main">
+  <p class="eyebrow">Pre-alpha · not in app stores yet</p>
+  <h1 class="page-title">Join the <span>alpha.</span></h1>
+  <p class="page-intro">{{ page.description }}</p>
+
+  <section class="info-grid alpha-join" aria-label="How to join">
+    <div class="info-card">
+      <h2>{{<icon name="check" />}} IMAP, iCloud, Fastmail, Yahoo…</h2>
+      <p>No sign-up. Download the test build, add your account (with an app password if your provider asks for one), and <a href="#report-a-bug">report what breaks</a>.</p>
+    </div>
+    <div class="info-card">
+      <h2>{{<icon name="bell" />}} Gmail</h2>
+      <p>Google needs you on the test list first. Email the Gmail address you’ll test with to <a href="mailto:alpha@mailcrane.app">alpha@mailcrane.app</a> and wait for a reply. <a href="#gmail">What to expect</a>.</p>
+    </div>
+  </section>
+
+  <section class="info-card nightly-card" aria-labelledby="nightly-title">
+    <h2 id="nightly-title">{{<icon name="clock" />}} The test build</h2>
+    {% if nightly and nightly.available and nightly.apk_url %}
+    <p>An automatic build of the latest code, for Android {{ config.extra.min_android }} or newer. It’s signed with a development key and installs only over earlier test builds.</p>
+    <a class="button button-primary nightly-download" href="{{ nightly.apk_url }}">Download the test build{% if nightly.commit %} ({{ nightly.commit }}){% endif %}</a>
+    <p class="nightly-meta">Built {{ nightly.date | default(value="recently") }}{% if nightly.commit and nightly.commit_url %} from commit <a href="{{ nightly.commit_url }}">{{ nightly.commit }}</a>{% endif %}.{% if nightly.release_url %} <a href="{{ nightly.release_url }}">Release notes</a> ·{% endif %} <a href="{{ config.extra.github_url }}/releases">All releases</a></p>
+    {% else %}
+    <p>There’s no test build right now. Earlier ones are on the <a href="{{ config.extra.github_url }}/releases">releases page</a>.</p>
+    {% endif %}
+  </section>
+
+  <article class="prose">{{ page.content | safe }}</article>
+</main>
+{% endblock content %}
