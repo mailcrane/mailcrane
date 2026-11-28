@@ -377,6 +377,12 @@ jobs:
 
       - run: cargo xtask ci --strict --only fmt,lint,test
 
+      # The fleet's build wrapper is Windows-only PowerShell; its own tests
+      # (short sleeps, no real build, a test-only mutex) keep it honest (#649).
+      - name: heavy.ps1 tests
+        shell: powershell
+        run: scripts/fleet/test-heavy.ps1
+
       - name: Cancel the rest of the run
         if: failure()
         shell: bash
