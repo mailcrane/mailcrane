@@ -171,6 +171,7 @@ These came from things that cost time in the fleet's first days. The working lis
 - Memory: every Gradle run ends with `./gradlew --stop` (heavy.ps1 does it). When free memory drops under about 4 GB, the lead may call memory-short mode (no local builds; draft PRs, with CI as the compile and test check) until it lifts it.
 
 **Review**
+- UI specs and reviews apply `docs/design/ux-principles.md` (cite the principle numbers). QA checks P3, P7 and P8 on every device check (#771).
 - One full pass per PR: every finding in round 1, with the review tool run before posting, not after.
 - At most two rounds. Round 2 checks the fixes and anything new in the diff. After that only real bugs (crash, data loss, security, wrong behaviour) block; nits and new edge cases go into one follow-up issue that the dev files and links.
 - When edge cases keep coming, ask in round 1 for an oracle: a property or differential test.
