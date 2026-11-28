@@ -164,8 +164,9 @@ fun MessageListScreen(
     }
     val swipeHandlers =
         SwipeHandlers(
-            right = swipes.first,
-            left = swipes.second,
+            // Nothing until the settings are read: no background, and a swipe does nothing (#696).
+            right = swipes?.first ?: SwipeAction.NONE,
+            left = swipes?.second ?: SwipeAction.NONE,
             onSwipe = { message, action ->
                 if (action == SwipeAction.MOVE) moving = message.id else viewModel.swipe(message, action)
             },

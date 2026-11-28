@@ -430,6 +430,20 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun noSwipeIsOfferedBeforeTheSettingsAreRead() {
+        // #696: swipes started as the defaults (right: read, left: archive), so a left swipe right after a cold
+        // start archived a message although the user had set it to mark read.
+        val settings =
+            app.mailcrane.settings
+                .GatedAppSettings()
+                .apply { kotlinx.coroutines.runBlocking { stored.setSwipeLeft(SwipeAction.READ_UNREAD) } }
+        val vm = MessageListViewModel(FakeMailbox(stored = 1), settings, FOLDER)
+        assertNull("not read yet", vm.swipes.value)
+        settings.open()
+        assertEquals(SwipeAction.READ_UNREAD to SwipeAction.READ_UNREAD, vm.swipes.value)
+    }
+
+    @Test
     fun swipeSettingsReachTheList() {
         val settings = FakeAppSettings()
         val vm = MessageListViewModel(FakeMailbox(stored = 1), settings, FOLDER)

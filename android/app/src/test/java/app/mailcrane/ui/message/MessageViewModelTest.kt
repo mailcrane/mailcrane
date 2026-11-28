@@ -415,6 +415,25 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aLinkTappedBeforeTheSettingsAreReadFollowsTheStoredChoices() =
+        runTest {
+            // #696: cleanLinks and confirmLinks started as true, so right after a cold start a link was cleaned
+            // and stopped for confirmation although the user had turned both off.
+            val settings =
+                GatedAppSettings().apply {
+                    stored.setCleanLinks(false)
+                    stored.setConfirmLinks(false)
+                }
+            val vm = messageViewModel(settings = settings, cleaner = MarkingCleaner)
+            vm.onLinkTapped("https://example.com/?utm_source=x")
+            runCurrent()
+            assertNull("waits for the settings", vm.linkPreview.value)
+            settings.open()
+            assertNull("no confirmation asked", vm.linkPreview.value)
+            assertEquals(MessageEffect.OpenLink("https://example.com/?utm_source=x"), vm.effects.first())
+        }
+
+    @Test
     fun theCleanedLinkIsWhatIsShownAndOpened() =
         runTest {
             val vm = messageViewModel(cleaner = MarkingCleaner)

@@ -17,8 +17,6 @@ import app.mailcrane.core.ThreadSummary
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.DEFAULT_SWIPE_LEFT
-import app.mailcrane.settings.DEFAULT_SWIPE_RIGHT
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.folders.takesMoves
 import dagger.assisted.Assisted
@@ -128,10 +126,13 @@ class MessageListViewModel
         private val _actionsUndone = Channel<Int>(Channel.BUFFERED)
         private val noticesQueued = mutableSetOf<Int>()
 
-        /** The swipe settings (right, left). */
-        val swipes: StateFlow<Pair<SwipeAction, SwipeAction>> =
+        /**
+         * The swipe settings (right, left), or null until they're read: a swipe right after a cold start used the
+         * defaults (archive) instead of the user's choice (#696). While null, rows offer no swipe at all.
+         */
+        val swipes: StateFlow<Pair<SwipeAction, SwipeAction>?> =
             combine(settings.swipeRight, settings.swipeLeft) { r, l -> r to l }
-                .stateIn(viewModelScope, SharingStarted.Eagerly, DEFAULT_SWIPE_RIGHT to DEFAULT_SWIPE_LEFT)
+                .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         private val _undoOffers = Channel<UndoOffer>(Channel.BUFFERED)
 
