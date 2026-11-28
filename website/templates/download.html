@@ -9,7 +9,7 @@
   <h1 class="page-title">Get <span>Mailcrane.</span></h1>
   <p class="page-intro">
     {% if any_live %}Free, with no ads and no account to create. Pick the store you trust.
-    {% else %}Mailcrane isn’t in the stores yet: the first public release is being prepared. The buttons below go live on release day.{% endif %}
+    {% else %}Mailcrane isn’t in the stores yet. The buttons below go live on release day; until then, testers can <a href="{{ get_url(path='@/alpha.md') }}">join the alpha</a>.{% endif %}
   </p>
 
   <div class="store-grid">
@@ -21,7 +21,7 @@
   <section class="info-card nightly-card" aria-labelledby="nightly-title">
     <h2 id="nightly-title">{{<icon name="clock" />}} Nightly test build (unofficial)</h2>
     {% if nightly and nightly.available and nightly.apk_url %}
-    <p>An automatic build of the latest code, for testing. It’s signed with a development key, isn’t meant for daily use, and installs only over earlier test builds, not over a store version.</p>
+    <p>An automatic build of the latest code, for <a href="{{ get_url(path='@/alpha.md') }}">alpha testers</a>. It’s signed with a development key, isn’t meant for daily use, and installs only over earlier test builds, not over a store version. The <a href="{{ get_url(path='@/alpha.md') }}">Alpha page</a> says what to expect and how to report bugs.</p>
     <a class="button button-outline nightly-download" href="{{ nightly.apk_url }}">Download the test build{% if nightly.commit %} ({{ nightly.commit }}){% endif %}</a>
     <p class="nightly-meta">Built {{ nightly.date | default(value="recently") }}{% if nightly.commit and nightly.commit_url %} from commit <a href="{{ nightly.commit_url }}">{{ nightly.commit }}</a>{% endif %}.{% if nightly.release_url %} <a href="{{ nightly.release_url }}">Release notes</a> ·{% endif %} <a href="{{ config.extra.github_url }}/releases">All releases</a></p>
     {% else %}
