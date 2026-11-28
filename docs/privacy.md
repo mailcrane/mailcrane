@@ -16,6 +16,7 @@ Passwords and sign-in tokens are kept in Android's secure storage (Android Keyst
 
 - **Account setup.** To find your server settings, the app asks your provider's servers (those named by your email domain or its mail records) for their settings file, and uses your phone's normal DNS to look up your domain's mail records. It also checks a list of known providers that is built into the app (from Mozilla's ISPDB), so your domain is never sent to Mozilla or anyone else.
 - **Remote images.** Images stored on the sender's servers load only when you tap "Load remote images", for that one message, without cookies. Loading them tells the sender's server that the message was opened.
+- **No link or image checks.** The app's message viewer never contacts Google, or anyone else, to check the links and images in a message: Android's Safe Browsing is turned off in it. A link you tap opens in your browser, which may check it with its own Safe Browsing.
 - **Unsubscribe.** If you confirm a one-tap unsubscribe, the app contacts the sender's server to remove you from the list. Other unsubscribe options open an email for you to send or the sender's web page.
 - **Links.** Tapping a link in a message opens it in your browser, after showing where it goes (unless you turn that off).
 - **About Mailcrane.** In Settings, the links to this website, this policy, the source code and the licence open in your browser, only when you tap one.

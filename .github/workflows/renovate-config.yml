@@ -1,0 +1,33 @@
+# Checks renovate.json (#609) whenever it changes, with Renovate's own
+# validator, so a broken config never reaches main (where the Renovate app
+# would ignore it silently).
+#
+# Third-party actions are pinned to a commit SHA; the comment gives the
+# version it was taken from.
+name: Renovate config
+
+on:
+  push:
+    branches: [main]
+    paths: [renovate.json]
+  pull_request:
+    paths: [renovate.json, .github/workflows/renovate-config.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      # A fixed Renovate, so a new release can't change what passes.
+      - run: npx --yes --package renovate@44.238.2 -- renovate-config-validator --strict renovate.json

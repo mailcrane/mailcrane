@@ -137,6 +137,13 @@ android {
     // Robolectric (Compose UI tests on the JVM) needs the app's resources.
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // One test JVM with a capped heap (#618): without a cap each worker
+        // may take a quarter of the machine's memory, and several seats share
+        // one laptop.
+        unitTests.all {
+            it.maxHeapSize = "1g"
+            it.maxParallelForks = 1
+        }
     }
 
     sourceSets.getByName("main") {
@@ -821,6 +828,9 @@ tasks.matching { it.name.startsWith("runKtlint") }.configureEach {
 // ktlint must not look at generated bindings. Compare with "/" on every OS,
 // since Windows paths use backslashes.
 ktlint {
+    // Pinned, and the same in scripts/fleet/prepush.{sh,ps1}, which run the standalone CLI before a
+    // push (#564); `cargo xtask ci` checks they match.
+    version.set("1.5.0")
     filter {
         exclude { it.file.invariantSeparatorsPath.contains("/build/") }
     }

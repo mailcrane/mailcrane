@@ -13,11 +13,11 @@ pub use repo::NewMail;
 pub use repo::PushSubscriptionRow;
 pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
 pub use repo::{
-    CancelReport, Correspondent, Draft, DraftFields, DraftId, DroppedOp, NewOp, NewOutboxMessage,
-    NewRule, OpId, OpKind, OpMessage, OutboxId, OutboxMessage, OutboxState, PendingOp, Rule,
-    RuleAction, RuleCondition, RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy,
-    ServerCopy, SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT,
-    MAX_SIGNATURE_BYTES,
+    CancelReport, Correspondent, Draft, DraftFields, DraftId, DroppedOp, HalfDoneMessage,
+    HalfDoneOp, NewOp, NewOutboxMessage, NewRule, OpId, OpKind, OpMessage, OutboxId, OutboxMessage,
+    OutboxState, PendingOp, QueuedOps, Rule, RuleAction, RuleCondition, RuleId, SaveSentCopy,
+    ScheduleMode, SearchFilter, SentCopy, ServerCopy, SignatureSetting, ThreadSummary,
+    UnthreadedMessage, ACCOUNT_COLOR_COUNT, MAX_SIGNATURE_BYTES,
 };
 pub use repo::{JmapRow, Protocol};
 pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};
@@ -223,6 +223,15 @@ pub fn urgent_writes<T>(db_path: &str, f: impl FnOnce() -> T) -> T {
 /// spelling isn't recognised.
 pub fn urgent_here(db_path: &str) -> bool {
     URGENT_HERE.with(|here| here.borrow().iter().any(|k| k == db_path))
+}
+
+/// Whether any thread in this process is writing urgently to the database
+/// at `db_path` right now ([`urgent_writes`]). For a writer that holds the
+/// write lock outside [`Store`], such as a test standing in for another
+/// account's long sync, to give way as [`Store`]'s own write transactions do
+/// (#505). `db_path` is spelled as it was given to [`Store::open`].
+pub fn urgent_writers_waiting(db_path: &str) -> bool {
+    others_urgent(db_path)
 }
 
 /// Whether another thread is writing urgently to the database `key`.

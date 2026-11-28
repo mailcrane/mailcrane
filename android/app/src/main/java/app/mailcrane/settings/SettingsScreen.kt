@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -149,22 +150,41 @@ class SettingsViewModel
         }
     }
 
-/** The app's settings. */
+/**
+ * The app's settings. Per-account options (signature, Sent copy, colour, Advanced) live on each
+ * account's own page, opened from its row under Accounts (#396). Rules still opens the rules of
+ * the mailbox open behind Settings, and names that account ([rulesAccount], #500).
+ */
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
-    accountId: Long? = null,
     onOpenRules: (() -> Unit)? = null,
+    /** The account whose rules [onOpenRules] opens: its name, or its address when it has none. */
+    rulesAccount: String? = null,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onAddAccount: (() -> Unit)? = null,
     onRemoveAccount: (Long) -> Unit = {},
     onAccountsChanged: () -> Unit = {},
     viewModel: SettingsViewModel = hiltViewModel(),
 ) {
+    // Made before the pages below replace the list, so Back from them lands where the user was.
+    val listScroll = rememberScrollState()
     var showAbout by rememberSaveable { mutableStateOf(false) }
     if (showAbout) {
         BackHandler { showAbout = false }
         AboutScreen(onBack = { showAbout = false })
+        return
+    }
+    var openAccount by rememberSaveable { mutableStateOf<Long?>(null) }
+    val account = accounts.firstOrNull { it.id == openAccount }
+    if (account != null) {
+        BackHandler { openAccount = null }
+        AccountSettingsPage(
+            account = account,
+            onBack = { openAccount = null },
+            onRemove = onRemoveAccount,
+            onChanged = onAccountsChanged,
+        )
         return
     }
     val cleanLinks by viewModel.cleanLinks.collectAsStateWithLifecycle()
@@ -189,6 +209,7 @@ fun SettingsScreen(
     val swipeRight by viewModel.swipeRight.collectAsStateWithLifecycle()
     val swipeLeft by viewModel.swipeLeft.collectAsStateWithLifecycle()
     SettingsContent(
+        scroll = listScroll,
         cleanLinks = cleanLinks,
         onCleanLinksChange = viewModel::setCleanLinks,
         confirmLinks = confirmLinks,
@@ -226,16 +247,11 @@ fun SettingsScreen(
                 onLeftChange = viewModel::setSwipeLeft,
             ),
     ) {
-        if (accountId != null) {
-            SignatureSection(accountId)
-            SaveSentSection(accountId)
-            AccountColorSection(accountId, onChanged = onAccountsChanged)
-            AccountAdvancedSection(accountId)
-        }
         if (onAddAccount != null) {
-            AccountsSection(accounts, onAddAccount, onRemoveAccount)
+            AccountsSection(accounts, onAddAccount, onRemoveAccount, onOpen = { openAccount = it })
         }
         ReadingSection()
+        if (accounts.isNotEmpty()) StartViewSection(accounts)
         NotificationsSection()
         PushSection()
         AppLockSection()
@@ -247,13 +263,13 @@ fun SettingsScreen(
         )
         DebugToolsSection(onAccountsChanged)
         onOpenRules?.let { open ->
-            androidx.compose.material3.ListItem(
-                headlineContent = { Text(stringResource(R.string.rules_settings_row)) },
-                supportingContent = { Text(stringResource(R.string.rules_settings_summary)) },
-                modifier = Modifier.clickable(onClick = open),
-            )
+            // Its own heading, so it doesn't read as one of the security settings above it (#394).
+            SectionHeading(R.string.settings_rules_header)
+            RulesRow(account = rulesAccount, onOpen = open)
         }
         AdvancedSection()
+        // Its own heading, so TalkBack doesn't read it as part of Advanced (#394, #492 review).
+        SectionHeading(R.string.settings_about_header)
         ListItem(
             headlineContent = { Text(stringResource(R.string.about_title)) },
             supportingContent = { Text(stringResource(R.string.about_settings_summary)) },
@@ -274,6 +290,9 @@ fun SettingsContent(
     onUndoSendChange: (Int) -> Unit = {},
     appearance: AppearanceSettings = AppearanceSettings(),
     swipe: SwipeSettings = SwipeSettings(),
+    /** The list's scroll position, kept by the caller so it survives an account page or About (#492 review). */
+    scroll: ScrollState = rememberScrollState(),
+    // Last, so callers can pass it as a trailing lambda.
     accountSection: @Composable () -> Unit = {},
 ) {
     Scaffold(
@@ -291,7 +310,9 @@ fun SettingsContent(
             )
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
+            // Every group has a heading, this first one too (#394).
+            SectionHeading(R.string.settings_links_header)
             // The whole row is one switch for TalkBack and touch; the Switch itself stays silent.
             ListItem(
                 supportingContent = { Text(stringResource(R.string.settings_clean_links_summary)) },
@@ -315,6 +336,7 @@ fun SettingsContent(
             }
             AppearanceSection(appearance)
             UndoSendSection(undoSendSeconds, onUndoSendChange)
+            SwipePreviewSection(swipe)
             SwipeSection(R.string.settings_swipe_right, swipe.right, swipe.onRightChange)
             SwipeSection(R.string.settings_swipe_left, swipe.left, swipe.onLeftChange)
             accountSection()
@@ -373,14 +395,26 @@ data class AppearanceSettings(
     val onContactPhotosChange: (Boolean) -> Unit = {},
 )
 
+/** A settings section's heading: the same look and TalkBack heading as every other group's. */
+@Composable
+private fun SectionHeading(text: Int) {
+    Text(
+        text = stringResource(text),
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+    )
+}
+
 @Composable
 private fun AppearanceSection(a: AppearanceSettings) {
+    SectionHeading(R.string.settings_appearance_header)
+    // The three theme choices are one labelled group (#394), like Mailbox density below.
     Column(Modifier.fillMaxWidth().selectableGroup()) {
         Text(
-            text = stringResource(R.string.settings_appearance_header),
+            text = stringResource(R.string.settings_theme_label),
             style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp).semantics { heading() },
         )
         for ((mode, label) in THEME_CHOICES) {
             ListItem(
@@ -528,3 +562,24 @@ fun swipeLabel(action: SwipeAction): Int =
         SwipeAction.FLAG -> R.string.swipe_flag
         SwipeAction.MOVE -> R.string.swipe_move
     }
+
+/** The row that opens the rules of [account] (#500): "Rules for <account>", or "Rules" if unknown. */
+@Composable
+internal fun RulesRow(
+    account: String?,
+    onOpen: () -> Unit,
+) {
+    ListItem(
+        headlineContent = {
+            Text(
+                if (account != null) {
+                    stringResource(R.string.rules_settings_row_for, account)
+                } else {
+                    stringResource(R.string.rules_settings_row)
+                },
+            )
+        },
+        supportingContent = { Text(stringResource(R.string.rules_settings_summary)) },
+        modifier = Modifier.clickable(onClick = onOpen),
+    )
+}
