@@ -1,6 +1,7 @@
 package app.mailcrane.ui.messagelist
 
 import android.app.Application
+import android.view.ViewConfiguration
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.getValue
@@ -12,7 +13,6 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -74,6 +74,7 @@ class SelectionUiTest {
     private val opened = mutableListOf<Long>()
 
     private fun toggle(id: Long) {
+        dragAnchor = RowTarget.Message(id)
         val selected = state.selectedMessages
         state = state.copy(selectedMessages = if (id in selected) selected - id else selected + id)
     }
@@ -106,6 +107,7 @@ class SelectionUiTest {
                                 dragSelects = true
                                 dragTo(target)
                                 dragBase = null
+                                dragAnchor = target
                             },
                         ),
                 )
@@ -115,11 +117,27 @@ class SelectionUiTest {
 
     private fun row(id: Long) = compose.onNodeWithContentDescription("From Sender $id", substring = true)
 
+    /**
+     * Presses [id] past the long-press timeout without lifting. The list's long-press is a timeout in the
+     * drag detector, so the clock must move while the finger is down (one injected batch doesn't).
+     */
+    private fun pressAndHold(id: Long) {
+        row(id).performTouchInput { down(center) }
+        compose.mainClock.advanceTimeBy(ViewConfiguration.getLongPressTimeout() + 100L)
+    }
+
+    /** A long-press on [id]: press, hold past the timeout, lift. */
+    private fun longPress(id: Long) {
+        pressAndHold(id)
+        row(id).performTouchInput { up() }
+        compose.waitForIdle()
+    }
+
     @Test
     fun longPressStartsSelectionAndTheBarCounts() {
         show()
         compose.onAllNodesWithTag("selection-bar").assertCountEquals(0)
-        row(2).performTouchInput { longClick() }
+        longPress(2)
         compose.onNodeWithTag("selection-bar").assertExists()
         compose.onNodeWithText("1 selected").assertExists()
         // While selecting, a tap selects instead of opening.
@@ -136,7 +154,7 @@ class SelectionUiTest {
     @Test
     fun theBarOffersEveryActionAndClearEndsSelection() {
         show()
-        row(2).performTouchInput { longClick() }
+        longPress(2)
         // Message 2 is read, so the bar offers Mark as unread.
         compose.onNodeWithContentDescription("Mark as unread").performClick()
         compose.onNodeWithContentDescription("Flag").performClick()
@@ -154,7 +172,7 @@ class SelectionUiTest {
     @Test
     fun backEndsSelectionFirst() {
         show()
-        row(2).performTouchInput { longClick() }
+        longPress(2)
         compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         compose.onAllNodesWithTag("selection-bar").assertCountEquals(0)
         assertEquals(emptySet<Long>(), state.selectedMessages)
@@ -165,17 +183,22 @@ class SelectionUiTest {
     fun aLongPressThenADragSelectsTheRowsPassed() {
         state = state.copy(messages = (1L..5L).map(::message))
         show()
+        val rowHeight =
+            row(2)
+                .fetchSemanticsNode()
+                .size.height
+                .toFloat()
+        pressAndHold(2)
+        assertEquals(setOf(2L), state.selectedMessages)
+        // Three rows down, in steps, to row 5.
         row(2).performTouchInput {
-            down(center)
-            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100)
-            // Three rows down, in steps, to row 5.
-            repeat(3) { moveBy(Offset(0f, height.toFloat())) }
+            repeat(3) { moveBy(Offset(0f, rowHeight)) }
         }
         compose.waitForIdle()
         assertEquals(setOf(2L, 3L, 4L, 5L), state.selectedMessages)
         row(2).performTouchInput {
             // Back two rows, to row 3, then lift.
-            repeat(2) { moveBy(Offset(0f, -height.toFloat())) }
+            repeat(2) { moveBy(Offset(0f, -rowHeight)) }
             up()
         }
         compose.waitForIdle()
