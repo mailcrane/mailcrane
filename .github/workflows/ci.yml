@@ -384,6 +384,11 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+      # GitHub's "mark ready for review" mutation also needs contents: write
+      # (with only pull-requests it answers "Resource not accessible by
+      # integration"). Safe here: the job checks out nothing and runs only gh,
+      # and the condition above already keeps forks out.
+      contents: write
     steps:
       - name: Mark a green fleet draft ready
         env:
