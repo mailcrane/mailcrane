@@ -1,6 +1,6 @@
 # Website for the alpha: research and plan (#688, with #689)
 
-**Status: draft for the design round.** Review checks accuracy and privacy claims; the coach checks scope; the lead decides. Nothing here is built yet. Once it's agreed, the work goes in small PRs (see [Build order](#build-order)).
+**Status: agreed** (the lead's decisions of 2026-11-28 are folded in; see [Decisions](#decisions)). Steps 1–5 of the [build order](#build-order) ship now as small PRs into `website`.
 
 ## What we have today
 
@@ -105,10 +105,10 @@ Built from `docs/alpha.md` (#671, merged), so the app's docs and the site say th
 1. **What the alpha is.** Expect breakage, keep your usual app, an update may re-sync from the server.
 2. **Who it's for.** People who can live with a rough app and will report what breaks.
 3. **How to join.**
-   - **Any IMAP provider with an app password:** download the test build and add your account. No sign-up needed.
-   - **Gmail:** you must be added as a Google test user first. Send your address privately, never in a public issue. Then Google's "hasn't verified this app" screen, and the 7-day sign-in limit, explained as in `docs/alpha.md`.
+   - **Any IMAP provider with an app password:** download the test build and add your account. No sign-up needed. Questions and reports go through GitHub.
+   - **Gmail:** you must be added as a Google test user first. Email the address you'll test with to **alpha@mailcrane.app** (it forwards to the maintainer, so no personal address is published), never in a public issue. Then Google's "hasn't verified this app" screen, and the 7-day sign-in limit, explained as in `docs/alpha.md`.
 4. **Install and update.** The nightly test build from GitHub, with its date and commit (from `data/nightly.json`), the Android version needed, and how updates work.
-5. **Known limits.** Generated from open issues with a label to agree, so it stays current (open question 3).
+5. **Known limits.** Generated at build time from open issues labelled `alpha-known` (the lead applies the label), so it stays current.
 6. **Report a bug.** What to include, the issue template link, and a reminder: no real addresses or message content in issues.
 7. **Your privacy as a tester.** Same as the app: nothing is collected.
 
@@ -118,7 +118,7 @@ Built from `docs/alpha.md` (#671, merged), so the app's docs and the site say th
 - **Filter by area** with plain links to `#area` anchors, which work without JavaScript. JavaScript may add show/hide filter buttons.
 - **Each card links to its own page, `/features/<slug>/`**, so it can be shared and works without JavaScript. Optional enhancement: a `<details>` on the card with the short text, so the page isn't needed for a quick look. A real `<details>`/`<summary>` or a link, never a clickable `<div>`.
 - **Status badge on every card and page:** Works, Alpha (works but rough), Coming. Each links to its issue or milestone. A colour plus a word, never colour alone.
-- **"New in the latest nightly" badge** for a feature whose changelog fragment is in the latest nightly (open question 4 is how to match fragments to features).
+- **"New in the latest nightly" badges** are out of alpha scope. When they come (after #689), they go on the **area**, not on single features.
 
 ### Feature page (new: /features/<slug>/)
 
@@ -141,7 +141,7 @@ Built from `docs/alpha.md` (#671, merged), so the app's docs and the site say th
 ```
 
 - Diagrams are inline SVG drawn in the site's tokens, so they follow light and dark with no image files. Only where they help: undo send, unified inbox, snooze, rules, conversation swipes, start view.
-- Short looping clips, if used later, are `<video muted loop playsinline>` with a poster image. They don't autoplay under `prefers-reduced-motion`, and the screenshots stay as the fallback. Not in the first build: they're heavy and need a capture pipeline.
+- Short looping clips are left out of the first build. If used later, they are `<video muted loop playsinline>` with a poster image, don't autoplay under `prefers-reduced-motion`, and keep the screenshots as the fallback.
 - Every fact on a feature page links to its source. Each page names the issue or PR it's based on, so review can check it against the code.
 
 ### Privacy (rework of /privacy/)
@@ -158,7 +158,7 @@ Keep the generated policy as it is. Above it, add a short **"What Mailcrane neve
 | Falls back to an unencrypted connection | AGENTS.md §4.5 |
 | Needs Google Play Services | AGENTS.md §4.7; UnifiedPush support |
 
-Review: please check each line against the code before it's built. A claim that isn't true in the code today is dropped or marked "planned".
+Review checks each line against the **merged code** (for example #617's Safe Browsing change, ADR 0006), not decision text alone. A claim that isn't true in the code today is dropped or marked "planned".
 
 ### Download (small change)
 
@@ -197,7 +197,7 @@ Features · Alpha · Privacy · Docs, then a "More" menu (What's coming, How it'
 
 ## Screenshots
 
-1. **Until #619 merges:** keep `static/screens/` as it is. No new screenshots from phones or emulators with real data, ever.
+1. **From the start,** Home and Features read `data/screens.json`. A screen with no image yet shows a **"Screenshot coming"** placeholder, never a broken image, and one follow-up issue tracks the missing screenshots. Until #619 merges, `static/screens/` stays as it is. No screenshots from phones or emulators with real data, ever.
 2. **After #619:** a small script, `website/scripts/export_screens.py`, copies the chosen Roborazzi goldens from the `main` checkout into `website/static/screens/` and writes `data/screens.json` (file, theme, caption, alt text). The website workflow runs it at build time, as it already does for the privacy page. Captions and alt text live in one hand-written file, so every image has real alt text.
 3. Each feature page lists the goldens it needs. A missing golden falls back to "Screenshot coming", never a broken image.
 
@@ -211,13 +211,19 @@ Small PRs, each with review's light pass. Pages that depend on another PR wait f
 4. **Features** grid, area filters and status badges; feature pages for the six areas that work today.
 5. **How it's built.**
 6. **Screenshot export script**, after #619 merges; then light/dark pairs on feature pages.
-7. **"New in the latest nightly"** badges and roadmap progress bars.
-8. **/admin** redesign (#689), on its own plan.
+7. **/admin** redesign (#689), on its own plan, in #689's lane.
+8. **Roadmap progress bars**, then **"New in the latest nightly"** badges on areas (after #689; out of alpha scope).
 
-## Open questions for the lead
+## Decisions
 
-1. **Headline and pillar wording.** The drafts above avoid superlatives. Does the maintainer want to choose the words?
-2. **"Join the alpha" for Gmail:** where do testers send their address privately? An email address on the site would be personal data, so I'd suggest a GitHub Discussions DM or a form the maintainer controls. That's the maintainer's call.
-3. **Known limits:** generate them from a label (say `alpha-known`) on open issues, or keep a hand-written list in `docs/alpha.md`?
-4. **Nightly badges:** changelog fragments are per PR, not per feature. Should a fragment name its feature slug (a front-matter line), or should the badge go on the area instead?
-5. **Clips:** leave short videos out of the first build (my suggestion), or plan a capture pipeline now?
+The lead's answers to the open questions (2026-11-28), with the coach's scope check:
+
+1. **Wording:** docs drafts the headline and pillars with no superlatives; the lead picks; the maintainer may override at any time. Not a blocker. Options for the headline:
+   - "Email for Android that keeps your mail between you and your provider."
+   - "An open-source email app for Android. No trackers, no account with us."
+   - "Your email on Android, private by default and built in the open."
+2. **Gmail join path:** **alpha@mailcrane.app**, an alias that forwards to the maintainer. It's live, and no personal address is published.
+3. **Known limits:** generated from an `alpha-known` label on open issues.
+4. **Nightly badges:** out of alpha scope; when they come, on the area.
+5. **Clips:** left out of the first build.
+6. **Scope (coach):** Home and Features read `data/screens.json` from the start, with the "Screenshot coming" fallback; step 6 only adds the export script after #619. None of the build PRs touch `docs/fleet.md`.
