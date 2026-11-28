@@ -251,8 +251,10 @@ impl SyncEngine {
         *self.dns.lock().unwrap_or_else(|p| p.into_inner()) = dns;
     }
 
-    /// Fetches headers for the newest messages of the folder (200 at first,
-    /// in batches of 50, newest first). Returns how many were stored. Queued
+    /// Brings the folder up to date with the server, as a pull-to-refresh
+    /// does (#612): stores new messages (200 at first, in batches of 50,
+    /// newest first), deletes those moved or deleted elsewhere, and applies
+    /// flags changed elsewhere. Returns how many new messages were stored. Queued
     /// message actions of the account due by now are replayed first, so the
     /// server's flags already include them. After a successful sync of an
     /// inbox, its recent bodies are downloaded in the background when the
@@ -1077,6 +1079,8 @@ mod pool_tests;
 mod prefetch_tests;
 #[cfg(test)]
 mod push_tests;
+#[cfg(test)]
+mod refresh_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
