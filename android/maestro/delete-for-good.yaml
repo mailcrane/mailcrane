@@ -1,5 +1,7 @@
-# QA's "delete for good in Trash" check (#607): a message deleted from the
-# Inbox lands in Trash; deleting it there asks first, then removes it for good.
+# QA's "delete for good" check (#607): deleting where there's no Trash to move
+# to asks first, and only then removes the messages for good. The local
+# Fixtures account has no Trash folder, so its Inbox is such a place (the same
+# dialog as in an account's Trash).
 appId: app.mailcrane.debug
 tags: [fixtures]
 ---
@@ -8,21 +10,17 @@ tags: [fixtures]
     element: ".*Lunch on Friday.*"
     direction: DOWN
     timeout: 60000
-# Select the conversation and delete it: it moves to Trash.
+# Select the two-message conversation and delete it: the app asks first.
 - longPressOn: ".*Lunch on Friday.*"
 - tapOn: "Delete"
-- assertNotVisible: ".*Lunch on Friday.*"
-# Open Trash from the folder list.
-- tapOn: "Open folders"
-- tapOn: "Trash"
-- scrollUntilVisible:
-    element: ".*Lunch on Friday.*"
-    direction: DOWN
-    timeout: 30000
-# Deleting there is for good, so the app asks first.
-- longPressOn: ".*Lunch on Friday.*"
-- tapOn: "Delete"
-- assertVisible: "Delete for good"
+- assertVisible: ".*for good.*"
 - takeScreenshot: delete-for-good-confirm
+# Cancel keeps it.
+- tapOn: "Cancel"
+- assertVisible: ".*Lunch on Friday.*"
+# Confirming deletes it for good.
+- tapOn: "Delete"
 - tapOn: "Delete for good"
-- assertNotVisible: ".*Lunch on Friday.*"
+- extendedWaitUntil:
+    notVisible: ".*Lunch on Friday.*"
+    timeout: 10000
