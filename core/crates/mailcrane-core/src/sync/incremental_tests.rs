@@ -647,3 +647,68 @@ async fn a_refresh_resets_a_renumbered_folder() {
         assert_eq!(row.details.uidvalidity, Some(2), "{quirk:?}");
     }
 }
+
+/// #612: a refresh costs no more commands than `sync_changes` alone, for a
+/// small folder that is all stored as for a large one, with each strategy.
+/// (After a deletion shrinks a large folder's stored window, the next
+/// refresh fills it back to `initial_count`, as every refresh did before.)
+#[tokio::test]
+async fn a_refresh_sends_no_more_commands_than_sync_changes() {
+    for count in [10, 300] {
+        for (quirk, _) in STRATEGIES {
+            let imap = fake(count, quirk, &[]).await;
+            let (store, account, folder) = setup();
+            let events = Events::default();
+            let mut session = connect(&imap).await;
+            synced(&store, &mut session, &events, account, folder).await;
+            if count > 10 {
+                // A large folder: only the newest window is stored.
+                assert!(store.list_uids(folder).expect("uids").len() < count);
+            }
+
+            imap.mailbox().add_flag(INBOX, 2, "\\Seen").await;
+            let before = imap.received_commands().await.len();
+            sync_changes(&store, &mut session, &events, account, folder).await;
+            let by_sync_changes = imap.received_commands().await.len() - before;
+
+            imap.mailbox().add_flag(INBOX, 3, "\\Seen").await;
+            let before = imap.received_commands().await.len();
+            refresh(&store, &mut session, &events, account, folder).await;
+            let by_refresh = imap.received_commands().await.len() - before;
+            assert!(
+                by_refresh <= by_sync_changes,
+                "{by_refresh} > {by_sync_changes}: {count} {quirk:?}"
+            );
+        }
+    }
+}
+
+/// #612: a first sync cut short by a dropped connection is completed by the
+/// next refresh, with each strategy, as before.
+#[tokio::test]
+async fn a_refresh_completes_a_first_sync_that_was_cut_short() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(500, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        let small = SyncConfig {
+            initial_count: 50,
+            ..SyncConfig::default()
+        };
+        // Stands in for the cut: only the newest 50 got stored.
+        FolderSyncer::new(&store, &mut session, &events, account, small)
+            .sync_folder(folder)
+            .await
+            .expect("first 50");
+        assert_eq!(store.list_uids(folder).expect("uids").len(), 50);
+
+        let new = refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(new, SyncConfig::default().initial_count - 50, "{quirk:?}");
+        assert_eq!(
+            store.list_uids(folder).expect("uids").len(),
+            SyncConfig::default().initial_count,
+            "{quirk:?}"
+        );
+    }
+}

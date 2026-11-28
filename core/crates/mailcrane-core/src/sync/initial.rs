@@ -6,6 +6,7 @@
 //! again fetches only what is missing.
 
 use super::convert::header_row;
+use super::incremental::Strategy;
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
 use mailcrane_imap::{ImapError, SelectInfo, Session};
 use mailcrane_mime::Disposition;
@@ -319,8 +320,30 @@ impl<'a> FolderSyncer<'a> {
     /// and the list stayed wrong until the app restarted. A folder with
     /// nothing stored, or renumbered, still gets a first sync there; a
     /// `\Noselect` folder still does nothing.
+    ///
+    /// A first sync cut short (the connection dropped after some batches)
+    /// leaves fewer than [`SyncConfig::initial_count`] stored, and the
+    /// incremental strategies only look above and within what is stored, so
+    /// the refresh then also fills in the newest `initial_count`, as before
+    /// #612. It does that only when the server's `EXISTS` says there are
+    /// messages missing, so a small folder that is all stored costs no extra
+    /// command.
     async fn sync_folder_inner(&mut self, folder: FolderId) -> Result<usize, SyncError> {
-        Ok(self.sync_changes_inner(folder).await?.new)
+        let report = self.sync_changes_inner(folder).await?;
+        if matches!(report.strategy, Strategy::NotSelectable | Strategy::Initial) {
+            // Nothing to do, or the first sync just filled the newest.
+            return Ok(report.new);
+        }
+        let Some(info) = self.session.selected_info() else {
+            return Ok(report.new);
+        };
+        let stored = self.store.list_uids(folder)?.len();
+        let exists = usize::try_from(info.exists).unwrap_or(usize::MAX);
+        if stored >= self.config.initial_count || stored >= exists {
+            return Ok(report.new);
+        }
+        let filled = self.fill_newest(folder, &info).await?;
+        Ok(report.new.saturating_add(filled))
     }
 
     /// With the folder selected: fetches the newest `initial_count`
