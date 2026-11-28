@@ -22,7 +22,13 @@ file can only differ through a merge resolved by hand or a stale branch, which m
 Read-only: it fetches the PR head into a private ref, and never checks out, merges or pushes. SHAs go to
 git as arguments, never through a shell string.
 
-Exit codes: 0 UNEDITED (and no REVERTS), 1 EDITED or REVERTS, 2 an error.
+Exit codes: 0 UNEDITED (and no REVERTS), 1 EDITED or REVERTS, 2 an error. -Json prints one object
+(verdict, reverts, head, reviewed, main, why, diffstat, clearable) instead of the text report.
+
+Carrying a clearance forward (the lead's ruling on #717): only review does it, and only for a head this
+script reports as clearable (UNEDITED, no REVERTS), with `clear.ps1 -Pr <n> -Sha <head> -Note "unedited
+merge of main onto <reviewed>"`. No workflow writes the status from this script, and an EDITED head gets a
+fresh review.
 
 .EXAMPLE
 scripts/fleet/merge-check.ps1 -Pr 693 -ReviewedHead 9835575
@@ -35,7 +41,9 @@ param(
     [string] $Repo = 'mailcrane/mailcrane',
     # For the tests: the head to check (skips gh and the fetch), and the repository to run git in.
     [string] $Head,
-    [string] $RepoDir
+    [string] $RepoDir,
+    # One JSON object on stdout instead of the text report, for review's routine (#717).
+    [switch] $Json
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from git into a terminating error.
@@ -144,6 +152,15 @@ $stat = @(Get-Lines (Invoke-Git @('diff', '--stat', "$baseSha...$headSha")))
 $net = @(Get-Lines (Invoke-Git @('diff', '--name-only', $baseSha, $headSha)))
 $own = @(Get-Lines (Invoke-Git @('log', '--no-merges', '--format=', '--name-only', $headSha, "^$mainSha")) | Sort-Object -Unique)
 $reverts = @($net | Where-Object { $_ -and ($own -notcontains $_) })
+
+$ok = ($verdict -eq 'UNEDITED' -and $reverts.Count -eq 0)
+if ($Json) {
+    [pscustomobject]@{
+        verdict = $verdict; reverts = @($reverts); head = $headSha; reviewed = $reviewed; main = $mainSha
+        why = @($why); diffstat = @($stat); clearable = $ok
+    } | ConvertTo-Json -Depth 4 -Compress
+    if ($ok) { exit 0 } else { exit 1 }
+}
 
 Write-Output "merge-check: head $(& $short $headSha), reviewed $(& $short $reviewed), $Main $(& $short $mainSha)"
 Write-Output "rule 23: $verdict"

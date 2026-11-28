@@ -110,13 +110,21 @@ try {
     $r = Run $stale $reviewed
     Check ($r.Code -eq 1 -and $r.Out -match 'REVERTS: .*shared\.txt') 'a merge that undoes a main change is flagged REVERTS'
 
-    # 9. Bad input.
+    # 9. -Json for review's routine: clearable only for UNEDITED without REVERTS.
+    $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $twice -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
+    Check ($j.verdict -eq 'UNEDITED' -and $j.clearable -eq $true -and $j.head -eq $twice) '-Json: an unedited chain is clearable'
+    $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $edited -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
+    Check ($j.verdict -eq 'EDITED' -and $j.clearable -eq $false) '-Json: an edited merge is not clearable'
+    $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $stale -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
+    Check ($j.clearable -eq $false -and @($j.reverts) -contains 'shared.txt') '-Json: REVERTS is not clearable'
+
+    # 10. Bad input.
     $r = Run $clean 'xyz'
     Check ($r.Code -eq 2) 'a reviewed SHA that is not hex is an error (exit 2)'
     $r = Run $clean 'deadbee'
     Check ($r.Code -eq 2) 'an unknown reviewed commit is an error (exit 2)'
 
-    # 10. Read-only: the repository's current branch and HEAD don't move.
+    # 11. Read-only: the repository's current branch and HEAD don't move.
     $before = "$(G rev-parse HEAD) $(G branch --show-current)"
     Run $twice $reviewed | Out-Null
     Check ("$(G rev-parse HEAD) $(G branch --show-current)" -eq $before) 'merge-check moves nothing'
