@@ -26,7 +26,8 @@ pub use outbox::{
     NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
 };
 pub use pending_ops::{
-    CancelReport, DroppedOp, NewOp, OpId, OpKind, OpMessage, PendingOp, QueuedOps,
+    CancelReport, DroppedOp, HalfDoneMessage, HalfDoneOp, NewOp, OpId, OpKind, OpMessage,
+    PendingOp, QueuedOps,
 };
 pub use push::PushSubscriptionRow;
 pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId};

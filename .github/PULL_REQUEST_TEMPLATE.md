@@ -14,6 +14,22 @@ Closes #
 - [ ] Tested against a real provider: <!-- provider name only, never account details -->
 - [ ] UI change: screenshots attached (light, dark, large text)
 
+## QA recipe
+
+<!-- Only for a change under android/; delete this section otherwise. QA follows it step by step (#633), so
+     make it exact: no guessing how to reach the state under test.
+     - Setup: the build (CI's APK), the account or fixture (Load test mail, or dev-mail test@example.org),
+       and every step to reach the state under test (for example how to keep a message waking: cut IMAP
+       with `adb reverse --remove tcp:1993`, then set its snooze row to to_wake, step 1).
+     - One row per case: the steps, then the expected result. Take the cases from the tests you wrote.
+     - If no device check is needed (no Compose, layout or resource change), say why, for qa-light. -->
+
+**Setup:**
+
+| # | Steps | Expected |
+|---|---|---|
+| 1 |  |  |
+
 ## AI use
 
 - [ ] AI-assisted. Tool and model: <!-- e.g. Claude Code (Claude Opus 5.5) -->
