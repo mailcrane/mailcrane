@@ -220,13 +220,35 @@ $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Releas
 Check ($LASTEXITCODE -eq 1 -and $out -match 'looks healthy' -and -not $holder.HasExited) '-Release leaves a healthy holder alone'
 $env:DEV_SYNC_SEAT = 'test-seat'
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
-'{"pid":999999,"pidStart":1,"parentPid":999998,"parentStart":1,"seat":"gone-seat","command":"cargo test","since":"2026-01-01T00:00:00Z"}' |
+'{"pid":999999,"pidStart":1,"parentPid":999998,"parentStart":1,"seat":"gone-seat","command":"cargo test","sinceTicks":638712000000000000}' |
     Set-Content -Encoding utf8 $env:MAILCRANE_HEAVY_LOCK_FILE
 $env:DEV_SYNC_SEAT = 'mailbot.lead'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Release) -join "`n"
 $releaseCode = $LASTEXITCODE
 Remove-Item Env:\DEV_SYNC_SEAT
 Check ($releaseCode -eq 0 -and $out -match 'its process is gone' -and -not (Test-Path $env:MAILCRANE_HEAVY_LOCK_FILE)) '-Release clears a holder whose process is gone'
+
+# 11. Killing the run process itself stops the build it started (review of #686): on Windows a child
+#     outlives its parent, and the next run must not start beside it.
+$holder = Start-Holder
+$runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid)
+Start-Sleep -Seconds 2
+$build = Get-CimInstance Win32_Process -Filter "ParentProcessId = $runPid" | Where-Object { $_.CommandLine -match 'Start-Sleep' } | Select-Object -First 1
+Stop-Process -Id $runPid -Force
+$until = (Get-Date).AddSeconds(15)
+while ($build -and (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+Check ($build -and -not (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue)) 'killing the run stops the build it started'
+Check (Test-MutexFree) "a killed run's mutex is free at once"
+
+# 12. Run from inside a long-lived shell (as the PowerShell tool does), the work still runs in a child
+#     process, so the recorded holder is never the shell itself.
+$env:DEV_SYNC_SEAT = 'test-seat'
+$shellPid = $PID
+& $heavy powershell.exe -NoProfile -Command "Get-Content -Raw '$($env:MAILCRANE_HEAVY_LOCK_FILE)' | Set-Content '$($env:MAILCRANE_HEAVY_LOCK_FILE).seen'"
+Remove-Item Env:\DEV_SYNC_SEAT
+$seen = Get-Content -Raw "$($env:MAILCRANE_HEAVY_LOCK_FILE).seen" | ConvertFrom-Json
+Check ([int]$seen.pid -ne $shellPid -and [int]$seen.parentPid -eq $shellPid) "called in-process, the run is a child of the shell (run $($seen.pid), shell $shellPid)"
+Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).seen" -ErrorAction SilentlyContinue
 
 Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS -ErrorAction SilentlyContinue
 
