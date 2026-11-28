@@ -1,0 +1,133 @@
+<#
+.SYNOPSIS
+Closes a GitHub issue only when the record says it's done (#716): a merged PR that references it, or
+an explicit reason given here. The fleet closes issues only through this script; close-guard.ps1
+refuses `gh issue close` and its API forms in seat sessions.
+
+.DESCRIPTION
+It re-reads the issue and its pull requests from GitHub in the same call, never from memory or prose
+("fixed in #686" is not a merge). It closes the issue when one of these holds:
+
+  (default)                 a PR with mergedAt set, into any base (main, website or a stacked parent),
+                            that references the issue: GitHub links it as closing the issue, or its
+                            body says "Closes #n", "Fixes #n" or "Resolves #n". Closing as completed.
+  -Duplicate <m>            issue #m exists. Closing as duplicate.
+  -NotPlanned -Reason "…"   Closing as not planned.
+  -Done -Evidence "…"       for a task with no code change (a measurement, a setting). Closing as completed.
+
+It posts the evidence as the closing comment (the merged PR, the duplicate, the reason), signed with the
+seat name from DEV_SYNC_SEAT, then sets the issue's state and state_reason.
+
+Exit codes: 0 closed (or already closed), 2 refused (the reason is printed), 1 an error.
+
+The `gh` it runs can be swapped for a fake through $env:CLOSE_ISSUE_GH (a script path), which is how
+close-issue.test.ps1 checks each case.
+
+.EXAMPLE
+scripts/fleet/close-issue.ps1 649
+scripts/fleet/close-issue.ps1 623 -Done -Evidence "Warm CI measured at 7m09-7m42, under the 8 min target"
+scripts/fleet/close-issue.ps1 698 -Duplicate 649
+#>
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Mandatory, Position = 0)] [int] $Issue,
+    [int] $Duplicate,
+    [switch] $NotPlanned,
+    [string] $Reason,
+    [switch] $Done,
+    [string] $Evidence,
+    [string] $Repo = 'mailcrane/mailcrane',
+    # Check everything and print what it would do, without commenting or closing.
+    [switch] $DryRun
+)
+
+# Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a terminating error.
+# Exit codes are checked instead.
+
+$gh = if ($env:CLOSE_ISSUE_GH) { $env:CLOSE_ISSUE_GH } else { 'gh' }
+$seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'fleet' }
+
+function Exit-Refused([string] $Why) {
+    Write-Output "close-issue: #$Issue refused: $Why"
+    exit 2
+}
+
+function Exit-Error([string] $Why) {
+    Write-Output "close-issue: error: $Why"
+    exit 1
+}
+
+# gh, with its output as text; $null when it failed.
+function Invoke-Gh([string[]] $Arguments) {
+    $out = & $gh @Arguments 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($out -join "`n")
+}
+
+$modes = @(@(($Duplicate -gt 0), $NotPlanned.IsPresent, $Done.IsPresent) | Where-Object { $_ }).Count
+if ($modes -gt 1) { Exit-Refused 'give at most one of -Duplicate, -NotPlanned and -Done' }
+if ($NotPlanned -and -not $Reason.Trim()) { Exit-Refused '-NotPlanned needs -Reason "why"' }
+if ($Done -and -not $Evidence.Trim()) { Exit-Refused '-Done needs -Evidence "what shows it is done"' }
+if ($Duplicate -eq $Issue) { Exit-Refused 'an issue cannot duplicate itself' }
+
+$owner, $name = $Repo -split '/', 2
+$issueJson = Invoke-Gh @('issue', 'view', "$Issue", '--repo', $Repo, '--json', 'state,title')
+if (-not $issueJson) { Exit-Error "issue #$Issue couldn't be read" }
+$found = $issueJson | ConvertFrom-Json
+if ($found.state -ne 'OPEN') {
+    Write-Output "close-issue: #$Issue is already closed; nothing to do."
+    exit 0
+}
+
+$stateReason = 'completed'
+if ($Duplicate -gt 0) {
+    $dupJson = Invoke-Gh @('issue', 'view', "$Duplicate", '--repo', $Repo, '--json', 'number')
+    if (-not $dupJson) { Exit-Refused "issue #$Duplicate doesn't exist, so #$Issue can't be its duplicate" }
+    $stateReason = 'duplicate'
+    $comment = "Closing as a duplicate of #$Duplicate."
+} elseif ($NotPlanned) {
+    $stateReason = 'not_planned'
+    $comment = "Closing as not planned: $($Reason.Trim())"
+} elseif ($Done) {
+    $comment = "Closing as done: $($Evidence.Trim())"
+} else {
+    # PRs GitHub links as closing this issue (any state), plus merged PRs whose body names it with a
+    # closing keyword: GitHub links those only for the default branch, so a PR into website or a
+    # stacked parent would otherwise be missed (#703).
+    $query = 'query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){issue(number:$n){closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{number mergedAt baseRefName}}}}}'
+    $linkedJson = Invoke-Gh @('api', 'graphql', '-f', "query=$query", '-f', "owner=$owner", '-f', "name=$name", '-F', "n=$Issue")
+    if (-not $linkedJson) { Exit-Error "the PRs linked to #$Issue couldn't be read" }
+    $prs = @(($linkedJson | ConvertFrom-Json).data.repository.issue.closedByPullRequestsReferences.nodes)
+
+    $searchJson = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "$Issue in:body",
+        '--limit', '50', '--json', 'number,mergedAt,baseRefName,body')
+    if (-not $searchJson) { Exit-Error "merged PRs naming #$Issue couldn't be searched" }
+    $keyword = "(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s*:?\s+#$Issue\b"
+    foreach ($pr in @($searchJson | ConvertFrom-Json)) {
+        if ($pr.body -match $keyword) { $prs += $pr }
+    }
+
+    $merged = @($prs | Where-Object { $_ -and $_.mergedAt } | Sort-Object { [datetime]$_.mergedAt })
+    if ($merged.Count -eq 0) {
+        $open = @($prs | Where-Object { $_ -and -not $_.mergedAt } | ForEach-Object { "#$($_.number)" } | Select-Object -Unique)
+        $which = if ($open.Count -gt 0) { " ($($open -join ', ') not merged yet)" } else { '' }
+        Exit-Refused "no merged PR references it$which. Wait for the merge, or give -Duplicate, -NotPlanned -Reason or -Done -Evidence."
+    }
+    $fix = $merged[0]
+    $when = ([datetime]$fix.mergedAt).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
+    $comment = "Closing: fixed by #$($fix.number), merged into ``$($fix.baseRefName)`` at $when UTC."
+}
+
+$body = "**${seat}:** $comment"
+if ($DryRun) {
+    Write-Output "close-issue: #$Issue would close as $stateReason with the comment: $body"
+    exit 0
+}
+if ($null -eq (Invoke-Gh @('issue', 'comment', "$Issue", '--repo', $Repo, '--body', $body))) {
+    Exit-Error "the closing comment couldn't be posted, so #$Issue stays open"
+}
+if ($null -eq (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/issues/$Issue", '-f', 'state=closed', '-f', "state_reason=$stateReason"))) {
+    Exit-Error "#$Issue couldn't be closed (the comment is posted)"
+}
+Write-Output "close-issue: #$Issue closed as $stateReason. $comment"
+exit 0

@@ -86,11 +86,12 @@ $nodes = @(
     (New-Node 11 -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'merge_group_failure' })),  # evicted after clearance
     (New-Node 12 -Removed @(@{ createdAt = '2026-11-28T19:00:00Z'; reason = 'merge_conflict' })),        # evicted, then cleared again: queued
     (New-Node 13 -Base 'website'),                                    # website: squash-merged
-    (New-Node 14)                                                     # cleared, then the clearance taken back
+    (New-Node 14),                                                    # cleared, then the clearance taken back
+    (New-Node 15)                                                     # cleared at an older commit; the head moved on
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..14) { Write-Pr $n }
+foreach ($n in 1..15) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
@@ -100,6 +101,8 @@ foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13) { Write-Status (Head $n) }
 Write-Status (Head 3) -By 'an-outsider'
 Write-Status (Head 12) -At '2026-11-28T19:30:00Z'
 Write-Status (Head 14) -State 'failure'
+# #15: review's success sits on the commit before the push; the current head has no status (#743).
+Write-Status ('fffffff' + ('0' * 33))
 '{"state":"open"}' | Set-Content (Join-Path $dir "issue-mailcrane_mailcrane-99.json")
 '{"state":"closed"}' | Set-Content (Join-Path $dir "issue-mailcrane_mailcrane-98.json")
 '{"state":"closed","pull_request":{"merged_at":"2026-11-28T18:00:00Z"}}' | Set-Content (Join-Path $dir "issue-mailcrane_mailcrane-97.json")
@@ -132,6 +135,7 @@ try {
     Check (($lines -match '^pr edit 11 .*--remove-label review-cleared').Count -eq 1) 'an evicted PR loses review-cleared'
     Check (($lines -match '^pr comment 11 ').Count -eq 1) 'an evicted PR gets a note'
     Check ($out -match '#14 skipped: review-cleared, but no mailbot-review/cleared status') 'a clearance taken back (newest status failure) is not one'
+    Check ($out -match '#15 skipped: review-cleared, but no mailbot-review/cleared status clears its head 000000f' -and ($lines -notmatch '^pr merge 15 ').Count -eq $lines.Count) "an older commit's clearance never counts for a moved head (#743)"
 
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
