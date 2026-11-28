@@ -4,6 +4,10 @@ appId: app.mailcrane.debug
 tags: [fixtures]
 ---
 - runFlow: common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Lunch on Friday.*"
+    direction: DOWN
+    timeout: 60000
 # Select the conversation and delete it: it moves to Trash.
 - longPressOn: ".*Lunch on Friday.*"
 - tapOn: "Delete"
@@ -11,9 +15,10 @@ tags: [fixtures]
 # Open Trash from the folder list.
 - tapOn: "Open folders"
 - tapOn: "Trash"
-- extendedWaitUntil:
-    visible: ".*Lunch on Friday.*"
-    timeout: 10000
+- scrollUntilVisible:
+    element: ".*Lunch on Friday.*"
+    direction: DOWN
+    timeout: 30000
 # Deleting there is for good, so the app asks first.
 - longPressOn: ".*Lunch on Friday.*"
 - tapOn: "Delete"

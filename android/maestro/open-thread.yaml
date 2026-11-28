@@ -4,6 +4,10 @@ appId: app.mailcrane.debug
 tags: [fixtures]
 ---
 - runFlow: common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Release plans.*"
+    direction: DOWN
+    timeout: 60000
 - tapOn: ".*Release plans.*"
 - assertVisible: ".*Dana Example.*"
 - assertVisible: ".*Erik Example.*"

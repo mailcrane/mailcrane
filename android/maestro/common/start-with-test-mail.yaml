@@ -7,8 +7,13 @@ appId: app.mailcrane.debug
     permissions:
       # No notification prompt over the list.
       notifications: deny
-- tapOn: "Load test mail"
-# The Inbox lists the fixture conversations once they're loaded.
+# A cold start can take a while on CI's emulator.
 - extendedWaitUntil:
-    visible: ".*Release plans.*"
-    timeout: 30000
+    visible: "Load test mail"
+    timeout: 60000
+- tapOn: "Load test mail"
+# The Fixtures account's Inbox opens once the fixtures are in; it's long, so the
+# flows scroll to the rows they need.
+- extendedWaitUntil:
+    notVisible: "Load test mail"
+    timeout: 60000

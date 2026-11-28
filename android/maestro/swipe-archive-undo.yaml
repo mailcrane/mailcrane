@@ -4,6 +4,10 @@ appId: app.mailcrane.debug
 tags: [fixtures]
 ---
 - runFlow: common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Lunch on Friday.*"
+    direction: DOWN
+    timeout: 60000
 - swipe:
     from: ".*Lunch on Friday.*"
     direction: LEFT

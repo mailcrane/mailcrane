@@ -32,6 +32,11 @@ concurrency:
 env:
   # Same as ndkVersion in android/app/build.gradle.kts.
   NDK_VERSION: "30.0.16248370"
+  # Maestro's own calls home are off (the lead's decision on #650): no
+  # analytics, no update check, no prompt for its cloud analysis.
+  MAESTRO_CLI_NO_ANALYTICS: "1"
+  MAESTRO_DISABLE_UPDATE_CHECK: "true"
+  MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: "true"
   MAESTRO_VERSION: "2.12.1"
   # SHA-256 of that release's maestro.zip (its checksums_sha256.txt).
   MAESTRO_SHA256: "54dbb0716425626604973cbb374c585ca30272375d9ce15177a1152765ddd9d7"
@@ -83,7 +88,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
             adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-            maestro test android/maestro --format junit --output maestro-report.xml --debug-output maestro-debug
+            maestro test android/maestro --format junit --output "$GITHUB_WORKSPACE/maestro-report.xml" --debug-output "$GITHUB_WORKSPACE/maestro-debug" --flatten-debug-output
 
       # The report, screenshots and Maestro's logs, kept for a week, pass or fail.
       - if: always()
@@ -92,7 +97,7 @@ jobs:
           name: maestro-results
           path: |
             maestro-report.xml
-            maestro-debug
+            maestro-debug/
             *.png
           retention-days: 7
           if-no-files-found: ignore
