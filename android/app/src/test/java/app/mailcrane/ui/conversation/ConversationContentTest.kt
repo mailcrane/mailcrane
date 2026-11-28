@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
@@ -15,6 +16,7 @@ import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.ThreadRow
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -121,9 +123,12 @@ class ConversationContentTest {
         assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
     }
 
-    /** #571: an archived message stays in the conversation, so its row springs back rather than waiting. */
+    /**
+     * #572 QA, case 2: archiving hides the copy here at once, so the row stays swiped away (and the list drops
+     * it) instead of springing back and vanishing a moment later. A flag swipe still springs back.
+     */
     @Test
-    fun anArchivedMessagesRowSpringsBackAtOnce() {
+    fun anArchivedMessagesRowStaysSwipedAwayAndAFlaggedOneSpringsBack() {
         compose.setContent {
             MailcraneTheme {
                 ConversationContent(
@@ -135,12 +140,18 @@ class ConversationContentTest {
                 )
             }
         }
-        val row = compose.onNodeWithContentDescription("Bob", substring = true)
-        val start = left(row)
+        val archived = compose.onNodeWithContentDescription("Bob", substring = true)
+        val start = left(archived)
         compose.mainClock.autoAdvance = false
-        row.performTouchInput { swipeLeft() }
+        archived.performTouchInput { swipeLeft() }
         compose.mainClock.advanceTimeBy(1_000)
-        assertEquals("back in place within a second", start, left(row), 1f)
+        assertTrue("still swiped away after a second", left(archived) < start - 100f)
+
+        val flagged = compose.onNodeWithContentDescription("Ana", substring = true)
+        val flagStart = left(flagged)
+        flagged.performTouchInput { swipeRight() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals("a flag swipe springs back", flagStart, left(flagged), 1f)
     }
 
     // Where the row is, unclipped: a row swiped off the screen has a negative x.

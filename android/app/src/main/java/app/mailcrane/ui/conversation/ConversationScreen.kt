@@ -362,9 +362,7 @@ fun ConversationContent(
                     left = swipe.left,
                     a11yLabel = { swipeA11yLabel(it, message) },
                     onSwipe = { swipe.onSwipe(message, it) },
-                    // Only Delete takes a message out of the conversation (Trash isn't shown). Archived or
-                    // moved, it stays in the conversation, so the row springs back at once (#571).
-                    removesRow = { it == SwipeAction.DELETE },
+                    removesRow = ::conversationSwipeRemovesRow,
                 ) {
                     MessageRow(
                         message = message,
@@ -384,3 +382,12 @@ fun ConversationContent(
         }
     }
 }
+
+/**
+ * Whether swiping [action] takes a message out of the conversation, so its row stays swiped away until the
+ * list drops it (or comes back after [app.mailcrane.ui.messagelist.SWIPE_REMOVE_TIMEOUT_MS] if it didn't).
+ * Delete and Archive do: the copy that was here is hidden at once, and an archived copy shows up again only
+ * once its folder syncs, not before (#572 QA, case 2). A row that sprang back would vanish a moment later.
+ */
+internal fun conversationSwipeRemovesRow(action: SwipeAction): Boolean =
+    action == SwipeAction.DELETE || action == SwipeAction.ARCHIVE
