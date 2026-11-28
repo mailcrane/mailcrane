@@ -221,11 +221,15 @@ impl<'a> FolderSyncer<'a> {
         }
     }
 
-    /// Syncs a folder: records `UIDVALIDITY` and `UIDNEXT`, then fetches
-    /// headers for the newest `initial_count` messages that are not stored
-    /// yet, newest batch first. If `UIDVALIDITY` changed, the folder's
-    /// cached messages are deleted first (RFC 9051 §2.3.1.1). Returns how
-    /// many messages were stored. On failure a `SyncError` event is sent.
+    /// Syncs a folder, as a pull-to-refresh does: brings it up to date with
+    /// the server (new messages stored, messages moved or deleted elsewhere
+    /// deleted, flags changed elsewhere applied, through
+    /// [`Self::sync_changes`]), then fetches headers for any of the newest
+    /// `initial_count` messages still missing, newest batch first. The first
+    /// sync of a folder records `UIDVALIDITY` and `UIDNEXT`; if
+    /// `UIDVALIDITY` changed, the folder's cached messages are deleted first
+    /// (RFC 9051 §2.3.1.1). Returns how many new messages were stored. On
+    /// failure a `SyncError` event is sent.
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let result = self.sync_folder_inner(folder).await;
         self.report(result)
@@ -321,13 +325,12 @@ impl<'a> FolderSyncer<'a> {
     /// nothing stored, or renumbered, still gets a first sync there; a
     /// `\Noselect` folder still does nothing.
     ///
-    /// A first sync cut short (the connection dropped after some batches)
-    /// leaves fewer than [`SyncConfig::initial_count`] stored, and the
-    /// incremental strategies only look above and within what is stored, so
-    /// the refresh then also fills in the newest `initial_count`, as before
-    /// #612. It does that only when the server's `EXISTS` says there are
-    /// messages missing, so a small folder that is all stored costs no extra
-    /// command.
+    /// The incremental strategies only look above and within what is
+    /// stored, so the refresh then also fills in any of the newest
+    /// [`SyncConfig::initial_count`] that are missing, with one windowed
+    /// `UID SEARCH` (#282), as every refresh did before #612: a first sync
+    /// cut short, a window shrunk by deletions, or a message whose headers
+    /// couldn't be read last time.
     async fn sync_folder_inner(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let report = self.sync_changes_inner(folder).await?;
         if matches!(report.strategy, Strategy::NotSelectable | Strategy::Initial) {
@@ -337,11 +340,6 @@ impl<'a> FolderSyncer<'a> {
         let Some(info) = self.session.selected_info() else {
             return Ok(report.new);
         };
-        let stored = self.store.list_uids(folder)?.len();
-        let exists = usize::try_from(info.exists).unwrap_or(usize::MAX);
-        if stored >= self.config.initial_count || stored >= exists {
-            return Ok(report.new);
-        }
         let filled = self.fill_newest(folder, &info).await?;
         Ok(report.new.saturating_add(filled))
     }

@@ -22,6 +22,22 @@ fn a_refresh_drops_a_message_moved_away_elsewhere() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (engine, path, inbox) = imap_engine(&dir, &imap);
         assert_eq!(engine.sync_folder(inbox.0), Ok(5), "{quirk:?}");
+        // A second refresh stores the folder's HIGHESTMODSEQ where the server
+        // has one, so the next refresh runs QRESYNC or CONDSTORE, not the
+        // compare a first sync leaves behind.
+        assert_eq!(engine.sync_folder(inbox.0), Ok(0), "{quirk:?}");
+        let modseq = Store::open(&path)
+            .expect("store")
+            .get_folder(inbox)
+            .expect("read")
+            .expect("folder")
+            .details
+            .highestmodseq;
+        assert_eq!(
+            modseq.is_some(),
+            quirk != Some(Quirk::NoCondstore),
+            "{quirk:?}"
+        );
 
         // Another device moves message 3 to Archive: the Inbox on the server
         // no longer has it (the QA scenario in #612).

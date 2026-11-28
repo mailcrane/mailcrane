@@ -23,7 +23,7 @@
 use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
-use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo};
+use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
 use mailcrane_store::RemoteFlags;
 use std::collections::HashSet;
 
@@ -281,10 +281,8 @@ impl FolderSyncer<'_> {
         cached: &Cached,
         info: &SelectInfo,
     ) -> Result<SyncReport, SyncError> {
-        let fetched = self
-            .session
-            .uid_fetch_flags(cached.low, cached.high, None)
-            .await?;
+        let stored = self.store.list_uids(folder)?;
+        let fetched = self.fetch_flags_windowed(&stored).await?;
         log_skipped(&fetched);
         // A response without a UID could be any message: delete nothing
         // rather than delete one that still exists.
@@ -296,8 +294,7 @@ impl FolderSyncer<'_> {
                 .map(|u| u.uid)
                 .chain(fetched.skipped.iter().flatten().copied())
                 .collect();
-            self.store
-                .list_uids(folder)?
+            stored
                 .into_iter()
                 .filter(|uid| !present.contains(uid))
                 .collect()
@@ -321,6 +318,27 @@ impl FolderSyncer<'_> {
             new,
             changed,
         })
+    }
+
+    /// The flags of every stored message, read [`SEARCH_WINDOW`] stored UIDs
+    /// per `UID FETCH`, so a big folder never needs one over-long answer
+    /// inside a single command timeout (as #282 did for `UID SEARCH`; #612
+    /// review). Each command covers the UID range from one stored UID to
+    /// another, so every stored UID is asked about exactly once.
+    async fn fetch_flags_windowed(&mut self, stored: &[u32]) -> Result<FetchedFlags, SyncError> {
+        let mut sorted = stored.to_vec();
+        sorted.sort_unstable();
+        let mut fetched = FetchedFlags::default();
+        let window = usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX);
+        for chunk in sorted.chunks(window) {
+            let (Some(&low), Some(&high)) = (chunk.first(), chunk.last()) else {
+                continue;
+            };
+            let part = self.session.uid_fetch_flags(low, high, None).await?;
+            fetched.updates.extend(part.updates);
+            fetched.skipped.extend(part.skipped);
+        }
+        Ok(fetched)
     }
 
     /// Writes deletions and flag changes in one store transaction.

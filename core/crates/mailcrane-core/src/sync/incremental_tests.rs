@@ -648,27 +648,24 @@ async fn a_refresh_resets_a_renumbered_folder() {
     }
 }
 
-/// #612: a refresh costs no more commands than `sync_changes` alone, for a
-/// small folder that is all stored as for a large one, with each strategy.
-/// (After a deletion shrinks a large folder's stored window, the next
-/// refresh fills it back to `initial_count`, as every refresh did before.)
+/// #612: a refresh costs at most one command more than `sync_changes`
+/// alone (the windowed `UID SEARCH` that fills the newest window, as every
+/// refresh sent before), for a small folder and a large one, with each
+/// strategy.
 #[tokio::test]
-async fn a_refresh_sends_no_more_commands_than_sync_changes() {
+async fn a_refresh_sends_at_most_one_command_more_than_sync_changes() {
     for count in [10, 300] {
-        for (quirk, _) in STRATEGIES {
+        for (quirk, strategy) in STRATEGIES {
             let imap = fake(count, quirk, &[]).await;
             let (store, account, folder) = setup();
             let events = Events::default();
             let mut session = connect(&imap).await;
             synced(&store, &mut session, &events, account, folder).await;
-            if count > 10 {
-                // A large folder: only the newest window is stored.
-                assert!(store.list_uids(folder).expect("uids").len() < count);
-            }
 
             imap.mailbox().add_flag(INBOX, 2, "\\Seen").await;
             let before = imap.received_commands().await.len();
-            sync_changes(&store, &mut session, &events, account, folder).await;
+            let report = sync_changes(&store, &mut session, &events, account, folder).await;
+            assert_eq!(report.strategy, strategy, "{count} {quirk:?}");
             let by_sync_changes = imap.received_commands().await.len() - before;
 
             imap.mailbox().add_flag(INBOX, 3, "\\Seen").await;
@@ -676,39 +673,105 @@ async fn a_refresh_sends_no_more_commands_than_sync_changes() {
             refresh(&store, &mut session, &events, account, folder).await;
             let by_refresh = imap.received_commands().await.len() - before;
             assert!(
-                by_refresh <= by_sync_changes,
-                "{by_refresh} > {by_sync_changes}: {count} {quirk:?}"
+                by_refresh <= by_sync_changes + 1,
+                "{by_refresh} > {by_sync_changes} + 1: {count} {quirk:?}"
             );
         }
     }
 }
 
-/// #612: a first sync cut short by a dropped connection is completed by the
-/// next refresh, with each strategy, as before.
+/// #612 review: deletions elsewhere shrink a large folder's stored window,
+/// and the refresh fills it back to `initial_count`, with each strategy
+/// (QRESYNC included: it needs the selection that `select_qresync` now
+/// records).
 #[tokio::test]
-async fn a_refresh_completes_a_first_sync_that_was_cut_short() {
-    for (quirk, _) in STRATEGIES {
-        let imap = fake(500, quirk, &[]).await;
+async fn a_refresh_fills_the_newest_window_back_after_deletions() {
+    for (quirk, strategy) in STRATEGIES {
+        let imap = fake(300, quirk, &[]).await;
         let (store, account, folder) = setup();
         let events = Events::default();
         let mut session = connect(&imap).await;
-        let small = SyncConfig {
-            initial_count: 50,
-            ..SyncConfig::default()
-        };
-        // Stands in for the cut: only the newest 50 got stored.
-        FolderSyncer::new(&store, &mut session, &events, account, small)
-            .sync_folder(folder)
-            .await
-            .expect("first 50");
-        assert_eq!(store.list_uids(folder).expect("uids").len(), 50);
+        synced(&store, &mut session, &events, account, folder).await;
+        let window = SyncConfig::default().initial_count;
+        assert_eq!(store.list_uids(folder).expect("uids").len(), window);
+        // The modseq is stored, so the strategy under test really runs.
+        imap.mailbox().add_flag(INBOX, 290, "\\Seen").await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, strategy, "{quirk:?}");
+
+        imap.mailbox().expunge(INBOX, 299).await;
+        imap.mailbox().expunge(INBOX, 298).await;
+        let new = refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(new, 2, "two older ones fill the window, {quirk:?}");
+        let uids = store.list_uids(folder).expect("uids");
+        assert_eq!(uids.len(), window, "{quirk:?}");
+        assert!(uids.contains(&99) && uids.contains(&100), "{quirk:?}");
+    }
+}
+
+/// #612 review: a message missing below the highest stored UID (its
+/// headers couldn't be read last time) is fetched by the next refresh, even
+/// when the folder already holds `initial_count` or more.
+#[tokio::test]
+async fn a_refresh_fills_a_hole_below_the_newest_stored_message() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(300, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        for n in 301..=303 {
+            imap.mailbox().deliver(INBOX, raw(n)).await;
+        }
+        refresh(&store, &mut session, &events, account, folder).await;
+        // Stands in for a message skipped for unreadable headers.
+        store
+            .apply_remote_changes(folder, &[250], &[])
+            .expect("remove one");
+        assert!(
+            store.list_uids(folder).expect("uids").len() >= SyncConfig::default().initial_count
+        );
 
         let new = refresh(&store, &mut session, &events, account, folder).await;
-        assert_eq!(new, SyncConfig::default().initial_count - 50, "{quirk:?}");
-        assert_eq!(
-            store.list_uids(folder).expect("uids").len(),
-            SyncConfig::default().initial_count,
+        assert_eq!(new, 1, "{quirk:?}");
+        assert!(
+            store.list_uids(folder).expect("uids").contains(&250),
             "{quirk:?}"
         );
     }
+}
+
+/// #612 review: without CONDSTORE, a refresh reads the flags of a big
+/// folder in windows of `SEARCH_WINDOW` stored UIDs, never one over-long
+/// answer (as #282 did for `UID SEARCH`).
+#[tokio::test]
+async fn the_compare_reads_a_big_folders_flags_in_windows() {
+    let count = 4200;
+    let imap = fake(count, Some(Quirk::NoCondstore), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let all = SyncConfig {
+        initial_count: count,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, all)
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    assert_eq!(store.list_uids(folder).expect("uids").len(), count);
+
+    imap.mailbox().add_flag(INBOX, 7, "\\Flagged").await;
+    let before = imap.received_commands().await.len();
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    let fetches = imap
+        .received_commands()
+        .await
+        .iter()
+        .skip(before)
+        .filter(|c| *c == "UID FETCH")
+        .count();
+    assert_eq!(fetches, 2, "4200 stored UIDs in windows of 4096");
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
