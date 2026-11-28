@@ -12,29 +12,31 @@
 {% set roadmap_url = get_url(path='@/roadmap.md') %}
 {% set features_url = get_url(path='@/features.md') %}
 {% set placeholder = config.extra.screens_placeholder %}
+{% set alpha_url = get_url(path='@/alpha.md') %}
 <main id="main">
   <section class="hero section-wrap" aria-labelledby="hero-title">
     <img class="hero-icon" src="{{ get_url(path='brand/app-icon-512.png') }}" alt="" width="96" height="96">
     <div class="hero-copy">
-      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Free and open source · Android</p>
+      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> Pre-alpha · free and open source · Android</p>
       <h1 id="hero-title">Email that’s <span>yours alone.</span></h1>
       <p class="hero-intro">Mailcrane is a private, open-source email app for Android with a fast Rust core. No ads, no tracking: your mail goes only to your mail server.</p>
       <div class="hero-actions">
-        <a class="button button-primary" href="{{ download_url }}">{{<icon name="download" />}} Download</a>
-        <a class="text-link" href="{{ roadmap_url }}">See what’s coming {{<icon name="arrow" />}}</a>
+        <a class="button button-primary" href="{{ alpha_url }}">Join the alpha</a>
+        <a class="text-link" href="{{ features_url }}">See what works {{<icon name="arrow" />}}</a>
       </div>
       {% if not dl.fdroid_url and not dl.play_url and not dl.github_url %}
-      <p class="hero-note">The first public release is close. Until then, the download page shows how to get notified.</p>
+      <p class="hero-note">Mailcrane isn’t in app stores yet. Testers can try the nightly test build: <a href="{{ alpha_url }}">here’s how</a>.</p>
       {% endif %}
     </div>
   </section>
 
   <section class="promise-strip" aria-label="Mailcrane’s promises">
     <ul class="section-wrap promise-list">
-      <li>{{<icon name="check" />}} No ads, no analytics</li>
-      <li>{{<icon name="check" />}} No Mailcrane servers</li>
-      <li>{{<icon name="check" />}} Works with your provider</li>
-      <li>{{<icon name="check" />}} Open source (MPL-2.0)</li>
+      {#- Each promise links to where it can be checked (#688). -#}
+      <li><a href="{{ get_url(path='@/privacy.md') }}">{{<icon name="check" />}} No ads, no analytics</a></li>
+      <li><a href="{{ get_url(path='@/privacy.md') }}">{{<icon name="check" />}} No Mailcrane servers</a></li>
+      <li><a href="{{ config.extra.github_url }}/blob/main/LICENSE">{{<icon name="check" />}} Open source (MPL-2.0)</a></li>
+      <li><a href="{{ get_url(path='@/admin.md') }}">{{<icon name="check" />}} Built in the open, with an AI fleet</a></li>
     </ul>
   </section>
 
@@ -52,7 +54,12 @@
       <li class="screen-item">
         <figure>
           <div class="phone-frame phone-{{ screen.theme }}">
+            {#- A screen listed without a file yet shows a placeholder, never a broken image (#688). -#}
+            {% if screen.file %}
             <img src="{{ get_url(path='screens/' ~ screen.file) }}" alt="{% if placeholder %}Placeholder for a screenshot: {{ screen.caption }}{% else %}{{ screen.alt }}{% endif %}" width="1080" height="2400" loading="lazy" decoding="async">
+            {% else %}
+            <p class="screen-coming">Screenshot coming</p>
+            {% endif %}
           </div>
           <figcaption>{{ screen.caption }}{% if screen.theme == "dark" %} <span class="theme-tag">Dark</span>{% endif %}</figcaption>
         </figure>
@@ -110,7 +117,7 @@
     <div class="community-card">
       <div class="community-copy">
         <h2 id="community-title">There’s room on the wing.</h2>
-        <p>Mailcrane is built in public. Pick an issue, share an idea in Discussions, or help test what’s next.</p>
+        <p>Mailcrane is built in public, by people and a fleet of AI agents whose work you can <a href="{{ get_url(path='@/admin.md') }}">watch live</a>. Pick an issue, share an idea in Discussions, or <a href="{{ alpha_url }}">join the alpha</a>.</p>
         <div class="hero-actions">
           <a class="button button-light" href="{{ get_url(path='@/contribute.md') }}">How to contribute</a>
           <a class="text-link text-link-light" href="{{ config.extra.discussions_url }}">Join Discussions {{<icon name="arrow" />}}</a>
