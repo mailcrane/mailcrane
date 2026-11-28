@@ -5,7 +5,7 @@ Date: 2026-11-28
 
 ## Context
 
-The maintainer decided that OpenPGP and S/MIME ship before 1.0 (#65, #66, 2026-11-27). OpenPGP is five stacked parts: #525 keys and storage, #526 reading, #527 sending, #528 Autocrypt, #529 the UI. This decision covers what part 1 sets up for all of them: the library, where the code lives, and how a user's secret keys are kept on the phone.
+The maintainer decided that OpenPGP and S/MIME ship before 1.0 (#65, #66, 2026-11-27). OpenPGP is five stacked parts: #525 keys and storage, #526 reading, #527 sending, #528 Autocrypt, #529 the UI. This decision covers what part 1 sets up for all of them: the library, where the code lives, and how a user's secret keys are kept on the phone. The design round on #674 (review, spec, coach, and the lead's rulings) shaped it.
 
 Limits we work within:
 
@@ -20,20 +20,26 @@ Limits we work within:
 ### Library and crate
 
 - **rPGP** (crate `pgp`, 0.21.1 when this was written, MIT OR Apache-2.0, pure Rust) is the OpenPGP implementation.
-- A new crate, **`core/crates/mailcrane-pgp`**, holds all OpenPGP code: `#![forbid(unsafe_code)]`, workspace lints, and no knowledge of the database, `SecretStore` or Android. Its API takes and returns bytes and plain types. `mailcrane-core` does the glue (the store, `SecretStore`, events). S/MIME gets a sibling crate, `mailcrane-smime` (#665), under its own decision (0012).
-- Keys are **OpenPGP v4**. New keys are an Ed25519 primary key (sign and certify) with a Cv25519 encryption subkey. v6 keys (RFC 9580) are imported if rPGP supports them, or refused with a typed error, never a panic. Part 1 records which, here, once it's measured.
+- A new crate, **`core/crates/mailcrane-pgp`**, holds the OpenPGP code: `#![forbid(unsafe_code)]`, workspace lints, and no knowledge of the database, `SecretStore` or Android. Its API takes and returns bytes and plain types. `mailcrane-core` does the glue (the store, the wrapping below, events). S/MIME gets a sibling crate, `mailcrane-smime` (#665), under its own decision (0012).
+- Keys are **OpenPGP v4**. New keys are an Ed25519 primary key (sign and certify) with a Cv25519 encryption subkey. v6 keys (RFC 9580) are imported if rPGP supports them, or refused with a typed error, never a panic. #525 records which, here, once it's measured.
 - Messages are encrypted with SEIPD with MDC (v1 for v4 keys), never the old unprotected SED packet (#527).
 
 ### Secret keys at rest
 
-- A user's secret key is stored **unlocked** (without its OpenPGP passphrase), **wrapped** with AES-256-GCM under a **key-encryption key (KEK)**:
-  - **The KEK:** one 32-byte key for the device, made with `getrandom` on first use and kept in `SecretStore`, which is the Android Keystore on Android (hardware-backed where the device has it). Its name contains no user input.
-  - **Each row** of `pgp_keys` gets a random 96-bit nonce. The AEAD's associated data is the key's **fingerprint**, so a wrapped blob copied onto another row fails to decrypt.
-  - The AEAD comes from the RustCrypto `aes-gcm` crate, the same one rPGP already uses. Part 1 checks with `cargo tree`, and adds no second AEAD crate.
-- **Import** asks for the key's passphrase once, to unlock it before wrapping. The passphrase is never stored, and is dropped (zeroized) as soon as the key is unlocked. There's no passphrase prompt when decrypting.
-- An optional per-account setting, **"Require screen lock to decrypt"** (the lead's decision on #525), puts `setUserAuthenticationRequired` with a validity window on the Android side of that Keystore key. It's an Android setting over the same core design, added with the UI (#529).
-- **If the KEK is gone or invalidated** (`SecretError::Invalidated`, for example after a restore onto a new phone), the user's secret keys can't be used, and the API reports a typed error. Public keys keep working. A new KEK is made only when no row has a wrapped secret, so existing wrapped rows are never orphaned silently.
+- A user's secret key is stored **unlocked** (without its OpenPGP passphrase), **wrapped** with AES-256-GCM by a **dedicated, non-extractable Android Keystore key**: its own alias, `mailcrane_at_rest_v1`, in StrongBox where the device has it. It is **not** the `mailcrane_secrets_v1` alias that `KeystoreSecretStore` uses for account passwords and tokens. The key never leaves the Keystore, so it never enters process memory.
+- **The core reaches it through a platform trait**, `KeyWrap`, the same pattern as S/MIME's `SmimeKeyOps` (#66):
+  - `wrap(aad, plaintext) -> (nonce, ciphertext)`: the Keystore picks a fresh random 96-bit nonce for each call.
+  - `unwrap(aad, nonce, ciphertext) -> plaintext`, with typed errors (`Invalidated`, `AuthenticationRequired`, `Failed`).
+  - On Android, a UniFFI callback over that alias. In Rust, an implementation over the RustCrypto `aes-gcm` crate (the one rPGP already uses; no second AEAD crate), for core tests.
+- **A generic helper in the core**, `mailcrane-core/src/secret_at_rest.rs`, is the only caller of `KeyWrap`: `wrap(kind, id, bytes)` and `unwrap(kind, id, blob)`. The **AAD is a format tag, the kind and the id**: `b"mailcrane-at-rest-v1\0" || kind || b"\0" || id`, for example kind `pgp-secret-key` and the fingerprint as the id. A blob copied onto another row, or reused for another kind, fails to decrypt, and a later format can't be confused with this one. The AAD has no `account_id`: `pgp_keys.account_id` is `ON DELETE SET NULL`, and removing an account must not make its key's blob unreadable. The pgp glue and, later, `mailcrane-smime` both use this helper, so neither depends on the other.
+- **Why the OpenPGP key itself still enters process memory**, when S/MIME's private keys stay in the Keystore (#66): rPGP needs the raw key to sign and decrypt. The Keystore has no OpenPGP packet support, and Ed25519/X25519 keys in it need recent API levels. So the unwrapped key lives in `Zeroizing` memory, and only while it's used. With `KeyWrap`, the key that protects it never does.
+- **Import** asks for the key's passphrase once, to unlock it before wrapping. The passphrase is never stored, and is zeroized as soon as the key is unlocked. There's no passphrase prompt when decrypting.
+- **"Require screen lock to decrypt"** (the lead's decision on #525) is **one device-wide setting**, because there is one key: it sets `setUserAuthenticationRequired` with a validity window on `mailcrane_at_rest_v1` only. Account passwords and tokens are under the other alias, so background sync, IDLE and the outbox never wait for the screen lock. It comes with the UI (#529).
+- **Invariant: background work never unwraps.** Uploading drafts (encrypted to self), storing the outbox's typed fields (encrypted to self), retrying a send (the same ciphertext) and Autocrypt intake from headers all need **public keys only**. Only decrypting at open time and signing at enqueue time unwrap, and both happen with the user present. That's what makes the screen-lock option safe, and every part keeps it true.
+- **If the Keystore key is gone or invalidated** (`Invalidated`: a restore or device transfer onto a new phone, or the user removed the screen lock), the user's secret keys can't be used, and the API reports a typed error (`KeysUnavailable`). Public keys keep working, and signatures still verify. The Keystore key is recreated only when no row holds a wrapped secret, so wrapped rows are never orphaned silently. The way out is a **"Remove unusable keys"** call (#525's API) and action (#529): it deletes the wrapped secrets, keeps the public keys, and then a new Keystore key can be made.
 - Types that hold secret material (`SecretKeyMaterial`) keep their bytes in `Zeroizing`. They have no `Clone`, `Display` or `Serialize`, and their `Debug` prints only the fingerprint.
+- **Memory, honestly:** a decrypted message's text passes through mail-parser, the sanitiser and the FFI into Kotlin `String`s, which can't be zeroized. Plaintext in process memory is accepted (someone with the unlocked phone is out of scope). `Zeroizing` covers key material, passphrases and our own buffers.
+- **Exporting a secret key** comes with the UI (#529, the lead's decision on #674): only **re-locked with a passphrase the user chooses**, as an armored, passphrase-protected key file through the system picker, behind a clear warning. There is never an unprotected secret export. #525 has no secret export at all.
 
 ### Where plaintext could land: the checklist
 
@@ -41,16 +47,21 @@ Every OpenPGP and S/MIME part is reviewed against this list. A part that touches
 
 | # | Place | Rule |
 |---|---|---|
-| 1 | `pgp_keys` (and `smime_certs`) | Public material only, in the clear. Secret keys are only ever stored wrapped (above), and the unlocked key never touches disk. |
+| 1 | `pgp_keys` (and `smime_certs`) | Public material only, in the clear. Secret keys are only ever stored wrapped (above); the unlocked key never touches disk. |
 | 2 | Message bodies in the store (`message_bodies`, cached parts, attachments' cache files) | For an encrypted message: the ciphertext as fetched, never the decrypted text. Decryption happens at open time, in memory (#526). |
-| 3 | The **full-text search index** (FTS) | No decrypted text, ever. An encrypted message is indexed by its headers only (From, To, Subject, which aren't encrypted). |
-| 4 | `outbox.raw` and the outbox's typed fields (`body` and friends) | For an encrypted send: `raw` is the encrypted message, and the typed fields don't hold the plaintext (stored encrypted to self, or not stored; #527). |
+| 3 | The **full-text search index** (FTS) | No decrypted text, ever. An encrypted message is indexed by its headers only (From, To, Subject, which aren't encrypted). So **encrypted bodies are not searchable**, a known limitation that #529 tells the user. |
+| 4 | `outbox.raw` and the outbox's typed fields (`body` and friends) | For an encrypted send: `raw` is the encrypted message, and the typed fields don't hold the plaintext (stored encrypted to self, or not stored; #527). **Bcc** (#527 decision 2): each Bcc recipient gets a separate copy (an envelope of one, encrypted to that recipient and to the sender), and the To/Cc copy's PKESK packets never carry a Bcc key id. The **Sent** copy is encrypted to self and carries no Bcc key id. |
 | 5 | Drafts: the local row, and the copy uploaded to the server's Drafts | The local row may hold what the user is typing. The server copy is encrypted to the sender's own key (#527, decision 1), never plain. |
-| 6 | **Notification previews** (and the widget, and the list's snippet) | No decrypted text. An encrypted message shows a fixed "Encrypted message" placeholder (#529). |
-| 7 | **Logs, crash output and panics** | Never key material, passphrases, plaintext, or user ids. Fingerprints, key ids and error codes only. |
+| 6 | **Notification previews**, the widget and the list's snippet | No decrypted text. An encrypted message shows a fixed "Encrypted message" placeholder (#529). |
+| 7 | **Logs, crash output and panics** | Never key material, passphrases, plaintext or user ids. Fingerprints, key ids and error codes only. |
 | 8 | Temporary files (a decrypted attachment opened in another app) | Only in a separate cache folder that is emptied when the message closes and at every app start (#529, decision 2). |
-| 9 | Saved UI state (`rememberSaveable`, `SavedStateHandle`) | Never a passphrase or decrypted text (both can end up in the saved-instance Bundle on disk; #529). |
-| 10 | The Keystore-wrapped KEK itself | Stays in `SecretStore`, never in the database, logs, a URL or a backup (`allowBackup="false"` already). |
+| 9 | Saved UI state (`rememberSaveable`, `SavedStateHandle`) | Never a passphrase or decrypted text: both can end up in the saved-instance Bundle on disk (#529). |
+| 10 | The Keystore key | Stays in the Keystore (non-extractable). Never in the database, logs, a URL or a backup. |
+| 11 | **Replies and forwards** | #527 quotes the decrypted text into the reply in memory, and encryption is on by default for a reply or forward of an encrypted message. Turning it off shows a warning that the quoted text would go out unencrypted (#529). |
+| 12 | **The WebView** | Decrypted HTML is rendered in `SafeWebView` with no disk cache (`LOAD_NO_CACHE`, already set), no form data saved, and `cid:` images only through the in-memory `get_inline_part`. Its cache is cleared when the message closes (#529). |
+| 13 | **Screenshots, screen recording and the recents thumbnail** | `FLAG_SECURE` is on while a decrypted message or a decrypted attachment preview is on screen (the lead's decision on #674), whether or not the app lock is on. A setting, "Allow screenshots of encrypted messages" (off by default), lets the user opt out. Normal mail is unaffected (#529). |
+| 14 | **The clipboard** | Nothing is copied automatically. Text the user copies from a decrypted message is marked sensitive (`ClipDescription.EXTRA_IS_SENSITIVE`, Android 13+), so it isn't shown in the clipboard preview (#529). |
+| 15 | **Backups and device transfer** | `allowBackup="false"` stops cloud backup, but Android 12+ can still copy app data to a new phone on device transfer. The database may go across: it holds only public keys, ciphertext and wrapped secrets, and the wrapped secrets are useless without the Keystore key, which never travels (they show up as `KeysUnavailable`, above). Nothing decrypted is ever in a file that could be copied. |
 
 ### Hostile input: the fuzz and proptest plan
 
@@ -59,24 +70,34 @@ Every parser of outside bytes gets a proptest and a fuzz target in the part that
 | Part | Target | Input |
 |---|---|---|
 | #525 | `pgp_key_parse` (fuzz) and a proptest on `parse_keys` | armored and binary keys and keyrings, arbitrary bytes and mutated GnuPG fixtures |
-| #526 | `pgp_message_parse` (fuzz) and a proptest on decrypt and verify | PGP/MIME and inline messages, armor, packet streams (compression, nesting, partial lengths) |
+| #526 | `pgp_mime_parse` (fuzz) and a proptest on decrypt and verify | PGP/MIME and inline messages, armor, packet streams (compression, nesting, partial lengths) |
+| #527 | a round-trip proptest | arbitrary bodies, attachment names and addresses, built, signed and encrypted, then read back by #526's reader byte-exact |
 | #528 | `autocrypt_header_parse` (fuzz) | `Autocrypt:` and `Autocrypt-Gossip:` header values |
 | #665 (S/MIME 1) | `smime_cert_parse`, `smime_cms_parse` and `smime_pkcs12_parse` (fuzz) | X.509, CMS and PKCS#12 DER |
+| #667 (S/MIME 3) | `smime_mime_parse` (fuzz) | RFC 8551 MIME detection: `application/pkcs7-mime`, `multipart/signed` with `pkcs7-signature` |
 
-Limits (input size, key count, nesting and decompression size) are checked before parsing, with typed errors.
+Limits (input size, key count, nesting depth and decompressed size) are checked before parsing, with typed errors.
+
+### Storage
+
+- `pgp_keys` has a TEXT fingerprint primary key. A helper table with an INTEGER key uses `AUTOINCREMENT` from the start, so a deleted row's id is never reused.
+- Its migration is numbered when its PR rebases onto main before merging (fleet rule 81), not now.
 
 ## Why
 
 - **rPGP:** it's the maintained OpenPGP implementation in Rust under a permissive licence, already used in production by Delta Chat, and it covers RFC 4880 and much of RFC 9580. **Sequoia** is complete and well reviewed, but it's LGPL-2.0+, which AGENTS.md §5 rules out. Going through **GnuPG** (gpgme) means a native dependency, GPL code and a separate process on Android, so no.
 - **A separate crate:** it isolates the crypto dependencies and their audit surface, lets the fuzz targets build against a small API, keeps the core crates platform-neutral, and gives S/MIME a clean sibling.
-- **Wrapping the unlocked key:** decrypting a message shouldn't need a passphrase every time, which is the usability failure that keeps people off encrypted mail. The Keystore-held KEK is what protects the key, and the screen-lock option is there for users who want a gesture per use. Keeping the user's passphrase on top (wrapping the still-locked packet) was the alternative. It would mean a prompt on every decrypt, or a cached passphrase, which is a secret in memory or on disk either way.
-- **AES-256-GCM with the fingerprint as AAD:** a standard AEAD from a crate already in the tree. The AAD ties each blob to its row, and the random nonce never repeats under one key in practice. With far fewer than 2³² wraps per KEK, the birthday bound isn't a concern.
-- **One device-wide KEK, not one per key:** the Keystore guards one secret instead of many, and deleting one key doesn't touch the others. If the KEK is lost, every wrapped key is lost with it, which is the same outcome as losing the phone.
+- **Wrapping the unlocked key:** decrypting a message shouldn't need a passphrase every time, which is the usability failure that keeps people off encrypted mail. The Keystore key is what protects it, and the screen-lock option is there for users who want a gesture per use. Keeping the user's passphrase on top (wrapping the still-locked packet) was the alternative. It would mean a prompt on every decrypt, or a cached passphrase, which is a secret in memory or on disk either way.
+- **A dedicated Keystore key behind `KeyWrap`, not random bytes kept in `SecretStore`:** the first draft made a 32-byte key with `getrandom` and kept it through `SecretStore`. On Android that means under the alias shared with account passwords and tokens: the key's bytes would be in process memory whenever a key is unwrapped, and a screen-lock requirement on that alias would also stop background sync. A dedicated non-extractable key fixes both, and matches what the lead's decision on #525 meant by "a Keystore-held AES key".
+- **One device-wide Keystore key, not one per OpenPGP key:** the Keystore guards one key instead of many, and deleting one OpenPGP key doesn't touch the others. If the Keystore key is lost, every wrapped key is lost with it, which is the same outcome as losing the phone.
+- **AES-256-GCM:** a standard AEAD that the Android Keystore does in hardware, and that a crate already in the tree does for tests. Keystore nonces are random, and with far fewer than 2³² wraps under one key, the birthday bound isn't a concern.
+- **A generic helper rather than code inside the pgp glue:** S/MIME (and anything later that needs a secret at rest) reuses it without depending on OpenPGP, and there's one place to review.
 
 ## Consequences
 
-- New dependencies: `pgp` and whatever it pulls in, all checked by `cargo deny`. A licence outside the allow list goes to the lead before it's added.
+- New dependencies: `pgp` and whatever it pulls in, all checked by `cargo deny`. A licence outside the allow list goes to the lead before it's added. The first build is a cold build, run through `heavy.ps1`.
 - A new store migration, `pgp_keys` (#525), append-only like every migration.
-- **Restoring a backup onto a new phone loses the secret keys:** the KEK doesn't travel, and backups are off anyway. Users must export and import their keys themselves (the export of secret keys comes with the UI, behind a clear warning). #529 says this plainly.
+- **#525 ships the `KeyWrap` trait, the `secret_at_rest` helper and the in-Rust implementation** (core only, no emulator). The Android implementation over `mailcrane_at_rest_v1`, with an instrumented test (Robolectric has no AndroidKeyStore), is its own small issue for a seat with an emulator, and lands before any crypto reaches the app.
+- **Restoring or transferring onto a new phone loses the secret keys:** the Keystore key doesn't travel. Users move their keys with the passphrase-protected export (#529), which says this plainly.
 - The pre-1.0 independent security review (#67) covers this design and all five parts.
 - All crypto UI stays behind a feature flag that is off in every build until the lead turns it on.
