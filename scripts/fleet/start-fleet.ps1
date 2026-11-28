@@ -113,15 +113,17 @@ function Get-WorktreeSettings([string] $Path) {
         }
         if (@($hooks.Value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove('hooks') }
     }
-    Add-HeavyGuard $settings
+    Add-Guard $settings 'heavy-guard.ps1'
+    Add-Guard $settings 'close-guard.ps1'
     return ($settings | ConvertTo-Json -Depth 32)
 }
 
-# The heavy-job guard (#602) as a PreToolUse hook, in the seats' local settings only, so the fleet's rule
-# never binds other contributors. It runs the main checkout's copy of the script, which exists whatever
-# branch a seat has checked out.
-function Add-HeavyGuard($Settings) {
-    $guard = (Join-Path $root 'scripts\fleet\heavy-guard.ps1') -replace '\\', '/'
+# The fleet's guards as PreToolUse hooks, in the seats' local settings only, so the fleet's rules never
+# bind other contributors: heavy-guard.ps1 (#602, heavy jobs only through heavy.ps1) and close-guard.ps1
+# (#716, issues closed only through close-issue.ps1). Each runs the main checkout's copy of the script,
+# which exists whatever branch a seat has checked out.
+function Add-Guard($Settings, [string] $Script) {
+    $guard = (Join-Path $root "scripts\fleet\$Script") -replace '\\', '/'
     $hook = [pscustomobject]@{
         type    = 'command'
         command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$guard`""
@@ -133,7 +135,8 @@ function Add-HeavyGuard($Settings) {
     $hooks = $Settings.hooks
     $existing = if ($hooks.PSObject.Properties['PreToolUse']) { @($hooks.PreToolUse) } else { @() }
     # Never twice, if the main checkout's own settings already have it.
-    $others = @($existing | Where-Object { -not ((@($_.hooks) | ForEach-Object { $_.command }) -join ' ' -match 'heavy-guard\.ps1') })
+    $pattern = [regex]::Escape($Script)
+    $others = @($existing | Where-Object { -not ((@($_.hooks) | ForEach-Object { $_.command }) -join ' ' -match $pattern) })
     $value = @($others) + @($group)
     if ($hooks.PSObject.Properties['PreToolUse']) { $hooks.PreToolUse = $value }
     else { $hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue $value }
