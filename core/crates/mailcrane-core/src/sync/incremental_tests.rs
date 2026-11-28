@@ -1034,7 +1034,15 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
             Step::Sync => {
                 sync_changes(&store, &mut session, &events, account, folder).await;
             }
-            Step::ResetModseq => imap.mailbox().reset_modseq(INBOX).await,
+            // A reset the client can see: synced right before, and again while the server's
+            // HIGHESTMODSEQ is still below the stored one. A change made between syncs and then
+            // wiped by a reset that lands on the stored value can't be seen by any client
+            // (RFC 7162 §3.1 relies on mod-sequences never going back), so it isn't generated.
+            Step::ResetModseq => {
+                sync_changes(&store, &mut session, &events, account, folder).await;
+                imap.mailbox().reset_modseq(INBOX).await;
+                sync_changes(&store, &mut session, &events, account, folder).await;
+            }
         }
     }
     for _ in 0..4 {
