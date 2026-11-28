@@ -286,6 +286,28 @@ impl Store {
         Ok(out)
     }
 
+    /// Which of `ids` are still listed (#580): in `folder`, or with `None`
+    /// in any account's inbox (the Unified Inbox), and not hidden by a
+    /// queued move or flagged `\Deleted` (#519). For "After deleting or
+    /// moving": whether a neighbour is still there is asked of it directly,
+    /// however much mail arrived since. Returns them in the order given.
+    pub fn still_listed(
+        &self,
+        ids: &[MessageId],
+        folder: Option<FolderId>,
+    ) -> Result<Vec<MessageId>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id              WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0                AND (f.id = ?2 OR (?2 IS NULL AND f.role = 'inbox'))",
+        )?;
+        let mut out = Vec::new();
+        for id in ids {
+            if stmt.exists(params![id.0, folder.map(|f| f.0)])? {
+                out.push(*id);
+            }
+        }
+        Ok(out)
+    }
+
     /// Unread messages across every account's inbox (not hidden or flagged
     /// `\Deleted`, #519).
     pub fn count_unified_unread(&self) -> Result<u64, StoreError> {
