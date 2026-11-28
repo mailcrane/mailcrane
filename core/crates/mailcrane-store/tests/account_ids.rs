@@ -26,6 +26,8 @@ fn removing_the_newest_account_never_hands_its_id_to_the_next() -> R {
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
     let first = store.insert_account(&account("a@example.org"))?;
+    // A new install starts at 1: the margin is only for ids removed before the upgrade.
+    assert_eq!(first.0, 1);
     let second = store.insert_account(&account("b@example.org"))?;
     assert!(store.delete_account(second)?);
     let third = store.insert_account(&account("c@example.org"))?;

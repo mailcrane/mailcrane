@@ -66,4 +66,5 @@ ALTER TABLE accounts_new RENAME TO accounts;
 -- (#630 review). That covers fewer than 1000 removals above the highest
 -- account left: a margin, not a guarantee, for ids removed before 0026.
 DELETE FROM sqlite_sequence WHERE name IN ('accounts', 'accounts_new');
-INSERT INTO sqlite_sequence (name, seq) SELECT 'accounts', coalesce(max(id), 0) + 1000 FROM accounts;
+-- Only with accounts to protect: a new install starts at 1.
+INSERT INTO sqlite_sequence (name, seq) SELECT 'accounts', max(id) + 1000 FROM accounts HAVING count(*) > 0;
