@@ -29,6 +29,9 @@
 # Without them (a fork, or before setup) the job falls back to the built-in
 # token and says so: CI on the sync PR then waits for a maintainer's approval.
 #
+# The same app's token also queues cleared fleet PRs in auto-queue.yml (#690),
+# so the app now does two jobs; each workflow mints its own short-lived token.
+#
 # The PR is set to merge on its own (`--auto`, through the merge queue) once
 # ci-ok passes. If GitHub refuses that, the PR stays open for a maintainer and
 # the run logs a warning.
