@@ -192,3 +192,114 @@ a.admin-num:hover,
   overflow-wrap: anywhere;
   font-size: 0.85em;
 }
+
+/* Report cards (#695): the time is the summary; only the newest is open.
+   min-width: 0 stops a wide table from stretching the list's grid track,
+   so only the table's own box scrolls. */
+.admin-report,
+.admin-report-card,
+.admin-report-body {
+  min-width: 0;
+}
+
+.admin-report-card summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+.admin-report-card summary:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.admin-report-card[open] summary {
+  margin-bottom: 4px;
+}
+
+.admin-report-heading {
+  margin: 14px 0 0;
+  font-size: 1rem;
+}
+
+h4.admin-report-heading {
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+
+/* Tables scroll sideways inside their own box, never the page. */
+.admin-table-wrap {
+  max-width: 100%;
+  margin: 10px 0 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.admin-table-wrap:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+  overflow-wrap: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.admin-table th {
+  background: var(--surface-high);
+  font-weight: 700;
+}
+
+.admin-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.admin-align-left {
+  text-align: left;
+}
+
+.admin-align-center {
+  text-align: center;
+}
+
+.admin-align-right {
+  text-align: right;
+}
+
+.admin-trend {
+  font-weight: 700;
+}
+
+.admin-trend-good {
+  color: var(--success);
+}
+
+.admin-trend-bad {
+  color: var(--peach);
+}
+
+.admin-trend-flat {
+  color: var(--muted);
+}
+
+/* Read by screen readers, not shown. */
+.admin-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

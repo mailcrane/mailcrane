@@ -15,7 +15,8 @@
 //   button. ETags still save bandwidth.
 // - The reports are Markdown written by the fleet's lead. They are built
 //   with DOM nodes and textContent too (a small subset: paragraphs, lists,
-//   bold, code, links), so no HTML from a comment ever reaches the page.
+//   headings, pipe tables with trend markers, bold, code, links), so no
+//   HTML from a comment ever reaches the page.
 // - Refreshes only while the tab is visible.
 "use strict";
 
@@ -522,14 +523,40 @@
   // **bold**, `code`, [text](https://…), bare https:// URLs and #123.
   const INLINE = /(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(https?:\/\/[^\s<>()]+)|(#(\d+)\b)/g;
 
-  function inline(line) {
+  // Trend markers in a table row (#695). `better` is the row's direction:
+  // "lower" (times, failures, waits: the default) or "higher". A marker
+  // pointing the better way is green, the other way red; ➖ is flat. The
+  // colour is never the only signal: a hidden word says better or worse.
+  const TREND = /[▲▼➖]/g;
+
+  function trend(text, better) {
     const fragment = document.createDocumentFragment();
     let last = 0;
+    for (const m of text.matchAll(TREND)) {
+      if (m.index > last) fragment.append(text.slice(last, m.index));
+      let tone = "flat";
+      if (m[0] !== "➖") tone = (m[0] === "▼") === (better !== "higher") ? "good" : "bad";
+      // ➖ is an emoji on most systems and ignores the colour, so a flat
+      // marker shows as a plain dash.
+      const span = node("span", `admin-trend admin-trend-${tone}`, tone === "flat" ? "–" : m[0]);
+      span.append(node("span", "admin-sr", { good: " better", bad: " worse", flat: " no change" }[tone]));
+      fragment.append(span);
+      last = m.index + m[0].length;
+    }
+    fragment.append(text.slice(last));
+    return fragment;
+  }
+
+  // `better` is set only inside a table row; elsewhere markers stay text.
+  function inline(line, better) {
+    const fragment = document.createDocumentFragment();
+    const plain = (text) => fragment.append(better ? trend(text, better) : text);
+    let last = 0;
     for (const m of line.matchAll(INLINE)) {
-      if (m.index > last) fragment.append(line.slice(last, m.index));
+      if (m.index > last) plain(line.slice(last, m.index));
       if (m[1]) {
         const strong = node("strong");
-        strong.append(inline(m[2]));
+        strong.append(inline(m[2], better));
         fragment.append(strong);
       } else if (m[3]) fragment.append(node("code", null, m[4]));
       else if (m[5]) fragment.append(reportLink(m[7], m[6]));
@@ -537,12 +564,82 @@
       else fragment.append(reportLink(`${REPO}/issues/${m[10]}`, m[9]));
       last = m.index + m[0].length;
     }
-    fragment.append(line.slice(last));
+    plain(line.slice(last));
     return fragment;
   }
 
-  // Paragraphs (lines joined until a blank line) and "- " or "* " lists.
-  // Headings show as plain paragraphs; nothing else is interpreted.
+  // A pipe-table row's cells. A pipe inside `code` or written as \| is text.
+  function cells(line) {
+    const out = [];
+    let cell = "";
+    let inCode = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const c = line[i];
+      if (c === "\\" && line[i + 1] === "|") {
+        cell += "|";
+        i += 1;
+      } else if (c === "`") {
+        inCode = !inCode;
+        cell += c;
+      } else if (c === "|" && !inCode) {
+        out.push(cell.trim());
+        cell = "";
+      } else cell += c;
+    }
+    out.push(cell.trim());
+    // The outer pipes leave an empty first and last cell.
+    if (line.startsWith("|")) out.shift();
+    if (line.endsWith("|") && !line.endsWith("\\|") && out.length > 0) out.pop();
+    return out;
+  }
+
+  const ALIGN_ROW = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+
+  // A GitHub-style table: header row, alignment row, body rows. A row says
+  // which way is better with a "↓better" or "↑better" cell.
+  function table(lines) {
+    const head = cells(lines[0]);
+    const aligns = cells(lines[1]).map((a) => {
+      if (a.startsWith(":") && a.endsWith(":")) return "center";
+      if (a.endsWith(":")) return "right";
+      return "left";
+    });
+    const width = head.length;
+    const cell = (tag, text, i, better) => {
+      const c = node(tag, `admin-align-${aligns[i] || "left"}`);
+      if (tag === "th") c.scope = "col";
+      c.append(inline(text, better));
+      return c;
+    };
+    const t = node("table", "admin-table");
+    const thead = node("thead");
+    const tr = node("tr");
+    head.forEach((text, i) => tr.append(cell("th", text, i)));
+    thead.append(tr);
+    const tbody = node("tbody");
+    lines.slice(2).forEach((line) => {
+      const row = cells(line).slice(0, width);
+      while (row.length < width) row.push("");
+      const said = row.find((text) => /[↓↑]\s*better/i.test(text));
+      const better = said && said.includes("↑") ? "higher" : "lower";
+      const r = node("tr");
+      row.forEach((text, i) => r.append(cell("td", text, i, better)));
+      tbody.append(r);
+    });
+    t.append(thead, tbody);
+    // Wide tables scroll inside their own box, never the page; the box takes
+    // keyboard focus so it can be scrolled without a mouse.
+    const wrap = node("div", "admin-table-wrap");
+    wrap.tabIndex = 0;
+    wrap.setAttribute("role", "region");
+    wrap.setAttribute("aria-label", "Table, scrolls sideways");
+    wrap.append(t);
+    return wrap;
+  }
+
+  // Paragraphs (lines joined until a blank line), "- " or "* " lists,
+  // headings (# to ### as h3, #### and deeper as h4: the card's title is the
+  // h2) and pipe tables. Nothing else is interpreted.
   function markdown(body) {
     const fragment = document.createDocumentFragment();
     let paragraph = [];
@@ -557,29 +654,44 @@
       fragment.append(p);
       paragraph = [];
     };
-    body
+    const lines = body
       .replace(/\r\n?/g, "\n")
       .split("\n")
-      .forEach((raw) => {
-        const line = raw.trim();
-        const item = line.match(/^[-*]\s+(.*)$/);
-        if (item) {
-          flush();
-          if (!items) {
-            items = node("ul");
-            fragment.append(items);
-          }
-          const li = node("li");
-          li.append(inline(item[1]));
-          items.append(li);
-        } else if (line === "") {
-          flush();
-          items = null;
-        } else {
-          items = null;
-          paragraph.push(line.replace(/^#{1,6}\s+/, ""));
+      .map((raw) => raw.trim());
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const item = line.match(/^[-*]\s+(.*)$/);
+      const heading = line.match(/^(#{1,6})\s+(.*)$/);
+      if (line.startsWith("|") && ALIGN_ROW.test(lines[i + 1] || "") && lines[i + 1].includes("-")) {
+        flush();
+        items = null;
+        let end = i + 2;
+        while (end < lines.length && lines[end].startsWith("|")) end += 1;
+        fragment.append(table(lines.slice(i, end)));
+        i = end - 1;
+      } else if (heading) {
+        flush();
+        items = null;
+        const h = node(heading[1].length >= 4 ? "h4" : "h3", "admin-report-heading");
+        h.append(inline(heading[2]));
+        fragment.append(h);
+      } else if (item) {
+        flush();
+        if (!items) {
+          items = node("ul");
+          fragment.append(items);
         }
-      });
+        const li = node("li");
+        li.append(inline(item[1]));
+        items.append(li);
+      } else if (line === "") {
+        flush();
+        items = null;
+      } else {
+        items = null;
+        paragraph.push(line);
+      }
+    }
     flush();
     return fragment;
   }
@@ -589,13 +701,23 @@
     const reports = saved("reports");
     if (!target) return;
     if (reports === null) return fill("admin-reports", null);
-    const items = list(reports).map((report) => {
+    // One card per report: its time is the title; only the newest is open.
+    const items = list(reports).map((report, index) => {
       const li = node("li", "admin-report");
-      const head = node("p", "admin-report-head");
-      head.append(when(report.created_at), " · ", link(report.url, "on GitHub"));
+      const details = node("details", "admin-report-card");
+      details.open = index === 0;
+      const summary = node("summary", "admin-report-head");
+      const t = time(report.created_at);
+      const stamp = t
+        ? new Date(t).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+        : "Report";
+      summary.append(node("strong", null, stamp), " · ", when(report.created_at));
       const body = node("div", "admin-report-body");
-      body.append(markdown(text(report.body)));
-      li.append(head, body);
+      const source = node("p", "admin-meta");
+      source.append(link(report.url, "Open on GitHub"));
+      body.append(markdown(text(report.body)), source);
+      details.append(summary, body);
+      li.append(details);
       return li;
     });
     fill("admin-reports", items, "No reports in the last two days.");
