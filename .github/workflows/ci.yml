@@ -22,20 +22,20 @@
 # the check's name says what failed. A job that fails cancels the rest of the
 # run, so ci-ok fails within minutes instead of waiting for the slowest job.
 #
-# What `changes` picks, from the files a pull request changes (renames count
-# as both paths); #729 measured fleet-only PRs running every job:
+# What `changes` picks, from the files a pull request or merge group changes
+# (renames count as both paths); #729 measured fleet-only PRs running every job:
 #   docs only (docs/**, website/**, *.md at the top level)
 #            every job is skipped; ci-ok still runs and passes
 #   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
 #            lint, and fleet when scripts/fleet changed
 #   android/**   lint, test, android-lint, android-test, android-apk
-#   core/**, Cargo.*, rust-toolchain*
+#   .github/workflows/**, .github/actions/**   every job
+#   anything else (core/**, any other path, a new top-level file)
 #            every job but fleet
-#   .github/workflows/**   every job
-#   anything else   lint, test, android-lint, android-test
-# A merge group is checked as before #729: every job, unless it is docs or
-# android only (then the Linux jobs, or none). Every push to main and every
-# hand-started run checks everything.
+# It fails closed: windows is skipped only when every changed file is docs,
+# fleet or android/**, and android-apk only when every file is docs or fleet.
+# Every push to main and every hand-started run checks everything, so what a
+# class leaves out (an APK build after a fixtures change) still runs there.
 # docs/dev-mail.md counts as code: an xtask test reads it. The Linux jobs
 # always run together: checks cross the tree (strings, licences, the release
 # guard, the core's Android-only code, the OAuth redirect), so no finer split
@@ -145,10 +145,10 @@ jobs:
                 docs/dev-mail.md) other=true ;;
                 docs/* | website/*) ;;
                 android/*) android=true ;;
-                core/* | Cargo.* | rust-toolchain*) core=true ;;
+                core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
-                .github/workflows/*) workflows=true; other=true ;;
+                .github/workflows/* | .github/actions/*) workflows=true; other=true ;;
                 */*) other=true ;;
                 *.md) ;;
                 *) other=true ;;
@@ -158,32 +158,23 @@ jobs:
             if [ "$android" = true ] || [ "$core" = true ] || [ "$other" = true ]; then
               code=true
             fi
-            if [ "$EVENT" = pull_request ]; then
-              # Finer on pull requests (#729); the merge queue still runs the
-              # whole set below before anything reaches main.
-              linux="$code"
-              lint=false
-              if [ "$code" = true ] || [ "$fleet_files" = true ]; then lint=true; fi
-              apk=false
-              if [ "$android" = true ] || [ "$core" = true ] || [ "$workflows" = true ]; then
-                apk=true
-              fi
-              windows=false
-              if [ "$core" = true ] || [ "$workflows" = true ]; then windows=true; fi
-              fleet="$fleet_scripts"
-              if [ "$workflows" = true ]; then fleet=true; fi
-            else
-              # Merge groups: as before #729, with the fleet files counted as
-              # code, so every job runs unless the group is docs or android only.
-              if [ "$core" = true ] || [ "$fleet_files" = true ]; then other=true; fi
-              if [ "$other" = false ]; then
-                windows=false
-                fleet=false
-                linux="$android"
-                lint="$android"
-                apk="$android"
-              fi
-            fi
+            # Pull requests and merge groups alike (#729): the queue builds
+            # several entries at once, each a full run. Pushes to main check
+            # everything, so anything a class leaves out still runs there.
+            # Fails closed: a job is skipped only when every changed file is in
+            # a class known not to need it; any other path (a new top-level file,
+            # .cargo, .github/actions) runs it.
+            linux="$code"
+            lint=false
+            if [ "$code" = true ] || [ "$fleet_files" = true ]; then lint=true; fi
+            # Skipped only for docs and fleet files.
+            apk="$code"
+            # Skipped only for docs, fleet files and android/**.
+            windows=false
+            if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
+            # Its tests only cover scripts/fleet.
+            fleet="$fleet_scripts"
+            if [ "$workflows" = true ]; then fleet=true; fi
           fi
           echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet"
           {
