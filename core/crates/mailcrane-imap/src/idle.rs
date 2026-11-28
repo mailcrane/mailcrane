@@ -74,6 +74,19 @@ impl Session {
         debounce: Duration,
         stop: impl Future<Output = ()>,
     ) -> Result<IdleOutcome, ImapError> {
+        let result = self.idle_inner(max, debounce, stop).await;
+        // A timeout, or a reply that made no sense, leaves the session in an
+        // unknown state (#614).
+        self.conn.note(&result);
+        result
+    }
+
+    async fn idle_inner(
+        &mut self,
+        max: Duration,
+        debounce: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<IdleOutcome, ImapError> {
         self.last_command = Some("IDLE");
         let tag = self.tags.next();
         let limit = self.command_timeout;

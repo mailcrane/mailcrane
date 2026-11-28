@@ -1070,6 +1070,8 @@ pub(crate) use prefetch::{gate_for, AccountGate, PrefetchJob, PrefetchOnChange, 
 pub use prefetch::{BackgroundDownload, DeviceConditions};
 
 #[cfg(test)]
+mod poison_tests;
+#[cfg(test)]
 mod pool_tests;
 #[cfg(test)]
 mod prefetch_tests;

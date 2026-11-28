@@ -253,7 +253,10 @@ impl Session {
         } else {
             Wipe::No
         };
-        within(limit, exchange(&mut self.conn, cmd.tag, cmd.segments, wipe)).await?
+        let result = within(limit, exchange(&mut self.conn, cmd.tag, cmd.segments, wipe)).await;
+        // A timeout leaves the command's reply still to come (#614).
+        self.conn.note_within(&result);
+        result?
     }
 
     pub(crate) async fn run_command(
@@ -262,6 +265,14 @@ impl Session {
         args: &[Arg<'_>],
     ) -> Result<Done, ImapError> {
         self.run(name, args).await
+    }
+
+    /// Whether an earlier error left this session's connection in an
+    /// unknown state: it closed, a command timed out (its reply may still
+    /// arrive), or the server sent something unreadable (#614). Never cleared;
+    /// such a session should be dropped, not used again.
+    pub fn is_poisoned(&self) -> bool {
+        self.conn.is_poisoned()
     }
 
     /// The last command sent on this session as a fixed label, e.g.
@@ -347,7 +358,7 @@ impl Session {
         payload.push_str("\x01\x01");
         let response = line(&Zeroizing::new(b64::encode(payload.as_bytes())));
         let limit = self.command_timeout;
-        within(
+        let result = within(
             limit,
             exchange(
                 &mut self.conn,
@@ -356,7 +367,11 @@ impl Session {
                 Wipe::Yes,
             ),
         )
-        .await?
+        .await;
+        // A timeout, or a refusal that broke off mid-exchange, leaves the
+        // session in an unknown state (#614).
+        self.conn.note_within(&result);
+        result?
     }
 
     async fn authenticate_plain(
@@ -379,11 +394,13 @@ impl Session {
         payload.extend_from_slice(password.expose().as_bytes());
         let response = line(&Zeroizing::new(b64::encode(&payload)));
         let limit = self.command_timeout;
-        within(
+        let result = within(
             limit,
             exchange(&mut self.conn, tag, vec![start, response], Wipe::Yes),
         )
-        .await?
+        .await;
+        self.conn.note_within(&result);
+        result?
     }
 
     /// The personal namespace prefix (RFC 2342), such as `INBOX.`, when the

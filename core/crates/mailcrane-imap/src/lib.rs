@@ -33,6 +33,8 @@ mod fetch;
 mod idle;
 pub mod mutf7;
 pub mod parser;
+#[cfg(test)]
+mod poison_tests;
 mod quirks;
 mod roles;
 mod session;
