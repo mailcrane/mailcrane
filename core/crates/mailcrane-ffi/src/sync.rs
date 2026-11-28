@@ -1076,6 +1076,8 @@ mod prefetch_tests;
 #[cfg(test)]
 mod push_tests;
 #[cfg(test)]
+mod refresh_tests;
+#[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
 mod tests;

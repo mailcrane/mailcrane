@@ -312,12 +312,15 @@ impl<'a> FolderSyncer<'a> {
         Ok(row.details.selectable)
     }
 
+    /// A refresh brings the folder fully up to date: new messages, and also
+    /// messages moved or deleted elsewhere and flags changed elsewhere
+    /// (#612), through [`Self::sync_changes`]'s best strategy. Before #612 it
+    /// only fetched new messages, so a pull-to-refresh never noticed a move,
+    /// and the list stayed wrong until the app restarted. A folder with
+    /// nothing stored, or renumbered, still gets a first sync there; a
+    /// `\Noselect` folder still does nothing.
     async fn sync_folder_inner(&mut self, folder: FolderId) -> Result<usize, SyncError> {
-        if !self.selectable(folder)? {
-            return Ok(0);
-        }
-        let (_, info, _) = self.select(folder).await?;
-        self.fill_newest(folder, &info).await
+        Ok(self.sync_changes_inner(folder).await?.new)
     }
 
     /// With the folder selected: fetches the newest `initial_count`

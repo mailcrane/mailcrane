@@ -533,3 +533,117 @@ proptest! {
         prop_assert!(finals.windows(2).all(|w| w[0] == w[1]));
     }
 }
+
+/// A pull-to-refresh: `sync_folder`, as the apps call it (#612).
+async fn refresh(
+    store: &Store,
+    session: &mut Session,
+    events: &Events,
+    account: AccountId,
+    folder: FolderId,
+) -> usize {
+    FolderSyncer::new(store, session, events, account, SyncConfig::default())
+        .sync_folder(folder)
+        .await
+        .expect("refreshes")
+}
+
+/// #612: a refresh picks up a message moved away or deleted elsewhere and
+/// flags changed elsewhere, with each strategy, and new mail in the same
+/// refresh. Before, it only fetched new mail, so the moved message stayed
+/// in the list until the app restarted.
+#[tokio::test]
+async fn a_refresh_picks_up_moves_and_flag_changes_with_each_strategy() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(10, quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+
+        // Another device moves one away (gone from the Inbox), flags one and
+        // reads one; and one arrives.
+        mailbox.expunge(INBOX, 4).await;
+        mailbox.add_flag(INBOX, 2, "\\Flagged").await;
+        mailbox.add_flag(INBOX, 3, "\\Seen").await;
+        mailbox.deliver(INBOX, raw(11)).await;
+        let before = events.all().len();
+
+        let new = refresh(&store, &mut session, &events, account, folder).await;
+        assert_eq!(new, 1, "the new message is counted, {quirk:?}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "the store matches the server, {quirk:?}"
+        );
+        assert!(
+            !store.list_uids(folder).expect("uids").contains(&4),
+            "{quirk:?}"
+        );
+        assert!(
+            events.all().iter().skip(before).any(
+                |e| matches!(e, CoreEvent::MessagesChanged { folder_id } if *folder_id == folder)
+            ),
+            "the list is told, {quirk:?}"
+        );
+    }
+}
+
+/// #612, tricky input 1: the only stored message moves away. The folder ends
+/// up empty, and the next refresh doesn't bring the message back.
+#[tokio::test]
+async fn a_refresh_after_the_only_message_moved_leaves_the_folder_empty() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(1, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+
+        imap.mailbox().expunge(INBOX, 1).await;
+        assert_eq!(
+            refresh(&store, &mut session, &events, account, folder).await,
+            0
+        );
+        assert!(
+            store.list_uids(folder).expect("uids").is_empty(),
+            "{quirk:?}"
+        );
+        assert_eq!(
+            refresh(&store, &mut session, &events, account, folder).await,
+            0
+        );
+        assert!(
+            store.list_uids(folder).expect("uids").is_empty(),
+            "{quirk:?}"
+        );
+    }
+}
+
+/// #612, tricky input 3: a UIDVALIDITY change between two refreshes resets
+/// the folder, as before.
+#[tokio::test]
+async fn a_refresh_resets_a_renumbered_folder() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(10, quirk, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+
+        imap.mailbox().set_uidvalidity(2);
+        imap.mailbox().replace_folder(INBOX, raws(3)).await;
+        assert_eq!(
+            refresh(&store, &mut session, &events, account, folder).await,
+            3
+        );
+        assert_eq!(
+            store.list_uids(folder).expect("uids"),
+            [1, 2, 3],
+            "{quirk:?}"
+        );
+        let row = store.get_folder(folder).expect("folder").expect("exists");
+        assert_eq!(row.details.uidvalidity, Some(2), "{quirk:?}");
+    }
+}

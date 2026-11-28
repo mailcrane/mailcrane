@@ -101,7 +101,10 @@ impl FolderSyncer<'_> {
         self.report(result)
     }
 
-    async fn sync_changes_inner(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
+    pub(super) async fn sync_changes_inner(
+        &mut self,
+        folder: FolderId,
+    ) -> Result<SyncReport, SyncError> {
         if !self.selectable(folder)? {
             return Ok(SyncReport {
                 strategy: Strategy::NotSelectable,
