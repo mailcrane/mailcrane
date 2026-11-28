@@ -8,7 +8,9 @@ use crate::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, FolderId, NewAccount, NewFolder, RemoteFlags, Security, Store};
 use mailcrane_testkit::{FakeImap, Fault, Quirk};
-use proptest::prelude::{any, prop, prop_assert, prop_oneof, proptest, Just, ProptestConfig};
+use proptest::prelude::{
+    any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, Just, ProptestConfig,
+};
 use proptest::strategy::Strategy as _;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -845,10 +847,12 @@ async fn a_held_back_flag_change_is_applied_once_the_queued_action_is_gone() {
                     four.flags.flagged,
                     "the free one applies, {quirk:?} {nomodseq}"
                 );
-                assert_eq!(
-                    stored_modseq(&store, folder),
-                    before,
-                    "the modseq stays below the held change, {quirk:?} {nomodseq} round {round}"
+                // Below the held change: the old modseq, or none once a NOMODSEQ
+                // compare ran (never one the server hasn't vouched for, #659 review).
+                let saved = stored_modseq(&store, folder);
+                assert!(
+                    saved == before || (nomodseq && saved.is_none()),
+                    "the modseq stays below the held change, {quirk:?} {nomodseq} round {round}: {saved:?}"
                 );
             }
 
@@ -872,6 +876,57 @@ async fn a_held_back_flag_change_is_applied_once_the_queued_action_is_gone() {
 /// #632, tricky input 1: the held message is also expunged on the server.
 /// The expunge applies, and a QRESYNC `VANISHED` for it again later is
 /// harmless.
+/// #659 review: the server's HIGHESTMODSEQ goes back while an action is
+/// queued. The compare holds the change back but never saves a modseq above
+/// the server's, which would make `CHANGEDSINCE` skip everything until the
+/// server got there; once the action is gone, the change arrives.
+#[tokio::test]
+async fn a_held_back_change_after_a_modseq_reset_never_saves_a_modseq_above_the_server() {
+    for quirk in [None, Some(Quirk::NoQresync)] {
+        let imap = fake(10, quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let id = message_id(&store, folder, 2);
+        crate::actions::apply_action(
+            &store,
+            &[id],
+            crate::actions::Action::MarkRead,
+            ACTION_NOW,
+            &events,
+        )
+        .expect("applies");
+        mailbox.reset_modseq(INBOX).await;
+        mailbox.add_flag(INBOX, 2, "\\Flagged").await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Compare, "{quirk:?}");
+        let server = mailbox
+            .highest_modseq(INBOX)
+            .await
+            .and_then(|m| i64::try_from(m).ok());
+        let saved = stored_modseq(&store, folder);
+        assert!(
+            saved.is_none() || saved <= server,
+            "saved {saved:?}, server at {server:?}, {quirk:?}"
+        );
+        let two = store_state(&store, folder)
+            .into_iter()
+            .find(|r| r.uid == 2)
+            .expect("uid 2");
+        assert!(two.flags.seen && !two.flags.flagged, "held, {quirk:?}");
+
+        assert!(crate::actions::undo(&store, id, &events).expect("undo"));
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{quirk:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_held_back_message_expunged_elsewhere_is_removed() {
     for (quirk, _) in STRATEGIES {
@@ -900,6 +955,123 @@ async fn a_held_back_message_expunged_elsewhere_is_removed() {
                 !store.list_uids(folder).expect("uids").contains(&3),
                 "{quirk:?}"
             );
+        }
+    }
+}
+
+/// One step of the #659 oracle: local actions and their undo and replay,
+/// interleaved with other clients' changes, syncs and a server that loses
+/// its mod-sequences.
+#[derive(Debug, Clone)]
+enum Step {
+    Remote(Op),
+    Local(usize, usize),
+    Undo,
+    Replay,
+    Sync,
+    ResetModseq,
+}
+
+const LOCAL_ACTIONS: [crate::actions::Action; 4] = [
+    crate::actions::Action::MarkRead,
+    crate::actions::Action::MarkUnread,
+    crate::actions::Action::Flag,
+    crate::actions::Action::Unflag,
+];
+
+fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+    prop_oneof![
+        3 => op().prop_map(Step::Remote),
+        3 => (any::<usize>(), 0..LOCAL_ACTIONS.len()).prop_map(|(i, a)| Step::Local(i, a)),
+        1 => Just(Step::Undo),
+        2 => Just(Step::Replay),
+        2 => Just(Step::Sync),
+        1 => Just(Step::ResetModseq),
+    ]
+}
+
+/// Runs `steps` with one strategy; then sends everything still queued, syncs
+/// once more, and returns (store, server).
+async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Vec<RemoteFlags>) {
+    const START: usize = 6;
+    let imap = fake(START, quirk, &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    let mut next = START;
+    let mut acted: Vec<mailcrane_store::MessageId> = Vec::new();
+    for s in steps {
+        match s {
+            Step::Remote(op) => apply_op(&imap, op, &mut next).await,
+            Step::Local(i, a) => {
+                let uids = store.list_uids(folder).expect("uids");
+                if let Some(uid) = uids.get(i.checked_rem(uids.len()).unwrap_or(0)).copied() {
+                    let id = message_id(&store, folder, uid);
+                    if crate::actions::apply_action(
+                        &store,
+                        &[id],
+                        LOCAL_ACTIONS[*a],
+                        ACTION_NOW,
+                        &events,
+                    )
+                    .is_ok()
+                    {
+                        acted.push(id);
+                    }
+                }
+            }
+            Step::Undo => {
+                if let Some(id) = acted.pop() {
+                    let _ = crate::actions::undo(&store, id, &events);
+                }
+            }
+            Step::Replay => {
+                crate::actions::replay(&store, &mut session, &events, account, ACTION_NOW)
+                    .await
+                    .expect("replay");
+            }
+            Step::Sync => {
+                sync_changes(&store, &mut session, &events, account, folder).await;
+            }
+            Step::ResetModseq => imap.mailbox().reset_modseq(INBOX).await,
+        }
+    }
+    for _ in 0..4 {
+        if store.pending_ops(account).expect("ops").is_empty() {
+            break;
+        }
+        crate::actions::replay(&store, &mut session, &events, account, ACTION_NOW)
+            .await
+            .expect("replay");
+    }
+    assert!(
+        store.pending_ops(account).expect("ops").is_empty(),
+        "{quirk:?}: still queued after replays"
+    );
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    (store_state(&store, folder), server_state(&imap).await)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// #659 review's oracle: whatever the interleaving of local actions,
+    /// undo, replay, remote changes, syncs and modseq resets, once nothing is
+    /// queued and one more sync runs, the store's flags equal the server's,
+    /// with every strategy. A change held back for a queued action is never
+    /// lost, and no modseq skips one.
+    #[test]
+    fn held_back_changes_are_never_lost_whatever_the_interleaving(
+        steps in prop::collection::vec(step(), 1..24)
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for (quirk, _) in STRATEGIES {
+            let (store, server) = runtime.block_on(run_held(quirk, &steps));
+            prop_assert_eq!(store, server, "{:?} {:?}", quirk, steps);
         }
     }
 }

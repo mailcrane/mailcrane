@@ -320,10 +320,16 @@ impl FolderSyncer<'_> {
         // store none, so the next sync compares again. If a change was held
         // back for a queued action, keep the old modseq, so the next
         // CONDSTORE sync asks for it again (#632): cheaper than a compare.
+        // Only when it isn't above the server's: compare also runs after the
+        // server's HIGHESTMODSEQ went back, and `CHANGEDSINCE` from a modseq
+        // the server hasn't reached would skip every change until it does
+        // (#659 review). Then store none, and compare again next time.
         let highest = if !fetched.skipped.is_empty() {
             None
         } else if applied.held_back > 0 {
-            cached.modseq
+            cached
+                .modseq
+                .filter(|m| info.highestmodseq.is_some_and(|server| *m <= server))
         } else {
             info.highestmodseq
         };

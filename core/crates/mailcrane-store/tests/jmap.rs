@@ -173,13 +173,63 @@ fn an_upsert_keeps_a_queued_flag_change_until_its_op_is_done() -> R {
         )?
         .ok_or("queued")?;
     assert!(seen(&store)?);
-    // The server's state from before the replay arrives: the row stays read.
-    store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    // The server's state from before the replay arrives: the row stays read,
+    // and the caller hears it was held back, so it keeps its Email state.
+    let upserted = store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1")?;
     assert!(seen(&store)?, "the queued mark-read isn't reverted");
+    assert!(upserted.held_back, "reported, so the state isn't advanced");
+    // The server already agreeing is nothing held back.
+    assert!(
+        !store
+            .upsert_jmap_email_checked(&header(inbox, true), "e1", "b1")?
+            .held_back
+    );
 
     // Once the op is done, the server's flags count again.
     store.complete_op(op, false)?;
-    store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    let upserted = store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1")?;
     assert!(!seen(&store)?, "the server's flags apply after the op");
+    assert!(!upserted.held_back);
+    Ok(())
+}
+
+/// #659 review: a queued op is matched by row id, folder and UID, never by
+/// row id alone. A row deleted by a sync and its id reused by another email
+/// (no AUTOINCREMENT yet) doesn't inherit the stale op's hold.
+#[test]
+fn a_reused_row_id_does_not_inherit_a_stale_queued_op() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    store.set_jmap_mailbox(inbox, "mb-inbox")?;
+    let old = store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    let old_uid = store
+        .get_message_header(old)?
+        .map(|h| h.details.uid)
+        .ok_or("row")?;
+    store
+        .queue_op(
+            a,
+            OpKind::MarkRead,
+            inbox,
+            None,
+            &[OpMessage {
+                message_id: old,
+                uid: old_uid,
+            }],
+            100,
+        )?
+        .ok_or("queued")?;
+    // The server removed e1; its row goes, the op stays queued.
+    store.delete_message_rows(&[old])?;
+    let new = store.upsert_jmap_email(&header(inbox, false), "e2", "b2")?;
+    assert_eq!(new, old, "the row id is reused (the case under test)");
+    // e2 is read elsewhere: nothing of its own is queued, so it applies.
+    let upserted = store.upsert_jmap_email_checked(&header(inbox, true), "e2", "b2")?;
+    assert!(!upserted.held_back);
+    assert_eq!(
+        store.get_message_header(new)?.map(|h| h.details.flags.seen),
+        Some(true)
+    );
     Ok(())
 }

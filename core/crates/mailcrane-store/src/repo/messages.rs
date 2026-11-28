@@ -1,4 +1,4 @@
-use super::narrow;
+use super::{narrow, HAS_QUEUED_OP};
 use crate::{
     BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewAttachment,
     NewMessageHeader, RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
@@ -220,18 +220,24 @@ impl Store {
             for uid in expunged {
                 changed = changed.saturating_add(delete.execute(params![folder.0, uid])?);
             }
-            let mut update = tx.prepare(
+            let mut update = tx.prepare(&format!(
                 "UPDATE messages SET seen = ?3, flagged = ?4, answered = ?5, draft = ?6,                  deleted = ?7, keywords_json = ?8                  WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4                  OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7                  OR keywords_json IS NOT ?8) \
-                 AND id NOT IN (SELECT message_id FROM pending_op_messages)",
-            )?;
+                 AND NOT {HAS_QUEUED_OP}"
+            ))?;
             // The same rows the update leaves alone because of a queued op,
             // when the server's flags differ: a change held back (#632).
-            let mut held = tx.prepare(
+            let mut held = tx.prepare(&format!(
                 "SELECT count(*) FROM messages \
                  WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4 \
                  OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7 \
                  OR keywords_json IS NOT ?8) \
-                 AND id IN (SELECT message_id FROM pending_op_messages)",
+                 AND {HAS_QUEUED_OP}"
+            ))?;
+            // A folder with nothing queued holds nothing back: skip the count (#659 review).
+            let folder_has_ops: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending_ops WHERE folder_id = ?1)",
+                params![folder.0],
+                |r| r.get(0),
             )?;
             for f in flags {
                 let row = params![
@@ -244,8 +250,10 @@ impl Store {
                     f.flags.deleted,
                     f.keywords_json
                 ];
-                let n: i64 = held.query_row(row, |r| r.get(0))?;
-                held_back = held_back.saturating_add(usize::try_from(n).unwrap_or(0));
+                if folder_has_ops {
+                    let n: i64 = held.query_row(row, |r| r.get(0))?;
+                    held_back = held_back.saturating_add(usize::try_from(n).unwrap_or(0));
+                }
                 changed = changed.saturating_add(update.execute(params![
                     folder.0,
                     f.uid,
