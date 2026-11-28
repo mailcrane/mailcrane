@@ -343,7 +343,11 @@ class UniffiMailboxCore(
     ): BulkApplied {
         val applied =
             withContext(io) {
-                if (undoable) engine.applyUndoableBulkAction(selection, action) else engine.applyBulkAction(selection, action)
+                if (undoable) {
+                    engine.applyUndoableBulkAction(selection, action)
+                } else {
+                    engine.applyBulkAction(selection, action)
+                }
             }
         applied.accountIds.forEach { replaySoon(it, if (undoable) UNDO_HOLD_MS + 500 else 0) }
         return applied
