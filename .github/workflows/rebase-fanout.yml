@@ -1,0 +1,175 @@
+# Tells a fleet PR's owner when it needs attention because of something that
+# happened elsewhere, which gives the PR itself no event (#691):
+#
+#   needs-rebase    on every push to main, each open fleet PR into main is
+#                   checked. One that now conflicts gets the label and one
+#                   comment naming the files both sides changed since the PR
+#                   branched; the label comes off once it merges cleanly again.
+#   queue-ejected   when the merge queue drops a fleet PR, it gets the label
+#                   and a comment with GitHub's reason; the label comes off
+#                   when it is queued again.
+#
+# The comment names the owner's seat in bold, taken from the PR's own
+# comments (the first dev or docs seat that signed one), never as an
+# @-mention: seat names aren't GitHub logins.
+#
+# It checks out nothing and runs no PR code: it reads PR metadata and writes
+# labels and comments only. Event data reaches the scripts through env, never
+# through ${{ }} in the script. Third-party actions are pinned to a commit
+# SHA; the comment gives the version it was taken from.
+name: Rebase fan-out
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [dequeued, enqueued]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # On main only the newest push matters; each queue event runs.
+  group: rebase-fanout-${{ github.event_name }}-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  needs-rebase:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const LABEL = 'needs-rebase';
+            const SEAT = /^\*\*(mailbot\.(?:dev\d+|docs)):\*\*/;
+
+            // The seat that owns a PR: the first dev or docs seat that signed one of its comments.
+            async function seatOf(number) {
+              const comments = [
+                ...(await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 })),
+                ...(await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number: number, per_page: 100 })),
+              ].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+              for (const c of comments) {
+                const m = SEAT.exec(c.body || '');
+                if (m) return m[1];
+              }
+              return null;
+            }
+
+            // GitHub works mergeability out lazily after a push: ask again while it says UNKNOWN.
+            async function mergeable(number) {
+              for (let attempt = 0; attempt < 8; attempt++) {
+                const r = await github.graphql(
+                  'query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$n){mergeable}}}',
+                  { owner, repo, n: number },
+                );
+                const state = r.repository.pullRequest.mergeable;
+                if (state !== 'UNKNOWN') return state;
+                await new Promise(resolve => setTimeout(resolve, 10000));
+              }
+              return 'UNKNOWN';
+            }
+
+            // Files the PR changes that main also changed since the PR branched: where the conflict is.
+            async function overlap(pr) {
+              const mine = (await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 }))
+                .flatMap(f => [f.filename, f.previous_filename].filter(Boolean));
+              // Three dots: what main changed since its merge base with the PR.
+              const theirs = new Set();
+              let page = 1;
+              for (;;) {
+                const r = await github.rest.repos.compareCommitsWithBasehead({
+                  owner, repo, basehead: `${pr.head.sha}...main`, per_page: 100, page,
+                });
+                for (const f of r.data.files || []) {
+                  theirs.add(f.filename);
+                  if (f.previous_filename) theirs.add(f.previous_filename);
+                }
+                if (!r.data.files || r.data.files.length < 100 || page >= 30) break;
+                page++;
+              }
+              return [...new Set(mine.filter(f => theirs.has(f)))].sort();
+            }
+
+            const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base: 'main', per_page: 100 });
+            for (const pr of prs) {
+              const labels = pr.labels.map(l => l.name);
+              if (!labels.includes('fleet')) continue;
+              const has = labels.includes(LABEL);
+              const state = await mergeable(pr.number);
+              core.info(`#${pr.number}: ${state}`);
+              if (state === 'CONFLICTING' && !has) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: [LABEL] });
+                const seat = await seatOf(pr.number);
+                const files = await overlap(pr);
+                const list = files.length
+                  ? files.slice(0, 20).map(f => `- \`${f}\``).join('\n') + (files.length > 20 ? `\n- and ${files.length - 20} more` : '')
+                  : '- (none in common: the conflict is in a rename or a file both added)';
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: pr.number,
+                  body: `${seat ? `**${seat}**: ` : ''}this PR conflicts with \`main\` after ${context.sha.slice(0, 8)}. ` +
+                        `Merge \`main\` in (or rebase) and push. Files both sides changed since this branched:\n\n${list}\n\n` +
+                        `(\`${LABEL}\`, from the rebase fan-out, #691. The label comes off by itself once it merges cleanly.)`,
+                });
+              } else if (state === 'MERGEABLE' && has) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name: LABEL });
+              }
+            }
+
+  queue-ejected:
+    if: >-
+      github.event_name == 'pull_request' &&
+      contains(github.event.pull_request.labels.*.name, 'fleet')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ACTION: ${{ github.event.action }}
+          # GitHub's reason for a dequeue, e.g. MERGE_CONFLICT, CI_FAILURE, MANUAL.
+          REASON: ${{ github.event.reason }}
+          PR: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const LABEL = 'queue-ejected';
+            const SEAT = /^\*\*(mailbot\.(?:dev\d+|docs)):\*\*/;
+            const number = Number(process.env.PR);
+            const labels = (await github.rest.issues.listLabelsOnIssue({ owner, repo, issue_number: number, per_page: 100 }))
+              .data.map(l => l.name);
+            if (process.env.ACTION === 'enqueued') {
+              if (labels.includes(LABEL)) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name: LABEL });
+              }
+              return;
+            }
+            // A merged PR also leaves the queue: nothing to say then.
+            const pr = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+            if (pr.merged || pr.state !== 'open') return;
+            // Only letters, digits and _ from the event, so nothing it holds can shape the comment.
+            const reason = (process.env.REASON || 'not given').replace(/[^A-Za-z0-9_]/g, '').slice(0, 40) || 'not given';
+            const comments = [
+              ...(await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 })),
+              ...(await github.paginate(github.rest.pulls.listReviewComments, { owner, repo, pull_number: number, per_page: 100 })),
+            ].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+            const seat = comments.map(c => SEAT.exec(c.body || '')).find(Boolean)?.[1];
+            if (!labels.includes(LABEL)) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [LABEL] });
+            }
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: number,
+              body: `${seat ? `**${seat}**: ` : ''}the merge queue removed this PR (reason: \`${reason}\`). ` +
+                    `Fix what that names (a conflict: merge \`main\` in; a CI failure: see the queue's run), push, ` +
+                    `and tell the lead so it can queue it again.\n\n(\`${LABEL}\`, from the rebase fan-out, #691. ` +
+                    `The label comes off by itself when it is queued again.)`,
+            });
