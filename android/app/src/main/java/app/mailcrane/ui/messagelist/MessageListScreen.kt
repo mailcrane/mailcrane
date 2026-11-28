@@ -22,10 +22,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxDefaults
@@ -74,14 +72,14 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
-import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.EmptyFolderState
+import app.mailcrane.ui.components.followUndoOffers
+import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -122,10 +120,20 @@ fun MessageListScreen(
     LaunchedEffect(viewModel) {
         viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
     }
+    // Swipes' and bulk actions' Undo: only the newest shows, for what is left of its own window (#656).
     LaunchedEffect(viewModel) {
-        viewModel.undoOffers.collect { offer ->
-            if (showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
-        }
+        followUndoOffers(
+            offers = viewModel.undoOffer,
+            timeLeft = viewModel::undoTimeLeft,
+            show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
+            onUndo = { offer ->
+                when (offer) {
+                    is UndoOffer -> viewModel.undo(offer.messageId)
+                    is BulkUndoOffer -> viewModel.undoBulk(offer.messageIds)
+                }
+            },
+            onDone = viewModel::undoOfferDone,
+        )
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     var moving by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -168,27 +176,7 @@ fun MessageListScreen(
     LaunchedEffect(viewModel) {
         viewModel.actionsUndone.collect { message -> snackbar.showSnackbar(resources.getString(message)) }
     }
-    // Multi-select (M4-14).
-    LaunchedEffect(viewModel) {
-        viewModel.bulkUndoOffers.collect { offer ->
-            val count = offer.messageIds.size
-            val text = resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
-            // A permanent delete is said, with no Undo it couldn't keep.
-            if (offer.kind == BulkUndoKind.DELETED_FOR_GOOD) {
-                snackbar.showSnackbar(text)
-                return@collect
-            }
-            val result =
-                withTimeoutOrNull(UNDO_WINDOW_MS) {
-                    snackbar.showSnackbar(
-                        message = text,
-                        actionLabel = resources.getString(R.string.undo_send_undo),
-                        duration = SnackbarDuration.Indefinite,
-                    )
-                }
-            if (result == SnackbarResult.ActionPerformed) viewModel.undoBulk(offer.messageIds)
-        }
-    }
+    // Multi-select (M4-14): its Undo offers come with the swipes' above.
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { targets ->
         MoveDialog(folders = targets, onPick = viewModel::bulkMove, onDismiss = viewModel::cancelMove)
@@ -623,22 +611,32 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.BUSY -> R.string.sync_error_busy
     }
 
-/** Shows "Archived · Undo" or "Deleted · Undo" for [offer] for [UNDO_WINDOW_MS]; true if Undo was tapped. */
-internal suspend fun showSwipeUndo(
+/**
+ * Shows [offer]: "Archived · Undo", "Deleted · Undo" or "3 archived · Undo" for [timeLeftMs] at most; true
+ * if Undo was tapped. A permanent delete is said, with no Undo it couldn't keep.
+ */
+internal suspend fun showListUndo(
     snackbar: SnackbarHostState,
     resources: Resources,
-    offer: UndoOffer,
+    offer: ListUndoOffer,
+    timeLeftMs: Long,
 ): Boolean {
-    val label = if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived
-    val result =
-        withTimeoutOrNull(UNDO_WINDOW_MS) {
-            snackbar.showSnackbar(
-                message = resources.getString(label),
-                actionLabel = resources.getString(R.string.undo_send_undo),
-                duration = SnackbarDuration.Indefinite,
-            )
+    val text =
+        when (offer) {
+            is UndoOffer ->
+                resources.getString(
+                    if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived,
+                )
+            is BulkUndoOffer -> {
+                val count = offer.messageIds.size
+                resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
+            }
         }
-    return result == SnackbarResult.ActionPerformed
+    if (offer is BulkUndoOffer && offer.kind == BulkUndoKind.DELETED_FOR_GOOD) {
+        snackbar.showSnackbar(text)
+        return false
+    }
+    return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs)
 }
 
 /** Whether swiping [action] takes the message out of the list it's in (archive, delete). */

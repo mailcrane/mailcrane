@@ -15,9 +15,11 @@ import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.ThreadSummary
+import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.UndoClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -38,6 +40,16 @@ import org.junit.Before
 import org.junit.Test
 
 private const val FOLDER = 7L
+
+/** A test clock for Undo windows: [now] is whatever the test sets. */
+internal class TestUndoClock(
+    var now: Long = 0,
+) : UndoClock {
+    override fun now(): Long = now
+}
+
+/** The bulk action's offer on screen, Undo or "deleted for good". */
+private fun MessageListViewModel.bulkOffer(): BulkUndoOffer = undoOffer.value as BulkUndoOffer
 
 private fun summary(id: Long) =
     MessageSummary(
@@ -193,7 +205,7 @@ class MessageListViewModelTest {
     @Test
     fun showsFirstPageNewestFirstAndSyncsOnOpen() {
         val core = FakeMailbox(stored = 120)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         val state = vm.state.value
         assertFalse(state.isLoading)
         assertFalse(state.isRefreshing)
@@ -205,7 +217,7 @@ class MessageListViewModelTest {
     @Test
     fun refreshShowsProgressUntilSyncFinishes() {
         val core = FakeMailbox(stored = 3)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         val gate = CompletableDeferred<Unit>()
         core.syncGate = gate
         vm.refresh()
@@ -220,7 +232,7 @@ class MessageListViewModelTest {
     fun failedRefreshStopsProgressAndReportsTheError() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             core.syncFailure = SyncErrorKind.NETWORK
             vm.refresh()
             assertFalse(vm.state.value.isRefreshing)
@@ -232,7 +244,7 @@ class MessageListViewModelTest {
     fun aBusyDatabaseIsNotReportedAsAnError() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             // Another sync was saving at the same time (issue #282): no snackbar.
             core.syncFailure = SyncErrorKind.BUSY
             vm.refresh()
@@ -246,7 +258,7 @@ class MessageListViewModelTest {
     @Test
     fun scrollingShowsMoreStoredMessagesBeforeAskingTheServer() {
         val core = FakeMailbox(stored = 120, onServer = 100)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.loadMore()
         assertEquals(100, vm.state.value.messages.size)
         assertEquals(0, core.loadOlderCalls)
@@ -261,7 +273,7 @@ class MessageListViewModelTest {
     @Test
     fun loadOlderIsCalledOncePerPageWhileOneIsRunning() {
         val core = FakeMailbox(stored = 10, onServer = 100)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         val gate = CompletableDeferred<Unit>()
         core.loadOlderGate = gate
         vm.loadMore()
@@ -277,7 +289,7 @@ class MessageListViewModelTest {
     @Test
     fun stopsAskingOnceTheServerHasNoOlderMessages() {
         val core = FakeMailbox(stored = 10, onServer = 0)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.loadMore()
         assertTrue(vm.state.value.endReached)
         vm.loadMore()
@@ -287,7 +299,7 @@ class MessageListViewModelTest {
     @Test
     fun messagesChangedReloadsTheLoadedRange() {
         val core = FakeMailbox(stored = 120)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.loadMore()
         assertEquals(100, vm.state.value.messages.size)
 
@@ -304,7 +316,7 @@ class MessageListViewModelTest {
     fun anUndoneActionIsReportedOnce() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             core.events.tryEmit(CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.PROTOCOL))
             vm.actionsUndone.first()
             assertEquals(3, vm.state.value.messages.size)
@@ -315,7 +327,7 @@ class MessageListViewModelTest {
         runTest {
             // #541: a reset drops several changes at once, and a refusal can follow before the snackbar shows.
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             val reset = CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.FOLDER_RESET)
             core.events.tryEmit(reset)
             core.events.tryEmit(reset.copy(messageIds = listOf(8L)))
@@ -339,7 +351,7 @@ class MessageListViewModelTest {
     @Test
     fun eventsForOtherFoldersAreIgnored() {
         val core = FakeMailbox(stored = 3)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         core.messages = emptyList()
         core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER + 1))
         core.events.tryEmit(CoreEvent.SyncError(1, SyncErrorKind.AUTH))
@@ -349,7 +361,7 @@ class MessageListViewModelTest {
     @Test
     fun readsALargeFolderInChunksTheCoreAccepts() {
         val core = FakeMailbox(stored = 5_000)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         repeat(30) { vm.loadMore() }
         assertEquals(31 * MessageListViewModel.PAGE_SIZE, vm.state.value.messages.size)
         assertEquals(
@@ -362,7 +374,7 @@ class MessageListViewModelTest {
     @Test
     fun scrollingReadsOnlyTheNextPage() {
         val core = FakeMailbox(stored = 5_000)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         val before = core.rowsRead
         repeat(30) { vm.loadMore() }
         assertEquals(30 * MessageListViewModel.PAGE_SIZE, core.rowsRead - before)
@@ -372,7 +384,7 @@ class MessageListViewModelTest {
     fun failedFirstReadShowsAnErrorState() {
         val core = FakeMailbox(stored = 3)
         core.listFailure = SyncErrorKind.STORAGE
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         assertEquals(SyncErrorKind.STORAGE, vm.state.value.loadError)
         assertFalse(vm.state.value.isLoading)
 
@@ -386,7 +398,7 @@ class MessageListViewModelTest {
     fun swipesRunThroughTheCoreAndArchiveOffersUndo() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             val unread = summary(1)
             vm.swipe(unread, SwipeAction.READ_UNREAD)
             vm.swipe(unread.copy(isSeen = true), SwipeAction.READ_UNREAD)
@@ -405,17 +417,61 @@ class MessageListViewModelTest {
                 core.swiped,
             )
             vm.swipe(unread, SwipeAction.ARCHIVE)
-            assertEquals(UndoOffer(1, SwipeAction.ARCHIVE), vm.undoOffers.first())
+            assertEquals(UndoOffer(1, SwipeAction.ARCHIVE, 0), vm.undoOffer.value)
             vm.swipe(unread, SwipeAction.DELETE)
-            assertEquals(UndoOffer(1, SwipeAction.DELETE), vm.undoOffers.first())
+            assertEquals(UndoOffer(1, SwipeAction.DELETE, 0), vm.undoOffer.value)
             assertEquals(listOf(MessageAction.Archive to true, MessageAction.Delete to true), core.swiped.takeLast(2))
+        }
+
+    @Test
+    fun aNewerUndoOfferReplacesTheOlderAndKeepsItsOwnWindow() =
+        runTest {
+            // #656: two swipes 1 s apart. A queue showed the second offer only once the first had gone,
+            // from 5 s to 10 s after its action, past the core's hold for it.
+            val core = FakeMailbox(stored = 2)
+            val clock = TestUndoClock()
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, clock)
+            vm.swipe(summary(1), SwipeAction.DELETE)
+            val first = vm.undoOffer.value
+            assertEquals(UndoOffer(1, SwipeAction.DELETE, 0), first)
+            assertEquals("a single swipe gets the full window", UNDO_WINDOW_MS, vm.undoTimeLeft(checkNotNull(first)))
+            clock.now = 1_000
+            vm.swipe(summary(2), SwipeAction.DELETE)
+            val second = vm.undoOffer.value
+            assertEquals("only the newest is on offer", UndoOffer(2, SwipeAction.DELETE, 1_000), second)
+            assertEquals(UNDO_WINDOW_MS, vm.undoTimeLeft(checkNotNull(second)))
+            // The replaced offer's screen finishing doesn't take the newer one away.
+            vm.undoOfferDone(first)
+            assertEquals(second, vm.undoOffer.value)
+            clock.now = 1_000 + UNDO_WINDOW_MS - 1
+            assertEquals(1L, vm.undoTimeLeft(second))
+            clock.now = 1_000 + UNDO_WINDOW_MS
+            assertEquals("never shown past its own window", 0L, vm.undoTimeLeft(second))
+            vm.undoOfferDone(second)
+            assertNull(vm.undoOffer.value)
+        }
+
+    @Test
+    fun aBulkOfferReplacesASwipeOfferToo() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val clock = TestUndoClock()
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, clock)
+            vm.swipe(summary(1), SwipeAction.ARCHIVE)
+            clock.now = 500
+            vm.toggleMessage(3)
+            vm.toggleMessage(2)
+            vm.bulk(BulkAction.ARCHIVE)
+            val offer = vm.bulkOffer()
+            assertEquals(BulkUndoKind.ARCHIVED, offer.kind)
+            assertEquals(500L, offer.offeredAt)
         }
 
     @Test
     fun undoTooLateAndRefusedSwipesAreExplained() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { undoResult = false }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.undo(1)
             assertEquals(app.mailcrane.R.string.swipe_undo_too_late, vm.notices.first())
             core.actionFailure = ActionFailure.NoArchiveFolder()
@@ -426,7 +482,7 @@ class MessageListViewModelTest {
     @Test
     fun swipeSettingsReachTheList() {
         val settings = FakeAppSettings()
-        val vm = MessageListViewModel(FakeMailbox(stored = 1), settings, FOLDER)
+        val vm = MessageListViewModel(FakeMailbox(stored = 1), settings, FOLDER, TestUndoClock())
         assertEquals(SwipeAction.READ_UNREAD to SwipeAction.ARCHIVE, vm.swipes.value)
         kotlinx.coroutines.runBlocking { settings.setSwipeLeft(SwipeAction.DELETE) }
         assertEquals(SwipeAction.READ_UNREAD to SwipeAction.DELETE, vm.swipes.value)
@@ -442,7 +498,7 @@ class MessageListViewModelTest {
         runTest {
             val core = FakeMailbox(stored = 3).apply { threads = listOf(thread(2, 2u), thread(1, 1u)) }
             val settings = FakeAppSettings()
-            val vm = MessageListViewModel(core, settings, FOLDER)
+            val vm = MessageListViewModel(core, settings, FOLDER, TestUndoClock())
             assertTrue(vm.state.value.grouped)
             assertEquals(
                 listOf(2L, 1L),
@@ -470,7 +526,7 @@ class MessageListViewModelTest {
                         )
                     threads = listOf(thread(1, 2u))
                 }
-            val vm = MessageListViewModel(core, FakeAppSettings(), UNIFIED_FOLDER_ID)
+            val vm = MessageListViewModel(core, FakeAppSettings(), UNIFIED_FOLDER_ID, TestUndoClock())
             assertEquals(
                 listOf(9L, 8L),
                 vm.state.value.messages
@@ -494,7 +550,7 @@ class MessageListViewModelTest {
 
     @Test
     fun longPressStartsSelectionTapsToggleAndClearEndsIt() {
-        val vm = MessageListViewModel(FakeMailbox(stored = 5), FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(FakeMailbox(stored = 5), FakeAppSettings(), FOLDER, TestUndoClock())
         assertFalse(vm.state.value.selecting)
         vm.toggleMessage(5)
         vm.toggleMessage(4)
@@ -509,7 +565,7 @@ class MessageListViewModelTest {
     @Test
     fun aBulkActionIsOneCoreCallForEverySelectedRowAndEndsSelection() {
         val core = FakeMailbox(stored = 5)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.toggleMessage(5)
         vm.toggleMessage(3)
         vm.toggleThread(42)
@@ -528,7 +584,7 @@ class MessageListViewModelTest {
     fun readAndFlagTurnIntoUnreadAndUnflagWhenEverySelectedRowIs() {
         val core = FakeMailbox(stored = 3)
         core.messages = core.messages.map { it.copy(isSeen = true, isFlagged = it.id != 1L) }
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.toggleMessage(3)
         vm.toggleMessage(2)
         assertTrue(vm.state.value.allSelectedRead)
@@ -541,13 +597,13 @@ class MessageListViewModelTest {
     fun archiveOffersUndoForEveryMessageAndUndoTakesThemBack() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleMessage(3)
             vm.toggleMessage(2)
             vm.bulk(BulkAction.ARCHIVE)
             assertEquals(MessageAction.Archive, core.bulkCalls.single().second)
             assertTrue("waits for a possible undo", core.bulkCalls.single().third)
-            val offer = vm.bulkUndoOffers.first()
+            val offer = vm.bulkOffer()
             assertEquals(BulkUndoKind.ARCHIVED, offer.kind)
             assertEquals(setOf(3L, 2L), offer.messageIds.toSet())
             core.undoBulkResult = BulkUndo(2u, 0u)
@@ -559,7 +615,7 @@ class MessageListViewModelTest {
     fun undoThatCameTooLateForSomeSaysSo() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             core.undoBulkResult = BulkUndo(1u, 1u)
             vm.undoBulk(listOf(3, 2))
             assertEquals(R.string.bulk_undo_partly_late, vm.notices.first())
@@ -572,17 +628,17 @@ class MessageListViewModelTest {
     fun deleteThatDeletedForGoodSaysSo() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { deletedForGood = true }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleMessage(3)
             vm.bulk(BulkAction.DELETE)
-            assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkUndoOffers.first().kind)
+            assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkOffer().kind)
         }
 
     @Test
     fun aRefusedBulkActionSaysWhy() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             core.actionFailure = ActionFailure.NoArchiveFolder()
             vm.toggleMessage(3)
             vm.bulk(BulkAction.ARCHIVE)
@@ -596,7 +652,7 @@ class MessageListViewModelTest {
     @Test
     fun rowsThatLeaveTheListLeaveTheSelection() {
         val core = FakeMailbox(stored = 3)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.toggleMessage(3)
         vm.toggleMessage(2)
         core.messages = core.messages.filter { it.id != 3L }
@@ -610,7 +666,7 @@ class MessageListViewModelTest {
     @Test
     fun moveInAFolderOffersTheOtherFolders() {
         val core = FakeMailbox(stored = 3)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.toggleMessage(3)
         vm.startMove(listOf(folder(FOLDER, FolderRole.INBOX), folder(8)))
         assertEquals(listOf(8L), vm.moveTargets.value?.map { it.id })
@@ -632,7 +688,7 @@ class MessageListViewModelTest {
                         )
                     accountFolders = listOf(folder(20, FolderRole.INBOX), folder(21))
                 }
-            val vm = MessageListViewModel(core, FakeAppSettings(), UNIFIED_FOLDER_ID)
+            val vm = MessageListViewModel(core, FakeAppSettings(), UNIFIED_FOLDER_ID, TestUndoClock())
             vm.toggleMessage(9)
             vm.toggleMessage(8)
             vm.startMove(emptyList())
@@ -648,7 +704,7 @@ class MessageListViewModelTest {
     fun selectionSurvivesWhatARotationKeeps() {
         // Rotation keeps the view model; the selection lives there, not in the composable.
         val core = FakeMailbox(stored = 3)
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.toggleMessage(2)
         vm.refresh()
         assertEquals(setOf(2L), vm.state.value.selectedMessages)
@@ -658,7 +714,7 @@ class MessageListViewModelTest {
     fun aDeleteThatWouldBePermanentAsksFirstAndOffersNoUndo() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { forGood = 2 }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleMessage(3)
             vm.toggleMessage(2)
             vm.bulk(BulkAction.DELETE)
@@ -674,7 +730,7 @@ class MessageListViewModelTest {
             val (_, action, undoable) = core.bulkCalls.single()
             assertEquals(MessageAction.Delete, action)
             assertFalse("no undo window for a permanent delete", undoable)
-            assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkUndoOffers.first().kind)
+            assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkOffer().kind)
             assertFalse(vm.state.value.selecting)
         }
 
@@ -682,18 +738,18 @@ class MessageListViewModelTest {
     fun aDeleteToTrashDoesNotAskAndOffersUndo() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleMessage(3)
             vm.bulk(BulkAction.DELETE)
             assertEquals(0, vm.state.value.confirmDeleteForGood)
             assertTrue(core.bulkCalls.single().third)
-            assertEquals(BulkUndoKind.DELETED, vm.bulkUndoOffers.first().kind)
+            assertEquals(BulkUndoKind.DELETED, vm.bulkOffer().kind)
         }
 
     @Test
     fun clearingTheSelectionDropsThePermanentDeleteQuestion() {
         val core = FakeMailbox(stored = 3).apply { forGood = 1 }
-        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
         vm.toggleMessage(3)
         vm.bulk(BulkAction.DELETE)
         assertEquals(1, vm.state.value.confirmDeleteForGood)
@@ -721,7 +777,7 @@ class MessageListViewModelTest {
     fun anArchiveSwipeOnAConversationArchivesItsMessagesWithUndo() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.ARCHIVE)
             val (selection, action, undoable) = core.bulkCalls.single()
             assertEquals(listOf(4L), selection.threadIds)
@@ -729,7 +785,7 @@ class MessageListViewModelTest {
             assertTrue(selection.messageIds.isEmpty())
             assertEquals(MessageAction.Archive, action)
             assertTrue("waits for a possible undo", undoable)
-            val offer = vm.bulkUndoOffers.first()
+            val offer = vm.bulkOffer()
             assertEquals(BulkUndoKind.ARCHIVED, offer.kind)
             assertEquals(listOf(40L), offer.messageIds)
             assertFalse("a swipe doesn't start selection", vm.state.value.selecting)
@@ -739,7 +795,7 @@ class MessageListViewModelTest {
     fun readAndFlagSwipesOnAConversationGoByTheRow() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(unread = 2u), SwipeAction.READ_UNREAD)
             vm.swipeThread(swipedThread(unread = 0u), SwipeAction.READ_UNREAD)
             vm.swipeThread(swipedThread(flagged = false), SwipeAction.FLAG)
@@ -755,7 +811,7 @@ class MessageListViewModelTest {
     fun aDeleteSwipeOnAConversationThatWouldBePermanentAsksFirst() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { forGood = 3 }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.DELETE)
             assertEquals(3, vm.state.value.confirmDeleteForGood)
             assertTrue("nothing deleted before the answer", core.bulkCalls.isEmpty())
@@ -774,25 +830,25 @@ class MessageListViewModelTest {
     fun aDeleteSwipeOnAConversationToTrashOffersUndo() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.DELETE)
             assertEquals(0, vm.state.value.confirmDeleteForGood)
             assertEquals(MessageAction.Delete, core.bulkCalls.single().second)
-            assertEquals(BulkUndoKind.DELETED, vm.bulkUndoOffers.first().kind)
+            assertEquals(BulkUndoKind.DELETED, vm.bulkOffer().kind)
         }
 
     @Test
     fun aMoveSwipeOnAConversationMovesItsMessagesWithUndo() =
         runTest {
             val core = FakeMailbox(stored = 3)
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.MOVE)
             assertTrue("the screen asks for the folder first", core.bulkCalls.isEmpty())
             vm.moveThread(4, 9)
             val (selection, action, _) = core.bulkCalls.single()
             assertEquals(listOf(4L), selection.threadIds)
             assertEquals(MessageAction.Move(9), action)
-            assertEquals(BulkUndoKind.MOVED, vm.bulkUndoOffers.first().kind)
+            assertEquals(BulkUndoKind.MOVED, vm.bulkOffer().kind)
         }
 
     /** #504: a swipe or bulk action on a message coming back from snooze says so, not a generic error. */
@@ -800,7 +856,7 @@ class MessageListViewModelTest {
     fun actionsOnAWakingMessageSayItIsComingBack() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { actionFailure = ActionFailure.Waking() }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipe(core.messages.first(), SwipeAction.ARCHIVE)
             assertEquals(R.string.action_waking, vm.notices.first())
             vm.toggleMessage(3)
@@ -815,7 +871,7 @@ class MessageListViewModelTest {
     fun aSwipedConversationsDeleteQuestionOutlivesAReload() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { forGood = 3 }
-            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.DELETE)
             assertEquals(3, vm.state.value.confirmDeleteForGood)
             core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
