@@ -24,6 +24,7 @@ use crate::secrets::{SecretKey, SecretStore};
 
 pub(crate) mod reply;
 pub mod signature;
+pub mod templates;
 
 pub use reply::{prepare_reply, ReplyError, ReplyKind};
 

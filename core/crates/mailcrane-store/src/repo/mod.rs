@@ -16,6 +16,7 @@ mod search;
 mod server_rules;
 mod settings;
 mod snooze;
+mod templates;
 mod threads;
 
 pub use contacts::Correspondent;
@@ -37,6 +38,7 @@ pub use settings::{
 pub use snooze::{
     KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing,
 };
+pub use templates::{NewTemplate, Template, TemplateId};
 pub use threads::{ThreadSummary, UnthreadedMessage};
 
 use crate::error::StoreError;

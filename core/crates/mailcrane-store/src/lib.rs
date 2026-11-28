@@ -21,6 +21,7 @@ pub use repo::{
 };
 pub use repo::{JmapRow, Protocol};
 pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};
+pub use repo::{NewTemplate, Template, TemplateId};
 pub use repo::{ServerRules, ServerRulesState};
 
 use rusqlite::Connection;

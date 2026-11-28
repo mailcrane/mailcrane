@@ -32,6 +32,7 @@ pub mod secrets;
 pub mod settings;
 pub mod snooze;
 pub mod sync;
+pub mod templates;
 pub mod threads;
 pub mod unsubscribe;
 pub mod widget;

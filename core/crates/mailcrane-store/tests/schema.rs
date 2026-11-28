@@ -56,6 +56,8 @@ fn every_table_and_index_exists() -> R {
             "server_rules",
             "server_rules_deployed",
             "snoozes",
+            // Templates and canned replies (M4-17).
+            "templates",
             "thread_keys",
             "threads"
         ]
@@ -68,6 +70,7 @@ fn every_table_and_index_exists() -> R {
         "idx_pending_ops_account",
         "idx_pending_op_messages_message",
         "idx_notified_at",
+        "idx_templates_account",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -99,7 +102,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 25);
+    assert_eq!(store.schema_version()?, 26);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -110,7 +113,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 25);
+    assert_eq!(store.schema_version()?, 26);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }
