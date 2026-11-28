@@ -311,3 +311,11 @@ INSERT INTO sqlite_sequence (name, seq) SELECT 'rules', coalesce(max(id), 0) + 1
     HAVING count(*) > 0 OR (SELECT user_version FROM temp.migrate_start) > 0;
 INSERT INTO sqlite_sequence (name, seq) SELECT 'pending_ops', coalesce(max(id), 0) + 1000 FROM pending_ops
     HAVING count(*) > 0 OR (SELECT user_version FROM temp.migrate_start) > 0;
+
+-- Accounts too, when 0026 left no counter: it seeded one only with accounts
+-- left, so an upgrade whose accounts were all removed before 0026 would hand
+-- id 1 out again. 0026 has shipped and never runs again, so the fix is here
+-- (#658 review). A counter 0026 seeded, or one AUTOINCREMENT kept since, stays.
+INSERT INTO sqlite_sequence (name, seq) SELECT 'accounts', coalesce(max(id), 0) + 1000 FROM accounts
+    HAVING (SELECT user_version FROM temp.migrate_start) > 0
+       AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'accounts');

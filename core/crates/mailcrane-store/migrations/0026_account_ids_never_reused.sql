@@ -66,9 +66,5 @@ ALTER TABLE accounts_new RENAME TO accounts;
 -- (#630 review). That covers fewer than 1000 removals above the highest
 -- account left: a margin, not a guarantee, for ids removed before 0026.
 DELETE FROM sqlite_sequence WHERE name IN ('accounts', 'accounts_new');
--- A new install (the runner started at user_version 0, temp.migrate_start)
--- starts at 1. Any other database gets the margin, even with no accounts
--- left: removing every account before the upgrade must not hand id 1 out
--- again (#658 review).
-INSERT INTO sqlite_sequence (name, seq) SELECT 'accounts', coalesce(max(id), 0) + 1000 FROM accounts
-    HAVING count(*) > 0 OR (SELECT user_version FROM temp.migrate_start) > 0;
+-- Only with accounts to protect: a new install starts at 1.
+INSERT INTO sqlite_sequence (name, seq) SELECT 'accounts', max(id) + 1000 FROM accounts HAVING count(*) > 0;

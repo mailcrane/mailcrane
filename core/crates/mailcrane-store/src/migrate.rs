@@ -720,6 +720,49 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_at_v26_with_no_accounts_left_gets_the_account_margin_from_0027() -> R {
+        // #658 review, round 2: 0026 has shipped. On a phone whose accounts
+        // were all removed before it, it seeded no counter, and it never runs
+        // again; 0027 seeds one when there is none.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("CREATE TABLE accounts_new")?)?;
+        fill(&conn, 1)?;
+        conn.execute("DELETE FROM accounts", [])?;
+        run(&mut conn, before("-- Message, folder, conversation")?)?;
+        let seeded: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_sequence WHERE name = 'accounts'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(seeded, 0, "0026 as shipped seeds nothing here");
+        run(&mut conn, MIGRATIONS)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,              smtp_host, smtp_port, smtp_security, username) VALUES              ('B','b@example.org','i',993,'tls','s',465,'tls','b');",
+        )?;
+        assert_eq!(conn.last_insert_rowid(), ID_MARGIN + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_counter_0026_seeded_is_kept_by_0027() -> R {
+        // The other side: 0027 leaves an existing accounts counter alone.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("CREATE TABLE accounts_new")?)?;
+        fill(&conn, 1)?;
+        run(&mut conn, before("-- Message, folder, conversation")?)?;
+        run(&mut conn, MIGRATIONS)?;
+        let seq: i64 = conn.query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'accounts'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(seq, 1 + ID_MARGIN);
+        Ok(())
+    }
+
+    #[test]
     fn running_out_of_space_mid_rebuild_is_disk_full_and_changes_nothing() -> R {
         // #658 review: SQLITE_FULL during 0027 is a typed error the app can
         // show, and the rollback leaves v26 with every row.
