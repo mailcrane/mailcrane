@@ -809,3 +809,84 @@ async fn a_renumbered_folder_does_not_hold_up_other_folders_actions() {
         }
     )));
 }
+
+/// #640: an action offered with Undo stays in the queue for the window,
+/// whatever replays meanwhile (the live session, a refresh, a send all call
+/// `replay`), so Undo still works; after the window, replay sends it. QA's
+/// #572 case: an earlier delete is sent, then a second one within its window
+/// is not.
+#[tokio::test]
+async fn an_undoable_action_waits_out_the_undo_window_in_every_replay() {
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+
+    // The first delete, its window over, is sent.
+    apply_undoable_action(&s.store, &[s.message(1)], Action::Delete, NOW, &events)
+        .expect("applies")
+        .expect("queued");
+    let first = replay_now(&imap, &s, &events, NOW + UNDO_HOLD_SECS).await;
+    assert_eq!(first.done, 1);
+
+    // The second, a moment later, then a replay inside its window (the live
+    // session syncing after the first one's expunge): nothing is sent.
+    let later = NOW + UNDO_HOLD_SECS + 1;
+    let second = s.message(2);
+    apply_undoable_action(&s.store, &[second], Action::Delete, later, &events)
+        .expect("applies")
+        .expect("queued");
+    for inside in [later, later + 3, later + UNDO_HOLD_SECS - 1] {
+        let report = replay_now(&imap, &s, &events, inside).await;
+        assert_eq!(report.done, 0, "at +{}", inside - later);
+    }
+    assert!(
+        server_uids(&imap, "INBOX").await.contains(&2),
+        "still on the server"
+    );
+
+    // So Undo still works.
+    assert!(undo(&s.store, second, &events).expect("undo"));
+    assert_eq!(s.visible_uids(s.inbox), [2, 3]);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+
+    // Not undone: sent once the window is over.
+    apply_undoable_action(&s.store, &[s.message(3)], Action::Archive, later, &events)
+        .expect("applies")
+        .expect("queued");
+    let after = replay_now(&imap, &s, &events, later + UNDO_HOLD_SECS).await;
+    assert_eq!(after.done, 1);
+    assert_eq!(server_uids(&imap, "Archive").await.len(), 1);
+}
+
+/// #640: the same for a multi-select action offered with Undo.
+#[tokio::test]
+async fn an_undoable_bulk_action_waits_out_the_undo_window() {
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let ids = [s.message(1), s.message(2)];
+    let applied =
+        apply_undoable_bulk_action(&s.store, &ids, Action::Delete, NOW, &events).expect("applies");
+    assert_eq!(replay_now(&imap, &s, &events, NOW + 1).await.done, 0);
+    let undone = undo_bulk(&s.store, &applied.messages, &events).expect("undoes");
+    assert_eq!(undone.undone, 2);
+
+    apply_undoable_bulk_action(&s.store, &ids, Action::Delete, NOW, &events).expect("applies");
+    assert_eq!(
+        replay_now(&imap, &s, &events, NOW + UNDO_HOLD_SECS)
+            .await
+            .done,
+        1
+    );
+    assert_eq!(server_uids(&imap, "Trash").await.len(), 2);
+}
+
+/// #640: an action without Undo is still sent by the next replay.
+#[tokio::test]
+async fn an_action_without_undo_is_sent_at_once() {
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::MarkRead, &events);
+    assert_eq!(replay_now(&imap, &s, &events, NOW).await.done, 1);
+}

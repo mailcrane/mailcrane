@@ -208,6 +208,43 @@ impl SyncEngine {
         Ok(applied.filter(|a| a.queued).map(|a| a.account.0))
     }
 
+    /// [`SyncEngine::apply_action`] for an action offered with Undo (a
+    /// swipe): queued, but no replay sends it for the Undo window (5 s, held
+    /// 6 s because the queue keeps whole seconds), whichever path replays
+    /// meanwhile: the live session, a refresh, a send (#640). Replay it with
+    /// [`SyncEngine::replay_actions`] after the window.
+    pub fn apply_undoable_action(
+        &self,
+        message_ids: Vec<i64>,
+        action: MessageAction,
+    ) -> Result<Option<i64>, ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
+        let listener = ListenerAdapter(self.listener.clone());
+        let applied =
+            actions::apply_undoable_action(&store, &ids, action.into(), now(), &listener)?;
+        Ok(applied.filter(|a| a.queued).map(|a| a.account.0))
+    }
+
+    /// [`SyncEngine::apply_bulk_action`] offered with Undo, held in the queue
+    /// for the Undo window as [`SyncEngine::apply_undoable_action`] (#640).
+    pub fn apply_undoable_bulk_action(
+        &self,
+        selection: BulkSelection,
+        action: MessageAction,
+    ) -> Result<BulkApplied, ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        let ids = expand(&store, selection)?;
+        let listener = ListenerAdapter(self.listener.clone());
+        let applied =
+            actions::apply_undoable_bulk_action(&store, &ids, action.into(), now(), &listener)?;
+        Ok(BulkApplied {
+            account_ids: applied.accounts.into_iter().map(|a| a.0).collect(),
+            message_ids: applied.messages.into_iter().map(|m| m.0).collect(),
+            deleted_for_good: applied.deleted_for_good,
+        })
+    }
+
     /// Multi-select (M4-14): applies `action` to everything in `selection`,
     /// across folders and accounts, all or nothing, one queued op per
     /// folder. Delete moves to each account's Trash, or deletes for good in

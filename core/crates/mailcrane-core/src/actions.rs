@@ -110,6 +110,44 @@ pub fn apply_action(
     now: i64,
     listener: &dyn EventListener,
 ) -> Result<Option<Applied>, ActionError> {
+    apply_action_due(store, messages, action, now, now, listener)
+}
+
+/// How long an action the user can undo stays in the queue before any
+/// replay may send it (#640): the app's 5 s Undo window, plus a second
+/// because the queue keeps whole seconds.
+pub const UNDO_HOLD_SECS: i64 = 6;
+
+/// [`apply_action`] for an action offered with Undo (a swipe): queued, but
+/// not sent by any replay for [`UNDO_HOLD_SECS`], so Undo works for the
+/// whole window whichever path replays meanwhile (#640). Before, only the
+/// app's own delayed replay waited; the live session's sync, a refresh or a
+/// send could send the action at once.
+pub fn apply_undoable_action(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    listener: &dyn EventListener,
+) -> Result<Option<Applied>, ActionError> {
+    apply_action_due(
+        store,
+        messages,
+        action,
+        now,
+        now.saturating_add(UNDO_HOLD_SECS),
+        listener,
+    )
+}
+
+fn apply_action_due(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<Option<Applied>, ActionError> {
     let mut headers = Vec::with_capacity(messages.len());
     for id in messages {
         let header = store
@@ -134,13 +172,14 @@ pub fn apply_action(
     }
     let kind = plan.kind;
     let count = plan.messages.len();
-    let op = store.queue_op(
+    let op = store.queue_op_due(
         account,
         plan.kind,
         plan.folder,
         plan.dest,
         &plan.messages,
         now,
+        due,
     )?;
     listener.on_event(CoreEvent::MessagesChanged { folder_id });
     tracing::debug!(
@@ -260,6 +299,36 @@ pub fn apply_bulk_action(
     now: i64,
     listener: &dyn EventListener,
 ) -> Result<BulkApplied, ActionError> {
+    apply_bulk_action_due(store, messages, action, now, now, listener)
+}
+
+/// [`apply_bulk_action`] offered with Undo ("3 archived Ã‚Â· Undo"): held in
+/// the queue for [`UNDO_HOLD_SECS`], as [`apply_undoable_action`] (#640).
+pub fn apply_undoable_bulk_action(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    listener: &dyn EventListener,
+) -> Result<BulkApplied, ActionError> {
+    apply_bulk_action_due(
+        store,
+        messages,
+        action,
+        now,
+        now.saturating_add(UNDO_HOLD_SECS),
+        listener,
+    )
+}
+
+fn apply_bulk_action_due(
+    store: &Store,
+    messages: &[MessageId],
+    action: Action,
+    now: i64,
+    due: i64,
+    listener: &dyn EventListener,
+) -> Result<BulkApplied, ActionError> {
     if messages.len() > MAX_BULK {
         return Err(ActionError::TooMany);
     }
@@ -288,7 +357,7 @@ pub fn apply_bulk_action(
     if ops.is_empty() {
         return Ok(applied);
     }
-    let queued = store.queue_ops(&ops, now)?;
+    let queued = store.queue_ops_due(&ops, now, due)?;
     for (op, id) in ops.iter().zip(&queued) {
         applied
             .messages
@@ -383,7 +452,7 @@ pub fn undo_bulk(
 }
 
 /// Undoes the newest queued action on `message` if it hasn't been sent to
-/// the server yet (for "Archived · Undo"). Sends `MessagesChanged`. Returns
+/// the server yet (for "Archived Ã‚Â· Undo"). Sends `MessagesChanged`. Returns
 /// whether anything was undone; if not, it's too late.
 pub fn undo(
     store: &Store,

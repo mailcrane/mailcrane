@@ -141,7 +141,9 @@ fn waking_copy(
     )?)
 }
 
-/// [`Store::queue_op`]'s work inside an open transaction.
+/// [`Store::queue_op`]'s work inside an open transaction, the op due at
+/// `due` (#640).
+#[allow(clippy::too_many_arguments)]
 fn queue_in_tx(
     tx: &Transaction<'_>,
     account: AccountId,
@@ -150,6 +152,7 @@ fn queue_in_tx(
     dest: Option<FolderId>,
     messages: &[OpMessage],
     now: i64,
+    due: i64,
 ) -> Result<Option<OpId>, StoreError> {
     // Read in this transaction, before anything changes, so no wake can
     // start in between (lead's decision on G6).
@@ -209,8 +212,15 @@ fn queue_in_tx(
     } else {
         tx.execute(
             "INSERT INTO pending_ops (account_id, kind, folder_id, dest_folder_id, \
-                 next_attempt_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![account.0, kind.as_str(), folder.0, dest.map(|d| d.0), now],
+                 next_attempt_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account.0,
+                kind.as_str(),
+                folder.0,
+                dest.map(|d| d.0),
+                due.max(now),
+                now
+            ],
         )?;
         let op = tx.last_insert_rowid();
         let mut insert = tx.prepare(
@@ -409,8 +419,27 @@ impl Store {
         messages: &[OpMessage],
         now: i64,
     ) -> Result<Option<OpId>, StoreError> {
+        self.queue_op_due(account, kind, folder, dest, messages, now, now)
+    }
+
+    /// [`Store::queue_op`] for an action the user can still undo (#640): the
+    /// op isn't due before `due`, so no replay sends it during the Undo
+    /// window, whichever path replays (the live session, a refresh, a
+    /// send). Set in the same transaction as the queueing, so no replay can
+    /// slip in between. A `due` before `now` counts as `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_op_due(
+        &self,
+        account: AccountId,
+        kind: OpKind,
+        folder: FolderId,
+        dest: Option<FolderId>,
+        messages: &[OpMessage],
+        now: i64,
+        due: i64,
+    ) -> Result<Option<OpId>, StoreError> {
         let tx = self.write_tx()?;
-        let id = queue_in_tx(&tx, account, kind, folder, dest, messages, now)?;
+        let id = queue_in_tx(&tx, account, kind, folder, dest, messages, now, due)?;
         tx.commit()?;
         Ok(id)
     }
@@ -420,6 +449,16 @@ impl Store {
     /// error none is. Returns each op in order, `None` where every message
     /// cancelled out.
     pub fn queue_ops(&self, ops: &[NewOp], now: i64) -> Result<Vec<Option<OpId>>, StoreError> {
+        self.queue_ops_due(ops, now, now)
+    }
+
+    /// [`Store::queue_ops`], not due before `due` (see [`Store::queue_op_due`]).
+    pub fn queue_ops_due(
+        &self,
+        ops: &[NewOp],
+        now: i64,
+        due: i64,
+    ) -> Result<Vec<Option<OpId>>, StoreError> {
         let tx = self.write_tx()?;
         let mut ids = Vec::with_capacity(ops.len());
         for op in ops {
@@ -431,6 +470,7 @@ impl Store {
                 op.dest,
                 &op.messages,
                 now,
+                due,
             )?);
         }
         tx.commit()?;

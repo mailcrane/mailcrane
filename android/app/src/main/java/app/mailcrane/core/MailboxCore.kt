@@ -181,6 +181,12 @@ val NO_FILTERS = SearchFilters(emptyList(), false, false, false, null, null, nul
 /** How long Undo is offered after archiving or deleting with a swipe. */
 const val UNDO_WINDOW_MS = 5_000L
 
+/**
+ * How long the core holds an undoable action before any replay may send it: `UNDO_HOLD_SECS` in
+ * mailcrane-core's actions.rs, the Undo window plus a second for its whole-second clock (#640).
+ */
+const val UNDO_HOLD_MS = 6_000L
+
 /** Forwards events from the core to every collector of [flow]. Called by the core on any thread. */
 private class EventHub : CoreEventListener {
     private val sinks = CopyOnWriteArraySet<(CoreEvent) -> Unit>()
@@ -316,8 +322,16 @@ class UniffiMailboxCore(
         action: MessageAction,
         undoable: Boolean,
     ) {
-        val account = withContext(io) { engine.applyAction(listOf(messageId), action) }
-        if (account != null) replaySoon(account, if (undoable) UNDO_WINDOW_MS + 500 else 0)
+        // Undoable: the core holds it for the window, so no other replay sends it meanwhile (#640).
+        val account =
+            withContext(io) {
+                if (undoable) {
+                    engine.applyUndoableAction(listOf(messageId), action)
+                } else {
+                    engine.applyAction(listOf(messageId), action)
+                }
+            }
+        if (account != null) replaySoon(account, if (undoable) UNDO_HOLD_MS + 500 else 0)
     }
 
     override suspend fun undoAction(messageId: Long): Boolean = withContext(io) { engine.undoAction(messageId) }
@@ -327,8 +341,11 @@ class UniffiMailboxCore(
         action: MessageAction,
         undoable: Boolean,
     ): BulkApplied {
-        val applied = withContext(io) { engine.applyBulkAction(selection, action) }
-        applied.accountIds.forEach { replaySoon(it, if (undoable) UNDO_WINDOW_MS + 500 else 0) }
+        val applied =
+            withContext(io) {
+                if (undoable) engine.applyUndoableBulkAction(selection, action) else engine.applyBulkAction(selection, action)
+            }
+        applied.accountIds.forEach { replaySoon(it, if (undoable) UNDO_HOLD_MS + 500 else 0) }
         return applied
     }
 
