@@ -26,9 +26,23 @@ pub enum ImapError {
     /// and offers no mechanism we support.
     #[error("the server does not allow login")]
     LoginDisabled,
-    /// The server refused the username and password.
+    /// The server refused the credentials explicitly: `[AUTHENTICATIONFAILED]`
+    /// or `[EXPIRED]` (RFC 5530 §3), or no usable mechanism for a token.
     #[error("authentication failed")]
     AuthFailed,
+    /// The login was refused with no response code: a wrong password, or a
+    /// server hiccup. One alone proves nothing (#766).
+    #[error("login refused")]
+    AuthRejected,
+    /// The login was refused as `[UNAVAILABLE]` (RFC 5530 §3): a temporary
+    /// condition on the server, not the credentials.
+    #[error("login temporarily unavailable")]
+    LoginUnavailable,
+    /// The server accepted who we are but won't let this account in:
+    /// `[AUTHORIZATIONFAILED]` or `[CONTACTADMIN]` (RFC 5530 §3). A new
+    /// password won't help; the provider has to.
+    #[error("the account isn't allowed to log in")]
+    AccountRefused,
     /// The server answered a command with `NO` or `BAD`.
     #[error("the server refused the command")]
     CommandFailed,
@@ -66,6 +80,9 @@ impl ImapError {
             ImapError::StartTlsNotOffered => "StartTlsNotOffered",
             ImapError::LoginDisabled => "LoginDisabled",
             ImapError::AuthFailed => "AuthFailed",
+            ImapError::AuthRejected => "AuthRejected",
+            ImapError::LoginUnavailable => "LoginUnavailable",
+            ImapError::AccountRefused => "AccountRefused",
             ImapError::CommandFailed => "CommandFailed",
             ImapError::ServerBye => "ServerBye",
             ImapError::ConnectionClosed => "ConnectionClosed",
