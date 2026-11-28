@@ -1,0 +1,127 @@
+<#
+.SYNOPSIS
+The only way QA records a pass on a PR head (#762): sets the `mailbot-qa/passed` commit status on the exact
+commit QA tested, adds the matching label and posts the verdict, and refuses when the PR's head is no longer
+that commit.
+
+.DESCRIPTION
+A label belongs to the PR, not to the commit QA tested: on #679 `qa-light` stayed on while app code changed,
+and the android/ gate passed on code QA never saw (rule 100). So the gate reads this status on the current
+head (review-clearance.ps1's Get-QaPass), and this script:
+1. reads the PR and refuses unless it's open and its current head starts with -Sha (at least 7 hex);
+2. sets `mailbot-qa/passed` to success on that full SHA, with the level (verified or light) as its
+   description;
+3. reads the head again: if it moved meanwhile, it takes the QA labels off, says so and exits 2. The status
+   stays on the tested commit, where it's true; the gate reads the head's own statuses, so it can't pass
+   the new head;
+4. otherwise adds `qa-verified` or `qa-light` (display only) and posts the verdict.
+
+-Revoke takes a pass back: the status on -Sha becomes failure, and the comment gives -Reason.
+
+Exit codes: 0 done, 2 refused (the reason is printed), 1 an error.
+
+The `gh` it runs can be swapped for a fake through $env:QA_PASS_GH (a script path), which is how
+qa-pass.test.ps1 checks each case.
+
+.EXAMPLE
+scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Level verified
+scripts/fleet/qa-pass.ps1 -Pr 650 -Sha a3da672 -Level light -Note "no device check needed: flows only"
+scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Revoke -Reason "tested the wrong APK"
+#>
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Mandatory)] [int] $Pr,
+    # The commit QA tested: the full SHA or its start (at least 7 hex characters).
+    [Parameter(Mandatory)] [string] $Sha,
+    # verified: checked on a device or emulator; light: no device check needed, or couldn't test.
+    [ValidateSet('verified', 'light')] [string] $Level,
+    # Added to the verdict comment.
+    [string] $Note,
+    [switch] $Revoke,
+    [string] $Reason,
+    [string] $Repo = 'mailcrane/mailcrane'
+)
+
+# Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a terminating error.
+# Exit codes are checked instead.
+
+$gh = if ($env:QA_PASS_GH) { $env:QA_PASS_GH } else { 'gh' }
+$context = 'mailbot-qa/passed'
+$seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'mailbot.qa' }
+
+function Exit-Refused([string] $Why) {
+    Write-Output "qa-pass: #$Pr refused: $Why"
+    exit 2
+}
+
+function Exit-Error([string] $Why) {
+    Write-Output "qa-pass: error: $Why"
+    exit 1
+}
+
+# gh, with its output as text; $null when it failed.
+function Invoke-Gh([string[]] $Arguments) {
+    $out = & $gh @Arguments 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($out -join "`n")
+}
+
+function Get-Head {
+    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid')
+    if (-not $json) { Exit-Error "#$Pr couldn't be read" }
+    return ($json | ConvertFrom-Json)
+}
+
+$Sha = $Sha.Trim().ToLowerInvariant()
+if ($Sha -notmatch '^[0-9a-f]{7,40}$') { Exit-Refused "-Sha must be 7 to 40 hex characters, not '$Sha'" }
+if ($Revoke -and -not "$Reason".Trim()) { Exit-Refused '-Revoke needs -Reason "why"' }
+if (-not $Revoke -and -not $Level) { Exit-Refused '-Level verified or -Level light is required' }
+$label = if ($Level -eq 'light') { 'qa-light' } else { 'qa-verified' }
+
+$view = Get-Head
+$head = "$($view.headRefOid)".ToLowerInvariant()
+
+if ($Revoke) {
+    # The SHA to revoke: the head when it matches, otherwise -Sha must be a full SHA.
+    $target = if ($head.StartsWith($Sha)) { $head } elseif ($Sha.Length -eq 40) { $Sha } else { '' }
+    if (-not $target) { Exit-Refused "the head is $($head.Substring(0, 7)) now; give the full 40-character SHA to revoke an older one" }
+    $short = $target.Substring(0, 7)
+    if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$target", '-f', 'state=failure', '-f', "context=$context",
+                '-f', "description=QA pass of $short taken back"))) {
+        Exit-Error "the failure status couldn't be set on $short"
+    }
+    # The label stands for the current head: revoking an older commit leaves it alone.
+    if ($target -eq $head) { [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'qa-verified', '--remove-label', 'qa-light')) }
+    [void](Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: QA pass taken back: $($Reason.Trim())"))
+    Write-Output "qa-pass: #$Pr $short QA pass taken back."
+    exit 0
+}
+
+if ($view.state -ne 'OPEN') { Exit-Refused "it's $("$($view.state)".ToLowerInvariant()), not open" }
+if (-not $head.StartsWith($Sha)) {
+    Exit-Refused "its head is $($head.Substring(0, 7)), not $($Sha.Substring(0, [Math]::Min(7, $Sha.Length))): test the new head first"
+}
+$short = $head.Substring(0, 7)
+
+# The status goes on the tested commit by its full SHA, never on whatever the head is by then.
+if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=success', '-f', "context=$context",
+            '-f', "description=$Level"))) {
+    Exit-Error "the status couldn't be set on $short, so no pass is recorded"
+}
+
+# The head may have moved while the status was set.
+$now = "$((Get-Head).headRefOid)".ToLowerInvariant()
+if ($now -ne $head) {
+    [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'qa-verified', '--remove-label', 'qa-light'))
+    Exit-Refused "the head moved to $($now.Substring(0, 7)) while $short was being passed. $short keeps its status (it was tested); the new head has no QA pass, so test it."
+}
+
+if ($null -eq (Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', $label))) {
+    Exit-Error "the status is set on $short, but the $label label couldn't be added"
+}
+$text = "QA $Level at $short" + $(if ("$Note".Trim()) { ": $($Note.Trim())" } else { '' })
+if ($null -eq (Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: $text"))) {
+    Exit-Error "#$Pr $short has its QA pass (status and label), but the comment couldn't be posted"
+}
+Write-Output "qa-pass: #$Pr $short passed QA ($Level; status on $head, label, comment)."
+exit 0
