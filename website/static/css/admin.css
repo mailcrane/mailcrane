@@ -303,3 +303,34 @@ h4.admin-report-heading {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* Downloads (#712): the nightly and the debug build, one block each. */
+.admin-download-row + .admin-download-row {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+.admin-download-title {
+  margin: 0 0 8px;
+  font-size: 1rem;
+}
+
+.admin-warning {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--peach-pale);
+  color: var(--peach);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.admin-sha {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.admin-sha code {
+  font-size: 0.8rem;
+}
