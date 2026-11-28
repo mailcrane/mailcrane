@@ -18,9 +18,10 @@ per category, and with -Apply deletes:
 3. Report only, never deleted: AVDs and system images, the Gradle caches,
    Temp, and qa-target.
 
--Apply needs `locks/heavy-job` (docs/fleet.md rule 11), so no build is
-writing: pass -HeavyJobHeld to say you hold it, and the script also refuses
-while a cargo, rustc or Java process is running. It never deletes outside
+-Apply runs only inside scripts/fleet/heavy.ps1, whose mutex is the one
+heavy-job queue (docs/fleet.md rule 11), so no build starts while it deletes;
+it refuses outside it (heavy.ps1 sets MAILCRANE_HEAVY=1 for the command it
+runs, #721). It also refuses while a cargo, rustc or Java process is running. It never deletes outside
 .worktrees/, and never a worktree, a branch or a source file.
 
 .EXAMPLE
@@ -28,13 +29,14 @@ scripts/fleet/disk-sweep.ps1
 What would go, in GB per category.
 
 .EXAMPLE
-scripts/fleet/disk-sweep.ps1 -Apply -HeavyJobHeld
-Deletes it, while you hold locks/heavy-job.
+scripts/fleet/heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply
+Deletes it, inside the heavy-job mutex.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [switch] $Apply,
-    # You hold locks/heavy-job (rule 11). Needed with -Apply.
+    # Ignored since #721 (the Synapse lock is retired; -Apply checks it runs inside heavy.ps1). Kept so
+    # older command lines still parse.
     [switch] $HeavyJobHeld,
     # Hash directories younger than this are kept.
     [double] $KeepHours = 24,
@@ -119,8 +121,8 @@ foreach ($t in $Targets) { [void]$targetSet.Add($t) }
 # --- Before deleting -----------------------------------------------------------
 
 if ($Apply) {
-    if (-not $HeavyJobHeld) {
-        Stop-Sweep '-Apply deletes build output: take locks/heavy-job first (docs/fleet.md rule 11), then add -HeavyJobHeld.'
+    if ($env:MAILCRANE_HEAVY -ne '1') {
+        Stop-Sweep '-Apply deletes build output, so it runs only inside the heavy-job mutex (docs/fleet.md rule 11): scripts/fleet/heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply'
     }
     if (-not $CargoOnly) {
         $busy = @(Get-Process -Name cargo, rustc, java -ErrorAction SilentlyContinue)
