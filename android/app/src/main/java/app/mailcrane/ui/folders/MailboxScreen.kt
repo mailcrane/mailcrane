@@ -214,7 +214,6 @@ fun MailboxScreen(
             var leaveJob by remember { mutableStateOf<Job?>(null) }
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
-            val afterMoveAction by afterMove.action.collectAsStateWithLifecycle()
             val openMessageAt: (Int) -> Unit = { delta ->
                 val i = listOrder.indexOf(messageId)
                 val next = if (i < 0) listOrder.firstOrNull() else listOrder.getOrNull(i + delta)
@@ -242,7 +241,7 @@ fun MailboxScreen(
                                 leaving.launch {
                                     // The neighbour only if the list it came from still holds it now (#514).
                                     val now = origin?.let { viewModel.idsNow(it) }.orEmpty()
-                                    val next = messageAfterLeaving(neighbours, afterMoveAction, now)
+                                    val next = messageAfterLeaving(neighbours, afterMove.action(), now)
                                     // Nothing opened meanwhile: opening any message cancels this job.
                                     if (openMessage == null) openMessage = next
                                 }

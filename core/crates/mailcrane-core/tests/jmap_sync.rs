@@ -34,6 +34,11 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with(Store::open_in_memory().expect("store")).await
+}
+
+/// [`setup`] with `store`.
+async fn setup_with(store: Store) -> Setup {
     let server = FakeJmap::builder()
         .email(email("m1", "mb-inbox", "2026-11-20T08:00:00Z", true))
         .email(email("m2", "mb-inbox", "2026-11-25T08:00:00Z", false))
@@ -41,7 +46,6 @@ async fn setup() -> Setup {
         .start()
         .await
         .expect("server");
-    let store = Store::open_in_memory().expect("store");
     let account = store
         .insert_jmap_account(
             &NewAccount {
@@ -1079,7 +1083,11 @@ async fn cannot_calculate_changes_drops_and_reports_queued_actions() {
 #[tokio::test]
 async fn a_reused_row_is_left_alone_by_the_action() {
     use mailcrane_core::actions::{apply_action, Action};
-    let s = setup().await;
+    // Row ids were reused before migration 0027 (#631): on a file, the next
+    // row is made to take the deleted id again, as such a database would.
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
     let events = Events::default();
     let mut j = syncer_with(&s, &events).await;
     let inbox = j
@@ -1101,6 +1109,13 @@ async fn a_reused_row_is_left_alone_by_the_action() {
     // The row goes (as a sync that saw the email leave would delete it), and
     // a new email takes its id.
     s.store.delete_message_rows(&[row]).expect("delete row");
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute(
+            "UPDATE sqlite_sequence SET seq = (SELECT coalesce(max(id), 0) FROM messages)              WHERE name = 'messages'",
+            [],
+        )
+        .expect("forget deleted ids");
     s.server
         .deliver(email("m9", "mb-inbox", "2026-11-26T08:00:00Z", false));
     j.sync_folder(inbox).await.expect("sync the new email");

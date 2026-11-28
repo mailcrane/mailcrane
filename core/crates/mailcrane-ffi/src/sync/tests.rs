@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::secrets::{install_secret_store, PlatformSecretStore, SecretStoreError};
-use mailcrane_store::{NewAccount, NewFolder};
+use mailcrane_store::{FolderId, NewAccount, NewFolder};
 use mailcrane_testkit::FakeImap;
 use std::collections::HashMap;
 
@@ -186,8 +186,10 @@ fn sync_load_older_and_fetch_body_through_the_ffi() {
 
 /// How long a test waits for something that should take milliseconds,
 /// only a hang guard: a busy machine (a Gradle build, disk or memory
-/// pressure) can stall the fake server for seconds (#409). The checks of a
-/// latency ("within 2 seconds") keep their own short limit.
+/// pressure) can stall the fake server for seconds (#409). Latencies are
+/// checked by what happened, not by a short limit (#673): a change by push
+/// arrives on the one connection long before a poll (5 min) or an IDLE
+/// renewal (10 min) could bring it, and a stop sends DONE and LOGOUT.
 const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Waits up to `limit` for `done`.
@@ -285,13 +287,13 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
         imap.mailbox()
             .deliver("INBOX", b"Subject: Message 3\r\n\r\nBody 3\r\n".to_vec()),
     );
-    let took = wait_for(std::time::Duration::from_secs(2), || {
+    wait_for(HANG_GUARD, || {
         uids() == 3
             && collect.0.lock().expect("lock").iter().any(
                 |e| matches!(e, CoreEvent::MessagesChanged { folder_id } if *folder_id == inbox.0),
             )
     });
-    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    assert_eq!(imap.connections_accepted(), 1, "by push, not a reconnect");
 
     // One writer per account (issue #282): while an app sync holds the
     // account's lock, new mail seen by IDLE waits instead of writing
@@ -307,10 +309,10 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
     drop(guard);
     wait_for(HANG_GUARD, || uids() == 4);
 
-    // Stop ends IDLE and logs out within 2 seconds.
+    // Stop ends IDLE and logs out (the commands below), not by waiting.
     let started = std::time::Instant::now();
     engine.stop_live_updates(account.0);
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(started.elapsed() < HANG_GUARD);
     let commands = runtime.block_on(imap.received_commands());
     assert!(
         commands.ends_with(&["DONE".to_string(), "LOGOUT".to_string()]),
@@ -1172,4 +1174,108 @@ fn opening_on_one_account_while_another_account_syncs_works() {
         .expect("read")
         .expect("stored");
     assert!(String::from_utf8_lossy(&body).contains("Still opens"));
+}
+
+#[test]
+fn new_mail_never_takes_the_id_of_a_message_moved_away_in_the_same_refresh() {
+    // #631: the newest message is moved away on another device and new mail
+    // arrives; one refresh removes the first and stores the second. An id the
+    // app still holds (the open message) must not reach the new mail.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let raws: Vec<Vec<u8>> = (1..=3)
+        .map(|n| {
+            format!("Subject: Message {n}\r\nMessage-ID: <m{n}@example.org>\r\n\r\nBody {n}\r\n")
+                .into_bytes()
+        })
+        .collect();
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws)
+            .folder("Archive", Vec::new())
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: imap.addr().port(),
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 587,
+            smtp_security: Security::Starttls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
+    drop(store);
+    let platform = Arc::new(Platform::default());
+    platform
+        .put(
+            SecretKey::account_password(account.0).as_str().to_owned(),
+            b"pw".to_vec(),
+        )
+        .expect("password");
+    install_secret_store(platform);
+    let collect = Arc::new(Collect::default());
+    let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
+    *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
+    let inbox = engine
+        .refresh_folders(account.0)
+        .expect("folders")
+        .expect("an inbox");
+    assert_eq!(engine.sync_folder(inbox), Ok(3));
+    let store = Store::open(&path).expect("store");
+    let newest = store
+        .list_messages(FolderId(inbox), 1, 0)
+        .expect("page")
+        .pop()
+        .expect("a message");
+    drop(store);
+
+    // Elsewhere: the newest goes to Archive, and new mail arrives.
+    runtime.block_on(async {
+        imap.mailbox()
+            .move_messages("INBOX", |uid| uid == newest.details.uid, "Archive")
+            .await;
+        imap.mailbox()
+            .deliver(
+                "INBOX",
+                b"Subject: New mail\r\nMessage-ID: <new@example.org>\r\n\r\nNew\r\n".to_vec(),
+            )
+            .await;
+    });
+    engine.sync_folder(inbox).expect("refresh");
+
+    let store = Store::open(&path).expect("store");
+    let arrived = store
+        .list_messages(FolderId(inbox), 10, 0)
+        .expect("page")
+        .into_iter()
+        .find(|m| m.details.subject == "New mail")
+        .expect("the new mail is stored");
+    assert_ne!(
+        arrived.id, newest.id,
+        "the new mail took the moved message's id"
+    );
+    assert!(store.get_message_header(newest.id).expect("get").is_none());
+    drop(store);
+    // The open message's id now names nothing: the new mail isn't fetched.
+    assert_eq!(
+        engine.fetch_body(newest.id.0),
+        Err(SyncFailure::Failed {
+            kind: SyncErrorKind::NotFound
+        })
+    );
+    let store = Store::open(&path).expect("store");
+    assert!(store.get_body(arrived.id).expect("body").is_none());
 }

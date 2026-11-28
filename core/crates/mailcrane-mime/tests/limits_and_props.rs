@@ -115,7 +115,8 @@ proptest! {
     fn arbitrary_bytes_never_panic_and_are_fast(bytes in proptest::collection::vec(any::<u8>(), 0..65536)) {
         let start = Instant::now();
         let _ = parse_message(&bytes);
-        prop_assert!(start.elapsed() < Duration::from_secs(1));
+        // A hang guard per case; the linear-growth tests are the oracle (#673).
+        prop_assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
@@ -151,25 +152,62 @@ proptest! {
     }
 }
 
+/// The fastest of three parses of `bytes`.
+fn fastest_parse(bytes: &[u8]) -> Duration {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let _ = parse_message(bytes);
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Parsing `make(n)` grows about linearly with `n`, up to 1 MiB. A ratio measured on one machine, not
+/// a wall-clock bound that a loaded runner can miss (#673): 16 times the bytes may take at most 64
+/// times as long (quadratic work takes 256 times), plus 20 ms for timer noise on the small input.
+/// The 30 s bound is only a hang guard.
+fn assert_about_linear(make: impl Fn(usize) -> Vec<u8>) {
+    let small = make(64 * 1024);
+    let big = make(1024 * 1024);
+    let _ = parse_message(&small);
+    let took_small = fastest_parse(&small);
+    let took_big = fastest_parse(&big);
+    assert!(
+        took_big < took_small * 64 + Duration::from_millis(20),
+        "64 KiB: {took_small:?}, 1 MiB: {took_big:?}"
+    );
+    assert!(took_big < Duration::from_secs(30), "{took_big:?}");
+}
+
 #[test]
 fn one_mebibyte_of_junk_is_fast() {
-    let junk: Vec<u8> = (0..1024 * 1024u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
-    let start = Instant::now();
-    let _ = parse_message(&junk);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_about_linear(|len| {
+        (0..u32::try_from(len).unwrap_or(u32::MAX))
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect()
+    });
 }
 
 #[test]
 fn one_mebibyte_of_mime_boundaries_is_fast() {
-    let mut s = String::from("Content-Type: multipart/mixed; boundary=\"x\"\r\n\r\n");
-    while s.len() < 1024 * 1024 {
-        s.push_str("--x\r\nContent-Type: multipart/mixed; boundary=\"x\"\r\n\r\n");
-    }
-    let start = Instant::now();
-    let _ = parse_message(s.as_bytes());
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_about_linear(|len| {
+        let mut s = String::from(
+            "Content-Type: multipart/mixed; boundary=\"x\"
+
+",
+        );
+        while s.len() < len {
+            s.push_str(
+                "--x
+Content-Type: multipart/mixed; boundary=\"x\"
+
+",
+            );
+        }
+        s.into_bytes()
+    });
 }
 
 proptest! {
@@ -190,6 +228,7 @@ proptest! {
             prop_assert!(m.snippet.chars().count() <= 200);
             prop_assert!(m.snippet == m.snippet.trim());
         }
-        prop_assert!(start.elapsed() < Duration::from_secs(1));
+        // A hang guard per case; the linear-growth tests are the oracle (#673).
+        prop_assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

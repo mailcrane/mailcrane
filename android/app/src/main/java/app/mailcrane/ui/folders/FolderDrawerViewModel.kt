@@ -2,6 +2,7 @@ package app.mailcrane.ui.folders
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.StartLog
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -84,6 +85,7 @@ class FolderDrawerViewModel
         private var pendingStart: Long? = startFolderId?.takeIf { it != UNIFIED_FOLDER_ID }
 
         init {
+            StartLog.drawerCreated(startFolderId, _state.value.selectedFolderId)
             viewModelScope.launch {
                 // Unread counts follow message and folder changes. A sync sends many events; one
                 // re-read after a burst is enough.
