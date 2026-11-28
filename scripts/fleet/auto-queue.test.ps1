@@ -53,9 +53,9 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
 function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = '', [string] $Base = 'main',
-    $Queue = $null, $Auto = $null, [object[]] $Removed = @()) {
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false) {
     @{
-        number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body
+        number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         mergeQueueEntry = $Queue; autoMergeRequest = $Auto
         timelineItems = @{ nodes = $Removed }
@@ -87,17 +87,21 @@ $nodes = @(
     (New-Node 12 -Removed @(@{ createdAt = '2026-11-28T19:00:00Z'; reason = 'merge_conflict' })),        # evicted, then cleared again: queued
     (New-Node 13 -Base 'website'),                                    # website: squash-merged
     (New-Node 14),                                                    # cleared, then the clearance taken back
-    (New-Node 15)                                                     # cleared at an older commit; the head moved on
+    (New-Node 15),                                                    # cleared at an older commit; the head moved on
+    (New-Node 16 -Labels @('fleet')),                                 # the status without the label: queued (#758)
+    (New-Node 17 -Labels @('fleet') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' })),  # evicted, label already off: quiet
+    (New-Node 18 -Labels @('fleet')),                                 # not cleared, no label: no line at all
+    (New-Node 19 -Labels @('fleet', 'review-cleared') -Draft $true)    # a draft: skipped before any lookup
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..15) { Write-Pr $n }
+foreach ($n in 1..19) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
 Write-Pr 7 -Body 'Depends on #98 and depends on other/repo#5'
-foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13) { Write-Status (Head $n) }
+foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19) { Write-Status (Head $n) }
 Write-Status (Head 3) -By 'an-outsider'
 Write-Status (Head 12) -At '2026-11-28T19:30:00Z'
 Write-Status (Head 14) -State 'failure'
@@ -120,13 +124,17 @@ try {
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' } | ForEach-Object { ($_ -split ' ')[2] })
     Check ($code -eq 0) "exit 0 when there are only refusals (got $code):`n$out"
-    Check (($merged -join ',') -eq '1,7,12,13') "only #1, #7, #12 and #13 are queued or merged (got '$($merged -join ',')'):`n$out"
+    Check (($merged -join ',') -eq '1,7,12,13,16') "only #1, #7, #12, #13 and #16 are queued or merged (got '$($merged -join ',')')"
     Check (($lines -match "^pr merge 1 .*--auto --match-head-commit $(Head 1)").Count -eq 1) 'it queues on the exact head'
     Check (($lines -match "^pr merge 13 .*--squash --match-head-commit $(Head 13)").Count -eq 1) 'a website PR is squash-merged on its head'
-    Check ($out -match '#2 skipped: review-cleared, but no mailbot-review/cleared status clears its head') 'the label alone is not enough'
-    Check ($out -match '#3 skipped: review-cleared, but no mailbot-review/cleared status') "an outsider's status is not a clearance"
+    Check ($out -match '#2 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head') 'the label alone is not enough'
+    Check ($out -match '#3 skipped: labelled review-cleared, but no mailbot-review/cleared status') "an outsider's status is not a clearance"
+    Check (@($lines -match '^pr merge 16 ').Count -eq 1) 'the status alone queues it: the label is only for display (#758)'
+    Check ($out -match '#17 skipped: the merge queue removed it \(failed_checks\)' -and @($lines -match '^pr (edit|comment) 17 ').Count -eq 0) 'an eviction already noted (label off) is skipped quietly, with no second note'
+    Check (-not ($out -match '#18 ')) 'an open PR with no clearance and no label prints nothing'
+    Check (-not ($out -match '#19 ')) 'a draft is skipped before any lookup'
     Check ($out -match '#4 skipped: labelled wip') 'wip is skipped'
-    Check ($out -match '#5 skipped: no fleet label') 'a PR without the fleet label is skipped'
+    Check ($out -match '#5 skipped: no fleet label') 'a PR without the fleet label is skipped (GitHub filters on it too)'
     Check ($out -match '#6 \| merge: #6 refused: it depends on #99, not merged or closed yet') 'merge.ps1 checks every number in a Depends on list'
     Check ($out -match '#8 skipped: already queued') 'a queued PR is not queued again'
     Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
@@ -134,8 +142,8 @@ try {
     Check ($out -match '#11 skipped: the merge queue removed it \(merge_group_failure\)') 'an evicted PR is not queued again'
     Check (($lines -match '^pr edit 11 .*--remove-label review-cleared').Count -eq 1) 'an evicted PR loses review-cleared'
     Check (($lines -match '^pr comment 11 ').Count -eq 1) 'an evicted PR gets a note'
-    Check ($out -match '#14 skipped: review-cleared, but no mailbot-review/cleared status') 'a clearance taken back (newest status failure) is not one'
-    Check ($out -match '#15 skipped: review-cleared, but no mailbot-review/cleared status clears its head 000000f' -and ($lines -notmatch '^pr merge 15 ').Count -eq $lines.Count) "an older commit's clearance never counts for a moved head (#743)"
+    Check ($out -match '#14 skipped: labelled review-cleared, but no mailbot-review/cleared status') 'a clearance taken back (newest status failure) is not one'
+    Check ($out -match '#15 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head 000000f' -and ($lines -notmatch '^pr merge 15 ').Count -eq $lines.Count) "an older commit's clearance never counts for a moved head (#743)"
 
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
