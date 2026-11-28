@@ -207,10 +207,15 @@ class SelectionUiTest {
     /** #554: an ordinary drag scrolls; it selects nothing. */
     @Test
     fun aDragWithoutALongPressSelectsNothing() {
-        state = state.copy(messages = (1L..5L).map(::message))
+        // Ids from 101, so "From Sender 101" matches one row only.
+        state = state.copy(messages = (101L..130L).map(::message))
         show()
-        row(2).performTouchInput { swipeUp() }
+        row(101).assertExists()
+        compose.onRoot().performTouchInput { swipeUp() }
+        compose.waitForIdle()
         assertEquals(emptySet<Long>(), state.selectedMessages)
+        // The list scrolled: the first row has gone off the top.
+        row(101).assertDoesNotExist()
     }
 
     /** #554: TalkBack keeps "Select" as the long-press action, then offers "Select to here" while selecting. */

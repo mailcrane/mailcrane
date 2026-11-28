@@ -237,7 +237,21 @@ class MessageListViewModel
         fun dragSelectTo(target: RowTarget) {
             val (base, select) = drag ?: return
             val from = anchor ?: return
-            setSelected(rangeSelection(rowTargets(_state.value), base, from, target, select))
+            val rows = rowTargets(_state.value)
+            // The list changed under the finger (a sync): the row the drag started from is gone, so it ends.
+            if (from !in rows) {
+                drag = null
+                return
+            }
+            // Only rows still in the list: one a sync removed since the drag began doesn't come back (#554 review).
+            val range = rangeSelection(rows, base, from, target, select)
+            val shown = rows.toHashSet()
+            setSelected(
+                Selected(
+                    range.messages.filterTo(HashSet()) { RowTarget.Message(it) in shown },
+                    range.threads.filterTo(HashSet()) { RowTarget.Thread(it) in shown },
+                ),
+            )
         }
 
         /** The finger lifted. */

@@ -8,9 +8,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -20,7 +22,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.ThreadSummary
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 /** A row of the list that can be selected: a message row, or a conversation row (M4-14). */
@@ -101,7 +102,8 @@ internal fun rangeSelection(
 
 /**
  * How fast to scroll, in pixels per frame, with the finger at [y] in a list [height] tall: towards the top
- * or bottom within [edge] of it, faster the nearer it is, up to [max]; 0 elsewhere.
+ * or bottom within [edge] of it, faster the nearer it is, up to [max]; 0 elsewhere. The upper half only
+ * scrolls up and the lower half only down, so a list shorter than two edges never scrolls the wrong way.
  */
 internal fun edgeScrollSpeed(
     y: Float,
@@ -110,11 +112,48 @@ internal fun edgeScrollSpeed(
     max: Float,
 ): Float {
     if (edge <= 0f || height <= 0f) return 0f
-    return when {
-        y < edge -> -max * (1f - y.coerceAtLeast(0f) / edge)
-        y > height - edge -> max * (1f - (height - y).coerceAtLeast(0f) / edge)
-        else -> 0f
+    return if (y < height / 2) {
+        if (y < edge) -max * (1f - y.coerceAtLeast(0f) / edge) else 0f
+    } else {
+        if (y > height - edge) max * (1f - (height - y).coerceAtLeast(0f) / edge) else 0f
     }
+}
+
+/**
+ * [edgeScrollSpeed] for a drag that began at [startY]: 0 until the finger has moved more than [slop] from
+ * there, so a long-press on a row at the edge doesn't set the list scrolling on its own (#554 review).
+ */
+internal fun dragScrollSpeed(
+    startY: Float,
+    y: Float,
+    height: Float,
+    edge: Float,
+    max: Float,
+    slop: Float,
+): Float = if (kotlin.math.abs(y - startY) <= slop) 0f else edgeScrollSpeed(y, height, edge, max)
+
+/** A list item as laid out: its key, its top relative to the list, and its height. */
+internal data class LaidOutItem(
+    val key: Any,
+    val offset: Int,
+    val size: Int,
+)
+
+/**
+ * The row under [y], from [items] as laid out: null when nothing is there, or when a header covers [y]. A
+ * pinned date header is drawn over the row beneath it, so that row is hidden and must not be picked (#554
+ * review).
+ */
+internal fun targetAtY(
+    items: List<LaidOutItem>,
+    y: Float,
+    targetOf: (Any) -> RowTarget?,
+): RowTarget? {
+    val covering = items.filter { y >= it.offset && y < it.offset + it.size }
+    if (covering.isEmpty()) return null
+    val targets = covering.map { targetOf(it.key) }
+    if (targets.any { it == null }) return null
+    return targets.first()
 }
 
 /** How close to the top or bottom the finger starts the list scrolling. */
@@ -122,8 +161,6 @@ private val AUTO_SCROLL_EDGE = 64.dp
 
 /** The fastest auto-scroll, per frame. */
 private val AUTO_SCROLL_MAX = 24.dp
-
-private const val AUTO_SCROLL_FRAME_MS = 16L
 
 /**
  * Drag to select on a list (#554): a long-press on a row calls [onStart] with it, and while the finger then
@@ -149,19 +186,26 @@ internal fun Modifier.dragToSelect(
     val currentOnEnd by rememberUpdatedState(onEnd)
     var speed by remember { mutableFloatStateOf(0f) }
     var fingerY by remember { mutableFloatStateOf(0f) }
+    var dragging by remember { mutableStateOf(false) }
 
     fun targetAt(y: Float): RowTarget? =
-        listState.layoutInfo.visibleItemsInfo
-            .firstOrNull { y >= it.offset && y < it.offset + it.size && currentTargetOf(it.key) != null }
-            ?.let { currentTargetOf(it.key) }
+        targetAtY(
+            listState.layoutInfo.visibleItemsInfo.map { LaidOutItem(it.key, it.offset, it.size) },
+            y,
+            currentTargetOf,
+        )
 
-    // While the finger rests near an edge, the list keeps scrolling and the rows passing under it join in.
-    LaunchedEffect(speed) {
-        if (speed == 0f) return@LaunchedEffect
+    // While the finger rests near an edge, the list keeps scrolling, one step a frame, and the rows passing
+    // under it join in.
+    LaunchedEffect(dragging) {
+        if (!dragging) return@LaunchedEffect
         while (isActive) {
-            listState.scrollBy(speed)
-            targetAt(fingerY)?.let { currentOnDragTo(it) }
-            delay(AUTO_SCROLL_FRAME_MS)
+            withFrameNanos { }
+            val step = speed
+            if (step != 0f) {
+                listState.scrollBy(step)
+                targetAt(fingerY)?.let { currentOnDragTo(it) }
+            }
         }
     }
 
@@ -191,6 +235,7 @@ internal fun Modifier.dragToSelect(
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             fingerY = down.position.y
             currentOnStart(target)
+            dragging = true
             try {
                 while (true) {
                     val change =
@@ -199,17 +244,20 @@ internal fun Modifier.dragToSelect(
                     if (!change.pressed) break
                     fingerY = change.position.y
                     speed =
-                        edgeScrollSpeed(
+                        dragScrollSpeed(
+                            down.position.y,
                             fingerY,
                             listState.layoutInfo.viewportSize.height
                                 .toFloat(),
                             edge,
                             maxSpeed,
+                            viewConfiguration.touchSlop,
                         )
                     targetAt(fingerY)?.let { currentOnDragTo(it) }
                 }
             } finally {
                 speed = 0f
+                dragging = false
                 currentOnEnd()
             }
         }

@@ -45,6 +45,34 @@ class DragSelectTest {
     }
 
     @Test
+    fun aShortListNeverScrollsTheWrongWay() {
+        // 100 px tall with 64 px edges: the zones overlap. The lower half only scrolls down.
+        assertEquals(true, edgeScrollSpeed(70f, 100f, 64f, 20f) > 0f)
+        assertEquals(true, edgeScrollSpeed(30f, 100f, 64f, 20f) < 0f)
+    }
+
+    @Test
+    fun aLongPressOnAnEdgeRowDoesNotScrollUntilTheFingerMoves() {
+        // Long-pressed at y = 990 of 1000 (inside the bottom edge): still within the slop, no scroll.
+        assertEquals(0f, dragScrollSpeed(990f, 995f, 1000f, 100f, 20f, 8f), 0f)
+        // Moved past the slop: the edge rule applies.
+        assertEquals(true, dragScrollSpeed(950f, 990f, 1000f, 100f, 20f, 8f) > 0f)
+    }
+
+    @Test
+    fun aPinnedHeaderHidesTheRowUnderIt() {
+        val header = "header-today"
+        val targetOf = { key: Any -> if (key == header) null else RowTarget.Message(key as Long) }
+        // Row 1 scrolled half under the pinned header (offset -30, 80 tall); the header is at 0, 40 tall.
+        val items = listOf(LaidOutItem(1L, -30, 80), LaidOutItem(header, 0, 40), LaidOutItem(2L, 50, 80))
+        assertEquals(null, targetAtY(items, 20f, targetOf))
+        // Below the header, row 1 still shows and is picked; further down, row 2.
+        assertEquals(RowTarget.Message(1), targetAtY(items, 45f, targetOf))
+        assertEquals(RowTarget.Message(2), targetAtY(items, 60f, targetOf))
+        assertEquals(null, targetAtY(items, 500f, targetOf))
+    }
+
+    @Test
     fun theListScrollsFasterNearerAnEdge() {
         val height = 1000f
         val edge = 100f
