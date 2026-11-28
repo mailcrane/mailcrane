@@ -4,6 +4,7 @@ plugins {
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt)
     alias(libs.plugins.ktlint)
+    alias(libs.plugins.roborazzi)
 }
 
 // The short commit hash of the checkout, or "unknown" (no git, or not a
@@ -137,6 +138,13 @@ android {
     // Robolectric (Compose UI tests on the JVM) needs the app's resources.
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // One test JVM with a capped heap (#618): without a cap each worker
+        // may take a quarter of the machine's memory, and several seats share
+        // one laptop.
+        unitTests.all {
+            it.maxHeapSize = "1g"
+            it.maxParallelForks = 1
+        }
     }
 
     sourceSets.getByName("main") {
@@ -858,6 +866,8 @@ dependencies {
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
     testImplementation(libs.robolectric)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.roborazzi.compose)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)

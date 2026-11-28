@@ -23,6 +23,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -151,6 +153,7 @@ private class FakeMailbox(
 
     val bulkCalls = mutableListOf<Triple<BulkSelection, MessageAction, Boolean>>()
     var deletedForGood = false
+    var skippedWaking = 0u
 
     override suspend fun bulkAction(
         selection: BulkSelection,
@@ -160,7 +163,12 @@ private class FakeMailbox(
         actionFailure?.let { throw it }
         bulkCalls += Triple(selection, action, undoable)
         // A conversation row stands for its messages: here, thread n holds message n * 10.
-        return BulkApplied(listOf(1L), selection.messageIds + selection.threadIds.map { it * 10 }, deletedForGood)
+        return BulkApplied(
+            listOf(1L),
+            selection.messageIds + selection.threadIds.map { it * 10 },
+            deletedForGood,
+            skippedWaking,
+        )
     }
 
     val undoBulkCalls = mutableListOf<List<Long>>()
@@ -307,6 +315,32 @@ class MessageListViewModelTest {
             vm.actionsUndone.first()
             assertEquals(3, vm.state.value.messages.size)
         }
+
+    @Test
+    fun aFolderResetNoticeIsNotReplacedByALaterOneAndShowsOnce() =
+        runTest {
+            // #541: a reset drops several changes at once, and a refusal can follow before the snackbar shows.
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            val reset = CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.FOLDER_RESET)
+            core.events.tryEmit(reset)
+            core.events.tryEmit(reset.copy(messageIds = listOf(8L)))
+            core.events.tryEmit(CoreEvent.ActionFailed(1, ActionKind.FLAG, listOf(9L), SyncErrorKind.PROTOCOL))
+            val shown = vm.actionsUndone.take(2).toList()
+            assertEquals(listOf(R.string.action_dropped_folder_reset, R.string.action_undone), shown)
+            // Shown: the same notice can come again later.
+            core.events.tryEmit(reset)
+            assertEquals(R.string.action_dropped_folder_reset, vm.actionsUndone.first())
+        }
+
+    @Test
+    fun eachFolderResetReasonHasItsOwnNotice() {
+        val failed = CoreEvent.ActionFailed(1, ActionKind.MOVE, listOf(7L), SyncErrorKind.PROTOCOL)
+        val notice = { reason: SyncErrorKind -> undoneMessage(failed.copy(reason = reason)) }
+        assertEquals(R.string.action_dropped_folder_reset, notice(SyncErrorKind.FOLDER_RESET))
+        assertEquals(R.string.action_unfinished_folder_reset, notice(SyncErrorKind.FOLDER_RESET_UNFINISHED))
+        assertEquals(R.string.action_undone, notice(SyncErrorKind.PROTOCOL))
+    }
 
     @Test
     fun eventsForOtherFoldersAreIgnored() {
@@ -548,6 +582,74 @@ class MessageListViewModelTest {
             vm.toggleMessage(3)
             vm.bulk(BulkAction.DELETE)
             assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkUndoOffers.first().kind)
+        }
+
+    @Test
+    fun dragToSelectExtendsShrinksAndDeselects() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        // Long-press row 2, drag to row 5: rows 2 to 5 are selected.
+        vm.startDragSelect(RowTarget.Message(rows[1]))
+        vm.dragSelectTo(RowTarget.Message(rows[4]))
+        assertEquals(rows.subList(1, 5).toSet(), vm.state.value.selectedMessages)
+        // Back to row 3: rows 2 and 3.
+        vm.dragSelectTo(RowTarget.Message(rows[2]))
+        assertEquals(setOf(rows[1], rows[2]), vm.state.value.selectedMessages)
+        vm.endDragSelect()
+        // A drag that starts on a selected row deselects the rows it passes.
+        vm.startDragSelect(RowTarget.Message(rows[2]))
+        vm.dragSelectTo(RowTarget.Message(rows[0]))
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+        vm.endDragSelect()
+        // Moving without a drag under way changes nothing.
+        vm.dragSelectTo(RowTarget.Message(rows[5]))
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+    }
+
+    /** #554 review: a sync during a drag doesn't bring back a row it removed, and removing the anchor ends the drag. */
+    @Test
+    fun aSyncDuringADragKeepsRemovedRowsOut() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        vm.startDragSelect(RowTarget.Message(rows[1]))
+        vm.dragSelectTo(RowTarget.Message(rows[3]))
+        // A sync removes row 3 (index 2) while the finger is still down.
+        core.messages = core.messages.filter { it.id != rows[2] }
+        core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+        vm.dragSelectTo(RowTarget.Message(rows[4]))
+        assertEquals(setOf(rows[1], rows[3], rows[4]), vm.state.value.selectedMessages)
+        // Now the anchor itself goes: the drag ends, and the selection stays as it is.
+        core.messages = core.messages.filter { it.id != rows[1] }
+        core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+        val before = vm.state.value.selectedMessages
+        vm.dragSelectTo(RowTarget.Message(rows[5]))
+        assertEquals(before, vm.state.value.selectedMessages)
+        assertEquals(false, rows[1] in vm.state.value.selectedMessages)
+    }
+
+    @Test
+    fun selectToHereSelectsFromTheLastToggledRow() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        vm.toggleMessage(rows[4])
+        vm.selectTo(RowTarget.Message(rows[1]))
+        assertEquals(rows.subList(1, 5).toSet(), vm.state.value.selectedMessages)
+        vm.clearSelection()
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+    }
+
+    @Test
+    fun aBulkActionThatLeftWakingMessagesSaysSo() =
+        runTest {
+            val core = FakeMailbox(stored = 3).apply { skippedWaking = 1u }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            vm.toggleMessage(2)
+            vm.toggleMessage(3)
+            vm.bulk(BulkAction.ARCHIVE)
+            assertEquals(R.string.bulk_skipped_waking, vm.notices.first())
         }
 
     @Test

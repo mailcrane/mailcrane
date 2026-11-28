@@ -37,8 +37,14 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder or message does not exist (any more).
     NotFound,
-    /// The folder's `UIDVALIDITY` changed; sync the folder again.
+    /// The folder's `UIDVALIDITY` changed; sync the folder again. For an
+    /// action that failed: its folder was refreshed from the server, so the
+    /// change was dropped.
     FolderReset,
+    /// For an action that failed only (#541): a move or delete was partly
+    /// done when its folder was refreshed from the server, and couldn't be
+    /// finished. A moved message may now be in both folders.
+    FolderResetUnfinished,
     /// Another sync was writing to the local database and kept it busy.
     /// Local and passing: nothing is wrong with the server or the account,
     /// and the next sync works. Apps shouldn't show it as an error.
@@ -56,6 +62,7 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::Storage => Self::Storage,
             events::SyncErrorKind::NotFound => Self::NotFound,
             events::SyncErrorKind::FolderReset => Self::FolderReset,
+            events::SyncErrorKind::FolderResetUnfinished => Self::FolderResetUnfinished,
             events::SyncErrorKind::Busy => Self::Busy,
         }
     }
@@ -81,8 +88,11 @@ pub enum CoreEvent {
         /// What kind of failure.
         kind: SyncErrorKind,
     },
-    /// The server refused a message action for good. Its local change was
-    /// undone (a `MessagesChanged` event comes with it); tell the user.
+    /// A queued message action won't be carried out; tell the user. Either
+    /// the server refused it for good (its local change was undone, and a
+    /// `MessagesChanged` event comes with it), or its folder was refreshed
+    /// from the server (`reason` `FolderReset`, or `FolderResetUnfinished`
+    /// for a move or delete left partly done, #541).
     ActionFailed {
         /// Row id of the account.
         account_id: i64,
@@ -251,8 +261,10 @@ impl SyncEngine {
         *self.dns.lock().unwrap_or_else(|p| p.into_inner()) = dns;
     }
 
-    /// Fetches headers for the newest messages of the folder (200 at first,
-    /// in batches of 50, newest first). Returns how many were stored. Queued
+    /// Brings the folder up to date with the server, as a pull-to-refresh
+    /// does (#612): stores new messages (200 at first, in batches of 50,
+    /// newest first), deletes those moved or deleted elsewhere, and applies
+    /// flags changed elsewhere. Returns how many new messages were stored. Queued
     /// message actions of the account due by now are replayed first, so the
     /// server's flags already include them. After a successful sync of an
     /// inbox, its recent bodies are downloaded in the background when the
@@ -1078,6 +1090,10 @@ mod prefetch_tests;
 #[cfg(test)]
 mod push_tests;
 #[cfg(test)]
+mod refresh_tests;
+#[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_hold_tests;

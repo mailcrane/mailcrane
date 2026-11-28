@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -35,6 +36,7 @@ import app.mailcrane.settings.AfterMoveAction
 import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.RulesScreen
 import app.mailcrane.settings.SettingsScreen
+import app.mailcrane.settings.accountName
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.MailPanes
 import app.mailcrane.ui.NoMessageSelected
@@ -69,6 +71,13 @@ fun MailboxScreen(
     /** A message to open now (from a widget, M4-11). */
     openMessageId: Long? = null,
     onMessageOpened: () -> Unit = {},
+    /** Open the Unified Inbox first (M4-16); [onStartShown] once it is. */
+    startInUnified: Boolean = false,
+    /** Open this folder first ("Last used", #373); its inbox if the account no longer has it. */
+    startFolderId: Long? = null,
+    onStartShown: () -> Unit = {},
+    /** The folder shown changed ([UNIFIED_FOLDER_ID] for the Unified Inbox), for "Last used" (M4-16). */
+    onFolderShown: (Long) -> Unit = {},
     onCompose: (() -> Unit)? = null,
     composeFabModifier: Modifier = Modifier,
     notice: String? = null,
@@ -79,10 +88,27 @@ fun MailboxScreen(
     viewModel: FolderDrawerViewModel =
         hiltViewModel<FolderDrawerViewModel, FolderDrawerViewModel.Factory>(
             key = "folders-$accountId",
-            creationCallback = { factory -> factory.create(accountId) },
+            // The start destination is part of the first state (#373 QA): All inboxes never shows the inbox
+            // first and can't lose to it.
+            creationCallback = { factory ->
+                factory.create(accountId, if (startInUnified) UNIFIED_FOLDER_ID else startFolderId)
+            },
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // "Open the app on" (M4-16): the Unified Inbox or the folder shown last at start, once. A new view model
+    // already starts there; this covers one kept from before.
+    LaunchedEffect(startInUnified, startFolderId) {
+        if (startInUnified) {
+            viewModel.select(UNIFIED_FOLDER_ID)
+            onStartShown()
+        } else if (startFolderId != null) {
+            viewModel.startIn(startFolderId)
+            onStartShown()
+        }
+    }
+    val folderShown by rememberUpdatedState(onFolderShown)
+    LaunchedEffect(state.selectedFolderId) { state.selectedFolderId?.let { folderShown(it) } }
     val selected = state.selected
     val loadError = state.loadError
     when {
@@ -105,6 +131,8 @@ fun MailboxScreen(
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from Settings or from a message.
             var showRules by rememberSaveable { mutableStateOf(false) }
+            // The account the Rules screen belongs to, named on its row and its top bar (#500).
+            val rulesAccount = accounts.firstOrNull { it.id == accountId }?.let(::accountName)
             var ruleFrom by rememberSaveable { mutableStateOf<String?>(null) }
             var showDrafts by rememberSaveable { mutableStateOf(false) }
             var showOutbox by rememberSaveable { mutableStateOf(false) }
@@ -152,6 +180,7 @@ fun MailboxScreen(
                     accountId = accountId,
                     onBack = close,
                     startWith = ruleFrom?.let { RuleDraft.fromSender(it) },
+                    accountName = rulesAccount,
                 )
                 return
             }
@@ -164,6 +193,7 @@ fun MailboxScreen(
                     onRemoveAccount = onRemoveAccount,
                     onAccountsChanged = onAccountsChanged,
                     onOpenRules = { showRules = true },
+                    rulesAccount = rulesAccount,
                 )
                 return
             }
@@ -187,7 +217,6 @@ fun MailboxScreen(
             var leaveJob by remember { mutableStateOf<Job?>(null) }
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
-            val afterMoveAction by afterMove.action.collectAsStateWithLifecycle()
             val openMessageAt: (Int) -> Unit = { delta ->
                 val i = listOrder.indexOf(messageId)
                 val next = if (i < 0) listOrder.firstOrNull() else listOrder.getOrNull(i + delta)
@@ -214,9 +243,11 @@ fun MailboxScreen(
                             leaveJob =
                                 leaving.launch {
                                     // The neighbour only if the list it came from still holds it now (#514).
+                                    // Read when it's needed, not a default from before the setting loaded (#654).
+                                    val action = afterMove.action()
                                     val candidates = listOfNotNull(neighbours?.previous, neighbours?.next)
                                     // Nothing to ask when no neighbour could open (#641 review).
-                                    val asks = candidates.isNotEmpty() && afterMoveAction != AfterMoveAction.LIST
+                                    val asks = candidates.isNotEmpty() && action != AfterMoveAction.LIST
                                     val now =
                                         if (asks) {
                                             origin
@@ -229,7 +260,7 @@ fun MailboxScreen(
                                         } else {
                                             emptyList()
                                         }
-                                    val next = messageAfterLeaving(neighbours, afterMoveAction, now)
+                                    val next = messageAfterLeaving(neighbours, action, now)
                                     // Nothing opened meanwhile: opening any message cancels this job.
                                     if (openMessage == null) openMessage = next
                                 }
@@ -325,7 +356,14 @@ fun MailboxScreen(
                     currentAccountId = accountId,
                     onSwitchAccount = { id ->
                         closeDrawer()
-                        onSwitchAccount(id)
+                        if (id == accountId) {
+                            // The current account, tapped in All inboxes: open its inbox (#373 review).
+                            viewModel.openInbox()
+                            openMessage = null
+                            openThread = null
+                        } else {
+                            onSwitchAccount(id)
+                        }
                     },
                     unifiedUnread = state.unifiedUnread,
                     onOpenOutbox = {
