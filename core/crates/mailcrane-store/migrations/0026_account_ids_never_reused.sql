@@ -58,3 +58,12 @@ FROM accounts;
 DROP TABLE accounts;
 
 ALTER TABLE accounts_new RENAME TO accounts;
+
+-- The copy seeded the counter with the highest id left. An id removed
+-- before this upgrade isn't recorded anywhere (removing an account deletes
+-- everything that names it), so it can't be recovered: start a margin of
+-- 1000 past the highest one instead, so such an id isn't handed out again
+-- (#630 review). That covers fewer than 1000 removals above the highest
+-- account left: a margin, not a guarantee, for ids removed before 0026.
+DELETE FROM sqlite_sequence WHERE name IN ('accounts', 'accounts_new');
+INSERT INTO sqlite_sequence (name, seq) SELECT 'accounts', coalesce(max(id), 0) + 1000 FROM accounts;

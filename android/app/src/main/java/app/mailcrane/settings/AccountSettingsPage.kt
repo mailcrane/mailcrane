@@ -86,9 +86,9 @@ internal fun AccountSettingsPage(
                 .verticalScroll(rememberScrollState())
                 .testTag("account-settings-${account.id}"),
         ) {
-            // Its own view models, new each time the page opens (#500): an account added after one was
-            // removed can get the same id, and must never see that account's signature, colour or
-            // authentication server name (which decides what "sender verified" trusts).
+            // Its own view models, new each time the page opens (#500), so the page always starts from the
+            // account's saved settings. Account ids are never reused (ADR 0013), so a later account can't
+            // inherit another's signature, colour or authentication server name either.
             PageViewModels(account.id) { sections(account.id) }
             OutlinedButton(
                 onClick = { confirmRemove = true },

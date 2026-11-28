@@ -32,4 +32,5 @@ The options not taken (#518):
 - Ids grow and leave gaps after removals; nothing relies on them being dense.
 - `AUTOINCREMENT` costs a little on insert, which is irrelevant for a table of a few accounts.
 - Ids reused before this migration can't be told apart afterwards: the migration keeps the ids as they were.
+- An id removed before the upgrade isn't recorded anywhere: removing an account deletes everything that names it, so the highest id ever used can't be recovered. The migration starts the counter 1000 past the highest id left, so such an id isn't handed out again unless more than 1000 accounts above it were removed before the upgrade. That's a margin, not a guarantee. After the upgrade, it is a guarantee.
 - A later migration that rebuilds a referenced table can use the same `foreign_keys off` mode.

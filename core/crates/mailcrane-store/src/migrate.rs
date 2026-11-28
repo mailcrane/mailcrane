@@ -1,7 +1,7 @@
 //! Migration runner using `PRAGMA user_version`.
 
 use crate::error::StoreError;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, TransactionBehavior};
 
 /// Migrations in order. Entry `n` upgrades the schema from v`n` to v`n+1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
@@ -55,10 +55,17 @@ pub(crate) fn check_version(conn: &Connection, migrations: &[&str]) -> Result<i6
 }
 
 /// Applies each pending migration in its own transaction, setting
-/// `user_version` inside it. A failure rolls back that migration only. A
-/// migration starting with [`FOREIGN_KEYS_OFF`] runs with foreign keys off
+/// `user_version` inside it. A failure rolls back that migration only.
+///
+/// Each transaction takes the write lock first (IMMEDIATE) and reads
+/// `user_version` again inside it, so a second store opening the same file
+/// at the same moment skips what the first already applied (#630 review).
+///
+/// A migration starting with [`FOREIGN_KEYS_OFF`] runs with foreign keys off
 /// (the pragma has no effect inside a transaction, so it is set around it)
-/// and must leave no foreign key broken, or it is rolled back.
+/// and must break no foreign key that wasn't broken before, or it is rolled
+/// back. Ones already broken (an old orphan row anywhere) don't stop it:
+/// that would fail every launch after (#630 review).
 pub(crate) fn run(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
     let current = check_version(conn, migrations)?;
     let start = usize::try_from(current).unwrap_or(usize::MAX);
@@ -73,39 +80,57 @@ pub(crate) fn run(conn: &mut Connection, migrations: &[&str]) -> Result<(), Stor
             conn.pragma_update(None, "foreign_keys", "OFF")?;
         }
         let result = apply(conn, sql, target, keys_off);
-        if keys_off && keys_were_on {
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-        }
+        // Back on before returning, and the migration's own error first.
+        let restored = if keys_off && keys_were_on {
+            conn.pragma_update(None, "foreign_keys", "ON")
+        } else {
+            Ok(())
+        };
         result?;
+        restored?;
     }
     Ok(())
 }
 
-/// One migration in its own transaction; with `check_keys`, it commits only
-/// if `PRAGMA foreign_key_check` finds nothing broken.
+/// One migration in its own IMMEDIATE transaction, unless the file is
+/// already at `target` (another store got there first). With `check_keys`,
+/// it commits only if it broke no foreign key that wasn't broken before.
 fn apply(
     conn: &mut Connection,
     sql: &str,
     target: i64,
     check_keys: bool,
 ) -> Result<(), StoreError> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if user_version(&tx)? >= target {
+        return Ok(());
+    }
+    let before = if check_keys {
+        broken_keys(&tx)?
+    } else {
+        Vec::new()
+    };
     tx.execute_batch(sql)?;
-    if check_keys {
-        let broken: Option<String> = tx
-            .query_row("PRAGMA foreign_key_check", [], |r| r.get(0))
-            .optional()?;
-        if broken.is_some() {
-            // Rolled back when `tx` drops.
-            return Err(StoreError::Invalid {
-                field: "migration foreign keys",
-            });
-        }
+    if check_keys && broken_keys(&tx)?.iter().any(|k| !before.contains(k)) {
+        // Rolled back when `tx` drops.
+        return Err(StoreError::Invalid {
+            field: "migration foreign keys",
+        });
     }
     // `PRAGMA user_version` does not accept bound parameters; `target` is an integer.
     tx.execute_batch(&format!("PRAGMA user_version = {target}"))?;
     tx.commit()?;
     Ok(())
+}
+
+/// One broken foreign key: (table, rowid, parent table, constraint).
+type BrokenKey = (String, Option<i64>, String, i64);
+
+/// Every broken foreign key.
+fn broken_keys(conn: &Connection) -> Result<Vec<BrokenKey>, StoreError> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]
@@ -161,7 +186,82 @@ mod tests {
             "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,              smtp_host, smtp_port, smtp_security, username) VALUES              ('D','d@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','d')",
             [],
         )?;
-        assert_eq!(conn.last_insert_rowid(), 4);
+        assert_eq!(
+            conn.last_insert_rowid(),
+            3 + ID_MARGIN + 1,
+            "past the margin"
+        );
+        Ok(())
+    }
+
+    /// `ID_MARGIN` in migration 0026.
+    const ID_MARGIN: i64 = 1000;
+
+    #[test]
+    fn an_id_removed_before_the_upgrade_isnt_reused_after_it() -> R {
+        // #630 review: with accounts 1 and 2, 2 is removed on v25. Nothing
+        // records it, so the rebuild seeds past the highest id left by a
+        // margin; the next account doesn't get 2 back.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("CREATE TABLE accounts_new")?)?;
+        let add = "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+                   smtp_host, smtp_port, smtp_security, username) VALUES \
+                   ('A','a@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','a')";
+        conn.execute(add, [])?;
+        conn.execute(add, [])?;
+        conn.execute("DELETE FROM accounts WHERE id = 2", [])?;
+        run(&mut conn, MIGRATIONS)?;
+        conn.execute(add, [])?;
+        assert_eq!(conn.last_insert_rowid(), 1 + ID_MARGIN + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_broken_foreign_key_doesnt_stop_the_rebuild() -> R {
+        // #630 review: an orphan row from long ago (any table) must not make
+        // 0026 fail on every launch; only keys it breaks itself count.
+        let mut conn = Connection::open_in_memory()?;
+        run(&mut conn, before("CREATE TABLE accounts_new")?)?;
+        // An orphan folder, as an old bug could have left one (keys off).
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        conn.execute(
+            "INSERT INTO folders (account_id, remote_name, display_name, is_subscribed) \
+             VALUES (77, 'INBOX', 'Inbox', 1)",
+            [],
+        )?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_migration_another_store_already_applied_is_skipped() -> R {
+        // #630 review: two stores opening the file at once both read v25
+        // before either writes; the second must not rebuild again.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        let mut first = Connection::open(&path)?;
+        let mut second = Connection::open(&path)?;
+        let current = check_version(&second, MIGRATIONS)?;
+        run(&mut first, MIGRATIONS)?;
+        // `second` read the old version above; its own pass finds the file
+        // done inside each transaction and changes nothing.
+        assert_eq!(current, 0);
+        first.execute(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security, \
+             smtp_host, smtp_port, smtp_security, username) VALUES \
+             ('A','a@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','a')",
+            [],
+        )?;
+        let start = usize::try_from(current)?;
+        for (index, sql) in MIGRATIONS.iter().enumerate().skip(start) {
+            let target = i64::try_from(index)? + 1;
+            apply(&mut second, sql, target, sql.starts_with(FOREIGN_KEYS_OFF))?;
+        }
+        let accounts: i64 = second.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))?;
+        assert_eq!(accounts, 1, "nothing ran twice");
         Ok(())
     }
 
