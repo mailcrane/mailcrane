@@ -97,6 +97,38 @@ Check ((Row 674).Waiting -eq 'owner (wip)' -and -not (Row 674).Flags) 'a quiet w
 Check ((Row 662).Flags -match 'IDLE' -and (Row 662).Waiting -eq 'review') 'two hours waiting on review is IDLE'
 Check ((Row 641).Flags -notmatch 'QUEUE-EJECTED') 'a push after the removal clears the ejection'
 
+# #716's issue flags, read-only.
+function New-Closed([int] $N, [string] $Reason = 'COMPLETED', [string] $At = '2026-11-28T18:00:00Z', [object[]] $Events = @()) {
+    @{ number = $N; title = "issue $N"; stateReason = $Reason; closedAt = $At; timelineItems = @{ nodes = $Events } }
+}
+$byHand = @{ __typename = 'ClosedEvent'; closer = $null }
+$issueData = @{
+    data = @{ repository = @{
+            mergedPrs = @{ nodes = @(
+                    @{ number = 714; baseRefName = 'website'; body = 'Closes #703, fixes #704'; mergedAt = '2026-11-28T19:00:00Z' },
+                    @{ number = 690; baseRefName = 'main'; body = 'Closes #705'; mergedAt = '2026-11-28T19:00:00Z' },
+                    @{ number = 600; baseRefName = 'main'; body = 'Fixes #611'; mergedAt = '2026-11-28T17:00:00Z' }) }
+            closedIssues = @{ nodes = @(
+                    # #649 closed by hand while its fix #686 was still open: flagged.
+                    (New-Closed 649 -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 686; merged = $false } }, $byHand)),
+                    # A measurement, closed by hand with no linked PR (#623): not flagged.
+                    (New-Closed 623 -Events @($byHand)),
+                    # Closed by a merged PR: fine.
+                    (New-Closed 610 -Events @(@{ __typename = 'ClosedEvent'; closer = @{ __typename = 'PullRequest'; number = 590; merged = $true } })),
+                    # Closed by hand, but a merged PR closes it with a keyword: fine.
+                    (New-Closed 611 -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 599; merged = $false } }, $byHand)),
+                    # A duplicate, and a closure 10 days ago: not looked at.
+                    (New-Closed 672 -Reason 'NOT_PLANNED' -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 1; merged = $false } })),
+                    (New-Closed 500 -At '2026-11-18T12:00:00Z' -Events @(@{ __typename = 'CrossReferencedEvent'; willCloseTarget = $true; source = @{ __typename = 'PullRequest'; number = 2; merged = $false } }))) }
+        } }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$states = @{ 703 = 'OPEN'; 704 = 'CLOSED'; 705 = 'OPEN' }
+$issueRows = Get-IssueRows $issueData $now { param($n) $states[[int]$n] }
+$flags = ($issueRows | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
+Check ($flags -eq '703:ISSUE-OPEN-AFTER-MERGE,649:ISSUE-CLOSED-WITHOUT-FIX') "the issue flags are #703 open after a website merge and #649 closed without its fix (got '$flags')"
+Check (($issueRows | Where-Object { $_.Issue -eq 649 }).Detail -match '#686, meant to close it, isn''t merged') '#649 names the unmerged PR'
+Check (($issueRows | Where-Object { $_.Issue -eq 703 }).Detail -match '#714 merged into website') '#703 names the website merge'
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

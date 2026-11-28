@@ -18,6 +18,11 @@ Flags: CONFLICT, CI-FAIL (with the step), NO-CI (the head has had no CI for over
 QUEUE-EJECTED, IDLE (over 60 minutes with no activity, while waiting on someone), and READY-TO-QUEUE
 (cleared at the head, green, QA done or not needed, not queued).
 
+A second table flags issues whose state disagrees with merged work (#716), reporting only:
+ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, but it's open) and
+ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
+all unmerged).
+
 Exit code: 0 with no flags, 1 when any row has one, 2 when GitHub can't be read.
 
 .PARAMETER Repo
@@ -75,6 +80,21 @@ query($o: String!, $n: String!) {
                 }
               }
             }
+          }
+        }
+      }
+    }
+    mergedPrs: pullRequests(states: MERGED, first: 60, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number baseRefName body mergedAt }
+    }
+    closedIssues: issues(states: CLOSED, first: 60, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number title stateReason closedAt
+        timelineItems(last: 30, itemTypes: [CLOSED_EVENT, CROSS_REFERENCED_EVENT]) {
+          nodes {
+            __typename
+            ... on ClosedEvent { closer { __typename ... on PullRequest { number merged } ... on Commit { oid } } }
+            ... on CrossReferencedEvent { willCloseTarget source { __typename ... on PullRequest { number merged } } }
           }
         }
       }
@@ -213,6 +233,55 @@ function Get-SweepRows($Data, [datetime] $At) {
     return , $rows
 }
 
+# The issue numbers a PR body closes with a keyword (Closes/Fixes/Resolves #N, in this repository).
+function Get-ClosedRefs([string] $Body) {
+    @([regex]::Matches($Body, '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value }) |
+        Select-Object -Unique
+}
+
+# Issues whose state disagrees with the merged work (#716). Read-only: #727 acts on them.
+# - ISSUE-OPEN-AFTER-MERGE: a merged PR into a base other than main (website, a stacked parent) closes
+#   the issue with a keyword, but the issue is still open: GitHub closes issues only for the default base.
+# - ISSUE-CLOSED-WITHOUT-FIX: closed as completed in the last 7 days while the PRs meant to close it
+#   (GitHub's closing links) are all unmerged, and no merged PR or commit closed it. An issue closed by
+#   hand with no linked PR (a measurement, a decision) isn't flagged.
+# $StateOf maps an issue number to 'OPEN', 'CLOSED' or $null (unknown or a PR).
+function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
+    $repo = $Data.data.repository
+    $rows = @()
+    $merged = @($repo.mergedPrs.nodes)
+    $seen = @{}
+    foreach ($pr in $merged) {
+        if ($pr.baseRefName -eq 'main') { continue }
+        foreach ($n in (Get-ClosedRefs "$($pr.body)")) {
+            if ($seen.ContainsKey($n)) { continue }
+            $seen[$n] = $true
+            if ((& $StateOf $n) -eq 'OPEN') {
+                $rows += [pscustomobject]@{ Issue = $n; Flag = 'ISSUE-OPEN-AFTER-MERGE'; Detail = "#$($pr.number) merged into $($pr.baseRefName) and closes it" }
+            }
+        }
+    }
+    $fixedByPr = @{}
+    foreach ($pr in $merged) { foreach ($n in (Get-ClosedRefs "$($pr.body)")) { $fixedByPr[$n] = $pr.number } }
+    foreach ($issue in $repo.closedIssues.nodes) {
+        if ($issue.stateReason -ne 'COMPLETED' -or -not $issue.closedAt) { continue }
+        if (($At - ([datetime]$issue.closedAt).ToUniversalTime()).TotalDays -gt 7) { continue }
+        $events = @($issue.timelineItems.nodes)
+        $closer = (@($events | Where-Object { $_.__typename -eq 'ClosedEvent' }) | Select-Object -Last 1).closer
+        if ($closer -and $closer.__typename -eq 'Commit') { continue }
+        if ($closer -and $closer.__typename -eq 'PullRequest' -and $closer.merged) { continue }
+        if ($fixedByPr.ContainsKey([int]$issue.number)) { continue }
+        $linked = @($events | Where-Object { $_.__typename -eq 'CrossReferencedEvent' -and $_.willCloseTarget -and $_.source.__typename -eq 'PullRequest' })
+        if ($closer -and $closer.__typename -eq 'PullRequest') { $linked += [pscustomobject]@{ source = $closer } }
+        if ($linked.Count -eq 0) { continue }
+        if (@($linked | Where-Object { $_.source.merged }).Count -gt 0) { continue }
+        $prs = (@($linked | ForEach-Object { "#$($_.source.number)" }) | Select-Object -Unique) -join ', '
+        $how = "closed, but $prs, meant to close it, isn't merged"
+        $rows += [pscustomobject]@{ Issue = $issue.number; Flag = 'ISSUE-CLOSED-WITHOUT-FIX'; Detail = $how }
+    }
+    return , $rows
+}
+
 if ($env:PR_SWEEP_LIB) { return }
 
 if ($Json) {
@@ -233,6 +302,22 @@ if ($Json) {
 $rows = Get-SweepRows $data $Now.ToUniversalTime()
 $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 $flagged = @($rows | Where-Object { $_.Flags })
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged."
-if ($flagged.Count -gt 0) { exit 1 }
+$stateOf = if ($Json) {
+    { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
+} else {
+    {
+        param($n)
+        $raw = Invoke-Gh @('api', "repos/$Repo/issues/$n")
+        if (-not $raw) { return $null }
+        $item = $raw | ConvertFrom-Json
+        if ($item.pull_request) { return $null }
+        return "$($item.state)".ToUpperInvariant()
+    }
+}
+$issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
+if ($issues.Count -gt 0) {
+    $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
+}
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0) { exit 1 }
 exit 0
