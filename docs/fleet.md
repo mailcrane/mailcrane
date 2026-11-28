@@ -26,7 +26,7 @@ Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-i
 
 ## The project board
 
-The [Mailcrane project](https://github.com/users/level-98/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538).
+The [Mailcrane project](https://github.com/orgs/mailcrane/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538). It lives in the `mailcrane` organisation since the repository moved there (#624). The old board under the maintainer's account (`users/level-98/projects/1`) is retired, and the maintainer may delete it.
 
 | Field | Values |
 |---|---|
@@ -38,7 +38,15 @@ The [Mailcrane project](https://github.com/users/level-98/projects/1) shows ever
 
 Views: **Board** (columns by Status), **By seat** (a table grouped by Seat) and **Needs Alex** (open items labelled `needs-human` or `needs-decision`).
 
-The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. The lead sets the rest on dispatch and at each hand-off:
+The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. GitHub lets them be switched on only in the web UI, once, by the maintainer (an organisation owner):
+
+1. Open the [project](https://github.com/orgs/mailcrane/projects/1), then **⋯** (top right) → **Workflows**.
+2. **Auto-add to project:** choose the repository `mailcrane/mailcrane`, set the filter to `is:issue,pr is:open`, save, and switch it on.
+3. **Item closed:** set Status to **Done**, save, and switch it on.
+4. **Pull request merged:** set Status to **Done**, save, and switch it on.
+5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
+
+The lead sets the rest on dispatch and at each hand-off:
 
 ```powershell
 scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3
@@ -112,7 +120,7 @@ The queue runs `ci-ok` on the PR combined with the latest `main` and then merges
 
 There is no waiting period: merge as soon as these hold, `security` PRs included.
 
-A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more.
+A PR without the `fleet` label is never merged by the fleet, even one the maintainer opened by hand: that one is theirs. PRs from anyone else are never merged by the fleet either; review them if asked, nothing more. The one exception is Renovate's dependency PRs (#609, the lead's decision): a bot's, not a person's, they're merged like a fleet PR, through `merge.ps1`, which accepts the author `app/renovate` only with the `dependencies` label.
 
 ## The maintainer's phone
 
@@ -214,3 +222,4 @@ If `sccache` is installed (`cargo install sccache --locked`), every seat builds 
   - **Load test mail** (in debug Settings) imports the synthetic fixtures into a local-only account.
   - For account setup, sync, sending and live updates, `cargo xtask dev-mail` (#404, [docs/dev-mail.md](dev-mail.md)) runs a fake IMAP/SMTP server for the emulator. Its CA is installed once per emulator by hand.
 - **Screenshots can't be attached to a PR from the command line.** QA posts them in the `qa` channel and saves them under `.worktrees/qa-artifacts/<pr>/`; the maintainer attaches them when reviewing.
+- **Screenshot tests (#605):** `ScreenshotTest` renders the main screens on the JVM (Roborazzi on Robolectric) in light, dark and 200 % text. `cargo xtask ci` runs `verifyRoborazziDebug`, which fails on a diff against the goldens in `android/app/src/test/screenshots/`. On failure, CI uploads the images as the `screenshot-diffs` artifact. A PR that changes a covered screen on purpose records them again with `./gradlew recordRoborazziDebug` (under `locks/heavy-job`, then `gradlew --stop`) and commits the new goldens, so the change shows in the diff.

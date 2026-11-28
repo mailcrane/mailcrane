@@ -451,3 +451,169 @@ fn a_partly_refused_action_leaves_a_row_that_took_the_id_alone() -> R {
         .is_some_and(|h| h.details.flags.flagged));
     Ok(())
 }
+
+#[test]
+fn half_done_actions_are_listed_with_what_finds_them_again() -> R {
+    // #541: a half-done move is found again by Message-ID and size after a
+    // renumber, before the reset; the reset then reports its step.
+    let f = fixture(Store::open_in_memory()?)?;
+    let first = f.messages[0];
+    let op = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[first],
+            100,
+        )?
+        .ok_or("queued")?;
+    f.store.set_op_step(op, 1)?;
+    let flagged = f.messages[1];
+    f.store
+        .queue_op(f.account, OpKind::Flag, f.inbox, None, &[flagged], 100)?
+        .ok_or("queued")?;
+    let half = f.store.half_done_ops(f.inbox)?;
+    assert_eq!(half.len(), 1, "only the move: a flag is never half done");
+    assert_eq!(
+        (half[0].id, half[0].kind, half[0].step),
+        (op, OpKind::Move, 1)
+    );
+    let m = &half[0].messages[0];
+    assert_eq!(m.message_id, first.message_id);
+    assert_eq!(
+        m.message_id_header,
+        Some(format!("<{}@example.org>", first.uid))
+    );
+    assert!(m.size.is_some());
+    let dropped = f
+        .store
+        .reset_folder_reporting(f.inbox, 2, 1)?
+        .ok_or("the folder exists")?;
+    assert_eq!(dropped.len(), 2);
+    let moved = &dropped[0];
+    assert_eq!((moved.kind, moved.step), (OpKind::Move, 1));
+    assert!(moved.half_done());
+    assert_eq!(moved.message_ids, [first.message_id]);
+    assert!(!dropped[1].half_done(), "a flag never is");
+    Ok(())
+}
+
+#[test]
+fn dropping_messages_from_an_action_leaves_their_rows_alone() -> R {
+    // #541: the finished messages of a half-done action come out of it
+    // before the rest is dropped; their rows are left alone.
+    let f = fixture(Store::open_in_memory()?)?;
+    let (op, reused) = reused_after(&f, OpKind::Expunge, false)?;
+    let other = f.messages[0];
+    assert_eq!(
+        f.store
+            .drop_op_messages(op, &[reused.message_id, other.message_id])?,
+        [reused.message_id],
+        "only the action's own message"
+    );
+    f.store.complete_op(op, true)?;
+    assert!(f.store.get_message_header(reused.message_id)?.is_some());
+    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
+    Ok(())
+}
+
+/// A wake past step 0 for the message with this header, from `inbox`.
+fn waking(f: &Fixture, header: &str) -> Result<SnoozeId, Box<dyn std::error::Error>> {
+    let id = f
+        .store
+        .snooze_message(&NewSnooze {
+            account_id: f.account,
+            message_id_header: header.into(),
+            original_folder_id: Some(f.inbox),
+            hide_message: None,
+            wake_at: 1_795_600_000,
+        })?
+        .ok_or("waking")?;
+    f.store.finish_snooze(id, true)?;
+    assert_eq!(f.store.take_due_snoozes(1_796_000_000)?.len(), 1);
+    f.store.set_snooze_step(id, 1, Some(42))?;
+    Ok(id)
+}
+
+fn archive_all(f: &Fixture) -> NewOp {
+    NewOp {
+        account: f.account,
+        kind: OpKind::Move,
+        folder: f.inbox,
+        dest: Some(f.archive),
+        messages: f.messages.clone(),
+    }
+}
+
+/// #544: one message a wake is moving no longer refuses a bulk archive.
+/// The others are archived and queued, the waking one is left as it is
+/// and reported.
+#[test]
+fn a_bulk_move_skips_a_waking_message_and_reports_it() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    waking(&f, "<2@example.org>")?;
+    let queued = f.store.queue_ops(&[archive_all(&f)], 1_800_000_000)?;
+    assert_eq!(queued.skipped_waking, [f.messages[1].message_id]);
+    let id = queued.ids[0].ok_or("queued")?;
+    let ops = f.store.pending_ops(f.account)?;
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].id, id);
+    let mut queued_ids: Vec<MessageId> = ops[0].messages.iter().map(|m| m.message_id).collect();
+    queued_ids.sort();
+    assert_eq!(
+        queued_ids,
+        [f.messages[0].message_id, f.messages[2].message_id]
+    );
+    let shown: Vec<MessageId> = f
+        .store
+        .list_messages(f.inbox, 10, 0)?
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        shown,
+        [f.messages[1].message_id],
+        "only the waking one stays"
+    );
+    Ok(())
+}
+
+/// #544: when every selected message is waking, the action is refused and
+/// nothing changes.
+#[test]
+fn a_bulk_move_of_only_waking_messages_is_refused() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    for uid in [1, 2, 3] {
+        waking(&f, &format!("<{uid}@example.org>"))?;
+    }
+    assert!(matches!(
+        f.store.queue_ops(&[archive_all(&f)], 1_800_000_000),
+        Err(StoreError::Waking)
+    ));
+    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
+    assert_eq!(
+        f.store.list_messages(f.inbox, 10, 0)?.len(),
+        3,
+        "nothing hidden"
+    );
+    Ok(())
+}
+
+/// #544: a flag change isn't a move, so a waking message takes it like any
+/// other and nothing is skipped.
+#[test]
+fn a_bulk_flag_includes_waking_messages() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    waking(&f, "<2@example.org>")?;
+    let op = NewOp {
+        kind: OpKind::MarkRead,
+        dest: None,
+        ..archive_all(&f)
+    };
+    let queued = f.store.queue_ops(&[op], 1_800_000_000)?;
+    assert!(queued.skipped_waking.is_empty());
+    assert!(queued.ids[0].is_some());
+    Ok(())
+}

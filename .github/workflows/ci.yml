@@ -13,6 +13,8 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   ci-ok         passes only if every job above passed or was rightly skipped
+#   auto-ready    marks a green fleet draft ready for review, unless it has the
+#                 wip label (#639)
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step, and
@@ -161,7 +163,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   test:
     needs: changes
@@ -194,7 +201,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-lint:
     needs: changes
@@ -223,7 +235,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-test:
     needs: changes
@@ -248,11 +265,25 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
+      # A screenshot diff (#605): the compared, actual and diff images, for review and QA.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshot-diffs
+          path: android/app/build/outputs/roborazzi/
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Cancel the rest of the run
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-apk:
     needs: changes
@@ -290,7 +321,12 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   windows:
     needs: changes
@@ -326,13 +362,22 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   ci-ok:
     if: always()
     needs: [changes, lint, test, android-lint, android-test, android-apk, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # To read this run's jobs and name the step that failed (#681).
+      actions: read
     steps:
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
@@ -364,3 +409,66 @@ jobs:
             check "$NEED_LINUX" "$result"
           done
           check "$NEED_WINDOWS" "$WINDOWS"
+
+      # A failed job cancels the rest of the run (fast fail), and that marks the
+      # failed job itself cancelled as well, so the results above can all say
+      # "cancelled". This names the step that really failed (#681). Read-only.
+      - name: Name the first failed step
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          first=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"' \
+            | head -n 1)
+          if [ -n "$first" ]; then
+            echo "First failed step: $first"
+            echo "::error title=First failure::$first"
+          else
+            echo "No step failed: a needed job was cancelled or skipped (see the results above)."
+          fi
+
+  # Marks a fleet draft ready for review as soon as ci-ok passes on its head
+  # (#639), so a green draft doesn't wait for someone to notice it. Only for
+  # pull requests from this repository (a fork's token can't, and its PRs aren't
+  # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
+  # still pushing adds it). It reads the PR's current state with gh and checks
+  # out nothing.
+  auto-ready:
+    needs: ci-ok
+    if: >-
+      !cancelled() &&
+      needs.ci-ok.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      # GitHub's "mark ready for review" mutation also needs contents: write
+      # (with only pull-requests it answers "Resource not accessible by
+      # integration"). Safe here: the job checks out nothing and runs only gh,
+      # and the condition above already keeps forks out.
+      contents: write
+    steps:
+      - name: Mark a green fleet draft ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          TESTED: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          draft=$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft)
+          head=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(" ")')
+          echo "draft=$draft head=$head labels=$labels"
+          if [ "$draft" != true ]; then echo "Not a draft: nothing to do."; exit 0; fi
+          if [ "$head" != "$TESTED" ]; then echo "Pushed to since this run: its own CI decides."; exit 0; fi
+          case " $labels " in *" fleet "*) ;; *) echo "No fleet label: left as it is."; exit 0 ;; esac
+          case " $labels " in *" wip "*) echo "Labelled wip: stays a draft."; exit 0 ;; esac
+          gh pr ready "$PR" --repo "$REPO"
+          echo "Marked #$PR ready: ci-ok passed on $TESTED."

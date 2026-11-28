@@ -63,6 +63,24 @@ A pull request runs only the jobs its files need (the `changes` job decides, #53
 
 The roadmap sync PRs (`bot/roadmap-sync`, from [`roadmap-sync.yml`](.github/workflows/roadmap-sync.yml)) are opened with a small GitHub App's token, so CI runs on them like on any other PR. Without the app's `ROADMAP_APP_ID` variable and `ROADMAP_APP_PRIVATE_KEY` secret, they fall back to the built-in token, and a maintainer approves their CI run by hand (#599).
 
+## Dependency updates
+
+[Renovate](https://docs.renovatebot.com/) proposes dependency updates ([`renovate.json`](renovate.json), #609), every Monday before 06:00 UTC, with at most 3 of its PRs open at a time. They're labelled `fleet` and `dependencies`. Updates come grouped, one PR per group:
+
+| Group | What |
+|---|---|
+| Android and Gradle (minor and patch) | Gradle plugins, libraries and the wrapper, except the two groups below |
+| AndroidX | every `androidx.*` library, whatever the update |
+| Kotlin | Kotlin, its Compose compiler plugin and KSP, which must match |
+| Rust crates (minor and patch) | `core/Cargo.toml` and its lock file |
+| GitHub Actions | new commit digests (and version comments) for the pinned actions |
+
+A major update outside these groups gets a PR of its own. The open and waiting updates are listed on Renovate's Dependency Dashboard issue. `renovate.json` is checked on every change by `.github/workflows/renovate-config.yml`.
+
+Dependabot no longer opens version-update PRs, but its **security alerts and security updates** stay on (repository Settings → Code security).
+
+**Setup, once, by a maintainer:** install the [Renovate GitHub App](https://github.com/apps/renovate) on the `mailcrane` organisation, for the `mailcrane/mailcrane` repository only. Renovate reads `renovate.json` from then on.
+
 ## Review
 
 Mailcrane may have only one maintainer, so review is set up not to block:
