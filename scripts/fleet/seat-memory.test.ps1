@@ -1,0 +1,72 @@
+<#
+.SYNOPSIS
+Tests seat-memory.ps1 and the restart checks start-fleet.ps1 -Restart uses (#723), on a fake process list:
+every seat found by its command line (a hand-opened Claude Code is never listed), memory and growth
+flags, the window to close, and each refusal.
+
+.EXAMPLE
+scripts/fleet/seat-memory.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'seat-memory.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "seat-memory-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+
+$mb = 1MB
+$procs = @(
+    @{ ProcessId = 100; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = 'powershell -NoExit -EncodedCommand AAAA'; WorkingSetSize = 80 * $mb },
+    @{ ProcessId = 101; ParentProcessId = 100; Name = 'claude.exe'; CommandLine = "claude --dangerously-load-development-channels server:synapse --agent mailcrane-dev -n mailbot.dev1 --permission-mode auto '/loop …'"; WorkingSetSize = 900 * $mb },
+    @{ ProcessId = 200; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = 'powershell -NoExit -EncodedCommand BBBB'; WorkingSetSize = 80 * $mb },
+    @{ ProcessId = 201; ParentProcessId = 200; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-docs -n mailbot.docs --permission-mode auto"; WorkingSetSize = 400 * $mb },
+    @{ ProcessId = 300; ParentProcessId = 1; Name = 'WindowsTerminal.exe'; CommandLine = 'wt'; WorkingSetSize = 50 * $mb },
+    @{ ProcessId = 301; ParentProcessId = 300; Name = 'claude.exe'; CommandLine = 'claude'; WorkingSetSize = 2000 * $mb },
+    @{ ProcessId = 401; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-qa -n mailbot.qa"; WorkingSetSize = 300 * $mb }
+)
+$procFile = Join-Path $dir 'procs.json'
+$procs | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $procFile -Encoding utf8
+$state = Join-Path $dir 'state.json'
+
+function Run([string] $Now) {
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $state -Now $Now 2>&1
+    [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") }
+}
+
+# 1. The report: every seat by command line, biggest first; the hand-opened claude (pid 301) never listed.
+$r = Run '2026-11-28T22:00:00Z'
+Check ($r.Out -match 'mailbot\.dev1\s+900 MB' -and $r.Out -match 'mailbot\.docs\s+400 MB' -and $r.Out -match 'mailbot\.qa\s+300 MB') 'lists every seat with its memory'
+Check ($r.Out -notmatch '2,000|2000') "a Claude Code the maintainer opened by hand isn't listed"
+Check ($r.Out.IndexOf('dev1') -lt $r.Out.IndexOf('docs')) 'biggest first'
+Check ($r.Code -eq 1 -and $r.Out -match 'dev1.*RESTART \(over 600 MB\)') 'a seat over 600 MB is flagged (exit 1)'
+Check ($r.Out -match '3,500 MB free') 'free memory shown'
+
+# 2. Growth: an hour later docs grew by 250 MB, so it's flagged for growth.
+$procs[3].WorkingSetSize = 650 * $mb
+$procs | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $procFile -Encoding utf8
+$r = Run '2026-11-28T23:00:00Z'
+Check ($r.Out -match 'docs\s+650 MB\s+\+250 MB/h\s+RESTART \(over 600 MB, growing over 100 MB/h\)') 'growth since the last run is shown and flagged'
+Check ($r.Out -match 'qa\s+300 MB\s+\+0 MB/h\s*$' -or $r.Out -match 'qa\s+300 MB\s+\+0 MB/h\r?\n') 'a steady seat is not flagged'
+
+# 3. The restart checks.
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. $script
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+$list = Get-FleetProcessList $procFile
+$w = Find-SeatWindow $list 'dev1'
+Check ($w -and $w.window -eq 100 -and $w.claude -eq 101) "dev1's window is its claude process's PowerShell parent"
+Check ($null -eq (Find-SeatWindow $list 'qa')) "a seat whose parent isn't a PowerShell window isn't closed"
+Check ($null -eq (Find-SeatWindow $list 'review')) 'a seat that is not running has no window'
+Check ((Get-RestartRefusal 'dev1' $false $w '') -match '-Confirm') 'without -Confirm it refuses'
+Check ((Get-RestartRefusal 'lead' $true $w '') -match "lead doesn't restart itself") 'the lead never restarts itself'
+Check ((Get-RestartRefusal 'review' $true $null '') -match "isn't running") 'a seat that is not running is refused'
+Check ((Get-RestartRefusal 'dev1' $true $w 'mailbot.dev1') -match 'heavy-job mutex') 'a seat holding the heavy-job mutex is refused'
+Check ($null -eq (Get-RestartRefusal 'dev1' $true $w 'mailbot.dev2')) "another seat's heavy job doesn't block it"
+Check ($null -eq (Get-RestartRefusal 'dev1' $true $w '')) 'confirmed, running, not holding the mutex: allowed'
+
+Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'all checks passed'
+exit 0
