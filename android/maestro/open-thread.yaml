@@ -9,7 +9,7 @@ tags: [fixtures]
     direction: DOWN
     timeout: 60000
 - tapOn: ".*Release plans.*"
-- assertVisible: ".*Dana Example.*"
+- assertVisible: ".*Dana Exampel.*"
 - assertVisible: ".*Erik Example.*"
 - takeScreenshot: open-thread
 - back
