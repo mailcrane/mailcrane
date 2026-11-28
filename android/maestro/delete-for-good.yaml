@@ -1,0 +1,23 @@
+# QA's "delete for good in Trash" check (#607): a message deleted from the
+# Inbox lands in Trash; deleting it there asks first, then removes it for good.
+appId: app.mailcrane.debug
+tags: [fixtures]
+---
+- runFlow: common/start-with-test-mail.yaml
+# Select the conversation and delete it: it moves to Trash.
+- longPressOn: ".*Lunch on Friday.*"
+- tapOn: "Delete"
+- assertNotVisible: ".*Lunch on Friday.*"
+# Open Trash from the folder list.
+- tapOn: "Open folders"
+- tapOn: "Trash"
+- extendedWaitUntil:
+    visible: ".*Lunch on Friday.*"
+    timeout: 10000
+# Deleting there is for good, so the app asks first.
+- longPressOn: ".*Lunch on Friday.*"
+- tapOn: "Delete"
+- assertVisible: "Delete for good"
+- takeScreenshot: delete-for-good-confirm
+- tapOn: "Delete for good"
+- assertNotVisible: ".*Lunch on Friday.*"
