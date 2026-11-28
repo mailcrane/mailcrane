@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,6 +33,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,6 +49,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -421,6 +428,8 @@ fun RulesScreen(
     accountId: Long,
     onBack: () -> Unit,
     startWith: RuleDraft? = null,
+    /** The account the rules belong to, shown in the top bar (#500): its name, or its address. */
+    accountName: String? = null,
     viewModel: RulesViewModel =
         hiltViewModel<RulesViewModel, RulesViewModel.Factory>(
             key = "rules-$accountId",
@@ -472,6 +481,7 @@ fun RulesScreen(
         onEnabled = viewModel::setEnabled,
         onMove = viewModel::move,
         onUseServerRules = viewModel::useServerRules,
+        accountName = accountName,
     )
 }
 
@@ -486,6 +496,7 @@ internal fun RulesList(
     onEnabled: (Long, Boolean) -> Unit,
     onMove: (Long, Int) -> Unit,
     onUseServerRules: () -> Unit = {},
+    accountName: String? = null,
 ) {
     var confirmSwitch by rememberSaveable { mutableStateOf(false) }
     val notice = state.notice
@@ -509,7 +520,22 @@ internal fun RulesList(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.rules_title)) },
+                title = {
+                    // Which account's rules these are (#500): "this account only" rules are saved to it.
+                    Column {
+                        Text(stringResource(R.string.rules_title))
+                        accountName?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("rules-account"),
+                            )
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -571,17 +597,38 @@ internal fun RulesList(
                     },
                     trailingContent = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { onMove(rule.id, -1) }, enabled = index > 0) { Text("↑") }
-                            TextButton(onClick = { onMove(rule.id, 1) }, enabled = index < state.rules.lastIndex) {
-                                Text("↓")
+                            // Named after the rule they move, with the arrow left out of what TalkBack reads (#593).
+                            val moveUp = moveLabel(rule.rule.name, index + 1, up = true)
+                            val moveDown = moveLabel(rule.rule.name, index + 1, up = false)
+                            TextButton(
+                                onClick = { onMove(rule.id, -1) },
+                                enabled = index > 0,
+                                modifier = Modifier.semantics { contentDescription = moveUp },
+                            ) { Text("↑", Modifier.clearAndSetSemantics {}) }
+                            TextButton(
+                                onClick = { onMove(rule.id, 1) },
+                                enabled = index < state.rules.lastIndex,
+                                modifier = Modifier.semantics { contentDescription = moveDown },
+                            ) { Text("↓", Modifier.clearAndSetSemantics {}) }
+                            // A rule with nothing left to do stays off until it's edited (#323).
+                            val canSwitch = rule.rule.enabled || rule.rule.actions.isNotEmpty()
+                            // One toggleable element named after its rule, so TalkBack says which rule it turns
+                            // on or off (#506); the Switch only draws it. The name sits on the focusable node.
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier =
+                                    Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .toggleable(
+                                            value = rule.rule.enabled,
+                                            enabled = canSwitch,
+                                            role = Role.Switch,
+                                            onValueChange = { onEnabled(rule.id, it) },
+                                        ).semantics { contentDescription = rule.rule.name }
+                                        .testTag("rule-switch-${rule.id}"),
+                            ) {
+                                Switch(checked = rule.rule.enabled, onCheckedChange = null, enabled = canSwitch)
                             }
-                            Switch(
-                                checked = rule.rule.enabled,
-                                onCheckedChange = { onEnabled(rule.id, it) },
-                                // A rule with nothing left to do stays off until it's edited (#323).
-                                enabled = rule.rule.enabled || rule.rule.actions.isNotEmpty(),
-                                modifier = Modifier.testTag("rule-switch-${rule.id}"),
-                            )
                         }
                     },
                     modifier = Modifier.clickable { onOpen(rule) }.testTag("rule-${rule.id}"),
@@ -832,11 +879,35 @@ private fun SwitchLine(
     checked: Boolean,
     onChange: (Boolean) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    // One toggleable element, so TalkBack reads the label with the switch and a tap on the label toggles it
+    // (#593); the Switch only draws it.
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(label, Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
+
+/**
+ * What TalkBack reads for a rule's move up or down button (#593): "Move <name> up", or the rule's [position] when
+ * its name is blank (one saved by an older build or from the server).
+ */
+@Composable
+private fun moveLabel(
+    name: String,
+    position: Int,
+    up: Boolean,
+): String =
+    if (name.isBlank()) {
+        stringResource(if (up) R.string.rules_move_up_position else R.string.rules_move_down_position, position)
+    } else {
+        stringResource(if (up) R.string.rules_move_up else R.string.rules_move_down, name)
+    }
 
 @Composable
 private fun <T> KindMenu(

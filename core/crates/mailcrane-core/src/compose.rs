@@ -261,6 +261,8 @@ fn all_attachments(
             .ok_or(SendError::Storage)?;
         for a in mailcrane_mime::attachments_of(&raw).map_err(|_| SendError::Storage)? {
             out.push(mailcrane_mime::OutgoingAttachment {
+                // The sender's raw name: building cleans it like every outgoing name, bidi controls
+                // and paths included (`clean_filename`, #711).
                 filename: a.filename.unwrap_or_default(),
                 mime_type: a.mime_type,
                 bytes: a.bytes,
@@ -361,9 +363,10 @@ pub(crate) fn smtp_settings(
     config.command_timeout = options.timeout;
     config.extra_root_certs = options.extra_root_certs.clone();
     let auth = match credential {
-        Credential::Password(password) => SmtpAuth::Password {
+        // Moved, not copied: the emptied original is wiped on drop (#521).
+        Credential::Password(mut password) => SmtpAuth::Password {
             username: account.username,
-            password: mailcrane_smtp::Secret::new(password),
+            password: mailcrane_smtp::Secret::new(std::mem::take(&mut *password)),
         },
         Credential::OAuth(token) => SmtpAuth::XOAuth2 {
             username: account.username,

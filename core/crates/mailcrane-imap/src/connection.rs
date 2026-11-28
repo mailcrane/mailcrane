@@ -38,6 +38,25 @@ pub(crate) struct Connection {
     limits: Limits,
     /// How far the response being read has been scanned (issue #309).
     scan: FrameScan,
+    /// Set by an error that leaves the connection in an unknown state, and
+    /// never cleared (#614): see [`Connection::note`].
+    poisoned: bool,
+}
+
+/// Whether `error` leaves a connection in an unknown state (#614): it
+/// closed, a command was abandoned on a timeout (its reply can still
+/// arrive), or the server sent bytes that couldn't be read (they stay in the
+/// buffer). Nothing more should be sent on it.
+pub(crate) fn breaks(error: &ImapError) -> bool {
+    matches!(
+        error,
+        ImapError::ConnectionClosed
+            | ImapError::ServerBye
+            | ImapError::Timeout
+            | ImapError::Protocol
+            | ImapError::LineTooLong
+            | ImapError::ResponseTooLarge
+    )
 }
 
 impl Connection {
@@ -47,7 +66,34 @@ impl Connection {
             buf: Vec::new(),
             limits,
             scan: FrameScan::default(),
+            poisoned: false,
         }
+    }
+
+    /// Marks the connection unusable if `result` failed in a way that leaves
+    /// it in an unknown state ([`breaks`]). Reads and writes note their own
+    /// errors; callers note the timeouts they wrap them in (#614).
+    pub(crate) fn note<T>(&mut self, result: &Result<T, ImapError>) {
+        if let Err(error) = result {
+            if breaks(error) {
+                self.poisoned = true;
+            }
+        }
+    }
+
+    /// [`Connection::note`] for a command wrapped in [`within`]: its timeout,
+    /// and the error the command itself ended with, such as a reply with the
+    /// wrong tag (#614).
+    pub(crate) fn note_within<T>(&mut self, result: &Result<Result<T, ImapError>, ImapError>) {
+        match result {
+            Ok(inner) => self.note(inner),
+            Err(_) => self.note(result),
+        }
+    }
+
+    /// Whether an earlier error left the connection unusable (#614).
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Whether bytes have arrived that nothing has read yet.
@@ -59,8 +105,15 @@ impl Connection {
         self.io
     }
 
-    /// Reads one complete response. Callers wrap this in a timeout.
+    /// Reads one complete response. Callers wrap this in a timeout, and
+    /// note it (#614).
     pub(crate) async fn read_response(&mut self) -> Result<Response, ImapError> {
+        let result = self.read_response_inner().await;
+        self.note(&result);
+        result
+    }
+
+    async fn read_response_inner(&mut self) -> Result<Response, ImapError> {
         loop {
             let framed =
                 frame_resume(&self.buf, &self.limits, &mut self.scan).map_err(map_parse)?;
@@ -86,6 +139,12 @@ impl Connection {
     }
 
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), ImapError> {
+        let result = self.write_inner(bytes).await;
+        self.note(&result);
+        result
+    }
+
+    async fn write_inner(&mut self, bytes: &[u8]) -> Result<(), ImapError> {
         self.io
             .write_all(bytes)
             .await

@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -31,9 +32,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.UNIFIED_FOLDER_ID
+import app.mailcrane.settings.AfterMoveAction
 import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.RulesScreen
 import app.mailcrane.settings.SettingsScreen
+import app.mailcrane.settings.accountName
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.MailPanes
 import app.mailcrane.ui.NoMessageSelected
@@ -48,8 +51,10 @@ import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.mailShortcuts
 import app.mailcrane.ui.message.MessageScreen
 import app.mailcrane.ui.messagelist.MessageListScreen
+import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.search.SearchScreen
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -67,6 +72,13 @@ fun MailboxScreen(
     /** A message to open now (from a widget, M4-11). */
     openMessageId: Long? = null,
     onMessageOpened: () -> Unit = {},
+    /** Open the Unified Inbox first (M4-16); [onStartShown] once it is. */
+    startInUnified: Boolean = false,
+    /** Open this folder first ("Last used", #373); its inbox if the account no longer has it. */
+    startFolderId: Long? = null,
+    onStartShown: () -> Unit = {},
+    /** The folder shown changed ([UNIFIED_FOLDER_ID] for the Unified Inbox), for "Last used" (M4-16). */
+    onFolderShown: (Long) -> Unit = {},
     onCompose: (() -> Unit)? = null,
     composeFabModifier: Modifier = Modifier,
     notice: String? = null,
@@ -77,10 +89,27 @@ fun MailboxScreen(
     viewModel: FolderDrawerViewModel =
         hiltViewModel<FolderDrawerViewModel, FolderDrawerViewModel.Factory>(
             key = "folders-$accountId",
-            creationCallback = { factory -> factory.create(accountId) },
+            // The start destination is part of the first state (#373 QA): All inboxes never shows the inbox
+            // first and can't lose to it.
+            creationCallback = { factory ->
+                factory.create(accountId, if (startInUnified) UNIFIED_FOLDER_ID else startFolderId)
+            },
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // "Open the app on" (M4-16): the Unified Inbox or the folder shown last at start, once. A new view model
+    // already starts there; this covers one kept from before.
+    LaunchedEffect(startInUnified, startFolderId) {
+        if (startInUnified) {
+            viewModel.select(UNIFIED_FOLDER_ID)
+            onStartShown()
+        } else if (startFolderId != null) {
+            viewModel.startIn(startFolderId)
+            onStartShown()
+        }
+    }
+    val folderShown by rememberUpdatedState(onFolderShown)
+    LaunchedEffect(state.selectedFolderId) { state.selectedFolderId?.let { folderShown(it) } }
     val selected = state.selected
     val loadError = state.loadError
     when {
@@ -88,8 +117,13 @@ fun MailboxScreen(
             // The open message is kept here until there is app-wide navigation. The list keeps its
             // scroll position while a message is open.
             var openMessage by rememberSaveable { mutableStateOf<Long?>(null) }
+            // Where the open message was opened from, recorded with each opening (#372 review, #580): search
+            // isn't a list to step through; J/K steps through the folder list even beside a conversation.
+            var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
             LaunchedEffect(openMessageId) {
                 if (openMessageId != null) {
+                    // From a notification or the widget: its folder's list, not whatever opened last (#641 review).
+                    openedFrom = OpenedFrom.LIST
                     openMessage = openMessageId
                     onMessageOpened()
                 }
@@ -98,6 +132,8 @@ fun MailboxScreen(
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from Settings or from a message.
             var showRules by rememberSaveable { mutableStateOf(false) }
+            // The account the Rules screen belongs to, named on its row and its top bar (#500).
+            val rulesAccount = accounts.firstOrNull { it.id == accountId }?.let(::accountName)
             var ruleFrom by rememberSaveable { mutableStateOf<String?>(null) }
             var showDrafts by rememberSaveable { mutableStateOf(false) }
             var showOutbox by rememberSaveable { mutableStateOf(false) }
@@ -107,6 +143,8 @@ fun MailboxScreen(
             var searchOpenings by rememberSaveable { mutableIntStateOf(0) }
             // An open conversation (M4-02): its thread id and title.
             var openThread by rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }
+            // An Undo a conversation handed over as it closed, for the list to show (#571).
+            var handedUndo by remember { mutableStateOf<UndoOffer?>(null) }
             if (showManageFolders) {
                 BackHandler { showManageFolders = false }
                 ManageFoldersScreen(
@@ -145,6 +183,7 @@ fun MailboxScreen(
                     accountId = accountId,
                     onBack = close,
                     startWith = ruleFrom?.let { RuleDraft.fromSender(it) },
+                    accountName = rulesAccount,
                 )
                 return
             }
@@ -157,6 +196,7 @@ fun MailboxScreen(
                     onRemoveAccount = onRemoveAccount,
                     onAccountsChanged = onAccountsChanged,
                     onOpenRules = { showRules = true },
+                    rulesAccount = rulesAccount,
                 )
                 return
             }
@@ -166,19 +206,25 @@ fun MailboxScreen(
             var listOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
             // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15).
             var threadOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
-            val leaveOrder = if (openThread != null) threadOrder else listOrder
-            // Whether the open message came from search, which isn't a list to step through (#372 review).
-            var openedFromSearch by remember { mutableStateOf(false) }
-            // Its neighbours in the list it was opened from, taken when it opened: by id, and from that list
-            // even if another one is shown later (#372 review).
-            val neighbours = remember(messageId) { if (openedFromSearch) null else neighboursIn(leaveOrder, messageId) }
+            // The list it was opened from and its neighbours there, taken when it opened: by id, and from that
+            // list even if another one is shown later (#372 review). Opening the same message from elsewhere
+            // (search, after the list) takes them again (#514).
+            val origin =
+                remember(messageId, openedFrom) {
+                    originOf(messageId, openedFrom, state.selectedFolderId, openThread?.first, listOrder, threadOrder)
+                }
+            val neighbours = origin?.let { neighboursIn(it.order, messageId) }
+            val leaving = rememberCoroutineScope()
+            // Looking up the neighbour to open after a move (#514). Any message opened meanwhile wins over it,
+            // even the same one again (#566 review).
+            var leaveJob by remember { mutableStateOf<Job?>(null) }
+            LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
-            val afterMoveAction by afterMove.action.collectAsStateWithLifecycle()
             val openMessageAt: (Int) -> Unit = { delta ->
                 val i = listOrder.indexOf(messageId)
                 val next = if (i < 0) listOrder.firstOrNull() else listOrder.getOrNull(i + delta)
                 if (next != null) {
-                    openedFromSearch = false
+                    openedFrom = OpenedFrom.LIST
                     openMessage = next
                 }
             }
@@ -189,12 +235,38 @@ fun MailboxScreen(
                         onBack = { openMessage = null },
                         folders = state.folders,
                         onLeft = {
-                            val next = messageAfterLeaving(neighbours, afterMoveAction, leaveOrder)
                             // One pane, the lists aren't shown while a message is open, so their orders aren't
                             // refreshed: drop the message from them, or J/K could open it again (#372 review).
                             listOrder = listOrder - messageId
                             threadOrder = threadOrder - messageId
-                            openMessage = next
+                            // Closed at once, so a second tap can't act on it again while the list is read: a
+                            // second Delete would delete its copy in Trash for good (#566 review).
+                            openMessage = null
+                            leaveJob?.cancel()
+                            leaveJob =
+                                leaving.launch {
+                                    // The neighbour only if the list it came from still holds it now (#514).
+                                    // Read when it's needed, not a default from before the setting loaded (#654).
+                                    val action = afterMove.action()
+                                    val candidates = listOfNotNull(neighbours?.previous, neighbours?.next)
+                                    // Nothing to ask when no neighbour could open (#641 review).
+                                    val asks = candidates.isNotEmpty() && action != AfterMoveAction.LIST
+                                    val now =
+                                        if (asks) {
+                                            origin
+                                                ?.let {
+                                                    viewModel.idsNow(
+                                                        it,
+                                                        candidates,
+                                                    )
+                                                }.orEmpty()
+                                        } else {
+                                            emptyList()
+                                        }
+                                    val next = messageAfterLeaving(neighbours, action, now)
+                                    // Nothing opened meanwhile: opening any message cancels this job.
+                                    if (openMessage == null) openMessage = next
+                                }
                         },
                         onReply = onReply,
                         onComposeTo = onComposeTo,
@@ -214,7 +286,7 @@ fun MailboxScreen(
                         accountId = accountId,
                         folderId = selected.id,
                         onOpenMessage = {
-                            openedFromSearch = true
+                            openedFrom = OpenedFrom.SEARCH
                             openMessage = it
                         },
                         onBack = { showSearch = false },
@@ -231,10 +303,11 @@ fun MailboxScreen(
                         title = thread.second,
                         onBack = { openThread = null },
                         onOpenMessage = {
-                            openedFromSearch = false
+                            openedFrom = OpenedFrom.THREAD
                             openMessage = it
                         },
                         onShownMessages = { threadOrder = it },
+                        onUndoHandOff = { handedUndo = it },
                     )
                     return
                 }
@@ -287,7 +360,14 @@ fun MailboxScreen(
                     currentAccountId = accountId,
                     onSwitchAccount = { id ->
                         closeDrawer()
-                        onSwitchAccount(id)
+                        if (id == accountId) {
+                            // The current account, tapped in All inboxes: open its inbox (#373 review).
+                            viewModel.openInbox()
+                            openMessage = null
+                            openThread = null
+                        } else {
+                            onSwitchAccount(id)
+                        }
                     },
                     unifiedUnread = state.unifiedUnread,
                     onOpenOutbox = {
@@ -314,7 +394,7 @@ fun MailboxScreen(
                             accountId = accountId,
                             folderId = selected.id,
                             onOpenMessage = {
-                                openedFromSearch = true
+                                openedFrom = OpenedFrom.SEARCH
                                 openMessage = it
                             },
                             onBack = { showSearch = false },
@@ -327,10 +407,11 @@ fun MailboxScreen(
                             title = thread.second,
                             onBack = { openThread = null },
                             onOpenMessage = {
-                                openedFromSearch = false
+                                openedFrom = OpenedFrom.THREAD
                                 openMessage = it
                             },
                             onShownMessages = { threadOrder = it },
+                            onUndoHandOff = { handedUndo = it },
                         )
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {
@@ -347,7 +428,7 @@ fun MailboxScreen(
                                     if (selected.role == FolderRole.DRAFTS) {
                                         onOpenDraft(DraftRequest(messageId = it))
                                     } else {
-                                        openedFromSearch = false
+                                        openedFrom = OpenedFrom.LIST
                                         openMessage = it
                                     }
                                 },
@@ -372,6 +453,8 @@ fun MailboxScreen(
                                 notice = notice,
                                 onNoticeShown = onNoticeShown,
                                 onShownMessages = { listOrder = it },
+                                handedUndo = handedUndo,
+                                onHandedUndoShown = { handedUndo = null },
                             )
                         }
                 }

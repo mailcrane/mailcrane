@@ -3,38 +3,57 @@
 # logic to this file.
 #
 # Runs on every pull request, merge queue group and push to main:
-#   changes  which of the jobs below this change needs (#530), and the
-#            changelog fragments' names and types (scripts/release_notes.py)
-#   linux    every check, and builds the debug APK (uploaded)
-#   windows  fmt, clippy and tests of the core, to keep it portable
-#   label    labels a pull request by the paths it changes (scripts/pr_checks.py)
-#   qa-gate  on a pull request: fails while it has needs-qa and not
-#            qa-verified or qa-light, so the merge queue waits for QA (#606)
-#   ci-ok    passes only if every job above passed or was rightly skipped
+#   changes       which of the jobs below this change needs (#530), and the
+#                 changelog fragments' names and types (scripts/release_notes.py)
+#   lint          design, fmt, clippy and xtask's lints, cargo deny
+#   test          the core's tests
+#   android-lint  ktlint, then Android lint
+#   android-test  the app's unit tests
+#   android-apk   the debug and release builds and their checks; uploads the
+#                 debug APK (android-debug-apk, which QA installs)
+#   windows       fmt, clippy and tests of the core, to keep it portable
+#   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
+#   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
+#   qa-gate       on a pull request: fails while it has needs-qa and not
+#                 qa-verified or qa-light, so the merge queue waits for QA (#606)
+#   ci-ok         passes only if every job above passed or was rightly skipped
+#   auto-ready    marks a green fleet draft ready for review, unless it has the
+#                 wip label (#639)
 #
+# The five Linux jobs together are `cargo xtask ci --strict`, split with
+# `--only` so they run side by side (#604): together they run every step, and
+# the check's name says what failed. A job that fails cancels the rest of the
+# run, so ci-ok fails within minutes instead of waiting for the slowest job.
+#
+# What `changes` picks, from the files a pull request or merge group changes
+# (renames count as both paths); #729 measured fleet-only PRs running every job:
+#   docs only (docs/**, website/**, *.md at the top level)
+#            every job is skipped; ci-ok still runs and passes
+#   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
+#            lint, and fleet when scripts/fleet changed
+#   android/**   lint, test, android-lint, android-test, android-apk
+#   .github/workflows/**, .github/actions/**   every job
+#   anything else (core/**, any other path, a new top-level file)
+#            every job but fleet
+# It fails closed: windows is skipped only when every changed file is docs,
+# fleet or android/**, and android-apk only when every file is docs or fleet.
+# Every push to main and every hand-started run checks everything, so what a
+# class leaves out (an APK build after a fixtures change) still runs there.
+# docs/dev-mail.md counts as code: an xtask test reads it. The Linux jobs
+# always run together: checks cross the tree (strings, licences, the release
+# guard, the core's Android-only code, the OAuth redirect), so no finer split
+# by path.
+#
+# Third-party actions are pinned to a commit SHA; the comment gives the
+# version it was taken from.
 # A pull request also runs on `labeled` and `unlabeled`, so qa-gate sees QA's
-# label. Such a run skips linux and windows when they already passed for
-# this exact commit (nothing in the code changed), and runs them otherwise
-# (also while the push's own run is still building them).
+# label. Such a run skips the build jobs when every one this change needs
+# already passed for this exact commit (nothing in the code changed), and runs
+# them otherwise (also while the push's own run is still building them).
 #
 # label and qa-gate run main's scripts/pr_checks.py (checked out at the base
 # commit), never the PR's own, so a PR can't decide its own labels or gate.
 # A PR that adds a pr_checks.py command can't use it here until it merges.
-#
-# What `changes` picks, from the files a pull request or merge group changes
-# (renames count as both paths):
-#   docs only (docs/**, website/**, *.md at the top level)
-#            linux and windows are skipped; ci-ok still runs and passes
-#   android/** (and docs) only
-#            linux runs in full; windows is skipped
-#   anything else, every push to main and every hand-started run
-#            linux and windows, as before
-# docs/dev-mail.md counts as code: an xtask test reads it. Linux always runs
-# every step: checks cross the tree (strings, licences, the release guard,
-# the core's Android-only code, the OAuth redirect), so no finer split.
-#
-# Third-party actions are pinned to a commit SHA; the comment gives the
-# version it was taken from.
 name: CI
 
 on:
@@ -74,8 +93,11 @@ jobs:
       # On a label change: whether the builds already passed for this commit.
       checks: read
     outputs:
+      lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
+      apk: ${{ steps.pick.outputs.apk }}
       windows: ${{ steps.pick.outputs.windows }}
+      fleet: ${{ steps.pick.outputs.fleet }}
       prior: ${{ steps.pick.outputs.prior }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,6 +110,26 @@ jobs:
       # that way. The script only prints the notes; nothing is written.
       - name: Changelog fragments are valid
         run: python3 scripts/release_notes.py check > /dev/null
+
+      # Migrations are append-only (#685, AGENTS.md §9): one that may already
+      # have run on a phone is never edited or deleted, and no two share a
+      # number (fleet rule 81). Here, so it runs for every change.
+      - name: Migrations are append-only
+        env:
+          EVENT: ${{ github.event_name }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          case "$EVENT" in
+            pull_request | push) base="$(git rev-parse HEAD^1)" ;;
+            merge_group)
+              git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"
+              base="$MERGE_GROUP_BASE"
+              ;;
+            # A hand-started run has no base: check the numbers only.
+            *) base="HEAD" ;;
+          esac
+          python3 scripts/check_migrations.py "$base"
 
       - name: Pick the jobs this change needs
         id: pick
@@ -111,14 +153,21 @@ jobs:
               ;;
           esac
           # Pushes to main and hand-started runs check everything.
+          lint=true
           linux=true
+          apk=true
           windows=true
+          fleet=true
           if [ -n "$base" ]; then
             # --no-renames: a move out of android/ lists its old path too.
             files="$(git diff --name-only --no-renames "$base" HEAD)"
             printf 'changed files:\n%s\n' "$files"
             printf '%s\n' "$files" > "$RUNNER_TEMP/changed.txt"
             android=false
+            core=false
+            fleet_files=false
+            fleet_scripts=false
+            workflows=false
             other=false
             while IFS= read -r f; do
               case "$f" in
@@ -126,33 +175,67 @@ jobs:
                 docs/dev-mail.md) other=true ;;
                 docs/* | website/*) ;;
                 android/*) android=true ;;
+                core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
+                .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
+                .github/workflows/* | .github/actions/*) workflows=true; other=true ;;
                 */*) other=true ;;
                 *.md) ;;
                 *) other=true ;;
               esac
             done <<< "$files"
-            if [ "$other" = false ]; then
-              windows=false
-              linux="$android"
+            code=false
+            if [ "$android" = true ] || [ "$core" = true ] || [ "$other" = true ]; then
+              code=true
             fi
+            # Pull requests and merge groups alike (#729): the queue builds
+            # several entries at once, each a full run. Pushes to main check
+            # everything, so anything a class leaves out still runs there.
+            # Fails closed: a job is skipped only when every changed file is in
+            # a class known not to need it; any other path (a new top-level file,
+            # .cargo, .github/actions) runs it.
+            linux="$code"
+            lint=false
+            if [ "$code" = true ] || [ "$fleet_files" = true ]; then lint=true; fi
+            # Skipped only for docs and fleet files.
+            apk="$code"
+            # Skipped only for docs, fleet files and android/**.
+            windows=false
+            if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
+            # Its tests only cover scripts/fleet.
+            fleet="$fleet_scripts"
+            if [ "$workflows" = true ]; then fleet=true; fi
           fi
           # A label change alone (#606): the code is as it was, so builds that
-          # already passed for this commit aren't run again.
+          # already passed for this commit aren't run again. Every job this
+          # change needs must have passed, or they all run.
           if [ "$EVENT" = pull_request ] && { [ "$ACTION" = labeled ] || [ "$ACTION" = unlabeled ]; }; then
             passed="$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs" --paginate \
               --jq '.check_runs[] | select(.conclusion == "success") | .name' || true)"
             has() { printf '%s\n' "$passed" | grep -qx "$1"; }
-            if { [ "$linux" = false ] || has linux; } && { [ "$windows" = false ] || has windows; }; then
-              echo "label change: the builds already passed for $HEAD_SHA"
+            ok=true
+            [ "$lint" = false ] || has lint || ok=false
+            [ "$linux" = false ] || { has test && has android-lint && has android-test; } || ok=false
+            [ "$apk" = false ] || has android-apk || ok=false
+            [ "$windows" = false ] || has windows || ok=false
+            [ "$fleet" = false ] || has fleet || ok=false
+            if [ "$ok" = true ]; then
+              echo "label change: every needed build already passed for $HEAD_SHA"
+              lint=false
               linux=false
+              apk=false
               windows=false
+              fleet=false
               prior=true
             fi
           fi
-          echo "linux=$linux windows=$windows prior=$prior"
+          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior"
           {
+            echo "lint=$lint"
             echo "linux=$linux"
+            echo "apk=$apk"
             echo "windows=$windows"
+            echo "fleet=$fleet"
             echo "prior=$prior"
           } >> "$GITHUB_OUTPUT"
 
@@ -259,50 +342,192 @@ jobs:
           echo "labels: $labels"
           python3 scripts/pr_checks.py qa-gate "$labels"
 
-  linux:
+  lint:
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Only to cancel the run when this job fails (the last step).
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: this job's token can cancel
+          # runs (actions: write), and build code shouldn't reach it.
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           # Same version as rust-toolchain.toml.
           toolchain: "1.100.0"
           components: rustfmt, clippy
-          # cargo-ndk builds the core for these when Gradle runs.
-          targets: aarch64-linux-android,x86_64-linux-android
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: core
-          key: linux
+          key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          # cargo-ndk pinned for reproducible release builds (docs/fdroid.md).
           # cargo-about checks the in-app licences list (#366).
-          tool: cargo-deny,cargo-ndk@4.1.2,cargo-about@0.9.3
+          tool: cargo-deny,cargo-about@0.9.3
 
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - run: cargo xtask ci --strict --only design,fmt,lint,deny
+
+      - name: Cancel the rest of the run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          distribution: temurin
-          java-version: "17"
+          # The token stays out of .git/config: this job's token can cancel
+          # runs (actions: write), and build code shouldn't reach it.
+          persist-credentials: false
 
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
 
-      - name: Install the Android NDK
-        run: sdkmanager "ndk;${NDK_VERSION}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - run: cargo xtask ci --strict --only test
 
-      - run: cargo xtask ci --strict
+      - name: Cancel the rest of the run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
+  android-lint:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: this job's token can cancel
+          # runs (actions: write), and build code shouldn't reach it.
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-lint
+
+      - run: cargo xtask ci --strict --only android-lint
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
-      # So the app can be installed on a phone without building it.
+      - name: Cancel the rest of the run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
+  android-test:
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: this job's token can cancel
+          # runs (actions: write), and build code shouldn't reach it.
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-test
+
+      - run: cargo xtask ci --strict --only android-test
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
+      # A screenshot diff (#605): the compared, actual and diff images, for review and QA.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshot-diffs
+          path: android/app/build/outputs/roborazzi/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Cancel the rest of the run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
+  android-apk:
+    needs: changes
+    if: needs.changes.outputs.apk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: this job's token can cancel
+          # runs (actions: write), and build code shouldn't reach it.
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: android-apk
+
+      - run: cargo xtask ci --strict --only android-apk
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
+      # So the app can be installed on a phone without building it. QA
+      # downloads it by this name.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-debug-apk
@@ -310,13 +535,31 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      - name: Cancel the rest of the run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
   windows:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config: this job's token can cancel
+          # runs (actions: write), and build code shouldn't reach it.
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -328,31 +571,108 @@ jobs:
         with:
           workspaces: core
           key: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: cargo xtask ci --strict --only fmt,lint,test
 
+      - name: Cancel the rest of the run
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        # Cancelling the run marks this job cancelled too, so first leave an
+        # annotation naming it: it survives the cancel and shows on the PR (#681).
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
+  # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
+  # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
+  # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
+  # change here.
+  fleet:
+    needs: changes
+    if: needs.changes.outputs.fleet == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fleet script tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @(Get-ChildItem scripts/fleet -File |
+            Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } |
+            Sort-Object Name)
+          $failed = @()
+          foreach ($t in $tests) {
+            Write-Host "== $($t.Name)"
+            & powershell -NoProfile -File $t.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $t.Name }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
+            exit 1
+          }
+          Write-Host "$($tests.Count) fleet test scripts passed"
+
+      - name: Cancel the rest of the run
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
   ci-ok:
     if: always()
-    needs: [changes, label, qa-gate, linux, windows]
+    needs: [changes, label, qa-gate, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # To read this run's jobs and name the step that failed (#681).
+      actions: read
+      # To put that step in ci-ok's own check title, which `gh pr checks`
+      # shows (#746). Only this job's check run is written.
+      checks: write
     steps:
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
       - name: Every needed job passed
         env:
           CHANGES: ${{ needs.changes.result }}
-          LINUX: ${{ needs.linux.result }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+          ANDROID_LINT: ${{ needs.android-lint.result }}
+          ANDROID_TEST: ${{ needs.android-test.result }}
+          ANDROID_APK: ${{ needs.android-apk.result }}
           WINDOWS: ${{ needs.windows.result }}
+          FLEET: ${{ needs.fleet.result }}
+          NEED_LINT: ${{ needs.changes.outputs.lint }}
           NEED_LINUX: ${{ needs.changes.outputs.linux }}
+          NEED_APK: ${{ needs.changes.outputs.apk }}
           NEED_WINDOWS: ${{ needs.changes.outputs.windows }}
+          NEED_FLEET: ${{ needs.changes.outputs.fleet }}
           PRIOR: ${{ needs.changes.outputs.prior }}
           LABEL: ${{ needs.label.result }}
           QA_GATE: ${{ needs.qa-gate.result }}
           EVENT: ${{ github.event_name }}
         run: |
-          echo "changes=$CHANGES linux=$LINUX ($NEED_LINUX) windows=$WINDOWS ($NEED_WINDOWS) prior=$PRIOR"
-          echo "label=$LABEL qa-gate=$QA_GATE"
+          echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
+            "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
+            "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
+            "fleet ($NEED_FLEET): $FLEET"
+          echo "label=$LABEL qa-gate=$QA_GATE prior=$PRIOR"
           [ "$CHANGES" = success ] || exit 1
           # The labeller only runs on some events; when it ran, it must have
           # worked, or qa-gate could miss needs-qa.
@@ -369,5 +689,91 @@ jobs:
               *) exit 1 ;;
             esac
           }
-          check "$NEED_LINUX" "$LINUX"
+          check "$NEED_LINT" "$LINT"
+          for result in "$TEST" "$ANDROID_LINT" "$ANDROID_TEST"; do
+            check "$NEED_LINUX" "$result"
+          done
+          check "$NEED_APK" "$ANDROID_APK"
           check "$NEED_WINDOWS" "$WINDOWS"
+          check "$NEED_FLEET" "$FLEET"
+
+      # A failed job cancels the rest of the run (fast fail), and that marks the
+      # failed job itself cancelled as well, so the results above can all say
+      # "cancelled". This names the step that really failed (#681). Read-only.
+      - name: Name the first failed step
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' | jq -s .)
+          first=$(jq -r '[.[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty' <<< "$jobs")
+          # The failed job reads "cancelled" too (the fast fail cancels its own
+          # job), so it's left out of this list.
+          failed_job="${first%% > *}"
+          cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed) | .name] | join(", ")' <<< "$jobs")
+          if [ -n "$first" ]; then
+            title="failed: $first"
+            echo "First failed step: $first"
+            echo "::error title=First failure::$first"
+          else
+            title="cancelled, no failed step"
+            echo "No step failed: a needed job was cancelled or skipped (see the results above)."
+          fi
+          summary="$title"
+          if [ -n "$cancelled" ]; then
+            summary="$title. Cancelled (fast-fail): $cancelled."
+          fi
+          echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
+          # ci-ok's own check run carries the title, so `gh pr checks` and the
+          # PR's checks list show the real failure, not "cancelled" (#746).
+          check=$(jq -r '[.[] | select(.name == "ci-ok") | .check_run_url | split("/") | last] | first // empty' <<< "$jobs")
+          if [ -n "$check" ]; then
+            gh api -X PATCH "repos/$REPO/check-runs/$check" \
+              -f "output[title]=$title" -f "output[summary]=$summary" >/dev/null \
+              || echo "::warning::Couldn't set ci-ok's check title."
+          fi
+
+  # Marks a fleet draft ready for review as soon as ci-ok passes on its head
+  # (#639), so a green draft doesn't wait for someone to notice it. Only for
+  # pull requests from this repository (a fork's token can't, and its PRs aren't
+  # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
+  # still pushing adds it). It reads the PR's current state with gh and checks
+  # out nothing.
+  auto-ready:
+    needs: ci-ok
+    if: >-
+      !cancelled() &&
+      needs.ci-ok.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      # GitHub's "mark ready for review" mutation also needs contents: write
+      # (with only pull-requests it answers "Resource not accessible by
+      # integration"). Safe here: the job checks out nothing and runs only gh,
+      # and the condition above already keeps forks out.
+      contents: write
+    steps:
+      - name: Mark a green fleet draft ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          TESTED: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          draft=$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft)
+          head=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(" ")')
+          echo "draft=$draft head=$head labels=$labels"
+          if [ "$draft" != true ]; then echo "Not a draft: nothing to do."; exit 0; fi
+          if [ "$head" != "$TESTED" ]; then echo "Pushed to since this run: its own CI decides."; exit 0; fi
+          case " $labels " in *" fleet "*) ;; *) echo "No fleet label: left as it is."; exit 0 ;; esac
+          case " $labels " in *" wip "*) echo "Labelled wip: stays a draft."; exit 0 ;; esac
+          gh pr ready "$PR" --repo "$REPO"
+          echo "Marked #$PR ready: ci-ok passed on $TESTED."

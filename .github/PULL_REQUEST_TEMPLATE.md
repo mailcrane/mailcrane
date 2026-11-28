@@ -1,5 +1,8 @@
 Closes #
 <!-- For a stacked PR, also add: Builds on #<n> -->
+<!-- If other PRs or issues must merge or close first, add a line in exactly this form (no colon), so
+     merge.ps1, auto-queue and QA wait for them (#647):
+     Depends on #<n>, #<m> -->
 
 ## What this changes
 
@@ -13,6 +16,32 @@ Closes #
 - [ ] Tested on a device or emulator: <!-- device, OS version -->
 - [ ] Tested against a real provider: <!-- provider name only, never account details -->
 - [ ] UI change: screenshots attached (light, dark, large text)
+
+## QA recipe
+
+<!-- Only for a change under android/; delete this section otherwise. QA follows it step by step (#633), so
+     make it exact: no guessing how to reach the state under test.
+     - Setup: the build (CI's APK), the account or fixture (Load test mail, or dev-mail test@example.org),
+       and every step to reach the state under test (for example how to keep a message waking: cut IMAP
+       with `adb reverse --remove tcp:1993`, then set its snooze row to to_wake, step 1).
+     - One row per case: the steps, then the expected result. Take the cases from the tests you wrote.
+     - If no device check is needed (no Compose, layout or resource change), say why, for qa-light.
+     - needs, destroys and adb-testable let QA plan a session (#719): checks that need the same state go
+       together, and checks that destroy state go last. Examples:
+       needs: dev-mail test@example.org account | Load test mail | a waking snooze | none
+       destroys: app data (pm clear, or a first-run recipe) | every account (an instrumented run,
+         connectedDebugAndroidTest, uninstalls the debug app) | the test account | nothing
+       adb-testable: yes (all steps scriptable with adb or Maestro) | partly (the swipe isn't) | no (why) -->
+
+**needs:**
+**destroys:**
+**adb-testable:**
+
+**Setup:**
+
+| # | Steps | Expected |
+|---|---|---|
+| 1 |  |  |
 
 ## AI use
 

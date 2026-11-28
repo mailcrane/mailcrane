@@ -24,7 +24,9 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
 import app.mailcrane.core.UnsubscribeMailto
+import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.compose.ComposePrefill
 import kotlinx.coroutines.Dispatchers
@@ -55,7 +57,7 @@ private val MarkingCleaner = LinkCleaner { "cleaned:$it" }
 
 private fun messageViewModel(
     core: MessageCore = FakeMessageCore(),
-    settings: FakeAppSettings = FakeAppSettings(),
+    settings: AppSettings = FakeAppSettings(),
     cleaner: LinkCleaner = NoCleaning,
     checker: LinkChecker = NoWarnings,
     trust: SenderTrustChanges = SenderTrustChanges(),
@@ -636,6 +638,39 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun beforeTheSettingIsReadNoMarkReadModeIsAssumed() =
+        runTest {
+            // #654: markReadMode started as ON_OPEN, so anything acting before DataStore's first value followed
+            // the default instead of the user's "Manually".
+            val core = FakeMessageCore()
+            val settings = GatedAppSettings().apply { stored.markRead.value = MarkReadMode.MANUAL }
+            val vm = messageViewModel(core, settings)
+            runCurrent()
+            assertNull("not read yet", vm.markReadMode.value)
+            assertFalse("not marked read", "markRead" in core.calls)
+
+            settings.open()
+            runCurrent()
+            assertEquals(MarkReadMode.MANUAL, vm.markReadMode.value)
+            assertFalse("still not marked read", "markRead" in core.calls)
+            assertFalse(ready(vm).message.isSeen)
+        }
+
+    @Test
+    fun openedBeforeTheSettingIsReadMarksReadOnceItSaysWhenOpened() =
+        runTest {
+            val core = FakeMessageCore()
+            val settings = GatedAppSettings()
+            val vm = messageViewModel(core, settings)
+            runCurrent()
+            assertFalse("waits for the setting", "markRead" in core.calls)
+            settings.open()
+            runCurrent()
+            assertEquals(1, core.calls.count { it == "markRead" })
+            assertTrue(ready(vm).message.isSeen)
+        }
+
+    @Test
     fun afterTwoSecondsLeavesAMessageClosedSoonerUnread() =
         runTest {
             val core = FakeMessageCore()
@@ -684,6 +719,54 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aMessageReopenedAfterMarkAsUnreadShowsUnreadAndCanBeMarkedReadAgain() =
+        runTest {
+            // #514 item 1: the view model is kept (keyed by message id), so a reopen used to keep "read".
+            // #372's onShown reload covers it; this proves it for Mark as unread with MANUAL.
+            val core = FakeMessageCore()
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.MANUAL }
+            val vm = messageViewModel(core, settings)
+            vm.onShown()
+            vm.markReadByHand()
+            assertTrue(ready(vm).message.isSeen)
+            vm.markUnread()
+            runCurrent()
+            assertEquals(listOf<MessageAction>(MessageAction.MarkUnread), core.actions)
+            core.seen = false // What the core's Mark as unread does.
+
+            vm.onShown()
+            runCurrent()
+            assertFalse("shown unread", ready(vm).message.isSeen)
+            vm.markReadByHand()
+            runCurrent()
+            assertEquals(2, core.calls.count { it == "markRead" })
+            assertTrue(ready(vm).message.isSeen)
+        }
+
+    @Test
+    fun aCancelledMarkReadAllowsAnotherTry() =
+        runTest {
+            // #514 item 5: leaving while the delayed mark-read is running cancels it; a later try still marks.
+            val core = FakeMessageCore()
+            val settings = FakeAppSettings().apply { markRead.value = MarkReadMode.AFTER_DELAY }
+            val vm = messageViewModel(core, settings)
+            core.markReadGate = kotlinx.coroutines.CompletableDeferred()
+            val timer = launch { vm.markReadAfterDelay() }
+            advanceTimeBy(2_001)
+            runCurrent()
+            assertEquals(1, core.calls.count { it == "markRead" })
+            timer.cancel()
+            runCurrent()
+            assertFalse(ready(vm).message.isSeen)
+
+            core.markReadGate = null
+            vm.markReadByHand()
+            runCurrent()
+            assertEquals(2, core.calls.count { it == "markRead" })
+            assertTrue(ready(vm).message.isSeen)
+        }
+
+    @Test
     fun onlyByHandNeverMarksOnOpenButTheButtonDoes() =
         runTest {
             val core = FakeMessageCore()
@@ -715,5 +798,22 @@ class MessageViewModelTest {
             vm.archive()
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.FAILED), vm.effects.first())
             assertTrue(vm.state.value is MessageState.Ready)
+        }
+
+    /** #504: moving, archiving or deleting a message coming back from snooze is refused as such. */
+    @Test
+    fun aWakingMessageCantBeMovedArchivedOrDeletedYet() =
+        runTest {
+            val core = FakeMessageCore().apply { actionFailure = ActionFailure.Waking() }
+            val vm = messageViewModel(core)
+            core.snoozeInfo = SnoozeInfo(wakeAt = 1_800_000_000, deviceOnly = false, waking = true)
+            vm.archive()
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
+            assertEquals("now shows as waking, so the screen disables them", true, ready(vm).snooze?.waking)
+            vm.delete()
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
+            vm.moveTo(9)
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
+            assertTrue("still open", vm.state.value is MessageState.Ready)
         }
 }

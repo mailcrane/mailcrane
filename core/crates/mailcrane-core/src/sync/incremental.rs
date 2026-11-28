@@ -23,8 +23,8 @@
 use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
-use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo};
-use mailcrane_store::RemoteFlags;
+use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
+use mailcrane_store::{RemoteApplied, RemoteFlags};
 use std::collections::HashSet;
 
 /// How a folder was brought up to date.
@@ -101,7 +101,10 @@ impl FolderSyncer<'_> {
         self.report(result)
     }
 
-    async fn sync_changes_inner(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
+    pub(super) async fn sync_changes_inner(
+        &mut self,
+        folder: FolderId,
+    ) -> Result<SyncReport, SyncError> {
         if !self.selectable(folder)? {
             return Ok(SyncReport {
                 strategy: Strategy::NotSelectable,
@@ -124,7 +127,10 @@ impl FolderSyncer<'_> {
         }
 
         let info = self.session.select(&cached.remote_name).await?;
-        if self.reset_if_renumbered(folder, Some(cached.uidvalidity), &info)? {
+        if self
+            .reset_if_renumbered(folder, Some(cached.uidvalidity), &info)
+            .await?
+        {
             return self.initial(folder, &info).await;
         }
         match (cached.modseq, info.highestmodseq) {
@@ -196,7 +202,10 @@ impl FolderSyncer<'_> {
             .select_qresync(&cached.remote_name, params)
             .await?;
         // §3.2.5.2: with another UIDVALIDITY the server sent no changes.
-        if self.reset_if_renumbered(folder, Some(cached.uidvalidity), &answer.info)? {
+        if self
+            .reset_if_renumbered(folder, Some(cached.uidvalidity), &answer.info)
+            .await?
+        {
             return self.initial(folder, &answer.info).await;
         }
         let highest = match answer.info.highestmodseq {
@@ -209,10 +218,12 @@ impl FolderSyncer<'_> {
         let stored = self.store.list_uids(folder)?;
         let expunged = in_ranges(&stored, &answer.vanished);
         let rows = to_rows(&answer.changed, cached.high);
-        let changed = self.apply(folder, &expunged, &rows)?;
+        let applied = self.apply(folder, &expunged, &rows)?;
+        let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, &answer.info).await?;
-        // Re-ask for the same changes next time if any response was lost.
-        let keep = if answer.changed.skipped.is_empty() {
+        // Re-ask for the same changes next time if any response was lost, or
+        // a change was held back for a queued action (#632).
+        let keep = if answer.changed.skipped.is_empty() && applied.held_back == 0 {
             highest
         } else {
             modseq
@@ -256,9 +267,11 @@ impl FolderSyncer<'_> {
             .filter(|uid| !present.contains(uid))
             .collect();
         let rows = to_rows(&fetched, cached.high);
-        let changed = self.apply(folder, &expunged, &rows)?;
+        let applied = self.apply(folder, &expunged, &rows)?;
+        let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, info).await?;
-        let keep = if fetched.skipped.is_empty() {
+        // As qresync: a lost response or a held-back change is asked for again.
+        let keep = if fetched.skipped.is_empty() && applied.held_back == 0 {
             highest
         } else {
             modseq
@@ -278,10 +291,8 @@ impl FolderSyncer<'_> {
         cached: &Cached,
         info: &SelectInfo,
     ) -> Result<SyncReport, SyncError> {
-        let fetched = self
-            .session
-            .uid_fetch_flags(cached.low, cached.high, None)
-            .await?;
+        let stored = self.store.list_uids(folder)?;
+        let fetched = self.fetch_flags_windowed(&stored).await?;
         log_skipped(&fetched);
         // A response without a UID could be any message: delete nothing
         // rather than delete one that still exists.
@@ -293,8 +304,7 @@ impl FolderSyncer<'_> {
                 .map(|u| u.uid)
                 .chain(fetched.skipped.iter().flatten().copied())
                 .collect();
-            self.store
-                .list_uids(folder)?
+            stored
                 .into_iter()
                 .filter(|uid| !present.contains(uid))
                 .collect()
@@ -302,15 +312,26 @@ impl FolderSyncer<'_> {
             Vec::new()
         };
         let rows = to_rows(&fetched, cached.high);
-        let changed = self.apply(folder, &expunged, &rows)?;
+        let applied = self.apply(folder, &expunged, &rows)?;
+        let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, info).await?;
         // The flags were read after SELECT reported this HIGHESTMODSEQ, so
         // every change up to it is stored. If anything was unreadable,
-        // store none, so the next sync compares again.
-        let highest = if fetched.skipped.is_empty() {
-            info.highestmodseq
-        } else {
+        // store none, so the next sync compares again. If a change was held
+        // back for a queued action, keep the old modseq, so the next
+        // CONDSTORE sync asks for it again (#632): cheaper than a compare.
+        // Only when it isn't above the server's: compare also runs after the
+        // server's HIGHESTMODSEQ went back, and `CHANGEDSINCE` from a modseq
+        // the server hasn't reached would skip every change until it does
+        // (#659 review). Then store none, and compare again next time.
+        let highest = if !fetched.skipped.is_empty() {
             None
+        } else if applied.held_back > 0 {
+            cached
+                .modseq
+                .filter(|m| info.highestmodseq.is_some_and(|server| *m <= server))
+        } else {
+            info.highestmodseq
         };
         self.save_state(folder, info, highest)?;
         Ok(SyncReport {
@@ -320,17 +341,46 @@ impl FolderSyncer<'_> {
         })
     }
 
+    /// The flags of every stored message, read [`SEARCH_WINDOW`] stored UIDs
+    /// per `UID FETCH`, so a big folder never needs one over-long answer
+    /// inside a single command timeout (as #282 did for `UID SEARCH`; #612
+    /// review). Each command covers the UID range from one stored UID to
+    /// another, so every stored UID is asked about exactly once.
+    async fn fetch_flags_windowed(&mut self, stored: &[u32]) -> Result<FetchedFlags, SyncError> {
+        let mut sorted = stored.to_vec();
+        sorted.sort_unstable();
+        let mut fetched = FetchedFlags::default();
+        let window = usize::try_from(SEARCH_WINDOW).unwrap_or(usize::MAX);
+        for chunk in sorted.chunks(window) {
+            let (Some(&low), Some(&high)) = (chunk.first(), chunk.last()) else {
+                continue;
+            };
+            let part = self.session.uid_fetch_flags(low, high, None).await?;
+            fetched.updates.extend(part.updates);
+            fetched.skipped.extend(part.skipped);
+        }
+        Ok(fetched)
+    }
+
     /// Writes deletions and flag changes in one store transaction.
     fn apply(
         &self,
         folder: FolderId,
         expunged: &[u32],
         rows: &[RemoteFlags],
-    ) -> Result<usize, SyncError> {
+    ) -> Result<RemoteApplied, SyncError> {
         if expunged.is_empty() && rows.is_empty() {
-            return Ok(0);
+            return Ok(RemoteApplied::default());
         }
-        let changed = self.store.apply_remote_changes(folder, expunged, rows)?;
+        let applied = self.store.apply_remote_changes(folder, expunged, rows)?;
+        let changed = applied.changed;
+        if applied.held_back > 0 {
+            tracing::debug!(
+                folder = folder.0,
+                held_back = applied.held_back,
+                "flag changes held back for queued actions"
+            );
+        }
         if changed > 0 {
             tracing::debug!(
                 folder = folder.0,
@@ -341,7 +391,7 @@ impl FolderSyncer<'_> {
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         }
-        Ok(changed)
+        Ok(applied)
     }
 
     /// Fetches headers for messages above `high`, oldest first, so that a

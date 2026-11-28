@@ -7,6 +7,7 @@ use mailcrane_core::sync::{JmapSyncer, SyncConfig};
 use mailcrane_jmap::{Auth, ClientConfig};
 use mailcrane_store::{AccountId, FolderId, FolderRole, NewAccount, Security, Store, VirtualRole};
 use mailcrane_testkit::{FakeEmail, FakeJmap};
+use proptest::prelude::*;
 use std::time::Duration;
 
 /// Only a hang guard: a busy machine (a Gradle build, disk or memory
@@ -34,6 +35,11 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with(Store::open_in_memory().expect("store")).await
+}
+
+/// [`setup`] with `store`.
+async fn setup_with(store: Store) -> Setup {
     let server = FakeJmap::builder()
         .email(email("m1", "mb-inbox", "2026-11-20T08:00:00Z", true))
         .email(email("m2", "mb-inbox", "2026-11-25T08:00:00Z", false))
@@ -41,7 +47,6 @@ async fn setup() -> Setup {
         .start()
         .await
         .expect("server");
-    let store = Store::open_in_memory().expect("store");
     let account = store
         .insert_jmap_account(
             &NewAccount {
@@ -1027,4 +1032,330 @@ async fn a_flagged_mailbox_is_virtual_and_an_important_one_ordinary() {
     assert_eq!(important.role, None);
     assert_eq!(by_name("Work").virtual_role, None);
     assert_eq!(by_name("Inbox").role, Some(FolderRole::Inbox));
+}
+
+/// #541: after `cannotCalculateChanges` every folder is forgotten, and the
+/// changes queued there are dropped and reported: they were keyed by the
+/// rows the refill reuses for other emails.
+#[tokio::test]
+async fn cannot_calculate_changes_drops_and_reports_queued_actions() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::events::{CoreEvent, SyncErrorKind};
+    let s = setup().await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .map(|m| m.id)
+        .expect("m2");
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 1);
+    s.store
+        .set_jmap_state(s.account, "Email", "bogus")
+        .expect("state");
+    j.sync_folder(inbox).await.expect("sync starts over");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    let reported = events.0.lock().expect("lock").iter().any(|e| {
+        matches!(
+            e,
+            CoreEvent::ActionFailed {
+                message_ids,
+                reason: SyncErrorKind::FolderReset,
+                ..
+            } if message_ids == &[m2]
+        )
+    });
+    assert!(reported, "the user hears the change was dropped");
+}
+
+/// #541: a row the replay finds holding another email now (row ids are
+/// reused, with a new UID) is skipped, and completing the action leaves it
+/// alone: #503's checks of folder and UID guard it.
+#[tokio::test]
+async fn a_reused_row_is_left_alone_by_the_action() {
+    use mailcrane_core::actions::{apply_action, Action};
+    // Row ids were reused before migration 0027 (#631): on a file, the next
+    // row is made to take the deleted id again, as such a database would.
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let s = setup_with(Store::open(&path).expect("store")).await;
+    let events = Events::default();
+    let mut j = syncer_with(&s, &events).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    // The newest row, so a new row takes its id once it's deleted.
+    let row = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .max_by_key(|id| id.0)
+        .expect("a row");
+    apply_action(&s.store, &[row], Action::Delete, 0, &NoListener).expect("delete");
+    // The row goes (as a sync that saw the email leave would delete it), and
+    // a new email takes its id.
+    s.store.delete_message_rows(&[row]).expect("delete row");
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute(
+            "UPDATE sqlite_sequence SET seq = (SELECT coalesce(max(id), 0) FROM messages)              WHERE name = 'messages'",
+            [],
+        )
+        .expect("forget deleted ids");
+    s.server
+        .deliver(email("m9", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("sync the new email");
+    let reused = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m9")
+        .map(|m| m.id)
+        .expect("m9");
+    assert_eq!(reused, row, "the id was reused");
+
+    j.replay_actions(0).await.expect("replay");
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+    assert!(
+        subjects(&s.store, inbox).contains(&"Subject m9".to_string()),
+        "the new email is still there"
+    );
+    assert!(events.failed_ids().is_empty(), "nothing failed");
+}
+
+/// Another client's `Email/set` of `keyword` on `id`.
+async fn elsewhere(s: &Setup, id: &str, keyword: &str, on: bool) {
+    let auth = Auth::Bearer("token".into());
+    let session = mailcrane_jmap::discover(&s.server.base_url(), &auth, &s.config)
+        .await
+        .expect("session");
+    mailcrane_jmap::apply(
+        &session,
+        &auth,
+        &s.config,
+        &[id.to_string()],
+        &mailcrane_jmap::EmailAction::Keyword {
+            keyword: keyword.into(),
+            on,
+        },
+    )
+    .await
+    .expect("set elsewhere");
+}
+
+/// (seen, flagged) of the row with `subject`.
+fn seen_flagged(store: &Store, folder: FolderId, subject: &str) -> (bool, bool) {
+    store
+        .list_messages(folder, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == subject)
+        .map(|m| (m.details.flags.seen, m.details.flags.flagged))
+        .expect("row")
+}
+
+/// #659 review, finding 1 (#632 on JMAP): flagged on another device while a
+/// local mark-read is queued, then the mark-read is undone. The flag change
+/// was held back, so the Email state stayed before it, and the sync after
+/// the Undo brings it: it isn't lost.
+#[tokio::test]
+async fn a_change_held_back_for_an_undone_action_still_arrives() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    elsewhere(&s, "m2", "$flagged", true).await;
+    j.sync_folder(inbox).await.expect("sync while queued");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m2"),
+        (true, false),
+        "the queued mark-read wins for now"
+    );
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m2"),
+        (false, true),
+        "the server's state, flag included"
+    );
+}
+
+/// A step of the JMAP oracle.
+#[derive(Debug, Clone)]
+enum Step {
+    /// A local action on m1 or m2 (index), `Action` by index.
+    Local(usize, usize),
+    Undo,
+    Replay,
+    /// Another client sets or clears a keyword on m1 or m2.
+    Elsewhere(usize, usize, bool),
+    Sync,
+}
+
+const IDS: [&str; 2] = ["m1", "m2"];
+const SUBJECTS: [&str; 2] = ["Subject m1", "Subject m2"];
+const KEYWORDS: [&str; 2] = ["$seen", "$flagged"];
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        3 => (0..2usize, 0..4usize).prop_map(|(m, a)| Step::Local(m, a)),
+        1 => Just(Step::Undo),
+        2 => Just(Step::Replay),
+        3 => (0..2usize, 0..2usize, any::<bool>()).prop_map(|(m, k, on)| Step::Elsewhere(m, k, on)),
+        2 => Just(Step::Sync),
+    ]
+}
+
+async fn run_held(steps: &[Step]) -> Result<(), String> {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    const ACTIONS: [Action; 4] = [
+        Action::MarkRead,
+        Action::MarkUnread,
+        Action::Flag,
+        Action::Unflag,
+    ];
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let id_of = |subject: &str| {
+        s.store
+            .list_messages(inbox, 10, 0)
+            .expect("list")
+            .into_iter()
+            .find(|m| m.details.subject == subject)
+            .map(|m| m.id)
+    };
+    let mut acted = Vec::new();
+    for step in steps {
+        match step {
+            Step::Local(m, a) => {
+                if let Some(id) = id_of(SUBJECTS[*m]) {
+                    if apply_action(&s.store, &[id], ACTIONS[*a], 0, &NoListener).is_ok() {
+                        acted.push(id);
+                    }
+                }
+            }
+            Step::Undo => {
+                if let Some(id) = acted.pop() {
+                    let _ = undo(&s.store, id, &NoListener);
+                }
+            }
+            Step::Replay => {
+                j.replay_actions(0).await.expect("replay");
+            }
+            Step::Elsewhere(m, k, on) => elsewhere(&s, IDS[*m], KEYWORDS[*k], *on).await,
+            Step::Sync => {
+                j.sync_folder(inbox).await.expect("sync");
+            }
+        }
+    }
+    for _ in 0..4 {
+        if s.store.pending_ops(s.account).expect("ops").is_empty() {
+            break;
+        }
+        j.replay_actions(0).await.expect("replay");
+    }
+    if !s.store.pending_ops(s.account).expect("ops").is_empty() {
+        return Err("still queued after replays".into());
+    }
+    j.sync_folder(inbox).await.expect("sync");
+    for (m, subject) in SUBJECTS.iter().enumerate() {
+        let keywords = s.server.email_keywords(IDS[m]).unwrap_or_default();
+        let server = (
+            keywords.iter().any(|k| k == "$seen"),
+            keywords.iter().any(|k| k == "$flagged"),
+        );
+        let stored = seen_flagged(&s.store, inbox, subject);
+        if stored != server {
+            return Err(format!("{subject}: stored {stored:?}, server {server:?}"));
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// #659 review's oracle on JMAP: whatever the interleaving of local
+    /// actions, undo, replay, other clients' changes and syncs, once nothing
+    /// is queued and one more sync runs, the store's flags equal the server's.
+    #[test]
+    fn held_back_changes_are_never_lost_on_jmap(steps in prop::collection::vec(step(), 1..20)) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(run_held(&steps));
+        prop_assert!(outcome.is_ok(), "{:?} after {:?}", outcome, steps);
+    }
+}
+
+/// #659 oracle (CI's case): read elsewhere, then marked read here (queued),
+/// a sync, then the mark-read is undone. The server's read agreed with the
+/// row, but the Undo put the row back to unread, so the change must still
+/// be asked for again.
+#[tokio::test]
+async fn an_agreeing_change_is_still_asked_for_again_after_an_undo() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    elsewhere(&s, "m2", "$seen", true).await;
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    j.sync_folder(inbox).await.expect("sync while queued");
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m2"),
+        (true, false),
+        "read, as on the server"
+    );
 }

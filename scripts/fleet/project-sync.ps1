@@ -35,7 +35,8 @@ param(
     [ValidateSet('P1', 'P2', 'P3', 'P4')]
     [string] $Priority,
     [string] $Repo = 'mailcrane/mailcrane',
-    [string] $Owner = 'level-98',
+    # The org board (#624); the old user board at users/level-98/projects/1 is retired.
+    [string] $Owner = 'mailcrane',
     [int] $Project = 1
 )
 

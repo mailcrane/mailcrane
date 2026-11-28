@@ -20,12 +20,15 @@ mod threads;
 
 pub use contacts::Correspondent;
 pub use drafts::{Draft, DraftFields, DraftId, ServerCopy};
-pub use jmap::{JmapRow, Protocol};
+pub use jmap::{JmapRow, JmapUpserted, Protocol};
 pub use notify::NewMail;
 pub use outbox::{
     NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
 };
-pub use pending_ops::{CancelReport, DroppedOp, NewOp, OpId, OpKind, OpMessage, PendingOp};
+pub use pending_ops::{
+    CancelReport, DroppedOp, HalfDoneMessage, HalfDoneOp, NewOp, OpId, OpKind, OpMessage,
+    PendingOp, QueuedOps,
+};
 pub use push::PushSubscriptionRow;
 pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId};
 pub use search::SearchFilter;
@@ -46,3 +49,11 @@ use crate::error::StoreError;
 pub(crate) fn narrow<T: TryFrom<i64>>(v: i64, column: &'static str) -> Result<T, StoreError> {
     T::try_from(v).map_err(|_| StoreError::Corrupt { column })
 }
+
+/// SQL: the `messages` row in scope has a queued action, matched by row id,
+/// folder and UID as the queue keys it, never by id alone: a reused row id
+/// mustn't inherit another message's queued op (#659 review).
+pub(crate) const HAS_QUEUED_OP: &str = "EXISTS (SELECT 1 FROM pending_op_messages pm \
+     JOIN pending_ops p ON p.id = pm.op_id \
+     WHERE pm.message_id = messages.id AND pm.uid = messages.uid \
+     AND p.folder_id = messages.folder_id)";

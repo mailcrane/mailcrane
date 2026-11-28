@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -122,7 +123,10 @@ class MessageListViewModel
          */
         val errors: Flow<SyncErrorKind> = _errors.receiveAsFlow().filter { it != SyncErrorKind.BUSY }
 
-        private val _actionsUndone = Channel<Int>(Channel.CONFLATED)
+        // Buffered, so a later notice never replaces an earlier one (#541); [noticesQueued] keeps the same
+        // notice from queueing twice, as when a folder reset drops several changes at once.
+        private val _actionsUndone = Channel<Int>(Channel.BUFFERED)
+        private val noticesQueued = mutableSetOf<Int>()
 
         /** The swipe settings (right, left). */
         val swipes: StateFlow<Pair<SwipeAction, SwipeAction>> =
@@ -176,8 +180,15 @@ class MessageListViewModel
         /** "3 archived · Undo" after a bulk Archive, Delete or Move, shown for [UNDO_WINDOW_MS]. */
         val bulkUndoOffers: Flow<BulkUndoOffer> = _bulkUndoOffers.receiveAsFlow()
 
+        /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
+        private var anchor: RowTarget? = null
+
+        /** A drag to select under way (#554): the selection when it began, and whether it selects. */
+        private var drag: Pair<Selected, Boolean>? = null
+
         /** Long-press, or a tap while selecting: selects or deselects a message row. */
-        fun toggleMessage(id: Long) =
+        fun toggleMessage(id: Long) {
+            anchor = RowTarget.Message(id)
             _state.update {
                 it.copy(
                     selectedMessages =
@@ -190,9 +201,11 @@ class MessageListViewModel
                         },
                 )
             }
+        }
 
         /** Selects or deselects a conversation row. */
-        fun toggleThread(threadId: Long) =
+        fun toggleThread(threadId: Long) {
+            anchor = RowTarget.Thread(threadId)
             _state.update {
                 it.copy(
                     selectedThreads =
@@ -205,10 +218,72 @@ class MessageListViewModel
                         },
                 )
             }
+        }
+
+        /**
+         * A long-press that may become a drag (#554): selects [target], or deselects it when it was
+         * selected, and the drag that follows does the same to every row it passes.
+         */
+        fun startDragSelect(target: RowTarget) {
+            val s = _state.value
+            val base = Selected(s.selectedMessages, s.selectedThreads)
+            val select =
+                when (target) {
+                    is RowTarget.Message -> target.id !in base.messages
+                    is RowTarget.Thread -> target.id !in base.threads
+                }
+            anchor = target
+            drag = base to select
+            dragSelectTo(target)
+        }
+
+        /** The finger is over [target]: the rows from the long-pressed one to it follow the drag. */
+        fun dragSelectTo(target: RowTarget) {
+            val (base, select) = drag ?: return
+            val from = anchor ?: return
+            val rows = rowTargets(_state.value)
+            // The list changed under the finger (a sync): the row the drag started from is gone, so it ends.
+            if (from !in rows) {
+                drag = null
+                return
+            }
+            // Only rows still in the list: one a sync removed since the drag began doesn't come back (#554 review).
+            val range = rangeSelection(rows, base, from, target, select)
+            val shown = rows.toHashSet()
+            setSelected(
+                Selected(
+                    range.messages.filterTo(HashSet()) { RowTarget.Message(it) in shown },
+                    range.threads.filterTo(HashSet()) { RowTarget.Thread(it) in shown },
+                ),
+            )
+        }
+
+        /** The finger lifted. */
+        fun endDragSelect() {
+            drag = null
+        }
+
+        /**
+         * TalkBack's "Select to here" (#554): selects every row from the one last tapped or long-pressed to
+         * [target], so a range can be chosen without dragging.
+         */
+        fun selectTo(target: RowTarget) {
+            val from = anchor ?: target
+            val s = _state.value
+            setSelected(
+                rangeSelection(rowTargets(s), Selected(s.selectedMessages, s.selectedThreads), from, target, true),
+            )
+            anchor = target
+        }
+
+        private fun setSelected(selected: Selected) =
+            _state.update { it.copy(selectedMessages = selected.messages, selectedThreads = selected.threads) }
 
         /** Back or the top bar's Clear: ends selection. */
         fun clearSelection() {
             pendingDelete = null
+            anchor = null
+            drag = null
             _state.update {
                 it.copy(
                     selectedMessages = emptySet(),
@@ -373,10 +448,15 @@ class MessageListViewModel
                             _bulkUndoOffers.send(BulkUndoOffer(applied.messageIds, BulkUndoKind.DELETED_FOR_GOOD))
                         undo != null -> _bulkUndoOffers.send(BulkUndoOffer(applied.messageIds, undo))
                     }
+                    // Messages a wake is moving right now were left out (#544): say so, never silently.
+                    if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
                 } catch (e: ActionFailure.NoArchiveFolder) {
                     _notices.send(R.string.action_no_archive_folder)
                 } catch (e: ActionFailure.MixedAccounts) {
                     _notices.send(R.string.bulk_move_one_account)
+                } catch (e: ActionFailure.Waking) {
+                    // A message in the selection is coming back from snooze (#504); nothing was changed.
+                    _notices.send(R.string.action_waking)
                 } catch (e: ActionFailure) {
                     _notices.send(R.string.action_not_applied)
                 }
@@ -485,7 +565,7 @@ class MessageListViewModel
         }
 
         /** What to tell the user when a queued change couldn't be applied: a string resource. */
-        val actionsUndone: Flow<Int> = _actionsUndone.receiveAsFlow()
+        val actionsUndone: Flow<Int> = _actionsUndone.receiveAsFlow().onEach { noticesQueued.remove(it) }
 
         /** How many of the newest messages the list holds; grows as you scroll. */
         private var window = PAGE_SIZE
@@ -500,7 +580,10 @@ class MessageListViewModel
             viewModelScope.launch {
                 core.events
                     .filter { it is CoreEvent.ActionFailed }
-                    .collect { _actionsUndone.send(undoneMessage(it as CoreEvent.ActionFailed)) }
+                    .collect {
+                        val notice = undoneMessage(it as CoreEvent.ActionFailed)
+                        if (noticesQueued.add(notice)) _actionsUndone.send(notice)
+                    }
             }
             viewModelScope.launch {
                 reload()
@@ -658,8 +741,13 @@ private fun CoreEvent.isAbout(folderId: Long): Boolean =
     }
 
 /**
- * The message for a change that couldn't be applied: the server refused it (and it was undone), or the server
- * reset the folder, so changes queued there no longer point at the right messages (#517).
+ * The message for a change that couldn't be applied: the server refused it (and it was undone); the folder was
+ * refreshed from the server, so changes queued there no longer point at the right messages (#517); or a move or
+ * delete was partly done then and couldn't be finished (#541).
  */
 internal fun undoneMessage(failed: CoreEvent.ActionFailed): Int =
-    if (failed.reason == SyncErrorKind.FOLDER_RESET) R.string.action_dropped_folder_reset else R.string.action_undone
+    when (failed.reason) {
+        SyncErrorKind.FOLDER_RESET -> R.string.action_dropped_folder_reset
+        SyncErrorKind.FOLDER_RESET_UNFINISHED -> R.string.action_unfinished_folder_reset
+        else -> R.string.action_undone
+    }

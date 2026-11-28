@@ -135,6 +135,8 @@ fun NoResultsState(modifier: Modifier = Modifier) {
 fun WelcomeState(
     onAddAccount: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Under the button: debug builds' "Load test mail" (#607); nothing in release builds. */
+    extra: @Composable () -> Unit = {},
 ) {
     EmptyState(
         illustration = R.drawable.illustration_welcome,
@@ -142,7 +144,10 @@ fun WelcomeState(
         body = stringResource(R.string.welcome_body),
         modifier = modifier,
         action = {
-            Button(onClick = onAddAccount) { Text(stringResource(R.string.welcome_add_account)) }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Button(onClick = onAddAccount) { Text(stringResource(R.string.welcome_add_account)) }
+                extra()
+            }
         },
     )
 }

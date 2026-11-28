@@ -53,8 +53,9 @@ interface MailboxCore {
     suspend fun canManageFolders(accountId: Long): Boolean = false
 
     /**
-     * A swipe action: applied at once and queued like [MessageCore.applyAction]. With [undoable], the
-     * server copy waits [UNDO_WINDOW_MS] first so [undoAction] can still take it back.
+     * A swipe action: applied at once and queued like [MessageCore.applyAction]. With [undoable], the core
+     * holds the server copy for [UNDO_HOLD_MS], whatever replays meanwhile, so [undoAction] can still take it
+     * back (#640).
      * @throws ActionFailure
      */
     suspend fun swipeAction(
@@ -68,8 +69,8 @@ interface MailboxCore {
 
     /**
      * Multi-select (M4-14): applies [action] to everything in [selection], across folders and accounts, all
-     * or nothing, as one queued action per folder. With [undoable], the server copy waits [UNDO_WINDOW_MS]
-     * so [undoBulk] can still take it back.
+     * or nothing, as one queued action per folder. With [undoable], the core holds the server copy for
+     * [UNDO_HOLD_MS] (not a delete for good), so [undoBulk] can still take it back (#640).
      * @throws ActionFailure
      */
     suspend fun bulkAction(
@@ -168,6 +169,15 @@ interface MailboxCore {
     /** Every message of a conversation across folders, oldest first. */
     suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = emptyList()
 
+    /**
+     * Which of [messageIds] are still listed in folder [folderId] (null: the Unified Inbox), not moved away,
+     * deleted or flagged deleted (#580). None when unknown. @throws SyncFailure
+     */
+    suspend fun stillListed(
+        folderId: Long?,
+        messageIds: List<Long>,
+    ): List<Long> = emptyList()
+
     /** The next time a snoozed message wakes (Unix seconds), or null. @throws SnoozeFailure */
     suspend fun nextSnoozeWake(): Long? = null
 }
@@ -180,6 +190,12 @@ val NO_FILTERS = SearchFilters(emptyList(), false, false, false, null, null, nul
 
 /** How long Undo is offered after archiving or deleting with a swipe. */
 const val UNDO_WINDOW_MS = 5_000L
+
+/**
+ * How long the core holds an undoable action before any replay may send it: `UNDO_HOLD_MS` in
+ * mailcrane-core's actions.rs, the Undo window plus a second's margin (#640).
+ */
+const val UNDO_HOLD_MS = 6_000L
 
 /** Forwards events from the core to every collector of [flow]. Called by the core on any thread. */
 private class EventHub : CoreEventListener {
@@ -316,8 +332,16 @@ class UniffiMailboxCore(
         action: MessageAction,
         undoable: Boolean,
     ) {
-        val account = withContext(io) { engine.applyAction(listOf(messageId), action) }
-        if (account != null) replaySoon(account, if (undoable) UNDO_WINDOW_MS + 500 else 0)
+        // Undoable: the core holds it for the window, so no other replay sends it meanwhile (#640).
+        val account =
+            withContext(io) {
+                if (undoable) {
+                    engine.applyUndoableAction(listOf(messageId), action)
+                } else {
+                    engine.applyAction(listOf(messageId), action)
+                }
+            }
+        if (account != null) replaySoon(account, if (undoable) UNDO_HOLD_MS + HOLD_SLACK_MS else 0)
     }
 
     override suspend fun undoAction(messageId: Long): Boolean = withContext(io) { engine.undoAction(messageId) }
@@ -327,8 +351,15 @@ class UniffiMailboxCore(
         action: MessageAction,
         undoable: Boolean,
     ): BulkApplied {
-        val applied = withContext(io) { engine.applyBulkAction(selection, action) }
-        applied.accountIds.forEach { replaySoon(it, if (undoable) UNDO_WINDOW_MS + 500 else 0) }
+        val applied =
+            withContext(io) {
+                if (undoable) {
+                    engine.applyUndoableBulkAction(selection, action)
+                } else {
+                    engine.applyBulkAction(selection, action)
+                }
+            }
+        applied.accountIds.forEach { replaySoon(it, if (undoable) UNDO_HOLD_MS + HOLD_SLACK_MS else 0) }
         return applied
     }
 
@@ -424,6 +455,11 @@ class UniffiMailboxCore(
     override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> =
         withContext(io) { listThreadMessages(dbPath, threadId) }
 
+    override suspend fun stillListed(
+        folderId: Long?,
+        messageIds: List<Long>,
+    ): List<Long> = withContext(io) { messagesStillListed(dbPath, folderId, messageIds) }
+
     override suspend fun searchMessages(
         accountId: Long,
         folderId: Long?,
@@ -488,15 +524,37 @@ class UniffiMailboxCore(
                             -1
                         }
                     if (left == 0) break
-                    delay(wait)
-                    wait = (wait * 2).coerceAtMost(MAX_RETRY_MS)
+                    // Held for an Undo window or backing off: wait until the next one is due, rather than
+                    // a back-off that would leave it late (#644 review). Otherwise back off.
+                    val untilDue = untilNextDue(accountId)
+                    if (untilDue != null) {
+                        delay(untilDue)
+                    } else {
+                        delay(wait)
+                        wait = (wait * 2).coerceAtMost(MAX_RETRY_MS)
+                    }
                 }
             }
+    }
+
+    /** Milliseconds until the account's next queued action is due, if that is in the future. */
+    private fun untilNextDue(accountId: Long): Long? {
+        val due =
+            try {
+                engine.nextActionDue(accountId)
+            } catch (_: ActionFailure) {
+                null
+            } ?: return null
+        val wait = due * 1_000 - System.currentTimeMillis() + HOLD_SLACK_MS
+        return if (wait > 0) wait.coerceAtMost(MAX_RETRY_MS) else null
     }
 
     private companion object {
         const val FIRST_RETRY_MS = 5_000L
         const val MAX_RETRY_MS = 600_000L
+
+        /** After a held action's due time, so the replay finds it due: the core rounds it up to a second. */
+        const val HOLD_SLACK_MS = 1_500L
     }
 
     override suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? =
@@ -561,6 +619,9 @@ class UniffiMailboxCore(
     override fun start(accountId: Long): Boolean =
         try {
             engine.startLiveUpdates(accountId)
+            // An action held for its Undo window when the app was killed is sent when the window ends,
+            // not at some later sync (#644 review).
+            untilNextDue(accountId)?.let { replaySoon(accountId, it) }
             true
         } catch (e: SyncFailure) {
             false

@@ -309,8 +309,9 @@ fn remote_changes_delete_and_reflag_only_stored_messages() -> R {
         ..unchanged.clone()
     };
     // UID 1 and 98 are gone; 98 was never stored.
-    let changed = s.apply_remote_changes(f, &[1, 98], &[seen, unchanged, unknown])?;
-    assert_eq!(changed, 2);
+    let applied = s.apply_remote_changes(f, &[1, 98], &[seen, unchanged, unknown])?;
+    assert_eq!(applied.changed, 2);
+    assert_eq!(applied.held_back, 0);
     assert_eq!(s.list_uids(f)?, [2, 3]);
     let two = s
         .list_messages(f, 10, 0)?
@@ -429,22 +430,36 @@ fn urgent_writes_on_one_database_never_delay_another() -> R {
     let other = Store::open(dir.path().join("other.db"))?;
     let acc = other.insert_account(&account())?;
     let f = other.upsert_folder(&folder(acc, "INBOX"))?;
+    // A first write to a new file pays for creating it (and, on Windows, a virus scan): not what's tested.
+    other.upsert_message_headers(&[header(f, 1, 10)])?;
     let urgent_key = dir.path().join("urgent.db").to_string_lossy().into_owned();
     let (inside_tx, inside) = std::sync::mpsc::channel();
     let (done_tx, done) = std::sync::mpsc::channel::<()>();
+    // Whether the urgent write let go by itself: only after its whole hold, never while the test waits.
+    let gave_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let urgent_gave_up = std::sync::Arc::clone(&gave_up);
     let urgent = std::thread::spawn(move || {
         urgent_writes(&urgent_key, || {
             let _ = inside_tx.send(());
-            let _ = done.recv_timeout(std::time::Duration::from_secs(10));
+            if done
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_err()
+            {
+                urgent_gave_up.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         })
     });
     inside.recv()?;
-    let started = std::time::Instant::now();
-    other.upsert_message_headers(&[header(f, 1, 10)])?;
-    let took = started.elapsed();
+    // Ordering, not a time bound (#673): the write on the other database is done while the urgent
+    // write still holds, since only the test lets it go, after this. The bounded yield itself (at most
+    // URGENT_WAIT) is checked without a clock by the unit test `an_urgent_write_marks_only_its_own_database`.
+    other.upsert_message_headers(&[header(f, 2, 20)])?;
     let _ = done_tx.send(());
     urgent.join().map_err(|_| "urgent thread")?;
-    assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+    assert!(
+        !gave_up.load(std::sync::atomic::Ordering::SeqCst),
+        "the write on another database waited for the urgent write"
+    );
     Ok(())
 }
 
@@ -476,5 +491,46 @@ fn messages_flagged_deleted_are_not_listed_or_counted() -> R {
     assert!(s.set_flags(kept, deleted)?);
     assert!(s.list_messages(f, 50, 0)?.is_empty());
     assert_eq!(s.count_unread(f)?, 0);
+    Ok(())
+}
+
+#[test]
+fn still_listed_asks_about_the_ids_themselves() -> R {
+    // #580: whether an open message's neighbours are still in its folder, or
+    // in any inbox for the Unified Inbox, however much newer mail there is.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account())?;
+    let inbox = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Inbox),
+        ..folder(account, "INBOX")
+    })?;
+    let work = store.upsert_folder(&folder(account, "Work"))?;
+    let old = store.upsert_message_header(&header(inbox, 1, 100))?;
+    let moving = store.upsert_message_header(&header(inbox, 2, 200))?;
+    for uid in 3..80 {
+        store.upsert_message_header(&header(inbox, uid, 1_000 + i64::from(uid)))?;
+    }
+    let elsewhere = store.upsert_message_header(&header(work, 1, 300))?;
+    // A queued move hides it: gone from the list, though the row is there.
+    store.queue_op(
+        account,
+        OpKind::Move,
+        inbox,
+        Some(work),
+        &[OpMessage {
+            message_id: moving,
+            uid: 2,
+        }],
+        0,
+    )?;
+    let asked = [old, moving, elsewhere, MessageId(9_999)];
+    assert_eq!(store.still_listed(&asked, Some(inbox))?, [old]);
+    assert_eq!(store.still_listed(&asked, Some(work))?, [elsewhere]);
+    assert_eq!(
+        store.still_listed(&asked, None)?,
+        [old],
+        "the Unified Inbox: inboxes only"
+    );
+    assert!(store.still_listed(&[], None)?.is_empty());
     Ok(())
 }

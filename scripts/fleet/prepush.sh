@@ -2,7 +2,7 @@
 # The light check every dev seat runs before each push (#564, docs/fleet.md):
 # ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when
 # Rust changed. No Gradle and no cargo build, so it runs in seconds and needs
-# no heavy-job lock. scripts/fleet/prepush.ps1 is the PowerShell twin.
+# isn't a heavy job. scripts/fleet/prepush.ps1 is the PowerShell twin.
 #
 # ktlint is the standalone CLI at the same version as the Gradle plugin's
 # (the ktlint block in android/app/build.gradle.kts). `cargo xtask ci` checks
@@ -20,8 +20,13 @@ base=${1:-origin/main}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-# The branch's changes against the base, plus anything not committed yet.
-changed=$( { git diff --name-only --diff-filter=ACMR "$base"...HEAD; git diff --name-only --diff-filter=ACMR HEAD; } | sort -u)
+# The branch's changes against the base, plus anything not committed yet:
+# changed files and new files git doesn't track yet (#596).
+changed=$( {
+    git diff --name-only --diff-filter=ACMR "$base"...HEAD
+    git diff --name-only --diff-filter=ACMR HEAD
+    git ls-files --others --exclude-standard
+} | sort -u)
 
 kotlin=$(printf '%s\n' "$changed" | grep -E '^android/.*\.kts?$' | grep -v '/build/' || true)
 rust=$(printf '%s\n' "$changed" | grep -E '^core/' || true)

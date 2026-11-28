@@ -7,12 +7,14 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.UNIFIED_FOLDER_ID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -44,6 +46,24 @@ private class FakeFolders(
     var refreshGate: CompletableDeferred<Unit>? = null
     var refreshFailure: SyncErrorKind? = null
     var listFailure: SyncErrorKind? = null
+    var messagesFailure: SyncErrorKind? = null
+
+    /** The ids each folder (null: the Unified Inbox) still lists, for `stillListed`, and what was asked. */
+    var listed: Map<Long?, Set<Long>> = emptyMap()
+    val stillListedAsked = mutableListOf<Pair<Long?, List<Long>>>()
+    var threadMessages: List<MessageSummary> = emptyList()
+
+    override suspend fun stillListed(
+        folderId: Long?,
+        messageIds: List<Long>,
+    ): List<Long> {
+        messagesFailure?.let { throw SyncFailure.Failed(it) }
+        stillListedAsked += folderId to messageIds
+        return messageIds.filter { it in listed[folderId].orEmpty() }
+    }
+
+    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = threadMessages
+
     var refreshCalls = 0
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
@@ -84,7 +104,10 @@ private class FakeFolders(
         folderId: Long,
         offset: Int,
         limit: Int,
-    ): List<MessageSummary> = emptyList()
+    ): List<MessageSummary> {
+        messagesFailure?.let { throw SyncFailure.Failed(it) }
+        return emptyList()
+    }
 
     override suspend fun syncFolder(folderId: Long) = Unit
 
@@ -126,6 +149,75 @@ class FolderDrawerViewModelTest {
         assertFalse(vm.state.value.isLoading)
         assertEquals(listOf(INBOX, WORK), vm.state.value.folders)
         assertEquals(INBOX.id, vm.state.value.selectedFolderId)
+    }
+
+    @Test
+    fun allInboxesIsTheFirstStateWhenTheAppOpensThere() {
+        // #373 QA: the first cold start after choosing All inboxes showed an inbox. The start destination is
+        // part of the view model's first state, before any folder is read or the screen draws.
+        val core = FakeFolders(stored = listOf(INBOX, SENT), onServer = listOf(INBOX, SENT))
+        val gate = CompletableDeferred<Unit>()
+        core.refreshGate = gate
+        val vm = FolderDrawerViewModel(core, ACCOUNT, UNIFIED_FOLDER_ID)
+        assertEquals(UNIFIED_FOLDER_ID, vm.state.value.selectedFolderId)
+        gate.complete(Unit)
+        assertEquals("the refresh keeps it", UNIFIED_FOLDER_ID, vm.state.value.selectedFolderId)
+    }
+
+    @Test
+    fun aStartFolderGivenAtCreationOpensOnceTheFoldersAreRead() {
+        val core = FakeFolders(onServer = listOf(INBOX, SENT, WORK))
+        val gate = CompletableDeferred<Unit>()
+        core.refreshGate = gate
+        val vm = FolderDrawerViewModel(core, ACCOUNT, WORK.id)
+        gate.complete(Unit)
+        assertEquals(WORK, vm.state.value.selected)
+        // Already read: at once.
+        val stored = FolderDrawerViewModel(FakeFolders(stored = listOf(INBOX, SENT)), ACCOUNT, SENT.id)
+        assertEquals(SENT, stored.state.value.selected)
+    }
+
+    @Test
+    fun theStartFolderOpensOnceTheFoldersAreRead() {
+        // #373: a cold start, nothing stored yet; "Last used" asks for Sent before the folders arrive.
+        val core = FakeFolders(onServer = listOf(INBOX, SENT, WORK))
+        val gate = CompletableDeferred<Unit>()
+        core.refreshGate = gate
+        val vm = FolderDrawerViewModel(core, ACCOUNT)
+        vm.startIn(SENT.id)
+        gate.complete(Unit)
+        assertEquals(SENT, vm.state.value.selected)
+    }
+
+    @Test
+    fun theStartFolderOpensWhenTheFoldersAreAlreadyRead() {
+        val vm = FolderDrawerViewModel(FakeFolders(stored = listOf(INBOX, SENT, WORK)), ACCOUNT)
+        vm.startIn(WORK.id)
+        assertEquals(WORK, vm.state.value.selected)
+    }
+
+    @Test
+    fun aStartFolderThatIsGoneLeavesTheInboxOpen() {
+        // #373: deleted or renamed away since: the account's inbox instead.
+        val core = FakeFolders(onServer = listOf(INBOX, SENT))
+        val gate = CompletableDeferred<Unit>()
+        core.refreshGate = gate
+        val vm = FolderDrawerViewModel(core, ACCOUNT)
+        vm.startIn(WORK.id)
+        gate.complete(Unit)
+        assertEquals(INBOX, vm.state.value.selected)
+        val stored = FolderDrawerViewModel(FakeFolders(stored = listOf(INBOX, SENT)), ACCOUNT)
+        stored.startIn(WORK.id)
+        assertEquals(INBOX, stored.state.value.selected)
+    }
+
+    @Test
+    fun leavingAllInboxesOpensTheAccountsInbox() {
+        val vm = FolderDrawerViewModel(FakeFolders(stored = listOf(INBOX, SENT, WORK)), ACCOUNT)
+        vm.select(UNIFIED_FOLDER_ID)
+        assertEquals(UNIFIED_FOLDER_ID, vm.state.value.selectedFolderId)
+        vm.openInbox()
+        assertEquals(INBOX, vm.state.value.selected)
     }
 
     @Test
@@ -218,4 +310,59 @@ class FolderDrawerViewModelTest {
         assertNull(vm.state.value.loadError)
         assertNull(vm.state.value.selected)
     }
+
+    @Test
+    fun aListThatCantBeReadAfterAMoveGivesNoNeighbour() =
+        runTest {
+            // #566 review: a failed read must not crash the app; empty means the list shows.
+            val core = FakeFolders(stored = listOf(INBOX))
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            core.messagesFailure = SyncErrorKind.STORAGE
+            assertEquals(emptyList<Long>(), vm.idsNow(Origin(INBOX.id, null, listOf(10L, 20L)), listOf(10L)))
+        }
+
+    @Test
+    fun aFolderNeighbourIsAskedAboutDirectlyHoweverMuchMailArrived() =
+        runTest {
+            // #580: the neighbour (id 7) now sits under more than 50 new messages; the old window of the newest
+            // `shown + 50` missed it. Asked about by id, it is still there; the one moved away (8) isn't.
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.listed = mapOf(INBOX.id to setOf(7L) + (100L..200L).toSet())
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(listOf(7L), vm.idsNow(Origin(INBOX.id, null, listOf(7L, 9L, 8L)), listOf(7L, 8L)))
+            assertEquals(listOf(INBOX.id to listOf(7L, 8L)), core.stillListedAsked)
+        }
+
+    @Test
+    fun aUnifiedInboxNeighbourIsAskedAboutAcrossTheInboxes() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.listed = mapOf(null to setOf(3L))
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(listOf(3L), vm.idsNow(Origin(UNIFIED_FOLDER_ID, null, listOf(3L, 4L)), listOf(3L)))
+            assertEquals(listOf<Pair<Long?, List<Long>>>(null to listOf(3L)), core.stillListedAsked)
+        }
+
+    @Test
+    fun aConversationIsStillReadWhole() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.threadMessages = listOf(5L, 6L).map(::summaryOf)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(listOf(5L, 6L), vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 20L, 6L)), listOf(5L, 6L)))
+            assertTrue("a conversation is read whole, not asked about", core.stillListedAsked.isEmpty())
+        }
 }
+
+private fun summaryOf(id: Long) =
+    MessageSummary(
+        id = id,
+        fromName = "Ann",
+        fromAddr = "ann@example.org",
+        subject = "Message $id",
+        snippet = "",
+        date = id,
+        isSeen = true,
+        isFlagged = false,
+        hasAttachments = false,
+    )

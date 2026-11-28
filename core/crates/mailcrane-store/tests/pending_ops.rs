@@ -83,6 +83,26 @@ fn fixture(store: Store) -> Result<Fixture, StoreError> {
     })
 }
 
+/// A fixture on a file, so a test can reach the database underneath and make
+/// SQLite reuse a deleted row's id as it did before migration 0027 (#631):
+/// the guards #503 added still matter for ids reused before the upgrade.
+fn reuse_fixture() -> Result<(tempfile::TempDir, Fixture), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let f = fixture(Store::open(dir.path().join("m.db"))?)?;
+    Ok((dir, f))
+}
+
+/// Makes the next message row take the highest deleted id again, as a plain
+/// INTEGER PRIMARY KEY did before migration 0027.
+fn forget_deleted_ids(dir: &tempfile::TempDir) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    conn.execute(
+        "UPDATE sqlite_sequence SET seq = (SELECT coalesce(max(id), 0) FROM messages)          WHERE name = 'messages'",
+        [],
+    )?;
+    Ok(())
+}
+
 fn seen(store: &Store, m: OpMessage) -> Result<bool, StoreError> {
     Ok(store
         .get_message_header(m.message_id)?
@@ -251,10 +271,22 @@ fn a_sync_does_not_undo_a_queued_flag_change() -> R {
         },
         keywords_json: "[]".into(),
     };
-    f.store
-        .apply_remote_changes(f.inbox, &[], &[stale(a.uid, false), stale(b.uid, true)])?;
+    let applied =
+        f.store
+            .apply_remote_changes(f.inbox, &[], &[stale(a.uid, false), stale(b.uid, true)])?;
     assert!(seen(&f.store, a)?, "queued change kept");
     assert!(seen(&f.store, b)?, "other messages still update");
+    // #632: the caller learns a's change was held back, so it keeps its
+    // modseq and asks again; b's was applied.
+    assert_eq!(applied.held_back, 1);
+    assert_eq!(applied.changed, 1);
+    // The server agreeing with the queued change is still held back: an Undo
+    // would put the row back to unread, and only asking again brings the
+    // server's read (#659 oracle).
+    let agreed = f
+        .store
+        .apply_remote_changes(f.inbox, &[], &[stale(a.uid, true)])?;
+    assert_eq!(agreed.held_back, 1);
     Ok(())
 }
 
@@ -351,15 +383,17 @@ fn a_folder_reset_drops_only_that_folders_queued_actions() -> R {
 
 #[test]
 fn a_late_revert_or_undo_leaves_a_row_that_took_the_id_alone() -> R {
-    // #503: row ids are reused. A flag queued for UID 3; the sync deletes
-    // it and stores UID 9, which gets the same row id and is flagged.
-    let f = fixture(Store::open_in_memory()?)?;
+    // #503: row ids are reused (before migration 0027). A flag queued for
+    // UID 3; the sync deletes it and stores UID 9, which gets the same row id
+    // and is flagged.
+    let (dir, f) = reuse_fixture()?;
     let third = f.messages[2];
     let op = f
         .store
         .queue_op(f.account, OpKind::Flag, f.inbox, None, &[third], 100)?
         .ok_or("queued")?;
     f.store.delete_message_row(third.message_id)?;
+    forget_deleted_ids(&dir)?;
     let mut newer = header(f.inbox, 9);
     newer.flags.flagged = true;
     let reused = f.store.upsert_message_header(&newer)?;
@@ -383,6 +417,7 @@ fn a_late_revert_or_undo_leaves_a_row_that_took_the_id_alone() -> R {
 /// UID 9, which takes the same row id. Returns the action, UID 9's row and
 /// UID 9 as the message to queue for (#503).
 fn reused_after(
+    dir: &tempfile::TempDir,
     f: &Fixture,
     kind: OpKind,
     flagged: bool,
@@ -394,6 +429,7 @@ fn reused_after(
         .queue_op(f.account, kind, f.inbox, dest, &[third], 100)?
         .ok_or("queued")?;
     f.store.delete_message_row(third.message_id)?;
+    forget_deleted_ids(dir)?;
     let mut newer = header(f.inbox, 9);
     newer.flags.flagged = flagged;
     let reused = f.store.upsert_message_header(&newer)?;
@@ -411,8 +447,8 @@ fn reused_after(
 fn an_opposite_action_on_a_reused_row_does_not_cancel_the_old_one() -> R {
     // #503 review: an Unflag for UID 9 isn't the opposite of the Flag
     // queued for UID 3, whatever row id they share.
-    let f = fixture(Store::open_in_memory()?)?;
-    let (_, nine) = reused_after(&f, OpKind::Flag, true)?;
+    let (dir, f) = reuse_fixture()?;
+    let (_, nine) = reused_after(&dir, &f, OpKind::Flag, true)?;
     let queued = f
         .store
         .queue_op(f.account, OpKind::Unflag, f.inbox, None, &[nine], 101)?;
@@ -431,8 +467,8 @@ fn an_opposite_action_on_a_reused_row_does_not_cancel_the_old_one() -> R {
 fn a_completed_move_never_deletes_a_row_that_took_the_id() -> R {
     // #503 review: UID 9 took the row id and is hidden by its own pending
     // action; completing the move of UID 3 must leave it.
-    let f = fixture(Store::open_in_memory()?)?;
-    let (op, nine) = reused_after(&f, OpKind::Move, false)?;
+    let (dir, f) = reuse_fixture()?;
+    let (op, nine) = reused_after(&dir, &f, OpKind::Move, false)?;
     f.store.set_message_hidden(nine.message_id, true)?;
     f.store.complete_op(op, true)?;
     assert!(f.store.get_message_header(nine.message_id)?.is_some());
@@ -442,12 +478,178 @@ fn a_completed_move_never_deletes_a_row_that_took_the_id() -> R {
 #[test]
 fn a_partly_refused_action_leaves_a_row_that_took_the_id_alone() -> R {
     // #503 review: fail_op_messages reverts only the message it queued.
-    let f = fixture(Store::open_in_memory()?)?;
-    let (op, nine) = reused_after(&f, OpKind::Flag, true)?;
+    let (dir, f) = reuse_fixture()?;
+    let (op, nine) = reused_after(&dir, &f, OpKind::Flag, true)?;
     assert!(f.store.fail_op_messages(op, &[nine.message_id])?.is_empty());
     assert!(f
         .store
         .get_message_header(nine.message_id)?
         .is_some_and(|h| h.details.flags.flagged));
+    Ok(())
+}
+
+#[test]
+fn half_done_actions_are_listed_with_what_finds_them_again() -> R {
+    // #541: a half-done move is found again by Message-ID and size after a
+    // renumber, before the reset; the reset then reports its step.
+    let f = fixture(Store::open_in_memory()?)?;
+    let first = f.messages[0];
+    let op = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[first],
+            100,
+        )?
+        .ok_or("queued")?;
+    f.store.set_op_step(op, 1)?;
+    let flagged = f.messages[1];
+    f.store
+        .queue_op(f.account, OpKind::Flag, f.inbox, None, &[flagged], 100)?
+        .ok_or("queued")?;
+    let half = f.store.half_done_ops(f.inbox)?;
+    assert_eq!(half.len(), 1, "only the move: a flag is never half done");
+    assert_eq!(
+        (half[0].id, half[0].kind, half[0].step),
+        (op, OpKind::Move, 1)
+    );
+    let m = &half[0].messages[0];
+    assert_eq!(m.message_id, first.message_id);
+    assert_eq!(
+        m.message_id_header,
+        Some(format!("<{}@example.org>", first.uid))
+    );
+    assert!(m.size.is_some());
+    let dropped = f
+        .store
+        .reset_folder_reporting(f.inbox, 2, 1)?
+        .ok_or("the folder exists")?;
+    assert_eq!(dropped.len(), 2);
+    let moved = &dropped[0];
+    assert_eq!((moved.kind, moved.step), (OpKind::Move, 1));
+    assert!(moved.half_done());
+    assert_eq!(moved.message_ids, [first.message_id]);
+    assert!(!dropped[1].half_done(), "a flag never is");
+    Ok(())
+}
+
+#[test]
+fn dropping_messages_from_an_action_leaves_their_rows_alone() -> R {
+    // #541: the finished messages of a half-done action come out of it
+    // before the rest is dropped; their rows are left alone.
+    let (dir, f) = reuse_fixture()?;
+    let (op, reused) = reused_after(&dir, &f, OpKind::Expunge, false)?;
+    let other = f.messages[0];
+    assert_eq!(
+        f.store
+            .drop_op_messages(op, &[reused.message_id, other.message_id])?,
+        [reused.message_id],
+        "only the action's own message"
+    );
+    f.store.complete_op(op, true)?;
+    assert!(f.store.get_message_header(reused.message_id)?.is_some());
+    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
+    Ok(())
+}
+
+/// A wake past step 0 for the message with this header, from `inbox`.
+fn waking(f: &Fixture, header: &str) -> Result<SnoozeId, Box<dyn std::error::Error>> {
+    let id = f
+        .store
+        .snooze_message(&NewSnooze {
+            account_id: f.account,
+            message_id_header: header.into(),
+            original_folder_id: Some(f.inbox),
+            hide_message: None,
+            wake_at: 1_795_600_000,
+        })?
+        .ok_or("waking")?;
+    f.store.finish_snooze(id, true)?;
+    assert_eq!(f.store.take_due_snoozes(1_796_000_000)?.len(), 1);
+    f.store.set_snooze_step(id, 1, Some(42))?;
+    Ok(id)
+}
+
+fn archive_all(f: &Fixture) -> NewOp {
+    NewOp {
+        account: f.account,
+        kind: OpKind::Move,
+        folder: f.inbox,
+        dest: Some(f.archive),
+        messages: f.messages.clone(),
+    }
+}
+
+/// #544: one message a wake is moving no longer refuses a bulk archive.
+/// The others are archived and queued, the waking one is left as it is
+/// and reported.
+#[test]
+fn a_bulk_move_skips_a_waking_message_and_reports_it() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    waking(&f, "<2@example.org>")?;
+    let queued = f.store.queue_ops(&[archive_all(&f)], 1_800_000_000)?;
+    assert_eq!(queued.skipped_waking, [f.messages[1].message_id]);
+    let id = queued.ids[0].ok_or("queued")?;
+    let ops = f.store.pending_ops(f.account)?;
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].id, id);
+    let mut queued_ids: Vec<MessageId> = ops[0].messages.iter().map(|m| m.message_id).collect();
+    queued_ids.sort();
+    assert_eq!(
+        queued_ids,
+        [f.messages[0].message_id, f.messages[2].message_id]
+    );
+    let shown: Vec<MessageId> = f
+        .store
+        .list_messages(f.inbox, 10, 0)?
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        shown,
+        [f.messages[1].message_id],
+        "only the waking one stays"
+    );
+    Ok(())
+}
+
+/// #544: when every selected message is waking, the action is refused and
+/// nothing changes.
+#[test]
+fn a_bulk_move_of_only_waking_messages_is_refused() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    for uid in [1, 2, 3] {
+        waking(&f, &format!("<{uid}@example.org>"))?;
+    }
+    assert!(matches!(
+        f.store.queue_ops(&[archive_all(&f)], 1_800_000_000),
+        Err(StoreError::Waking)
+    ));
+    assert_eq!(f.store.count_pending_ops(f.account)?, 0);
+    assert_eq!(
+        f.store.list_messages(f.inbox, 10, 0)?.len(),
+        3,
+        "nothing hidden"
+    );
+    Ok(())
+}
+
+/// #544: a flag change isn't a move, so a waking message takes it like any
+/// other and nothing is skipped.
+#[test]
+fn a_bulk_flag_includes_waking_messages() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    waking(&f, "<2@example.org>")?;
+    let op = NewOp {
+        kind: OpKind::MarkRead,
+        dest: None,
+        ..archive_all(&f)
+    };
+    let queued = f.store.queue_ops(&[op], 1_800_000_000)?;
+    assert!(queued.skipped_waking.is_empty());
+    assert!(queued.ids[0].is_some());
     Ok(())
 }
