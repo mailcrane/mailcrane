@@ -4,6 +4,9 @@
     pr_checks.py labels FILES          the labels a PR's changed files call for, one per line
     pr_checks.py fragment FILES LABELS fails if code changed with no changelog fragment
     pr_checks.py qa-gate LABELS        fails while the PR waits for QA
+    pr_checks.py qa-stale PR_FILES PUSHED_FILES
+                                       prints `stale` when a push changed the PR's own app code, so QA's
+                                       labels no longer hold; `fresh` otherwise
 
 FILES is a file listing the changed paths, one per line. LABELS is a JSON array of the PR's current
 label names. CI calls these from .github/workflows/ci.yml; the rules live here so they're tested
@@ -107,6 +110,19 @@ def qa_gate_problem(labels):
     return None
 
 
+def qa_is_stale(pr_files, pushed_files):
+    """Whether a push makes QA's verdict stale (#606 review): it changed a file that the PR itself
+    changes under android/, outside the tests. A push that only merges main touches main's files, not
+    the PR's, so QA's labels stay. `pushed_files` None means the push couldn't be compared (a force push
+    whose old head is gone): stale if the PR has app code, to be safe.
+    """
+    app = [f for f in pr_files if f and f.startswith("android/") and not _is_android_test(f)]
+    if pushed_files is None:
+        return bool(app)
+    pushed = {f for f in pushed_files if f}
+    return any(f in pushed for f in app)
+
+
 def _read_files(path):
     with open(path, encoding="utf-8") as f:
         return [line.strip() for line in f]
@@ -126,6 +142,13 @@ def main(argv=None):
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))
     elif command == "qa-gate" and len(rest) == 1:
         problem = qa_gate_problem(set(json.loads(rest[0])))
+    elif command == "qa-stale" and len(rest) == 2:
+        try:
+            pushed = _read_files(rest[1])
+        except FileNotFoundError:
+            pushed = None
+        print("stale" if qa_is_stale(_read_files(rest[0]), pushed) else "fresh")
+        return 0
     else:
         print(__doc__, file=sys.stderr)
         return 2

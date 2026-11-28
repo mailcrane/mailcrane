@@ -14,7 +14,12 @@
 #
 # A pull request also runs on `labeled` and `unlabeled`, so qa-gate sees QA's
 # label. Such a run skips linux and windows when they already passed for
-# this exact commit (nothing in the code changed), and runs them otherwise.
+# this exact commit (nothing in the code changed), and runs them otherwise
+# (also while the push's own run is still building them).
+#
+# label and qa-gate run main's scripts/pr_checks.py (checked out at the base
+# commit), never the PR's own, so a PR can't decide its own labels or gate.
+# A PR that adds a pr_checks.py command can't use it here until it merges.
 #
 # What `changes` picks, from the files a pull request or merge group changes
 # (renames count as both paths):
@@ -46,8 +51,13 @@ permissions:
   contents: read
 
 concurrency:
-  # The event too, so a hand-started run doesn't cancel main's push run.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # The event too, so a hand-started run doesn't cancel main's push run. A
+  # label change gets its own group, so labelling a PR never cancels the
+  # builds of the push before it (#606); a later label change cancels an
+  # earlier one, which is fine: qa-gate reads the labels as they are now.
+  group: >-
+    ci-${{ github.event_name }}-${{ github.ref }}-${{
+    contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) && 'labels' || 'code' }}
   cancel-in-progress: true
 
 env:
@@ -169,17 +179,43 @@ jobs:
       contents: read
       pull-requests: write
     steps:
+      # main's rules, not the PR's (see the top of this file).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: scripts
+          persist-credentials: false
       - name: Label by path
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
         run: |
           set -eu
+          if [ ! -f scripts/pr_checks.py ]; then
+            # Only until #606 is on main.
+            echo "main has no scripts/pr_checks.py yet: nothing to label"
+            exit 0
+          fi
           gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          # A push that changes the PR's own app code makes QA's verdict stale:
+          # its labels go, and the PR waits for QA again. A merge of main keeps them.
+          if [ "$ACTION" = synchronize ]; then
+            pushed="$RUNNER_TEMP/pushed.txt"
+            gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename' > "$pushed" || rm -f "$pushed"
+            if [ "$(python3 scripts/pr_checks.py qa-stale "$RUNNER_TEMP/files.txt" "$pushed")" = stale ]; then
+              current="$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')"
+              for stale in qa-verified qa-light; do
+                if printf '%s\n' "$current" | grep -qx "$stale"; then
+                  echo "the push changed the app: removing $stale"
+                  gh pr edit "$PR" --repo "$REPO" --remove-label "$stale"
+                fi
+              done
+            fi
+          fi
           want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" | paste -sd, -)"
           echo "labels: ${want:-none}"
           [ -z "$want" ] && exit 0
@@ -201,9 +237,12 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      # main's rules, not the PR's (see the top of this file).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: scripts
+          persist-credentials: false
       - name: QA has checked it, if it needs QA
         env:
           GH_TOKEN: ${{ github.token }}
@@ -211,6 +250,11 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -eu
+          if [ ! -f scripts/pr_checks.py ]; then
+            # Only until #606 is on main.
+            echo "main has no scripts/pr_checks.py yet: no gate"
+            exit 0
+          fi
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           echo "labels: $labels"
           python3 scripts/pr_checks.py qa-gate "$labels"

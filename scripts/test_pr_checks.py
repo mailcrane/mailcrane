@@ -80,6 +80,19 @@ class MainTests(unittest.TestCase):
     def run_main(self, *argv):
         return pr_checks.main(list(argv))
 
+    def test_a_push_to_the_prs_app_code_makes_qa_stale(self):
+        pr = ["android/app/src/main/kotlin/a/Inbox.kt", "android/app/src/test/kotlin/a/InboxTest.kt"]
+        self.assertTrue(pr_checks.qa_is_stale(pr, ["android/app/src/main/kotlin/a/Inbox.kt"]))
+        # Only the PR's tests changed: QA's verdict on the app still holds.
+        self.assertFalse(pr_checks.qa_is_stale(pr, ["android/app/src/test/kotlin/a/InboxTest.kt"]))
+        # A merge of main brings main's files, not the PR's.
+        self.assertFalse(
+            pr_checks.qa_is_stale(pr, ["android/app/src/main/kotlin/a/Other.kt", "core/x.rs", ""])
+        )
+        # A push that couldn't be compared counts as stale.
+        self.assertTrue(pr_checks.qa_is_stale(pr, None))
+        self.assertFalse(pr_checks.qa_is_stale(["core/x.rs"], None))
+
     def test_the_commands(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
             f.write("core/crates/mailcrane-core/src/lib.rs\n")
