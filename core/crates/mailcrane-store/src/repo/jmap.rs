@@ -160,9 +160,14 @@ impl Store {
             .optional()?;
         let id = if let Some(id) = existing {
             let f: &Flags = &header.flags;
+            // Not over a queued action's local change: the server hasn't seen
+            // it yet, so its flags are stale (#652), as the IMAP path does
+            // (`apply_remote_changes`). The replay's own `Email/set` brings a
+            // later change with the final flags.
             tx.execute(
                 "UPDATE messages SET seen = ?2, flagged = ?3, answered = ?4, draft = ?5, \
-                 deleted = ?6, keywords_json = ?7 WHERE id = ?1",
+                 deleted = ?6, keywords_json = ?7 WHERE id = ?1 \
+                 AND id NOT IN (SELECT message_id FROM pending_op_messages)",
                 params![
                     id,
                     f.seen,

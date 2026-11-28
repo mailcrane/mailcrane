@@ -251,10 +251,20 @@ fn a_sync_does_not_undo_a_queued_flag_change() -> R {
         },
         keywords_json: "[]".into(),
     };
-    f.store
-        .apply_remote_changes(f.inbox, &[], &[stale(a.uid, false), stale(b.uid, true)])?;
+    let applied =
+        f.store
+            .apply_remote_changes(f.inbox, &[], &[stale(a.uid, false), stale(b.uid, true)])?;
     assert!(seen(&f.store, a)?, "queued change kept");
     assert!(seen(&f.store, b)?, "other messages still update");
+    // #632: the caller learns a's change was held back, so it keeps its
+    // modseq and asks again; b's was applied.
+    assert_eq!(applied.held_back, 1);
+    assert_eq!(applied.changed, 1);
+    // The server agreeing with the queued change holds nothing back.
+    let agreed = f
+        .store
+        .apply_remote_changes(f.inbox, &[], &[stale(a.uid, true)])?;
+    assert_eq!(agreed.held_back, 0);
     Ok(())
 }
 

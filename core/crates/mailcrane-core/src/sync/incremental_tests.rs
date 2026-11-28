@@ -775,3 +775,131 @@ async fn the_compare_reads_a_big_folders_flags_in_windows() {
     assert_eq!(fetches, 2, "4200 stored UIDs in windows of 4096");
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
+
+/// Each strategy, and a CONDSTORE server whose `SELECT` answers `NOMODSEQ`
+/// once (so the compare runs with a modseq stored): (quirk, NOMODSEQ once).
+const HELD_CASES: [(Option<Quirk>, bool); 4] = [
+    (None, false),
+    (Some(Quirk::NoQresync), false),
+    (Some(Quirk::NoCondstore), false),
+    (Some(Quirk::NoQresync), true),
+];
+
+const ACTION_NOW: i64 = 1_800_000_000;
+
+fn message_id(store: &Store, folder: FolderId, uid: u32) -> mailcrane_store::MessageId {
+    store
+        .list_messages(folder, 10_000, 0)
+        .expect("messages")
+        .into_iter()
+        .find(|m| m.details.uid == uid)
+        .map(|m| m.id)
+        .expect("stored")
+}
+
+/// #632: a flag changed on the server while a local action on that message
+/// is queued is held back (the local state wins), the modseq doesn't move
+/// past it however many syncs run, and once the action is undone (or sent),
+/// the next sync stores the server's flags, with every strategy.
+#[tokio::test]
+async fn a_held_back_flag_change_is_applied_once_the_queued_action_is_gone() {
+    for (quirk, nomodseq) in HELD_CASES {
+        for undo_it in [true, false] {
+            let imap = fake(5, quirk, &[]).await;
+            let mailbox = imap.mailbox();
+            let (store, account, folder) = setup();
+            let events = Events::default();
+            let mut session = connect(&imap).await;
+            synced(&store, &mut session, &events, account, folder).await;
+            let before = stored_modseq(&store, folder);
+
+            // Read here (queued, inside the Undo window), flagged elsewhere;
+            // another message flagged elsewhere too, with nothing queued.
+            let id = message_id(&store, folder, 2);
+            crate::actions::apply_action(
+                &store,
+                &[id],
+                crate::actions::Action::MarkRead,
+                ACTION_NOW,
+                &events,
+            )
+            .expect("applies");
+            mailbox.add_flag(INBOX, 2, "\\Flagged").await;
+            mailbox.add_flag(INBOX, 4, "\\Flagged").await;
+            if nomodseq {
+                mailbox.set_nomodseq(INBOX, true).await;
+            }
+            for round in 0..3 {
+                sync_changes(&store, &mut session, &events, account, folder).await;
+                if nomodseq && round == 0 {
+                    mailbox.set_nomodseq(INBOX, false).await;
+                }
+                let row = store_state(&store, folder);
+                let two = row.iter().find(|r| r.uid == 2).expect("uid 2");
+                assert!(
+                    two.flags.seen && !two.flags.flagged,
+                    "held, {quirk:?} {nomodseq}"
+                );
+                let four = row.iter().find(|r| r.uid == 4).expect("uid 4");
+                assert!(
+                    four.flags.flagged,
+                    "the free one applies, {quirk:?} {nomodseq}"
+                );
+                assert_eq!(
+                    stored_modseq(&store, folder),
+                    before,
+                    "the modseq stays below the held change, {quirk:?} {nomodseq} round {round}"
+                );
+            }
+
+            if undo_it {
+                assert!(crate::actions::undo(&store, id, &events).expect("undo"));
+            } else {
+                crate::actions::replay(&store, &mut session, &events, account, ACTION_NOW)
+                    .await
+                    .expect("replay");
+            }
+            sync_changes(&store, &mut session, &events, account, folder).await;
+            assert_eq!(
+                store_state(&store, folder),
+                server_state(&imap).await,
+                "{quirk:?} {nomodseq} undo={undo_it}"
+            );
+        }
+    }
+}
+
+/// #632, tricky input 1: the held message is also expunged on the server.
+/// The expunge applies, and a QRESYNC `VANISHED` for it again later is
+/// harmless.
+#[tokio::test]
+async fn a_held_back_message_expunged_elsewhere_is_removed() {
+    for (quirk, _) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let id = message_id(&store, folder, 3);
+        crate::actions::apply_action(
+            &store,
+            &[id],
+            crate::actions::Action::Flag,
+            ACTION_NOW,
+            &events,
+        )
+        .expect("applies");
+        mailbox.add_flag(INBOX, 3, "\\Seen").await;
+        mailbox.add_flag(INBOX, 1, "\\Seen").await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        mailbox.expunge(INBOX, 3).await;
+        for _ in 0..2 {
+            sync_changes(&store, &mut session, &events, account, folder).await;
+            assert!(
+                !store.list_uids(folder).expect("uids").contains(&3),
+                "{quirk:?}"
+            );
+        }
+    }
+}

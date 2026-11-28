@@ -275,6 +275,18 @@ pub struct RemoteFlags {
     pub keywords_json: String,
 }
 
+/// What [`Store::apply_remote_changes`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemoteApplied {
+    /// Rows deleted or whose flags were overwritten.
+    pub changed: usize,
+    /// Flag changes left out because the message has a queued action (its
+    /// local state wins until the action is done). The caller mustn't record
+    /// the server's state as fully applied: keep the old `HIGHESTMODSEQ`, so
+    /// the change is asked for again (#632).
+    pub held_back: usize,
+}
+
 /// Whether the raw body is cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyState {

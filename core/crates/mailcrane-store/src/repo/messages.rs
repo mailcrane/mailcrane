@@ -1,7 +1,7 @@
 use super::narrow;
 use crate::{
     BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewAttachment,
-    NewMessageHeader, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
+    NewMessageHeader, RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
 };
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -203,15 +203,17 @@ impl Store {
     /// stored are ignored, and so are the flags of messages with a queued
     /// action (the server hasn't seen it yet, so its flags are stale).
     /// Returns how many messages were deleted or had
-    /// their flags actually changed. On error nothing is changed.
+    /// their flags actually changed, and how many flag changes were held
+    /// back for a queued action (#632). On error nothing is changed.
     pub fn apply_remote_changes(
         &self,
         folder: FolderId,
         expunged: &[u32],
         flags: &[RemoteFlags],
-    ) -> Result<usize, StoreError> {
+    ) -> Result<RemoteApplied, StoreError> {
         let tx = self.write_tx()?;
         let mut changed = 0usize;
+        let mut held_back = 0usize;
         {
             let mut delete =
                 tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
@@ -222,7 +224,28 @@ impl Store {
                 "UPDATE messages SET seen = ?3, flagged = ?4, answered = ?5, draft = ?6,                  deleted = ?7, keywords_json = ?8                  WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4                  OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7                  OR keywords_json IS NOT ?8) \
                  AND id NOT IN (SELECT message_id FROM pending_op_messages)",
             )?;
+            // The same rows the update leaves alone because of a queued op,
+            // when the server's flags differ: a change held back (#632).
+            let mut held = tx.prepare(
+                "SELECT count(*) FROM messages \
+                 WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4 \
+                 OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7 \
+                 OR keywords_json IS NOT ?8) \
+                 AND id IN (SELECT message_id FROM pending_op_messages)",
+            )?;
             for f in flags {
+                let row = params![
+                    folder.0,
+                    f.uid,
+                    f.flags.seen,
+                    f.flags.flagged,
+                    f.flags.answered,
+                    f.flags.draft,
+                    f.flags.deleted,
+                    f.keywords_json
+                ];
+                let n: i64 = held.query_row(row, |r| r.get(0))?;
+                held_back = held_back.saturating_add(usize::try_from(n).unwrap_or(0));
                 changed = changed.saturating_add(update.execute(params![
                     folder.0,
                     f.uid,
@@ -236,7 +259,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(changed)
+        Ok(RemoteApplied { changed, held_back })
     }
 
     /// Returns the header, or `None` if it doesn't exist.

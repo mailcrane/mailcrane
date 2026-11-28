@@ -136,3 +136,50 @@ fn state_strings_are_kept_per_type() -> R {
     assert_eq!(store.jmap_state(a, "Mailbox")?, Some("m1".into()));
     Ok(())
 }
+
+/// #652: an `Email/changes` with the server's old flags doesn't revert a
+/// change that is still queued (inside the Undo window, or backing off), as
+/// the IMAP path doesn't. Once the op is done, the server's flags apply.
+#[test]
+fn an_upsert_keeps_a_queued_flag_change_until_its_op_is_done() -> R {
+    let store = Store::open_in_memory()?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    store.set_jmap_mailbox(inbox, "mb-inbox")?;
+    let id = store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    let uid = store
+        .get_message_header(id)?
+        .map(|h| h.details.uid)
+        .ok_or("row")?;
+    let seen = |store: &Store| -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(store
+            .get_message_header(id)?
+            .map(|h| h.details.flags.seen)
+            .ok_or("row")?)
+    };
+
+    // The user marks it read: shown at once, queued for the server.
+    let op = store
+        .queue_op(
+            a,
+            OpKind::MarkRead,
+            inbox,
+            None,
+            &[OpMessage {
+                message_id: id,
+                uid,
+            }],
+            100,
+        )?
+        .ok_or("queued")?;
+    assert!(seen(&store)?);
+    // The server's state from before the replay arrives: the row stays read.
+    store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    assert!(seen(&store)?, "the queued mark-read isn't reverted");
+
+    // Once the op is done, the server's flags count again.
+    store.complete_op(op, false)?;
+    store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    assert!(!seen(&store)?, "the server's flags apply after the op");
+    Ok(())
+}
