@@ -266,7 +266,7 @@ async fn run<S: Source>(
                 // Retrying a refused login every few minutes can get the
                 // account locked by the provider. Stop until the app starts
                 // live updates again (next foreground, or a fixed password).
-                if kind == SyncErrorKind::Auth {
+                if matches!(kind, SyncErrorKind::Auth | SyncErrorKind::SignInAgain) {
                     return;
                 }
             }

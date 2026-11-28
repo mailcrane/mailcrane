@@ -78,6 +78,29 @@ pub fn credential(
     )))
 }
 
+/// Whether the account must sign in again (#663): it signs in with OAuth and
+/// no refresh token is left, because none was kept or the provider refused
+/// it and it was deleted ([`TokenCache::access_token`]). A password account
+/// never does. Merely having no cached access token (offline at start, say)
+/// is not this.
+pub fn needs_sign_in(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+) -> Result<bool, CredentialError> {
+    if store
+        .oauth_provider(account)
+        .map_err(|_| CredentialError::Storage)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    Ok(secrets
+        .get(&SecretKey::oauth_refresh_token(account.0))
+        .map_err(|_| CredentialError::Storage)?
+        .is_none())
+}
+
 /// The OAuth provider the account signs in with, or `None` for a password.
 /// `ReauthRequired` for a provider Mailcrane no longer knows.
 pub fn oauth_provider_of(
