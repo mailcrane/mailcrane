@@ -309,8 +309,9 @@ fn remote_changes_delete_and_reflag_only_stored_messages() -> R {
         ..unchanged.clone()
     };
     // UID 1 and 98 are gone; 98 was never stored.
-    let changed = s.apply_remote_changes(f, &[1, 98], &[seen, unchanged, unknown])?;
-    assert_eq!(changed, 2);
+    let applied = s.apply_remote_changes(f, &[1, 98], &[seen, unchanged, unknown])?;
+    assert_eq!(applied.changed, 2);
+    assert_eq!(applied.held_back, 0);
     assert_eq!(s.list_uids(f)?, [2, 3]);
     let two = s
         .list_messages(f, 10, 0)?

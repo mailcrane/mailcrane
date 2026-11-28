@@ -441,8 +441,10 @@ impl<'a> JmapSyncer<'a> {
                                 }
                             }
                         }
+                        // A re-read, not a step of the Email state: a hold here changes nothing saved.
+                        let mut held = false;
                         for e in emails.iter().filter(|e| !later.contains(&&e.id)) {
-                            self.place(e, &mut changed)?;
+                            self.place(e, &mut changed, &mut held)?;
                         }
                         changed.insert(op.folder_id);
                         for folder in changed {
@@ -664,6 +666,10 @@ impl<'a> JmapSyncer<'a> {
     /// §5.2), applied to every folder that has been synced.
     async fn apply_changes(&mut self, mut since: String) -> Result<usize, SyncError> {
         let mut touched = 0usize;
+        // Once a server change is held back for a queued action, the Email state stays where it was
+        // before it, so the next sync asks for that change again (#659 review, as IMAP keeps its
+        // HIGHESTMODSEQ). Later pages are still applied; re-applying them then is harmless.
+        let mut held = false;
         for _ in 0..MAX_CHANGE_PAGES {
             let changes = match mailcrane_jmap::email_changes(
                 &self.session,
@@ -709,11 +715,18 @@ impl<'a> JmapSyncer<'a> {
                     }
                 }
                 for e in &emails {
-                    touched = touched.saturating_add(self.place(e, &mut changed)?);
+                    touched = touched.saturating_add(self.place(e, &mut changed, &mut held)?);
                 }
             }
-            self.store
-                .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
+            if held {
+                tracing::info!(
+                    account = self.account.0,
+                    "server changes held back for queued actions; Email state kept"
+                );
+            } else {
+                self.store
+                    .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
+            }
             for folder in changed {
                 self.listener
                     .on_event(CoreEvent::MessagesChanged { folder_id: folder });
@@ -749,7 +762,13 @@ impl<'a> JmapSyncer<'a> {
 
     /// Stores the email in each synced folder it's now in, and removes it
     /// from the folders it left.
-    fn place(&self, e: &JmapEmail, changed: &mut BTreeSet<FolderId>) -> Result<usize, SyncError> {
+    /// Sets `held` when a flag change was left out for a queued action.
+    fn place(
+        &self,
+        e: &JmapEmail,
+        changed: &mut BTreeSet<FolderId>,
+        held: &mut bool,
+    ) -> Result<usize, SyncError> {
         let mut n = 0usize;
         let mut wanted = Vec::new();
         for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
@@ -772,8 +791,12 @@ impl<'a> JmapSyncer<'a> {
             }
         }
         for folder in wanted {
-            self.store
-                .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
+            let upserted = self.store.upsert_jmap_email_checked(
+                &jmap_header_row(folder, e),
+                &e.id,
+                &e.blob_id,
+            )?;
+            *held |= upserted.held_back;
             changed.insert(folder);
             n = n.saturating_add(1);
         }

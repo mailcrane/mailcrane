@@ -1,7 +1,7 @@
-use super::narrow;
+use super::{narrow, HAS_QUEUED_OP};
 use crate::{
     BodyState, FetchedBody, Flags, FolderId, MessageHeader, MessageId, NewAttachment,
-    NewMessageHeader, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
+    NewMessageHeader, RemoteApplied, RemoteFlags, RowIdentity, Store, StoreError, ThreadId,
 };
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -203,26 +203,46 @@ impl Store {
     /// stored are ignored, and so are the flags of messages with a queued
     /// action (the server hasn't seen it yet, so its flags are stale).
     /// Returns how many messages were deleted or had
-    /// their flags actually changed. On error nothing is changed.
+    /// their flags actually changed, and how many flag changes were held
+    /// back for a queued action (#632). On error nothing is changed.
     pub fn apply_remote_changes(
         &self,
         folder: FolderId,
         expunged: &[u32],
         flags: &[RemoteFlags],
-    ) -> Result<usize, StoreError> {
+    ) -> Result<RemoteApplied, StoreError> {
         let tx = self.write_tx()?;
         let mut changed = 0usize;
+        let mut held_back = 0usize;
         {
             let mut delete =
                 tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             for uid in expunged {
                 changed = changed.saturating_add(delete.execute(params![folder.0, uid])?);
             }
-            let mut update = tx.prepare(
+            let mut update = tx.prepare(&format!(
                 "UPDATE messages SET seen = ?3, flagged = ?4, answered = ?5, draft = ?6,                  deleted = ?7, keywords_json = ?8                  WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4                  OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7                  OR keywords_json IS NOT ?8) \
-                 AND id NOT IN (SELECT message_id FROM pending_op_messages)",
+                 AND NOT {HAS_QUEUED_OP}"
+            ))?;
+            // A reported change to a row with a queued op is held back (#632),
+            // even when the server's flags equal the row's: an Undo puts the row
+            // back as it was before the op, away from the server's, and only a
+            // change asked for again brings the server's flags (#659 oracle).
+            let mut held = tx.prepare(&format!(
+                "SELECT count(*) FROM messages WHERE folder_id = ?1 AND uid = ?2 \
+                 AND {HAS_QUEUED_OP}"
+            ))?;
+            // A folder with nothing queued holds nothing back: skip the count (#659 review).
+            let folder_has_ops: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pending_ops WHERE folder_id = ?1)",
+                params![folder.0],
+                |r| r.get(0),
             )?;
             for f in flags {
+                if folder_has_ops {
+                    let n: i64 = held.query_row(params![folder.0, f.uid], |r| r.get(0))?;
+                    held_back = held_back.saturating_add(usize::try_from(n).unwrap_or(0));
+                }
                 changed = changed.saturating_add(update.execute(params![
                     folder.0,
                     f.uid,
@@ -236,7 +256,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(changed)
+        Ok(RemoteApplied { changed, held_back })
     }
 
     /// Returns the header, or `None` if it doesn't exist.
