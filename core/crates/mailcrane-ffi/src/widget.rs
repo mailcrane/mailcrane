@@ -146,9 +146,8 @@ mod tests {
             .expect("message");
     }
 
-    #[test]
-    fn counts_and_newest_messages_across_accounts_quickly() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    /// Two accounts, 2,002 messages, 2 unread: the database's path and account b.
+    fn seeded(dir: &tempfile::TempDir) -> (String, AccountId) {
         let path = dir.path().join("m.db").to_string_lossy().into_owned();
         let store = Store::open(&path).expect("store");
         let a = account(&store, "a@example.org");
@@ -160,10 +159,14 @@ mod tests {
         }
         message(&store, ib, 1, 5_000, false, None);
         message(&store, ia, 9_999, 4_000, false, Some("Bob"));
-        drop(store);
-        let started = std::time::Instant::now();
+        (path, b)
+    }
+
+    #[test]
+    fn counts_and_newest_messages_across_accounts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, b) = seeded(&dir);
         let snap = widget_snapshot(path.clone(), 5).expect("snapshot");
-        let took = started.elapsed();
         assert_eq!(snap.unread_count, 2);
         assert_eq!(snap.messages.len(), 5);
         assert_eq!(snap.messages[0].account_id, b.0);
@@ -178,6 +181,20 @@ mod tests {
             10,
             "capped"
         );
+    }
+
+    /// The widget's budget: `cargo test -p mailcrane-ffi --release widget -- --ignored`. Ignored by default,
+    /// like the other timing budgets: a loaded CI runner can miss 200 ms with no bug (#673).
+    #[test]
+    #[ignore = "timing test; run in release mode"]
+    fn a_snapshot_of_two_thousand_messages_under_200_ms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _) = seeded(&dir);
+        let _ = widget_snapshot(path.clone(), 5).expect("warm up");
+        let started = std::time::Instant::now();
+        let snap = widget_snapshot(path, 5).expect("snapshot");
+        let took = started.elapsed();
+        assert_eq!(snap.unread_count, 2);
         assert!(took.as_millis() < 200, "{took:?}");
     }
 }

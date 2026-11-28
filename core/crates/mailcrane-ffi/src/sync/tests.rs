@@ -186,8 +186,10 @@ fn sync_load_older_and_fetch_body_through_the_ffi() {
 
 /// How long a test waits for something that should take milliseconds,
 /// only a hang guard: a busy machine (a Gradle build, disk or memory
-/// pressure) can stall the fake server for seconds (#409). The checks of a
-/// latency ("within 2 seconds") keep their own short limit.
+/// pressure) can stall the fake server for seconds (#409). Latencies are
+/// checked by what happened, not by a short limit (#673): a change by push
+/// arrives on the one connection long before a poll (5 min) or an IDLE
+/// renewal (10 min) could bring it, and a stop sends DONE and LOGOUT.
 const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Waits up to `limit` for `done`.
@@ -285,13 +287,13 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
         imap.mailbox()
             .deliver("INBOX", b"Subject: Message 3\r\n\r\nBody 3\r\n".to_vec()),
     );
-    let took = wait_for(std::time::Duration::from_secs(2), || {
+    wait_for(HANG_GUARD, || {
         uids() == 3
             && collect.0.lock().expect("lock").iter().any(
                 |e| matches!(e, CoreEvent::MessagesChanged { folder_id } if *folder_id == inbox.0),
             )
     });
-    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    assert_eq!(imap.connections_accepted(), 1, "by push, not a reconnect");
 
     // One writer per account (issue #282): while an app sync holds the
     // account's lock, new mail seen by IDLE waits instead of writing
@@ -307,10 +309,10 @@ fn live_updates_start_once_deliver_and_stop_through_the_ffi() {
     drop(guard);
     wait_for(HANG_GUARD, || uids() == 4);
 
-    // Stop ends IDLE and logs out within 2 seconds.
+    // Stop ends IDLE and logs out (the commands below), not by waiting.
     let started = std::time::Instant::now();
     engine.stop_live_updates(account.0);
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(started.elapsed() < HANG_GUARD);
     let commands = runtime.block_on(imap.received_commands());
     assert!(
         commands.ends_with(&["DONE".to_string(), "LOGOUT".to_string()]),
