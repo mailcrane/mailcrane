@@ -1,12 +1,9 @@
 package app.mailcrane.ui.messagelist
 
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
-import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.ThreadSummary
 import java.time.ZonedDateTime
@@ -29,14 +26,14 @@ internal fun threadAsSummary(
         hasAttachments = thread.hasAttachments,
     )
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ThreadRow(
     thread: ThreadSummary,
     newest: MessageSummary?,
     now: ZonedDateTime,
     locale: Locale,
-    onLongClick: (() -> Unit)? = null,
+    /** Extra behaviour, such as the list's selection actions for TalkBack (#554). */
+    modifier: Modifier = Modifier,
     selecting: Boolean = false,
     selected: Boolean = false,
     onAvatarClick: (() -> Unit)? = null,
@@ -47,12 +44,9 @@ internal fun ThreadRow(
         now = now,
         locale = locale,
         modifier =
-            Modifier
-                .combinedClickable(
-                    onClick = onClick,
-                    onLongClick = onLongClick,
-                    onLongClickLabel = if (onLongClick != null) stringResource(R.string.message_select) else null,
-                ).testTag("thread-row"),
+            modifier
+                .clickable(onClick = onClick)
+                .testTag("thread-row"),
         selecting = selecting,
         selected = selected,
         onAvatarClick = onAvatarClick,

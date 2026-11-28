@@ -2,9 +2,8 @@ package app.mailcrane.ui.messagelist
 
 import android.content.res.Resources
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -59,6 +58,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -204,6 +204,10 @@ fun MessageListScreen(
             onClear = viewModel::clearSelection,
             onAction = viewModel::bulk,
             onMove = { viewModel.startMove(folders) },
+            onDragStart = viewModel::startDragSelect,
+            onDragTo = viewModel::dragSelectTo,
+            onDragEnd = viewModel::endDragSelect,
+            onSelectTo = viewModel::selectTo,
         )
     val noticeShown by rememberUpdatedState(onNoticeShown)
     LaunchedEffect(notice) {
@@ -434,9 +438,27 @@ private fun Messages(
         remember(state.messages, showThreads, today, now.zone, weekStart) {
             if (showThreads) emptyList() else withDateHeaders(state.messages, { it.date }, today, now.zone, weekStart)
         }
+    // Each row's key as the list draws it, for drag to select (#554).
+    val targetsByKey =
+        remember(state.messages, state.threads, showThreads) {
+            if (showThreads) {
+                state.threads.zip(rowTargets(true, state.messages, state.threads)).associate { (t, target) ->
+                    "t${t.threadId}" as Any to target
+                }
+            } else {
+                state.messages.associate { it.id as Any to RowTarget.Message(it.id) }
+            }
+        }
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier =
+            Modifier.fillMaxSize().dragToSelect(
+                listState = listState,
+                targetOf = { targetsByKey[it] },
+                onStart = selection.onDragStart,
+                onDragTo = selection.onDragTo,
+                onEnd = selection.onDragEnd,
+            ),
         contentPadding = PaddingValues(bottom = endPadding),
     ) {
         if (showThreads) {
@@ -560,7 +582,7 @@ private fun ThreadItem(
                         else -> onOpenThread(thread.threadId, thread.subject)
                     }
                 },
-                onLongClick = { selection.onToggleThread(thread.threadId) },
+                modifier = Modifier.selectionSemantics(RowTarget.Thread(thread.threadId), state.selecting, selection),
                 selecting = state.selecting,
                 selected = thread.threadId in state.selectedThreads,
                 onAvatarClick = { selection.onToggleThread(thread.threadId) },
@@ -570,8 +592,10 @@ private fun ThreadItem(
     RowDivider()
 }
 
-/** A message row's taps: open it, or while selecting toggle it; a long-press toggles it (M4-14). */
-@OptIn(ExperimentalFoundationApi::class)
+/**
+ * A message row's taps: open it, or while selecting toggle it (M4-14). A long-press, which selects it, and
+ * a drag after it belong to the list ([dragToSelect], #554).
+ */
 @Composable
 private fun Modifier.selectable(
     messageId: Long,
@@ -579,11 +603,42 @@ private fun Modifier.selectable(
     selection: SelectionHandlers,
     onOpenMessage: (Long) -> Unit,
 ): Modifier =
-    combinedClickable(
-        onClick = { if (state.selecting) selection.onToggleMessage(messageId) else onOpenMessage(messageId) },
-        onLongClick = { selection.onToggleMessage(messageId) },
-        onLongClickLabel = stringResource(R.string.message_select),
-    )
+    clickable { if (state.selecting) selection.onToggleMessage(messageId) else onOpenMessage(messageId) }
+        .selectionSemantics(RowTarget.Message(messageId), state.selecting, selection)
+
+/**
+ * What TalkBack offers a row for selection (#554), since the long-press and drag are the list's: "Select"
+ * as its long-press action before selection starts, then "Select to here", which selects every row from
+ * the one last tapped to this one.
+ */
+@Composable
+private fun Modifier.selectionSemantics(
+    target: RowTarget,
+    selecting: Boolean,
+    selection: SelectionHandlers,
+): Modifier {
+    val select = stringResource(R.string.message_select)
+    val selectToHere = stringResource(R.string.message_select_to_here)
+    return semantics {
+        if (selecting) {
+            customActions =
+                listOf(
+                    CustomAccessibilityAction(selectToHere) {
+                        selection.onSelectTo(target)
+                        true
+                    },
+                )
+        } else {
+            onLongClick(select) {
+                when (target) {
+                    is RowTarget.Message -> selection.onToggleMessage(target.id)
+                    is RowTarget.Thread -> selection.onToggleThread(target.id)
+                }
+                true
+            }
+        }
+    }
+}
 
 @Composable
 private fun RowDivider() {
