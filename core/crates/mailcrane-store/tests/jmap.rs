@@ -193,9 +193,10 @@ fn an_upsert_keeps_a_queued_flag_change_until_its_op_is_done() -> R {
     Ok(())
 }
 
-/// #659 review: a queued op is matched by row id, folder and UID, never by
-/// row id alone. A row deleted by a sync and its id reused by another email
-/// (no AUTOINCREMENT yet) doesn't inherit the stale op's hold.
+/// #659 review: a stale queued op (its row deleted by a sync) never holds
+/// back another email. Ops are matched by row id, folder and UID; since
+/// migration 0027 (#658) row ids aren't reused either, so this holds both
+/// ways.
 #[test]
 fn a_reused_row_id_does_not_inherit_a_stale_queued_op() -> R {
     let store = Store::open_in_memory()?;
@@ -223,7 +224,6 @@ fn a_reused_row_id_does_not_inherit_a_stale_queued_op() -> R {
     // The server removed e1; its row goes, the op stays queued.
     store.delete_message_rows(&[old])?;
     let new = store.upsert_jmap_email(&header(inbox, false), "e2", "b2")?;
-    assert_eq!(new, old, "the row id is reused (the case under test)");
     // e2 is read elsewhere: nothing of its own is queued, so it applies.
     let upserted = store.upsert_jmap_email_checked(&header(inbox, true), "e2", "b2")?;
     assert!(!upserted.held_back);
