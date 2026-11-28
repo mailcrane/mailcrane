@@ -15,7 +15,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
 4. **Fleet PRs** (`gh pr list --label fleet --json number,title,isDraft,labels,reviewDecision,statusCheckRollup,headRefName,files`):
    - `ci-ok` finished (pass or fail) on a head since your last wake-up → tell the owner. If every job shows cancelled, find the step that really failed before calling it a hiccup (docs/fleet.md, Pipeline rules; #474 rule 82);
    - ready, with no CI run on its head after 5 minutes → `gh workflow run ci.yml --ref <branch>` (#474 rule 76);
-   - a new head whose parents are the reviewed commit and main's tip, and whose tree equals `git merge-tree --write-tree <reviewed> <main>` → counts as reviewed; only a conflict resolved by hand goes back to review;
+   - a new head after a merge of main → `scripts/fleet/merge-check.ps1 -Pr <n> -ReviewedHead <sha>` (#717): UNEDITED counts as reviewed; EDITED names the hand-resolved files, and only those go back to review; REVERTS means the diff undoes work on main;
    - ready, not reviewed by `mailbot.review` yet → `dev_wake` review with the PR number;
    - ready, touches `android/`, no `qa-verified` label and no QA comment yet → `dev_wake` qa;
    - review or QA asked for changes → `dev_wake` the dev seat that owns it (its board task says which);
