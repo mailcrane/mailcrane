@@ -528,8 +528,8 @@ fn half_done_actions_are_listed_with_what_finds_them_again() -> R {
 fn dropping_messages_from_an_action_leaves_their_rows_alone() -> R {
     // #541: the finished messages of a half-done action come out of it
     // before the rest is dropped; their rows are left alone.
-    let f = fixture(Store::open_in_memory()?)?;
-    let (op, reused) = reused_after(&f, OpKind::Expunge, false)?;
+    let (dir, f) = reuse_fixture()?;
+    let (op, reused) = reused_after(&dir, &f, OpKind::Expunge, false)?;
     let other = f.messages[0];
     assert_eq!(
         f.store

@@ -27,6 +27,30 @@ The options not taken (#518):
 
 #492's page-scoped stores stay. They're still right for pages that should start fresh on every opening.
 
+## Extended: every id that leaves the database (2026-11-28, #631, #638, #651)
+The same holds for every other table whose ids leave the database. Migration 0027 rebuilds them all the same way, with `AUTOINCREMENT`, keeping every row and id:
+
+| Table | Who holds the id |
+|---|---|
+| `messages` | the open message, a selection, an undo snackbar, `fetch_body`, notifications |
+| `folders` | navigation, the start view's last folder (#373), per-folder settings and notifications |
+| `threads` | the open conversation |
+| `drafts` | the open compose screen |
+| `outbox` | the Undo send snackbar, the Outbox screen |
+| `rules` | the open rule editor |
+| `pending_ops` | a replay pass, while another thread queues |
+
+A refresh that removes a message moved away elsewhere and then stores new mail can no longer hand the new mail the moved message's id (#631).
+
+- **How it's built:** the migration is generated from `sqlite_master` at schema v26, so every column, constraint, index and trigger is copied exactly.
+- **Oracle test:** the indexes and triggers are byte for byte as before, each table differs only by `AUTOINCREMENT`, and the search index and sender counts are unchanged.
+- **Triggers:** the five triggers on `messages` (full-text search and correspondents) are created last, so copying the rows doesn't fire them.
+- **Counters:** each counter starts 1000 past the highest id left, as for accounts, and only for tables with rows.
+
+Tables whose ids stay inside the core (`attachments`, `snoozes`, `correspondents` and the mapping tables) are left as they are.
+
+The checks #503 added (folder and UID with every delayed write) stay. They still matter for ids reused before 0027, and their tests now simulate such a database.
+
 ## Consequences
 - An account's id is a stable identity for as long as the database exists. Anything keyed by it can't be confused with a later account.
 - Ids grow and leave gaps after removals; nothing relies on them being dense.
