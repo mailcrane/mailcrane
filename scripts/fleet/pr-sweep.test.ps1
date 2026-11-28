@@ -23,7 +23,7 @@ function New-Pr {
     param([int] $Number, [string] $Merge = 'CLEAN', [string] $Mergeable = 'MERGEABLE', [bool] $Draft = $false,
         [string[]] $Labels = @('fleet'), [string[]] $Files = @('core/src/lib.rs'), $Checks = $null,
         [object[]] $Timeline = @(), $Queue = $null, [object[]] $Comments = @(), [object[]] $Reviews = @(),
-        [string] $Updated = '2026-11-28T19:25:00Z', [string] $Pushed = '2026-11-28T19:00:00Z')
+        [string] $Updated = '2026-11-28T19:25:00Z', [string] $Pushed = '2026-11-28T19:00:00Z', [bool] $Cleared = $false)
     if ($null -eq $Checks) {
         $Checks = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
     }
@@ -33,6 +33,8 @@ function New-Pr {
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         files = @{ nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
         mergeQueueEntry = $Queue
+        clearedAtHead = $Cleared
+        # Present so the tests show they're ignored: text never clears anything (rule 96).
         reviews = @{ nodes = $Reviews }
         comments = @{ nodes = $Comments }
         timelineItems = @{ nodes = @(@{ __typename = 'PullRequestCommit'; commit = @{ committedDate = $Pushed; pushedDate = $Pushed } }) + $Timeline }
@@ -46,7 +48,7 @@ $prs = @(
     (New-Pr 619 -Timeline @(
         @{ __typename = 'AddedToMergeQueueEvent'; createdAt = '2026-11-28T17:28:45Z' },
         @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T17:29:00Z'; reason = 'merge_conflict' }
-    ) -Pushed '2026-11-28T17:00:00Z' -Comments @($cleared)),
+    ) -Pushed '2026-11-28T17:00:00Z' -Cleared $true),
     # 2. ci-ok red; every job reads cancelled after the fast fail (#679).
     (New-Pr 679 -Checks @(
         @{ name = 'android-test'; status = 'COMPLETED'; conclusion = 'CANCELLED' },
@@ -57,17 +59,17 @@ $prs = @(
     # 4. Pushed 20 minutes ago and no CI at all (rule 76).
     (New-Pr 543 -Checks @() -Pushed '2026-11-28T19:10:00Z'),
     # 5. Cleared in a review comment naming the head, green, no android/: ready to queue (#671).
-    (New-Pr 671 -Comments @($cleared)),
+    (New-Pr 671 -Cleared $true),
     # 6. Cleared, but it touches android/ and has no qa-verified: waiting on QA, not ready.
-    (New-Pr 648 -Files @('android/app/src/main/x.kt') -Comments @($cleared)),
+    (New-Pr 648 -Files @('android/app/src/main/x.kt') -Cleared $true),
     # 7. The same with qa-verified: ready.
-    (New-Pr 630 -Files @('android/app/src/main/x.kt') -Labels @('fleet', 'qa-verified') -Comments @($cleared)),
-    # 8. Cleared at an older head only: waiting on review.
-    (New-Pr 684 -Comments @(@{ body = '**mailbot.review:** #684 1234567: no findings. Cleared.'; createdAt = '2026-11-28T19:00:00Z' })),
-    # 9. An approving GitHub review on the head also clears it.
+    (New-Pr 630 -Files @('android/app/src/main/x.kt') -Labels @('fleet', 'qa-verified') -Cleared $true),
+    # 8. A clearing comment, even naming the head, isn't a clearance (rule 96): waiting on review.
+    (New-Pr 684 -Comments @($cleared)),
+    # 9. Nor is an approving GitHub review: only review's commit status counts.
     (New-Pr 690 -Reviews @(@{ state = 'APPROVED'; commit = @{ oid = $head }; submittedAt = '2026-11-28T19:00:00Z' })),
     # 10. In the queue: nothing to do.
-    (New-Pr 644 -Queue @{ state = 'QUEUED'; position = 1 } -Comments @($cleared)),
+    (New-Pr 644 -Queue @{ state = 'QUEUED'; position = 1 } -Cleared $true),
     # 11. A wip design draft, quiet for 3 hours: not idle-flagged.
     (New-Pr 674 -Draft $true -Labels @('fleet', 'wip') -Updated '2026-11-28T16:30:00Z'),
     # 12. Ready for review, nobody has looked for 2 hours: idle.
@@ -79,7 +81,7 @@ $prs = @(
     ) -Pushed '2026-11-28T18:00:00Z')
 )
 $data = @{ data = @{ repository = @{ pullRequests = @{ nodes = $prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
-$rows = Get-SweepRows $data $now
+$rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead }
 function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }
 
 Check ((Row 619).Flags -match 'QUEUE-EJECTED \(merge_conflict at 17:29 UTC\)') "#619's ejection is flagged with its reason and time (got '$((Row 619).Flags)')"
@@ -90,8 +92,8 @@ Check ((Row 543).Flags -match 'NO-CI') 'a head with no CI for 20 minutes is NO-C
 Check ((Row 671).Flags -match 'READY-TO-QUEUE' -and (Row 671).Waiting -eq 'lead') "a comment clearance at the head, green, makes #671 READY-TO-QUEUE (got '$((Row 671).Flags)')"
 Check ((Row 648).Waiting -eq 'QA' -and (Row 648).Flags -notmatch 'READY') 'cleared android/ work without qa-verified waits on QA'
 Check ((Row 630).Flags -match 'READY-TO-QUEUE') 'cleared android/ work with qa-verified is ready to queue'
-Check ((Row 684).Waiting -eq 'review') 'a clearance of an older head does not count'
-Check ((Row 690).Flags -match 'READY-TO-QUEUE') 'an approving review on the head clears it'
+Check ((Row 684).Waiting -eq 'review') 'a clearing comment is not a clearance (rule 96)'
+Check ((Row 690).Waiting -eq 'review' -and (Row 690).Flags -notmatch 'READY') 'an approving review is not a clearance either'
 Check ((Row 644).Waiting -eq 'queue' -and -not (Row 644).Flags) 'a queued PR has no flags'
 Check ((Row 674).Waiting -eq 'owner (wip)' -and -not (Row 674).Flags) 'a quiet wip draft is not flagged idle'
 Check ((Row 662).Flags -match 'IDLE' -and (Row 662).Waiting -eq 'review') 'two hours waiting on review is IDLE'

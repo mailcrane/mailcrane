@@ -9,7 +9,8 @@ Each row has:
 - ci-ok on the head, by the first failed step (rule 82), not by the run's conclusion, which the fast
   fail turns into "cancelled";
 - whether the head has any CI at all (rule 76);
-- review: cleared at the head, through a GitHub review or a mailbot.review comment naming the head SHA;
+- review: cleared at the head, by review's `mailbot-review/cleared` commit status on it (#700's
+  Get-ReviewClearance; only a writer can set one, rule 96);
 - QA (qa-verified, for a PR that touches android/), wip and hold labels;
 - who it's waiting on, and how many minutes since anything happened;
 - the merge queue: in it, or removed from it (with GitHub's reason) since the last push.
@@ -59,8 +60,6 @@ query($o: String!, $n: String!) {
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path } }
         mergeQueueEntry { state position }
-        reviews(last: 30) { nodes { state commit { oid } submittedAt } }
-        comments(last: 40) { nodes { body createdAt } }
         timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
           nodes {
             __typename
@@ -136,25 +135,10 @@ function Get-PushedAt($Pr) {
     return ($times | Sort-Object | Select-Object -Last 1).ToUniversalTime()
 }
 
-# Cleared at the head: an approving review on it, or a mailbot.review comment that names its SHA
-# (7 or more characters) and says it's cleared or has no findings.
-function Test-ClearedAtHead($Pr) {
-    $head = "$($Pr.headRefOid)"
-    foreach ($r in $Pr.reviews.nodes) {
-        if ($r.state -eq 'APPROVED' -and $r.commit.oid -eq $head) { return $true }
-    }
-    $short = $head.Substring(0, [Math]::Min(7, $head.Length))
-    foreach ($c in $Pr.comments.nodes) {
-        $body = "$($c.body)"
-        if ($body -notmatch '^\*\*mailbot\.review') { continue }
-        if ($body -notmatch [regex]::Escape($short)) { continue }
-        if ($body -match '(?i)\bcleared\b|no findings') { return $true }
-    }
-    return $false
-}
-
 # The rows and their flags, from the GraphQL answer. Pure, so the tests can call it.
-function Get-SweepRows($Data, [datetime] $At) {
+# $ClearedOf answers whether review cleared a PR's head: live, it's #700's Get-ReviewClearance (the
+# mailbot-review/cleared commit status, which only a writer can set; rule 96). Never comment text.
+function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
@@ -199,7 +183,7 @@ function Get-SweepRows($Data, [datetime] $At) {
             $ejected = $false
         }
 
-        $cleared = Test-ClearedAtHead $pr
+        $cleared = [bool](& $ClearedOf $pr)
         $android = [bool]($pr.files.nodes | Where-Object { $_.path -like 'android/*' })
         $qaDone = -not $android -or ($labels -contains 'qa-verified')
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
@@ -282,6 +266,8 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
     return , $rows
 }
 
+. (Join-Path $PSScriptRoot 'review-clearance.ps1')
+
 if ($env:PR_SWEEP_LIB) { return }
 
 if ($Json) {
@@ -299,7 +285,14 @@ if ($Json) {
     if (-not $raw) { Write-Output "pr-sweep: can't read $Repo's pull requests."; exit 2 }
     $data = $raw | ConvertFrom-Json
 }
-$rows = Get-SweepRows $data $Now.ToUniversalTime()
+$clearedOf = if ($Json) {
+    { param($pr) [bool]$pr.clearedAtHead }
+} else {
+    # The fleet's account, which sets review's status: MERGE_FLEET_ACCOUNT, or who gh is signed in as.
+    $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
+    { param($pr) [bool](Get-ReviewClearance $Repo $pr.headRefOid $account) }.GetNewClosure()
+}
+$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf
 $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
