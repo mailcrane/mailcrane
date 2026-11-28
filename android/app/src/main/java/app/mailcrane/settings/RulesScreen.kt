@@ -2,6 +2,7 @@ package app.mailcrane.settings
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,6 +33,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -577,17 +580,25 @@ internal fun RulesList(
                             TextButton(onClick = { onMove(rule.id, 1) }, enabled = index < state.rules.lastIndex) {
                                 Text("↓")
                             }
-                            Switch(
-                                checked = rule.rule.enabled,
-                                onCheckedChange = { onEnabled(rule.id, it) },
-                                // A rule with nothing left to do stays off until it's edited (#323).
-                                enabled = rule.rule.enabled || rule.rule.actions.isNotEmpty(),
-                                // Named after its rule, so TalkBack says which rule it turns on or off (#506).
+                            // A rule with nothing left to do stays off until it's edited (#323).
+                            val canSwitch = rule.rule.enabled || rule.rule.actions.isNotEmpty()
+                            // One toggleable element named after its rule, so TalkBack says which rule it turns
+                            // on or off (#506); the Switch only draws it. The name sits on the focusable node.
+                            Box(
+                                contentAlignment = Alignment.Center,
                                 modifier =
                                     Modifier
-                                        .semantics { contentDescription = rule.rule.name }
+                                        .minimumInteractiveComponentSize()
+                                        .toggleable(
+                                            value = rule.rule.enabled,
+                                            enabled = canSwitch,
+                                            role = Role.Switch,
+                                            onValueChange = { onEnabled(rule.id, it) },
+                                        ).semantics { contentDescription = rule.rule.name }
                                         .testTag("rule-switch-${rule.id}"),
-                            )
+                            ) {
+                                Switch(checked = rule.rule.enabled, onCheckedChange = null, enabled = canSwitch)
+                            }
                         }
                     },
                     modifier = Modifier.clickable { onOpen(rule) }.testTag("rule-${rule.id}"),

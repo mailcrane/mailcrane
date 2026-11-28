@@ -6,6 +6,8 @@ import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -91,8 +93,10 @@ class RulesListTest {
                 )
             }
         }
-        compose.onNodeWithTag("rule-switch-1", useUnmergedTree = true).assertContentDescriptionEquals("Rule 1")
-        compose.onNodeWithTag("rule-switch-2", useUnmergedTree = true).assertContentDescriptionEquals("Rule 2")
+        // On the merged tree, as TalkBack sees it: the toggleable node itself carries the name (#591 QA).
+        compose.onNode(isToggleable() and hasContentDescription("Rule 1")).assertExists()
+        compose.onNode(isToggleable() and hasContentDescription("Rule 2")).assertExists()
+        compose.onNodeWithTag("rule-switch-1").assertContentDescriptionEquals("Rule 1")
     }
 
     private val inbox =
