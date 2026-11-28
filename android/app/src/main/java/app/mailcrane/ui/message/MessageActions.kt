@@ -46,33 +46,39 @@ data class MessageActions(
 
 /**
  * The toolbar actions for an open message: archive, delete, mark unread, flag, and "Move to…" in
- * the overflow menu. [moveTargets] are the folders the message can move to.
+ * the overflow menu. [moveTargets] are the folders the message can move to. While the message is
+ * [waking] from snooze, Snooze is disabled until it lands (#431). While this copy is [locked] by
+ * the wake (the core's `copy_locked`), Archive, Delete and Move are too (#504): the core would
+ * refuse them. Other copies of a waking message, such as Gmail's All Mail, can still move.
  */
 @Composable
 fun RowScope.MessageToolbarActions(
     flagged: Boolean,
     moveTargets: List<FolderSummary>,
     actions: MessageActions,
-    snoozeEnabled: Boolean = true,
+    waking: Boolean = false,
+    locked: Boolean = false,
 ) {
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     var picking by rememberSaveable { mutableStateOf(false) }
-    IconButton(onClick = actions.onArchive) {
+    IconButton(onClick = actions.onArchive, enabled = !locked) {
         Icon(painterResource(R.drawable.ic_mc_archive), contentDescription = stringResource(R.string.message_archive))
     }
-    IconButton(onClick = actions.onDelete) {
+    IconButton(onClick = actions.onDelete, enabled = !locked) {
         Icon(painterResource(R.drawable.ic_mc_trash), contentDescription = stringResource(R.string.message_delete))
     }
     val markRead = actions.onMarkRead
     IconButton(onClick = markRead ?: actions.onMarkUnread) {
         Icon(
-            painter = painterResource(R.drawable.ic_mc_mail),
+            // An open envelope for Mark as read, the closed one for Mark as unread, so the button visibly
+            // changes when a delayed mark-read lands (#511).
+            painter = painterResource(if (markRead != null) R.drawable.ic_mc_mail_open else R.drawable.ic_mc_mail),
             contentDescription =
                 stringResource(if (markRead != null) R.string.message_mark_read else R.string.message_mark_unread),
         )
     }
     actions.onSnooze?.let { snooze ->
-        IconButton(onClick = snooze, enabled = snoozeEnabled) {
+        IconButton(onClick = snooze, enabled = !waking) {
             Icon(painterResource(R.drawable.ic_mc_snooze), contentDescription = stringResource(R.string.message_snooze))
         }
     }
@@ -92,6 +98,7 @@ fun RowScope.MessageToolbarActions(
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.message_move)) },
                 leadingIcon = { Icon(painterResource(R.drawable.ic_mc_folder), contentDescription = null) },
+                enabled = !locked,
                 onClick = {
                     menuOpen = false
                     picking = true

@@ -113,7 +113,30 @@ function Get-WorktreeSettings([string] $Path) {
         }
         if (@($hooks.Value.PSObject.Properties).Count -eq 0) { $settings.PSObject.Properties.Remove('hooks') }
     }
+    Add-HeavyGuard $settings
     return ($settings | ConvertTo-Json -Depth 32)
+}
+
+# The heavy-job guard (#602) as a PreToolUse hook, in the seats' local settings only, so the fleet's rule
+# never binds other contributors. It runs the main checkout's copy of the script, which exists whatever
+# branch a seat has checked out.
+function Add-HeavyGuard($Settings) {
+    $guard = (Join-Path $root 'scripts\fleet\heavy-guard.ps1') -replace '\\', '/'
+    $hook = [pscustomobject]@{
+        type    = 'command'
+        command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$guard`""
+    }
+    $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
+    if (-not $Settings.PSObject.Properties['hooks']) {
+        $Settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{})
+    }
+    $hooks = $Settings.hooks
+    $existing = if ($hooks.PSObject.Properties['PreToolUse']) { @($hooks.PreToolUse) } else { @() }
+    # Never twice, if the main checkout's own settings already have it.
+    $others = @($existing | Where-Object { -not ((@($_.hooks) | ForEach-Object { $_.command }) -join ' ' -match 'heavy-guard\.ps1') })
+    $value = @($others) + @($group)
+    if ($hooks.PSObject.Properties['PreToolUse']) { $hooks.PreToolUse = $value }
+    else { $hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue $value }
 }
 $worktreeSettings = Get-WorktreeSettings (Join-Path $root '.claude\settings.local.json')
 
@@ -135,7 +158,36 @@ if ($useSccache) {
     Write-Host 'sccache is not installed, so each seat builds its own dependencies. To share them: cargo install sccache --locked'
 }
 
+# The prepush check as a git pre-push hook (#596). Worktrees share the main
+# checkout's hooks, so one hook covers every seat; it runs the pushing
+# worktree's own scripts/fleet/prepush.sh. A hook that isn't ours is never
+# overwritten.
+$hookMarker = '# mailcrane-fleet-prepush (#596)'
+$hookText = @"
+#!/bin/sh
+${hookMarker}: installed by scripts/fleet/start-fleet.ps1.
+# Runs the fleet's formatting check (ktlint on changed Kotlin, cargo fmt) before every push.
+root=`$(git rev-parse --show-toplevel)
+script="`$root/scripts/fleet/prepush.sh"
+# A branch from before the script existed has nothing to run.
+[ -f "`$script" ] || exit 0
+exec sh "`$script"
+"@
+$hookPath = Join-Path (& git -C $root rev-parse --path-format=absolute --git-common-dir) 'hooks\pre-push'
+$hookState = if (-not (Test-Path $hookPath)) {
+    'install'
+} elseif ((Get-Content -Raw $hookPath) -like "*$hookMarker*") {
+    'ours'
+} else {
+    'foreign'
+}
+
 if ($DryRun) {
+    switch ($hookState) {
+        'install' { Write-Host "  would install the prepush check as the git pre-push hook ($hookPath)" }
+        'ours' { Write-Host '  the prepush check is already the git pre-push hook' }
+        'foreign' { Write-Host "  would leave $hookPath alone: it's another hook, so the prepush check isn't installed" }
+    }
     foreach ($seat in $Seats) {
         $dir = if ($seat -eq 'lead') { $root } else { Join-Path $root ".worktrees\$seat" }
         $state = if ($seat -eq 'lead' -or (Test-Path $dir)) { 'exists' } else { 'would be created' }
@@ -144,6 +196,20 @@ if ($DryRun) {
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
     }
     exit 0
+}
+
+# --- The prepush hook --------------------------------------------------------
+
+switch ($hookState) {
+    'foreign' {
+        Write-Host "Left $hookPath alone: it's another pre-push hook. Seats run scripts/fleet/prepush.ps1 by hand."
+    }
+    default {
+        # LF endings, so Git for Windows' sh runs it.
+        New-Item -ItemType Directory -Force (Split-Path $hookPath -Parent) | Out-Null
+        [IO.File]::WriteAllText($hookPath, ($hookText -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+        if ($hookState -eq 'install') { Write-Host "Installed the prepush check as the git pre-push hook." }
+    }
 }
 
 # --- Worktrees ---------------------------------------------------------------

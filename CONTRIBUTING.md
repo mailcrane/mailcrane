@@ -48,14 +48,38 @@ Open a **feature request** first and wait for a maintainer to label it `accepted
 
 Every pull request, merge queue group and push to `main` runs [`ci.yml`](.github/workflows/ci.yml). Each job only installs tools and runs `cargo xtask ci`.
 
-A pull request runs only the jobs its files need (the `changes` job decides, #530): a docs-only change (`docs/`, `website/`, top-level `*.md`) skips `linux` and `windows`, and an `android/`-only change skips `windows`. Every other change and every push to `main` run both. `ci-ok` passes when every needed job passed.
+A pull request runs only the jobs its files need (the `changes` job decides, #530): a docs-only change (`docs/`, `website/`, top-level `*.md`) skips every job, and an `android/`-only change skips `windows`. Every other change and every push to `main` run them all. The Linux jobs are `cargo xtask ci --strict` split with `--only` so they run side by side (#604); a job that fails cancels the rest, so `ci-ok` fails within minutes. `ci-ok` passes when every needed job passed.
 
 | Job | Runs on | Checks |
 |---|---|---|
-| `linux` | Ubuntu | Every step (`--strict`; skipped for docs-only changes): fmt, clippy, tests, `cargo deny` and the open-source licences check (cargo-about; after changing Rust dependencies run `cargo xtask licences` and commit the result), the design check and the release-notes script tests, and the Android lint, unit tests, debug and release builds (the core cross-compiled for arm64-v8a and x86_64), with a check that each APK packages its own core. The debug APK is uploaded as the `android-debug-apk` artifact for 7 days, so you can install it with `adb install` without building. |
+| `lint` | Ubuntu | The design check and the release-notes script tests, fmt, clippy and xtask's lints (release guard, string placeholders), `cargo deny` and the open-source licences check (cargo-about; after changing Rust dependencies run `cargo xtask licences` and commit the result). |
+| `test` | Ubuntu | The core's tests. |
+| `android-lint` | Ubuntu | ktlint, then Android lint. |
+| `android-test` | Ubuntu | The app's unit tests. |
+| `android-apk` | Ubuntu | The debug and release builds (the core cross-compiled for arm64-v8a and x86_64), the free-dependencies check, and a check that each APK packages its own core. The debug APK is uploaded as the `android-debug-apk` artifact for 7 days, so you can install it with `adb install` without building. |
 | `windows` | Windows | fmt, clippy and tests of the core (`--strict --only fmt,lint,test`), so it stays portable. |
 | `changes` | Ubuntu | Which jobs the change needs, from its files. |
 | `ci-ok` | Ubuntu | Passes only if every job the change needs passed. Look here first. |
+
+The roadmap sync PRs (`bot/roadmap-sync`, from [`roadmap-sync.yml`](.github/workflows/roadmap-sync.yml)) are opened with a small GitHub App's token, so CI runs on them like on any other PR. Without the app's `ROADMAP_APP_ID` variable and `ROADMAP_APP_PRIVATE_KEY` secret, they fall back to the built-in token, and a maintainer approves their CI run by hand (#599).
+
+## Dependency updates
+
+[Renovate](https://docs.renovatebot.com/) proposes dependency updates ([`renovate.json`](renovate.json), #609), every Monday before 06:00 UTC, with at most 3 of its PRs open at a time. They're labelled `fleet` and `dependencies`. Updates come grouped, one PR per group:
+
+| Group | What |
+|---|---|
+| Android and Gradle (minor and patch) | Gradle plugins, libraries and the wrapper, except the two groups below |
+| AndroidX | every `androidx.*` library, whatever the update |
+| Kotlin | Kotlin, its Compose compiler plugin and KSP, which must match |
+| Rust crates (minor and patch) | `core/Cargo.toml` and its lock file |
+| GitHub Actions | new commit digests (and version comments) for the pinned actions |
+
+A major update outside these groups gets a PR of its own. The open and waiting updates are listed on Renovate's Dependency Dashboard issue. `renovate.json` is checked on every change by `.github/workflows/renovate-config.yml`.
+
+Dependabot no longer opens version-update PRs, but its **security alerts and security updates** stay on (repository Settings → Code security).
+
+**Setup, once, by a maintainer:** install the [Renovate GitHub App](https://github.com/apps/renovate) on the `mailcrane` organisation, for the `mailcrane/mailcrane` repository only. Renovate reads `renovate.json` from then on.
 
 ## Review
 

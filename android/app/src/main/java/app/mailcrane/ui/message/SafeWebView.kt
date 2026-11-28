@@ -117,7 +117,10 @@ fun lockDown(
         // Not blockNetworkImage: it also stops `mailcrane-cid:` images. Remote images are already
         // stopped by blockNetworkLoads, the request filter and the page's CSP.
         blockNetworkImage = false
-        safeBrowsingEnabled = true
+        // Off (#617, and in the manifest): Safe Browsing's lookups send URL hash prefixes to Google, a
+        // connection ADR 0006 doesn't allow. Scripts, file and content access and cookies are already off,
+        // requests are filtered, and links open only in the user's own browser, which has its own checks.
+        safeBrowsingEnabled = false
         cacheMode = WebSettings.LOAD_NO_CACHE
         setSupportZoom(false)
         builtInZoomControls = false

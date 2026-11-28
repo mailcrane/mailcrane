@@ -14,6 +14,17 @@
   Fast, private, and built in the open by people and AI agents working together.
 </p>
 
+<!-- Static shields.io badges (GitHub proxies README images, so viewers aren't tracked); the CI badge is GitHub's own.
+     Platform and Rust follow android/app/build.gradle.kts (minSdk) and rust-toolchain.toml (channel); update them together.
+     The status badge is the one line to edit when the project moves on. -->
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MPL--2.0-blue" alt="Licence: MPL-2.0"></a>
+  <a href="android/app/build.gradle.kts"><img src="https://img.shields.io/badge/platform-Android%208.0%2B%20(API%2026)-3DDC84" alt="Platform: Android 8.0+ (API 26)"></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.0-orange" alt="Rust 1.100.0"></a>
+  <a href="https://github.com/mailcrane/mailcrane/actions/workflows/ci.yml"><img src="https://github.com/mailcrane/mailcrane/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <img src="https://img.shields.io/badge/status-pre--alpha-yellow" alt="Status: pre-alpha">
+</p>
+
 <p align="center">
   <a href="https://mailcrane.app">Website</a> ·
   <a href="https://mailcrane.app/download/">Download a test build</a> ·
