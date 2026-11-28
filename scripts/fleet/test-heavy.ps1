@@ -230,14 +230,24 @@ Check ($releaseCode -eq 0 -and $out -match 'its process is gone' -and -not (Test
 
 # 11. Killing the run process itself stops the build it started (review of #686): on Windows a child
 #     outlives its parent, and the next run must not start beside it.
+#     The watchdog learns the run's children on each poll, so the guarantee is for a build that has been
+#     running for at least one poll (a real build runs for minutes). On a slow CI runner one poll's
+#     process query can take a few seconds, so wait until the build exists, then several polls.
 $holder = Start-Holder
 $runPid = [int]((Get-Content -Raw $env:MAILCRANE_HEAVY_LOCK_FILE | ConvertFrom-Json).pid)
-Start-Sleep -Seconds 2
-$build = Get-CimInstance Win32_Process -Filter "ParentProcessId = $runPid" | Where-Object { $_.CommandLine -match 'Start-Sleep' } | Select-Object -First 1
+$build = $null
+$until = (Get-Date).AddSeconds(20)
+while (-not $build -and (Get-Date) -lt $until) {
+    $build = Get-CimInstance Win32_Process -Filter "ParentProcessId = $runPid" | Where-Object { $_.CommandLine -match 'Start-Sleep' } | Select-Object -First 1
+    if (-not $build) { Start-Sleep -Milliseconds 300 }
+}
+Start-Sleep -Seconds 6
 Stop-Process -Id $runPid -Force
-$until = (Get-Date).AddSeconds(15)
+$until = (Get-Date).AddSeconds(20)
 while ($build -and (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
-Check ($build -and -not (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue)) 'killing the run stops the build it started'
+$why = if (-not $build) { 'the build never showed up as a child of the run' } else { "build pid $($build.ProcessId)" }
+Check ($build -and -not (Get-Process -Id $build.ProcessId -ErrorAction SilentlyContinue)) "killing the run stops the build it started ($why)"
+if ($build) { Stop-Process -Id $build.ProcessId -Force -ErrorAction SilentlyContinue }
 Check (Test-MutexFree) "a killed run's mutex is free at once"
 
 # 12. Run from inside a long-lived shell (as the PowerShell tool does), the work still runs in a child

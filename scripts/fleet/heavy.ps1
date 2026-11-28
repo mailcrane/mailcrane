@@ -15,8 +15,9 @@ Waiting never holds the mutex (#649):
 - Before a Gradle command it waits until at least 4 GB of memory is free (MAILCRANE_HEAVY_MIN_FREE_MB
   changes the limit), saying every 30 s what uses the most, and only then takes the mutex. Once it holds
   the mutex it checks memory again; if another job took it meanwhile, it lets go and waits again.
-- It waits at most 20 minutes in all (MAILCRANE_HEAVY_MAX_WAIT_SECONDS), for memory or for the mutex,
-  then exits 3 with "busy, try later". It never waits forever.
+- It waits at most 9 minutes in all (MAILCRANE_HEAVY_MAX_WAIT_SECONDS), for memory or for the mutex,
+  then exits 3 with "busy, try later". It never waits forever, and it ends before a seat's harness would
+  move it to the background at 10 minutes, where it invites TaskStop.
 
 The holder writes who it is to %LOCALAPPDATA%\mailcrane\heavy.lock, machine-wide like the mutex (pid,
 its parent, seat, command, since when). A run that waits names the holder, and says so plainly when the
@@ -88,13 +89,17 @@ function Get-StartTicks([int] $Id) {
     try { return [long]$p.StartTime.ToUniversalTime().Ticks } catch { return [long]0 }
 }
 
+# Two start times of the same process: WMI gives microseconds, Process.StartTime 100 ns ticks, so they
+# differ by a few ticks. Within 1 ms counts as the same; a reused id starts much later.
+function Test-SameStart([long] $A, [long] $B) { return ([Math]::Abs($A - $B) -lt 10000) }
+
 # Whether the process with this id is the one that was recorded (ids get reused). With an unknown start
 # time (0) it can only be "maybe": callers that would kill it pass -Sure, and then get $false.
 function Test-Alive([int] $Id, [long] $StartTicks, [switch] $Sure) {
     if ($Id -le 0) { return $false }
     if (-not (Get-Process -Id $Id -ErrorAction SilentlyContinue)) { return $false }
     if ($StartTicks -le 0) { return (-not $Sure) }
-    return ((Get-StartTicks $Id) -eq $StartTicks)
+    return (Test-SameStart (Get-StartTicks $Id) $StartTicks)
 }
 
 function Read-Holder {
@@ -173,12 +178,14 @@ if ($Command[0] -eq '-Watch') {
             exit 0
         }
         # Remembered while the run is alive: once it's gone, its children can't be found by parent.
-        $children = Get-Children $runPid
+        # This watchdog is one of them, and the first: stopping its own tree would end it before it
+        # reached the build.
+        $children = @(Get-Children $runPid | Where-Object { $_.Id -ne $PID })
         Start-Sleep -Milliseconds ([int]($poll * 1000))
     }
     # The run itself was killed: stop what it had started, which Windows leaves running.
     foreach ($c in $children) {
-        if ((Get-StartTicks $c.Id) -eq $c.Start) { Stop-Tree $c.Id | Out-Null }
+        if (Test-SameStart (Get-StartTicks $c.Id) $c.Start) { Stop-Tree $c.Id | Out-Null }
     }
     Remove-LockIfOurs $runPid $runStart
     exit 0
@@ -262,7 +269,9 @@ $isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
 $minFree = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { 4096 }
 $memoryPoll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 30 }
 $mutexPoll = if ($env:MAILCRANE_HEAVY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_POLL_SECONDS } else { 15 }
-$maxWait = if ($env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS) { [double]$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS } else { 1200 }
+# 540 s: under the 600 s after which a seat's harness moves a command to the background, where it
+# invites TaskStop (how today's orphan started).
+$maxWait = if ($env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS) { [double]$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS } else { 540 }
 $deadline = [DateTime]::UtcNow.AddSeconds($maxWait)
 
 # Free memory in MB. Tests point MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
