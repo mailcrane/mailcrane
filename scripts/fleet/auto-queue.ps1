@@ -16,12 +16,9 @@ The lead's merge step, run automatically by .github/workflows/auto-queue.yml. Fo
 4. the merge queue hasn't removed it since that clearance. If it has (a failed merge-group run, a
    conflict), the PR isn't queued again: the label is removed and a note asks for a fix and a new
    clearance, so a broken PR can't loop through the queue;
-5. every "Depends on #N" in its body (all the numbers in "Depends on #12, #13 and #14") is closed (an
-   issue) or merged (a PR) (#647);
-
 and then hands over to merge.ps1 -Pr <n> -ReviewedHead <head>, which checks everything else (open, base
-main or website, author, the clearance again, not a draft, CI green on the head, no conflict, no open
-threads, the android/ QA gate, website PRs only touching the site) and queues it, or squash-merges a
+main or website, author, the clearance again, every "Depends on #N" done (#647), not a draft, CI green
+on the head, no conflict, no open threads, the android/ QA gate, website PRs only touching the site) and queues it, or squash-merges a
 website PR, with --match-head-commit. merge.ps1 stays the one place those guards live; the lead still
 runs it by hand.
 
@@ -54,34 +51,12 @@ function Invoke-Gh([string[]] $Arguments) {
 }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 
-# The "Depends on" numbers in a PR body that aren't closed or merged yet.
-function Get-OpenDependencies($Pr) {
-    $numbers = @()
-    foreach ($m in [regex]::Matches("$($Pr.body)", '(?im)\bdepends\s+on\s+((?:[\w.-]+/[\w.-]+)?#\d+(?:\s*(?:,|and|&)\s*(?:[\w.-]+/[\w.-]+)?#\d+)*)')) {
-        foreach ($ref in [regex]::Matches($m.Groups[1].Value, '(?:([\w.-]+/[\w.-]+))?#(\d+)')) {
-            $where = if ($ref.Groups[1].Success) { $ref.Groups[1].Value } else { $Repo }
-            $numbers += , @($where, $ref.Groups[2].Value)
-        }
-    }
-    $open = @()
-    foreach ($dep in $numbers) {
-        $label = if ($dep[0] -eq $Repo) { "#$($dep[1])" } else { "$($dep[0])#$($dep[1])" }
-        $raw = Invoke-Gh @('api', "repos/$($dep[0])/issues/$($dep[1])")
-        if (-not $raw) { $open += "$label (unreadable)"; continue }
-        $item = $raw | ConvertFrom-Json
-        $done = $item.state -eq 'closed'
-        if ($item.pull_request) { $done = [bool]$item.pull_request.merged_at }
-        if (-not $done) { $open += $label }
-    }
-    return , $open
-}
-
 $query = @'
 query($o: String!, $n: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, labels: ["review-cleared"], first: 50) {
       nodes {
-        number baseRefName headRefOid body
+        number baseRefName headRefOid
         labels(first: 30) { nodes { name } }
         mergeQueueEntry { state }
         autoMergeRequest { enabledAt }
@@ -134,9 +109,6 @@ foreach ($pr in ($prs | Sort-Object number)) {
         }
         continue
     }
-
-    $deps = Get-OpenDependencies $pr
-    if ($deps.Count -gt 0) { Write-Output "auto-queue: #$n skipped: depends on $($deps -join ', '), not closed yet."; continue }
 
     $hostExe = (Get-Process -Id $PID).Path
     # One array, so -DryRun goes through as one argument (splatting a lone string doesn't).
