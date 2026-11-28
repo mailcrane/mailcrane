@@ -54,7 +54,8 @@ internal fun rowTargets(
     }
 }
 
-internal fun rowTargets(state: MessageListState): List<RowTarget> = rowTargets(state.grouped, state.messages, state.threads)
+internal fun rowTargets(state: MessageListState): List<RowTarget> =
+    rowTargets(state.grouped, state.messages, state.threads)
 
 /** The rows from [anchor] to [to] in [order], both included, either way round; empty if either isn't there. */
 internal fun rowsBetween(
@@ -186,7 +187,14 @@ internal fun Modifier.dragToSelect(
                 if (!dragging) return@detectDragGesturesAfterLongPress
                 change.consume()
                 fingerY = change.position.y
-                speed = edgeScrollSpeed(fingerY, listState.layoutInfo.viewportSize.height.toFloat(), edge, maxSpeed)
+                speed =
+                    edgeScrollSpeed(
+                        fingerY,
+                        listState.layoutInfo.viewportSize.height
+                            .toFloat(),
+                        edge,
+                        maxSpeed,
+                    )
                 targetAt(fingerY)?.let { currentOnDragTo(it) }
             },
         )

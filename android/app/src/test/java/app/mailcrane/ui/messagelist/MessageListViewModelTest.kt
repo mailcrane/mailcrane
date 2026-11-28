@@ -551,6 +551,41 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun dragToSelectExtendsShrinksAndDeselects() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        // Long-press row 2, drag to row 5: rows 2 to 5 are selected.
+        vm.startDragSelect(RowTarget.Message(rows[1]))
+        vm.dragSelectTo(RowTarget.Message(rows[4]))
+        assertEquals(rows.subList(1, 5).toSet(), vm.state.value.selectedMessages)
+        // Back to row 3: rows 2 and 3.
+        vm.dragSelectTo(RowTarget.Message(rows[2]))
+        assertEquals(setOf(rows[1], rows[2]), vm.state.value.selectedMessages)
+        vm.endDragSelect()
+        // A drag that starts on a selected row deselects the rows it passes.
+        vm.startDragSelect(RowTarget.Message(rows[2]))
+        vm.dragSelectTo(RowTarget.Message(rows[0]))
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+        vm.endDragSelect()
+        // Moving without a drag under way changes nothing.
+        vm.dragSelectTo(RowTarget.Message(rows[5]))
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+    }
+
+    @Test
+    fun selectToHereSelectsFromTheLastToggledRow() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        vm.toggleMessage(rows[4])
+        vm.selectTo(RowTarget.Message(rows[1]))
+        assertEquals(rows.subList(1, 5).toSet(), vm.state.value.selectedMessages)
+        vm.clearSelection()
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+    }
+
+    @Test
     fun aRefusedBulkActionSaysWhy() =
         runTest {
             val core = FakeMailbox(stored = 3)

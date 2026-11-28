@@ -252,7 +252,9 @@ class MessageListViewModel
         fun selectTo(target: RowTarget) {
             val from = anchor ?: target
             val s = _state.value
-            setSelected(rangeSelection(rowTargets(s), Selected(s.selectedMessages, s.selectedThreads), from, target, true))
+            setSelected(
+                rangeSelection(rowTargets(s), Selected(s.selectedMessages, s.selectedThreads), from, target, true),
+            )
             anchor = target
         }
 

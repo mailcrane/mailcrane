@@ -6,6 +6,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
@@ -16,7 +18,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -53,6 +57,19 @@ class SelectionUiTest {
     private var state by mutableStateOf(
         MessageListState(messages = listOf(message(1), message(2), message(3)), isLoading = false),
     )
+
+    // Drag to select (#554), as the view model does it.
+    private var dragBase: Selected? = null
+    private var dragAnchor: RowTarget? = null
+    private var dragSelects = true
+
+    private fun dragTo(target: RowTarget) {
+        val base = dragBase ?: return
+        val anchor = dragAnchor ?: return
+        val next = rangeSelection(rowTargets(state), base, anchor, target, dragSelects)
+        state = state.copy(selectedMessages = next.messages, selectedThreads = next.threads)
+    }
+
     private val actions = mutableListOf<BulkAction>()
     private val opened = mutableListOf<Long>()
 
@@ -76,6 +93,20 @@ class SelectionUiTest {
                             onToggleMessage = ::toggle,
                             onClear = { state = state.copy(selectedMessages = emptySet()) },
                             onAction = { actions += it },
+                            onDragStart = { target ->
+                                dragBase = Selected(state.selectedMessages, state.selectedThreads)
+                                dragAnchor = target
+                                dragSelects = (target as RowTarget.Message).id !in state.selectedMessages
+                                dragTo(target)
+                            },
+                            onDragTo = ::dragTo,
+                            onDragEnd = { dragBase = null },
+                            onSelectTo = { target ->
+                                dragBase = Selected(state.selectedMessages, state.selectedThreads)
+                                dragSelects = true
+                                dragTo(target)
+                                dragBase = null
+                            },
                         ),
                 )
             }
@@ -127,6 +158,55 @@ class SelectionUiTest {
         compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         compose.onAllNodesWithTag("selection-bar").assertCountEquals(0)
         assertEquals(emptySet<Long>(), state.selectedMessages)
+    }
+
+    /** #554: long-press a row and, without lifting, drag down: every row passed is selected; back up, fewer. */
+    @Test
+    fun aLongPressThenADragSelectsTheRowsPassed() {
+        state = state.copy(messages = (1L..5L).map(::message))
+        show()
+        row(2).performTouchInput {
+            down(center)
+            advanceEventTime(viewConfiguration.longPressTimeoutMillis + 100)
+            // Three rows down, in steps, to row 5.
+            repeat(3) { moveBy(Offset(0f, height.toFloat())) }
+        }
+        compose.waitForIdle()
+        assertEquals(setOf(2L, 3L, 4L, 5L), state.selectedMessages)
+        row(2).performTouchInput {
+            // Back two rows, to row 3, then lift.
+            repeat(2) { moveBy(Offset(0f, -height.toFloat())) }
+            up()
+        }
+        compose.waitForIdle()
+        assertEquals(setOf(2L, 3L), state.selectedMessages)
+        assertEquals(emptyList<Long>(), opened)
+    }
+
+    /** #554: an ordinary drag scrolls; it selects nothing. */
+    @Test
+    fun aDragWithoutALongPressSelectsNothing() {
+        state = state.copy(messages = (1L..5L).map(::message))
+        show()
+        row(2).performTouchInput { swipeUp() }
+        assertEquals(emptySet<Long>(), state.selectedMessages)
+    }
+
+    /** #554: TalkBack keeps "Select" as the long-press action, then offers "Select to here" while selecting. */
+    @Test
+    fun talkBackSelectsARangeWithoutDragging() {
+        state = state.copy(messages = (1L..5L).map(::message))
+        show()
+        row(2).performSemanticsAction(SemanticsActions.OnLongClick)
+        assertEquals(setOf(2L), state.selectedMessages)
+        val selectToHere =
+            row(4)
+                .fetchSemanticsNode()
+                .config[SemanticsActions.CustomActions]
+                .first { it.label == "Select to here" }
+        compose.runOnUiThread { selectToHere.action() }
+        compose.waitForIdle()
+        assertEquals(setOf(2L, 3L, 4L), state.selectedMessages)
     }
 
     @Test
