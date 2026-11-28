@@ -86,6 +86,7 @@ $r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa', '-Revoke', '-Reason', 'x') -H
 Check ($r.Code -eq 2 -and -not $r.Calls) '-Revoke of an older commit by a short SHA is refused'
 $r = Invoke-Clear @('-Pr', '7', '-Sha', $old, '-Revoke', '-Reason', 'backfill race') -Head $new
 Check ($r.Code -eq 0 -and $r.Calls -match "statuses/$old -f state=failure") '-Revoke of an older commit by its full SHA'
+Check ($r.Calls -notmatch 'remove-label') "revoking an older commit leaves the head's label"
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

@@ -15,8 +15,8 @@ on a commit nobody had reviewed for 26 s (#743). So this script:
    (review-clearance.ps1), so it can't clear the new head;
 4. otherwise adds `review-cleared` and posts the comment ("#612 3c6a670: no findings, cleared").
 
--Revoke takes a clearance back: the status on -Sha becomes failure, the label comes off, and the comment
-gives -Reason. It works whatever the current head is.
+-Revoke takes a clearance back: the status on -Sha becomes failure, and the comment gives -Reason. The
+label comes off only when -Sha is the current head; revoking an older commit leaves the head's label.
 
 Exit codes: 0 done, 2 refused (the reason is printed), 1 an error.
 
@@ -86,7 +86,8 @@ if ($Revoke) {
                 '-f', "description=Clearance of $short taken back"))) {
         Exit-Error "the failure status couldn't be set on $short"
     }
-    [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'review-cleared'))
+    # The label stands for the current head: revoking an older commit leaves it alone.
+    if ($target -eq $head) { [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'review-cleared')) }
     [void](Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: clearance taken back: $($Reason.Trim())"))
     Write-Output "clear: #$Pr $short clearance taken back."
     exit 0
