@@ -51,3 +51,5 @@ pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
 
 #[cfg(test)]
 mod tests;
+
+pub fn   deliberately_unformatted( ) {}
