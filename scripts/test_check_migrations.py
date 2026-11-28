@@ -46,3 +46,8 @@ class CheckMigrationsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeliberateBreak(unittest.TestCase):
+    def test_deliberate_746(self):
+        self.fail("#746 acceptance: a deliberate failure, reverted next")
