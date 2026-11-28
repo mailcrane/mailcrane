@@ -25,7 +25,17 @@ Closes #
        and every step to reach the state under test (for example how to keep a message waking: cut IMAP
        with `adb reverse --remove tcp:1993`, then set its snooze row to to_wake, step 1).
      - One row per case: the steps, then the expected result. Take the cases from the tests you wrote.
-     - If no device check is needed (no Compose, layout or resource change), say why, for qa-light. -->
+     - If no device check is needed (no Compose, layout or resource change), say why, for qa-light.
+     - needs, destroys and adb-testable let QA plan a session (#719): checks that need the same state go
+       together, and checks that destroy state go last. Examples:
+       needs: dev-mail test@example.org account | Load test mail | a waking snooze | none
+       destroys: app data (pm clear, or a first-run recipe) | every account (an instrumented run,
+         connectedDebugAndroidTest, uninstalls the debug app) | the test account | nothing
+       adb-testable: yes (all steps scriptable with adb or Maestro) | partly (the swipe isn't) | no (why) -->
+
+**needs:**
+**destroys:**
+**adb-testable:**
 
 **Setup:**
 

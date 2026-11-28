@@ -1,6 +1,7 @@
 //! JMAP accounts (M3-04): how they are stored next to IMAP ones. See
 //! `migrations/0014_jmap.sql`.
 
+use super::HAS_QUEUED_OP;
 use crate::{
     AccountId, Flags, FolderId, MessageId, NewAccount, NewMessageHeader, Store, StoreError,
 };
@@ -13,6 +14,20 @@ pub enum Protocol {
     Imap,
     /// JMAP, with its session URL (RFC 8620 §2).
     Jmap { session_url: String },
+}
+
+/// What [`Store::upsert_jmap_email_checked`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JmapUpserted {
+    /// The row, new or existing.
+    pub id: MessageId,
+    /// The row has a queued action, so the server's flags were left out (#652),
+    /// even if they agree: an Undo can still move the row away from them
+    /// (#659). The caller mustn't record the server's
+    /// Email state as fully applied: it keeps the old one, so the change is
+    /// asked for again once the action is done (#659 review), as IMAP keeps
+    /// its `HIGHESTMODSEQ`.
+    pub held_back: bool,
 }
 
 /// A message row that is a JMAP email in one folder.
@@ -149,7 +164,21 @@ impl Store {
         email_id: &str,
         blob_id: &str,
     ) -> Result<MessageId, StoreError> {
+        Ok(self
+            .upsert_jmap_email_checked(header, email_id, blob_id)?
+            .id)
+    }
+
+    /// [`Store::upsert_jmap_email`], also saying whether a flag change was
+    /// held back for a queued action.
+    pub fn upsert_jmap_email_checked(
+        &self,
+        header: &NewMessageHeader,
+        email_id: &str,
+        blob_id: &str,
+    ) -> Result<JmapUpserted, StoreError> {
         let tx = self.write_tx()?;
+        let mut held_back = false;
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT m.id FROM messages m JOIN jmap_emails j ON j.message_id = m.id \
@@ -160,18 +189,35 @@ impl Store {
             .optional()?;
         let id = if let Some(id) = existing {
             let f: &Flags = &header.flags;
+            // Not over a queued action's local change: the server hasn't seen
+            // it yet, so its flags are stale (#652), as the IMAP path does
+            // (`apply_remote_changes`). The replay's own `Email/set` brings a
+            // later change with the final flags. A change left out is reported, so
+            // the caller keeps its Email state (#659 review).
+            let row = params![
+                id,
+                f.seen,
+                f.flagged,
+                f.answered,
+                f.draft,
+                f.deleted,
+                header.keywords_json
+            ];
+            // Held even when the flags already agree: an Undo can still put the
+            // row back away from them (#659 oracle, as `apply_remote_changes`).
+            held_back = tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND {HAS_QUEUED_OP})"
+                ),
+                params![id],
+                |r| r.get(0),
+            )?;
             tx.execute(
-                "UPDATE messages SET seen = ?2, flagged = ?3, answered = ?4, draft = ?5, \
-                 deleted = ?6, keywords_json = ?7 WHERE id = ?1",
-                params![
-                    id,
-                    f.seen,
-                    f.flagged,
-                    f.answered,
-                    f.draft,
-                    f.deleted,
-                    header.keywords_json
-                ],
+                &format!(
+                    "UPDATE messages SET seen = ?2, flagged = ?3, answered = ?4, draft = ?5, \
+                     deleted = ?6, keywords_json = ?7 WHERE id = ?1 AND NOT {HAS_QUEUED_OP}"
+                ),
+                row,
             )?;
             MessageId(id)
         } else {
@@ -199,7 +245,7 @@ impl Store {
             id
         };
         tx.commit()?;
-        Ok(id)
+        Ok(JmapUpserted { id, held_back })
     }
 
     /// Every row of the JMAP email in the account's folders.
