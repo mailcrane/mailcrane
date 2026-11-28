@@ -61,7 +61,7 @@ query($o: String!, $n: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title isDraft headRefOid mergeable mergeStateStatus updatedAt
+        number title body isDraft headRefOid mergeable mergeStateStatus updatedAt
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path } }
         mergeQueueEntry { state position }
@@ -335,6 +335,29 @@ function Get-SeatRows($Data) {
     return , $rows
 }
 
+# BOARD-GAP (interim, until the board is set automatically): an open fleet PR whose linked issue (its
+# "Closes #N", the author's own field) isn't on the board, or has no Seat or Status there. Each row
+# gives the project-sync.ps1 line to run; the seat is the lead's to fill in.
+function Get-BoardGaps($Data) {
+    $fields = @{}
+    foreach ($it in $Data.data.organization.projectV2.items.nodes) {
+        $fields[[int]$it.content.number] = @{ Seat = (Get-BoardField $it 'Seat'); Status = (Get-BoardField $it 'Status') }
+    }
+    $rows = @()
+    foreach ($pr in $Data.data.repository.pullRequests.nodes) {
+        if (@($pr.labels.nodes | ForEach-Object { $_.name }) -notcontains 'fleet') { continue }
+        $status = if ($pr.isDraft) { 'In progress' } else { 'In review' }
+        foreach ($n in (Get-ClosedRefs "$($pr.body)")) {
+            $f = $fields[[int]$n]
+            $missing = if (-not $f) { 'not on the board' } elseif (-not $f.Seat -and -not $f.Status) { 'no Seat or Status' } elseif (-not $f.Seat) { 'no Seat' } elseif (-not $f.Status) { 'no Status' } else { $null }
+            if (-not $missing) { continue }
+            $rows += [pscustomobject]@{ Issue = $n; PR = $pr.number; Missing = $missing
+                Fix = "scripts/fleet/project-sync.ps1 -Item $n -Status '$status' -Seat <seat>" }
+        }
+    }
+    return , $rows
+}
+
 # Decisions waiting on the lead (rule 98): every open issue or PR labelled needs-lead, with its age
 # since the label went on and the seat that asked (its board item's Seat), oldest first.
 # DECISION-STALE over 15 minutes.
@@ -458,6 +481,11 @@ if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
     $seatRows | Format-Table -AutoSize -Wrap Seat, Next, Why | Out-String -Width 220 | Write-Output
 }
+$gaps = Get-BoardGaps $data
+if ($gaps.Count -gt 0) {
+    Write-Output 'BOARD-GAP (fill these so IDLE SEATS is right):'
+    $gaps | Format-Table -AutoSize Issue, PR, Missing, Fix | Out-String -Width 220 | Write-Output
+}
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 if ($decisions.Count -gt 0) {
     Write-Output 'DECISIONS (needs-lead):'
@@ -465,6 +493,6 @@ if ($decisions.Count -gt 0) {
     $decisions | Where-Object { $_.Alert } | ForEach-Object { Write-Output $_.Alert }
 }
 $stale = @($decisions | Where-Object { $_.Flag })
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale."
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s)."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0) { exit 1 }
 exit 0

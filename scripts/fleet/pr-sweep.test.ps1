@@ -150,7 +150,9 @@ $seatData = @{
     data = @{
         repository = @{
             pullRequests = @{ nodes = @(
-                    @{ number = 620; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @(@{ path = 'docs/fleet.md' }) } },
+                    @{ number = 620; isDraft = $false; body = 'Closes #602'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @(@{ path = 'docs/fleet.md' }) } },
+                    @{ number = 621; isDraft = $true; body = 'Closes #555'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @() } },
+                    @{ number = 622; isDraft = $false; body = 'Fixes #600'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @() } },
                     @{ number = 900; labels = @{ nodes = @() }; files = @{ nodes = @(@{ path = 'android/app/src/main/x/Other.kt' }) } }) }
             readyIssues = @{ nodes = @(
                     (Ready 100 @('agent-ready', 'area:ci') -Body 'Files: .github/workflows/ci.yml' -Assigned $true),  # dev2 lane, but claimed
@@ -169,7 +171,7 @@ $seatData = @{
                         (Item 600 'dev1' 'In review'),     # dev1 is busy
                         (Item 108 'dev3' 'In progress'),   # dev3 too
                         (Item 601 'qa' 'QA'),              # qa is busy
-                        (Item 602 'dev2' 'Done'),          # dev2's only item is done: idle
+                        (Item 602 'dev2' ''),              # dev2's item has no Status: idle, and a board gap
                         (Item 690 'dev2' 'Ready')) } } }
     }
 } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
@@ -183,6 +185,10 @@ Check (($decisionRows | ForEach-Object { $_.Item }) -join ',' -eq '690,691') 'de
 $d690 = $decisionRows | Where-Object { $_.Item -eq 690 }
 Check ($d690.Age -eq 20 -and $d690.Flag -eq 'DECISION-STALE' -and $d690.Seat -eq 'dev2' -and $d690.Alert -match 'waited 20 min on #690') "a needs-lead label 20 min old is DECISION-STALE with its alert line (got $($d690.Age), '$($d690.Flag)')"
 Check (-not ($decisionRows | Where-Object { $_.Item -eq 691 }).Flag) 'a 5-minute-old decision is not stale yet'
+$gaps = Get-BoardGaps $seatData
+$gapText = ($gaps | ForEach-Object { "$($_.Issue):$($_.Missing)" }) -join ','
+Check ($gapText -eq '602:no Status,555:not on the board') "board gaps: #602 has a Seat but no Status, #555 isn't on the board; #600 is complete (got '$gapText')"
+Check (($gaps | Where-Object { $_.Issue -eq 555 }).Fix -eq "scripts/fleet/project-sync.ps1 -Item 555 -Status 'In progress' -Seat <seat>") 'a draft PR suggests In progress'
 
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
