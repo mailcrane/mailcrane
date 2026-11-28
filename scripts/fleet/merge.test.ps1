@@ -21,6 +21,10 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/.+/statuses') { $env:FAKE_STATUSES; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
+    if ($Matches[1] -eq '99') { '{"state":"open"}' } elseif ($Matches[1] -eq '97') { '{"state":"closed","pull_request":{"merged_at":null}}' } else { '{"state":"closed"}' }
+    exit 0
+}
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { $env:FAKE_THREADS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'mergeQueueEntry') { $env:FAKE_STATE; exit 0 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'merge') {
@@ -36,7 +40,7 @@ $cleared = '[{"context":"mailbot-review/cleared","state":"success","created_at":
 function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
-        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok')
+        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = '')
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
         headRefOid = 'abcdef1234567890abcdef1234567890abcdef12'
@@ -46,7 +50,7 @@ function New-Pr {
         statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' },
             @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
             @{ name = $Checks; conclusion = 'SUCCESS' })
-        mergeable = $Mergeable
+        mergeable = $Mergeable; body = $Body
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
@@ -87,6 +91,10 @@ try {
         Write-Host "FAIL: the website merge call was '$call'" -ForegroundColor Red
         $failed++
     }
+    # #647: every "Depends on" number must be a merged PR or a closed issue.
+    Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
+    Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body 'Depends on #97') 2 'it depends on #97, not merged'
+    Test-Merge 'dependencies all done' (New-Pr -Body 'Depends on #98 & #96') 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
     $env:FAKE_JOBS = ''
     Test-Merge 'red CI' (New-Pr -Ci 'FAILURE') 2 'ci-ok on the head is failure'

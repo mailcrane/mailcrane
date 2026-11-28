@@ -58,12 +58,26 @@ class AfterMoveTest {
     @Test
     fun theOriginIsTheListItWasOpenedFrom() {
         // #514: from search there is none, so no neighbours; from a conversation it is that thread.
-        assertNull(originOf(20, openedFromSearch = true, folderId = 1, threadId = null, order = order))
-        assertNull(originOf(null, openedFromSearch = false, folderId = 1, threadId = null, order = order))
-        assertEquals(Origin(1, null, order), originOf(20, false, 1, null, order))
         val thread = listOf(5L, 20L, 6L)
-        val fromThread = originOf(20, false, 1, 9, thread)
+        assertNull(
+            originOf(20, OpenedFrom.SEARCH, folderId = 1, threadId = null, listOrder = order, threadOrder = thread),
+        )
+        assertNull(
+            originOf(null, OpenedFrom.LIST, folderId = 1, threadId = null, listOrder = order, threadOrder = thread),
+        )
+        assertEquals(Origin(1, null, order), originOf(20, OpenedFrom.LIST, 1, null, order, thread))
+        val fromThread = originOf(20, OpenedFrom.THREAD, 1, 9, order, thread)
         assertEquals(Origin(1, 9, thread), fromThread)
         assertEquals(Neighbours(previous = 5, next = 6), neighboursIn(fromThread!!.order, 20))
+    }
+
+    @Test
+    fun jkBesideAConversationTakesTheFolderList() {
+        // #580: side by side with a conversation open, J/K steps through the folder list, so a message reached
+        // that way has the folder list as its origin, not the conversation still open beside it.
+        val thread = listOf(5L, 20L, 6L)
+        val origin = originOf(20, OpenedFrom.LIST, folderId = 1, threadId = 9, listOrder = order, threadOrder = thread)
+        assertEquals(Origin(1, null, order), origin)
+        assertEquals(Neighbours(previous = 10, next = 30), neighboursIn(origin!!.order, 20))
     }
 }

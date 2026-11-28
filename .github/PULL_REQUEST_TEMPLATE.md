@@ -1,5 +1,8 @@
 Closes #
 <!-- For a stacked PR, also add: Builds on #<n> -->
+<!-- If other PRs or issues must merge or close first, add a line in exactly this form (no colon), so
+     merge.ps1, auto-queue and QA wait for them (#647):
+     Depends on #<n>, #<m> -->
 
 ## What this changes
 
