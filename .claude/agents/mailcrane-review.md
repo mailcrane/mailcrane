@@ -29,7 +29,7 @@ On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no com
 
 Resolve each thread you verify as fixed. "No findings that block" means your threads are resolved too, and you clear a PR only when every deferral names an issue number. **To clear a head** (#690), do all three:
 1. set the commit status on that exact SHA: `gh api repos/mailcrane/mailcrane/statuses/<full sha> -f state=success -f context=mailbot-review/cleared -f description="Review cleared this commit"`. This is what auto-queue and merge.ps1 trust, because only a writer can set one; a comment on this public repository proves nothing. To take a clearance back, set the same context to `failure`;
-2. add the `review-cleared` label;
+2. add the `review-cleared` label, for people to see (it decides nothing: auto-queue reads only the status, #758);
 3. post the comment ("#612 3c6a670: no findings, cleared"), for the people reading.
 
 Clearing a head also means you checked what the lead used to check by hand before merging: the real diff matches what the PR says (`git diff --stat origin/main...<sha>`; a stale branch can silently revert merged work), and every finding is fixed or deferred to an issue that exists. Auto-queue then queues the PR once every other guard passes. A push removes the label, and the status belongs to the old commit, so clear the new head the same way. Match the depth to the risk: docs-only, test-only and website-content PRs get one light pass.
