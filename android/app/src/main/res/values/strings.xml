@@ -436,6 +436,12 @@
     <string name="rules_stop">Don’t run later rules on it</string>
     <string name="rules_this_account">Only this account</string>
     <string name="rules_enabled">On</string>
+    <!-- TalkBack names for a rule's reorder buttons (#593); %1$s is the rule's name. -->
+    <string name="rules_move_up">Move %1$s up</string>
+    <string name="rules_move_down">Move %1$s down</string>
+    <!-- The same for a rule with no name; %1$d is its position in the list. -->
+    <string name="rules_move_up_position">Move rule %1$d up</string>
+    <string name="rules_move_down_position">Move rule %1$d down</string>
     <string name="rules_run_now">Run on the inbox now</string>
     <string name="rules_delete">Delete rule</string>
     <string name="rules_incomplete">Give the rule a name, fill in every condition and pick a folder for each move.</string>

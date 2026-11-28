@@ -3,10 +3,22 @@ package app.mailcrane.settings
 import android.app.Application
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsToggleable
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,5 +51,32 @@ class RuleEditorTest {
             }
         }
         compose.onNodeWithText("Pick another folder").assertIsDisplayed()
+    }
+
+    @Test
+    fun eachEditorSwitchIsOneToggleNamedByItsLabel() {
+        // #593: the label and the Switch were two nodes, so TalkBack said "Switch, on" without saying which.
+        var draft by mutableStateOf(RuleDraft(name = "Old"))
+        compose.setContent {
+            MailcraneTheme {
+                RuleEditor(draft = draft, folders = emptyList(), onChange = { draft = it }, onSave = {}, onCancel = {})
+            }
+        }
+        val isSwitch = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch)
+        compose.onAllNodes(isSwitch).assertCountEquals(3)
+        for ((label, value) in listOf<Pair<String, (RuleDraft) -> Boolean>>(
+            "Don’t run later rules on it" to { it.stopProcessing },
+            "Only this account" to { it.thisAccountOnly },
+            "On" to { it.enabled },
+        )) {
+            val before = value(draft)
+            compose
+                .onNode(hasText(label) and isSwitch)
+                .performScrollTo()
+                .assertIsToggleable()
+            // A tap on the label toggles it.
+            compose.onNodeWithText(label).performClick()
+            assertEquals(label, !before, value(draft))
+        }
     }
 }
