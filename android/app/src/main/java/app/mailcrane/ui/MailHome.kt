@@ -120,8 +120,7 @@ fun MailHome(
                                 }
                         }
                         if (result is ComposeResult.Undoable) {
-                            undoable =
-                                PendingSend(result.outboxId, result.seconds, SystemClock.elapsedRealtime())
+                            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
                         }
                         if (result is ComposeResult.Scheduled) {
                             notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))

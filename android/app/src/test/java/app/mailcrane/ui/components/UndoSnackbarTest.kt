@@ -50,6 +50,7 @@ class UndoSnackbarTest {
                         done += it
                         offers.compareAndSet(it, null)
                     },
+                    dismissShowing = snackbar::dismissShownUndo,
                 )
             }
 
@@ -96,7 +97,8 @@ class UndoSnackbarTest {
             advanceTimeBy(1)
             runCurrent()
             assertNull("gone exactly a window after its own action", screen.showing)
-            assertEquals(listOf(Offer("second", 1_000)), screen.done)
+            // The replaced one ends too (dismissed, not cancelled), so a tap on it would still count.
+            assertEquals(listOf(Offer("first", 0), Offer("second", 1_000)), screen.done)
             assertTrue(screen.undone.isEmpty())
             screen.job.cancel()
         }
@@ -114,6 +116,21 @@ class UndoSnackbarTest {
             runCurrent()
             assertEquals(listOf(Offer("second", 1_000)), screen.undone)
             assertNull(screen.showing)
+            screen.job.cancel()
+        }
+
+    @Test
+    fun anUndoTappedAsANewerOfferArrivesIsNotLost() =
+        runTest {
+            // #679 review: the tap and the newer offer in the same frame.
+            val screen = Screen(this)
+            screen.offers.value = Offer("first", 0)
+            runCurrent()
+            screen.snackbar.currentSnackbarData?.performAction()
+            screen.offers.value = Offer("second", 0)
+            runCurrent()
+            assertEquals("the tapped Undo still runs", listOf(Offer("first", 0)), screen.undone)
+            assertEquals("and the newer one shows", "second", screen.showing)
             screen.job.cancel()
         }
 

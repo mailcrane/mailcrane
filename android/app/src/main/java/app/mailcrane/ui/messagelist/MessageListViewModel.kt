@@ -156,6 +156,13 @@ class MessageListViewModel
 
         private val _notices = Channel<Int>(Channel.BUFFERED)
 
+        // Said, never silent, but not an Undo offer: it mustn't replace a live Undo, nor be replaced by
+        // a newer one (#679 review).
+        private val _deletedForGood = Channel<Int>(Channel.BUFFERED)
+
+        /** "3 deleted for good" after a bulk Delete that couldn't go to Trash: how many. */
+        val deletedForGood: Flow<Int> = _deletedForGood.receiveAsFlow()
+
         init {
             // Follows the "Group by conversation" setting.
             viewModelScope.launch {
@@ -451,14 +458,15 @@ class MessageListViewModel
         ) {
             viewModelScope.launch {
                 try {
+                    // Before the call: the core's hold starts inside it, so the Undo window must not
+                    // start later than the hold does (#679 review).
+                    val offeredAt = clock.now()
                     val applied = core.bulkAction(selection, action, undoable = undo != null)
                     when {
                         applied.messageIds.isEmpty() -> Unit
                         // Said, never silent, but with no Undo: it can't be promised for a permanent delete.
-                        applied.deletedForGood ->
-                            _undoOffer.value =
-                                BulkUndoOffer(applied.messageIds, BulkUndoKind.DELETED_FOR_GOOD, clock.now())
-                        undo != null -> _undoOffer.value = BulkUndoOffer(applied.messageIds, undo, clock.now())
+                        applied.deletedForGood -> _deletedForGood.send(applied.messageIds.size)
+                        undo != null -> _undoOffer.value = BulkUndoOffer(applied.messageIds, undo, offeredAt)
                     }
                     // Messages a wake is moving right now were left out (#544): say so, never silently.
                     if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
@@ -568,10 +576,12 @@ class MessageListViewModel
             swipe: SwipeAction,
         ) {
             viewModelScope.launch {
+                // Before the call, as for bulk actions: the core's hold starts inside it.
+                val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
                 when {
                     refused != null -> _notices.send(refused)
-                    undoable -> _undoOffer.value = UndoOffer(messageId, swipe, clock.now())
+                    undoable -> _undoOffer.value = UndoOffer(messageId, swipe, offeredAt)
                 }
             }
         }
@@ -582,7 +592,11 @@ class MessageListViewModel
          */
         val actionsUndone: StateFlow<List<Int>> = _actionsUndone.asStateFlow()
 
-        /** [notice]'s snackbar has been shown; the same notice can come again later. */
+        /**
+         * [notice]'s snackbar has been shown; the same notice can come again later. One arriving while
+         * its own snackbar is still on screen joins it rather than queueing a second, identical one: the
+         * user is reading that very notice (#679 review).
+         */
         fun actionUndoneShown(notice: Int) {
             _actionsUndone.update { it - notice }
         }
@@ -744,7 +758,10 @@ sealed interface ListUndoOffer {
     val offeredAt: Long
 }
 
-/** Undo is offered for [messageIds] after a bulk action (M4-14); never for [BulkUndoKind.DELETED_FOR_GOOD]. */
+/**
+ * Undo is offered for [messageIds] after a bulk action (M4-14); never for [BulkUndoKind.DELETED_FOR_GOOD],
+ * which is said through [MessageListViewModel.deletedForGood].
+ */
 data class BulkUndoOffer(
     val messageIds: List<Long>,
     val kind: BulkUndoKind,

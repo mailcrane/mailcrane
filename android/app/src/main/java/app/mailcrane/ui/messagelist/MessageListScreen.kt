@@ -74,6 +74,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.EmptyFolderState
+import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.folders.takesMoves
@@ -136,6 +137,7 @@ fun MessageListScreen(
                 }
             },
             onDone = viewModel::undoOfferDone,
+            dismissShowing = snackbar::dismissShownUndo,
         )
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
@@ -184,7 +186,14 @@ fun MessageListScreen(
             viewModel.actionUndoneShown(notice)
         }
     }
-    // Multi-select (M4-14): its Undo offers come with the swipes' above.
+    // Multi-select (M4-14): its Undo offers come with the swipes' above. A permanent delete is said, with
+    // no Undo it couldn't keep.
+    LaunchedEffect(viewModel) {
+        viewModel.deletedForGood.collect { count ->
+            val text = resources.getQuantityString(bulkUndoLabel(BulkUndoKind.DELETED_FOR_GOOD), count, count)
+            snackbar.showSnackbar(text)
+        }
+    }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { targets ->
         MoveDialog(folders = targets, onPick = viewModel::bulkMove, onDismiss = viewModel::cancelMove)
@@ -686,7 +695,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
 
 /**
  * Shows [offer]: "Archived · Undo", "Deleted · Undo" or "3 archived · Undo" for [timeLeftMs] at most; true
- * if Undo was tapped. A permanent delete is said, with no Undo it couldn't keep.
+ * if Undo was tapped.
  */
 internal suspend fun showListUndo(
     snackbar: SnackbarHostState,
@@ -705,10 +714,6 @@ internal suspend fun showListUndo(
                 resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
             }
         }
-    if (offer is BulkUndoOffer && offer.kind == BulkUndoKind.DELETED_FOR_GOOD) {
-        snackbar.showSnackbar(text)
-        return false
-    }
     return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs)
 }
 

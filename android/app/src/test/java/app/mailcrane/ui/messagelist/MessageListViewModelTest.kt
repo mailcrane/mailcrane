@@ -144,6 +144,7 @@ private class FakeMailbox(
         undoable: Boolean,
     ) {
         actionFailure?.let { throw it }
+        during()
         swiped += action to undoable
     }
 
@@ -161,6 +162,8 @@ private class FakeMailbox(
 
     override suspend fun undoAction(messageId: Long) = undoResult
 
+    /** Runs inside every action call, as time passing in a slow one (#679 review). */
+    var during: () -> Unit = {}
     val bulkCalls = mutableListOf<Triple<BulkSelection, MessageAction, Boolean>>()
     var deletedForGood = false
     var skippedWaking = 0u
@@ -171,6 +174,7 @@ private class FakeMailbox(
         undoable: Boolean,
     ): BulkApplied {
         actionFailure?.let { throw it }
+        during()
         bulkCalls += Triple(selection, action, undoable)
         // A conversation row stands for its messages: here, thread n holds message n * 10.
         return BulkApplied(
@@ -650,7 +654,40 @@ class MessageListViewModelTest {
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleMessage(3)
             vm.bulk(BulkAction.DELETE)
-            assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkOffer().kind)
+            assertEquals(1, vm.deletedForGood.first())
+            assertNull("not an Undo offer", vm.undoOffer.value)
+        }
+
+    @Test
+    fun aDeleteForGoodNeverReplacesALiveUndo() =
+        runTest {
+            // #679 review: swipe-delete A, then a permanent bulk delete; A's Undo stays.
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.swipe(summary(1), SwipeAction.DELETE)
+            val live = vm.undoOffer.value
+            core.deletedForGood = true
+            vm.toggleMessage(3)
+            vm.bulk(BulkAction.DELETE)
+            assertEquals(1, vm.deletedForGood.first())
+            assertEquals(live, vm.undoOffer.value)
+        }
+
+    @Test
+    fun anOfferIsStampedBeforeTheCoreCallWhereTheHoldStarts() =
+        runTest {
+            // #679 review: the core's hold starts inside the call; a slow call mustn't start the Undo window
+            // later than the hold.
+            val core = FakeMailbox(stored = 3)
+            val clock = TestUndoClock(1_000)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, clock)
+            core.during = { clock.now += 2_000 }
+            vm.swipe(summary(1), SwipeAction.DELETE)
+            assertEquals(1_000L, vm.undoOffer.value?.offeredAt)
+            vm.toggleMessage(3)
+            vm.bulk(BulkAction.ARCHIVE)
+            assertEquals(3_000L, vm.bulkOffer().offeredAt)
+            assertEquals(UNDO_WINDOW_MS - 2_000, vm.undoTimeLeft(vm.bulkOffer()))
         }
 
     @Test
@@ -817,7 +854,7 @@ class MessageListViewModelTest {
             val (_, action, undoable) = core.bulkCalls.single()
             assertEquals(MessageAction.Delete, action)
             assertFalse("no undo window for a permanent delete", undoable)
-            assertEquals(BulkUndoKind.DELETED_FOR_GOOD, vm.bulkOffer().kind)
+            assertEquals(2, vm.deletedForGood.first())
             assertFalse(vm.state.value.selecting)
         }
 

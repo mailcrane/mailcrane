@@ -21,6 +21,7 @@ import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendFailure
 import app.mailcrane.core.SendResult
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.ui.messagelist.TestUndoClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -43,6 +44,7 @@ class ComposeViewModelTest {
     private class FakeCore(
         var accounts: List<AccountSummary> = listOf(AccountSummary(1, "ann@example.org", "Ann")),
     ) : ComposeCore {
+        var onEnqueue: () -> Unit = {}
         var sent: ComposeDraft? = null
         var outcome: suspend () -> SendResult = { SendResult(emptyList()) }
 
@@ -132,6 +134,7 @@ class ComposeViewModelTest {
             draft: ComposeDraft,
             delaySeconds: Int,
         ): Long {
+            onEnqueue()
             delayed += draft to delaySeconds
             return 77
         }
@@ -1092,11 +1095,14 @@ class ComposeViewModelTest {
 
     @Test
     fun withUndoSendTheMessageWaitsAndCanBeTakenBack() {
-        val core = FakeCore()
-        val vm = ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10)).apply { start(1) }
+        val clock = TestUndoClock(1_000)
+        // The outbox's wait starts inside the call: a slow one mustn't push the deadline later.
+        val core = FakeCore().apply { onEnqueue = { clock.now = 3_000 } }
+        val vm =
+            ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10), clock = clock).apply { start(1) }
         vm.onRecipientInput(RecipientField.TO, "bob@example.net")
         vm.send()
-        assertEquals(ComposeResult.Undoable(77, 10), vm.state.value.result)
+        assertEquals(ComposeResult.Undoable(77, 10, sentAt = 1_000), vm.state.value.result)
         assertEquals(10, core.delayed.single().second)
         assertNull("not sent directly", core.sent)
     }
