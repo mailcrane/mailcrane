@@ -78,6 +78,26 @@ jobs:
       - name: Changelog fragments are valid
         run: python3 scripts/release_notes.py check > /dev/null
 
+      # Migrations are append-only (#685, AGENTS.md §9): one that may already
+      # have run on a phone is never edited or deleted, and no two share a
+      # number (fleet rule 81). Here, so it runs for every change.
+      - name: Migrations are append-only
+        env:
+          EVENT: ${{ github.event_name }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          case "$EVENT" in
+            pull_request | push) base="$(git rev-parse HEAD^1)" ;;
+            merge_group)
+              git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"
+              base="$MERGE_GROUP_BASE"
+              ;;
+            # A hand-started run has no base: check the numbers only.
+            *) base="HEAD" ;;
+          esac
+          python3 scripts/check_migrations.py "$base"
+
       - name: Pick the jobs this change needs
         id: pick
         env:
