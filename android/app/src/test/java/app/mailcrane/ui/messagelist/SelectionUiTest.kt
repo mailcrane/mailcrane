@@ -184,23 +184,22 @@ class SelectionUiTest {
     /** #554: long-press a row and, without lifting, drag down: every row passed is selected; back up, fewer. */
     @Test
     fun aLongPressThenADragSelectsTheRowsPassed() {
-        state = state.copy(messages = (1L..8L).map(::message))
+        // Twelve rows, and the drag stays on rows 2 and 3, clear of the auto-scroll zones at the edges.
+        state = state.copy(messages = (1L..12L).map(::message))
         show()
         pressAndHold(2)
         assertEquals(setOf(2L), state.selectedMessages)
-        // Down over rows 3 and 4, each at its centre as laid out now (the top bar changes with selection).
-        for (id in 3L..4L) {
-            compose.onRoot().performTouchInput { moveTo(centerOf(id)) }
-        }
+        // Down over row 3, at its centre as laid out now (the top bar changes with selection).
+        compose.onRoot().performTouchInput { moveTo(centerOf(3)) }
         compose.waitForIdle()
-        assertEquals(setOf(2L, 3L, 4L), state.selectedMessages)
-        // Back up to row 3, then lift.
+        assertEquals(setOf(2L, 3L), state.selectedMessages)
+        // Back up to row 2, then lift: row 3 is given back.
         compose.onRoot().performTouchInput {
-            moveTo(centerOf(3))
+            moveTo(centerOf(2))
             up()
         }
         compose.waitForIdle()
-        assertEquals(setOf(2L, 3L), state.selectedMessages)
+        assertEquals(setOf(2L), state.selectedMessages)
         assertEquals(emptyList<Long>(), opened)
     }
 

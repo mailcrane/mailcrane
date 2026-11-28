@@ -205,7 +205,8 @@ internal fun Modifier.dragToSelect(
             withFrameNanos { }
             val step = speed
             if (step == 0f) break
-            listState.scrollBy(step)
+            // At the list's end there is nothing left to scroll: stop asking for frames.
+            if (listState.scrollBy(step) == 0f) break
             targetAt(fingerY)?.let { currentOnDragTo(it) }
         }
     }
