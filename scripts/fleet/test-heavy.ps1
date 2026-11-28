@@ -127,17 +127,26 @@ $run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStand
     'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
 )
 Start-Sleep -Seconds 4
-$waiting = (Test-Path $outLog) -and ((Get-Content -Raw $outLog) -match 'waiting for memory: 1000 MB free')
-Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while under 4 GB is free, and says so'
-'8000' | Set-Content $freeFile
+$waiting = (Test-Path $outLog) -and ((Get-Content -Raw $outLog) -match 'waiting for memory: 1000 MB available')
+Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while under 3 GB is available, and says so'
+# 3700 MB available (with 1700 MB free, as measured on #763): enough now.
+'3700' | Set-Content $freeFile
 $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
-Check ($run.HasExited -and (Test-Path $built)) 'gradle starts once 4 GB is free'
+Check ($run.HasExited -and (Test-Path $built)) 'gradle starts once 3 GB is available'
 $started = Get-Date
-'1000' | Set-Content $freeFile
+'1500' | Set-Content $freeFile
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
-Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 15) 'a non-Gradle command does not wait for memory'
-# 5. Waiting for memory doesn't hold the mutex: another command runs meanwhile (#649).
+Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 15) 'a non-Gradle command does not wait at 1500 MB available (above its 1 GB floor; under Gradle''s 3 GB)'
+# Under the 1 GB floor, every heavy command waits (#763).
+'500' | Set-Content $freeFile
+$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0') -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory \(500 MB available, the floor is 1024 MB\)') "a cargo-style command under the 1 GB floor waits, then exits 3 (exit $LASTEXITCODE)"
+Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 '1000' | Set-Content $freeFile
+# 5. Waiting for memory doesn't hold the mutex: another command runs meanwhile (#649). 2000 MB is under
+#    Gradle's 3 GB but over the 1 GB floor the other command needs (#763).
+'2000' | Set-Content $freeFile
 Remove-Item -Force $built -ErrorAction SilentlyContinue
 $run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
