@@ -28,6 +28,13 @@ data class SelectionHandlers(
     val onClear: () -> Unit = {},
     val onAction: (BulkAction) -> Unit = {},
     val onMove: () -> Unit = {},
+    /** A long-press that may become a drag to select (#554). */
+    val onDragStart: (RowTarget) -> Unit = {},
+    /** The drag to select is over this row. */
+    val onDragTo: (RowTarget) -> Unit = {},
+    val onDragEnd: () -> Unit = {},
+    /** TalkBack's "Select to here": selects from the row last tapped to this one. */
+    val onSelectTo: (RowTarget) -> Unit = {},
 )
 
 /**

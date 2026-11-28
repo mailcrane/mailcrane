@@ -585,6 +585,63 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun dragToSelectExtendsShrinksAndDeselects() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        // Long-press row 2, drag to row 5: rows 2 to 5 are selected.
+        vm.startDragSelect(RowTarget.Message(rows[1]))
+        vm.dragSelectTo(RowTarget.Message(rows[4]))
+        assertEquals(rows.subList(1, 5).toSet(), vm.state.value.selectedMessages)
+        // Back to row 3: rows 2 and 3.
+        vm.dragSelectTo(RowTarget.Message(rows[2]))
+        assertEquals(setOf(rows[1], rows[2]), vm.state.value.selectedMessages)
+        vm.endDragSelect()
+        // A drag that starts on a selected row deselects the rows it passes.
+        vm.startDragSelect(RowTarget.Message(rows[2]))
+        vm.dragSelectTo(RowTarget.Message(rows[0]))
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+        vm.endDragSelect()
+        // Moving without a drag under way changes nothing.
+        vm.dragSelectTo(RowTarget.Message(rows[5]))
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+    }
+
+    /** #554 review: a sync during a drag doesn't bring back a row it removed, and removing the anchor ends the drag. */
+    @Test
+    fun aSyncDuringADragKeepsRemovedRowsOut() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        vm.startDragSelect(RowTarget.Message(rows[1]))
+        vm.dragSelectTo(RowTarget.Message(rows[3]))
+        // A sync removes row 3 (index 2) while the finger is still down.
+        core.messages = core.messages.filter { it.id != rows[2] }
+        core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+        vm.dragSelectTo(RowTarget.Message(rows[4]))
+        assertEquals(setOf(rows[1], rows[3], rows[4]), vm.state.value.selectedMessages)
+        // Now the anchor itself goes: the drag ends, and the selection stays as it is.
+        core.messages = core.messages.filter { it.id != rows[1] }
+        core.events.tryEmit(CoreEvent.MessagesChanged(FOLDER))
+        val before = vm.state.value.selectedMessages
+        vm.dragSelectTo(RowTarget.Message(rows[5]))
+        assertEquals(before, vm.state.value.selectedMessages)
+        assertEquals(false, rows[1] in vm.state.value.selectedMessages)
+    }
+
+    @Test
+    fun selectToHereSelectsFromTheLastToggledRow() {
+        val core = FakeMailbox(stored = 6)
+        val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+        val rows = rowTargets(vm.state.value).map { (it as RowTarget.Message).id }
+        vm.toggleMessage(rows[4])
+        vm.selectTo(RowTarget.Message(rows[1]))
+        assertEquals(rows.subList(1, 5).toSet(), vm.state.value.selectedMessages)
+        vm.clearSelection()
+        assertEquals(emptySet<Long>(), vm.state.value.selectedMessages)
+    }
+
+    @Test
     fun aBulkActionThatLeftWakingMessagesSaysSo() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { skippedWaking = 1u }

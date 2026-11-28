@@ -81,6 +81,7 @@
     <string name="message_a11y_selected">Selected.</string>
     <!-- TalkBack's name for long-press on a message row (M4-14). -->
     <string name="message_select">Select</string>
+    <string name="message_select_to_here">Select to here</string>
     <!-- Multi-select in the message list (M4-14). -->
     <plurals name="bulk_selected_count">
         <item quantity="one">%d selected</item>
@@ -388,6 +389,8 @@
     <!-- Local rules (M4-09) -->
     <string name="rules_title">Rules</string>
     <string name="rules_settings_row">Rules</string>
+    <!-- #500: the row names the account whose rules it opens, by name or address -->
+    <string name="rules_settings_row_for">Rules for %1$s</string>
     <string name="rules_settings_summary">Sort new mail automatically on this device</string>
     <!-- About Mailcrane (Settings, #75) -->
     <string name="about_title">About Mailcrane</string>

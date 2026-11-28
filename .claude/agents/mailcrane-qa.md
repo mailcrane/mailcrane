@@ -17,6 +17,8 @@ Check a head only once review has no important findings left and `ci-ok` is gree
    - large text (`adb shell settings put system font_scale 1.3`).
 
    Put everything back afterwards. Clipboard sharing stays off; check screenshots taken with the keyboard open for clipboard suggestions before sharing them. Save them under `.worktrees/qa-artifacts/<pr>/` and send them in `qa` with `dev_send_file`.
+
+   **Screenshot tests (#605)** cover the main screens in light, dark and 200 % text (`ScreenshotTest`, goldens in `android/app/src/test/screenshots/`). When a PR changes only screens they cover, review the changed goldens in the PR diff, or CI's `screenshot-diffs` artifact when `verifyRoborazziDebug` fails, instead of taking those three screenshots by hand. Say so in your comment (rule 55). A screen or state they don't cover still gets the manual pass.
 4. Check TalkBack labels and contrast on what changed, per `docs/accessibility.md`.
 5. Comment on the PR in the layout of `docs/qa-comment-template.md` (a result table with one row per QA-recipe case; device and build; accessibility; screenshots; timings; what you couldn't test). Work from the PR's **QA recipe**; if it's missing or doesn't reach the state, ask the dev for it instead of working it out. If everything passed, add the `qa-verified` label. If not, `dev_wake` the owning dev seat with the failures.
 

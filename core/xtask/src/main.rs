@@ -97,12 +97,13 @@ Commands:
   test      cargo test --workspace, then the fixture loader tests (#289)
   deny      cargo deny check, then a check that android/app/licences/rust-licences.txt
             is current (needs cargo-about 0.9.3)
-  android   ktlintCheck, lintDebug, testDebugUnitTest, assembleDebug and checkFreeDependencies
+  android   ktlintCheck, lintDebug, verifyRoborazziDebug (the unit tests and screenshot
+            tests), assembleDebug and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that
             each APK packages its own core (the debug one has the fixture loader)
   android-lint, android-test, android-apk
             the android step in three parts, for CI's parallel jobs (#604): ktlintCheck
-            then lintDebug; testDebugUnitTest; and the APK builds and checks. Only with
+            then lintDebug; verifyRoborazziDebug; and the APK builds and checks. Only with
             --only (or as a command); a plain ci runs android
   bindings  generate Kotlin and Swift bindings into core/target/bindings/
   fuzz <target> [--seconds N]
@@ -651,10 +652,12 @@ fn android(ctx: &Ctx) -> Result<Outcome, Error> {
     // and proves the app really builds, not only that it lints and tests.
     // checkFreeDependencies (M6-04): the release build is free software
     // only, as F-Droid requires.
+    // verifyRoborazziDebug is testDebugUnitTest that also compares the
+    // screenshot tests with their goldens (#605), failing on a diff.
     let args = [
         "ktlintCheck",
         "lintDebug",
-        "testDebugUnitTest",
+        "verifyRoborazziDebug",
         "assembleDebug",
         "checkFreeDependencies",
     ];
@@ -679,13 +682,15 @@ fn android_lint(ctx: &Ctx) -> Result<Outcome, Error> {
     Ok(Outcome::Passed)
 }
 
-/// `android`'s unit tests (#604).
+/// `android`'s unit tests (#604), with the screenshot tests compared against
+/// their goldens (#605): `verifyRoborazziDebug` is `testDebugUnitTest` that
+/// also fails on a screenshot diff.
 fn android_test(ctx: &Ctx) -> Result<Outcome, Error> {
     let (dir, wrapper) = match gradle_wrapper(ctx) {
         Ok(found) => found,
         Err(skipped) => return Ok(skipped),
     };
-    Ok(gradle_run(&dir, &wrapper, &["testDebugUnitTest"])?.unwrap_or(Outcome::Passed))
+    Ok(gradle_run(&dir, &wrapper, &["verifyRoborazziDebug"])?.unwrap_or(Outcome::Passed))
 }
 
 /// `android`'s builds (#604): the debug APK and the free-dependencies check,
