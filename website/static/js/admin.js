@@ -162,7 +162,9 @@
       slim: (data) => list(data && data.workflow_runs).map(slimRun),
     },
     releases: {
-      path: "/releases?per_page=10",
+      // 30, not 10: debug-latest is one release updated in place, so it
+      // sorts by when it was first made, behind the nightlies (#712).
+      path: "/releases?per_page=30",
       slim: (data) =>
         list(data).map((r) => ({
           name: text(r && r.name),
@@ -170,7 +172,13 @@
           draft: Boolean(r && r.draft),
           published_at: text(r && r.published_at),
           commitish: text(r && r.target_commitish),
-          assets: list(r && r.assets).map((a) => ({ name: text(a && a.name), url: text(a && a.browser_download_url) })),
+          assets: list(r && r.assets).map((a) => ({
+            name: text(a && a.name),
+            url: text(a && a.browser_download_url),
+            size: Number(a && a.size) || 0,
+            // GitHub's own SHA-256 of the file, as "sha256:<64 hex>".
+            sha256: (text(a && a.digest).match(/^sha256:([0-9a-f]{64})$/) || [])[1] || "",
+          })),
         })),
     },
     issues: {
@@ -400,6 +408,38 @@
     return wrap;
   }
 
+  // Downloads (#712): the newest nightly test build and the debug build
+  // (debug-latest), each with its commit, date, size and SHA-256.
+  function megabytes(bytes) {
+    return bytes > 0 ? `${(bytes / 1048576).toFixed(1)} MB` : "";
+  }
+
+  function download(release, label, warning) {
+    const box = node("div", "admin-download-row");
+    box.append(node("h3", "admin-download-title", label));
+    if (!release) {
+      box.append(node("p", "admin-empty", "None yet."));
+      return box;
+    }
+    if (warning) box.append(node("p", "admin-warning", warning));
+    const apk = list(release.assets).find((a) => a.name.endsWith(".apk") && a.url.startsWith(`${REPO}/releases/download/`));
+    if (apk) box.append(link(apk.url, `Download ${apk.name}`, "button button-primary admin-download"));
+    const meta = node("p", "admin-meta");
+    const commit = isSha(release.commitish) ? release.commitish : (release.name.match(SHA) || [])[0];
+    meta.append(node("span", null, release.name || release.tag), " · ", when(release.published_at));
+    if (isSha(commit)) meta.append(" · ", link(`${REPO}/commit/${commit}`, commit.slice(0, 7), "admin-num"));
+    if (apk && apk.size) meta.append(` · ${megabytes(apk.size)}`);
+    box.append(meta);
+    if (apk && apk.sha256) {
+      const sum = node("p", "admin-meta admin-sha");
+      sum.append("SHA-256 ", node("code", null, apk.sha256));
+      const sums = list(release.assets).find((a) => a.name === "SHA256SUMS" && a.url.startsWith(`${REPO}/releases/download/`));
+      if (sums) sum.append(" · ", link(sums.url, "SHA256SUMS"));
+      box.append(sum);
+    }
+    return box;
+  }
+
   function renderBuild() {
     const target = $("admin-build");
     if (!target) return;
@@ -409,18 +449,19 @@
       target.append(node("p", "admin-empty", "Not available yet."));
       return;
     }
-    const build = list(releases).find((r) => !r.draft && r.tag.startsWith("test-build-"));
-    if (!build) {
-      target.append(node("p", "admin-empty", "No test build yet."));
-      return;
-    }
-    const apk = list(build.assets).find((a) => a.name.endsWith(".apk") && a.url.startsWith(`${REPO}/releases/download/`));
-    if (apk) target.append(link(apk.url, `Download ${apk.name}`, "button button-primary admin-download"));
-    const meta = node("p", "admin-meta");
-    meta.append(node("span", null, build.name || build.tag), " · ", when(build.published_at));
-    const commit = isSha(build.commitish) ? build.commitish : (build.name.match(SHA) || [])[0];
-    if (isSha(commit)) meta.append(" · ", link(`${REPO}/commit/${commit}`, commit.slice(0, 7), "admin-num"));
-    target.append(meta);
+    // Newest first by publish time: GitHub lists releases by when they were
+    // created, which isn't always the order they were published.
+    const all = list(releases)
+      .filter((r) => !r.draft)
+      .sort((a, b) => time(b.published_at) - time(a.published_at));
+    target.append(
+      download(all.find((r) => r.tag.startsWith("test-build-")), "Nightly test build"),
+      download(
+        all.find((r) => r.tag === "debug-latest"),
+        "Debug build (latest main)",
+        "Test data only. This is app.mailcrane.debug, signed with the project's public debug key (ADR 0011): anyone can build an update for it, so never add a real account.",
+      ),
+    );
   }
 
   function renderPrs() {
