@@ -26,7 +26,8 @@ Closes #
      - needs, destroys and adb-testable let QA plan a session (#719): checks that need the same state go
        together, and checks that destroy state go last. Examples:
        needs: dev-mail test@example.org account | Load test mail | a waking snooze | none
-       destroys: app data (clear) | the test account | nothing
+       destroys: app data (pm clear, or a first-run recipe) | every account (an instrumented run,
+         connectedDebugAndroidTest, uninstalls the debug app) | the test account | nothing
        adb-testable: yes (all steps scriptable with adb or Maestro) | partly (the swipe isn't) | no (why) -->
 
 **needs:**
