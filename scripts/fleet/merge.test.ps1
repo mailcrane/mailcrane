@@ -19,6 +19,7 @@ Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $all = $args -join ' '
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { $env:FAKE_THREADS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'mergeQueueEntry') { $env:FAKE_STATE; exit 0 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'merge') {
@@ -38,7 +39,9 @@ function New-Pr {
         labels = @($Labels | ForEach-Object { @{ name = $_ } })
         author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
-        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }, @{ name = 'ci-ok'; conclusion = $Ci }, @{ name = 'ci-ok'; conclusion = 'SUCCESS' })
+        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' },
+            @{ name = 'ci-ok'; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
+            @{ name = 'ci-ok'; conclusion = 'SUCCESS' })
         mergeable = $Mergeable
     } | ConvertTo-Json -Depth 5 -Compress
 }
@@ -64,7 +67,12 @@ function Test-Merge([string] $What, [string] $Pr, [int] $Code, [string] $Expect,
 
 try {
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
+    $env:FAKE_JOBS = ''
     Test-Merge 'red CI' (New-Pr -Ci 'FAILURE') 2 'ci-ok on the head is failure'
+    # The fast fail marks the failed job cancelled; the refusal still names the step (#681).
+    $env:FAKE_JOBS = 'test > Run the core tests'
+    Test-Merge 'red CI names the first failed step' (New-Pr -Ci 'CANCELLED') 2 'is cancelled, not success\. First failed step: test > Run the core tests\.'
+    $env:FAKE_JOBS = ''
     Test-Merge 'CI still running' (New-Pr -Ci '') 2 'ci-ok on the head is'
     Test-Merge 'open thread' (New-Pr) 2 '1 review thread' -Threads '1'
     Test-Merge 'wrong base' (New-Pr -Base 'feature-x') 2 "base is 'feature-x'"
@@ -72,6 +80,9 @@ try {
     Test-Merge 'head moved' (New-Pr) 2 'the head moved' -Extra @('-ReviewedHead', '1234567')
     Test-Merge 'no fleet label' (New-Pr -Labels @()) 2 'no fleet label'
     Test-Merge 'a person''s PR' (New-Pr -Author 'someone-else') 2 'opened by someone-else'
+    # #609: Renovate's PRs pass only with the dependencies label.
+    Test-Merge 'Renovate with dependencies' (New-Pr -Author 'app/renovate' -Labels @('fleet', 'dependencies')) 0 'a Renovate dependency PR' -Extra @('-DryRun')
+    Test-Merge 'Renovate without dependencies' (New-Pr -Author 'app/renovate') 2 'app/renovate without the dependencies label'
     Test-Merge 'conflict' (New-Pr -Mergeable 'CONFLICTING') 2 'merge conflict'
     Test-Merge 'closed' (New-Pr -State 'CLOSED') 2 'is closed'
     Test-Merge 'dry run' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')

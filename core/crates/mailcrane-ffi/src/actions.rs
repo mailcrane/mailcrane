@@ -146,6 +146,11 @@ pub struct BulkApplied {
     /// Some messages were deleted for good (they were in Trash, or the
     /// account has none) rather than moved to Trash.
     pub deleted_for_good: bool,
+    /// Messages left as they were because they're coming back from snooze
+    /// right now (#544); the app says so. A selection that is all waking
+    /// fails with `Waking` instead.
+    #[uniffi(default = 0)]
+    pub skipped_waking: u32,
 }
 
 /// What [`SyncEngine::undo_bulk_action`] did.
@@ -182,6 +187,14 @@ fn expand(
 }
 
 /// Unix seconds now. A clock before 1970 counts as 0; it only delays retries.
+/// Unix milliseconds, for the Undo hold (#644 review).
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -208,9 +221,72 @@ impl SyncEngine {
         Ok(applied.filter(|a| a.queued).map(|a| a.account.0))
     }
 
+    /// [`SyncEngine::apply_action`] for an action offered with Undo (a
+    /// swipe): queued, but no replay sends it for the Undo window (5 s, held
+    /// 6 s because the queue keeps whole seconds), whichever path replays
+    /// meanwhile: the live session, a refresh, a send (#640). Replay it with
+    /// [`SyncEngine::replay_actions`] after the window.
+    pub fn apply_undoable_action(
+        &self,
+        message_ids: Vec<i64>,
+        action: MessageAction,
+    ) -> Result<Option<i64>, ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
+        let listener = ListenerAdapter(self.listener.clone());
+        let applied = actions::apply_undoable_action(
+            &store,
+            &ids,
+            action.into(),
+            now(),
+            actions::undo_due(now_ms()),
+            &listener,
+        )?;
+        Ok(applied.filter(|a| a.queued).map(|a| a.account.0))
+    }
+
+    /// [`SyncEngine::apply_bulk_action`] offered with Undo, held in the queue
+    /// for the Undo window as [`SyncEngine::apply_undoable_action`] (#640).
+    pub fn apply_undoable_bulk_action(
+        &self,
+        selection: BulkSelection,
+        action: MessageAction,
+    ) -> Result<BulkApplied, ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        let ids = expand(&store, selection)?;
+        let listener = ListenerAdapter(self.listener.clone());
+        let applied = actions::apply_undoable_bulk_action(
+            &store,
+            &ids,
+            action.into(),
+            now(),
+            actions::undo_due(now_ms()),
+            &listener,
+        )?;
+        Ok(BulkApplied {
+            account_ids: applied.accounts.into_iter().map(|a| a.0).collect(),
+            message_ids: applied.messages.into_iter().map(|m| m.0).collect(),
+            deleted_for_good: applied.deleted_for_good,
+            skipped_waking: u32::try_from(applied.skipped_waking.len()).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// When the account's next queued action may be sent, in Unix seconds:
+    /// an action still in its Undo window, or one backing off. `None` with
+    /// nothing queued. The app schedules a replay for it, so a held action
+    /// is sent when its window ends, also after a restart (#644 review).
+    pub fn next_action_due(&self, account_id: i64) -> Result<Option<i64>, ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        store
+            .next_action_due(AccountId(account_id))
+            .map_err(|_| ActionFailure::Storage)
+    }
+
     /// Multi-select (M4-14): applies `action` to everything in `selection`,
-    /// across folders and accounts, all or nothing, one queued op per
-    /// folder. Delete moves to each account's Trash, or deletes for good in
+    /// across folders and accounts, one queued op per folder. A move or
+    /// delete leaves out messages coming back from snooze and counts them in
+    /// `skipped_waking` (#544); everything else is all or nothing, and a
+    /// selection that is all waking fails with `Waking`. Delete moves to each account's Trash, or deletes for good in
     /// Trash or without one. A move needs messages of one account
     /// (`MixedAccounts` otherwise). Doesn't wait for a running sync.
     pub fn apply_bulk_action(
@@ -226,6 +302,7 @@ impl SyncEngine {
             account_ids: applied.accounts.into_iter().map(|a| a.0).collect(),
             message_ids: applied.messages.into_iter().map(|m| m.0).collect(),
             deleted_for_good: applied.deleted_for_good,
+            skipped_waking: u32::try_from(applied.skipped_waking.len()).unwrap_or(u32::MAX),
         })
     }
 
@@ -273,11 +350,19 @@ impl SyncEngine {
         // A local-only account (#289) has no server: its actions are already
         // done locally, so they are confirmed here instead of replayed.
         if self.is_local(account)? {
+            // Only the ops that are due: one still in its Undo window stays
+            // queued, so Undo works in a local account too (#644 review).
             let store = self.open_store()?;
+            let at = now();
+            let mut held = 0u32;
             for op in store.pending_ops(account).map_err(storage)? {
+                if op.next_attempt_at > at {
+                    held = held.saturating_add(1);
+                    continue;
+                }
                 store.complete_op(op.id, true).map_err(storage)?;
             }
-            return Ok(0);
+            return Ok(held);
         }
         let (ops, drafts) = {
             let store = self.open_store()?;
