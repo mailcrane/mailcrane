@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 {% set features = load_data(path="data/features.json") %}
+{% set screens = load_data(path="data/screens.json") %}
 <main class="page-wrap section-wrap page-wide" id="main">
   <p class="eyebrow">Features</p>
   <h1 class="page-title">Everything you need. <span>Nothing watching you.</span></h1>
@@ -25,11 +26,43 @@
         <p class="group-status"><span class="stage-tag {{ status_class }}">{{ status_label }}</span>{% if group.status_note %} {{ group.status_note }}{% endif %}</p>
       </div>
     </div>
+    {#- Each card opens in place to show its status and screenshots (#688). A <details> works without
+        JavaScript; the card's id makes it linkable, and site.js opens the card a link points to. -#}
     <ul class="card-grid">
       {% for item in group.items %}
-      <li class="feature-card{% if item.soon or item.tag %} is-soon{% endif %}">
-        <h3>{{ item.title }}{% if item.tag %} <span class="stage-tag stage-next">{{ item.tag }}</span>{% elif item.soon %} <span class="stage-tag stage-next">Coming soon</span>{% endif %}</h3>
-        <p>{{ item.text }}</p>
+      {%- if item.tag %}{% set item_status = item.tag %}{% set item_class = "stage-next" %}
+      {%- elif item.soon %}{% set item_status = "Coming soon" %}{% set item_class = "stage-next" %}
+      {%- elif group.status == "planned" %}{% set item_status = "Planned" %}{% set item_class = "stage-later" %}
+      {%- else %}{% set item_status = "Works" %}{% set item_class = "stage-done" %}{% endif %}
+      <li class="feature-card{% if item.soon or item.tag %} is-soon{% endif %}" id="{{ item.title | slugify }}">
+        <details class="feature-more">
+          <summary>
+            <h3>{{ item.title }} <span class="stage-tag {{ item_class }}">{{ item_status }}</span></h3>
+            <p>{{ item.text }}</p>
+            <span class="feature-more-hint" aria-hidden="true">Show more</span>
+          </summary>
+          <div class="feature-more-body">
+            {% if item.screens %}
+            <ul class="feature-shots">
+              {% for file in item.screens %}
+              {% for screen in screens %}{% if screen.file == file %}
+              <li>
+                <figure>
+                  <div class="phone-frame phone-{{ screen.theme }}">
+                    <img src="{{ get_url(path='screens/' ~ screen.file) }}" alt="{{ screen.alt }}" width="1080" height="2400" loading="lazy" decoding="async">
+                  </div>
+                  <figcaption>{{ screen.caption }}{% if screen.theme == "dark" %} <span class="theme-tag">Dark</span>{% endif %}</figcaption>
+                </figure>
+              </li>
+              {% endif %}{% endfor %}
+              {% endfor %}
+            </ul>
+            {% else %}
+            <p class="feature-shot-coming">Screenshot coming.</p>
+            {% endif %}
+            <p class="feature-links"><a href="#{{ item.title | slugify }}">Link to this feature</a></p>
+          </div>
+        </details>
       </li>
       {% endfor %}
     </ul>
@@ -37,8 +70,8 @@
   {% endfor %}
 
   <div class="cta-band">
-    <p>Want it on your phone?</p>
-    <a class="button button-primary" href="{{ get_url(path='@/download.md') }}">{{<icon name="download" />}} Download</a>
+    <p>Want to try it?</p>
+    <a class="button button-primary" href="{{ get_url(path='@/alpha.md') }}">Join the alpha</a>
   </div>
 </main>
 {% endblock content %}

@@ -1,5 +1,5 @@
 {
-  "_comment": "Features merged on main. Claim only what is merged; set \"soon\": true for work in progress, or \"tag\" for a short label instead (\"Awaiting Google verification\"). \"highlight\": true puts a card on the home page (keep six to eight). Each group's \"status\" (works, partly or planned) and \"status_note\" is the one place the site says how far an area is; keep it in step with the README's project status table and ROADMAP.md.",
+  "_comment": "Features merged on main. Claim only what is merged; set \"soon\": true for work in progress, or \"tag\" for a short label instead (\"Awaiting Google verification\"). \"highlight\": true puts a card on the home page (keep six to eight). Each group's \"status\" (works, partly or planned) and \"status_note\" is the one place the site says how far an area is; keep it in step with the README's project status table and ROADMAP.md. \"screens\": a list of files from data/screens.json shown when the card is opened on /features/ (#688); a card without one shows \"Screenshot coming\".",
   "groups": [
     {
       "id": "privacy",
@@ -12,20 +12,32 @@
         {
           "title": "Trackers blocked",
           "text": "Tracking pixels and images from 37 known email-tracking services are removed, even when you load images. Each message says how many were blocked and who sent them.",
-          "highlight": true
+          "highlight": true,
+          "screens": [
+            "message-light.png"
+          ]
         },
         {
           "title": "Remote images off by default",
-          "text": "Pictures stored on the sender's server stay hidden until you tap “Load remote images” for that message. They then load without cookies or a referrer."
+          "text": "Pictures stored on the sender's server stay hidden until you tap “Load remote images” for that message. They then load without cookies or a referrer.",
+          "screens": [
+            "message-light.png"
+          ]
         },
         {
           "title": "See where a link really goes",
-          "text": "Tapping a link shows its real destination first, and warns when the link text names a different site, uses an IP address, mixes alphabets or isn't secure. Tracking tags such as utm_source are removed before it opens."
+          "text": "Tapping a link shows its real destination first, and warns when the link text names a different site, uses an IP address, mixes alphabets or isn't secure. Tracking tags such as utm_source are removed before it opens.",
+          "screens": [
+            "settings-dark.png"
+          ]
         },
         {
           "title": "Phishing warnings",
           "text": "A chip shows whether your provider could confirm the sender (SPF, DKIM and DMARC, in plain words), and a warning appears when a sender's name pretends to be a different address.",
-          "highlight": true
+          "highlight": true,
+          "screens": [
+            "phishing-light.png"
+          ]
         },
         {
           "title": "Safe HTML",
@@ -64,7 +76,10 @@
         },
         {
           "title": "Several accounts",
-          "text": "Add as many accounts as you like, each with its own colour and signature. The same account can't be added twice by mistake."
+          "text": "Add as many accounts as you like, each with its own colour and signature. The same account can't be added twice by mistake.",
+          "screens": [
+            "folders-light.png"
+          ]
         },
         {
           "title": "Gmail sign-in",
@@ -83,7 +98,10 @@
         {
           "title": "Unified inbox",
           "text": "See every account's inbox together, with a coloured dot for each account, or switch to one account from the drawer.",
-          "highlight": true
+          "highlight": true,
+          "screens": [
+            "folders-light.png"
+          ]
         },
         {
           "title": "Conversations",
@@ -112,7 +130,10 @@
         },
         {
           "title": "Date headers",
-          "text": "Mail is grouped under Today, Yesterday, This week and then by month, in your language."
+          "text": "Mail is grouped under Today, Yesterday, This week and then by month, in your language.",
+          "screens": [
+            "inbox-light.png"
+          ]
         },
         {
           "title": "Ready offline",
@@ -142,7 +163,10 @@
         },
         {
           "title": "Formatting, attachments and signatures",
-          "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices."
+          "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices.",
+          "screens": [
+            "compose-light.png"
+          ]
         },
         {
           "title": "Smart recipients",
@@ -159,7 +183,10 @@
       "items": [
         {
           "title": "Folders",
-          "text": "Create, rename, move and delete folders from your phone, on IMAP and JMAP accounts. Every change is made on your server too."
+          "text": "Create, rename, move and delete folders from your phone, on IMAP and JMAP accounts. Every change is made on your server too.",
+          "screens": [
+            "folders-light.png"
+          ]
         },
         {
           "title": "Rules",
@@ -213,7 +240,11 @@
         {
           "title": "Dark mode and Material You",
           "text": "Light, dark or follow the system, with colours from your wallpaper on Android 12 and later. HTML mail stays readable in dark mode.",
-          "highlight": true
+          "highlight": true,
+          "screens": [
+            "inbox-dark.png",
+            "settings-dark.png"
+          ]
         },
         {
           "title": "Accessible",

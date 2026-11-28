@@ -44,3 +44,16 @@ systemColorScheme.addEventListener("change", (event) => {
     applyTheme(event.matches ? "dark" : "light");
   }
 });
+
+// /features/ (#688): a link to a feature card (/features/#trackers-blocked)
+// opens that card. Without JavaScript the card is still there, closed.
+function openLinkedFeature() {
+  const id = decodeURIComponent(window.location.hash.slice(1));
+  if (!id) return;
+  const card = document.getElementById(id);
+  const details = card && card.classList.contains("feature-card") ? card.querySelector("details") : null;
+  if (details) details.open = true;
+}
+
+openLinkedFeature();
+window.addEventListener("hashchange", openLinkedFeature);

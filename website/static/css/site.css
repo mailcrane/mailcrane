@@ -1439,3 +1439,86 @@ a.store-button:hover {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* /features/ (#688): each card opens in place. The summary keeps the card's
+   look; the marker is replaced by a "Show more" / "Show less" hint. */
+.feature-more summary {
+  display: block;
+  cursor: pointer;
+  list-style: none;
+}
+
+.feature-more summary::-webkit-details-marker {
+  display: none;
+}
+
+.feature-more summary:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
+
+.feature-more-hint {
+  color: var(--blue);
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.feature-more-hint::after {
+  content: " ▾";
+}
+
+.feature-more[open] .feature-more-hint {
+  font-size: 0;
+}
+
+.feature-more[open] .feature-more-hint::after {
+  content: "Show less ▴";
+  font-size: 0.88rem;
+}
+
+.feature-more-body {
+  margin-top: 14px;
+}
+
+.feature-shots {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 160px));
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.feature-shots figure {
+  margin: 0;
+}
+
+.feature-shots figcaption {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.feature-shot-coming,
+.feature-links {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.feature-links a {
+  color: var(--blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.feature-card:target {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+/* An opened card grows on its own; the others in its row keep their height. */
+.feature-group .card-grid {
+  align-items: start;
+}
