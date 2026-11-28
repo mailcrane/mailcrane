@@ -51,6 +51,7 @@ import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.mailShortcuts
 import app.mailcrane.ui.message.MessageScreen
 import app.mailcrane.ui.messagelist.MessageListScreen
+import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.search.SearchScreen
 import kotlinx.coroutines.Job
@@ -137,6 +138,8 @@ fun MailboxScreen(
             var searchOpenings by rememberSaveable { mutableIntStateOf(0) }
             // An open conversation (M4-02): its thread id and title.
             var openThread by rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }
+            // An Undo a conversation handed over as it closed, for the list to show (#571).
+            var handedUndo by remember { mutableStateOf<UndoOffer?>(null) }
             if (showManageFolders) {
                 BackHandler { showManageFolders = false }
                 ManageFoldersScreen(
@@ -215,7 +218,6 @@ fun MailboxScreen(
             var leaveJob by remember { mutableStateOf<Job?>(null) }
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
-            val afterMoveAction by afterMove.action.collectAsStateWithLifecycle()
             val openMessageAt: (Int) -> Unit = { delta ->
                 val i = listOrder.indexOf(messageId)
                 val next = if (i < 0) listOrder.firstOrNull() else listOrder.getOrNull(i + delta)
@@ -243,7 +245,7 @@ fun MailboxScreen(
                                 leaving.launch {
                                     // The neighbour only if the list it came from still holds it now (#514).
                                     val now = origin?.let { viewModel.idsNow(it) }.orEmpty()
-                                    val next = messageAfterLeaving(neighbours, afterMoveAction, now)
+                                    val next = messageAfterLeaving(neighbours, afterMove.action(), now)
                                     // Nothing opened meanwhile: opening any message cancels this job.
                                     if (openMessage == null) openMessage = next
                                 }
@@ -287,6 +289,7 @@ fun MailboxScreen(
                             openMessage = it
                         },
                         onShownMessages = { threadOrder = it },
+                        onUndoHandOff = { handedUndo = it },
                     )
                     return
                 }
@@ -390,6 +393,7 @@ fun MailboxScreen(
                                 openMessage = it
                             },
                             onShownMessages = { threadOrder = it },
+                            onUndoHandOff = { handedUndo = it },
                         )
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {
@@ -449,6 +453,8 @@ fun MailboxScreen(
                                 notice = notice,
                                 onNoticeShown = onNoticeShown,
                                 onShownMessages = { listOrder = it },
+                                handedUndo = handedUndo,
+                                onHandedUndoShown = { handedUndo = null },
                             )
                         }
                 }

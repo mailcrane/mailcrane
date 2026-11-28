@@ -12,6 +12,7 @@
 #   android-apk   the debug and release builds and their checks; uploads the
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
+#   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   ci-ok         passes only if every job above passed or was rightly skipped
 #   auto-ready    marks a green fleet draft ready for review, unless it has the
 #                 wip label (#639)
@@ -22,13 +23,19 @@
 # run, so ci-ok fails within minutes instead of waiting for the slowest job.
 #
 # What `changes` picks, from the files a pull request or merge group changes
-# (renames count as both paths):
+# (renames count as both paths); #729 measured fleet-only PRs running every job:
 #   docs only (docs/**, website/**, *.md at the top level)
 #            every job is skipped; ci-ok still runs and passes
-#   android/** (and docs) only
-#            the five Linux jobs run; windows is skipped
-#   anything else, every push to main and every hand-started run
-#            every job
+#   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
+#            lint, and fleet when scripts/fleet changed
+#   android/**   lint, test, android-lint, android-test, android-apk
+#   .github/workflows/**, .github/actions/**   every job
+#   anything else (core/**, any other path, a new top-level file)
+#            every job but fleet
+# It fails closed: windows is skipped only when every changed file is docs,
+# fleet or android/**, and android-apk only when every file is docs or fleet.
+# Every push to main and every hand-started run checks everything, so what a
+# class leaves out (an APK build after a fixtures change) still runs there.
 # docs/dev-mail.md counts as code: an xtask test reads it. The Linux jobs
 # always run together: checks cross the tree (strings, licences, the release
 # guard, the core's Android-only code, the OAuth redirect), so no finer split
@@ -64,8 +71,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
+      apk: ${{ steps.pick.outputs.apk }}
       windows: ${{ steps.pick.outputs.windows }}
+      fleet: ${{ steps.pick.outputs.fleet }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,13 +124,20 @@ jobs:
               ;;
           esac
           # Pushes to main and hand-started runs check everything.
+          lint=true
           linux=true
+          apk=true
           windows=true
+          fleet=true
           if [ -n "$base" ]; then
             # --no-renames: a move out of android/ lists its old path too.
             files="$(git diff --name-only --no-renames "$base" HEAD)"
             printf 'changed files:\n%s\n' "$files"
             android=false
+            core=false
+            fleet_files=false
+            fleet_scripts=false
+            workflows=false
             other=false
             while IFS= read -r f; do
               case "$f" in
@@ -128,25 +145,49 @@ jobs:
                 docs/dev-mail.md) other=true ;;
                 docs/* | website/*) ;;
                 android/*) android=true ;;
+                core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
+                .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
+                .github/workflows/* | .github/actions/*) workflows=true; other=true ;;
                 */*) other=true ;;
                 *.md) ;;
                 *) other=true ;;
               esac
             done <<< "$files"
-            if [ "$other" = false ]; then
-              windows=false
-              linux="$android"
+            code=false
+            if [ "$android" = true ] || [ "$core" = true ] || [ "$other" = true ]; then
+              code=true
             fi
+            # Pull requests and merge groups alike (#729): the queue builds
+            # several entries at once, each a full run. Pushes to main check
+            # everything, so anything a class leaves out still runs there.
+            # Fails closed: a job is skipped only when every changed file is in
+            # a class known not to need it; any other path (a new top-level file,
+            # .cargo, .github/actions) runs it.
+            linux="$code"
+            lint=false
+            if [ "$code" = true ] || [ "$fleet_files" = true ]; then lint=true; fi
+            # Skipped only for docs and fleet files.
+            apk="$code"
+            # Skipped only for docs, fleet files and android/**.
+            windows=false
+            if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
+            # Its tests only cover scripts/fleet.
+            fleet="$fleet_scripts"
+            if [ "$workflows" = true ]; then fleet=true; fi
           fi
-          echo "linux=$linux windows=$windows"
+          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet"
           {
+            echo "lint=$lint"
             echo "linux=$linux"
+            echo "apk=$apk"
             echo "windows=$windows"
+            echo "fleet=$fleet"
           } >> "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -307,7 +348,7 @@ jobs:
 
   android-apk:
     needs: changes
-    if: needs.changes.outputs.linux == 'true'
+    if: needs.changes.outputs.apk == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -389,9 +430,55 @@ jobs:
           echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
           gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
+  # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
+  # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
+  # Every scripts/fleet/*.test.ps1 and test-*.ps1 runs, so a new one needs no
+  # change here.
+  fleet:
+    needs: changes
+    if: needs.changes.outputs.fleet == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fleet script tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @(Get-ChildItem scripts/fleet -File |
+            Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } |
+            Sort-Object Name)
+          $failed = @()
+          foreach ($t in $tests) {
+            Write-Host "== $($t.Name)"
+            & powershell -NoProfile -File $t.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $t.Name }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
+            exit 1
+          }
+          Write-Host "$($tests.Count) fleet test scripts passed"
+
+      - name: Cancel the rest of the run
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ github.job }}
+        run: |
+          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
+          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+
   ci-ok:
     if: always()
-    needs: [changes, lint, test, android-lint, android-test, android-apk, windows]
+    needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -410,12 +497,17 @@ jobs:
           ANDROID_TEST: ${{ needs.android-test.result }}
           ANDROID_APK: ${{ needs.android-apk.result }}
           WINDOWS: ${{ needs.windows.result }}
+          FLEET: ${{ needs.fleet.result }}
+          NEED_LINT: ${{ needs.changes.outputs.lint }}
           NEED_LINUX: ${{ needs.changes.outputs.linux }}
+          NEED_APK: ${{ needs.changes.outputs.apk }}
           NEED_WINDOWS: ${{ needs.changes.outputs.windows }}
+          NEED_FLEET: ${{ needs.changes.outputs.fleet }}
         run: |
-          echo "changes=$CHANGES; linux jobs ($NEED_LINUX): lint=$LINT test=$TEST" \
-            "android-lint=$ANDROID_LINT android-test=$ANDROID_TEST android-apk=$ANDROID_APK;" \
-            "windows ($NEED_WINDOWS): $WINDOWS"
+          echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
+            "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
+            "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
+            "fleet ($NEED_FLEET): $FLEET"
           [ "$CHANGES" = success ] || exit 1
           # check <needed> <result>
           check() {
@@ -425,10 +517,13 @@ jobs:
               *) exit 1 ;;
             esac
           }
-          for result in "$LINT" "$TEST" "$ANDROID_LINT" "$ANDROID_TEST" "$ANDROID_APK"; do
+          check "$NEED_LINT" "$LINT"
+          for result in "$TEST" "$ANDROID_LINT" "$ANDROID_TEST"; do
             check "$NEED_LINUX" "$result"
           done
+          check "$NEED_APK" "$ANDROID_APK"
           check "$NEED_WINDOWS" "$WINDOWS"
+          check "$NEED_FLEET" "$FLEET"
 
       # A failed job cancels the rest of the run (fast fail), and that marks the
       # failed job itself cancelled as well, so the results above can all say
