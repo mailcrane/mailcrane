@@ -44,10 +44,9 @@ on:
     paths: [docs/privacy.md]
   workflow_dispatch:
 
+# Read-only by default; the sync job alone gets write scopes (#608).
 permissions:
-  contents: write
-  pull-requests: write
-  issues: read
+  contents: read
 
 jobs:
   website:
@@ -63,11 +62,11 @@ jobs:
       run:
         working-directory: website
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: website
       - name: Check out the privacy policy from main
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: website/.policy
@@ -100,7 +99,7 @@ jobs:
       - name: Check links offline
         run: lychee --offline public/
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/public
 
@@ -122,7 +121,7 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   sync:
     if: github.event_name != 'push' && (github.event_name != 'issues' || startsWith(github.event.issue.title, '['))
@@ -133,6 +132,12 @@ jobs:
     concurrency:
       group: roadmap-sync
       cancel-in-progress: false
+    # Pushes the sync branch and opens and merges its PR (with the built-in
+    # token when the roadmap app isn't set up).
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
     env:
       BRANCH: bot/roadmap-sync
       # Secrets can't be tested in `if:`; this says only whether one is set.
@@ -166,7 +171,7 @@ jobs:
               echo "::notice::ROADMAP_APP_ID or ROADMAP_APP_PRIVATE_KEY isn't set, so the sync PR uses the built-in token. GitHub doesn't run CI for it until a maintainer approves the run (see the setup note at the top of roadmap-sync.yml)." ;;
           esac
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           # Pushes made with this token start CI on the sync PR.
