@@ -18,7 +18,7 @@ Check a head only once review has no important findings left and `ci-ok` is gree
 
    Put everything back afterwards. Clipboard sharing stays off; check screenshots taken with the keyboard open for clipboard suggestions before sharing them. Save them under `.worktrees/qa-artifacts/<pr>/` and send them in `qa` with `dev_send_file`.
 4. Check TalkBack labels and contrast on what changed, per `docs/accessibility.md`.
-5. Comment on the PR: what you ran, on which emulator image and API level, what passed, what failed, and what you couldn't test. If everything passed, add the `qa-verified` label. If not, `dev_wake` the owning dev seat with the failures.
+5. Comment on the PR in the layout of `docs/qa-comment-template.md` (a result table with one row per QA-recipe case; device and build; accessibility; screenshots; timings; what you couldn't test). Work from the PR's **QA recipe**; if it's missing or doesn't reach the state, ask the dev for it instead of working it out. If everything passed, add the `qa-verified` label. If not, `dev_wake` the owning dev seat with the failures.
 
 No real mail accounts, ever. For mail on screen use **Load test mail** (debug Settings), or for account setup, sync and sending run `cargo xtask dev-mail` (docs/dev-mail.md) and add its test account on the emulator. If the emulator doesn't have the dev CA installed yet, say so and use Load test mail instead.
 
