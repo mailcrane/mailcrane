@@ -349,6 +349,11 @@
     <!-- Accounts (M4-01) -->
     <string name="accounts_title">Accounts</string>
     <string name="all_inboxes">All inboxes</string>
+    <!-- Settings: which view the app opens on (M4-16) -->
+    <string name="settings_start_view">Open the app on</string>
+    <!-- %1$s: an account's email address -->
+    <string name="start_view_account">%1$s inbox</string>
+    <string name="start_view_last">Last used</string>
     <string name="accounts_add">Add account</string>
     <string name="accounts_remove">Remove</string>
     <string name="accounts_cancel">Cancel</string>
@@ -508,7 +513,9 @@
     <string name="snooze_woken_title">Back from snooze</string>
     <string name="snooze_woken_no_subject">(no subject)</string>
     <string name="action_undone">The server didn’t accept a change, so it was undone</string>
-    <string name="action_dropped_folder_reset">Some changes made offline couldn’t be applied, because the server reset that folder</string>
+    <string name="action_dropped_folder_reset">Some changes couldn’t be applied, because the folder was refreshed from the server</string>
+    <!-- #541: a move or delete was partly done on the server when the folder was refreshed, and couldn't be finished -->
+    <string name="action_unfinished_folder_reset">A move or delete couldn’t be finished after the folder was refreshed from the server. A moved message may be in two folders, or a deleted one may still be there.</string>
 
     <!-- Account setup, debug builds only (#559): their signing key is public, so they must never hold a real account -->
     <string name="debug_account_warning_title">This is a debug build</string>

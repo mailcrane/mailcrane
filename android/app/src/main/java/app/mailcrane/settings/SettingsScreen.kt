@@ -249,6 +249,7 @@ fun SettingsScreen(
             AccountsSection(accounts, onAddAccount, onRemoveAccount, onOpen = { openAccount = it })
         }
         ReadingSection()
+        if (accounts.isNotEmpty()) StartViewSection(accounts)
         NotificationsSection()
         PushSection()
         AppLockSection()
