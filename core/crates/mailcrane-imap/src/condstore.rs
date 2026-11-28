@@ -145,6 +145,8 @@ impl Session {
             .await?;
         expect_ok(&done)?;
         let info = select_info(&done.untagged)?;
+        // A SELECT like any other: the folder is now selected (#612).
+        self.selected = Some((raw_name.to_owned(), info));
         let mut vanished = Vec::new();
         for u in &done.untagged {
             if let Untagged::Vanished { uids, .. } = u {

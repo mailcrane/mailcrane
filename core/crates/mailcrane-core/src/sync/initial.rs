@@ -6,6 +6,7 @@
 //! again fetches only what is missing.
 
 use super::convert::header_row;
+use super::incremental::Strategy;
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
 use mailcrane_imap::{ImapError, SelectInfo, Session};
 use mailcrane_mime::Disposition;
@@ -220,11 +221,15 @@ impl<'a> FolderSyncer<'a> {
         }
     }
 
-    /// Syncs a folder: records `UIDVALIDITY` and `UIDNEXT`, then fetches
-    /// headers for the newest `initial_count` messages that are not stored
-    /// yet, newest batch first. If `UIDVALIDITY` changed, the folder's
-    /// cached messages are deleted first (RFC 9051 §2.3.1.1). Returns how
-    /// many messages were stored. On failure a `SyncError` event is sent.
+    /// Syncs a folder, as a pull-to-refresh does: brings it up to date with
+    /// the server (new messages stored, messages moved or deleted elsewhere
+    /// deleted, flags changed elsewhere applied, through
+    /// [`Self::sync_changes`]), then fetches headers for any of the newest
+    /// `initial_count` messages still missing, newest batch first. The first
+    /// sync of a folder records `UIDVALIDITY` and `UIDNEXT`; if
+    /// `UIDVALIDITY` changed, the folder's cached messages are deleted first
+    /// (RFC 9051 §2.3.1.1). Returns how many new messages were stored. On
+    /// failure a `SyncError` event is sent.
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let result = self.sync_folder_inner(folder).await;
         self.report(result)
@@ -267,19 +272,35 @@ impl<'a> FolderSyncer<'a> {
             .get_folder(folder)?
             .ok_or(SyncError::UnknownFolder)?;
         let info = self.session.select(&row.details.remote_name).await?;
-        let changed = self.reset_if_renumbered(folder, row.details.uidvalidity, &info)?;
+        let changed = self
+            .reset_if_renumbered(folder, row.details.uidvalidity, &info)
+            .await?;
         Ok((row.details.remote_name, info, changed))
     }
 
     /// Clears the folder's cache if the server's `UIDVALIDITY` is not the
-    /// stored one (RFC 9051 §2.3.1.1). Returns whether it did.
-    pub(super) fn reset_if_renumbered(
-        &self,
+    /// stored one (RFC 9051 §2.3.1.1). Returns whether it did. The folder
+    /// must be selected: half-done actions queued there are finished in it
+    /// first (#541).
+    pub(super) async fn reset_if_renumbered(
+        &mut self,
         folder: FolderId,
         stored: Option<i64>,
         info: &SelectInfo,
     ) -> Result<bool, SyncError> {
         let changed = stored != Some(i64::from(info.uidvalidity));
+        if changed && stored.is_some() {
+            // Half-done moves and deletes first, in the selected folder; on
+            // a failure the folder isn't reset, so the next sync tries
+            // again (#541).
+            match crate::actions::finish_half_done(self.store, self.session, folder).await {
+                Ok(_) => {}
+                Err(mailcrane_imap::ChangeError::Imap(e)) => return Err(SyncError::Imap(e)),
+                Err(mailcrane_imap::ChangeError::Refused { .. }) => {
+                    return Err(SyncError::Imap(ImapError::Protocol))
+                }
+            }
+        }
         if changed {
             if stored.is_some() {
                 tracing::info!(
@@ -312,12 +333,31 @@ impl<'a> FolderSyncer<'a> {
         Ok(row.details.selectable)
     }
 
+    /// A refresh brings the folder fully up to date: new messages, and also
+    /// messages moved or deleted elsewhere and flags changed elsewhere
+    /// (#612), through [`Self::sync_changes`]'s best strategy. Before #612 it
+    /// only fetched new messages, so a pull-to-refresh never noticed a move,
+    /// and the list stayed wrong until the app restarted. A folder with
+    /// nothing stored, or renumbered, still gets a first sync there; a
+    /// `\Noselect` folder still does nothing.
+    ///
+    /// The incremental strategies only look above and within what is
+    /// stored, so the refresh then also fills in any of the newest
+    /// [`SyncConfig::initial_count`] that are missing, with one windowed
+    /// `UID SEARCH` (#282), as every refresh did before #612: a first sync
+    /// cut short, a window shrunk by deletions, or a message whose headers
+    /// couldn't be read last time.
     async fn sync_folder_inner(&mut self, folder: FolderId) -> Result<usize, SyncError> {
-        if !self.selectable(folder)? {
-            return Ok(0);
+        let report = self.sync_changes_inner(folder).await?;
+        if matches!(report.strategy, Strategy::NotSelectable | Strategy::Initial) {
+            // Nothing to do, or the first sync just filled the newest.
+            return Ok(report.new);
         }
-        let (_, info, _) = self.select(folder).await?;
-        self.fill_newest(folder, &info).await
+        let Some(info) = self.session.selected_info() else {
+            return Ok(report.new);
+        };
+        let filled = self.fill_newest(folder, &info).await?;
+        Ok(report.new.saturating_add(filled))
     }
 
     /// With the folder selected: fetches the newest `initial_count`
