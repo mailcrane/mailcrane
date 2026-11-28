@@ -19,7 +19,12 @@ Flags: CONFLICT, CI-FAIL (with the step), NO-CI (the head has had no CI for over
 QUEUE-EJECTED, IDLE (over 60 minutes with no activity, while waiting on someone), and READY-TO-QUEUE
 (cleared at the head, green, QA done or not needed, not queued).
 
-A second table flags issues whose state disagrees with merged work (#716), reporting only:
+Two more tables (#738): IDLE SEATS, the seats with no board item In progress or In review (QA: in
+QA), each with the oldest agent-ready issue in its lane (the $Lanes table) that's free, unblocked and
+touches no open fleet PR's files; and DECISIONS, every item labelled needs-lead with its age and the
+seat that asked, flagged DECISION-STALE over 15 minutes with the alert line to post (rule 98).
+
+A further table flags issues whose state disagrees with merged work (#716), reporting only:
 ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, but it's open) and
 ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
 all unmerged).
@@ -94,6 +99,27 @@ query($o: String!, $n: String!) {
             __typename
             ... on ClosedEvent { closer { __typename ... on PullRequest { number merged } ... on Commit { oid } } }
             ... on CrossReferencedEvent { willCloseTarget source { __typename ... on PullRequest { number merged } } }
+          }
+        }
+      }
+    }
+    readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
+      nodes { number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } } }
+    }
+    leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
+      nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
+    }
+    leadPrs: pullRequests(states: OPEN, labels: ["needs-lead"], first: 50) {
+      nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
+    }
+  }
+  organization(login: $o) {
+    projectV2(number: 1) {
+      items(first: 100) {
+        nodes {
+          content { __typename ... on Issue { number state } ... on PullRequest { number state } }
+          fieldValues(first: 20) {
+            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
           }
         }
       }
@@ -217,6 +243,122 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
     return , $rows
 }
 
+# Lanes (rule 90), in one table so a lane change is one edit here. The first rule an issue matches gives
+# the seats that may take it; an issue no rule matches has no lane and is never suggested.
+$Lanes = @(
+    @{ Seats = @('dev3'); Rule = 'crypto'; Match = { param($i) $i.Labels -contains 'security' -and "$($i.Title) $($i.Body)" -match '(?i)openpgp|s/mime|\bsmime\b|\bpgp\b' } },
+    @{ Seats = @('dev2'); Rule = 'CI YAML or Gradle'; Match = { param($i) $i.Labels -contains 'area:ci' -and "$($i.Body)" -match '\.github/workflows/|\.gradle\b|gradle\.kts|gradle\.properties' } },
+    @{ Seats = @('docs'); Rule = 'fleet scripts and docs'; Match = { param($i) $i.Labels -contains 'area:docs' -or ($i.Labels -contains 'area:ci' -and "$($i.Body)" -match 'scripts/fleet/') } },
+    @{ Seats = @('dev1', 'dev2', 'dev3'); Rule = 'android'; Match = { param($i) $i.Labels -contains 'area:android' } }
+)
+$Seats = @('dev1', 'dev2', 'dev3', 'docs', 'qa')
+# An issue with one of these labels is never suggested.
+$NotNow = @('blocked', 'needs-human', 'post-1.0', 'needs-lead')
+
+# File paths named in free text (an issue's spec), as overlap.ps1 reads them (#647).
+function Get-PathsIn([string] $Text) {
+    $found = [regex]::Matches($Text, '(?<![\w/.-])(?:[\w.-]+/)*[\w-][\w.-]*\.(?:kts?|rs|sql|ya?ml|md|ps1|sh|xml|toml|json|py|eml)\b')
+    return @($found | ForEach-Object { $_.Value.TrimStart('./') } | Sort-Object -Unique)
+}
+
+# A board item's single-select field, by name.
+function Get-BoardField($Item, [string] $Name) {
+    foreach ($v in $Item.fieldValues.nodes) { if ($v.field.name -eq $Name) { return "$($v.name)" } }
+    return $null
+}
+
+# Idle seats and, for each idle dev or docs seat, the next item it could take (#738). From the board's
+# Seat and Status fields (project write) and issue labels (triage); never comment text (rule 96).
+function Get-SeatRows($Data) {
+    $repo = $Data.data.repository
+    $items = @($Data.data.organization.projectV2.items.nodes | Where-Object { $_.content.state -eq 'OPEN' })
+    $busy = @{}
+    $seatOfIssue = @{}
+    $onBoard = @{}
+    foreach ($it in $items) {
+        $seat = Get-BoardField $it 'Seat'
+        $status = Get-BoardField $it 'Status'
+        if ($seat) { $seatOfIssue[[int]$it.content.number] = $seat }
+        if ($status -in 'In progress', 'In review', 'QA') { $onBoard[[int]$it.content.number] = $status }
+        if (-not $seat) { continue }
+        $working = if ($seat -eq 'qa') { $status -eq 'QA' } else { $status -in 'In progress', 'In review' }
+        if ($working) { $busy[$seat] = $true }
+    }
+    # Open fleet PRs' files: path -> PR numbers.
+    $byFile = @{}
+    foreach ($pr in $repo.pullRequests.nodes) {
+        if (@($pr.labels.nodes | ForEach-Object { $_.name }) -notcontains 'fleet') { continue }
+        foreach ($f in $pr.files.nodes) {
+            if (-not $byFile.ContainsKey($f.path)) { $byFile[$f.path] = @() }
+            $byFile[$f.path] += [int]$pr.number
+        }
+    }
+    $candidates = @(foreach ($i in $repo.readyIssues.nodes) {
+            $labels = @($i.labels.nodes | ForEach-Object { $_.name })
+            [pscustomobject]@{ Number = [int]$i.number; Title = "$($i.title)"; Body = "$($i.body)"; Labels = $labels
+                Assigned = @($i.assignees.nodes).Count -gt 0 }
+        })
+    $taken = @{}
+    $rows = @()
+    foreach ($seat in $Seats) {
+        if ($busy[$seat]) { continue }
+        if ($seat -eq 'qa') { $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = 'idle (no PR in QA)' }; continue }
+        $next = $null
+        $skipped = @()
+        foreach ($c in $candidates) {
+            if ($taken[$c.Number] -or $c.Assigned -or $onBoard.ContainsKey($c.Number)) { continue }
+            if (@($c.Labels | Where-Object { $_ -in $NotNow }).Count -gt 0) { continue }
+            $lane = $Lanes | Where-Object { & $_.Match $c } | Select-Object -First 1
+            if (-not $lane -or $lane.Seats -notcontains $seat) { continue }
+            $hits = @()
+            foreach ($path in (Get-PathsIn $c.Body)) {
+                foreach ($f in $byFile.Keys) {
+                    if ($f -eq $path -or (-not $path.Contains('/') -and $f.EndsWith("/$path"))) { $hits += "#$($byFile[$f][0]) ($f)" }
+                }
+            }
+            if ($hits.Count -gt 0) { $skipped += "#$($c.Number) overlaps $($hits[0])"; continue }
+            $next = $c
+            break
+        }
+        if ($next) {
+            $taken[$next.Number] = $true
+            $why = "oldest free item in lane '$(($Lanes | Where-Object { & $_.Match $next } | Select-Object -First 1).Rule)'"
+            if ($skipped.Count -gt 0) { $why += "; skipped $($skipped -join ', ')" }
+            $title = if ($next.Title.Length -gt 60) { $next.Title.Substring(0, 59) + '...' } else { $next.Title }
+            $rows += [pscustomobject]@{ Seat = $seat; Next = "#$($next.Number) $title"; Why = $why }
+        } else {
+            $why = 'nothing free in its lane'
+            if ($skipped.Count -gt 0) { $why += "; skipped $($skipped -join ', ')" }
+            $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = $why }
+        }
+    }
+    return , $rows
+}
+
+# Decisions waiting on the lead (rule 98): every open issue or PR labelled needs-lead, with its age
+# since the label went on and the seat that asked (its board item's Seat), oldest first.
+# DECISION-STALE over 15 minutes.
+function Get-DecisionRows($Data, [datetime] $At) {
+    $repo = $Data.data.repository
+    $seatOf = @{}
+    foreach ($it in $Data.data.organization.projectV2.items.nodes) {
+        $seat = Get-BoardField $it 'Seat'
+        if ($seat) { $seatOf[[int]$it.content.number] = $seat }
+    }
+    $rows = @()
+    foreach ($node in @($repo.leadIssues.nodes) + @($repo.leadPrs.nodes)) {
+        if (-not $node) { continue }
+        $labelled = @($node.timelineItems.nodes | Where-Object { $_.label.name -eq 'needs-lead' } |
+                ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object) | Select-Object -Last 1
+        $age = if ($labelled) { [int]($At - $labelled).TotalMinutes } else { -1 }
+        $seat = if ($seatOf.ContainsKey([int]$node.number)) { $seatOf[[int]$node.number] } else { '?' }
+        $flag = if ($age -gt 15) { 'DECISION-STALE' } else { '' }
+        $alert = if ($flag) { "alerts: a decision has waited $age min on #$($node.number) ($($node.title)), asked by $seat (rule 98)" } else { '' }
+        $rows += [pscustomobject]@{ Item = $node.number; Age = $age; Seat = $seat; Title = "$($node.title)"; Flag = $flag; Alert = $alert }
+    }
+    return , @($rows | Sort-Object Age -Descending)
+}
+
 # The issue numbers a PR body closes with a keyword (Closes/Fixes/Resolves #N, in this repository).
 function Get-ClosedRefs([string] $Body) {
     @([regex]::Matches($Body, '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value }) |
@@ -311,6 +453,18 @@ $issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0) { exit 1 }
+$seatRows = Get-SeatRows $data
+if ($seatRows.Count -gt 0) {
+    Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
+    $seatRows | Format-Table -AutoSize -Wrap Seat, Next, Why | Out-String -Width 220 | Write-Output
+}
+$decisions = Get-DecisionRows $data $Now.ToUniversalTime()
+if ($decisions.Count -gt 0) {
+    Write-Output 'DECISIONS (needs-lead):'
+    $decisions | Format-Table -AutoSize -Wrap Item, Age, Seat, Title, Flag | Out-String -Width 220 | Write-Output
+    $decisions | Where-Object { $_.Alert } | ForEach-Object { Write-Output $_.Alert }
+}
+$stale = @($decisions | Where-Object { $_.Flag })
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0) { exit 1 }
 exit 0
