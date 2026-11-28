@@ -26,7 +26,7 @@ Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-i
 
 ## The project board
 
-The [Mailcrane project](https://github.com/users/level-98/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538).
+The [Mailcrane project](https://github.com/orgs/mailcrane/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538). It lives in the `mailcrane` organisation since the repository moved there (#624). The old board under the maintainer's account (`users/level-98/projects/1`) is retired, and the maintainer may delete it.
 
 | Field | Values |
 |---|---|
@@ -38,7 +38,15 @@ The [Mailcrane project](https://github.com/users/level-98/projects/1) shows ever
 
 Views: **Board** (columns by Status), **By seat** (a table grouped by Seat) and **Needs Alex** (open items labelled `needs-human` or `needs-decision`).
 
-The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. The lead sets the rest on dispatch and at each hand-off:
+The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. GitHub lets them be switched on only in the web UI, once, by the maintainer (an organisation owner):
+
+1. Open the [project](https://github.com/orgs/mailcrane/projects/1), then **⋯** (top right) → **Workflows**.
+2. **Auto-add to project:** choose the repository `mailcrane/mailcrane`, set the filter to `is:issue,pr is:open`, save, and switch it on.
+3. **Item closed:** set Status to **Done**, save, and switch it on.
+4. **Pull request merged:** set Status to **Done**, save, and switch it on.
+5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
+
+The lead sets the rest on dispatch and at each hand-off:
 
 ```powershell
 scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3
