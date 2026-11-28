@@ -1,0 +1,1 @@
+The design for end-to-end encryption is written down: decision 0010 (OpenPGP with rPGP in its own crate, secret keys wrapped under a Keystore-held key, and a checklist of every place plaintext could land) and docs/encryption.md (the threat model and reading rules).
