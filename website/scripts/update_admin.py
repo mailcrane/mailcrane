@@ -424,6 +424,32 @@ def github_get(path: str) -> object:
         return json.load(response)
 
 
+def should_skip(fresh: object, deployed: object) -> bool:
+    """True only when the deployed data was built from the same website commit with the same inputs.
+
+    The commit check matters: GitHub replaces a pending run in a concurrency group with a newer
+    one, so a data_only run can stand in for a dropped push deploy, and must then deploy (#845).
+    """
+    if not isinstance(fresh, dict) or not isinstance(deployed, dict):
+        return False
+    sha, digest = fresh.get("website_sha"), fresh.get("input_hash")
+    return bool(sha and digest) and deployed.get("website_sha") == sha and deployed.get("input_hash") == digest
+
+
+def skip_check(url: str, output: Path = OUTPUT) -> bool:
+    """Compare the fresh file with the deployed one; any doubt (unreadable, unreachable) means deploy."""
+    try:
+        fresh = json.loads(output.read_text(encoding="utf-8"))
+        with urlopen(Request(url, headers={"User-Agent": "Mailcrane-admin-data"}), timeout=20) as response:
+            deployed = json.load(response)
+    except (HTTPError, URLError, OSError, ValueError) as error:
+        print(f"admin-data: deploying (couldn't compare: {type(error).__name__})")
+        return False
+    skip = should_skip(fresh, deployed)
+    print("admin-data: " + ("same commit and data as deployed, skipping the deploy" if skip else "deploying"))
+    return skip
+
+
 def main(output: Path = OUTPUT) -> int:
     now = datetime.now(timezone.utc)
     fleet = os.environ.get("FLEET_ACCOUNT", "").strip()
@@ -440,4 +466,13 @@ def main(output: Path = OUTPUT) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--skip-check":
+        skipped = skip_check(sys.argv[2])
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                out.write(f"skip={'true' if skipped else 'false'}\n")
+        sys.exit(0)
+    if len(sys.argv) != 1:
+        print("usage: update_admin.py [--skip-check <deployed admin-data.json URL>]", file=sys.stderr)
+        sys.exit(2)
     sys.exit(main())
