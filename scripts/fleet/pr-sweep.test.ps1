@@ -158,6 +158,35 @@ $labelOnly = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
 $labelRows = Get-SweepRows $labelOnly $stallNow { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead }
 Check (($labelRows | Where-Object { $_.PR -eq 964 }).Waiting -eq 'QA') "a QA label without QA's status doesn't count as passed"
 
+# The board holds more than one page (181 items on 29 Nov): the later pages are read too, so an item on
+# page 2 isn't a BOARD-GAP.
+function Board-Item([int] $N, [string] $Seat, [string] $Status) {
+    $vals = @()
+    if ($Seat) { $vals += @{ name = $Seat; field = @{ name = 'Seat' } } }
+    if ($Status) { $vals += @{ name = $Status; field = @{ name = 'Status' } } }
+    @{ content = @{ __typename = 'Issue'; number = $N; state = 'OPEN' }; fieldValues = @{ nodes = $vals } }
+}
+$pagedData = @{ data = @{
+        repository = @{ pullRequests = @{ nodes = @(
+                    @{ number = 990; isDraft = $false; body = 'Closes #926'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @() } }) }
+            readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+        organization = @{ projectV2 = @{ items = @{
+                    pageInfo = @{ hasNextPage = $true; endCursor = 'c1' }
+                    nodes = @((Board-Item 100 'dev1' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$pages = @{
+    c1 = (@{ pageInfo = @{ hasNextPage = $true; endCursor = 'c2' }; nodes = @((Board-Item 926 'dev2' 'In progress')) } | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+    c2 = (@{ pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = @((Board-Item 906 'dev3' 'Ready')) } | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+}
+$asked = [System.Collections.Generic.List[string]]::new()
+Merge-BoardPages $pagedData { param($After) $asked.Add($After); $pages[$After] }
+Check ((@($pagedData.data.organization.projectV2.items.nodes) | ForEach-Object { $_.content.number }) -join ',' -eq '100,926,906') 'every board page is read, in order'
+Check (($asked -join ',') -eq 'c1,c2') "each page is asked for by the previous page's cursor (got '$($asked -join ',')')"
+$pagedGaps = Get-BoardGaps $pagedData
+Check (-not ($pagedGaps | Where-Object { $_.Issue -eq 926 })) "an issue on the board's second page isn't a BOARD-GAP"
+$stopData = @{ data = @{ organization = @{ projectV2 = @{ items = @{ pageInfo = @{ hasNextPage = $true; endCursor = 'x' }; nodes = @((Board-Item 1 '' '')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+Merge-BoardPages $stopData { param($After) $null }
+Check (@($stopData.data.organization.projectV2.items.nodes).Count -eq 1) 'a page that can''t be read stops the paging, keeping what was read'
+
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {
     $vals = @()

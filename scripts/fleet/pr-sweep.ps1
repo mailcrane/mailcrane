@@ -150,26 +150,16 @@ query($o: String!, $n: String!) {
       nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
     }
   }
-  organization(login: $o) {
-    projectV2(number: 1) {
-      items(first: 100) {
-        nodes {
-          content { __typename ... on Issue { number state } ... on PullRequest { number state } }
-          fieldValues(first: 20) {
-            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
-          }
-        }
-      }
-    }
-  }
+__BOARD__
 }
 '@
 
-# Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
-if ($NoBoard) { $query = $query.Replace(@'
-  organization(login: $o) {
-    projectV2(number: 1) {
-      items(first: 100) {
+# The board's items, a page at a time: it holds more than 100 (181 on 29 Nov), and items past the first
+# page were reported as "not on the board" and their Seat and Status were missed. Merge-BoardPages
+# follows endCursor.
+$boardItems = @'
+items(first: 100__AFTER__) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           content { __typename ... on Issue { number state } ... on PullRequest { number state } }
           fieldValues(first: 20) {
@@ -177,9 +167,29 @@ if ($NoBoard) { $query = $query.Replace(@'
           }
         }
       }
+'@
+$boardPart = "  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
+# Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
+$query = $query.Replace('__BOARD__', $(if ($NoBoard) { '' } else { $boardPart }))
+# One further page of the board, after a cursor.
+$boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
+
+# Appends the board's further pages to $Data's items. $FetchPage takes a cursor and returns that page's
+# `items` object (pageInfo and nodes), or $null when it can't be read. Pure but for $FetchPage, so the
+# tests can call it. At most $MaxPages more pages (2,000 items in all).
+function Merge-BoardPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 19) {
+    $items = $Data.data.organization.projectV2.items
+    if (-not $items) { return }
+    $all = @($items.nodes)
+    $page = $items.pageInfo
+    for ($i = 0; $i -lt $MaxPages -and $page -and $page.hasNextPage -and $page.endCursor; $i++) {
+        $next = & $FetchPage "$($page.endCursor)"
+        if (-not $next) { break }
+        $all += @($next.nodes)
+        $page = $next.pageInfo
     }
-  }
-'@, '') }
+    $items.nodes = $all
+}
 
 # The first failed step of the run behind a check, as "job > step", or $null (#681).
 function Get-FirstFailedStep([string] $DetailsUrl) {
@@ -611,6 +621,17 @@ if ($Json) {
     }
     if (-not $raw) { Write-Output "pr-sweep: can't read $Repo's pull requests."; exit 2 }
     $data = $raw | ConvertFrom-Json
+    if (-not $NoBoard) {
+        Merge-BoardPages $data {
+            param($After)
+            $pageFile = [IO.Path]::GetTempFileName()
+            [IO.File]::WriteAllText($pageFile, $boardPageQuery)
+            try { $pageRaw = Invoke-Gh @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-f', "after=$After") }
+            finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
+            if (-not $pageRaw) { return $null }
+            ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
+        }
+    }
 }
 $clearedOf = if ($Json) {
     # A fixture's clearance: its time when given (clearedAt), otherwise clearedAtHead's true or false.
