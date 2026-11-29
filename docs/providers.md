@@ -30,7 +30,7 @@ Result: ✅ works · ⚠️ works with issues · ❌ broken · — not tested ye
 | Gmail | | | | | | — | Sign in with Google is built (#376) and waiting for Google's verification (#44); an app password works too |
 | Outlook.com | | | | | | — | May refuse passwords; Sign in with Microsoft is #45 |
 | Microsoft 365 | | | | | | — | Depends on the organisation's settings; #45 |
-| iCloud Mail | | | | | | — | Needs an app-specific password |
+| iCloud Mail | IMAP and SMTP, app password | Android | nightly | maintainer | 29 Nov 2026 | ✅ | Checklist step 1 only: the settings were found automatically, and an app-specific password signed in. Steps 2–12 (sync, send, folders, new mail) not reported yet |
 | Yahoo Mail | | | | | | — | Needs an app password |
 | AOL Mail | | | | | | — | Needs an app password |
 | Fastmail (IMAP) | | | | | | — | |
