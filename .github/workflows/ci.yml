@@ -287,23 +287,37 @@ jobs:
           AFTER: ${{ github.event.after }}
         run: |
           set -eu
+          # One retry after 10 s on an HTTP 5xx (#960, rule 121: a GitHub 504 burst failed this job
+          # twice on 29 Nov); a 4xx isn't retried. Any failure prints its HTTP status.
+          gh_retry() {
+            for try in 1 2; do
+              if gh "$@" 2>"$RUNNER_TEMP/gh.err"; then return 0; fi
+              code="$(grep -o 'HTTP [0-9][0-9][0-9]' "$RUNNER_TEMP/gh.err" | head -n 1 || true)"
+              echo "::warning title=gh $1 $2 failed::${code:-no HTTP status} (try $try)"
+              case "$code" in
+                "HTTP 5"*) [ "$try" = 1 ] && { sleep 10; continue; } ;;
+              esac
+              return 1
+            done
+            return 1
+          }
           if [ ! -f scripts/pr_checks.py ]; then
             # Only until #606 is on main.
             echo "main has no scripts/pr_checks.py yet: nothing to label"
             exit 0
           fi
-          gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          gh_retry api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
           # A push that changes the PR's own app code makes QA's verdict stale:
           # its labels go, and the PR waits for QA again. A merge of main keeps them.
           if [ "$ACTION" = synchronize ]; then
             pushed="$RUNNER_TEMP/pushed.txt"
-            gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename' > "$pushed" || rm -f "$pushed"
+            gh_retry api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename' > "$pushed" || rm -f "$pushed"
             if [ "$(python3 scripts/pr_checks.py qa-stale "$RUNNER_TEMP/files.txt" "$pushed")" = stale ]; then
-              current="$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')"
+              current="$(gh_retry api "repos/$REPO/issues/$PR/labels" --jq '.[].name')"
               for stale in qa-verified qa-light; do
                 if printf '%s\n' "$current" | grep -qx "$stale"; then
                   echo "the push changed the app: removing $stale"
-                  gh pr edit "$PR" --repo "$REPO" --remove-label "$stale"
+                  gh_retry pr edit "$PR" --repo "$REPO" --remove-label "$stale"
                 fi
               done
             fi
@@ -313,9 +327,9 @@ jobs:
           [ -z "$want" ] && exit 0
           # qa-light never stays beside needs-qa: it would let the change past qa-gate.
           if printf '%s' "$want" | grep -q 'needs-qa'; then
-            gh pr edit "$PR" --repo "$REPO" --add-label "$want" --remove-label qa-light
+            gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want" --remove-label qa-light
           else
-            gh pr edit "$PR" --repo "$REPO" --add-label "$want"
+            gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want"
           fi
 
   lint:
@@ -572,7 +586,11 @@ jobs:
     # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
     # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready,
     # which waits on ci-ok, and QA, which waits on ready, would wait on each other.
-    needs: [changes, label, lint, test, android-lint, android-test, android-apk, windows, fleet]
+    # Not label either (#960, rule 121): labels aren't a merge condition, and
+    # merge.ps1 and auto-queue decide QA from the diff's android/ files, so a
+    # GitHub 5xx in the labeller no longer turns ci-ok red. It still runs and
+    # shows its own result on the PR.
+    needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -601,18 +619,14 @@ jobs:
           NEED_WINDOWS: ${{ needs.changes.outputs.windows }}
           NEED_FLEET: ${{ needs.changes.outputs.fleet }}
           PRIOR: ${{ needs.changes.outputs.prior }}
-          LABEL: ${{ needs.label.result }}
           EVENT: ${{ github.event_name }}
         run: |
           echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
             "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
             "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
             "fleet ($NEED_FLEET): $FLEET"
-          echo "label=$LABEL prior=$PRIOR"
+          echo "prior=$PRIOR"
           [ "$CHANGES" = success ] || exit 1
-          # The labeller only runs on some events; when it ran, it must have
-          # worked, or needs-qa could be missing.
-          case "$LABEL" in success | skipped) ;; *) exit 1 ;; esac
           # check <needed> <result>
           check() {
             case "$2" in

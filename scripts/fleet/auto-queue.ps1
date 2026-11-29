@@ -49,13 +49,9 @@ $account = "$env:MERGE_FLEET_ACCOUNT".Trim()
 # an empty one queues nothing.
 if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so no clearance can be checked: nothing queued."; exit 2 }
 
-function Invoke-Gh([string[]] $Arguments) {
-    # Windows PowerShell turns a native program's stderr into errors; read only stdout and the exit code.
-    $ErrorActionPreference = 'Continue'
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return ($out -join "`n")
-}
+# gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 
 $query = @'

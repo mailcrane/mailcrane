@@ -1,0 +1,65 @@
+<#
+.SYNOPSIS
+Tests gh-call.ps1 (#960) with a fake gh: a 5xx then success is retried once and succeeds; a 4xx isn't
+retried; a second 5xx gives up; every failure prints its HTTP status.
+
+.EXAMPLE
+scripts/fleet/gh-call.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+$dir = Join-Path ([IO.Path]::GetTempPath()) "gh-call-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+
+# The fake gh: FAKE_PLAN is a comma list of answers, one per call: 'ok', or an HTTP status to fail with.
+$fake = Join-Path $dir 'gh.ps1'
+Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
+$count = Join-Path $env:FAKE_DIR 'calls.txt'
+$n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
+Set-Content -LiteralPath $count -Value ($n + 1)
+$plan = @($env:FAKE_PLAN -split ',')
+$answer = if ($n -lt $plan.Count) { $plan[$n] } else { 'ok' }
+if ($answer -eq 'ok') { 'the data'; exit 0 }
+[Console]::Error.WriteLine("HTTP ${answer}: Something (https://api.github.com/graphql)")
+exit 1
+'@
+
+function Invoke-Plan([string] $Plan) {
+    $env:FAKE_DIR = $dir
+    $env:FAKE_PLAN = $Plan
+    $env:FLEET_GH_RETRY_SECONDS = '0'
+    Remove-Item -LiteralPath (Join-Path $dir 'calls.txt') -ErrorAction SilentlyContinue
+    # The helper writes to stderr; run it in a child so the test can read what it printed.
+    # A script file, not -EncodedCommand: PowerShell reads an encoded child's output as serialised XML.
+    $child = Join-Path $dir 'child.ps1'
+    Set-Content -LiteralPath $child -Encoding utf8 -Value ("[Console]::SetError([Console]::Out)`n" +
+        ". '$(Join-Path $PSScriptRoot 'gh-call.ps1')'`n" +
+        "`$r = Invoke-GhCall 'powershell.exe' @('-NoProfile', '-File', '$fake', 'api', 'graphql')`n" +
+        "if (`$null -eq `$r) { 'RESULT:null' } else { 'RESULT:' + `$r }")
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { [int](Get-Content (Join-Path $dir 'calls.txt')) } else { 0 }
+    [pscustomobject]@{ Out = $out; Calls = $calls }
+}
+
+try {
+    $r = Invoke-Plan '504,ok'
+    Check ($r.Calls -eq 2 -and $r.Out -match 'RESULT:the data') "a 5xx then success: retried once and succeeds (calls $($r.Calls)): $($r.Out)"
+    Check ($r.Out -match 'failed \(HTTP 504\); trying again in 0 s') "the 5xx's status is printed with the retry: $($r.Out)"
+    $r = Invoke-Plan '404'
+    Check ($r.Calls -eq 1 -and $r.Out -match 'RESULT:null') "a 4xx isn't retried (calls $($r.Calls))"
+    Check ($r.Out -match 'failed \(HTTP 404\)' -and $r.Out -notmatch 'trying again') "the 4xx's status is printed, with no retry: $($r.Out)"
+    $r = Invoke-Plan '502,503'
+    Check ($r.Calls -eq 2 -and $r.Out -match 'RESULT:null' -and $r.Out -match 'HTTP 503') "two 5xx in a row: one retry, then it gives up (calls $($r.Calls))"
+    $r = Invoke-Plan 'ok'
+    Check ($r.Calls -eq 1 -and $r.Out -match 'RESULT:the data' -and $r.Out -notmatch 'failed') 'a success is one call and prints nothing'
+} finally {
+    Remove-Item Env:FAKE_DIR, Env:FAKE_PLAN, Env:FLEET_GH_RETRY_SECONDS -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+}
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'all checks passed'
+exit 0

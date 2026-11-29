@@ -61,11 +61,9 @@ function Exit-Error([string] $Why) {
 }
 
 # gh, with its output as text; $null when it failed.
-function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return ($out -join "`n")
-}
+# gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
 
 # Free text goes to gh through a file, never as an argument: Windows PowerShell 5.1 doesn't escape
 # embedded double quotes for native programs, so a body with " was split (#811).
