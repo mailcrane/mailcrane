@@ -414,6 +414,13 @@ pub(crate) fn send_settings(
     account_id: AccountId,
     options: &SendOptions,
 ) -> Result<Transport, SendError> {
+    // Signed out for sending (#766): no login until the user signs in again.
+    if store
+        .needs_sign_in_for(account_id, mailcrane_store::SignInScope::Sending)
+        .map_err(|_| SendError::Storage)?
+    {
+        return Err(SendError::SignInAgain);
+    }
     let protocol = store
         .account_protocol(account_id)
         .map_err(|_| SendError::Storage)?

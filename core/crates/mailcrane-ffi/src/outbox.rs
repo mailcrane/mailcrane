@@ -308,6 +308,12 @@ pub(crate) async fn send_outbox_with(
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
+            // Signed out for sending (#766): kept queued with the reason, and
+            // the rest wait too (no login is tried).
+            Err(core::SendError::SignInAgain) => {
+                record_one(db_path, id, Err(core::SendError::SignInAgain)).map_err(storage)?;
+                break;
+            }
             // Claimed elsewhere, or failed for good (recorded already).
             Ok(None) | Err(_) => continue,
         };

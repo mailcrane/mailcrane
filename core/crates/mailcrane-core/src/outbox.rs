@@ -30,6 +30,11 @@ use crate::compose::{
 };
 use crate::secrets::SecretStore;
 
+/// How long a message waits before the outbox looks at it again while its
+/// account is signed out for sending (#766). Looking costs no login: the
+/// stored state is checked first.
+const SIGNED_OUT_RECHECK_SECS: i64 = 15 * 60;
+
 /// A message is given up after this long of temporary failures.
 pub const GIVE_UP_AFTER_SECS: i64 = 24 * 60 * 60;
 
@@ -156,6 +161,9 @@ pub fn prepare(
             },
             message.raw,
         ))),
+        // Signed out (#766): [`record`] keeps it queued with the reason; not a
+        // failure, and not an attempt.
+        Err(SendError::SignInAgain) => Err(SendError::SignInAgain),
         Err(error) => {
             let attempts = message.attempts.saturating_add(1);
             store
@@ -206,6 +214,27 @@ pub fn record(
                 rejected: report.rejected,
             }
         }
+        // Signed out for sending (#766): record it and keep the message queued
+        // (not failed, not counted as an attempt) until the user signs in
+        // again; the outbox shows why. No login is tried meanwhile.
+        Err(SendError::SignInAgain) => {
+            crate::account::stored::record_sign_out(
+                store,
+                message.account_id,
+                mailcrane_store::SignInScope::Sending,
+            );
+            let retry_at = now.saturating_add(SIGNED_OUT_RECHECK_SECS);
+            store.outbox_retry_at(
+                id,
+                message.attempts,
+                retry_at,
+                error_code(&SendError::SignInAgain),
+            )?;
+            SendOutcome::Queued {
+                error: SendError::SignInAgain,
+                retry_at,
+            }
+        }
         Err(error)
             if is_temporary(&error)
                 && now.saturating_sub(message.created_at) < GIVE_UP_AFTER_SECS =>
@@ -238,6 +267,10 @@ pub async fn send_one(
     let prepared = match prepare(store, secrets, id, options) {
         Ok(Some(p)) => p,
         Ok(None) => return Ok(None),
+        // Signed out: kept queued, with the reason (#766).
+        Err(SendError::SignInAgain) => {
+            return record(store, id, Err(SendError::SignInAgain), now).map(Some)
+        }
         Err(error) => return Ok(Some(SendOutcome::Failed { error })),
     };
     let result = send_prepared(prepared).await;

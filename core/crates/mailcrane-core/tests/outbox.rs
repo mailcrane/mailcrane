@@ -489,3 +489,30 @@ async fn a_scheduled_message_can_be_moved_or_cancelled_before_it_goes() {
     assert_eq!(s.smtp.sent().await.len(), 1);
     assert!(reschedule(&s.store, OutboxId(999), NOW).is_err());
 }
+
+#[tokio::test]
+async fn a_rejected_login_keeps_the_message_queued_and_stops_trying_to_send() {
+    // #766: SMTP 535 signs the account out for sending. The message stays queued (not failed, not counted
+    // as an attempt) with the reason, and no further login is tried until the user signs in again.
+    let s = setup(&[Fault::RejectLogin]).await;
+    let id = enqueue(&s.store, &draft(&s, "Hello"), 0, NOW).expect("queued");
+    let report = send_due_at(&s, NOW).await;
+    assert_eq!((report.failed, report.remaining), (0, 1));
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued);
+    assert_eq!(m.attempts, 0);
+    assert_eq!(m.last_error.as_deref(), Some("sign_in_again"));
+    assert!(s
+        .store
+        .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+        .expect("read"));
+
+    // With the server gone, a login attempt would record a network error: none is made.
+    s.smtp.set_down(true);
+    send_due_at(&s, NOW + 3_600).await;
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Queued);
+    assert_eq!(m.attempts, 0);
+    assert_eq!(m.last_error.as_deref(), Some("sign_in_again"));
+    assert!(s.smtp.sent().await.is_empty());
+}
