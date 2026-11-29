@@ -55,14 +55,15 @@ fun AdvancedSection(
     viewModel: AdvancedSettingsViewModel = hiltViewModel(),
 ) {
     val setting by viewModel.backgroundDownload.collectAsStateWithLifecycle()
-    AdvancedContent(setting, viewModel::setBackgroundDownload, showHeading)
+    AdvancedContent(setting, showHeading, viewModel::setBackgroundDownload)
 }
 
 @Composable
 fun AdvancedContent(
     backgroundDownload: BackgroundDownloadSetting,
-    onBackgroundDownloadChange: (BackgroundDownloadSetting) -> Unit,
     showHeading: Boolean = true,
+    // Last, so callers can pass it as a trailing lambda.
+    onBackgroundDownloadChange: (BackgroundDownloadSetting) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
         if (showHeading) {
