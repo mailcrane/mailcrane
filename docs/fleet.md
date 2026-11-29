@@ -48,7 +48,9 @@ The project's own workflows add new issues and PRs from this repository and move
 4. **Pull request merged:** set Status to **Done**, save, and switch it on.
 5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
 
-The lead sets the rest on dispatch and at each hand-off:
+**Status and Seat are automatic** (#753): `.github/workflows/board-sync.yml` runs `scripts/fleet/board-sync.ps1` on PR and issue events and every 30 minutes. A fleet PR's Status follows its state (draft: In progress; ready: In review; `needs-qa` without a QA label: QA), and its Seat comes from the body's `Owner: mailbot.<seat>` line, which every fleet PR carries (the template has it) and which counts only on the fleet account's own PRs. An issue follows the open fleet PR that closes it; otherwise `agent-ready` makes it Ready. A Status set by hand on an issue is left alone. The workflow uses the roadmap app's token, which needs Projects (read and write) on the organisation.
+
+The lead sets Group, Phase and Priority, and corrects anything by hand, with:
 
 ```powershell
 scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3

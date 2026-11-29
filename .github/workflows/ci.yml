@@ -14,6 +14,10 @@
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   ci-ok         passes only if every job above passed or was rightly skipped
+#
+# A push to main that came through the merge queue builds only android-apk:
+# the queue already ran everything on that exact commit (#752). Push runs on
+# main are never cancelled, so every merge gets an APK.
 #   auto-ready    marks a green fleet draft ready for review, unless it has the
 #                 wip label (#639)
 #
@@ -59,7 +63,9 @@ permissions:
 concurrency:
   # The event too, so a hand-started run doesn't cancel main's push run.
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A push to main is never cancelled, so every merge gets its APK (#752);
+  # after a queued merge that run builds only the APK, so it's short.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,6 +76,11 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # On a push to main: whether the merge queue's CI already passed on this
+      # commit (#752).
+      actions: read
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
@@ -112,6 +123,9 @@ jobs:
         id: pick
         env:
           EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           set -eu
@@ -175,6 +189,22 @@ jobs:
             # Its tests only cover scripts/fleet.
             fleet="$fleet_scripts"
             if [ "$workflows" = true ]; then fleet=true; fi
+          fi
+          # A push to main that came through the merge queue (#752): the queue ran
+          # the full CI on this exact commit (main moves to the group's commit),
+          # so only the APK is built, for QA and debug-latest. Any other push to
+          # main, one that didn't come through the queue, runs everything.
+          if [ "$EVENT" = push ]; then
+            queued="$(gh api "repos/$REPO/actions/runs?event=merge_group&head_sha=$SHA&status=success" \
+              --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
+            if [ "${queued:-0}" -gt 0 ]; then
+              echo "this commit passed CI in the merge queue: building the APK only"
+              lint=false
+              linux=false
+              windows=false
+              fleet=false
+              apk=true
+            fi
           fi
           echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet"
           {

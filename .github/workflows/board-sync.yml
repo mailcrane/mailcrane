@@ -1,0 +1,80 @@
+# Keeps the project board's Status and Seat current (#753), so nobody runs
+# project-sync.ps1 by hand and the lead's sweep sees which seats are idle.
+#
+# It runs scripts/fleet/board-sync.ps1 from main, which reconciles the whole
+# board from GitHub's own state: a PR's draft, ready and QA labels give its
+# Status; the body's "Owner: mailbot.<seat>" line gives its Seat, counted only
+# on the fleet account's own PRs with a body nobody else edited (rule 96); an
+# issue follows the open fleet PR that closes it. Each run is idempotent, so the
+# 30-minute schedule repairs a missed event or a field changed by hand.
+#
+# It checks out main, never a PR's branch, and runs nothing from a PR: PR data is
+# read through the API as data. pull_request_target is used only so label and
+# draft events on PRs reach it.
+#
+# Token: the roadmap GitHub App's (#599), minted only in this job with Projects
+# write (organisation) and read access to the repository; the action masks it
+# and revokes it when the job ends. Without the app, or without its Projects
+# permission, the job says so and changes nothing. The fleet's account comes
+# from the repository variable FLEET_ACCOUNT.
+name: Board sync
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, reopened, ready_for_review, converted_to_draft, labeled, unlabeled, edited, closed]
+  issues:
+    types: [opened, labeled, unlabeled, closed, reopened]
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time: each run reconciles everything, so a queued one is enough.
+concurrency:
+  group: board-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'mailcrane/mailcrane'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
+    steps:
+      - name: Get the roadmap app's token
+        id: app
+        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        # Until the app has Projects (read and write) the token can't be minted with
+        # that permission: then this step fails, the next one warns once, and the
+        # run passes (#753).
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ROADMAP_APP_ID }}
+          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
+          owner: mailcrane
+          permission-organization-projects: write
+          permission-pull-requests: read
+          permission-issues: read
+
+      - name: Say why nothing is synced
+        if: steps.app.outcome != 'success'
+        run: echo "::warning::Projects permission missing on the roadmap app (or its id or key isn't set), see #753: nothing synced."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.app.outcome == 'success'
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Reconcile the board
+        if: steps.app.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+        run: scripts/fleet/board-sync.ps1
