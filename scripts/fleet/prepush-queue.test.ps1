@@ -10,10 +10,13 @@ function Check([bool] $Ok, [string] $What) { if (-not $Ok) { Write-Host "FAIL: $
 $dir = Join-Path ([IO.Path]::GetTempPath()) "prepush-queue-test-$PID"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $url = 'https://github.com/mailcrane/mailcrane/actions/runs/42'
-# PowerShell's fake gh: the run's status from FAKE_STATUS ('fail': gh fails).
+# PowerShell's fake gh: the CI run's status from FAKE_STATUS ('fail': gh fails). Asked without
+# --workflow ci.yml, it answers like GitHub does then: the newest run of any workflow, a completed QA gate
+# run, so a guard that leaves the filter out would wrongly let a queued CI run's push through.
 $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @"
 if (`$env:FAKE_STATUS -eq 'fail') { Write-Error -Message 'HTTP 404: Not Found'; exit 1 }
+if ((`$args -join ' ') -notmatch '--workflow ci\.yml') { '[{"status":"completed","url":"https://example.invalid/qa-gate"}]'; exit 0 }
 '[{"status":"' + `$env:FAKE_STATUS + '","url":"$url"}]'
 exit 0
 "@
@@ -61,7 +64,7 @@ try {
         Check ($start -ge 0 -and $end -gt $start) "prepush.sh has the queued-run check"
         $check = $sh.Substring($start, $end - $start)
         $unix = $dir -replace '\\', '/'
-        [IO.File]::WriteAllText("$dir\shgh", "#!/bin/bash`ncase `"`$FAKE_STATUS`" in fail) exit 1 ;; esac`necho `"`$FAKE_STATUS $url`"`n", (New-Object Text.UTF8Encoding $false))
+        [IO.File]::WriteAllText("$dir\shgh", "#!/bin/bash`ncase `"`$FAKE_STATUS`" in fail) exit 1 ;; esac`ncase `" `$* `" in *' --workflow ci.yml '*) ;; *) echo 'completed https://example.invalid/qa-gate'; exit 0 ;; esac`necho `"`$FAKE_STATUS $url`"`n", (New-Object Text.UTF8Encoding $false))
         [IO.File]::WriteAllText("$dir\check.sh", "git() { echo some-branch; }`n" + $check + "echo PASSED`n", (New-Object Text.UTF8Encoding $false))
         foreach ($case in @(@('queued', '', 1), @('in_progress', '', 0), @('completed', '', 0), @('queued', '1', 0), @('fail', '', 0))) {
             $env:FAKE_STATUS = $case[0]
