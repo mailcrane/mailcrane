@@ -77,7 +77,10 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
                 needs_sign_in: token_gone || !scopes.is_empty(),
                 receiving_signed_out: receiving,
                 sending_signed_out: sending,
-                signs_in_with_password: store.oauth_provider(a.id).ok().flatten().is_none(),
+                // Unreadable: not shown as a password account (#895 review).
+                signs_in_with_password: store
+                    .oauth_provider(a.id)
+                    .is_ok_and(|provider| provider.is_none()),
                 email: a.details.email,
                 display_name: a.details.display_name,
                 color: crate::messages::marker_color(&colors, a.id.0),

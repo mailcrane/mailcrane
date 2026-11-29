@@ -29,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -255,10 +256,11 @@ private fun AccountPageScope.AccountRows(
     var updatingPassword by rememberSaveable { mutableStateOf(false) }
     if (updatingPassword) {
         val signIn = hiltViewModel<SignInAgainViewModel>(key = "sign-in-again-${account.id}")
+        val changed by rememberUpdatedState(onChanged)
         LaunchedEffect(signIn) {
             signIn.signedIn.collect {
                 updatingPassword = false
-                onChanged()
+                changed()
             }
         }
         UpdatePasswordDialog(

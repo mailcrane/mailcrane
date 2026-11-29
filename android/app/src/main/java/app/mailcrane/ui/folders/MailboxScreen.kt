@@ -41,7 +41,7 @@ import app.mailcrane.settings.accountName
 import app.mailcrane.ui.MailLayout
 import app.mailcrane.ui.MailPanes
 import app.mailcrane.ui.NoMessageSelected
-import app.mailcrane.ui.account.SignInAgainBanner
+import app.mailcrane.ui.account.SignInAgainBanners
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.DraftRequest
 import app.mailcrane.ui.compose.LocalDraftsScreen
@@ -430,11 +430,8 @@ fun MailboxScreen(
                                         null
                                     } else {
                                         {
-                                            Column {
-                                                needing.forEach { account ->
-                                                    SignInAgainBanner(account, onSignedIn = onAccountsChanged)
-                                                }
-                                            }
+                                            // Keyed by account (#895 review).
+                                            SignInAgainBanners(needing, onSignedIn = onAccountsChanged)
                                         }
                                     },
                                 onSignInExpired = onAccountsChanged,

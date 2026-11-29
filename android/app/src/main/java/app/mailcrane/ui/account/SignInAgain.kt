@@ -13,6 +13,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -33,6 +34,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
+import app.mailcrane.core.AccountDetails
+import app.mailcrane.core.AccountDetailsCore
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.LiveUpdatesEngine
@@ -41,8 +44,6 @@ import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.SyncFailure
-import app.mailcrane.core.UniffiAccountDetailsCore
-import app.mailcrane.core.databasePath
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -88,6 +89,7 @@ class SignInAgainViewModel
         private val core: MailcraneCore,
         private val mailbox: MailboxCore,
         private val live: LiveUpdatesEngine,
+        private val accounts: AccountDetailsCore = NoAccountDetails,
     ) : ViewModel() {
         private val _step = MutableStateFlow(SignInAgainStep.IDLE)
         val step: StateFlow<SignInAgainStep> = _step.asStateFlow()
@@ -136,10 +138,21 @@ class SignInAgainViewModel
             }
         }
 
-        /** The Update password dialog was closed: its error goes with it. */
+        /** The Update password dialog was opened or closed: an earlier refusal goes (#895 review). */
         fun dismissPasswordError() {
             _passwordError.value = null
         }
+
+        /** The account's login name and incoming server, for Update password; empty if unreadable. */
+        suspend fun detailsFor(accountId: Long): AccountDetailsLoader =
+            try {
+                accounts.accountDetails(accountId)?.let { AccountDetailsLoader(it.username, it.incoming.host) }
+                    ?: AccountDetailsLoader()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SyncFailure) {
+                AccountDetailsLoader()
+            }
 
         /** The [OAuthSignIn.owner] this view model's sign-ins carry, so it ignores other screens' (#740 review). */
         fun ownerFor(accountId: Long) = "sign-in-again-$accountId"
@@ -244,7 +257,7 @@ fun SignInAgainBanner(
     val step by viewModel.step.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val signedIn by rememberUpdatedState(onSignedIn)
-    var updatingPassword by rememberSaveable { mutableStateOf(false) }
+    var updatingPassword by rememberSaveable(account.id) { mutableStateOf(false) }
     LaunchedEffect(viewModel) { OAuthSignIn.results.collect(viewModel::onResult) }
     LaunchedEffect(viewModel) {
         viewModel.signedIn.collect {
@@ -261,6 +274,7 @@ fun SignInAgainBanner(
         canSignIn = account.signsInWithPassword || OAuthSignIn.AVAILABLE,
         onSignIn = {
             if (account.signsInWithPassword) {
+                viewModel.dismissPasswordError()
                 updatingPassword = true
             } else {
                 viewModel.start(account.id)?.let { provider ->
@@ -284,6 +298,21 @@ fun SignInAgainBanner(
 }
 
 /**
+ * One [SignInAgainBanner] per account, each keyed by its id (#895 review): an open Update password dialog and
+ * what's typed in it stay with their account when the list is re-read and reordered.
+ */
+@Composable
+fun SignInAgainBanners(
+    accounts: List<AccountSummary>,
+    onSignedIn: () -> Unit,
+    banner: @Composable (AccountSummary) -> Unit = { SignInAgainBanner(it, onSignedIn = onSignedIn) },
+) {
+    Column {
+        accounts.forEach { account -> key(account.id) { banner(account) } }
+    }
+}
+
+/**
  * Update password (#766): a new password for [account], checked against its own servers before it's kept.
  * The server and username are the account's own, shown and not editable. A refusal says why, worded as setup
  * words it, and keeps the old password.
@@ -293,8 +322,8 @@ fun UpdatePasswordDialog(
     account: AccountSummary,
     viewModel: SignInAgainViewModel,
     onDismiss: () -> Unit,
-    details: AccountDetailsLoader = rememberAccountDetails(account.id),
 ) {
+    val details = rememberAccountDetails(account.id, viewModel)
     val step by viewModel.step.collectAsStateWithLifecycle()
     val error by viewModel.passwordError.collectAsStateWithLifecycle()
     UpdatePasswordContent(
@@ -314,22 +343,18 @@ data class AccountDetailsLoader(
 )
 
 @Composable
-private fun rememberAccountDetails(accountId: Long): AccountDetailsLoader {
-    val context = LocalContext.current
+private fun rememberAccountDetails(
+    accountId: Long,
+    viewModel: SignInAgainViewModel,
+): AccountDetailsLoader {
     var loaded by remember(accountId) { mutableStateOf(AccountDetailsLoader()) }
-    LaunchedEffect(accountId) {
-        loaded =
-            try {
-                val core = UniffiAccountDetailsCore(databasePath(context))
-                core.accountDetails(accountId)?.let { AccountDetailsLoader(it.username, it.incoming.host) }
-                    ?: AccountDetailsLoader()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: SyncFailure) {
-                AccountDetailsLoader()
-            }
-    }
+    LaunchedEffect(accountId) { loaded = viewModel.detailsFor(accountId) }
     return loaded
+}
+
+/** No account details: for tests that don't need them. */
+internal object NoAccountDetails : AccountDetailsCore {
+    override suspend fun accountDetails(accountId: Long): AccountDetails? = null
 }
 
 @Composable
@@ -343,6 +368,9 @@ internal fun UpdatePasswordContent(
 ) {
     // Not saveable: a password isn't kept in the saved state.
     var password by remember { mutableStateOf("") }
+    // A pasted trailing line break is dropped; one inside can't be sent (#895 review).
+    val toSave = password.trimEnd('\r', '\n')
+    val unusable = toSave.any { it == '\r' || it == '\n' || it == '\u0000' }
     AlertDialog(
         onDismissRequest = { if (!checking) onDismiss() },
         title = { Text(stringResource(R.string.update_password_title)) },
@@ -369,6 +397,7 @@ internal fun UpdatePasswordContent(
                 val status =
                     when {
                         checking -> stringResource(R.string.update_password_checking)
+                        unusable -> stringResource(R.string.update_password_line_break)
                         else -> error
                     }
                 if (status != null) {
@@ -376,7 +405,7 @@ internal fun UpdatePasswordContent(
                         status,
                         style = MaterialTheme.typography.bodySmall,
                         color =
-                            if (checking) {
+                            if (checking && !unusable) {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             } else {
                                 MaterialTheme.colorScheme.error
@@ -387,7 +416,7 @@ internal fun UpdatePasswordContent(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(password) }, enabled = !checking && password.isNotEmpty()) {
+            TextButton(onClick = { onSave(toSave) }, enabled = !checking && toSave.isNotEmpty() && !unusable) {
                 Text(stringResource(R.string.update_password_save))
             }
         },
@@ -414,6 +443,7 @@ internal fun SignInAgainContent(
             Text(
                 stringResource(
                     when {
+                        sendingOnly && password -> R.string.sign_in_again_banner_sending_password
                         sendingOnly -> R.string.sign_in_again_banner_sending
                         password -> R.string.sign_in_again_banner_password
                         else -> R.string.sign_in_again_banner

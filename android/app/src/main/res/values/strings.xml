@@ -931,6 +931,8 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="update_password_field">New password</string>
     <string name="update_password_checking">Checking the new password with your mail server…</string>
     <string name="update_password_save">Save</string>
+    <string name="update_password_line_break">A password can’t contain a line break.</string>
+    <string name="sign_in_again_banner_sending_password">Mailcrane can’t send from %1$s until you update its password. New mail still arrives.</string>
     <string name="sync_error_for_account">%1$s: %2$s</string>
     <!-- Per-object refusals and the app-password hint (#814) -->
     <string name="setup_error_app_password">This provider won’t take this password from Mailcrane. Create an app password in your account’s security settings and enter it here, or first sign in to your account in a web browser, then try again.</string>
