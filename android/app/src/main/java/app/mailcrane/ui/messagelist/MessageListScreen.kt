@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
@@ -530,8 +531,7 @@ private fun Messages(
                 when (entry) {
                     is ListEntry.Header ->
                         stickyHeader(key = entry.key, contentType = "header") {
-                            // Slides with the rows when one above it leaves or comes back (#1010).
-                            DateHeader(entry.group, today, locale, Modifier.animateItem())
+                            DateHeader(entry.group, today, locale, slidingHeader(listState, entry.key))
                         }
                     is ListEntry.Row ->
                         item(key = "t${entry.item.threadId}", contentType = "thread") {
@@ -557,8 +557,7 @@ private fun Messages(
                 when (entry) {
                     is ListEntry.Header ->
                         stickyHeader(key = entry.key, contentType = "header") {
-                            // Slides with the rows when one above it leaves or comes back (#1010).
-                            DateHeader(entry.group, today, locale, Modifier.animateItem())
+                            DateHeader(entry.group, today, locale, slidingHeader(listState, entry.key))
                         }
                     is ListEntry.Row -> {
                         val message = entry.item
@@ -968,3 +967,24 @@ internal fun swipeA11yLabel(
         SwipeAction.MOVE -> R.string.message_move
         SwipeAction.NONE -> R.string.swipe_none
     }
+
+/**
+ * A date header slides with the rows when one above it leaves or comes back (#1010), but only while it is in its
+ * own place: pinned over a later row it stays put, and it neither fades in nor out (#1036 self-review).
+ */
+@Composable
+private fun LazyItemScope.slidingHeader(
+    listState: LazyListState,
+    key: Any,
+): Modifier {
+    val pinned by remember(key) {
+        derivedStateOf {
+            val index =
+                listState.layoutInfo.visibleItemsInfo
+                    .firstOrNull { it.key == key }
+                    ?.index
+            index != null && index < listState.firstVisibleItemIndex
+        }
+    }
+    return if (pinned) Modifier else Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)
+}

@@ -1,6 +1,8 @@
 package app.mailcrane.ui.messagelist
 
 import android.app.Application
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -8,9 +10,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToIndex
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
@@ -106,13 +110,12 @@ class DateHeadersUiTest {
         compose.onAllNodes(isHeading).assertCountEquals(2)
     }
 
-    @Test
-    fun aHeaderBelowADeletedRowSlidesUpRatherThanJumping() {
-        // #1010: delete one of two Today rows; Yesterday's header moves up over several frames, as the rows do,
-        // and ends where the list puts it. Before, rows slid and headers snapped.
-        val twoToday = listOf(message(5, now.toEpochSecond() - 30)) + messages
-        var state by mutableStateOf(MessageListState(messages = twoToday, isLoading = false))
+    /** Shows [start] and returns a way to replace it, with the list's state for scrolling. */
+    private fun showChanging(start: MessageListState): Pair<(MessageListState) -> Unit, LazyListState> {
+        var state by mutableStateOf(start)
+        lateinit var list: LazyListState
         compose.setContent {
+            list = rememberLazyListState()
             MailcraneTheme {
                 MessageListContent(
                     state = state,
@@ -120,28 +123,78 @@ class DateHeadersUiTest {
                     snackbar = SnackbarHostState(),
                     onRefresh = {},
                     onLoadMore = {},
+                    listState = list,
                 )
             }
         }
         compose.waitForIdle()
-        val yesterday = {
-            compose
-                .onNodeWithText("Yesterday")
-                .fetchSemanticsNode()
-                .positionInRoot.y
-        }
-        val before = yesterday()
+        return { next: MessageListState -> state = next } to list
+    }
+
+    private fun headerY(label: String) =
+        compose
+            .onNodeWithText(label)
+            .fetchSemanticsNode()
+            .positionInRoot.y
+
+    /** [label]'s position before the change, a few frames in, and once settled. */
+    private fun movement(
+        label: String,
+        change: () -> Unit,
+    ): Triple<Float, Float, Float> {
+        val before = headerY(label)
         compose.mainClock.autoAdvance = false
-        state = state.copy(messages = messages)
+        change()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(64)
-        val during = yesterday()
+        val during = headerY(label)
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        val after = yesterday()
+        return Triple(before, during, headerY(label))
+    }
+
+    @Test
+    fun aHeaderBelowADeletedRowSlidesUpRatherThanJumping() {
+        // #1010: delete one of two Today rows; Yesterday's header moves up over several frames, as the rows do,
+        // and ends where the list puts it. Before, rows slid and headers snapped.
+        val twoToday = listOf(message(5, now.toEpochSecond())) + messages
+        val (set, _) = showChanging(MessageListState(messages = twoToday, isLoading = false))
+        val (before, during, after) =
+            movement("Yesterday") { set(MessageListState(messages = messages, isLoading = false)) }
         assertTrue("it moved up", after < before)
         assertTrue("part-way, not snapped: $before > $during > $after", during < before && during > after)
+    }
+
+    @Test
+    fun conversationHeadersSlideToo() {
+        val thread = { id: Long, date: Long ->
+            ThreadSummary(id, "T$id", listOf("Ana"), 2u, 0u, date, false, false, id)
+        }
+        val yesterday = now.minusDays(1).toEpochSecond()
+        val three = listOf(thread(20, now.toEpochSecond()), thread(21, now.toEpochSecond()), thread(22, yesterday))
+        val (set, _) =
+            showChanging(MessageListState(messages = messages, isLoading = false, grouped = true, threads = three))
+        val (before, during, after) =
+            movement("Yesterday") {
+                set(MessageListState(messages = messages, isLoading = false, grouped = true, threads = three.drop(1)))
+            }
+        assertTrue("part-way, not snapped: $before > $during > $after", during < before && during > after)
+    }
+
+    @Test
+    fun aPinnedHeaderStaysPutWhenARowAboveLeaves() {
+        // #1036 self-review: with Yesterday pinned at the top, a Today row leaving off-screen doesn't move it.
+        val today = (1L..3L).map { message(100 + it, now.toEpochSecond()) }
+        val older = (1L..40L).map { message(200 + it, now.minusDays(1).toEpochSecond() - it) }
+        val (set, list) = showChanging(MessageListState(messages = today + older, isLoading = false))
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(20)
+        compose.waitForIdle()
+        assertTrue("scrolled past Today", list.firstVisibleItemIndex > 5)
+        val (before, during, after) =
+            movement("Yesterday") { set(MessageListState(messages = today.drop(1) + older, isLoading = false)) }
+        assertEquals("still pinned during", before, during, 0.5f)
+        assertEquals("still pinned after", before, after, 0.5f)
     }
 
     @Test
