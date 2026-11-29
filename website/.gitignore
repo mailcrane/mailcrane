@@ -1,2 +1,3 @@
 # Built by scripts/update_admin.py in the website build (#689), never committed.
 /static/admin-data.json
+/static/admin-reports.json

@@ -19,8 +19,11 @@ SHA = "a" * 40
 XSS = "<img src=x onerror=alert(1)>"
 
 
+_ids = iter(range(9000, 10000))
+
+
 def comment(user: str, body: str, at: str) -> dict:
-    return {"user": {"login": user}, "body": body, "created_at": at}
+    return {"id": next(_ids), "user": {"login": user}, "body": body, "created_at": at}
 
 
 ROUTES = {
@@ -211,6 +214,36 @@ class UpdateAdminTest(unittest.TestCase):
         self.assertNotIn("msg-4277", str(data))
         self.assertNotIn("fake", str(data))
         self.assertEqual(data["dropped"], 3)  # the token title, the email report, the Synapse id report
+
+    def test_every_report_goes_to_the_reports_file_and_the_newest_to_the_data(self) -> None:
+        routes = copy.deepcopy(ROUTES)
+        for hour in range(30):
+            routes["/issues/561/comments"].append(
+                comment(FLEET, f"**mailbot.lead: report, h{hour}**\nok", f"2026-11-2{7 + hour // 24}T{hour % 24:02d}:00:00Z"))
+        # A report with no comment id can't be linked, so it's left out.
+        routes["/issues/561/comments"].append(
+            {"user": {"login": FLEET}, "body": "**mailbot.lead: report, no id**", "created_at": "2026-11-29T08:00:00Z"})
+        every: list = []
+        data = admin.build(FakeGitHub(routes), NOW, FLEET, SHA, None, every)
+        self.assertEqual(len(every), 32)  # 30 new + the 2 safe ones in ROUTES
+        self.assertEqual(len(data["reports"]), admin.REPORTS_MAX)
+        self.assertEqual(data["reports"], every[: admin.REPORTS_MAX])  # the newest
+        self.assertTrue(all(isinstance(r["id"], int) for r in every))
+        self.assertNotIn("no id", str(every))
+        archive = admin.reports_file(every, NOW)
+        self.assertEqual(admin.check(archive, self.schema["defs"]["reports_file"], defs=self.schema["defs"]), [])
+        self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_reports_file_schema_refuses_extras_and_private_text(self) -> None:
+        spec, defs = self.schema["defs"]["reports_file"], self.schema["defs"]
+        good = admin.reports_file([{"id": 1, "date": None, "body": "**mailbot.lead: report** ok"}], NOW)
+        self.assertEqual(admin.check(good, spec, defs=defs), [])
+        extra = copy.deepcopy(good)
+        extra["reports"][0]["author"] = "x"
+        self.assertTrue(admin.check(extra, spec, defs=defs))
+        leaked = copy.deepcopy(good)
+        leaked["reports"][0]["body"] = "write to someone@example.net"
+        self.assertTrue(admin.check(leaked, spec, defs=defs))
 
     def test_no_fleet_account_means_no_reports_or_rules(self) -> None:
         data = build(fleet="")

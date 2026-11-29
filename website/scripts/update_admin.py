@@ -40,6 +40,8 @@ REPOSITORY = "mailcrane/mailcrane"
 API = "https://api.github.com"
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "static" / "admin-data.json"
+# Every report, loaded only when the page asks for older ones (#660).
+REPORTS_OUTPUT = ROOT / "static" / "admin-reports.json"
 SCHEMA_FILE = ROOT / "data" / "admin-schema.json"
 # The website build's sparse checkout of main (privacy policy and screenshot goldens).
 MAIN_CHECKOUT = ROOT / ".policy"
@@ -50,8 +52,10 @@ SCHEMA_VERSION = 1
 RULES_ISSUE = 474
 REPORTS_ISSUE = 561
 REPORT_START = "**mailbot.lead: report"
-REPORT_DAYS = 14
-REPORTS_MAX = 40
+# The data file carries the newest day or so; admin-reports.json has the rest.
+REPORTS_MAX = 24
+# Pages of 100 comments read from #561: hourly reports fill about 4 days a page.
+REPORT_PAGES = 30
 # "**mailbot.lead:** 102. **A seat handing a PR ..." (the shape every new rule has used).
 RULE = re.compile(r"\A\*\*mailbot\.lead:\*\*\s+(\d{1,4})\.\s+\*\*(.+?)\*\*", re.S)
 HUMAN_LABELS = ("needs-human", "needs-decision")
@@ -269,13 +273,11 @@ def ci(get: Get, now: datetime) -> dict:
     }
 
 
-def fleet_comments(get: Get, issue: int, fleet: str, since: datetime | None = None) -> list[dict]:
+def fleet_comments(get: Get, issue: int, fleet: str, limit: int = 10) -> list[dict]:
     path = f"/repos/{REPOSITORY}/issues/{issue}/comments"
-    if since is not None:
-        path += f"?since={iso(since)}"
     return [
         c
-        for c in pages(get, path, limit=10)
+        for c in pages(get, path, limit=limit)
         if isinstance(c, dict)
         and isinstance(c.get("user"), dict)
         and c["user"].get("login") == fleet
@@ -302,19 +304,20 @@ def rules(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
     return sorted(found.values(), key=lambda row: row["number"], reverse=True)
 
 
-def reports(get: Get, fleet: str, now: datetime, dropped: Dropped) -> list[dict]:
-    """The fleet's reports from #561 for the last REPORT_DAYS days, newest first."""
+def reports(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
+    """Every fleet report on #561, newest first: its comment id, time and body."""
     rows = []
-    for comment in fleet_comments(get, REPORTS_ISSUE, fleet, since=now - timedelta(days=REPORT_DAYS)):
+    for comment in fleet_comments(get, REPORTS_ISSUE, fleet, limit=REPORT_PAGES):
         body = comment["body"]
-        if not body.startswith(REPORT_START):
+        if not body.startswith(REPORT_START) or not isinstance(comment.get("id"), int):
             continue
         if not is_safe_text(body):
             dropped.count += 1
             continue
-        rows.append({"date": comment.get("created_at"), "body": body[:20000]})
+        date = comment.get("created_at") if parse_time(comment.get("created_at")) else None
+        rows.append({"id": comment["id"], "date": date, "body": body[:20000]})
     rows.sort(key=lambda row: row["date"] or "", reverse=True)
-    return rows[:REPORTS_MAX]
+    return rows
 
 
 # ---------- The whole file ----------
@@ -326,8 +329,18 @@ def input_hash(data: dict) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def build(get: Get, now: datetime, fleet: str, website_sha: str | None, main_inputs: str | None = None) -> dict:
-    """The admin data. A section that fails is null and named in `errors`; the rest still builds."""
+def build(
+    get: Get,
+    now: datetime,
+    fleet: str,
+    website_sha: str | None,
+    main_inputs: str | None = None,
+    every_report: list | None = None,
+) -> dict:
+    """The admin data. A section that fails is null and named in `errors`; the rest still builds.
+
+    Every report found is also appended to `every_report`, when given, for admin-reports.json.
+    """
     dropped = Dropped()
     errors: list[str] = []
     data: dict = {"schema": SCHEMA_VERSION}
@@ -345,7 +358,10 @@ def build(get: Get, now: datetime, fleet: str, website_sha: str | None, main_inp
     section("ci", lambda: ci(get, now))
     if fleet:
         section("rules", lambda: rules(get, fleet, dropped))
-        section("reports", lambda: reports(get, fleet, now, dropped))
+        found: list[dict] = []
+        section("reports", lambda: found.extend(reports(get, fleet, dropped)) or found[:REPORTS_MAX])
+        if every_report is not None:
+            every_report.extend(found)
     else:
         data["rules"] = data["reports"] = None
         errors.append("FLEET_ACCOUNT isn't set, so no reports or rules can be trusted")
@@ -484,17 +500,30 @@ def main_inputs(folder: Path = MAIN_CHECKOUT) -> str | None:
     return hashlib.sha256(" ".join(ids).encode()).hexdigest()
 
 
-def main(output: Path = OUTPUT) -> int:
+def reports_file(every_report: list, now: datetime) -> dict:
+    """admin-reports.json: every report, for the page's "Load older" (#660)."""
+    return {"schema": SCHEMA_VERSION, "generated_at": iso(now), "reports": every_report}
+
+
+def main(output: Path = OUTPUT, reports_output: Path = REPORTS_OUTPUT) -> int:
     now = datetime.now(timezone.utc)
     fleet = os.environ.get("FLEET_ACCOUNT", "").strip()
-    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs())
-    problems = check(data, load_schema())
+    every_report: list = []
+    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs(), every_report)
+    schema = load_schema()
+    problems = check(data, schema)
     if problems:
         # Never publish a field outside the allow-list: write only the error.
         print("admin-data: schema check failed:\n  " + "\n  ".join(problems[:20]), file=sys.stderr)
         data = {"schema": SCHEMA_VERSION, "errors": ["the data failed its schema check"], "generated_at": iso(now)}
+    archive = reports_file(every_report, now)
+    archive_problems = check(archive, schema["defs"]["reports_file"], defs=schema["defs"])
+    if archive_problems:
+        print("admin-data: reports file failed its schema check:\n  " + "\n  ".join(archive_problems[:20]), file=sys.stderr)
+        archive = reports_file([], now)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    reports_output.write_text(json.dumps(archive, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     print(f"admin-data: {len(data.get('errors', []))} error(s), {data.get('dropped', 0)} dropped -> {output}")
     return 0
 
