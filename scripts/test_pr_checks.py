@@ -146,3 +146,20 @@ class CiPassedTests(unittest.TestCase):
                 code = pr_checks.main(["ci-passed", os.path.join(d, "runs.json"), d])
             self.assertEqual(code, 0)
             self.assertEqual(out.getvalue().split(), ["windows"])
+
+
+class QaStatusGateTests(unittest.TestCase):
+    """#762: with QA's per-commit status given, the labels don't decide."""
+
+    def test_needs_qa_without_a_pass_on_the_head_waits_even_with_the_label(self):
+        self.assertIsNotNone(pr_checks.qa_gate_problem({"needs-qa", "qa-verified"}, qa_passed=False))
+
+    def test_a_pass_on_the_head_satisfies_it_without_any_label(self):
+        self.assertIsNone(pr_checks.qa_gate_problem({"needs-qa"}, qa_passed=True))
+
+    def test_no_needs_qa_never_waits(self):
+        self.assertIsNone(pr_checks.qa_gate_problem({"area:core"}, qa_passed=False))
+
+    def test_the_command_takes_the_status(self):
+        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa", "qa-light"]', "false"]), 1)
+        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa"]', "true"]), 0)

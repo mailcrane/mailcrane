@@ -343,7 +343,9 @@ jobs:
           fi
 
   # Fails while the PR waits for QA (#606). It reads the PR's labels now,
-  # not the event's: labels the label job just set raise no new event.
+  # not the event's: labels the label job just set raise no new event. Whether
+  # QA passed is QA's mailbot-qa/passed status on this exact head (#762, rule
+  # 100), never a label: a label stays on after an app change QA never saw.
   qa-gate:
     if: always() && github.event_name == 'pull_request'
     needs: [label]
@@ -352,6 +354,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      # QA's mailbot-qa/passed status on the head (#762).
+      statuses: read
     steps:
       # main's rules, not the PR's (see the top of this file).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -364,6 +368,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FLEET: ${{ vars.FLEET_ACCOUNT }}
         run: |
           set -eu
           if [ ! -f scripts/pr_checks.py ]; then
@@ -373,7 +379,24 @@ jobs:
           fi
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           echo "labels: $labels"
-          python3 scripts/pr_checks.py qa-gate "$labels"
+          # QA's pass on this exact head: the newest mailbot-qa/passed status is
+          # success, set by the fleet's account when FLEET_ACCOUNT is set.
+          passed="$(gh api "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" \
+            --jq "[.[] | select(.context == \"mailbot-qa/passed\")][0] | (.state == \"success\" and (\"$FLEET\" == \"\" or .creator.login == \"$FLEET\"))" \
+            || echo false)"
+          [ "$passed" = true ] || passed=false
+          echo "QA passed this head: $passed"
+          set +e
+          python3 scripts/pr_checks.py qa-gate "$labels" "$passed"
+          code=$?
+          set -e
+          # Until #762 is on main, main's pr_checks.py takes only the labels
+          # (exit 2 is its usage error).
+          if [ "$code" = 2 ]; then
+            python3 scripts/pr_checks.py qa-gate "$labels"
+          else
+            exit "$code"
+          fi
 
   lint:
     needs: changes
