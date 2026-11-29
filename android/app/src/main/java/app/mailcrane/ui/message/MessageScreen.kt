@@ -100,6 +100,7 @@ import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
+import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
@@ -127,6 +128,8 @@ fun MessageScreen(
     onLeft: (Long) -> Unit = { onBack() },
     /** The id of the message shown, as it changes: the copy once a move is followed (#1025). */
     onShownId: (Long) -> Unit = {},
+    /** Opens folder [Long], where the message was found to have moved (#979). */
+    onOpenFolder: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     onCreateRule: ((String) -> Unit)? = null,
@@ -274,6 +277,7 @@ fun MessageScreen(
         },
         snackbar = snackbar,
         folders = folders,
+        onOpenFolder = onOpenFolder,
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
             onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
@@ -325,6 +329,8 @@ fun MessageContent(
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
+    /** Opens the folder the message was found to have moved to (#979). */
+    onOpenFolder: (Long) -> Unit = {},
 ) {
     Scaffold(
         modifier =
@@ -369,10 +375,26 @@ fun MessageContent(
                 is MessageState.Failed ->
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(errorText(state.kind)))
+                            val movedTo = state.movedTo?.let { id -> folders.find { it.id == id } }
+                            if (movedTo != null) {
+                                val name = folderName(movedTo)
+                                val text =
+                                    when (state.kind) {
+                                        SyncErrorKind.MESSAGE_IN_TRASH -> R.string.message_in_trash
+                                        SyncErrorKind.MESSAGE_IN_SPAM -> R.string.message_in_spam
+                                        else -> R.string.message_moved_to
+                                    }
+                                Text(stringResource(text, name))
+                                // Opens that folder's list, never the message there (#979, #980).
+                                TextButton(onClick = { onOpenFolder(movedTo.id) }) {
+                                    Text(stringResource(R.string.message_go_to_folder, name))
+                                }
+                            } else {
+                                Text(stringResource(errorText(state.kind)))
+                            }
                             // Moved or deleted (#748): Back first; Retry stays, as a server hiccup can look the
                             // same (#962 review).
-                            if (state.kind == SyncErrorKind.MESSAGE_GONE) {
+                            if (state.kind in GONE_KINDS) {
                                 TextButton(onClick = onBack) { Text(stringResource(R.string.message_gone_back)) }
                             }
                             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
@@ -826,3 +848,12 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/** Failures where the message isn't where it was: Back comes first (#748, #979). */
+private val GONE_KINDS =
+    setOf(
+        SyncErrorKind.MESSAGE_GONE,
+        SyncErrorKind.MESSAGE_MOVED,
+        SyncErrorKind.MESSAGE_IN_TRASH,
+        SyncErrorKind.MESSAGE_IN_SPAM,
+    )

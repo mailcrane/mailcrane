@@ -190,19 +190,24 @@ private class FakeMessageCore(
     /** The moved copy's own download fails with this (#986). */
     var copyFailure: SyncErrorKind? = null
 
+    /** Where the core found the gone message without opening it: a kind and that folder (#979). */
+    var locatedIn: Pair<SyncErrorKind, Long>? = null
+
     override suspend fun fetchBodyFollowing(messageId: Long): FollowedBody {
         followed++
         if (messageId == ID && fetchFailure == SyncErrorKind.MESSAGE_GONE) {
             // Like the core: the opened message's folder (7) holds a gone row (#1026).
             val stale = listOf(7L)
-            val copy = movedTo ?: return FollowedBody(ID, SyncErrorKind.MESSAGE_GONE, stale)
+            // Found on the server where it can't be opened from yet, or in Trash or Spam (#979).
+            locatedIn?.let { (kind, folder) -> return FollowedBody(ID, kind, stale, folder) }
+            val copy = movedTo ?: return FollowedBody(ID, SyncErrorKind.MESSAGE_GONE, stale, null)
             // The copy's body is downloaded, or its id comes back with the failure.
-            copyFailure?.let { return FollowedBody(copy, it, stale) }
+            copyFailure?.let { return FollowedBody(copy, it, stale, null) }
             fetchBody(copy)
-            return FollowedBody(copy, null, stale)
+            return FollowedBody(copy, null, stale, null)
         }
         fetchBody(messageId)
-        return FollowedBody(messageId, null, emptyList())
+        return FollowedBody(messageId, null, emptyList(), null)
     }
 
     override suspend fun markRead(messageId: Long) {
@@ -479,6 +484,24 @@ class MessageViewModelTest {
             moved.movedTo = 8
             messageViewModel(moved, refresher = { refreshed += it })
             assertEquals(listOf(7L), refreshed)
+        }
+
+    @Test
+    fun a_message_found_elsewhere_names_its_folder_without_opening() =
+        runTest {
+            // #979: moved where it can't be opened yet, or into Trash or Spam: the folder is named, nothing opens.
+            for (kind in listOf(
+                SyncErrorKind.MESSAGE_MOVED,
+                SyncErrorKind.MESSAGE_IN_TRASH,
+                SyncErrorKind.MESSAGE_IN_SPAM,
+            )) {
+                val core = FakeMessageCore(downloaded = false)
+                core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+                core.locatedIn = kind to 12L
+                val vm = messageViewModel(core)
+                assertEquals(MessageState.Failed(kind, movedTo = 12), vm.state.value)
+                assertEquals(listOf(ID), core.gets)
+            }
         }
 
     @Test

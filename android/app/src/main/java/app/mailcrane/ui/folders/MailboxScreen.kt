@@ -294,6 +294,14 @@ fun MailboxScreen(
                         folders = state.folders,
                         accountId = accountId,
                         onShownId = { shownId = it },
+                        // The message moved to a folder it can't be opened from yet: show that folder (#979).
+                        onOpenFolder = { id ->
+                            // Out of search (the usual way to a stale hit) too, or it'd show the results again (#979
+                            // self-review).
+                            toTheList()
+                            viewModel.select(id)
+                            openMessage = null
+                        },
                         onLeft = { acted ->
                             // One pane, the lists aren't shown while a message is open, so their orders aren't
                             // refreshed: drop the message from them, or J/K could open it again (#372 review).

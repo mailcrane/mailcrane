@@ -4,4 +4,15 @@
     <!-- A message moved or deleted on the server (#748) -->
     <string name="sync_error_message_gone">This message was moved or deleted.</string>
     <string name="message_gone_back">Back</string>
+    <!-- #979: the message moved to a folder it can't be opened from yet; %1$s is that folder's name. -->
+    <string name="message_moved_to">This message was moved to %1$s.</string>
+    <!-- #979: it's in Trash or Spam; shown, never opened there. %1$s is the folder's name. -->
+    <string name="message_in_trash">This message was moved to %1$s.</string>
+    <string name="message_in_spam">This message was marked as spam and moved to %1$s.</string>
+    <!-- #979: opens the folder named; %1$s is its name. -->
+    <string name="message_go_to_folder">Go to %1$s</string>
+    <!-- #979: the same, where the folder's name isn't known (a list's error line). -->
+    <string name="sync_error_message_moved">This message was moved to another folder.</string>
+    <string name="sync_error_message_in_trash">This message was moved to Trash.</string>
+    <string name="sync_error_message_in_spam">This message was moved to Spam.</string>
 </resources>
