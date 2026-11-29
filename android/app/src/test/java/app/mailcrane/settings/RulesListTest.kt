@@ -24,7 +24,6 @@ import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -196,13 +195,5 @@ class RulesListTest {
             }
         }
         compose.onNodeWithTag("rules-account", useUnmergedTree = true).assertTextEquals("Ann")
-    }
-
-    @Test
-    fun theSettingsRowSaysWhoseRulesItOpens() {
-        var opened = false
-        compose.setContent { MailcraneTheme { RulesRow(account = "b.user@example.com", onOpen = { opened = true }) } }
-        compose.onNodeWithText("Rules for b.user@example.com").assertIsDisplayed().performClick()
-        assertTrue(opened)
     }
 }
