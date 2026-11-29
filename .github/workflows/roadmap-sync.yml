@@ -6,16 +6,14 @@
 # branch and sets it to merge once CI passes. It never pushes to `main`, so
 # branch protection still applies.
 #
-# The website job checks out the separate `website` branch, refreshes its local
-# issue snapshot and uploads the built site; the deploy job then publishes it
-# through Pages. Keeping this trigger on the default branch lets issue and
-# scheduled events update the site without browser calls to GitHub or site
-# content being added to `main`.
-#
-# The privacy page is built from `docs/privacy.md` on `main`, the one copy of
-# the policy (#475): the website job checks out that file next to the website
-# branch and runs website/scripts/build_privacy.py before the build. A push to
-# `main` that changes the policy redeploys the site straight away.
+# The website job starts the website branch's own build, website.yml, on the
+# `website` ref (#844): it refreshes the issue snapshot, builds the privacy page
+# from `docs/privacy.md` on `main` (#475) and the feature screenshots from main's
+# goldens (#833), checks the links and deploys through Pages. There is one build
+# definition, so a step added there needs adding nowhere else. Keeping this
+# trigger on the default branch lets issue and scheduled events, and a push to
+# `main` that changes the policy, update the site without site content on
+# `main`.
 #
 # Setup: Settings → Actions → General → Workflow permissions →
 # tick "Allow GitHub Actions to create and approve pull requests".
@@ -55,83 +53,23 @@ jobs:
   website:
     if: github.event_name != 'issues' || startsWith(github.event.issue.title, '[')
     runs-on: ubuntu-latest
-    concurrency:
-      group: website-refs/heads/website
-      cancel-in-progress: false
+    timeout-minutes: 5
     permissions:
-      contents: read
-      issues: read
-    defaults:
-      run:
-        working-directory: website
+      # Only to start website.yml (a workflow_dispatch run).
+      actions: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: website
-      - name: Check out the privacy policy from main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          path: website/.policy
-          sparse-checkout: docs/privacy.md
-          sparse-checkout-cone-mode: false
-      - name: Install Zola
-        run: |
-          curl --fail --location --silent --show-error \
-            https://github.com/getzola/zola/releases/download/v0.23.6/zola-v0.23.6-x86_64-unknown-linux-gnu.tar.gz \
-            --output /tmp/zola.tar.gz
-          tar -xzf /tmp/zola.tar.gz -C /tmp
-          sudo install /tmp/zola /usr/local/bin/zola
-      - name: Install lychee
-        run: |
-          curl --fail --location --silent --show-error \
-            https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz \
-            --output /tmp/lychee.tar.gz
-          tar -xzf /tmp/lychee.tar.gz -C /tmp
-          sudo install /tmp/lychee-x86_64-unknown-linux-gnu/lychee /usr/local/bin/lychee
-      - name: Refresh roadmap snapshot
+      - name: Start the website build on the website branch
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/update_roadmap.py
-      - name: Test roadmap generator
-        run: python3 -m unittest discover -s tests -v
-      - name: Build the privacy page from docs/privacy.md
-        run: python3 scripts/build_privacy.py .policy/docs/privacy.md
-      - name: Build site
-        run: zola build
-      - name: Check links offline
-        run: lychee --offline public/
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: website/public
-
-  # Deploy in its own job, as website.yml does. Run in the same job straight
-  # after the upload, deploy-pages sometimes looks the artifact up before
-  # GitHub lists it and fails with 'No artifacts named "github-pages"'.
-  deploy:
-    needs: website
-    runs-on: ubuntu-latest
-    concurrency:
-      group: website-refs/heads/website
-      cancel-in-progress: false
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run website.yml --repo "$REPO" --ref website
 
   sync:
     if: github.event_name != 'push' && (github.event_name != 'issues' || startsWith(github.event.issue.title, '['))
     runs-on: ubuntu-latest
     # Only the sync job queues behind itself, so a policy push (which skips
-    # this job) can't replace a waiting issues run. The website and deploy
-    # jobs have their own group, shared with website.yml.
+    # this job) can't replace a waiting issues run. The website build has its
+    # own group, in website.yml.
     concurrency:
       group: roadmap-sync
       cancel-in-progress: false
