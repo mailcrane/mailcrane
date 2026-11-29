@@ -93,6 +93,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
@@ -347,6 +348,11 @@ fun MessageContent(
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(stringResource(errorText(state.kind)))
+                            // Moved or deleted (#748): Back first; Retry stays, as a server hiccup can look the
+                            // same (#962 review).
+                            if (state.kind == SyncErrorKind.MESSAGE_GONE) {
+                                TextButton(onClick = onBack) { Text(stringResource(R.string.message_gone_back)) }
+                            }
                             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
                         }
                     }

@@ -262,6 +262,9 @@ class UniffiMailboxCore(
             listMessages(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
+    override suspend fun fetchBodyFollowing(messageId: Long): Long =
+        withContext(io) { engine.fetchBodyFollowing(messageId) }
+
     override suspend fun syncFolder(folderId: Long) {
         withContext(io) { engine.syncFolder(folderId) }
     }
@@ -289,7 +292,8 @@ class UniffiMailboxCore(
         try {
             applyAction(messageId, MessageAction.MarkRead)
         } catch (_: ActionFailure.NotFound) {
-            throw SyncFailure.Failed(SyncErrorKind.NOT_FOUND)
+            // The message is gone, not its folder (#748).
+            throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         } catch (_: ActionFailure) {
             throw SyncFailure.Failed(SyncErrorKind.STORAGE)
         }

@@ -377,19 +377,18 @@ async fn unknown_folder_and_message_are_errors_not_panics() {
         syncer.fetch_body(MessageId(999)).await,
         Err(SyncError::UnknownMessage)
     ));
+    // A folder is NotFound; a message is MessageGone, not a folder problem (#748).
+    let kinds: Vec<SyncErrorKind> = events
+        .all()
+        .iter()
+        .filter_map(|e| match e {
+            CoreEvent::SyncError { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        events
-            .all()
-            .iter()
-            .filter(|e| matches!(
-                e,
-                CoreEvent::SyncError {
-                    kind: SyncErrorKind::NotFound,
-                    ..
-                }
-            ))
-            .count(),
-        2
+        kinds,
+        vec![SyncErrorKind::NotFound, SyncErrorKind::MessageGone]
     );
 }
 

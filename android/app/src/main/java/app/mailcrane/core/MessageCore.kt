@@ -59,6 +59,16 @@ interface MessageCore {
     /** Brings a snoozed message back now, without marking it unread. @throws SnoozeFailure */
     suspend fun unsnooze(messageId: Long)
 
+    /**
+     * [fetchBody], following a move (#748): when the message is gone from the server but a copy is stored in
+     * another folder of its account, that copy's body is fetched and its id returned, to show instead. The core
+     * decides (AGENTS.md §9). @throws SyncFailure, MESSAGE_GONE when it's simply gone
+     */
+    suspend fun fetchBodyFollowing(messageId: Long): Long {
+        fetchBody(messageId)
+        return messageId
+    }
+
     /** The message's snooze, or null if it isn't snoozed. @throws SnoozeFailure */
     suspend fun snoozeInfo(messageId: Long): SnoozeInfo?
 

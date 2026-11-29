@@ -175,10 +175,11 @@ fn sync_load_older_and_fetch_body_through_the_ffi() {
             kind: SyncErrorKind::NotFound
         })
     );
+    // A message that isn't stored is gone, not a folder (#748).
     assert_eq!(
         engine.fetch_body(9999),
         Err(SyncFailure::Failed {
-            kind: SyncErrorKind::NotFound
+            kind: SyncErrorKind::MessageGone
         })
     );
     let _ = std::fs::remove_file(&path);
@@ -1273,7 +1274,7 @@ fn new_mail_never_takes_the_id_of_a_message_moved_away_in_the_same_refresh() {
     assert_eq!(
         engine.fetch_body(newest.id.0),
         Err(SyncFailure::Failed {
-            kind: SyncErrorKind::NotFound
+            kind: SyncErrorKind::MessageGone
         })
     );
     let store = Store::open(&path).expect("store");

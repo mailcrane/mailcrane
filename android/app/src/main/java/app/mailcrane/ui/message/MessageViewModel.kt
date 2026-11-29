@@ -168,8 +168,11 @@ class MessageViewModel
         private val linkCleaner: LinkCleaner,
         private val linkChecker: LinkChecker,
         private val senderTrust: SenderTrustChanges,
-        @Assisted private val messageId: Long,
+        @Assisted openedId: Long,
     ) : ViewModel() {
+        /** The message shown: the one opened, or where it moved to (#748). */
+        private var messageId: Long = openedId
+
         @AssistedFactory
         interface Factory {
             fun create(messageId: Long): MessageViewModel
@@ -285,7 +288,9 @@ class MessageViewModel
                     try {
                         var message = core.getMessage(messageId, remoteAllowed)
                         if (message.body is MessageBody.NotDownloaded) {
-                            core.fetchBody(messageId)
+                            // Moved on the server since it was indexed: the core opens the copy where it went,
+                            // and this shows it (#748).
+                            messageId = core.fetchBodyFollowing(messageId)
                             message = core.getMessage(messageId, remoteAllowed)
                         }
                         _state.value =

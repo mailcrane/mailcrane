@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Reading messages and conversations (rule 109): new strings go here. -->
+<resources>
+    <!-- A message moved or deleted on the server (#748) -->
+    <string name="sync_error_message_gone">This message was moved or deleted.</string>
+    <string name="message_gone_back">Back</string>
+</resources>

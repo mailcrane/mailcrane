@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
@@ -29,6 +30,7 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.messagelist.errorText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -123,7 +125,7 @@ private class FakeMessageCore(
         messageId: Long,
         allowRemote: Boolean,
     ): MessageDetail {
-        assertEquals(ID, messageId)
+        assertTrue("$messageId", messageId == ID || messageId == movedTo)
         calls += "get(remote=$allowRemote)"
         val body =
             when {
@@ -149,8 +151,24 @@ private class FakeMessageCore(
 
     override suspend fun fetchBody(messageId: Long) {
         calls += "fetch"
-        fetchFailure?.let { throw SyncFailure.Failed(it) }
+        // Only the message opened fails; its moved copy downloads (#748).
+        if (messageId == ID) fetchFailure?.let { throw SyncFailure.Failed(it) }
         downloaded = true
+    }
+
+    /** Where the opened message moved, as the core's follow finds it (#748); null when it's simply gone. */
+    var movedTo: Long? = null
+
+    /** How often the view model asked the core to fetch with a move followed. */
+    var followed = 0
+
+    override suspend fun fetchBodyFollowing(messageId: Long): Long {
+        followed++
+        if (messageId == ID && fetchFailure == SyncErrorKind.MESSAGE_GONE) {
+            movedTo?.let { return it }
+        }
+        fetchBody(messageId)
+        return messageId
     }
 
     override suspend fun markRead(messageId: Long) {
@@ -299,6 +317,28 @@ class MessageViewModelTest {
         runTest {
             assertFalse(ready(messageViewModel(FakeMessageCore(remoteBlocked = 0u))).showRemoteBanner)
             assertFalse(ready(messageViewModel(FakeMessageCore(plain = true))).showRemoteBanner)
+        }
+
+    @Test
+    fun a_message_moved_on_the_server_opens_where_it_went() =
+        runTest {
+            // #748: a search hit whose message was moved: the core's follow opens the copy.
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 8
+            val vm = messageViewModel(core)
+            assertTrue(vm.state.value is MessageState.Ready)
+            assertEquals(1, core.followed)
+        }
+
+    @Test
+    fun a_message_gone_without_a_copy_says_so_not_folder_gone() =
+        runTest {
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            val vm = messageViewModel(core)
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
+            assertEquals(R.string.sync_error_message_gone, errorText(SyncErrorKind.MESSAGE_GONE))
         }
 
     @Test

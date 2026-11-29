@@ -474,9 +474,10 @@ fn storage() -> SyncFailure {
     }
 }
 
+/// The message isn't stored (any more): moved or deleted (#748).
 fn not_found() -> SyncFailure {
     SyncFailure::Failed {
-        kind: SyncErrorKind::NotFound,
+        kind: SyncErrorKind::MessageGone,
     }
 }
 
