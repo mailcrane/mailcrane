@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 {% block content %}
 {% set features = load_data(path="data/features.json") %}
-{#- Screenshots: the hand-placed ones, plus the app's screenshot goldens that scripts/export_screens.py copies (#710). -#}
+{#- Screenshots (#994): QA's emulator shots, copied into static/screens/qa/ as WebP (data/qa-screens.json,
+    each with a light and, where QA has one, a dark file). Older cards can still list the app's screenshot
+    goldens by file name (data/golden-screens.json and data/screens.json, #710). -#}
+{% set qa = load_data(path="data/qa-screens.json") %}
 {% set screens = load_data(path="data/screens.json") %}
 {% set goldens = load_data(path="data/golden-screens.json") %}
 <main class="page-wrap section-wrap page-wide" id="main">
@@ -28,24 +31,68 @@
         <p class="group-status"><span class="stage-tag {{ status_class }}">{{ status_label }}</span>{% if group.status_note %} {{ group.status_note }}{% endif %}</p>
       </div>
     </div>
-    {#- Each card opens in place to show its status and screenshots (#688). A <details> works without
-        JavaScript; the card's id makes it linkable, and site.js opens the card a link points to. -#}
+    {#- Each card is one box (#994): the whole card is the <summary> of a <details>, so without
+        JavaScript it opens in place. site.js turns it into a button that opens the card's details
+        in a dialog. The card's id makes it linkable (/features/#trackers-blocked opens it). -#}
     <ul class="card-grid">
       {% for item in group.items %}
       {%- if item.tag %}{% set item_status = item.tag %}{% set item_class = "stage-next" %}
       {%- elif item.soon %}{% set item_status = "Coming soon" %}{% set item_class = "stage-next" %}
       {%- elif group.status == "planned" %}{% set item_status = "Planned" %}{% set item_class = "stage-later" %}
       {%- else %}{% set item_status = "Works" %}{% set item_class = "stage-done" %}{% endif %}
-      <li class="feature-card{% if item.soon or item.tag %} is-soon{% endif %}" id="{{ item.title | slugify }}">
-        <h3>{{ item.title }} <span class="stage-tag {{ item_class }}">{{ item_status }}</span></h3>
-        <p>{{ item.text }}</p>
+      {%- set slug = item.title | slugify %}
+      {#- set_global both times: a plain set in a loop is loop-local and hides the inner loop's set_global. -#}
+      {%- set_global first = "" %}
+      {%- if item.shots %}{% for s in qa %}{% if s.id == item.shots[0] %}{% set_global first = s %}{% endif %}{% endfor %}{% endif %}
+      <li class="feature-card{% if item.soon or item.tag %} is-soon{% endif %}{% if first %} has-shot{% endif %}" id="{{ slug }}">
+        {%- if first %}
+        {%- set thumb = first.light | default(value=first.dark) %}
+        <span class="feature-thumb{% if first.light and first.dark %} shot-has-dark{% endif %}{% if first.width > first.height %} is-wide{% endif %}" aria-hidden="true">
+          <img class="shot-light" src="{{ get_url(path='screens/' ~ thumb) }}" alt="" width="{{ first.width }}" height="{{ first.height }}" loading="lazy" decoding="async">
+          {%- if first.light and first.dark %}<img class="shot-dark" src="{{ get_url(path='screens/' ~ first.dark) }}" alt="" width="{{ first.width }}" height="{{ first.height }}" loading="lazy" decoding="async">{% endif %}
+        </span>
+        {%- endif %}
+        <h3 id="{{ slug }}-title">{{ item.title }} <span class="stage-tag {{ item_class }}">{{ item_status }}</span></h3>
+        <p id="{{ slug }}-text">{{ item.text }}</p>
+        {#- The summary is the card's one control; its ::after covers the whole card, so a click or tap
+            anywhere on the box opens it, while the heading and text stay real elements. -#}
         <details class="feature-more">
-          <summary><span class="feature-more-hint">Show more</span><span class="sr-only"> about {{ item.title }}</span></summary>
-          <div class="feature-more-body">
-            {% if item.screens %}
+          <summary class="feature-card-box"><span class="feature-more-hint">Show more</span><span class="sr-only"> about {{ item.title }}</span></summary>
+          <div class="feature-more-body" data-feature-body>
+            {%- if item.more %}<p class="feature-more-text">{{ item.more }}</p>{% endif %}
+            {%- if item.new %}<p class="feature-new"><strong>New:</strong> {{ item.new }}</p>{% endif %}
+            {%- if item.shots %}
             <ul class="feature-shots">
-              {% for file in item.screens %}
-              {% for list in [screens, goldens] %}{% for screen in list %}{% if screen.file == file %}
+              {%- for id in item.shots %}{% for s in qa %}{% if s.id == id %}
+              {%- set frame = "phone-frame" %}{% if s.width > s.height %}{% set frame = "phone-frame tablet-frame" %}{% endif %}
+              {%- if s.light %}
+              <li>
+                <figure>
+                  <div class="{{ frame }} phone-light">
+                    <img src="{{ get_url(path='screens/' ~ s.light) }}" alt="{{ s.alt }}" width="{{ s.width }}" height="{{ s.height }}" loading="lazy" decoding="async">
+                  </div>
+                  <figcaption>{{ s.caption }}</figcaption>
+                </figure>
+              </li>
+              {%- endif %}
+              {%- if s.dark %}
+              {#- A dark-only screen's alt is its own; a pair's dark alt is alt_dark, or the light one, marked. -#}
+              {%- if s.alt_dark %}{% set dark_alt = s.alt_dark %}{% elif s.light %}{% set dark_alt = s.alt ~ ", in the dark theme" %}{% else %}{% set dark_alt = s.alt %}{% endif %}
+              <li>
+                <figure>
+                  <div class="{{ frame }} phone-dark">
+                    <img src="{{ get_url(path='screens/' ~ s.dark) }}" alt="{{ dark_alt }}" width="{{ s.width }}" height="{{ s.height }}" loading="lazy" decoding="async">
+                  </div>
+                  <figcaption>{{ s.caption }} <span class="theme-tag">Dark</span></figcaption>
+                </figure>
+              </li>
+              {%- endif %}
+              {%- endif %}{% endfor %}{% endfor %}
+            </ul>
+            {%- elif item.screens %}
+            <ul class="feature-shots">
+              {%- for file in item.screens %}
+              {%- for list in [screens, goldens] %}{% for screen in list %}{% if screen.file == file %}
               <li>
                 <figure>
                   <div class="phone-frame phone-{{ screen.theme }}">
@@ -54,13 +101,14 @@
                   <figcaption>{{ screen.caption }}{% if screen.theme == "dark" %} <span class="theme-tag">Dark</span>{% endif %}</figcaption>
                 </figure>
               </li>
-              {% endif %}{% endfor %}{% endfor %}
-              {% endfor %}
+              {%- endif %}{% endfor %}{% endfor %}
+              {%- endfor %}
             </ul>
-            {% else %}
+            {%- elif item.soon or item.tag %}
+            <p class="feature-shot-coming">Not in the app yet, so there's no screenshot.</p>
+            {%- else %}
             <p class="feature-shot-coming">Screenshot coming.</p>
-            {% endif %}
-            <p class="feature-links"><a href="#{{ item.title | slugify }}">Link to this feature</a></p>
+            {%- endif %}
           </div>
         </details>
       </li>
@@ -68,6 +116,22 @@
     </ul>
   </section>
   {% endfor %}
+
+  {#- One dialog for every card, filled by site.js from the card's details (#994). Not used without
+      JavaScript: the cards open in place instead. -#}
+  <dialog class="feature-dialog" id="feature-dialog" aria-labelledby="feature-dialog-title">
+    <div class="feature-dialog-inner">
+      <div class="feature-dialog-head">
+        <h2 class="feature-dialog-title" id="feature-dialog-title"></h2>
+        <button class="feature-dialog-close" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+        </button>
+      </div>
+      <p class="feature-dialog-status"></p>
+      <p class="feature-dialog-text"></p>
+      <div class="feature-dialog-body"></div>
+    </div>
+  </dialog>
 
   <div class="cta-band">
     <p>Want to try it?</p>

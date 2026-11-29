@@ -1438,6 +1438,8 @@ a.store-button:hover {
   .alpha-join {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
 /* Home (#688): promises link to their proof; links on the blue community
    card keep its light text; a screen with no image yet says so. */
 .promise-list a {
@@ -1548,25 +1550,240 @@ a.store-button:hover {
   color: var(--muted);
 }
 
-.feature-shot-coming,
-.feature-links {
+.feature-shot-coming {
   margin: 10px 0 0;
   color: var(--muted);
   font-size: 0.88rem;
 }
 
-.feature-links a {
-  color: var(--blue);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
+/* Without JavaScript, a linked card is outlined; with it, the dialog shows which card is open (#994). */
 .feature-card:target {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
 }
 
+.has-feature-dialog .feature-card:target {
+  outline: none;
+}
+
 /* An opened card grows on its own; the others in its row keep their height. */
 .feature-group .card-grid {
   align-items: start;
+}
+
+/* ---------- /features/ cards and their dialog (#994) ---------- */
+
+/* The whole card is one box: the summary's ::after covers it, so a click or tap anywhere opens it.
+   The heading and text stay real elements above it in the reading order. */
+.feature-card {
+  position: relative;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.feature-card-box::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-card);
+  cursor: pointer;
+}
+
+/* Opened in place (no JavaScript): the cover goes, so the screenshots can be read and the box
+   closes from its "Show less" control. */
+.feature-more[open] .feature-card-box::after {
+  display: none;
+}
+
+.feature-card:hover,
+.feature-card:focus-within {
+  border-color: var(--blue);
+  box-shadow: var(--shadow);
+}
+
+.feature-card-box:focus-visible {
+  outline: none;
+}
+
+.feature-card:has(.feature-card-box:focus-visible) {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+/* A small screenshot on the card, in the theme the page shows: both files are in the page, and only
+   the shown one is fetched (loading="lazy" skips a hidden image). */
+.feature-thumb {
+  float: right;
+  width: 64px;
+  margin: 0 0 8px 14px;
+  overflow: hidden;
+  aspect-ratio: 9 / 16;
+  border: 3px solid var(--phone-frame);
+  border-radius: 12px;
+  background: var(--surface-dim);
+}
+
+.feature-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+
+.feature-thumb .shot-dark {
+  display: none;
+}
+
+/* A landscape screenshot (the tablet) keeps its shape on the card. */
+.feature-thumb.is-wide {
+  width: 104px;
+  aspect-ratio: 16 / 10;
+  border-radius: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .shot-has-dark .shot-light {
+    display: none;
+  }
+
+  :root:not([data-theme="light"]) .shot-has-dark .shot-dark {
+    display: block;
+  }
+}
+
+:root[data-theme="dark"] .shot-has-dark .shot-light {
+  display: none;
+}
+
+:root[data-theme="dark"] .shot-has-dark .shot-dark {
+  display: block;
+}
+
+.feature-more-text,
+.feature-new {
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: 0.95rem;
+}
+
+/* The dialog: the card's details, with larger screenshots. */
+.feature-dialog {
+  width: min(920px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.feature-dialog::backdrop {
+  background: rgb(10 14 26 / 55%);
+}
+
+.feature-dialog-inner {
+  padding: 20px 22px 26px;
+}
+
+.feature-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.feature-dialog-title {
+  margin: 4px 0 6px;
+  font-size: 1.4rem;
+  line-height: 1.25;
+}
+
+.feature-dialog-close {
+  display: inline-grid;
+  width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-high);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.feature-dialog-close:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.feature-dialog-status {
+  margin: 0 0 8px;
+}
+
+.feature-dialog-text {
+  margin: 0 0 16px;
+  color: var(--muted);
+}
+
+.feature-dialog .feature-shots {
+  grid-template-columns: repeat(auto-fill, minmax(180px, 240px));
+  gap: 18px;
+}
+
+.feature-dialog .feature-more-body {
+  margin-top: 0;
+}
+
+@media (max-width: 560px) {
+  .feature-dialog .feature-shots {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .feature-dialog-inner {
+    padding: 16px 16px 22px;
+  }
+}
+
+/* Motion only for people who haven't asked for less. */
+@media (prefers-reduced-motion: no-preference) {
+  .feature-dialog[open] {
+    animation: feature-dialog-in 0.18s ease-out;
+  }
+
+  .feature-dialog[open]::backdrop {
+    animation: feature-backdrop-in 0.18s ease-out;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .feature-card {
+    transition: none;
+  }
+}
+
+@keyframes feature-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+@keyframes feature-backdrop-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* A tablet screenshot (#994) keeps its landscape shape and spans the dialog's grid. */
+.tablet-frame {
+  aspect-ratio: 16 / 10;
+  border-radius: 18px;
+}
+
+.feature-shots li:has(.tablet-frame) {
+  grid-column: 1 / -1;
+  max-width: 560px;
 }

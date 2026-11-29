@@ -27,8 +27,8 @@
         {
           "title": "See where a link really goes",
           "text": "Tapping a link shows its real destination first, and warns when the link text names a different site, uses an IP address, mixes alphabets or isn't secure. Tracking tags such as utm_source are removed before it opens.",
-          "screens": [
-            "settings-dark.png"
+          "shots": [
+            "privacy-security"
           ]
         },
         {
@@ -41,15 +41,26 @@
         },
         {
           "title": "Safe HTML",
-          "text": "Scripts, forms, frames and risky styles are stripped before a message is shown, and hidden text-direction tricks are removed from names, subjects and file names."
+          "text": "Scripts, forms, frames and risky styles are stripped before a message is shown, and hidden text-direction tricks are removed from names, subjects and file names.",
+          "new": "HTML emails use the screen's full width: long words and links wrap instead of making the message wider than the screen.",
+          "shots": [
+            "html-simple",
+            "html-newsletter"
+          ]
         },
         {
           "title": "App lock",
-          "text": "Ask for your fingerprint, face or screen lock before your mail shows. While it's on, screenshots and the recent-apps preview are blocked."
+          "text": "Ask for your fingerprint, face or screen lock before your mail shows. While it's on, screenshots and the recent-apps preview are blocked.",
+          "shots": [
+            "privacy-security"
+          ]
         },
         {
           "title": "No analytics, no ads",
-          "text": "No tracking, no ads and no Mailcrane servers. Your mail goes only between your phone and your mail server, and passwords stay in Android's secure storage."
+          "text": "No tracking, no ads and no Mailcrane servers. Your mail goes only between your phone and your mail server, and passwords stay in Android's secure storage.",
+          "shots": [
+            "about"
+          ]
         },
         {
           "title": "End-to-end encryption",
@@ -68,7 +79,10 @@
       "items": [
         {
           "title": "IMAP and SMTP",
-          "text": "Works with almost any provider. Connections always use TLS with certificate checks, and Mailcrane tests both servers before it saves anything."
+          "text": "Works with almost any provider. Connections always use TLS with certificate checks, and Mailcrane tests both servers before it saves anything.",
+          "shots": [
+            "server-settings"
+          ]
         },
         {
           "title": "JMAP",
@@ -77,14 +91,24 @@
         {
           "title": "Automatic setup",
           "text": "Type your address and password and Mailcrane finds the server settings from your provider's own configuration, DNS records or a built-in provider list. Your address is never sent anywhere else.",
-          "highlight": true
+          "highlight": true,
+          "new": "For a Google Workspace address, setup notices the domain after you tap Continue and offers to sign in with Google. When a server refuses the sign-in, setup shows the server's own reason."
         },
         {
           "title": "Several accounts",
           "text": "Add as many accounts as you like, each with its own colour and signature. The same account can't be added twice by mistake.",
-          "screens": [
-            "folders-light.png",
-            "account-settings-light.png"
+          "shots": [
+            "drawer-accounts",
+            "settings-top",
+            "account-page"
+          ]
+        },
+        {
+          "title": "Sign in again and Update password",
+          "text": "When a server stops accepting your sign-in, a banner says so and Sign in again fixes it, for password, Gmail and JMAP accounts alike. Update password, on the account's own page, changes the password Mailcrane uses.",
+          "shots": [
+            "update-password",
+            "drawer-accounts"
           ]
         },
         {
@@ -105,34 +129,46 @@
           "title": "Unified inbox",
           "text": "See every account's inbox together, with a coloured dot for each account, or switch to one account from the drawer.",
           "highlight": true,
-          "screens": [
-            "folders-light.png"
+          "new": "A tap on a row as a scrolling list comes to rest opens it the first time, in every list.",
+          "shots": [
+            "all-inboxes"
           ]
         },
         {
           "title": "Conversations",
           "text": "Replies are grouped with the message they answer, including your own from the Sent folder. Turn it off if you prefer single messages.",
-          "screens": [
-            "conversations-light.png",
-            "conversations-dark.png"
+          "shots": [
+            "conversation"
           ]
         },
         {
           "title": "Instant search, even offline",
           "text": "Search subjects, people and message text on your phone, accents ignored, with chips for sender, attachments, unread, flagged, date and account.",
-          "highlight": true
+          "highlight": true,
+          "shots": [
+            "search-results"
+          ]
         },
         {
           "title": "Select several",
-          "text": "Long-press to select messages, then mark read, flag, archive, delete or move them all at once, with undo."
+          "text": "Long-press to select messages, then mark read, flag, archive, delete or move them all at once, with undo.",
+          "shots": [
+            "select"
+          ]
         },
         {
           "title": "Swipe actions",
-          "text": "Swipe left or right to archive, delete, mark read, flag or move: you choose which."
+          "text": "Swipe left or right to archive, delete, mark read, flag or move: you choose which.",
+          "shots": [
+            "swipe-settings"
+          ]
         },
         {
           "title": "Snooze",
-          "text": "Send a message away until later today, tomorrow, the weekend or a time you pick. It comes back unread, with a notification."
+          "text": "Send a message away until later today, tomorrow, the weekend or a time you pick. It comes back unread, with a notification.",
+          "shots": [
+            "snoozed"
+          ]
         },
         {
           "title": "Sender pictures and density",
@@ -151,7 +187,10 @@
         },
         {
           "title": "Tablets, foldables and widgets",
-          "text": "The list and the message sit side by side on big screens, with keyboard shortcuts, and a home-screen widget shows what's unread."
+          "text": "The list and the message sit side by side on big screens, with keyboard shortcuts, and a home-screen widget shows what's unread.",
+          "shots": [
+            "tablet-two-pane"
+          ]
         }
       ]
     },
@@ -174,15 +213,16 @@
         {
           "title": "Formatting, attachments and signatures",
           "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices.",
-          "screens": [
-            "compose-light.png",
-            "compose-dark.png",
-            "account-settings-light.png"
+          "shots": [
+            "compose"
           ]
         },
         {
           "title": "Smart recipients",
-          "text": "Suggestions from people you write to, and from your contacts if you allow it."
+          "text": "Suggestions from people you write to, and from your contacts if you allow it.",
+          "shots": [
+            "compose-recipient"
+          ]
         }
       ]
     },
@@ -196,21 +236,22 @@
         {
           "title": "Folders",
           "text": "Create, rename, move and delete folders from your phone, on IMAP and JMAP accounts. Every change is made on your server too.",
-          "screens": [
-            "folders-light.png"
+          "shots": [
+            "manage-folders",
+            "folders-drawer"
           ]
         },
         {
           "title": "Rules",
           "text": "Move, archive, flag or mark mail read by sender, recipient, subject, attachment or mailing list.",
-          "screens": [
-            "rules-light.png",
-            "rules-dark.png"
+          "shots": [
+            "rule-editor",
+            "rules-list"
           ]
         },
         {
           "title": "Colour flags",
-          "text": "Mark messages with five colours: Important, Work, Personal, To do and Later, one message or many at once. They use the same tags as Thunderbird, so the colours match on your computer, on IMAP and JMAP accounts. Search with label:work. Separate from the star.",
+          "text": "Mark messages with five colours: Important, Work, Personal, To do and Later, one message or many at once. They use the same tags as Thunderbird, so the colours match on your computer, on IMAP and JMAP accounts. Separate from the star.",
           "soon": true
         },
         {
@@ -234,11 +275,15 @@
       "items": [
         {
           "title": "New-mail notifications",
-          "text": "One notification per message, with Archive and Mark read buttons. Sender and subject can be hidden with “Hide message content outside the app”."
+          "text": "One notification per message, with Archive and Mark read buttons. Sender and subject can be hidden with “Hide message content outside the app”.",
+          "new": "Tapping a notification or the widget opens the message in its own inbox."
         },
         {
           "title": "Always-on sync",
-          "text": "Optional: new mail arrives within a minute. It reconnects after network changes, reboots and updates by itself."
+          "text": "Optional: new mail arrives within a minute. It reconnects after network changes, reboots and updates by itself.",
+          "shots": [
+            "always-on-explainer"
+          ]
         },
         {
           "title": "UnifiedPush",
@@ -262,16 +307,26 @@
           "title": "Dark mode and Material You",
           "text": "Light, dark or follow the system, with colours from your wallpaper on Android 12 and later. HTML mail stays readable in dark mode.",
           "highlight": true,
-          "screens": [
-            "inbox-dark.png",
-            "settings-dark.png"
+          "shots": [
+            "conversation",
+            "settings-top",
+            "html-newsletter"
+          ]
+        },
+        {
+          "title": "Settings you can search",
+          "text": "Settings come in groups, each with its own screen, and Search settings finds any setting by name. Every account has its own page with its status, servers and rules.",
+          "shots": [
+            "settings-top",
+            "settings-search"
           ]
         },
         {
           "title": "Accessible",
           "text": "Designed for TalkBack and large text. A full accessibility review, including colour contrast, comes before 1.0.",
-          "screens": [
-            "large-text.png"
+          "shots": [
+            "message-large",
+            "html-simple-large"
           ]
         },
         {
