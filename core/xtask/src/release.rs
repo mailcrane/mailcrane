@@ -1,10 +1,15 @@
 //! `cargo xtask release-check <tag>`: the release tag and the Android version
 //! in `android/app/build.gradle.kts` must agree (M6-03, #70).
 //!
-//! Tags are `vMAJOR.MINOR.PATCH`, optionally with a pre-release suffix such as
-//! `v0.1.0-rc.1`. `versionName` is the tag without the `v`, and
-//! `versionCode = MAJOR * 10000 + MINOR * 100 + PATCH`, so MINOR and PATCH
-//! stay below 100. docs/releasing.md explains the scheme.
+//! Tags are `vMAJOR.MINOR.PATCH`, optionally with a pre-release suffix
+//! `alpha.N`, `beta.N` or `rc.N` (`v1.0.0-alpha.2`). `versionName` is the tag
+//! without the `v`, and
+//! `versionCode = MAJOR * 1_000_000 + MINOR * 10_000 + PATCH * 100 + STAGE`,
+//! where STAGE is N for `alpha.N` (1–39), 40 + N for `beta.N` (1–29), 70 + N
+//! for `rc.N` (1–28) and 99 for the release itself. Every tag then has its own
+//! code, in release order, so a phone accepts each update: alpha.1 and alpha.2
+//! no longer share one, and the final release replaces its candidates.
+//! docs/releasing.md explains the scheme.
 
 use std::fs;
 
@@ -19,27 +24,43 @@ pub struct Version {
     pub code: u32,
 }
 
-/// Parses `vMAJOR.MINOR.PATCH[-pre]`.
+/// Google Play's limit for `versionCode`.
+const MAX_VERSION_CODE: u32 = 2_100_000_000;
+
+/// The STAGE part of `versionCode` for a pre-release suffix, or `None` if it
+/// isn't `alpha.N`, `beta.N` or `rc.N` with N in range. The ranges keep every
+/// stage below the next one's first code and the release's 99.
+fn stage_of(pre: &str) -> Option<u32> {
+    let (name, n) = pre.split_once('.')?;
+    if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) || n.starts_with('0') {
+        return None;
+    }
+    let n: u32 = n.parse().ok()?;
+    let (base, max) = match name {
+        "alpha" => (0, 39),
+        "beta" => (40, 29),
+        "rc" => (70, 28),
+        _ => return None,
+    };
+    (1..=max).contains(&n).then_some(base + n)
+}
+
+/// Parses `vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N]`.
 pub fn parse_tag(tag: &str) -> Result<Version, Error> {
     let bad = |why: &str| {
-        format!("bad release tag `{tag}`: {why} (expected vMAJOR.MINOR.PATCH, e.g. v0.1.0 or v0.1.0-rc.1)")
+        format!("bad release tag `{tag}`: {why} (expected vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N], e.g. v0.1.0 or v0.1.0-rc.1)")
     };
     let name = tag.strip_prefix('v').ok_or_else(|| bad("no leading `v`"))?;
     let (core, pre) = match name.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
         None => (name, None),
     };
-    if let Some(pre) = pre {
-        let ok = !pre.is_empty()
-            && pre
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
-        if !ok {
-            return Err(bad(
-                "the pre-release part may hold only letters, digits, `.` and `-`",
-            ));
-        }
-    }
+    let stage = match pre {
+        None => 99,
+        Some(pre) => stage_of(pre).ok_or_else(|| {
+            bad("the pre-release part must be alpha.N (N 1–39), beta.N (1–29) or rc.N (1–28)")
+        })?,
+    };
     let parts: Vec<&str> = core.split('.').collect();
     let [major, minor, patch] = parts.as_slice() else {
         return Err(bad("needs three numbers"));
@@ -58,16 +79,17 @@ pub fn parse_tag(tag: &str) -> Result<Version, Error> {
     if minor > 99 || patch > 99 {
         return Err(bad("MINOR and PATCH must be below 100 for versionCode"));
     }
-    let code = major
-        .checked_mul(10_000)
-        .and_then(|c| c.checked_add(minor.checked_mul(100)?))
-        .and_then(|c| c.checked_add(patch))
-        // Google Play's limit for versionCode.
-        .filter(|c| *c <= 2_100_000_000)
-        .ok_or_else(|| bad("MAJOR is too large for versionCode"))?;
-    if code == 0 {
-        return Err(bad("v0.0.0 gives versionCode 0, which Android refuses"));
+    if (major, minor, patch) == (0, 0, 0) {
+        return Err(bad("v0.0.0 isn't a release"));
     }
+    let code = major
+        .checked_mul(1_000_000)
+        .and_then(|c| c.checked_add(minor * 10_000))
+        .and_then(|c| c.checked_add(patch * 100))
+        .and_then(|c| c.checked_add(stage))
+        // Google Play's limit for versionCode.
+        .filter(|c| *c <= MAX_VERSION_CODE)
+        .ok_or_else(|| bad("MAJOR is too large for versionCode"))?;
     Ok(Version {
         name: name.to_string(),
         code,
@@ -171,18 +193,60 @@ mod tests {
             parse_tag("v0.1.0"),
             Ok(Version {
                 name: "0.1.0".into(),
-                code: 100
+                code: 10_099
             })
         );
         assert_eq!(
             parse_tag("v1.2.3-rc.1"),
             Ok(Version {
                 name: "1.2.3-rc.1".into(),
-                code: 10_203
+                code: 1_020_371
             })
         );
-        assert_eq!(parse_tag("v0.0.1").map(|v| v.code), Ok(1));
-        assert_eq!(parse_tag("v12.99.99").map(|v| v.code), Ok(129_999));
+        assert_eq!(parse_tag("v1.0.0-alpha.1").map(|v| v.code), Ok(1_000_001));
+        assert_eq!(parse_tag("v1.0.0-beta.2").map(|v| v.code), Ok(1_000_042));
+        assert_eq!(parse_tag("v0.0.1").map(|v| v.code), Ok(199));
+        assert_eq!(parse_tag("v12.99.99").map(|v| v.code), Ok(12_999_999));
+        // Google Play's limit: the highest MAJOR that fits is 2099.
+        assert_eq!(parse_tag("v2099.99.99").map(|v| v.code), Ok(2_099_999_999));
+        assert!(parse_tag("v2100.0.0").is_err());
+    }
+
+    /// Every release a phone could install gets a higher code than the one
+    /// before it: pre-releases in order, the release after its candidates, and
+    /// the next patch's first alpha after that release.
+    #[test]
+    fn version_codes_follow_release_order() {
+        let order = [
+            "v0.9.9",
+            "v1.0.0-alpha.1",
+            "v1.0.0-alpha.2",
+            "v1.0.0-alpha.39",
+            "v1.0.0-beta.1",
+            "v1.0.0-beta.29",
+            "v1.0.0-rc.1",
+            "v1.0.0-rc.28",
+            "v1.0.0",
+            "v1.0.1-alpha.1",
+            "v1.0.1",
+            "v1.1.0-rc.1",
+            "v1.1.0",
+            "v2.0.0-alpha.1",
+        ];
+        let codes: Vec<u32> = order
+            .iter()
+            .map(|t| parse_tag(t).unwrap_or_else(|e| panic!("{e}")).code)
+            .collect();
+        for (pair, tags) in codes.windows(2).zip(order.windows(2)) {
+            assert!(
+                pair[0] < pair[1],
+                "{} ({}) must be below {} ({})",
+                tags[0],
+                pair[0],
+                tags[1],
+                pair[1]
+            );
+        }
     }
 
     #[test]
@@ -201,6 +265,18 @@ mod tests {
             "v0.1.0-",
             "v0.1.0-rc 1",
             "v0.1.0-rc/1",
+            // Only alpha.N, beta.N and rc.N, with N in range (release-check
+            // refuses what versionCode can't order).
+            "v0.1.0-rc",
+            "v0.1.0-rc.0",
+            "v0.1.0-rc.01",
+            "v0.1.0-rc.29",
+            "v0.1.0-beta.30",
+            "v0.1.0-alpha.40",
+            "v0.1.0-preview.1",
+            "v0.1.0-RC.1",
+            "v0.1.0-rc.1.2",
+            "v2101.0.0",
             "v-1.0.0",
             "v+1.0.0",
             "v99999999.0.0",
@@ -212,8 +288,8 @@ mod tests {
 
     #[test]
     fn matching_versions_pass() {
-        assert!(check("v0.1.0", &gradle("100", "\"0.1.0\"")).is_ok());
-        assert!(check("v0.1.0-rc.1", &gradle("100", "\"0.1.0-rc.1\"")).is_ok());
+        assert!(check("v0.1.0", &gradle("10099", "\"0.1.0\"")).is_ok());
+        assert!(check("v0.1.0-rc.1", &gradle("10071", "\"0.1.0-rc.1\"")).is_ok());
     }
 
     #[test]
@@ -221,8 +297,11 @@ mod tests {
         let err = check("v0.2.0", &gradle("1", "\"0.0.0\"")).unwrap_err();
         assert!(err.contains("versionName"), "{err}");
         assert!(err.contains("versionCode"), "{err}");
-        assert!(check("v0.1.0", &gradle("100", "\"0.1.0-rc.1\"")).is_err());
-        assert!(check("v0.1.0", &gradle("101", "\"0.1.0\"")).is_err());
+        assert!(check("v0.1.0", &gradle("10099", "\"0.1.0-rc.1\"")).is_err());
+        assert!(
+            check("v0.1.0", &gradle("100", "\"0.1.0\"")).is_err(),
+            "the old scheme's code"
+        );
     }
 
     #[test]
