@@ -20,8 +20,6 @@
 use mailcrane_imap::{mutf7, ChangeError, FolderCommandError, Session};
 use mailcrane_store::{AccountId, Folder, FolderId, NewFolder, Store, StoreError};
 
-use crate::snooze::SNOOZED_FOLDER_NAME;
-
 /// The longest folder name accepted, in characters.
 pub const MAX_FOLDER_NAME_CHARS: usize = 100;
 
@@ -212,21 +210,22 @@ fn is_under(child: &str, parent: &str, delimiter: Option<char>) -> bool {
 
 /// A standard folder, a virtual one such as Gmail's Starred (#390), or
 /// Mailcrane's own Snoozed folder.
-pub fn is_system_folder(f: &Folder) -> bool {
+pub fn is_system_folder(folders: &[Folder], f: &Folder) -> bool {
     let remote = &f.details.remote_name;
     f.details.role.is_some()
         || f.details.virtual_role.is_some()
         || remote.eq_ignore_ascii_case("INBOX")
-        || decode(last_segment(remote, delimiter_of(f))) == SNOOZED_FOLDER_NAME
+        || crate::folder_match::is_snoozed(folders, f)
 }
 
 /// Whether `f` may be renamed, moved or deleted (apart from the subfolder
 /// rule for deleting): not a standard folder and holding none.
 pub fn can_change(folders: &[Folder], f: &Folder) -> bool {
     let d = delimiter_of(f);
-    !is_system_folder(f)
+    !is_system_folder(folders, f)
         && !folders.iter().any(|o| {
-            is_under(&o.details.remote_name, &f.details.remote_name, d) && is_system_folder(o)
+            is_under(&o.details.remote_name, &f.details.remote_name, d)
+                && is_system_folder(folders, o)
         })
 }
 

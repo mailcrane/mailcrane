@@ -27,7 +27,7 @@ use super::initial::{log_failure, FolderSyncer, SyncConfig, SyncError};
 use super::WriteLock;
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId, SyncErrorKind};
 use mailcrane_imap::{save_folders, IdleOutcome, ImapAuth, ImapConfig, ImapError, Session};
-use mailcrane_store::{FolderRole, Store};
+use mailcrane_store::Store;
 use std::future::Future;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -478,15 +478,7 @@ fn find_inbox(store: &Store, account: AccountId) -> Result<Option<FolderId>, Syn
     let folders = store
         .list_folders(account)
         .map_err(|_| SyncErrorKind::Storage)?;
-    Ok(folders
-        .iter()
-        .find(|f| f.details.role == Some(FolderRole::Inbox))
-        .or_else(|| {
-            folders
-                .iter()
-                .find(|f| f.details.remote_name.eq_ignore_ascii_case("INBOX"))
-        })
-        .map(|f| f.id))
+    Ok(crate::folder_match::inbox(&folders).map(|f| f.id))
 }
 
 impl ImapConn<'_> {

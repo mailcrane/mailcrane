@@ -6,7 +6,7 @@
 //! records what is there. This module adds the policy: how recent, how many
 //! at once, and which folder is the inbox.
 
-use mailcrane_store::{Account, FolderId, FolderRole, NewMail, Store, StoreError};
+use mailcrane_store::{Account, FolderId, NewMail, Store, StoreError};
 
 /// Messages that arrived longer ago than this are never notified: an old
 /// unread message turning up after a long time offline is not "new mail".
@@ -20,16 +20,7 @@ pub const MAX_PER_ACCOUNT: u32 = 20;
 /// named `INBOX` in any case (RFC 9051 §5.1). `None` before its folders are
 /// known.
 pub fn inbox_of(store: &Store, account: &Account) -> Result<Option<FolderId>, StoreError> {
-    let folders = store.list_folders(account.id)?;
-    let by_role = folders
-        .iter()
-        .find(|f| f.details.role == Some(FolderRole::Inbox));
-    let by_name = || {
-        folders
-            .iter()
-            .find(|f| f.details.remote_name.eq_ignore_ascii_case("INBOX"))
-    };
-    Ok(by_role.or_else(by_name).map(|f| f.id))
+    Ok(crate::folder_match::inbox(&store.list_folders(account.id)?).map(|f| f.id))
 }
 
 /// New mail to notify for `account` now (unix seconds `now`), each message

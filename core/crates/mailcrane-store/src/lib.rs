@@ -2,6 +2,30 @@
 
 #![forbid(unsafe_code)]
 
+/// SQL that is true when folder `f` is its account's Snoozed folder, the same rule as
+/// mailcrane-core's `folder_match::snoozed` (#653, #940); a test there compares the two. One
+/// folder per account at most: `Snoozed` (any case) at the top if there is one; otherwise
+/// `INBOX<d>Snoozed`, but only when every other folder of the account is under `INBOX<d>` (a
+/// Courier-style personal namespace, as `folder_admin::derive_namespace` reads it; `<d>` is the
+/// Inbox's first delimiter character). Ties go by name, as `list_folders` orders them. A macro, so
+/// it can go into `concat!` with the rest of a statement.
+macro_rules! snoozed_folder_sql {
+    () => {
+        "(f.id = COALESCE( \
+            (SELECT t.id FROM folders t WHERE t.account_id = f.account_id \
+             AND lower(t.remote_name) = 'snoozed' ORDER BY t.remote_name LIMIT 1), \
+            (SELECT c.id FROM folders c JOIN folders i ON i.account_id = c.account_id \
+             AND lower(i.remote_name) = 'inbox' AND i.delimiter IS NOT NULL AND i.delimiter <> '' \
+             WHERE c.account_id = f.account_id \
+             AND lower(c.remote_name) = lower(i.remote_name || substr(i.delimiter, 1, 1)) || 'snoozed' \
+             AND NOT EXISTS (SELECT 1 FROM folders o WHERE o.account_id = i.account_id \
+                 AND o.id <> i.id \
+                 AND substr(o.remote_name, 1, length(i.remote_name) + 1) \
+                     <> i.remote_name || substr(i.delimiter, 1, 1)) \
+             ORDER BY c.remote_name LIMIT 1)))"
+    };
+}
+
 mod error;
 mod migrate;
 mod model;

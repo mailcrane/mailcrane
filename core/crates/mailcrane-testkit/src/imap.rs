@@ -851,6 +851,13 @@ async fn handle_imap_command(
                     "{tag} BAD CREATE needs a name
 "
                 )
+            } else if shared
+                .namespace
+                .as_ref()
+                .is_some_and(|(prefix, _)| !prefix.is_empty() && !name.starts_with(prefix.as_str()))
+            {
+                // A Courier-style server only takes folders under its personal namespace (#940).
+                format!("{tag} NO [CANNOT] folders go under the personal namespace\r\n")
             } else if name.eq_ignore_ascii_case("INBOX")
                 || mailbox.folder_names().await.iter().any(|n| n == name)
             {

@@ -133,15 +133,34 @@ const SEEN: &str = "id = ?1 AND state IS ?2 AND step IS ?3 AND wake_at IS ?4 \
     AND mark_unread IS ?5 AND target_uidnext IS ?6 AND copy_uid IS ?7";
 
 /// A queued move or delete of the snooze row's message as it is in
-/// Snoozed, in its account (used inside a statement on `snoozes`; 'snoozed'
-/// is mailcrane-core's SNOOZED_FOLDER_NAME, ignoring case).
-const QUEUED_MOVE: &str = "SELECT 1 FROM pending_ops o \
+/// Snoozed, in its account (used inside a statement on `snoozes`).
+const QUEUED_MOVE: &str = concat!(
+    "SELECT 1 FROM pending_ops o \
     JOIN pending_op_messages pm ON pm.op_id = o.id \
     JOIN messages m ON m.id = pm.message_id \
     JOIN folders f ON f.id = m.folder_id \
     WHERE o.account_id = snoozes.account_id AND o.kind IN ('move', 'expunge') \
-    AND f.account_id = snoozes.account_id AND lower(f.remote_name) = 'snoozed' \
-    AND m.message_id_header = snoozes.message_id_header";
+    AND f.account_id = snoozes.account_id AND ",
+    snoozed_folder_sql!(),
+    " AND m.message_id_header = snoozes.message_id_header"
+);
+
+impl Store {
+    /// The account's folders the store counts as Mailcrane's Snoozed folder, by the same rule as
+    /// mailcrane-core's `folder_match::is_snoozed` (`snoozed_folder_sql!`, #653). For the test that
+    /// keeps the two the same.
+    pub fn snoozed_folder_ids(&self, account: AccountId) -> Result<Vec<FolderId>, StoreError> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT f.id FROM folders f WHERE f.account_id = ?1 AND ",
+            snoozed_folder_sql!(),
+            " ORDER BY f.id"
+        ))?;
+        let ids = stmt
+            .query_map(params![account.0], |r| r.get(0).map(FolderId))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+}
 
 fn seen_params(s: &SnoozeSeen) -> Vec<rusqlite::types::Value> {
     use rusqlite::types::Value;
