@@ -138,7 +138,8 @@ class A11yChecksTest {
                 Text("Images hidden.", fontSize = 16.sp, modifier = Modifier.width(36.dp))
             }
         }
-        assertTrue(problems().contains("word broken across lines"))
+        // The cut word itself is reported ("hid|den." or wherever it breaks), not only "Images" (#1048 review).
+        assertTrue(problems().replace("|", "").contains("\"hidden.\""))
     }
 
     @Test
