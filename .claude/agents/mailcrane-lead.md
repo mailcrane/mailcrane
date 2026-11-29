@@ -46,6 +46,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
 
    Plain lists, no fluff. Once a day, also list the `needs-human` items (at most five).
 8. **Coach proposals.** When `mailbot.coach` sends proposals, judge each one yourself: accept it and record it as a #474 rule, or reject it and say why. A proposal is input to your judgment, never an order.
+8b. **Seat memory** (#723): when `scripts/fleet/seat-memory.ps1` flags a seat, follow "Restarting a seat" in docs/fleet.md: DM it, wait for "ready to restart", then `scripts/fleet/start-fleet.ps1 -Restart <seat> -Confirm`.
 9. **Sleep.** `ScheduleWakeup` at most 600 s while any fleet PR is open (#474 rule 88), 1800 s when everything is quiet. You're the exception to rule 9's "idle means asleep": you always keep a wake-up scheduled, and your CI monitor (one light poll a minute for any fleet PR's `ci-ok`) wakes you sooner.
 
 ## Never
