@@ -501,6 +501,10 @@ pub(crate) async fn sign_in_again_with(
         }
     }
     crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, account_id)
+        .map_err(|_| AddAccountError::SaveFailed)?;
+    // Signed in again: every scope may log in again (#766).
+    Store::open(db_path)
+        .and_then(|store| store.clear_sign_in_needed(mailcrane_store::AccountId(account_id)))
         .map_err(|_| AddAccountError::SaveFailed)
 }
 

@@ -15,6 +15,7 @@ use crate::account::credentials::{
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::secrets::SecretStore;
 use crate::sync::{log_failure, ImapLogin, SyncError};
+use mailcrane_store::{SignInMethod, SignInScope};
 
 /// How long refreshing an OAuth access token may take (M3-02).
 pub const OAUTH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -89,9 +90,11 @@ pub fn remote_account(
 }
 
 /// Logs in to the account's IMAP server. A missing or local-only account is
-/// refused first, before any secret is read (#289). An OAuth account (M3-02)
-/// then gets a fresh access token; if the token server can't be reached,
-/// the cached token is tried.
+/// refused first, before any secret is read (#289). An account the server
+/// signed out isn't tried again until it signs in again (#766): many servers
+/// lock an account after a few failed logins. An OAuth account (M3-02) then
+/// gets a fresh access token; if the token server can't be reached, the
+/// cached token is tried. A rejection of the credentials is recorded.
 pub async fn connect(
     store: &Store,
     secrets: &dyn SecretStore,
@@ -99,6 +102,46 @@ pub async fn connect(
     extra_root_cert: Option<&[u8]>,
 ) -> Result<Session, SyncErrorKind> {
     remote_account(store, account)?;
+    if store
+        .needs_sign_in_for(account, SignInScope::Receiving)
+        .map_err(|_| SyncErrorKind::Storage)?
+    {
+        return Err(SyncErrorKind::SignInAgain);
+    }
+    let result = log_in(store, secrets, account, extra_root_cert).await;
+    if matches!(result, Err(SyncErrorKind::SignInAgain)) {
+        record_sign_out(store, account, SignInScope::Receiving);
+    }
+    result
+}
+
+/// Records that the server signed `account` out for `scope` (#766). Best
+/// effort: the error is reported either way.
+pub fn record_sign_out(store: &Store, account: AccountId, scope: SignInScope) {
+    let method = match store.oauth_provider(account) {
+        Ok(Some(_)) => SignInMethod::OAuth,
+        _ => SignInMethod::Password,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    if store
+        .set_sign_in_needed(account, scope, method, now)
+        .is_err()
+    {
+        tracing::warn!(account = account.0, "couldn't record the sign-out");
+    }
+}
+
+/// [`connect`]'s login, once the account may be tried.
+async fn log_in(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    extra_root_cert: Option<&[u8]>,
+) -> Result<Session, SyncErrorKind> {
     match refresh_if_needed(store, secrets, account, &[], OAUTH_TIMEOUT).await {
         // The provider refused the refresh token (and it was deleted): no
         // login is tried, and the app asks the user to sign in again (#663).

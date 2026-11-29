@@ -45,10 +45,15 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
         .into_iter()
         .map(|a| AccountSummary {
             id: a.id.0,
-            needs_sign_in: secrets.as_ref().is_some_and(|s| {
-                mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
-                    .unwrap_or(false)
-            }),
+            // A refused OAuth refresh (#663), or any scope the server signed out (#766).
+            needs_sign_in: !store
+                .sign_in_needed(a.id)
+                .map(|n| n.is_empty())
+                .unwrap_or(true)
+                || secrets.as_ref().is_some_and(|s| {
+                    mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
+                        .unwrap_or(false)
+                }),
             email: a.details.email,
             display_name: a.details.display_name,
             color: crate::messages::marker_color(&colors, a.id.0),
