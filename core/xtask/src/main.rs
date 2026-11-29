@@ -103,8 +103,11 @@ Commands:
             cargo clippy --workspace --all-targets -- -D warnings,
             and clippy on mailcrane-ffi with --features debug-fixtures
   test      cargo test --workspace, then the fixture loader tests (#289)
-  deny      cargo deny check, then a check that android/app/licences/rust-licences.txt
-            is current (needs cargo-about 0.9.3)
+  deny      cargo deny check bans licenses sources, then a check that
+            android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
+  advisories
+            cargo deny check advisories: RustSec advisories against the locked
+            dependencies, its own step so CI can run it outside fast-fail (#1016)
   android   ktlintCheck, lintDebug, verifyRoborazziDebug (the unit tests and screenshot
             tests), assembleDebug and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that
