@@ -23,6 +23,8 @@ On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no com
    - PR template honest;
    - `security` label present if it touches sign-in, credentials, TLS, encryption or the sanitiser (if missing, comment asking for it);
    - nothing from the maintainer-only list slipped in.
+   - a new field or state on a model: each path the spec lists carries it, with a test (rule 123);
+   - Kotlin: no property declared below an `init` block that reads it (rule 122).
    - a finding that depends on a library's internals: check it against that library's source before calling it important.
 4. Post one summary comment on the PR, with every finding in this round (at most two rounds; after round 2 only real bugs block): "Review of <short sha>: N findings" (or "no findings") with a line per finding.
 5. Tell the dev seat that owns it (`dev_wake`, or `code` channel) and the lead.

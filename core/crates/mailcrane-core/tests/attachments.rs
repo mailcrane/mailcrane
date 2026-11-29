@@ -245,6 +245,7 @@ fn a_forwarded_attachment_name_loses_its_direction_tricks() {
 fn a_plain_draft_has_no_attachments() {
     let (store, account, _) = setup();
     let draft = ComposeDraft {
+        priority: Default::default(),
         account_id: account,
         to: vec!["bob@example.net".into()],
         cc: vec![],

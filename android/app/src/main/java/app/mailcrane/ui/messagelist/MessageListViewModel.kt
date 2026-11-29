@@ -221,6 +221,57 @@ class MessageListViewModel
         /** "3 deleted for good" after a bulk Delete that couldn't go to Trash: how many. */
         val deletedForGood: Flow<Int> = _deletedForGood.receiveAsFlow()
 
+        /** One-off messages from swipes, as string resources. */
+        val notices: Flow<Int> = _notices.receiveAsFlow()
+
+        /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
+        private var anchor: RowTarget? = null
+
+        /** A drag to select under way (#554): the selection when it began, and whether it selects. */
+        private var drag: Pair<Selected, Boolean>? = null
+
+        private val _moveTargets = MutableStateFlow<List<FolderSummary>?>(null)
+
+        /** The folders to offer for the selection's Move while its dialog is open, else null. */
+        val moveTargets: StateFlow<List<FolderSummary>?> = _moveTargets.asStateFlow()
+
+        /**
+         * The selection that "Delete for good" deletes once confirmed: a swiped conversation's (#552), else
+         * null for the current selection.
+         */
+        private var pendingDelete: BulkSelection? = null
+
+        // A delete is being counted or asked about. Set before the count is awaited, so a second swipe in the
+        // meantime is dropped rather than asking twice or replacing the first (#579).
+        private var deleteAsked = false
+
+        /**
+         * What to tell the user when queued changes couldn't be applied, as string resources, oldest first.
+         * The screen shows the first and hands it back with [actionUndoneShown].
+         */
+        val actionsUndone: StateFlow<List<Int>> = _actionsUndone.asStateFlow()
+
+        /** How many of the newest messages the list holds; grows as you scroll. */
+        private var window = PAGE_SIZE
+
+        private val reading = Mutex()
+
+        private val _colourNotice = MutableStateFlow(false)
+
+        // Accounts whose "shown" couldn't be saved: not raised again from this list (#944 review), or a failing
+        // write would show the notice over and over.
+        // Declared before `init` too, which reads it at once.
+        private val unsaved = mutableSetOf<Long>()
+
+        /**
+         * Whether to say colours are kept on this phone (#262). Declared before `init`, which reads it at once with an immediate
+         * dispatcher. State, not a one-off notice: only the list on
+         * screen shows it, and it is marked shown ([colourNoticeShown]) once its snackbar has appeared.
+         */
+        val colourNotice: StateFlow<Boolean> = _colourNotice.asStateFlow()
+
+        private var shownBefore = false
+
         init {
             // Follows the "Group by conversation" setting.
             viewModelScope.launch {
@@ -259,15 +310,6 @@ class MessageListViewModel
                 _errors.send(e.kind)
             }
         }
-
-        /** One-off messages from swipes, as string resources. */
-        val notices: Flow<Int> = _notices.receiveAsFlow()
-
-        /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
-        private var anchor: RowTarget? = null
-
-        /** A drag to select under way (#554): the selection when it began, and whether it selects. */
-        private var drag: Pair<Selected, Boolean>? = null
 
         /** Long-press, or a tap while selecting: selects or deselects a message row. */
         fun toggleMessage(id: Long) {
@@ -398,11 +440,6 @@ class MessageListViewModel
             runBulk(coreAction, kind)
         }
 
-        private val _moveTargets = MutableStateFlow<List<FolderSummary>?>(null)
-
-        /** The folders to offer for the selection's Move while its dialog is open, else null. */
-        val moveTargets: StateFlow<List<FolderSummary>?> = _moveTargets.asStateFlow()
-
         /**
          * The selection's Move: offers [folders] (this folder's account, minus this folder), or in the Unified
          * Inbox the selected messages' account's folders. Messages from several accounts can't share a
@@ -448,16 +485,6 @@ class MessageListViewModel
             val selection = currentSelection() ?: return
             requestDeleteOf(selection, fromSelection = true)
         }
-
-        /**
-         * The selection that "Delete for good" deletes once confirmed: a swiped conversation's (#552), else
-         * null for the current selection.
-         */
-        private var pendingDelete: BulkSelection? = null
-
-        // A delete is being counted or asked about. Set before the count is awaited, so a second swipe in the
-        // meantime is dropped rather than asking twice or replacing the first (#579).
-        private var deleteAsked = false
 
         private fun requestDeleteOf(
             selection: BulkSelection,
@@ -689,12 +716,6 @@ class MessageListViewModel
         }
 
         /**
-         * What to tell the user when queued changes couldn't be applied, as string resources, oldest first.
-         * The screen shows the first and hands it back with [actionUndoneShown].
-         */
-        val actionsUndone: StateFlow<List<Int>> = _actionsUndone.asStateFlow()
-
-        /**
          * [notice]'s snackbar has been shown; the same notice can come again later. One arriving while
          * its own snackbar is still on screen joins it rather than queueing a second, identical one: the
          * user is reading that very notice (#679 review).
@@ -702,24 +723,6 @@ class MessageListViewModel
         fun actionUndoneShown(notice: Int) {
             _actionsUndone.update { it - notice }
         }
-
-        private val _colourNotice = MutableStateFlow(false)
-
-        // Accounts whose "shown" couldn't be saved: not raised again from this list (#944 review), or a failing
-        // write would show the notice over and over.
-        // Declared before `init` too, which reads it at once.
-        private val unsaved = mutableSetOf<Long>()
-
-        /**
-         * Whether to say colours are kept on this phone (#262). Declared before `init`, which reads it at once with an immediate
-         * dispatcher. State, not a one-off notice: only the list on
-         * screen shows it, and it is marked shown ([colourNoticeShown]) once its snackbar has appeared.
-         */
-        val colourNotice: StateFlow<Boolean> = _colourNotice.asStateFlow()
-
-        /** How many of the newest messages the list holds; grows as you scroll. */
-        private var window = PAGE_SIZE
-        private val reading = Mutex()
 
         init {
             viewModelScope.launch {
@@ -808,8 +811,6 @@ class MessageListViewModel
             }
             viewModelScope.launch { reload() }
         }
-
-        private var shownBefore = false
 
         /** Syncs the folder with the server; progress shows until it finishes or fails. */
         fun refresh() {

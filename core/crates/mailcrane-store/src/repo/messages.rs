@@ -9,7 +9,7 @@ pub(super) const COLS: &str =
     "id, folder_id, uid, message_id_header, in_reply_to, references_json, \
     thread_id, subject, from_name, from_addr, to_json, cc_json, date, internal_date, size, \
     seen, flagged, answered, draft, deleted, keywords_json, has_attachments, snippet, body_state, \
-    local_keywords_json";
+    local_keywords_json, priority";
 
 /// `COLS` with an `m.` prefix, for queries that join `folders f`.
 pub(super) fn prefixed_cols() -> String {
@@ -89,18 +89,22 @@ pub(super) fn from_row(r: &Row<'_>) -> Result<MessageHeader, StoreError> {
         },
         body_state,
         local_keywords_json: r.get(24)?,
+        priority: crate::Priority::parse(&r.get::<_, String>(25)?),
     })
 }
 
 impl Store {
     /// The same message elsewhere in its account after it moved (#748): a
-    /// row with the same `Message-ID`, and the same From address and Date
-    /// (a `Message-ID` is sender-written, so it alone could open someone
-    /// else's message), not hidden (deleted or moved here, still queued).
-    /// Another copy in the same folder last, then Trash and Spam only when
-    /// nothing else matches; then Inbox, then Archive, then the rest, oldest
-    /// row first. `None` when the row has no `Message-ID`, is no longer
-    /// stored, or nothing matches.
+    /// row with the same `Message-ID`, From address, Date and size (the first
+    /// three are sender-written, so they alone could be copied by anyone who
+    /// saw the message; the size is the server's, and a size of 0 means the
+    /// server sent none, so it isn't compared), not hidden (deleted or
+    /// moved here, still queued), and **never in Trash or Spam**: a message
+    /// moved there is shown as gone, not opened from there, where Delete would
+    /// remove it for good (#962 self-review). Another copy in the same folder
+    /// last; then Inbox, then Archive, then the rest, oldest row first. `None`
+    /// when the row has no `Message-ID`, is no longer stored, or nothing
+    /// matches.
     pub fn moved_copy(&self, gone: MessageId) -> Result<Option<MessageId>, StoreError> {
         Ok(self
             .conn
@@ -110,10 +114,10 @@ impl Store {
                  JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
                  JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
                  WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
-                   AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date \
+                   AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
+                   AND coalesce(f.role, '') NOT IN ('trash', 'spam') \
                    AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
                  ORDER BY CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
-                          CASE WHEN f.role IN ('trash', 'spam') THEN 1 ELSE 0 END, \
                           CASE f.role WHEN 'inbox' THEN 0 WHEN 'archive' THEN 1 ELSE 2 END, \
                           m.id \
                  LIMIT 1",
@@ -122,6 +126,37 @@ impl Store {
             )
             .optional()?
             .map(MessageId))
+    }
+
+    /// Sets one message's priority (#264), as a JMAP email's header values give it.
+    pub fn set_priority(
+        &self,
+        message: MessageId,
+        priority: crate::Priority,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages SET priority = ?2 WHERE id = ?1",
+            params![message.0, priority.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Sets the priority of messages in `folder` by UID (#264), from the header lines fetched with
+    /// the list. Only non-normal ones need passing: a new row is normal.
+    pub fn set_priorities(
+        &self,
+        folder: FolderId,
+        priorities: &[(u32, crate::Priority)],
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        for (uid, priority) in priorities {
+            tx.execute(
+                "UPDATE messages SET priority = ?3 WHERE folder_id = ?1 AND uid = ?2",
+                params![folder.0, uid, priority.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The

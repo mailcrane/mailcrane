@@ -9,6 +9,7 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
+import app.mailcrane.core.Priority
 import app.mailcrane.core.SearchFlag
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
@@ -145,6 +146,7 @@ internal fun threadMessage(
     id: Long,
     folder: Long = INBOX,
 ) = MessageSummary(
+    priority = Priority.NORMAL,
     id = id,
     fromName = "Ana",
     fromAddr = "ana@example.org",

@@ -50,6 +50,7 @@ import app.mailcrane.ui.theme.ThemeViewModel
 import app.mailcrane.ui.theme.applySystemBarStyle
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
+import app.mailcrane.widget.EXTRA_OPEN_INBOX
 import app.mailcrane.work.SnoozeWaker
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
@@ -72,12 +73,28 @@ class MainActivity : FragmentActivity() {
     private fun readOpenRequest(intent: Intent?) {
         val message = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
         val account = intent?.getLongExtra(EXTRA_ACCOUNT_ID, 0L) ?: 0L
-        if (message > 0 && account > 0) openRequest = account to message
+        val inbox = intent?.getBooleanExtra(EXTRA_OPEN_INBOX, false) == true
+        // A message, or (message 0) the account's inbox from a notification group's summary (#926).
+        if (account > 0 && (message > 0 || inbox)) openRequest = account to message.coerceAtLeast(0L)
+        // Debug builds: where an open request goes (#926), ids only.
+        if (message > 0 || inbox) NavLog.event("open request read: account $account message $message inbox $inbox")
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // The intent the Activity holds is this one now (#926). One without a request ends an older one still
+        // waiting (#934 review), so it can't fire later by itself.
+        setIntent(intent)
+        val before = openRequest
         readOpenRequest(intent)
+        if (openRequest === before) openRequest = null
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // A request not shown yet survives the Activity being recreated (#926).
+        val request = openRequest ?: return
+        outState.putLongArray(STATE_OPEN_REQUEST, longArrayOf(request.first, request.second))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,7 +106,21 @@ class MainActivity : FragmentActivity() {
         applySystemBarStyle(systemDark)
         super.onCreate(savedInstanceState)
         StartLog.activityRecreated = savedInstanceState != null
-        if (savedInstanceState == null) readOpenRequest(intent)
+        if (savedInstanceState == null) {
+            // Reopened from Recents, the task's first intent comes back, extras and all: not a new request
+            // (#934 review).
+            if (intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) readOpenRequest(intent)
+        } else {
+            // Checked as a new one is; and not brought back when reopened from Recents (#934 review).
+            val fromHistory = intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+            savedInstanceState
+                .getLongArray(STATE_OPEN_REQUEST)
+                ?.takeIf { !fromHistory && it.size == 2 && it[0] > 0 && it[1] >= 0 }
+                ?.let {
+                    openRequest = it[0] to it[1]
+                    NavLog.event("open request restored after recreation: message ${it[1]}")
+                }
+        }
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
         // user allowed screenshots.
         lifecycleScope.launch {
@@ -232,3 +263,6 @@ class MainActivity : FragmentActivity() {
 }
 
 private const val SNOOZE_CHECK_MS = 60_000L
+
+/** The saved-state key of an open request not shown yet (#926). */
+private const val STATE_OPEN_REQUEST = "app.mailcrane.state.OPEN_REQUEST"

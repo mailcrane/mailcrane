@@ -21,6 +21,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RuleActionInfo
 import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
@@ -209,6 +210,7 @@ class ScreenshotTest {
 
     private fun message(id: Long) =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = id,
             fromName = "Sender $id",
             fromAddr = "sender$id@example.org",
@@ -248,6 +250,7 @@ class ScreenshotTest {
 
     private val detail =
         MessageDetail(
+            priority = Priority.NORMAL,
             id = 1,
             folderId = 7,
             from = MessageAddress("Ana Example", "ana@example.org"),

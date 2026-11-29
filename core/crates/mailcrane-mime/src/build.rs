@@ -72,6 +72,10 @@ pub struct OutgoingMessage {
     /// Rich text (M2-09). With it, the body is `multipart/alternative`: the
     /// plain-text version (from this, not `body_text`), then the HTML.
     pub rich: Option<crate::richtext::RichDoc>,
+    /// The priority to mark it with (#264): High writes `X-Priority: 1
+    /// (Highest)` and `Importance: high`, Low `X-Priority: 5 (Lowest)` and
+    /// `Importance: low`; Normal writes nothing.
+    pub priority: crate::Priority,
 }
 
 /// A file attached to a new message.
@@ -202,6 +206,17 @@ pub(crate) fn build_with(
         .collect();
     if !references.is_empty() {
         header(&mut out, "References", &references);
+    }
+    match draft.priority {
+        crate::Priority::High => {
+            header(&mut out, "X-Priority", &["1 (Highest)".to_owned()]);
+            header(&mut out, "Importance", &["high".to_owned()]);
+        }
+        crate::Priority::Low => {
+            header(&mut out, "X-Priority", &["5 (Lowest)".to_owned()]);
+            header(&mut out, "Importance", &["low".to_owned()]);
+        }
+        crate::Priority::Normal => {}
     }
     header(&mut out, "MIME-Version", &["1.0".to_owned()]);
     if draft.attachments.is_empty() {

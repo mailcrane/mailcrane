@@ -1,0 +1,9 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: Importance low
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <imp-low@example.org>
+Importance: Low
+Content-Type: text/plain; charset=utf-8
+
+Priority test.

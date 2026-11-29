@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -42,6 +43,7 @@ class DateHeadersUiTest {
         id: Long,
         date: Long,
     ) = MessageSummary(
+        priority = Priority.NORMAL,
         id = id,
         fromName = "Sender $id",
         fromAddr = "sender$id@example.org",

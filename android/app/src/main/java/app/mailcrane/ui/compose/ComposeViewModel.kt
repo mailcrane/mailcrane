@@ -14,6 +14,7 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.CoreLog
 import app.mailcrane.core.DraftKind
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientEntry
 import app.mailcrane.core.RecipientField
 import app.mailcrane.core.RecipientProblem
@@ -414,6 +415,7 @@ class ComposeViewModel
             // Half-typed recipients are kept too.
             fun entries(f: RecipientFieldState) = f.chips.map { it.text } + listOf(f.input).filter { it.isNotBlank() }
             return ComposeDraft(
+                priority = Priority.NORMAL,
                 accountId = account,
                 to = entries(to),
                 cc = entries(cc),
@@ -776,6 +778,7 @@ class ComposeViewModel
             _state.value = committed.copy(sending = true)
             val draft =
                 ComposeDraft(
+                    priority = Priority.NORMAL,
                     accountId = accountId,
                     to = committed.to.chips.map { it.text },
                     cc = committed.cc.chips.map { it.text },
@@ -832,6 +835,7 @@ class ComposeViewModel
             _state.value = committed.copy(sending = true, error = null)
             val draft =
                 ComposeDraft(
+                    priority = Priority.NORMAL,
                     accountId = accountId,
                     to = committed.to.chips.map { it.text },
                     cc = committed.cc.chips.map { it.text },

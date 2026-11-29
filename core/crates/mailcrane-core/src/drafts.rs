@@ -195,6 +195,7 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         .details;
     let f = &draft.fields;
     build_message(&OutgoingMessage {
+        priority: Default::default(),
         from: Address {
             name: Some(account.display_name.trim().to_owned()).filter(|n| !n.is_empty()),
             email: account.email,

@@ -86,8 +86,9 @@ Check ($null -eq (Find-SeatWindow $list 'lead')) 'a seat that is not running has
 Check ((Get-RestartRefusal 'dev1' $false $w '') -match '-Confirm') 'without -Confirm it refuses'
 Check ((Get-RestartRefusal 'lead' $true $w '') -match "lead doesn't restart itself") 'the lead never restarts itself'
 Check ((Get-RestartRefusal 'review' $true $null '') -match "isn't running") 'a seat without a start-fleet window is refused'
-Check ((Get-RestartRefusal 'dev1' $true $w 'mailbot.dev1') -match 'heavy-job mutex') 'a seat holding the heavy-job mutex is refused'
-Check ($null -eq (Get-RestartRefusal 'dev1' $true $w 'mailbot.dev2')) "another seat's heavy job doesn't block it"
+Check ((Get-RestartRefusal 'dev1' $true $w 'dev1') -match 'heavy-job mutex') "a seat holding the heavy-job mutex is refused (heavy.ps1's lock says 'dev1')"
+Check ((Get-RestartRefusal 'dev1' $true $w 'mailbot.dev1') -match 'heavy-job mutex') "the 'mailbot.dev1' form is refused too"
+Check ($null -eq (Get-RestartRefusal 'dev1' $true $w 'dev2')) "another seat's heavy job doesn't block it"
 Check ($null -eq (Get-RestartRefusal 'dev1' $true $w '')) 'confirmed, running, not holding the mutex: allowed'
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue

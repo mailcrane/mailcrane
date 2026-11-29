@@ -331,12 +331,13 @@ impl SyncEngine {
     }
 
     /// [`SyncEngine::fetch_body`], following a move (#748): when the message is
-    /// gone from the server but a copy with its Message-ID, From and Date is
-    /// stored in another folder of its account, that copy's body is fetched
-    /// and its id returned, for the app to show. The copy is looked up
-    /// before anything refreshes the folder (#962 review: the refresh deletes
-    /// the stale row the lookup reads). With no copy, the folder is refreshed
-    /// so the stale row goes, and `MessageGone` comes back.
+    /// gone from the server but [`Store::moved_copy`] finds a copy (same
+    /// account, Message-ID, From, Date and size, never in Trash or Spam), that
+    /// copy's body is fetched and its id returned, for the app to show. The
+    /// copy is looked up before anything can refresh the folder (#962 review:
+    /// a refresh deletes the stale row the lookup reads). With no copy, or a
+    /// copy that's gone too, `MessageGone` comes back at once; any other error
+    /// from the copy's download (offline, sign-in) comes back as itself.
     pub fn fetch_body_following(&self, message_id: i64) -> Result<i64, SyncFailure> {
         let gone = match self.fetch_body(message_id) {
             Ok(()) => return Ok(message_id),
@@ -351,22 +352,21 @@ impl SyncEngine {
         let copy = store
             .moved_copy(MessageId(message_id))
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
-        let folder = store
-            .get_message_header(MessageId(message_id))
-            .ok()
-            .flatten()
-            .map(|h| h.details.folder_id);
         drop(store);
-        if let Some(copy) = copy {
-            self.fetch_body(copy.0)?;
-            return Ok(copy.0);
+        // Opening never waits for a folder sync (#962 self-review): the stale
+        // row goes on the folder's next sync.
+        let Some(copy) = copy else {
+            return Err(gone);
+        };
+        match self.fetch_body(copy.0) {
+            Ok(()) => Ok(copy.0),
+            // The copy is stale too.
+            Err(SyncFailure::Failed {
+                kind: SyncErrorKind::MessageGone,
+            }) => Err(gone),
+            // Offline, sign-in and the rest: the real error, so Retry means something (#980 self-review).
+            Err(other) => Err(other),
         }
-        // Simply gone: refresh its folder so the stale row goes. Best effort;
-        // the next sync does it otherwise.
-        if let Some(folder) = folder {
-            let _ = self.sync_folder(folder.0);
-        }
-        Err(gone)
     }
 
     /// Downloads the message body once and keeps it for offline reading.

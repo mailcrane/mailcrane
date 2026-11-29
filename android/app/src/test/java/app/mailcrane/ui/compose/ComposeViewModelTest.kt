@@ -11,6 +11,7 @@ import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
 import app.mailcrane.core.OutboxEntry
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientEntry
 import app.mailcrane.core.RecipientError
 import app.mailcrane.core.RecipientField
@@ -117,7 +118,15 @@ class ComposeViewModelTest {
 
         override suspend fun openDraft(messageId: Long): Long {
             drafts[7] =
-                ComposeDraft(1, listOf("bob@example.net"), emptyList(), listOf("carol@example.com"), "Old", "Body")
+                ComposeDraft(
+                    1,
+                    listOf("bob@example.net"),
+                    emptyList(),
+                    listOf("carol@example.com"),
+                    "Old",
+                    "Body",
+                    priority = Priority.NORMAL,
+                )
             return 7
         }
 
@@ -220,6 +229,7 @@ class ComposeViewModelTest {
             loadGate?.await()
             replyFailure?.let { throw it }
             return ComposeDraft(
+                priority = Priority.NORMAL,
                 accountId = 2,
                 to = listOf("ana@example.net"),
                 cc = if (kind == ReplyKind.REPLY_ALL) listOf("bob@example.com") else emptyList(),
@@ -298,7 +308,15 @@ class ComposeViewModelTest {
         vm.onBodyChange("Noon?")
         vm.send()
         assertEquals(
-            ComposeDraft(1, listOf("bob@example.net"), emptyList(), listOf("carol@example.com"), "Lunch", "Noon?"),
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                listOf("carol@example.com"),
+                "Lunch",
+                "Noon?",
+                priority = Priority.NORMAL,
+            ),
             core.sent,
         )
         assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)

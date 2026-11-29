@@ -18,6 +18,46 @@ pub const MAX_PAGE: u32 = 500;
 /// Longer values are cut; a list row never shows more.
 const MAX_TEXT_CHARS: usize = 998;
 
+/// How urgent the sender marked a message, or how urgent to mark one being
+/// sent (#264): from `X-Priority`, `Importance` or `Priority`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl From<mailcrane_store::Priority> for Priority {
+    fn from(p: mailcrane_store::Priority) -> Self {
+        match p {
+            mailcrane_store::Priority::High => Self::High,
+            mailcrane_store::Priority::Normal => Self::Normal,
+            mailcrane_store::Priority::Low => Self::Low,
+        }
+    }
+}
+
+impl From<mailcrane_mime::Priority> for Priority {
+    fn from(p: mailcrane_mime::Priority) -> Self {
+        match p {
+            mailcrane_mime::Priority::High => Self::High,
+            mailcrane_mime::Priority::Normal => Self::Normal,
+            mailcrane_mime::Priority::Low => Self::Low,
+        }
+    }
+}
+
+impl From<Priority> for mailcrane_mime::Priority {
+    fn from(p: Priority) -> Self {
+        match p {
+            Priority::High => Self::High,
+            Priority::Normal => Self::Normal,
+            Priority::Low => Self::Low,
+        }
+    }
+}
+
 /// One row of a message list.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MessageSummary {
@@ -39,6 +79,8 @@ pub struct MessageSummary {
     pub is_flagged: bool,
     /// Whether the message has attachments.
     pub has_attachments: bool,
+    /// The sender's priority (#264); the list marks High.
+    pub priority: Priority,
     /// Its account, in the Unified Inbox (M4-01) and in a conversation
     /// (#571); 0 in single-folder lists.
     #[uniffi(default = 0)]
@@ -110,6 +152,7 @@ impl From<MessageHeader> for MessageSummary {
     fn from(m: MessageHeader) -> Self {
         let d = m.details;
         Self {
+            priority: m.priority.into(),
             id: m.id.0,
             from_name: display_line(d.from_name.as_deref().unwrap_or_default()),
             from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
@@ -333,6 +376,8 @@ pub struct MessageDetail {
     pub is_seen: bool,
     /// Whether the message is flagged (`\Flagged`).
     pub is_flagged: bool,
+    /// The sender's priority (#264).
+    pub priority: Priority,
     /// The body.
     pub body: MessageBody,
     /// Attached files, not counting inline images shown in the body.
@@ -479,7 +524,7 @@ fn storage() -> SyncFailure {
 }
 
 /// The message isn't stored (any more): moved or deleted (#748).
-fn not_found() -> SyncFailure {
+fn message_gone() -> SyncFailure {
     SyncFailure::Failed {
         kind: SyncErrorKind::MessageGone,
     }
@@ -513,7 +558,11 @@ fn cid_url(content_id: &str) -> String {
 /// The viewport is the device width with no `initial-scale`, so the app's
 /// web view can zoom a fixed-width (often 600 px) newsletter out to fit the
 /// screen; `initial-scale=1` kept it at full size, cut off on the right
-/// (#342).
+/// (#342). Its CSS also keeps one wide element from zooming the whole message
+/// out under that overview (#958): a `pre` wraps, a table cell may break a long
+/// URL or token (`break-word`, so ordinary words stay whole), nested quotes
+/// keep a line and some space but don't eat the width, and images never
+/// exceed it.
 fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
     format!(
@@ -524,7 +573,10 @@ fn html_document(body: &str, allow_remote: bool) -> String {
          img-src {CID_SCHEME}: data:{remote}; style-src 'unsafe-inline'\">\
          <meta name=\"viewport\" content=\"width=device-width\">\
          <style>body{{margin:16px;overflow-wrap:break-word}}\
-         img{{max-width:100%;height:auto}}</style>\
+         img{{max-width:100%;height:auto}}\
+         pre{{white-space:pre-wrap}}\
+         td,th{{overflow-wrap:break-word}}\
+         blockquote{{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}}</style>\
          </head><body>{body}</body></html>"
     )
 }
@@ -559,7 +611,7 @@ pub fn get_message(
     let header = store
         .get_message_header(id)
         .map_err(|_| storage())?
-        .ok_or_else(not_found)?;
+        .ok_or_else(message_gone)?;
     let raw = match header.body_state {
         BodyState::Fetched => store.get_body(id).map_err(|_| storage())?,
         BodyState::None => None,
@@ -578,6 +630,7 @@ pub fn get_message(
         subject: display_line(&d.subject),
         is_seen: d.flags.seen,
         is_flagged: d.flags.flagged,
+        priority: header.priority.into(),
         body: MessageBody::NotDownloaded,
         attachments: Vec::new(),
         sender_check: None,
@@ -987,6 +1040,15 @@ mod tests {
         // #342: no initial-scale, so wide mail can be zoomed out to fit.
         assert!(html.contains("<meta name=\"viewport\" content=\"width=device-width\">"));
         assert!(!html.contains("initial-scale"));
+        // #958: one wide element mustn't zoom the whole message out.
+        for rule in [
+            "pre{white-space:pre-wrap}",
+            "td,th{overflow-wrap:break-word}",
+            "blockquote{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}",
+            "img{max-width:100%;height:auto}",
+        ] {
+            assert!(html.contains(rule), "missing {rule}");
+        }
         assert!(html.contains(
             "content=\"default-src 'none'; img-src mailcrane-cid: data:; \
              style-src 'unsafe-inline'\""
@@ -1307,9 +1369,9 @@ mod tests {
     }
 
     #[test]
-    fn unknown_message_is_not_found() {
+    fn unknown_message_is_gone() {
         let (_dir, path, _folder) = setup();
-        assert_eq!(get_message(path.clone(), 999, false), Err(not_found()));
+        assert_eq!(get_message(path.clone(), 999, false), Err(message_gone()));
         assert_eq!(get_inline_part(path, 999, "a@example.org".into()), Ok(None));
     }
 
@@ -1356,6 +1418,6 @@ mod tests {
                 folder_id: folder.0
             }]
         );
-        assert_eq!(engine.mark_read(999), Err(not_found()));
+        assert_eq!(engine.mark_read(999), Err(message_gone()));
     }
 }
