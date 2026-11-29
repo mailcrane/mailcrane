@@ -61,6 +61,7 @@ import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.currentMinute
+import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.messagelist.runSwipeAction
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.swipeA11yLabel
@@ -104,6 +105,9 @@ class ConversationViewModel
         /** Null while loading. */
         val messages: StateFlow<List<MessageSummary>?> = _messages.asStateFlow()
 
+        // Before init: a failing first read sends a notice (#781).
+        private val _notices = Channel<Int>(Channel.BUFFERED)
+
         init {
             viewModelScope.launch { load() }
             viewModelScope.launch {
@@ -130,8 +134,6 @@ class ConversationViewModel
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
-
-        private val _notices = Channel<Int>(Channel.BUFFERED)
 
         /** One-off messages from swipes, as string resources. */
         val notices: Flow<Int> = _notices.receiveAsFlow()
@@ -239,13 +241,17 @@ class ConversationViewModel
             }
         }
 
+        /**
+         * Reads the conversation. A failed read never looks empty (#781): an empty conversation closes, so a
+         * passing failure (the database busy with a sync) sent the user back to the list. The messages already
+         * shown stay, the failure is said, and the next change reads again.
+         */
         private suspend fun load() {
-            _messages.value =
-                try {
-                    core.listThreadMessages(threadId)
-                } catch (_: SyncFailure) {
-                    emptyList()
-                }
+            try {
+                _messages.value = core.listThreadMessages(threadId)
+            } catch (e: SyncFailure) {
+                _notices.send(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
+            }
         }
     }
 
