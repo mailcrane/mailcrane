@@ -62,7 +62,7 @@ Tap an account under Accounts. The top bar shows its name and address. Below tha
 
 - **Sign-in:** how the account signs in. A Google account says "Signs in with Google". If that sign-in has expired, the row shows the **Sign in again** card. A password account says "Signs in with a password". **Update password** is greyed out for now: changing the password here isn't available yet.
 - **Signature:** the text added to the end of messages from this account.
-- **Notifications:** opens this account's notifications in your phone's settings, for its sound, vibration and how they show. Until the account has had a notification, the app's notification settings open instead.
+- **Notifications:** opens this account's notifications in your phone's settings, for its sound, vibration and how they show.
 - **Save sent messages to the Sent folder:** whether a copy of each message you send is saved on the server.
 - **Account colour:** the colour of the dot that marks this account's messages in the list.
 - **Rules:** how many rules apply to this account, counting the ones for every account. Tap it to see and change them.
