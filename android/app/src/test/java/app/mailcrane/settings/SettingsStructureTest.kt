@@ -109,6 +109,22 @@ class SettingsStructureTest {
     }
 
     @Test
+    fun notificationsSwitchedOnButBlockedByAndroidDontReadAsOn() {
+        // #873 review: the top level follows the group, which shows the switch off while Android blocks it.
+        compose.setContent {
+            MailcraneTheme {
+                SettingsContent(
+                    onBack = {},
+                    status = SettingsStatus(notificationsOn = true, notificationsAllowed = false),
+                )
+            }
+        }
+        compose
+            .onNodeWithTag("group-Notifications")
+            .assert(hasText("Off in your phone’s settings", substring = true))
+    }
+
+    @Test
     fun aGroupRowOpensItsGroupAndSearchOpensSearch() {
         val opened = mutableListOf<SettingsScreenId>()
         var searched = false

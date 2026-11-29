@@ -25,8 +25,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -41,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
@@ -53,6 +56,7 @@ import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.settings.groups.THEME_CHOICES
 import app.mailcrane.settings.groups.undoSendLabel
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -176,6 +180,13 @@ fun SettingsScreen(
     var searching by rememberSaveable { mutableStateOf(false) }
     var allAccounts by rememberSaveable { mutableStateOf(false) }
     var openAccount by rememberSaveable { mutableStateOf<Long?>(null) }
+    // Shown once: cleared after the highlight, so a rotation doesn't flash and scroll to it again (#873 review).
+    LaunchedEffect(highlight) {
+        if (highlight != null) {
+            delay(HIGHLIGHT_CLEAR_MILLIS)
+            highlight = null
+        }
+    }
     if (searching) {
         BackHandler { searching = false }
         SettingsSearchScreen(
@@ -184,6 +195,7 @@ fun SettingsScreen(
                 when (target) {
                     SettingsScreenId.Account -> openAccount = accountId
                     SettingsScreenId.Top -> Unit
+                    SettingsScreenId.About -> screen = target
                     else -> {
                         screen = target
                         highlight = key
@@ -286,10 +298,11 @@ fun SettingsScreen(
             GroupSections(
                 reading = { ReadingSection() },
                 startView = if (accounts.isNotEmpty()) ({ StartViewSection(accounts) }) else null,
-                notifications = { NotificationsSection() },
+                // The group's title already names them (#873 review).
+                notifications = { NotificationsSection(showHeading = false) },
                 push = { PushSection() },
                 appLock = { AppLockSection() },
-                advanced = { AdvancedSection() },
+                advanced = { AdvancedSection(showHeading = false) },
                 debugTools = { DebugToolsSection(onAccountsChanged) },
             )
         CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
@@ -297,7 +310,14 @@ fun SettingsScreen(
         }
         return
     }
-    val notificationsOn by hiltViewModel<NotificationSettingsViewModel>().enabled.collectAsStateWithLifecycle()
+    val notificationSettings = hiltViewModel<NotificationSettingsViewModel>()
+    val notificationsEnabled by notificationSettings.enabled.collectAsStateWithLifecycle()
+    // As the Notifications group shows it: on only while Android allows it, re-read on return (#873 review).
+    var notificationsAllowed by remember { mutableStateOf(notificationSettings.allowed()) }
+    LifecycleResumeEffect(Unit) {
+        notificationsAllowed = notificationSettings.allowed()
+        onPauseOrDispose {}
+    }
     val appLockOn by hiltViewModel<AppLockSettingsViewModel>().enabled.collectAsStateWithLifecycle()
     val backgroundDownload by hiltViewModel<AdvancedSettingsViewModel>()
         .backgroundDownload
@@ -310,7 +330,8 @@ fun SettingsScreen(
                 undoSendSeconds = undoSend,
                 swipeRight = swipeRight,
                 swipeLeft = swipeLeft,
-                notificationsOn = notificationsOn,
+                notificationsOn = notificationsEnabled,
+                notificationsAllowed = notificationsAllowed,
                 theme = themeMode,
                 density = density,
                 appLockOn = appLockOn,
@@ -332,6 +353,9 @@ fun SettingsScreen(
     }
 }
 
+/** How long a Search target stays marked: the highlight, plus time for the rows above it to settle. */
+private const val HIGHLIGHT_CLEAR_MILLIS = 2_000L
+
 /** The values the top level shows under each group's name (#774). */
 data class SettingsStatus(
     val grouped: Boolean = true,
@@ -339,6 +363,8 @@ data class SettingsStatus(
     val swipeRight: SwipeAction = DEFAULT_SWIPE_RIGHT,
     val swipeLeft: SwipeAction = DEFAULT_SWIPE_LEFT,
     val notificationsOn: Boolean = true,
+    /** Whether Android lets the app notify; switched on but blocked reads as blocked, not On. */
+    val notificationsAllowed: Boolean = true,
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val density: MailboxDensity = MailboxDensity.COMFORTABLE,
     val appLockOn: Boolean = false,
@@ -434,7 +460,13 @@ internal fun groupStatus(
                 stringResource(swipeLabel(s.swipeLeft)),
             )
         SettingsScreenId.Notifications ->
-            stringResource(if (s.notificationsOn) R.string.settings_status_on else R.string.settings_status_off)
+            stringResource(
+                when {
+                    !s.notificationsOn -> R.string.settings_status_off
+                    s.notificationsAllowed -> R.string.settings_status_on
+                    else -> R.string.settings_status_blocked
+                },
+            )
         SettingsScreenId.Appearance ->
             stringResource(
                 R.string.settings_status_pair,

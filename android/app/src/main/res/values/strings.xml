@@ -913,4 +913,6 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="settings_status_pair">%1$s · %2$s</string>
     <string name="settings_status_app_lock_on">App lock on</string>
     <string name="settings_status_app_lock_off">App lock off</string>
+    <string name="settings_status_blocked">Off in your phone’s settings</string>
+    <string name="settings_privacy_header">Privacy</string>
 </resources>

@@ -2,6 +2,7 @@ package app.mailcrane.settings.groups
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -20,11 +21,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -32,12 +35,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import app.mailcrane.R
 import app.mailcrane.settings.AppearanceSettings
 import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwipeSettings
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The registry key ([app.mailcrane.settings.settingsRegistry]) Search opened this group for, so that row is shown
@@ -46,8 +51,11 @@ import kotlinx.coroutines.delay
  */
 internal val LocalSettingsHighlight = staticCompositionLocalOf<String?> { null }
 
-/** How long a row Search opened stays highlighted. */
-private const val HIGHLIGHT_MILLIS = 1_000L
+/** How long a row Search opened stays highlighted, kept in view while the screen settles. */
+private const val SETTLE_MILLIS = 1_000L
+
+/** The group screen's scroll, so a highlighted row can follow the content as it grows. */
+internal val LocalGroupScroll = staticCompositionLocalOf<ScrollState?> { null }
 
 /**
  * Wraps the rows for [keys]: when Search opened this screen for one of them, it scrolls into view and is
@@ -63,10 +71,14 @@ internal fun Highlightable(
     val opened = target != null && target in keys
     val requester = remember { BringIntoViewRequester() }
     var lit by remember(opened) { mutableStateOf(opened) }
+    val scroll = LocalGroupScroll.current
     LaunchedEffect(opened) {
         if (opened) {
-            requester.bringIntoView()
-            delay(HIGHLIGHT_MILLIS)
+            // Sections above start from their defaults and grow when their settings load (App lock expanding):
+            // bring the row back into view whenever the content grows, while it's lit (#873 review).
+            withTimeoutOrNull(SETTLE_MILLIS) {
+                snapshotFlow { scroll?.maxValue }.collect { requester.bringIntoView() }
+            }
             lit = false
         }
     }
@@ -98,7 +110,8 @@ internal fun GroupScaffold(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(title)) },
+                // The screen's first heading for TalkBack (#394).
+                title = { Text(stringResource(title), Modifier.semantics { heading() }) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -110,10 +123,10 @@ internal fun GroupScaffold(
             )
         },
     ) { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()),
-            content = content,
-        )
+        val scroll = rememberScrollState()
+        CompositionLocalProvider(LocalGroupScroll provides scroll) {
+            Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll), content = content)
+        }
     }
 }
 
