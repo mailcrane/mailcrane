@@ -158,15 +158,11 @@ class SettingsViewModel
 /**
  * The app's settings (#772): a short list of groups, each opening its own screen, under the accounts. Per-account
  * options live on each account's own page, opened from its row (#396). Search in the top bar opens a setting's
- * group with its row highlighted (#774). Rules still opens the rules of the mailbox open behind Settings, and names
- * that account ([rulesAccount], #500), until it moves to the account page (#775).
+ * group with its row highlighted (#774). Each account's rules are on its page (#775).
  */
 @Composable
 fun SettingsScreen(
     onBack: () -> Unit,
-    onOpenRules: (() -> Unit)? = null,
-    /** The account whose rules [onOpenRules] opens: its name, or its address when it has none. */
-    rulesAccount: String? = null,
     accounts: List<app.mailcrane.core.AccountSummary> = emptyList(),
     onAddAccount: (() -> Unit)? = null,
     onRemoveAccount: (Long) -> Unit = {},
@@ -324,14 +320,6 @@ fun SettingsScreen(
         onSearch = { searching = true },
         onAbout = { screen = SettingsScreenId.About },
         scroll = listScroll,
-        extraRows = {
-            onOpenRules?.let { open ->
-                // Its own heading, so it doesn't read as one of the groups above it (#394). Moves to the
-                // account page in #775.
-                SectionHeading(R.string.settings_rules_header)
-                RulesRow(account = rulesAccount, onOpen = open)
-            }
-        },
     ) {
         if (onAddAccount != null) {
             AccountsSection(
@@ -383,8 +371,6 @@ fun SettingsContent(
     onAbout: () -> Unit = {},
     /** The list's scroll position, kept by the caller so it survives a group, an account page or About. */
     scroll: ScrollState = rememberScrollState(),
-    /** Rows shown after the groups (Rules, until #775 moves it). */
-    extraRows: @Composable () -> Unit = {},
     // Last, so callers can pass it as a trailing lambda.
     accountSection: @Composable () -> Unit = {},
 ) {
@@ -421,7 +407,6 @@ fun SettingsContent(
                     modifier = Modifier.clickable { onOpenGroup(group) }.testTag("group-${group.name}"),
                 )
             }
-            extraRows()
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             ListItem(
                 headlineContent = { Text(stringResource(R.string.about_title)) },
