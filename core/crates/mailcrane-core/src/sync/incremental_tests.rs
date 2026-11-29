@@ -1452,3 +1452,59 @@ async fn a_colour_flag_changed_elsewhere_shows_after_one_sync() {
         assert_eq!(labels(&store), [], "{strategy:?}: removed");
     }
 }
+
+/// #1052 review: a sync that fails while fetching new mail (`fetch_new`) has already recorded
+/// what it owes, so the skipped change is fetched again by the next sync, not lost with the error.
+#[tokio::test]
+async fn a_debt_is_recorded_before_fetching_new_mail_can_fail() {
+    for (quirk, strategy) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        let mut faulty = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .mailbox(imap.mailbox())
+            .fault(Fault::DropAfterCommandOnce("UID SEARCH".into()));
+        if let Some(quirk) = quirk {
+            faulty = faulty.quirk(quirk);
+        }
+        let faulty = faulty.start().await.expect("faulty imap starts");
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let modseq = stored_modseq(&store, folder);
+        mailbox.add_flag(INBOX, 2, FLAGGED).await;
+        mailbox.unreadable_flags_once(2, true).await;
+        mailbox.deliver(INBOX, raw(6)).await;
+        let mut broken = connect(&faulty).await;
+        let failed =
+            FolderSyncer::new(&store, &mut broken, &events, account, SyncConfig::default())
+                .sync_changes(folder)
+                .await;
+        assert!(failed.is_err(), "{strategy:?}: fetch_new failed");
+        let id = message_id(&store, folder, 2);
+        if strategy == Strategy::Condstore {
+            // CONDSTORE's first UID SEARCH is the expunge check, before anything is owed or
+            // saved: the stored mod-sequence stays, so the next CHANGEDSINCE reads it again.
+            assert_eq!(
+                stored_modseq(&store, folder),
+                modseq,
+                "{strategy:?}: nothing saved"
+            );
+        } else {
+            assert!(
+                store.owes_flags(id).expect("read"),
+                "{strategy:?}: owed despite the failure"
+            );
+        }
+        mailbox.disarm_unreadable().await;
+        let mut session = connect(&imap).await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{strategy:?}: the next sync fetched it"
+        );
+        assert!(!store.owes_flags(id).expect("read"), "{strategy:?}: paid");
+    }
+}
