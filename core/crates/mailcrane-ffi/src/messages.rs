@@ -675,18 +675,20 @@ pub fn get_message(
             detail.sender_check =
                 Some(phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into());
             // Trusted image senders (#555): only for an authenticated From.
-            let offer = trusted_images::image_trust_offer(&parsed, provider_id.as_deref());
+            let offer =
+                trusted_images::image_trust_offer_for(&parsed, provider_id.as_deref(), gmail);
             if offer.is_some() {
                 let account = store
                     .get_folder(d.folder_id)
                     .map_err(|_| storage())?
                     .map(|f| f.details.account_id);
                 if let Some(account) = account {
-                    detail.images_allowed = trusted_images::images_allowed(
+                    detail.images_allowed = trusted_images::images_allowed_for(
                         &store,
                         account,
                         &parsed,
                         provider_id.as_deref(),
+                        gmail,
                     )
                     .map_err(|_| storage())?;
                 }
