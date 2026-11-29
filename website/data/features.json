@@ -204,6 +204,11 @@
           ]
         },
         {
+          "title": "Colour flags",
+          "text": "Mark messages with five colours: Important, Work, Personal, To do and Later, one message or many at once. They use the same tags as Thunderbird, so the colours match on your computer, on IMAP and JMAP accounts. Search with label:work. Separate from the star.",
+          "soon": true
+        },
+        {
           "title": "Rules on your server",
           "text": "If your provider supports ManageSieve, rules run on the server, so mail is sorted even while your phone is off. Your other filters are left alone.",
           "highlight": true
