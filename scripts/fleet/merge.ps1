@@ -91,6 +91,7 @@ function Get-FirstFailedStep($Check) {
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'depends-on.ps1')
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
 
 $owner, $name = $Repo.Split('/', 2)
 
@@ -146,6 +147,12 @@ $docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
     @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
 if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch '(?m)^\s*Self-review:\s*done\s*\(\d+ findings?, \d+ fixed\)') {
     Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line: run /code-review on the whole diff, push the fixes, then fill it in (#981)."
+}
+# It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"
+# (issue-refs.ps1). Read here, when it's queued, so an edited body counts at once. Renovate's are exempt.
+if (-not $renovate) {
+    $refsProblem = Test-IssueRefs "$($info.body)" $Repo
+    if ($refsProblem) { Exit-Refused $refsProblem }
 }
 
 # 3. Ready, green, mergeable, every thread resolved.

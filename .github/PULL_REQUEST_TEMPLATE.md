@@ -1,4 +1,7 @@
 Closes #
+<!-- Fleet PRs need one of these (#1075; auto-ready keeps the PR a draft and merge.ps1 refuses it without): "Closes #n" (or Fixes,
+     Resolves); for part of an issue, "Part of #n, remaining: <what's left>" (posted on the issue when this merges) or
+     "Part of #n, item N" (ticks that checklist box); with no issue, "No issue: <reason>". -->
 Owner: mailbot.<seat>
 <!-- Fleet PRs: the seat that opened it (dev1, dev2, dev3, docs...). The project board's Seat comes from this line (#753); people's PRs can drop it. -->
 Self-review: done (<n> findings, <m> fixed)
