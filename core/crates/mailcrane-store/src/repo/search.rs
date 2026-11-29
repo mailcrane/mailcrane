@@ -88,20 +88,25 @@ impl Store {
             sql.push_str(" AND m.has_attachments = 1");
         }
         // A colour flag: its keyword in the server's keywords or in those kept
-        // on this device, ignoring case; unreadable JSON is no keywords (#262).
+        // on this device, ignoring case. Only a JSON array counts, as for the
+        // row's dots (`flags::colour_flags`); `instr` first skips the JSON for
+        // rows without it (#262, #1055 self-review).
         for label in &filter.labels {
-            let keyword = Value::Text(label.keyword().to_owned());
-            for column in ["m.keywords_json", "m.local_keywords_json"] {
-                let clause = if column == "m.keywords_json" {
-                    " AND ("
-                } else {
-                    " OR "
-                };
+            let keyword = Value::Text(label.keyword().to_ascii_lowercase());
+            for (n, column) in ["m.keywords_json", "m.local_keywords_json"]
+                .into_iter()
+                .enumerate()
+            {
+                let clause = if n == 0 { " AND ((" } else { " OR (" };
+                bind(
+                    &mut sql,
+                    &format!("{clause}instr(lower({column}), ?) > 0"),
+                    keyword.clone(),
+                );
                 bind(
                     &mut sql,
                     &format!(
-                        "{clause}EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({column}) \
-                         THEN {column} ELSE '[]' END) WHERE lower(value) = ?)"
+                        " AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({column})                          AND json_type({column}) = 'array' THEN {column} ELSE '[]' END)                          WHERE lower(value) = ?))"
                     ),
                     keyword.clone(),
                 );

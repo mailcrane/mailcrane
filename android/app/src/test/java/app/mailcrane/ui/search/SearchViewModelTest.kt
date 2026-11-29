@@ -123,7 +123,7 @@ private class FakeSearch : MailboxCore {
             account = t.lastOrNull { it.startsWith("account:") }?.removePrefix("account:"),
             label =
                 t.firstOrNull { it.startsWith("label:") }?.let { term ->
-                    ColourFlag.entries.firstOrNull { it.name.lowercase() == term.removePrefix("label:") }
+                    ColourFlag.entries.firstOrNull { key(it) == term.removePrefix("label:") }
                 },
         )
     }
@@ -158,7 +158,10 @@ private class FakeSearch : MailboxCore {
     override fun searchWithLabel(
         query: String,
         label: ColourFlag?,
-    ) = with(query, { it.startsWith("label:") }, label?.let { "label:${it.name.lowercase()}" })
+    ) = with(query, { it.startsWith("label:") }, label?.let { "label:${key(it)}" })
+
+    /** The English name the core's `label_key` writes: `todo`, not `to_do`. */
+    private fun key(flag: ColourFlag) = flag.name.lowercase().replace("_", "")
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

@@ -37,8 +37,8 @@ pub struct SearchQuery {
 
 /// The colour flag `value` names (#262): its English name (`important`,
 /// `work`, `personal`, `todo` or `to-do`, `later`) or its keyword
-/// (`$label2`), ignoring case. The app turns its own localised names into
-/// these before searching.
+/// (`$label2`), ignoring case. Localised names aren't read: the chip writes
+/// the English one.
 pub fn label_named(value: &str) -> Option<ColourLabel> {
     let v = value.trim().to_ascii_lowercase();
     match v.as_str() {
@@ -202,6 +202,8 @@ impl Filter {
     }
 
     /// Whether `token` is this filter (an empty `from:` being typed counts).
+    /// For `label:`, only a colour flag: a typed `label:pony` is the user's
+    /// word and stays (#1055 self-review).
     fn matches(self, token: &str) -> bool {
         let Some((key, value)) = token.split_once(':') else {
             return false;
@@ -209,6 +211,7 @@ impl Filter {
         let (want_key, want_value) = self.key_value();
         key.eq_ignore_ascii_case(want_key)
             && want_value.is_none_or(|w| value.trim().eq_ignore_ascii_case(w))
+            && (self != Filter::Label || label_named(value).is_some())
     }
 }
 
@@ -463,5 +466,10 @@ mod tests {
         let text = with_filter("lunch", Filter::Label, Some(label_key(ColourLabel::ToDo)));
         assert_eq!(text, "lunch label:todo");
         assert_eq!(with_filter(&text, Filter::Label, None), "lunch");
+        // A typed word that isn't a colour stays when the chip changes.
+        assert_eq!(
+            with_filter("label:pony report", Filter::Label, Some("work")),
+            "label:pony report label:work"
+        );
     }
 }

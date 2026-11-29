@@ -303,6 +303,8 @@ fn label_finds_colours_on_the_server_or_kept_here() {
     let kept_here = add(&f, f.inbox, 2, "Kept", "x@example.org", 1_793_491_100);
     add(&f, f.inbox, 3, "Plain", "x@example.org", 1_793_491_000);
     with_keywords(4, "Broken", "not json [", 1_793_490_900);
+    // Valid JSON but not a list: no keywords, as for the row's dots.
+    with_keywords(5, "Bare", r#""$label2""#, 1_793_490_800);
     f.store
         .set_local_colour(
             f.inbox,
