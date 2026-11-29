@@ -463,12 +463,17 @@ mod tests {
         let fts_before = fts(&conn)?;
         let senders_before = senders(&conn)?;
 
-        // Through 0027 only: later migrations change these tables on purpose
-        // (0031 adds pending_ops.keyword, #262) and have their own oracles.
-        run(&mut conn, MIGRATIONS.get(..27).ok_or("migrations")?)?;
-        assert_eq!(user_version(&conn)?, 27);
+        // The whole chain, so a later migration that breaks an index, a
+        // trigger or these rows fails here too (#904 review). Only what a
+        // later migration changes on purpose is left out of the compare:
+        // pending_ops (0031 adds its keyword column, with its own oracle).
+        run(&mut conn, MIGRATIONS)?;
+        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
+            if kind == "table" && name == "pending_ops" {
+                continue;
+            }
             let after = after_schema
                 .iter()
                 .find(|(k, n, _)| k == kind && n == name)

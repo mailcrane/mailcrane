@@ -78,15 +78,14 @@ impl ColourFlag {
     /// The colour flags in any of `keywords_json` (stored keyword arrays),
     /// in Thunderbird's order, each once. Bounded and never failing.
     pub(crate) fn union_of(keywords_json: &[String]) -> Vec<ColourFlag> {
-        ColourLabel::ALL
-            .into_iter()
-            .filter(|label| {
-                keywords_json
-                    .iter()
-                    .any(|k| mailcrane_core::flags::has_colour_flag(k, *label))
-            })
-            .map(ColourFlag::from)
-            .collect()
+        // Each list read once (#904 review), then in Thunderbird's order.
+        let mut found: Vec<ColourLabel> = keywords_json
+            .iter()
+            .flat_map(|k| mailcrane_core::flags::colour_flags(k))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(ColourFlag::from).collect()
     }
 }
 

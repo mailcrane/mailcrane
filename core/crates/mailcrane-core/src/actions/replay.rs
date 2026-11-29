@@ -410,8 +410,9 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             delete_for_good(store, session, op, &uids).await
         }
         OpKind::Expunge => delete_for_good(store, session, op, &uids).await,
-        // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262): only the five fixed
-        // atoms, so no keyword text from outside reaches the command.
+        // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262; RFC 9051 §6.4.6 STORE,
+        // §2.3.2 keywords): only the five fixed atoms, so no keyword text from
+        // outside reaches the command.
         OpKind::AddKeyword(label) => {
             session
                 .uid_store_keyword(&uids, label.keyword(), true)

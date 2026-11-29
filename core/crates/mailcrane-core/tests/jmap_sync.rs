@@ -1677,6 +1677,7 @@ async fn a_jmap_password_account_updates_its_password_against_its_own_server() {
         .expect("read")
         .expect("saved");
     assert_eq!(saved.expose(), b"new-s3cret");
+}
 
 /// #262 on JMAP: a colour flag is `keywords/$label2` set to true, then null
 /// (RFC 8621 §4.1.1), through the same queue.
