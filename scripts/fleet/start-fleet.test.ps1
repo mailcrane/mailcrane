@@ -83,11 +83,20 @@ Check (($left -join ',') -eq '11') "only dev1's start-fleet window is a leftover
 $bin = Join-Path $tmp 'bin'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 $argsFile = Join-Path $tmp 'claude-args.json'
-[IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n", $utf8)
+$envFile = Join-Path $tmp 'claude-env.txt'
+[IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n", $utf8)
 $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'`n`$env:PATH = '$bin;' + `$env:PATH`n" + $command))
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded | Out-Null
+# #1009: the window inherits a parent Claude session's variables (start-fleet run from the lead's shell).
+$inherited = [ordered]@{ CLAUDE_CODE_CHILD_SESSION = 'parent'; CLAUDECODE = '1'; CLAUDE_CODE_SESSION_ID = 'x'; CLAUDE_CODE_MESSAGING_TOKEN = 't'; CLAUDE_PID = '1'; CLAUDE_CODE_USE_POWERSHELL_TOOL = '1' }
+$saved = @{}
+foreach ($k in $inherited.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $inherited[$k]) }
+try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded | Out-Null }
+finally { foreach ($k in $inherited.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+$claudeEnv = if (Test-Path $envFile) { "$(Get-Content -Raw $envFile)".Trim() -split ',' } else { @('<none recorded>') }
+Check (@($claudeEnv | Where-Object { $_ -in 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_PID' }).Count -eq 0) "a parent Claude session's variables don't reach the seat's claude (got $($claudeEnv -join ','))"
+Check ($claudeEnv -contains 'CLAUDE_CODE_USE_POWERSHELL_TOOL') "the PowerShell tool setting does reach it (got $($claudeEnv -join ','))"
 $got = if (Test-Path $argsFile) { @(Get-Content -Raw $argsFile | ConvertFrom-Json) | ForEach-Object { $_ } } else { @() }
 $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"

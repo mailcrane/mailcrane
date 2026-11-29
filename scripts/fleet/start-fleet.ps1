@@ -138,10 +138,17 @@ function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [str
 # Single-quoted for the window's script.
 function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "''") + "'" }
 
-# The script a seat's window runs.
+# The script a seat's window runs. It first clears the Claude Code session variables the window may
+# have inherited (#1009): when start-fleet runs from inside a Claude session (the lead's shell), the
+# window gets that session's CLAUDE_CODE_CHILD_SESSION marker, and a claude started with it is a child
+# session, which saves no transcript, so there's nothing to resume after a crash (every seat the lead
+# started from 28 Nov 18:48 on). It also drops the parent's session id and messaging socket and token.
+# CLAUDE_CODE_USE_POWERSHELL_TOOL is a setting, not a session marker, so it stays.
+$InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(?!USE_POWERSHELL_TOOL$)\w+)$'
 function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '') {
     $argText = ($ClaudeArgs | ForEach-Object { ConvertTo-Quoted $_ }) -join ' '
     return @"
+Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $InheritedClaudeVars) } | ForEach-Object { Remove-Item -LiteralPath "Env:`$(`$_.Name)" }
 `$host.UI.RawUI.WindowTitle = $(ConvertTo-Quoted "mailbot.$Seat")
 `$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
