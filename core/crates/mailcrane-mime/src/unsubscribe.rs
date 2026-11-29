@@ -99,9 +99,27 @@ fn is_plausible_https(uri: &str) -> bool {
 fn parse_mailto(rest: &str, to_ascii: &impl Fn(&str) -> Option<String>) -> Option<MailtoTarget> {
     let (addr, query) = match rest.split_once('?') {
         Some((a, q)) => (a, Some(q)),
-        None => (rest, None),
+        // A real-world sender bug: `&` where RFC 6068 needs `?`
+        // (`mailto:unsub@example.org&subject=x`, #1057). Read so only when what
+        // comes before the `&` is a valid address on its own.
+        None => match rest.split_once('&') {
+            Some((a, q))
+                if percent_decode(a)
+                    .and_then(|a| normalize_address(a.trim(), to_ascii))
+                    .is_some() =>
+            {
+                (a, Some(q))
+            }
+            _ => (rest, None),
+        },
     };
     let mut path = percent_decode(addr)?;
+    // The display-name form (`mailto:Unsub <unsub@example.org>`, or percent-encoded
+    // `%22List%22%20%3Cunsub@…%3E`): the address in the angle brackets. The
+    // header's own `>` may have cut the URI just before ours (#1057).
+    if let Some(open) = path.rfind('<') {
+        path = path[open + 1..].trim_end_matches('>').to_owned();
+    }
     let mut subject = None;
     let mut body = None;
     for pair in query.unwrap_or_default().split('&') {
@@ -133,7 +151,13 @@ fn parse_mailto(rest: &str, to_ascii: &impl Fn(&str) -> Option<String>) -> Optio
 /// part with nothing to send it with): the caller then offers the other ways.
 fn normalize_address(address: &str, to_ascii: &impl Fn(&str) -> Option<String>) -> Option<String> {
     let (local, domain) = address.rsplit_once('@')?;
-    let domain = to_ascii(domain.trim_end_matches('.'))?;
+    // Already percent-decoded once: a `%` left in the domain is refused, never
+    // decoded a second time by the conversion (#1061 review).
+    if domain.contains('%') {
+        return None;
+    }
+    // One trailing dot (the root), not several.
+    let domain = to_ascii(domain.strip_suffix('.').unwrap_or(domain))?;
     let address = format!("{local}@{}", domain.to_ascii_lowercase());
     crate::address::check_addr_spec(&address).ok()?;
     Some(address)

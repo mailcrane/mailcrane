@@ -224,6 +224,29 @@ fn mailto_targets_are_addresses_compose_accepts() {
         ("<mailto:un%3Asub@example.org>".into(), None),
         // 6. A domain literal: no mailto.
         ("<mailto:unsub@[192.0.2.1]>".into(), None),
+        // QA's red case (#1057): `&` where `?` belongs.
+        (
+            "<mailto:unsub@example.org&subject=x>".into(),
+            Some("unsub@example.org".into()),
+        ),
+        // Not when what comes before the `&` isn't an address on its own.
+        ("<mailto:un..sub@example.org&subject=x>".into(), None),
+        // The display-name form, plain (the header's `>` cuts it) or percent-encoded.
+        (
+            "<mailto:Unsub <unsub@example.org>>".into(),
+            Some("unsub@example.org".into()),
+        ),
+        (
+            "<mailto:%22List%22%20%3Cunsub@example.org%3E>".into(),
+            Some("unsub@example.org".into()),
+        ),
+        // A quoted local part isn't a dot-atom compose accepts: hidden.
+        ("<mailto:%22un%20sub%22@example.org>".into(), None),
+        // No `@`: hidden.
+        ("<mailto:unsub>".into(), None),
+        // #1061 review: only one trailing dot, and no second percent-decode.
+        ("<mailto:unsub@example.org..>".into(), None),
+        ("<mailto:unsub@ex%2561mple.org>".into(), None),
         // A non-ASCII local part: nothing to send it with.
         ("<mailto:ünsub@example.org>".into(), None),
         // Shapes that already worked keep working.
@@ -251,6 +274,9 @@ fn mailto_targets_are_addresses_compose_accepts() {
             );
         }
     }
+    // The `&`-for-`?` reading keeps its subject.
+    let got = parse_list_unsubscribe("<mailto:unsub@example.org&subject=stop>", None);
+    assert_eq!(got.mailto[0].subject.as_deref(), Some("stop"));
     // Without a conversion an IDN domain is dropped, never passed on raw.
     assert!(
         parse_list_unsubscribe("<mailto:unsub@bücher.example>", None)
@@ -277,6 +303,8 @@ proptest::proptest! {
                 r"[a-zA-Z0-9._%+@\[\]:ü-]{0,90}",
                 proptest::strategy::Just("unsub@example.org".to_owned()),
                 proptest::strategy::Just("?to=a%40b.example&subject=x".to_owned()),
+                proptest::strategy::Just("unsub@example.org&subject=x".to_owned()),
+                proptest::strategy::Just("Unsub <unsub@example.org>".to_owned()),
             ],
             0..4,
         ),
