@@ -1,5 +1,6 @@
 package app.mailcrane.ui.search
 
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
@@ -120,6 +121,10 @@ private class FakeSearch : MailboxCore {
             unread = "is:unread" in t,
             flagged = "is:flagged" in t,
             account = t.lastOrNull { it.startsWith("account:") }?.removePrefix("account:"),
+            label =
+                t.firstOrNull { it.startsWith("label:") }?.let { term ->
+                    ColourFlag.entries.firstOrNull { key(it) == term.removePrefix("label:") }
+                },
         )
     }
 
@@ -149,6 +154,14 @@ private class FakeSearch : MailboxCore {
         query: String,
         account: String?,
     ) = with(query, { it.startsWith("account:") }, account?.let { "account:$it" })
+
+    override fun searchWithLabel(
+        query: String,
+        label: ColourFlag?,
+    ) = with(query, { it.startsWith("label:") }, label?.let { "label:${key(it)}" })
+
+    /** The English name the core's `label_key` writes: `todo`, not `to_do`. */
+    private fun key(flag: ColourFlag) = flag.name.lowercase().replace("_", "")
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -282,6 +295,21 @@ class SearchViewModelTest {
         assertEquals("ann@example.net", vm.state.value.filters.account)
         vm.onAccount(null)
         assertEquals("lunch", vm.state.value.query)
+    }
+
+    @Test
+    fun theColourChipSetsSwapsAndClearsTheLabelTerm() {
+        // #262: one colour at a time, through the core's query editing.
+        val vm = SearchViewModel(FakeSearch(), FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lunch")
+        vm.onLabel(ColourFlag.WORK)
+        assertEquals("lunch label:work", vm.state.value.query)
+        assertEquals(ColourFlag.WORK, vm.state.value.filters.label)
+        vm.onLabel(ColourFlag.LATER)
+        assertEquals("lunch label:later", vm.state.value.query)
+        vm.onLabel(null)
+        assertEquals("lunch", vm.state.value.query)
+        assertEquals(null, vm.state.value.filters.label)
     }
 
     @Test

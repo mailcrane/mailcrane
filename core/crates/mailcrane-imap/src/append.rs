@@ -55,6 +55,10 @@ pub enum SearchKey {
     Unseen,
     /// `FLAGGED`.
     Flagged,
+    /// `KEYWORD <flag>` (RFC 9051 §6.4.4): a static atom only, such as a
+    /// colour flag's `$label2` (#262), so no text from outside reaches the
+    /// command.
+    Keyword(&'static str),
 }
 
 /// Adds `keys` to a `SEARCH` command. Values are always sent as strings.
@@ -67,6 +71,7 @@ pub(crate) fn push_search_keys<'a>(args: &mut Vec<Arg<'a>>, keys: &'a [SearchKey
             SearchKey::Subject(v) => args.extend([Arg::Raw("SUBJECT"), Arg::Str(v.as_bytes())]),
             SearchKey::Unseen => args.push(Arg::Raw("UNSEEN")),
             SearchKey::Flagged => args.push(Arg::Raw("FLAGGED")),
+            SearchKey::Keyword(k) => args.extend([Arg::Raw("KEYWORD"), Arg::Raw(k)]),
         }
     }
 }

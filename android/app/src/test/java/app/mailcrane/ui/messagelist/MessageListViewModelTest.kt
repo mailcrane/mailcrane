@@ -186,7 +186,13 @@ private class FakeMailbox(
         query: String,
     ) = 0
 
-    override suspend fun undoAction(messageId: Long) = undoResult
+    /** The messages Undo was asked for. */
+    val undoAsked = mutableListOf<Long>()
+
+    override suspend fun undoAction(messageId: Long): Boolean {
+        undoAsked += messageId
+        return undoResult
+    }
 
     /** Runs inside every action call, as time passing in a slow one (#679 review). */
     var during: () -> Unit = {}
@@ -1221,4 +1227,21 @@ class MessageListViewModelTest {
         settings.open()
         assertEquals(SwipeAction.READ_UNREAD to SwipeAction.READ_UNREAD, vm.swipes.value)
     }
+
+    @Test
+    fun aDeleteHandedFromAnOpenMessageIsTheListsUndo() =
+        runTest {
+            // #1008: Delete from an open message hands its Undo here; the list offers it, and Undo asks the core
+            // to take back that message.
+            val core = FakeMailbox(stored = 3)
+            val handOff = UndoHandOff()
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock(), handOff)
+            handOff.handToList(UndoOffer(2, SwipeAction.DELETE, 0), accountId = 1)
+            val handed = vm.handedOffers.value ?: error("handed")
+            vm.takeHanded(handed)
+            assertEquals(UndoOffer(2, SwipeAction.DELETE, 0), vm.undoOffer.value)
+            assertNull("taken", handOff.pending.value)
+            vm.undo(2)
+            assertEquals(listOf(2L), core.undoAsked)
+        }
 }

@@ -34,3 +34,19 @@ impl Envelope {
         self.to.iter().try_for_each(|a| check_address(a))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #1057 (rule 123): SMTP's check agrees with the address check used when composing and
+    /// building (mailcrane-mime's `check_addr_spec`, tested there): a local part over 64 characters
+    /// is sent, and only the whole address is limited.
+    #[test]
+    fn a_long_local_part_is_accepted_and_only_the_whole_address_is_limited() {
+        let long = format!("{}@lists.example.org", "v".repeat(100));
+        assert!(check_address(&long).is_ok());
+        let too_long = format!("{}@example.org", "v".repeat(250));
+        assert!(check_address(&too_long).is_err());
+    }
+}

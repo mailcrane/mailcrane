@@ -37,6 +37,23 @@ interface MessageCore {
         action: MessageAction,
     )
 
+    /**
+     * Like [applyAction], and with [undoable] the core holds the server change for the Undo window, so the list
+     * can take it back (#640, #1008). No default: one that ignored [undoable] would offer an Undo that can't work.
+     * @throws ActionFailure
+     */
+    suspend fun swipeAction(
+        messageId: Long,
+        action: MessageAction,
+        undoable: Boolean,
+    )
+
+    /**
+     * How many of [selection]'s messages a Delete would delete for good (they are in Trash already): the core
+     * decides, not the app (#1008). @throws ActionFailure
+     */
+    suspend fun countDeletedForGood(selection: BulkSelection): Int
+
     /** How the message can be unsubscribed from, or null (M4-10). Reads only the database. */
     suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? = null
 

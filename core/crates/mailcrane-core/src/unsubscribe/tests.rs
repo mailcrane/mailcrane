@@ -132,3 +132,83 @@ fn one_click_in_the_postfix_layout_needs_the_accounts_authserv_id() {
     let other = options_from_raw_with(m.as_bytes(), Some("mx1.example.org")).expect("options");
     assert_eq!(other.one_click, None);
 }
+
+/// #1057: core gives the IDN conversion, so an IDN mailto comes out as A-labels that compose
+/// accepts; one compose would mark red is not offered, and the web link stays.
+#[test]
+fn mailto_targets_reach_compose_valid() {
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:unsub@bücher.example>",
+        None,
+    ))
+    .expect("options");
+    let target = o.mailto.expect("mailto");
+    assert_eq!(target.address, "unsub@xn--bcher-kva.example");
+    assert!(mailcrane_mime::check_addr_spec(&target.address).is_ok());
+    // An ideographic full stop at the end is a root dot once mapped (UTS-46), and is dropped.
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:unsub@example.net\u{3002}>",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("unsub@example.net")
+    );
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:unsub..x@example.net>, <https://example.net/u/1>",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(o.mailto, None, "not offered");
+    assert_eq!(o.web.as_deref(), Some("https://example.net/u/1"));
+}
+
+/// #1057, #1061 review: the fixture messages (`tests/fixtures/mime/unsubscribe-*.eml`), loaded
+/// through `options_from_raw`, offer a mailto address compose accepts: an IDN domain as A-labels,
+/// a VERP-length (86-character) local part, and an address given in a `to=` hfield.
+#[test]
+fn unsubscribe_fixtures_offer_addresses_compose_accepts() {
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let verp = format!("unsub-{}@lists.example.org", "a1b2c3d4".repeat(10));
+    for (name, address, subject) in [
+        (
+            "unsubscribe-idn.eml",
+            "unsub@xn--bcher-kva.example".to_owned(),
+            Some("unsubscribe"),
+        ),
+        ("unsubscribe-verp.eml", verp, None),
+        (
+            "unsubscribe-hfield-to.eml",
+            "unsub@example.org".to_owned(),
+            Some("stop"),
+        ),
+        // QA's red case: `&` where `?` belongs.
+        (
+            "unsubscribe-amp.eml",
+            "unsub@example.org".to_owned(),
+            Some("x"),
+        ),
+    ] {
+        let o = options_from_raw(&fixture(name)).unwrap_or_else(|| panic!("{name}: options"));
+        let m = o.mailto.unwrap_or_else(|| panic!("{name}: mailto"));
+        assert_eq!(m.address, address, "{name}");
+        assert_eq!(m.subject.as_deref(), subject, "{name}");
+        assert!(
+            mailcrane_mime::check_addr_spec(&m.address).is_ok(),
+            "{name}"
+        );
+    }
+}

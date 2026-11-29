@@ -29,6 +29,11 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/pulls
     if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
     exit 1
 }
+if ($args[0] -eq 'issue' -and $args[1] -eq 'view' -and (Test-Path (Join-Path $d 'ratelimit'))) {
+    Add-Content -LiteralPath (Join-Path $d 'views.txt') -Value "view $($args[2])"
+    # Write-Error: close-issue runs this fake in-process, where only the error stream reaches gh-call.
+    Write-Error -Message 'HTTP 429: API rate limit exceeded (https://api.github.com/graphql)'; exit 1
+}
 if ($args[0] -eq 'issue' -and $args[1] -eq 'view') { '{"state":"OPEN","title":"t"}'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'search\(') { '{"data":{"search":{"nodes":[]}}}'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
@@ -72,6 +77,16 @@ try {
 
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha ddddddd) -join "`n"
     Check ($LASTEXITCODE -eq 1 -and $out -match "can't read the PRs of ddddddd") "an unreadable commit fails the run:`n$out"
+
+    # #1019, rule 128: GitHub's rate limit stops close-issue.ps1 on #50 (exit 3); close-merged stops too.
+    Set-Content -LiteralPath (Join-Path $dir 'ratelimit') -Value 'x'
+    $env:FLEET_GH_RATE_WAIT_SECONDS = '0'
+    Remove-Item -LiteralPath $calls, (Join-Path $dir 'views.txt') -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha aaaaaaa) -join "`n"
+    Remove-Item Env:FLEET_GH_RATE_WAIT_SECONDS
+    Remove-Item -LiteralPath (Join-Path $dir 'ratelimit')
+    $views = if (Test-Path (Join-Path $dir 'views.txt')) { @(Get-Content (Join-Path $dir 'views.txt')) } else { @() }
+    Check ($out -match "close-merged: rate-limited::GitHub's rate limit stopped close-issue.ps1 on #50" -and ($views -join ',') -eq 'view 50,view 50' -and -not (Test-Path $calls)) "a rate-limited close-issue (exit 3) stops close-merged before #51 (views: $($views -join ',')):`n$out"
 } finally {
     Remove-Item Env:\CLOSE_MERGED_GH, Env:\CLOSE_ISSUE_GH, Env:\CLOSE_ISSUE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

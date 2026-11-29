@@ -118,6 +118,8 @@ fun MessageScreen(
     messageId: Long,
     onBack: () -> Unit,
     folders: List<FolderSummary> = emptyList(),
+    /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
+    accountId: Long,
     /** The message was archived, deleted or moved (M4-15); the caller shows what comes next. */
     onLeft: () -> Unit = onBack,
     onReply: (ReplyRequest) -> Unit = {},
@@ -271,8 +273,8 @@ fun MessageScreen(
         },
         actions =
             MessageActions(
-                onArchive = viewModel::archive,
-                onDelete = viewModel::delete,
+                onArchive = { viewModel.archive(accountId) },
+                onDelete = { viewModel.delete(accountId) },
                 onMarkUnread = viewModel::markUnread,
                 onMarkRead =
                     (state as? MessageState.Ready)?.takeIf { !it.message.isSeen }?.let { viewModel::markReadByHand },

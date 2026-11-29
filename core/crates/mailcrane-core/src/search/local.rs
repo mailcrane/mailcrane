@@ -86,6 +86,7 @@ fn search(
         unread: q.unread,
         flagged: q.flagged,
         has_attachment: q.has_attachment,
+        labels: q.labels.clone(),
         after: q.after,
         before: q.before,
         limit,

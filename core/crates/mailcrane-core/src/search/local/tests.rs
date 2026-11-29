@@ -263,3 +263,62 @@ fn every_account_is_searched_and_account_narrows_it() {
     assert_eq!(subjects(&f, "lunch"), ["lunch at home"]);
     assert!(subjects(&f, "lunch account:example.net").is_empty());
 }
+
+/// #262: `label:` finds a colour set on the server (any case) or kept on
+/// this device, and nothing else; several labels must all be there.
+#[test]
+fn label_finds_colours_on_the_server_or_kept_here() {
+    use mailcrane_store::{ColourLabel, OpMessage};
+    let f = fixture();
+    let with_keywords = |uid: u32, subject: &str, keywords: &str, date: i64| {
+        f.store
+            .upsert_message_header(&NewMessageHeader {
+                folder_id: f.inbox,
+                uid,
+                message_id_header: None,
+                in_reply_to: None,
+                references_json: "[]".into(),
+                thread_id: None,
+                subject: subject.into(),
+                from_name: Some("x".into()),
+                from_addr: Some("x@example.org".into()),
+                to_json: "[]".into(),
+                cc_json: "[]".into(),
+                date,
+                internal_date: date,
+                size: 10,
+                flags: Flags::default(),
+                keywords_json: keywords.into(),
+                has_attachments: false,
+                snippet: String::new(),
+            })
+            .expect("message")
+    };
+    with_keywords(
+        1,
+        "Server",
+        r#"["$Label2","$label5","$Junk"]"#,
+        1_793_491_200,
+    );
+    let kept_here = add(&f, f.inbox, 2, "Kept", "x@example.org", 1_793_491_100);
+    add(&f, f.inbox, 3, "Plain", "x@example.org", 1_793_491_000);
+    with_keywords(4, "Broken", "not json [", 1_793_490_900);
+    // Valid JSON but not a list: no keywords, as for the row's dots.
+    with_keywords(5, "Bare", r#""$label2""#, 1_793_490_800);
+    f.store
+        .set_local_colour(
+            f.inbox,
+            &[OpMessage {
+                message_id: kept_here,
+                uid: 2,
+            }],
+            ColourLabel::Work,
+            true,
+        )
+        .expect("kept");
+    assert_eq!(subjects(&f, "label:work"), ["Server", "Kept"]);
+    assert_eq!(subjects(&f, "label:work label:later"), ["Server"]);
+    assert!(subjects(&f, "label:important").is_empty());
+    // Not a colour: searched as a word, so nothing here.
+    assert!(subjects(&f, "label:pony").is_empty());
+}

@@ -506,3 +506,13 @@ fn priority_is_written_for_high_and_low_only() {
         crate::Priority::Low
     );
 }
+
+/// #1057: a message to a local part over 64 characters builds (compose and SMTP accept it too).
+#[test]
+fn a_long_local_part_builds() {
+    let mut d = draft();
+    let long = format!("{}@lists.example.org", "v".repeat(100));
+    d.to = vec![addr(None, &long)];
+    let raw = build_message(&d).expect("builds");
+    assert!(String::from_utf8_lossy(&raw).contains(&long));
+}

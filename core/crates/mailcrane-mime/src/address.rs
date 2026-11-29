@@ -16,8 +16,13 @@ pub const MAX_ENTRIES: usize = 500;
 
 /// Longest address (RFC 5321 §4.5.3.1.3 path minus the angle brackets).
 const MAX_ADDRESS: usize = 254;
-/// RFC 5321 §4.5.3.1.1.
-const MAX_LOCAL: usize = 64;
+/// The local part may be as long as the address allows (#1057). RFC 5321
+/// §4.5.3.1.1's 64 is the least a server must accept, and §4.5.3.1 asks
+/// implementations to avoid limits where they can: bulk mail uses longer
+/// VERP-style local parts, and SMTP's own check (`mailcrane-smtp`) only
+/// limits the whole address, so a lower limit here only turned real
+/// addresses red.
+const MAX_LOCAL: usize = MAX_ADDRESS;
 /// RFC 1035 §2.3.4.
 const MAX_LABEL: usize = 63;
 /// Longest display name kept, in chars.
@@ -288,7 +293,7 @@ fn is_atext(c: char) -> bool {
 /// Checks `local@domain`: a dot-atom local part (RFC 5322 §3.4.1) and a
 /// host name (RFC 1035 §2.3.1, RFC 5321 §4.1.2), within the RFC 5321 size
 /// limits. Used both for typed input and before building a message.
-pub(crate) fn check_addr_spec(address: &str) -> Result<(), AddressProblem> {
+pub fn check_addr_spec(address: &str) -> Result<(), AddressProblem> {
     if address.chars().any(|c| c.is_control()) {
         return Err(AddressProblem::ControlCharacter);
     }
@@ -465,10 +470,14 @@ mod tests {
 
     #[test]
     fn limits_are_enforced() {
-        let long_local = format!("{}@example.org", "a".repeat(65));
+        // #1057: a local part over 64 characters is accepted (bulk mail's VERP tokens); the
+        // whole address is still at most 254.
+        let long_local = format!("{}@example.org", "a".repeat(100));
+        assert!(parse_address_list(&long_local).is_ok());
+        let too_long_local = format!("{}@example.org", "a".repeat(250));
         assert_eq!(
-            parse_address_list(&long_local).map_err(|e| e[0].problem),
-            Err(AddressProblem::InvalidLocalPart)
+            parse_address_list(&too_long_local).map_err(|e| e[0].problem),
+            Err(AddressProblem::TooLong)
         );
         let long = format!("a@{}.org", "b.".repeat(130));
         assert_eq!(

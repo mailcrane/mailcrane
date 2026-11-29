@@ -1,0 +1,10 @@
+From: News <news@example.org>
+To: alice@example.org
+Subject: Weekly (ampersand)
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Message-ID: <unsubscribe-amp.eml@example.org>
+List-Unsubscribe: <mailto:unsub@example.org&subject=x>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello
