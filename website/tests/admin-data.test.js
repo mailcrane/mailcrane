@@ -363,11 +363,18 @@ test("reports: none, or not in this build", () => {
 
 test("exit criteria: each against its target, with met or missed", () => {
   const data = fixture();
-  data.exit = { hours: 24, lead_wait_p90: 2.5, lead_wait_count: 40, cleared_to_merged_p90: 51.1, cleared_to_merged_count: 60 };
+  data.exit = {
+    hours: 24, since: "2026-11-28T21:29:00Z", lead_wait_median: 0.5, lead_wait_p90: 2.5, lead_wait_count: 40,
+    lead_wait_worst: [{ number: 884, minutes: 12 }, { number: "x", minutes: 9 }, { number: 873, minutes: 4 }],
+    cleared_to_merged_p90: 51.1, cleared_to_merged_count: 60,
+  };
   data.ci.failure_rate = 0.04;
   const rows = rendered(data).roots["admin-exit"].children[0].children;
   const texts = rows.map((r) => r.textContent);
   assert.ok(texts[0].includes("Lead wait, p90: 3 min") && texts[0].includes("met") && texts[0].includes("< 5 min"), texts[0]);
+  assert.ok(texts[0].includes("40 PRs since 21:29 UTC 2026-11-28"), texts[0]);
+  assert.ok(texts[0].includes("Median 1 min.") && texts[0].includes("Slowest: #884 12 min, #873 4 min."), texts[0]);
+  assert.ok(texts[0].includes("for Android, QA passed"), texts[0]);
   assert.ok(texts[1].includes("51 min") && texts[1].includes("missed") && texts[1].includes("≤ 30 min"), texts[1]);
   assert.ok(texts[2].includes("4 %") && texts[2].includes("met") && texts[2].includes("can't tell avoidable"), texts[2]);
   assert.ok(texts[3].includes("no data") && texts[3].includes("#852"), texts[3]);

@@ -409,6 +409,20 @@ const AdminData = (() => {
     return li;
   }
 
+  // Ready means cleared, green and, for an Android PR, QA passed: the definition shared with the
+  // coach's reports. Median and the slowest PRs, so a p90 can be traced to its cause.
+  function leadWaitNote(exit, hours) {
+    const count = isCount(exit.lead_wait_count) ? exit.lead_wait_count : 0;
+    const since = typeof exit.since === "string" ? ` since ${exit.since.slice(11, 16)} UTC ${exit.since.slice(0, 10)}` : ` in ${hours} h`;
+    let note = `From ready (cleared, green and, for Android, QA passed) to queued: ${count} PRs${since}.`;
+    if (isNumber(exit.lead_wait_median)) note += ` Median ${duration(exit.lead_wait_median)}.`;
+    const worst = Array.isArray(exit.lead_wait_worst)
+      ? exit.lead_wait_worst.filter((w) => w && Number.isInteger(w.number) && w.number > 0 && isNumber(w.minutes))
+      : [];
+    if (worst.length) note += ` Slowest: ${worst.map((w) => `#${w.number} ${duration(w.minutes)}`).join(", ")}.`;
+    return note;
+  }
+
   function renderExit(doc, data) {
     const target = doc.getElementById("admin-exit");
     if (!target) return;
@@ -421,7 +435,7 @@ const AdminData = (() => {
       ul.append(
         criterion(doc, "Lead wait, p90:", duration(wait), `< ${LEAD_WAIT_TARGET} min`,
           wait === null ? null : wait < LEAD_WAIT_TARGET,
-          `From cleared and green to queued, ${isCount(exit.lead_wait_count) ? exit.lead_wait_count : 0} PRs in ${hours} h.`),
+          leadWaitNote(exit, hours)),
         criterion(doc, "Cleared to merged, p90:", duration(merge), `≤ ${CLEARED_TO_MERGED_TARGET} min`,
           merge === null ? null : merge <= CLEARED_TO_MERGED_TARGET,
           `Includes the merge queue's CI, ${isCount(exit.cleared_to_merged_count) ? exit.cleared_to_merged_count : 0} PRs in ${hours} h.`),
