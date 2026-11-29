@@ -122,6 +122,10 @@ try {
             @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-11-29T14:00:00Z'; completedAt = '2026-11-29T14:10:00Z' })) 2 'ci-ok on the head is failure'
     Test-Merge 'ci-ok failure, then a newer run still going' (New-Pr -CiRuns @($ciFail,
             @{ name = 'ci-ok'; status = 'IN_PROGRESS'; conclusion = ''; startedAt = '2026-11-29T14:20:00Z'; completedAt = '0001-01-01T00:00:00Z' })) 2 'ci-ok on the head is running, not success'
+    # Review on #969: a run still going is pending even when an older run finished after it started.
+    Test-Merge 'ci-ok running, and an older success finishing later' (New-Pr -CiRuns @(
+            @{ name = 'ci-ok'; status = 'IN_PROGRESS'; conclusion = ''; startedAt = '2026-11-29T14:10:00Z'; completedAt = '0001-01-01T00:00:00Z' },
+            @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:50:00Z'; completedAt = '2026-11-29T14:30:00Z' })) 2 'ci-ok on the head is running, not success'
     # #890: any other failed check refuses, even with ci-ok green (#850: zizmor red, ci-ok green).
     $zizmorRed = @{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'FAILURE'; startedAt = '2026-11-29T09:00:00Z'
         detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/2' }

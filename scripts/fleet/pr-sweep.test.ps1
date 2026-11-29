@@ -202,6 +202,10 @@ Check ((($ciRows | Where-Object { $_.PR -eq 981 }).CI) -eq 'running') "a newer r
 # The shared helper itself.
 $n = Select-NewestRun @(@{ conclusion = 'SUCCESS' }, @{ conclusion = 'FAILURE' })
 Check ("$($n.conclusion)" -eq 'FAILURE') 'with no times, a tie goes to the run that is not a success'
+$n = Select-NewestRun @(
+    @{ status = 'IN_PROGRESS'; conclusion = $null; startedAt = '2026-11-29T14:10:00Z'; completedAt = '0001-01-01T00:00:00Z' },
+    @{ status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:50:00Z'; completedAt = '2026-11-29T14:30:00Z' })
+Check ("$($n.status)" -eq 'IN_PROGRESS') 'a run still going wins over an older success that finished after it started'
 
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {

@@ -143,9 +143,9 @@ $ciName = if ($website) { 'build' } else { 'ci-ok' }
 $ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq $ciName })
 if ($ciOk.Count -eq 0) { Exit-Refused "$ciName on the head is missing, not success." }
 # Only the newest run decides (#968): #943's head had a cancelled run's failure from 14:07 and the
-# finished run's success from 14:23. A newer run still going is pending, never the older result.
+# finished run's success from 14:23. Any run still going is pending, never a finished run's result.
 $ci = Select-NewestRun $ciOk
-$ciState = if ("$($ci.status)" -and "$($ci.status)" -ne 'COMPLETED') { '' } else { "$($ci.conclusion)" }
+$ciState = if (Test-RunUnfinished $ci) { '' } else { "$($ci.conclusion)" }
 if ($ciState -ne 'SUCCESS') {
     if (-not $ciState) { $ciState = 'running' }
     $why = "$ciName on the head is $($ciState.ToLowerInvariant()), not success."
