@@ -51,7 +51,8 @@ if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so 
 
 # gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
-function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
+# -Once: no 5xx retry, for a comment, which a retry could post twice.
+function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 
 $query = @'
@@ -89,7 +90,7 @@ function Add-Comment([int] $Number, [string] $Body) {
     $file = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllText($file, $Body, (New-Object Text.UTF8Encoding $false))
-        Invoke-Gh @('pr', 'comment', "$Number", '--repo', $Repo, '--body-file', $file) | Out-Null
+        Invoke-Gh @('pr', 'comment', "$Number", '--repo', $Repo, '--body-file', $file) -Once | Out-Null
     } finally {
         Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue
     }

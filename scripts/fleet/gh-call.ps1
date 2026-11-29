@@ -25,6 +25,11 @@ Write-Host: it reaches the console or the job log, but never a function's return
 it doesn't become an error record when a Windows PowerShell caller redirects with 2>&1 (close-issue.test.ps1
 stopped on that).
 
+-Once: no retry after a 5xx, for a write that creates something (a comment): the request may have
+landed before the 5xx, and a retry would post it twice. A rate-limit refusal is still retried, since a
+refused request didn't land. A Retry-After over $GhRetryAfterMaxSeconds (300) isn't waited out: the job
+stops (exit 3) at once.
+
 Dot-source this file. Invoke-GhCall returns gh's stdout as text, or $null when gh failed, like the scripts'
 own Invoke-Gh, which call it (auto-queue.ps1, close-issue.ps1, merge.ps1, project-sync.ps1). A merge or a
 status write that mustn't run twice keeps its own single call. $GhClock and $GhSleep can be swapped by
@@ -38,6 +43,9 @@ $GhWriteGapMs = 1000
 $GhWritesPerMinute = 60
 $GhWritesPerRun = 300
 $GhWriteTimes = [System.Collections.Generic.List[datetime]]::new()
+# The longest Retry-After waited out; a longer one stops the job instead (a huge value would sleep for
+# hours, or overflow when turned into milliseconds).
+$GhRetryAfterMaxSeconds = 300
 $GhClock = { [datetime]::UtcNow }
 $GhSleep = { param([int] $Milliseconds) if ($Milliseconds -gt 0) { Start-Sleep -Milliseconds $Milliseconds } }
 
@@ -54,7 +62,8 @@ function Test-GhRateLimited([int] $Http, [string] $ErrText) {
 
 # How long to wait before the one retry: the Retry-After gh printed, else the default.
 function Get-GhRetryAfter([string] $ErrText) {
-    if ($ErrText -match '(?i)retry[- ]after:?\s*(\d+)') { return [int]$Matches[1] }
+    # [long]: an absurd value stays a number here, and the caller stops rather than waits.
+    if ($ErrText -match '(?i)retry[- ]after:?\s*(\d{1,12})') { return [long]$Matches[1] }
     if ($env:FLEET_GH_RATE_WAIT_SECONDS) { return [int]$env:FLEET_GH_RATE_WAIT_SECONDS }
     return 60
 }
@@ -79,7 +88,7 @@ function Wait-GhWrite {
     $script:GhWriteTimes.Add($now)
 }
 
-function Invoke-GhCall([string] $Gh, [string[]] $Arguments, [switch] $Write) {
+function Invoke-GhCall([string] $Gh, [string[]] $Arguments, [switch] $Write, [switch] $Once) {
     # Windows PowerShell turns a native program's stderr into errors; capture it in a file instead.
     $ErrorActionPreference = 'Continue'
     $wait = if ($env:FLEET_GH_RETRY_SECONDS) { [int]$env:FLEET_GH_RETRY_SECONDS } else { 10 }
@@ -104,11 +113,15 @@ function Invoke-GhCall([string] $Gh, [string[]] $Arguments, [switch] $Write) {
                 exit $GhRateLimitedExit
             }
             $after = Get-GhRetryAfter $errText
+            if ($after -gt $GhRetryAfterMaxSeconds) {
+                Write-Host "gh-call: rate-limited: gh $what was refused ($status) with Retry-After $after s, longer than $GhRetryAfterMaxSeconds s; stopping this job (rule 128)."
+                exit $GhRateLimitedExit
+            }
             Write-Host "gh-call: gh $what rate-limited ($status); waiting $after s, then one more try."
-            & $GhSleep ($after * 1000)
+            & $GhSleep ([int]$after * 1000)
             continue
         }
-        $again = $try -eq 1 -and $http -ge 500 -and $http -le 599
+        $again = $try -eq 1 -and $http -ge 500 -and $http -le 599 -and -not $Once
         Write-Host "gh-call: gh $what failed ($status)$(if ($again) { "; trying again in $wait s" })"
         if (-not $again) { return $null }
         Start-Sleep -Seconds $wait
