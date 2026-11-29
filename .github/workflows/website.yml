@@ -28,13 +28,16 @@ jobs:
         working-directory: website
     steps:
       - uses: actions/checkout@v7
-      # The privacy page is built from the policy on main, its only copy (#475).
-      - name: Check out the privacy policy from main
+      # The privacy page is built from the policy on main, its only copy (#475), and the feature
+      # screenshots from main's screenshot goldens (#710), so both follow the app.
+      - name: Check out the privacy policy and the screenshot goldens from main
         uses: actions/checkout@v7
         with:
           ref: main
           path: website/.policy
-          sparse-checkout: docs/privacy.md
+          sparse-checkout: |
+            docs/privacy.md
+            android/app/src/test/screenshots
           sparse-checkout-cone-mode: false
       - name: Install Zola
         run: |
@@ -69,6 +72,8 @@ jobs:
           fi
       - name: Build the privacy page from docs/privacy.md
         run: python3 scripts/build_privacy.py .policy/docs/privacy.md
+      - name: Copy the feature screenshots from main's goldens
+        run: python3 scripts/export_screens.py .policy/android/app/src/test/screenshots
       - name: Build site
         run: zola build
       - name: Check links offline
