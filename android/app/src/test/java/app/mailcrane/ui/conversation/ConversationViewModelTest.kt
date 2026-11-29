@@ -241,6 +241,20 @@ class ConversationViewModelTest {
             assertTrue(offered.any { it.id == 14L })
         }
 
+    /** #798 review: a failed first read is said, with Try again, instead of loading forever. */
+    @Test
+    fun aFailedFirstReadIsSaidAndTryAgainLoads() =
+        runTest {
+            val core = FakeThreadCore().apply { readFailure = SyncFailure.Failed(SyncErrorKind.STORAGE) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals("not empty: nothing was read", null, vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            core.readFailure = null
+            vm.retryLoad()
+            assertTrue("loaded", !vm.messages.value.isNullOrEmpty())
+            assertTrue(!vm.loadFailed.value)
+        }
+
     /** #781: a failed read keeps what is shown and says so; it never empties (and so closes) the conversation. */
     @Test
     fun aFailedReadNeverEmptiesTheConversation() =

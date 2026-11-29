@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -104,6 +106,14 @@ class ConversationViewModel
 
         /** Null while loading. */
         val messages: StateFlow<List<MessageSummary>?> = _messages.asStateFlow()
+
+        private val _loadFailed = MutableStateFlow(false)
+
+        /**
+         * The last read failed (#781). With nothing read yet, the screen says so with Try again rather than
+         * loading forever (#798 review); otherwise the messages read before stay.
+         */
+        val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
 
         // Before init: a failing first read sends a notice (#781).
         private val _notices = Channel<Int>(Channel.BUFFERED)
@@ -249,9 +259,20 @@ class ConversationViewModel
         private suspend fun load() {
             try {
                 _messages.value = core.listThreadMessages(threadId)
+                _loadFailed.value = false
             } catch (e: SyncFailure) {
-                _notices.send(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
+                // Said once per run of failures, not once per read while a sync keeps the database busy, so the
+                // notices never queue up ahead of an Undo (#798 review).
+                if (!_loadFailed.value) {
+                    _notices.send(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
+                }
+                _loadFailed.value = true
             }
+        }
+
+        /** Try again after a failed first read (#798 review). */
+        fun retryLoad() {
+            viewModelScope.launch { load() }
         }
     }
 
@@ -329,9 +350,12 @@ fun ConversationScreen(
         MoveDialog(folders = folders, onPick = viewModel::move, onDismiss = viewModel::cancelMove)
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
+    val loadFailed by viewModel.loadFailed.collectAsStateWithLifecycle()
     ConversationContent(
         title = title,
         messages = list,
+        loadFailed = loadFailed,
+        onRetry = viewModel::retryLoad,
         onBack = onBack,
         onOpenMessage = onOpenMessage,
         swipe = SwipeHandlers(right = swipes.first, left = swipes.second, onSwipe = viewModel::swipe),
@@ -349,6 +373,9 @@ fun ConversationContent(
     /** Swipes on the messages, as in the list (#552). */
     swipe: SwipeHandlers = SwipeHandlers(),
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
+    /** The first read failed (#798 review): said with Try again instead of loading forever. */
+    loadFailed: Boolean = false,
+    onRetry: () -> Unit = {},
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -370,7 +397,14 @@ fun ConversationContent(
     ) { padding ->
         if (messages == null) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                if (loadFailed) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(stringResource(R.string.conversation_load_failed))
+                        TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+                    }
+                } else {
+                    CircularProgressIndicator()
+                }
             }
             return@Scaffold
         }
