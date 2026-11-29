@@ -23,7 +23,8 @@ function New-Pr {
     param([int] $Number, [string] $Merge = 'CLEAN', [string] $Mergeable = 'MERGEABLE', [bool] $Draft = $false,
         [string[]] $Labels = @('fleet'), [string[]] $Files = @('core/src/lib.rs'), $Checks = $null,
         [object[]] $Timeline = @(), $Queue = $null, [object[]] $Comments = @(), [object[]] $Reviews = @(),
-        [string] $Updated = '2026-11-28T19:25:00Z', [string] $Pushed = '2026-11-28T19:00:00Z', [bool] $Cleared = $false)
+        [string] $Updated = '2026-11-28T19:25:00Z', [string] $Pushed = '2026-11-28T19:00:00Z', [bool] $Cleared = $false,
+        [string] $ClearedAt = '', [bool] $QaPassed = $false)
     if ($null -eq $Checks) {
         $Checks = @(@{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2' })
     }
@@ -34,6 +35,8 @@ function New-Pr {
         files = @{ nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
         mergeQueueEntry = $Queue
         clearedAtHead = $Cleared
+        clearedAt = $ClearedAt
+        qaPassedAtHead = $QaPassed
         # Present so the tests show they're ignored: text never clears anything (rule 96).
         reviews = @{ nodes = $Reviews }
         comments = @{ nodes = $Comments }
@@ -81,7 +84,7 @@ $prs = @(
     ) -Pushed '2026-11-28T18:00:00Z')
 )
 $data = @{ data = @{ repository = @{ pullRequests = @{ nodes = $prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
-$rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead }
+$rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 }
 function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }
 
 Check ((Row 619).Flags -match 'QUEUE-EJECTED \(merge_conflict at 17:29 UTC\)') "#619's ejection is flagged with its reason and time (got '$((Row 619).Flags)')"
@@ -130,6 +133,30 @@ $flags = ($issueRows | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
 Check ($flags -eq '703:ISSUE-OPEN-AFTER-MERGE,649:ISSUE-CLOSED-WITHOUT-FIX') "the issue flags are #703 open after a website merge and #649 closed without its fix (got '$flags')"
 Check (($issueRows | Where-Object { $_.Issue -eq 649 }).Detail -match '#686, meant to close it, isn''t merged') '#649 names the unmerged PR'
 Check (($issueRows | Where-Object { $_.Issue -eq 703 }).Detail -match '#714 merged into website') '#703 names the website merge'
+
+# Rule 118 (#946): a cleared, green android/ PR with no QA pass on its head for over 20 minutes stalls.
+$stallNow = [datetime]'2026-11-29T12:30:00Z'
+function Stall-Pr([int] $N, [string] $ClearedAt, [string] $GreenAt, [bool] $Qa = $false) {
+    New-Pr $N -Files @('android/app/src/main/x.kt') -Cleared $true -ClearedAt $ClearedAt -QaPassed $Qa -Checks @(
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2'; completedAt = $GreenAt })
+}
+$stallData = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
+                    (Stall-Pr 960 '2026-11-29T12:05:00Z' '2026-11-29T12:00:00Z'),        # 25 min since clearance: stalled
+                    (Stall-Pr 961 '2026-11-29T12:20:00Z' '2026-11-29T12:10:00Z'),        # 10 min: not yet
+                    (Stall-Pr 962 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' $true),  # QA passed: not stalled
+                    (Stall-Pr 963 '2026-11-29T12:00:00Z' '2026-11-29T12:25:00Z')         # green only 5 min ago: not yet
+                ) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$stallRows = Get-SweepRows $stallData $stallNow { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } } { param($pr) [bool]$pr.qaPassedAtHead }
+function StallRow([int] $N) { $stallRows | Where-Object { $_.PR -eq $N } }
+Check ((StallRow 960).Flags -match 'QA-STALL \(25 min\)') "25 min since clearance with no QA status is flagged (got '$((StallRow 960).Flags)')"
+Check ((StallRow 961).Flags -notmatch 'QA-STALL') '10 min is not flagged'
+Check ((StallRow 962).Flags -notmatch 'QA-STALL' -and (StallRow 962).Waiting -ne 'QA') "QA's status on the head stops it (and the PR isn't waiting on QA)"
+Check ((StallRow 963).Flags -notmatch 'QA-STALL') 'the later of clearance and green starts the count'
+# The label alone isn't QA's pass (#762): with qa-light but no status, it still waits on QA.
+$labelOnly = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
+                    (New-Pr 964 -Files @('android/app/src/main/x.kt') -Labels @('fleet', 'qa-light') -Cleared $true)) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$labelRows = Get-SweepRows $labelOnly $stallNow { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead }
+Check (($labelRows | Where-Object { $_.PR -eq 964 }).Waiting -eq 'QA') "a QA label without QA's status doesn't count as passed"
 
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {
