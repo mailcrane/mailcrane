@@ -2,6 +2,9 @@ package app.mailcrane.ui.messagelist
 
 import android.app.Application
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
@@ -13,6 +16,7 @@ import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -100,6 +104,44 @@ class DateHeadersUiTest {
         compose.onNodeWithText("Today").assertExists()
         compose.onNodeWithText("March 2020").assertExists()
         compose.onAllNodes(isHeading).assertCountEquals(2)
+    }
+
+    @Test
+    fun aHeaderBelowADeletedRowSlidesUpRatherThanJumping() {
+        // #1010: delete one of two Today rows; Yesterday's header moves up over several frames, as the rows do,
+        // and ends where the list puts it. Before, rows slid and headers snapped.
+        val twoToday = listOf(message(5, now.toEpochSecond() - 30)) + messages
+        var state by mutableStateOf(MessageListState(messages = twoToday, isLoading = false))
+        compose.setContent {
+            MailcraneTheme {
+                MessageListContent(
+                    state = state,
+                    title = "Inbox",
+                    snackbar = SnackbarHostState(),
+                    onRefresh = {},
+                    onLoadMore = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        val yesterday = {
+            compose
+                .onNodeWithText("Yesterday")
+                .fetchSemanticsNode()
+                .positionInRoot.y
+        }
+        val before = yesterday()
+        compose.mainClock.autoAdvance = false
+        state = state.copy(messages = messages)
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(64)
+        val during = yesterday()
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val after = yesterday()
+        assertTrue("it moved up", after < before)
+        assertTrue("part-way, not snapped: $before > $during > $after", during < before && during > after)
     }
 
     @Test

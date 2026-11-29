@@ -530,7 +530,8 @@ private fun Messages(
                 when (entry) {
                     is ListEntry.Header ->
                         stickyHeader(key = entry.key, contentType = "header") {
-                            DateHeader(entry.group, today, locale)
+                            // Slides with the rows when one above it leaves or comes back (#1010).
+                            DateHeader(entry.group, today, locale, Modifier.animateItem())
                         }
                     is ListEntry.Row ->
                         item(key = "t${entry.item.threadId}", contentType = "thread") {
@@ -556,7 +557,8 @@ private fun Messages(
                 when (entry) {
                     is ListEntry.Header ->
                         stickyHeader(key = entry.key, contentType = "header") {
-                            DateHeader(entry.group, today, locale)
+                            // Slides with the rows when one above it leaves or comes back (#1010).
+                            DateHeader(entry.group, today, locale, Modifier.animateItem())
                         }
                     is ListEntry.Row -> {
                         val message = entry.item
