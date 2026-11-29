@@ -151,20 +151,33 @@ impl Session {
         username: &str,
         auth: &ImapAuth,
     ) -> Result<Session, ImapError> {
+        Self::connect_reporting_alert(config, username, auth)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Session::connect_auth`], keeping the server's `[ALERT]` text when
+    /// the login is refused (#885), for setup to show. The outcome still
+    /// comes from the response code alone; the alert is display only.
+    pub async fn connect_reporting_alert(
+        config: &ImapConfig,
+        username: &str,
+        auth: &ImapAuth,
+    ) -> Result<Session, crate::LoginFailure> {
         if config.host.is_empty() || config.host.chars().any(|c| c.is_control() || c == ' ') {
-            return Err(ImapError::InvalidInput);
+            return Err(ImapError::InvalidInput.into());
         }
         let secret = match auth {
             ImapAuth::Password(s) | ImapAuth::XOAuth2(s) => s,
         };
         if !valid_credential(username) || !valid_credential(secret.expose()) {
-            return Err(ImapError::InvalidInput);
+            return Err(ImapError::InvalidInput.into());
         }
         // XOAUTH2 separates its fields with ^A: neither may contain one.
         if matches!(auth, ImapAuth::XOAuth2(_))
             && (username.contains('\u{1}') || secret.expose().contains('\u{1}'))
         {
-            return Err(ImapError::InvalidInput);
+            return Err(ImapError::InvalidInput.into());
         }
         let host = config.host.as_str();
         let timeout = config.command_timeout;
@@ -293,14 +306,14 @@ impl Session {
     /// RFC 4616), otherwise `LOGIN` (§6.2.3) unless `LOGINDISABLED` is
     /// advertised. With a token: `AUTHENTICATE XOAUTH2`, which the server
     /// must offer.
-    async fn login(&mut self, username: &str, auth: &ImapAuth) -> Result<(), ImapError> {
+    async fn login(&mut self, username: &str, auth: &ImapAuth) -> Result<(), crate::LoginFailure> {
         let password = match auth {
             ImapAuth::Password(password) => password,
             ImapAuth::XOAuth2(token) => {
                 // No usable mechanism: not a rejection of the credentials
                 // (#802 review), so it isn't "sign in again".
                 if !has_cap(&self.caps, "AUTH=XOAUTH2") {
-                    return Err(ImapError::AuthRejected);
+                    return Err(ImapError::AuthRejected.into());
                 }
                 let done = self.authenticate_xoauth2(username, token).await?;
                 return self.after_login(done).await;
@@ -309,7 +322,7 @@ impl Session {
         let done = if has_cap(&self.caps, "AUTH=PLAIN") {
             self.authenticate_plain(username, password).await?
         } else if has_cap(&self.caps, "LOGINDISABLED") {
-            return Err(ImapError::LoginDisabled);
+            return Err(ImapError::LoginDisabled.into());
         } else {
             self.run(
                 "LOGIN",
@@ -324,9 +337,12 @@ impl Session {
     }
 
     /// The end of a login: the server's answer, then its capabilities.
-    async fn after_login(&mut self, done: Done) -> Result<(), ImapError> {
+    async fn after_login(&mut self, done: Done) -> Result<(), crate::LoginFailure> {
         if done.status != StatusKind::Ok {
-            return Err(login_refusal(&done));
+            return Err(crate::LoginFailure {
+                error: login_refusal(&done),
+                alert: alert_in(&done),
+            });
         }
         // Capabilities may change after login (RFC 9051 §6.2.2).
         self.caps = match caps_from_code(&done.text).or_else(|| capabilities_in(&done)) {
@@ -949,6 +965,21 @@ mod label_tests {
             assert_eq!(format!("{error:?}"), name);
         }
     }
+}
+
+/// The last `[ALERT]` text (RFC 9051 §7.1) of a login exchange, untagged
+/// lines first, then the tagged answer (#885). Display only: the outcome
+/// comes from [`login_refusal`]'s code.
+fn alert_in(done: &Done) -> Option<crate::ServerAlert> {
+    let is_alert = |text: &RespText| matches!(&text.code, Some(crate::parser::Code::Other { name, .. }) if name.eq_ignore_ascii_case("ALERT"));
+    let untagged = done.untagged.iter().filter_map(|u| match u {
+        Untagged::Condition { text, .. } if is_alert(text) => Some(text),
+        _ => None,
+    });
+    untagged
+        .chain(Some(&done.text).filter(|t| is_alert(t)))
+        .last()
+        .map(|text| crate::ServerAlert::new(text.text.clone()))
 }
 
 /// Why a login was refused, from its RFC 5530 response code (#766): only an

@@ -15,6 +15,7 @@ import app.mailcrane.core.ManualAccountConfig
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SetupRefusedException
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -54,10 +55,14 @@ enum class SetupFailure {
     UNEXPECTED,
 }
 
-/** A failed check: what went wrong, and on which server (if one). */
+/**
+ * A failed check: what went wrong, and on which server (if one). [serverMessage] is the server's own words
+ * (its `[ALERT]`, cleaned by the core, #885), shown beside the failure, never deciding it.
+ */
 data class SetupError(
     val failure: SetupFailure,
     val server: MailServer? = null,
+    val serverMessage: String? = null,
 )
 
 /**
@@ -183,7 +188,10 @@ class ManualSetupViewModel
             val problems =
                 buildMap {
                     if (!email.contains('@')) put(Field.EMAIL, FieldProblem.MALFORMED_EMAIL)
-                    if (current.password.isEmpty()) put(Field.PASSWORD, FieldProblem.EMPTY)
+                    // Where Google sign-in exists, a Workspace domain may need no password at all, so
+                    // none is asked for until the password path (#939 review): nobody types their
+                    // Google password just to get to the Google button.
+                    if (current.password.isEmpty() && !current.googleSignIn) put(Field.PASSWORD, FieldProblem.EMPTY)
                 }
             if (problems.isNotEmpty()) {
                 _state.update { it.copy(fieldErrors = problems) }
@@ -328,6 +336,11 @@ class ManualSetupViewModel
         fun submit() {
             val current = _state.value
             if (current.checking) return
+            // The confirm step's password path, reached without one (#939 review): ask here.
+            if (current.step == SetupStep.CONFIRM && current.password.isEmpty()) {
+                _state.update { it.copy(fieldErrors = mapOf(Field.PASSWORD to FieldProblem.EMPTY)) }
+                return
+            }
             _state.update { it.copy(checking = true, error = null, fieldErrors = emptyMap()) }
             viewModelScope.launch {
                 val result =
@@ -367,6 +380,11 @@ class ManualSetupViewModel
 
         private fun ManualSetupUiState.withFailure(e: Throwable): ManualSetupUiState =
             when (e) {
+                // The server's words don't change what failed: unwrapped, then carried along (#885).
+                is SetupRefusedException ->
+                    withFailure(e.error).let { s ->
+                        s.copy(error = s.error?.copy(serverMessage = e.serverMessage))
+                    }
                 is AddAccountException.Invalid ->
                     copy(
                         checking = false,
@@ -413,6 +431,7 @@ internal fun ManualSetupUiState.toJmapSetup() =
 
 internal fun Throwable.toSetupError(): SetupError =
     when (this) {
+        is SetupRefusedException -> error.toSetupError().copy(serverMessage = serverMessage)
         is AddAccountException.CannotConnect -> SetupError(SetupFailure.CANNOT_CONNECT, server)
         is AddAccountException.TlsFailure -> SetupError(SetupFailure.TLS_FAILURE, server)
         is AddAccountException.StartTlsNotOffered -> SetupError(SetupFailure.STARTTLS_NOT_OFFERED, server)

@@ -312,6 +312,97 @@ mod account {
             assert_nothing_saved(&store, &secrets);
         }
 
+        /// Records every field and message of every tracing event, to prove
+        /// a server's alert never reaches a log line (#885). Hand-written:
+        /// no new dependency.
+        #[derive(Default, Clone)]
+        struct LogCapture(std::sync::Arc<std::sync::Mutex<String>>);
+
+        struct Fields<'a>(&'a mut String);
+
+        impl tracing::field::Visit for Fields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={:?} ", field.name(), value));
+            }
+        }
+
+        impl tracing::Subscriber for LogCapture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                if let Ok(mut log) = self.0.lock() {
+                    span.record(&mut Fields(&mut log));
+                }
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+                if let Ok(mut log) = self.0.lock() {
+                    values.record(&mut Fields(&mut log));
+                }
+            }
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if let Ok(mut log) = self.0.lock() {
+                    event.record(&mut Fields(&mut log));
+                    log.push('\n');
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        /// The capture, installed as this test binary's global subscriber on first use.
+        fn global_capture() -> LogCapture {
+            static CAPTURE: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+            CAPTURE
+                .get_or_init(|| {
+                    let capture = LogCapture::default();
+                    tracing::subscriber::set_global_default(capture.clone())
+                        .expect("no other global subscriber in this test binary");
+                    capture
+                })
+                .clone()
+        }
+
+        const ALERT: &str = "Application-specific password required";
+
+        #[tokio::test]
+        async fn an_imap_alert_comes_beside_the_refusal_and_never_reaches_a_log() {
+            // #885: Gmail's `NO [ALERT] …` has no RFC 5530 code, so the outcome stays the
+            // generic credentials failure; the server's words come beside it, cleaned.
+            // The binary's global subscriber, installed once: a per-thread one misses
+            // events when tests run on parallel threads (seen on Windows CI).
+            let capture = global_capture();
+            let servers = servers(&[Fault::RejectLoginWithAlert(ALERT.into())], &[]).await;
+            let config = config_for(&servers, Security::Tls, Security::StartTls);
+            let refusal = check_account_reporting(&config, &pw(PASSWORD), &options_for(&servers))
+                .await
+                .expect_err("refused");
+            assert_eq!(
+                refusal.error,
+                AddAccountError::AuthFailed {
+                    server: Protocol::Imap
+                }
+            );
+            assert_eq!(refusal.server_message.as_deref(), Some(ALERT));
+            // Debug never shows it either.
+            assert!(!format!("{refusal:?}").contains("Application-specific"));
+            let log = capture.0.lock().expect("log").clone();
+            assert!(!log.is_empty(), "the capture saw the setup's events");
+            assert!(!log.contains("Application-specific"), "{log}");
+        }
+
+        #[tokio::test]
+        async fn a_refusal_without_an_alert_has_no_server_message() {
+            let servers = servers(&[Fault::RejectLogin], &[]).await;
+            let config = config_for(&servers, Security::Tls, Security::StartTls);
+            let refusal = check_account_reporting(&config, &pw(PASSWORD), &options_for(&servers))
+                .await
+                .expect_err("refused");
+            assert_eq!(refusal.server_message, None);
+        }
+
         #[tokio::test]
         async fn smtp_asking_for_an_app_password_says_so_and_nothing_saved() {
             // #814: SMTP 534 (RFC 4954 §6) names app passwords at setup, not "wrong password".

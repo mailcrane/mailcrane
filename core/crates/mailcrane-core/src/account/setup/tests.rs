@@ -222,3 +222,27 @@ fn errors_never_show_what_the_user_typed() {
     assert!(!printed.contains(PASSWORD));
     assert!(!printed.contains(USER));
 }
+
+#[test]
+fn a_server_message_is_cleaned_before_it_can_be_shown() {
+    // #885: bidi controls (a reversed URL), C0/C1 controls and DEL go; whitespace
+    // runs collapse; the rest is kept as plain text.
+    assert_eq!(
+        server_message("  Sign in at \u{202E}lpmaxe.live\u{202C}\r\n\tnow\u{7f}\u{85}  ")
+            .as_deref(),
+        Some("Sign in at lpmaxe.live now")
+    );
+    assert_eq!(server_message(" \u{200E}\u{0}\t "), None);
+    // Invisible format characters go too (#939 review).
+    assert_eq!(
+        server_message("exa\u{200B}mple.org\u{FEFF}/re\u{AD}set\u{2060}").as_deref(),
+        Some("example.org/reset")
+    );
+    let long = "a".repeat(500);
+    let cut = server_message(&long).expect("kept");
+    assert_eq!(cut.chars().count(), SERVER_MESSAGE_MAX_CHARS);
+    assert!(cut.ends_with('…'));
+    // A multi-byte character at the cut stays whole.
+    let wide = server_message(&"é".repeat(300)).expect("kept");
+    assert_eq!(wide.chars().count(), SERVER_MESSAGE_MAX_CHARS);
+}

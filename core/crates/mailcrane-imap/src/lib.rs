@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alert;
 mod append;
 mod b64;
 mod command;
@@ -41,6 +42,7 @@ mod session;
 mod store_cmds;
 mod tls;
 
+pub use alert::{LoginFailure, ServerAlert};
 pub use append::{AppendFlags, SearchKey};
 pub use condstore::{FetchedFlags, FlagUpdate, QresyncParams, QresyncSelect};
 pub use error::ImapError;

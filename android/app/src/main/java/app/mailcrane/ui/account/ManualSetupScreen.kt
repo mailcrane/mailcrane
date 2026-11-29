@@ -27,6 +27,7 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -164,7 +166,7 @@ fun ManualSetupContent(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ManualFormContent(
+internal fun ManualFormContent(
     state: ManualSetupUiState,
     actions: ManualSetupActions,
 ) {
@@ -270,6 +272,15 @@ private fun ManualFormContent(
                 } else {
                     Text(stringResource(R.string.setup_submit))
                 }
+            }
+            // Discovery found nothing, or timed out, for a domain Google may host (#939 review): Sign in with
+            // Google stays one tap away, as step one used to offer it, where this build has it (#405).
+            if (state.googleSignIn && !state.jmap) {
+                OutlinedButton(
+                    onClick = actions.onSignInWithGoogle,
+                    enabled = enabled,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.setup_google_sign_in)) }
             }
             Spacer(Modifier.height(16.dp))
         }
@@ -502,11 +513,17 @@ internal fun ErrorCard(error: SetupError) {
                 .padding(top = 8.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
-        Text(
-            text = stringResource(error.message()),
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(16.dp),
-        )
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(text = stringResource(error.message()), style = MaterialTheme.typography.bodyMedium)
+            // The server's own words (#885): labelled as its, plain text, never a link.
+            error.serverMessage?.let { message ->
+                Text(
+                    text = stringResource(R.string.setup_server_message, message),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("setup-server-message"),
+                )
+            }
+        }
     }
 }
 

@@ -13,6 +13,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
+import app.mailcrane.core.ConnectionSecurity
+import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MessageAddress
@@ -24,6 +26,8 @@ import app.mailcrane.core.RuleConditionInfo
 import app.mailcrane.core.RuleInfo
 import app.mailcrane.core.RuleInput
 import app.mailcrane.core.SaveSentSetting
+import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SettingsSource
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.AccountColorContent
 import app.mailcrane.settings.AccountColorState
@@ -37,6 +41,10 @@ import app.mailcrane.settings.SignatureState
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.SettingsGroupScreen
+import app.mailcrane.ui.account.ConfirmStepContent
+import app.mailcrane.ui.account.ManualSetupActions
+import app.mailcrane.ui.account.ManualSetupUiState
+import app.mailcrane.ui.account.SetupStep
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
@@ -136,6 +144,29 @@ class ScreenshotTest {
 
     @Test
     fun settings() = capture("settings") { SettingsContent(onBack = {}) }
+
+    @Test
+    fun setupGoogleWorkspace() =
+        capture("setup_google_workspace") {
+            ConfirmStepContent(
+                ManualSetupUiState(
+                    email = "ana@example.org",
+                    step = SetupStep.CONFIRM,
+                    googleSignIn = true,
+                    found =
+                        DiscoveredSettings(
+                            source = SettingsSource.ISPDB,
+                            sourceDomain = "google.com",
+                            providerName = null,
+                            imap = ServerConfig("imap.gmail.com", 993u, ConnectionSecurity.TLS),
+                            smtp = ServerConfig("smtp.gmail.com", 465u, ConnectionSecurity.TLS),
+                            username = "ana@example.org",
+                            handledByGoogle = true,
+                        ),
+                ),
+                ManualSetupActions(),
+            )
+        }
 
     @Test
     fun settingsAppearance() =

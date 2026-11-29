@@ -7,6 +7,7 @@ import app.mailcrane.core.Field
 import app.mailcrane.core.FieldError
 import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
+import app.mailcrane.core.SetupRefusedException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -83,6 +84,9 @@ class ManualSetupViewModelTest {
                 ) to SetupError(SetupFailure.AUTH_FAILED, MailServer.SMTP),
                 AddAccountException.AppPasswordRequired(MailServer.SMTP) to
                     SetupError(SetupFailure.APP_PASSWORD_REQUIRED, MailServer.SMTP),
+                // #885: the server's words ride beside the failure; they don't change it.
+                SetupRefusedException(AddAccountException.AuthFailed(MailServer.IMAP), "Use an app password") to
+                    SetupError(SetupFailure.AUTH_FAILED, MailServer.IMAP, serverMessage = "Use an app password"),
                 AddAccountException.Timeout(MailServer.IMAP) to SetupError(SetupFailure.TIMEOUT, MailServer.IMAP),
                 AddAccountException.SaveFailed() to SetupError(SetupFailure.SAVE_FAILED),
                 AddAccountException.AlreadyAdded() to SetupError(SetupFailure.ALREADY_ADDED),

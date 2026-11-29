@@ -272,6 +272,69 @@ pub async fn add_account_manual(
     .unwrap_or(Err(AddAccountError::NotReady))
 }
 
+/// How a manual setup ended (#885): the new account's id, or why not, with
+/// the IMAP server's `[ALERT]` words beside the error (never inside it, so
+/// `AddAccountError` stays free of server text). `server_message` is
+/// sanitised by the core: show it as plain text, labelled as the server's,
+/// and decide nothing on it. `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AddAccountOutcome {
+    pub account_id: Option<i64>,
+    pub error: Option<AddAccountError>,
+    pub server_message: Option<String>,
+}
+
+impl std::fmt::Debug for AddAccountOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddAccountOutcome")
+            .field("account_id", &self.account_id)
+            .field("error", &self.error)
+            .field("server_message", &self.server_message.as_ref().map(|_| "…"))
+            .finish()
+    }
+}
+
+impl AddAccountOutcome {
+    fn from_result(result: Result<i64, (AddAccountError, Option<String>)>) -> Self {
+        match result {
+            Ok(id) => Self {
+                account_id: Some(id),
+                error: None,
+                server_message: None,
+            },
+            Err((error, server_message)) => Self {
+                account_id: None,
+                error: Some(error),
+                server_message,
+            },
+        }
+    }
+}
+
+/// [`add_account_manual`], keeping the IMAP server's `[ALERT]` words when the
+/// login is refused (#885), for the setup screen to show beside the error.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn add_account_manual_reporting(
+    db_path: String,
+    config: ManualAccountConfig,
+    password: String,
+) -> AddAccountOutcome {
+    let result = crate::worker::on_worker_thread(move || async move {
+        let secrets = secrets::secret_store().map_err(|_| (AddAccountError::NotReady, None))?;
+        add_with_reporting(
+            &db_path,
+            secrets.as_ref(),
+            config,
+            password,
+            &core::SetupOptions::default(),
+        )
+        .await
+    })
+    .await
+    .unwrap_or(Err((AddAccountError::NotReady, None)));
+    AddAccountOutcome::from_result(result)
+}
+
 /// What the user typed for a JMAP account (M3-04).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct JmapAccountSetup {
@@ -571,24 +634,42 @@ async fn add_with(
     password: String,
     options: &core::SetupOptions,
 ) -> Result<i64, AddAccountError> {
+    add_with_reporting(db_path, secrets, config, password, options)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+/// [`add_with`], with the server's sanitised `[ALERT]` words beside a refusal.
+async fn add_with_reporting(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    config: ManualAccountConfig,
+    password: String,
+    options: &core::SetupOptions,
+) -> Result<i64, (AddAccountError, Option<String>)> {
+    let plain = |e: AddAccountError| (e, None);
     let config: core::ManualAccountConfig = config.into();
     let password = Secret::from_string(password);
     // A duplicate is refused before any server is contacted (#346). The
     // store is dropped before the await: it isn't `Sync`.
     {
-        let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+        let store = Store::open(db_path).map_err(|_| plain(AddAccountError::SaveFailed))?;
         core::ensure_not_added(
             &store,
             core::IncomingServer::Imap(config.imap.host.trim()),
             config.username.trim(),
             config.email.trim(),
-        )?;
+        )
+        .map_err(|e| plain(e.into()))?;
     }
-    core::check_account(&config, &password, options).await?;
+    core::check_account_reporting(&config, &password, options)
+        .await
+        .map_err(|refusal| (refusal.error.into(), refusal.server_message))?;
     // Opened only after the checks, so the future holds no `Store` (which is
     // not `Sync`) across an await.
-    let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
-    let id = core::save_account(&store, secrets, &config, &password)?;
+    let store = Store::open(db_path).map_err(|_| plain(AddAccountError::SaveFailed))?;
+    let id =
+        core::save_account(&store, secrets, &config, &password).map_err(|e| plain(e.into()))?;
     Ok(id.0)
 }
 
@@ -1085,6 +1166,54 @@ mod tests {
             .expect("read")
             .expect("saved");
         assert_eq!(saved.expose(), b"s3cret-value");
+    }
+
+    #[tokio::test]
+    async fn a_refused_setup_reports_the_servers_alert_beside_the_error() {
+        // #885: the outcome carries the error and the sanitised [ALERT] words apart;
+        // Debug never prints the words.
+        use mailcrane_testkit::{FakeImap, FakeSmtp, Fault};
+        let imap = FakeImap::builder()
+            .user("alice@example.org", "s3cret-value")
+            .fault(Fault::RejectLoginWithAlert("Use an app password".into()))
+            .start()
+            .await
+            .expect("fake imap");
+        let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+        let secrets = mailcrane_testkit::MemorySecretStore::new();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("mailcrane.sqlite");
+        let db_path = db_path.to_str().expect("utf-8 path");
+        let mut config = config();
+        config.imap = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(imap.starttls_addr().port()),
+            security: ConnectionSecurity::StartTls,
+        };
+        config.smtp = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(smtp.addr().port()),
+            security: ConnectionSecurity::Tls,
+        };
+        let options = core::SetupOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        };
+        let outcome = AddAccountOutcome::from_result(
+            add_with_reporting(db_path, &secrets, config, "s3cret-value".into(), &options).await,
+        );
+        assert_eq!(outcome.account_id, None);
+        assert_eq!(
+            outcome.error,
+            Some(AddAccountError::AuthFailed {
+                server: MailServer::Imap
+            })
+        );
+        assert_eq!(
+            outcome.server_message.as_deref(),
+            Some("Use an app password")
+        );
+        assert!(!format!("{outcome:?}").contains("app password"));
     }
 
     #[tokio::test]

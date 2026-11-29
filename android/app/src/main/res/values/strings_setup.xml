@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Setup strings (rule 109): new ones go here, existing ones stay in strings.xml. -->
+<resources>
+    <!-- Google Workspace found after Continue (#906) -->
+    <string name="setup_google_workspace_note">Your email is handled by Google Workspace. Sign in with Google to add it.</string>
+    <string name="setup_use_app_password">Use an app password instead</string>
+    <!-- The server's own words beside a refused setup (#885) -->
+    <string name="setup_server_message">Message from the server: %1$s</string>
+</resources>

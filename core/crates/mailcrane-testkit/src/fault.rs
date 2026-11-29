@@ -81,6 +81,9 @@ pub enum Fault {
     /// IMAP only: refuse the login with this RFC 5530 response code, as
     /// `NO [<code>] ...` (`AUTHENTICATIONFAILED`, `UNAVAILABLE`, …).
     RejectLoginWith(String),
+    /// IMAP only: refuse the login as `NO [ALERT] <text>`, as Gmail does for
+    /// an app password (no RFC 5530 code, #885).
+    RejectLoginWithAlert(String),
     TempFailure,
     PermFailure,
     NoStartTls,

@@ -313,4 +313,17 @@ async fn a_hosted_domain_is_found_in_the_ispdb_through_mx() {
     assert_eq!(found[0].source_domain, "google.com");
     assert_eq!(found[0].imap.host, "imap.gmail.com");
     assert_eq!(found[0].username, ADDRESS);
+    // #906: so setup offers Sign in with Google.
+    assert!(found[0].handled_by_google());
+}
+
+#[tokio::test]
+async fn a_domain_hosted_elsewhere_isnt_handled_by_google() {
+    // #906: an MX at another provider gives its settings, and no Google offer.
+    let dns = FakeDns::default().mx("example.org", &[mx(1, "in1-smtp.messagingengine.com")]);
+    let found = discover_with(ADDRESS, &FakeHttp::default(), &dns)
+        .await
+        .expect("found");
+    assert_eq!(found[0].source_domain, "messagingengine.com");
+    assert!(!found[0].handled_by_google());
 }
