@@ -1047,7 +1047,8 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
 }
 # The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
 $diskLow = $false
-if (-not $NoDisk -and -not $env:GITHUB_ACTIONS -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table'))) {
+# -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
+if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
     $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
     $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
     $diskCode = $LASTEXITCODE
