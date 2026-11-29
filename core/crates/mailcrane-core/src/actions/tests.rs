@@ -1223,3 +1223,144 @@ async fn an_action_without_undo_is_sent_at_once() {
     act(&s, 1, Action::MarkRead, &events);
     assert_eq!(replay_now(&imap, &s, &events, NOW).await.done, 1);
 }
+
+/// #655: an Undo that lands while the action is being sent (the fake holds
+/// `UID MOVE` until the test has called `undo`) is too late. Before, the op
+/// still looked untried (`attempts = 0 AND step = 0`), so Undo put the
+/// message back here while the server moved it.
+#[tokio::test]
+async fn an_undo_while_the_move_is_being_sent_is_too_late() {
+    let hold = mailcrane_testkit::Hold::new();
+    let imap = fake(
+        &[],
+        &[Fault::HoldOnce {
+            text: "UID MOVE".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = s.message(1);
+    act(&s, 1, Action::Archive, &events);
+    let mut session = connect(&imap).await;
+    let replaying = replay(&s.store, &mut session, &events, s.account, NOW + 3600);
+    let undoing = async {
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
+        let undone = undo(&s.store, id, &events).expect("runs");
+        hold.release();
+        undone
+    };
+    let (report, undone) = tokio::join!(replaying, undoing);
+    session.logout().await;
+    assert!(!undone, "too late: the server is moving it");
+    assert_eq!(report.expect("replay").done, 1);
+    assert!(!s.visible_uids(s.inbox).contains(&1), "stays moved here");
+    assert!(!server_uids(&imap, "INBOX").await.contains(&1));
+    assert_eq!(server_uids(&imap, "Archive").await.len(), 1);
+}
+
+/// #655, bulk Undo: the same predicate, so the same answer.
+#[tokio::test]
+async fn a_bulk_undo_while_the_move_is_being_sent_is_too_late() {
+    let hold = mailcrane_testkit::Hold::new();
+    let imap = fake(
+        &[],
+        &[Fault::HoldOnce {
+            text: "UID MOVE".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let applied = apply_bulk_action(
+        &s.store,
+        &[s.message(1), s.message(2)],
+        Action::Archive,
+        NOW,
+        &events,
+    )
+    .expect("applies");
+    let mut session = connect(&imap).await;
+    let replaying = replay(&s.store, &mut session, &events, s.account, NOW + 3600);
+    let undoing = async {
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
+        let report = undo_bulk(&s.store, &applied.messages, &events).expect("runs");
+        hold.release();
+        report
+    };
+    let (report, undone) = tokio::join!(replaying, undoing);
+    session.logout().await;
+    report.expect("replay");
+    assert_eq!(
+        undone,
+        BulkUndo {
+            undone: 0,
+            too_late: 2
+        }
+    );
+    let left = s.visible_uids(s.inbox);
+    assert!(
+        !left.contains(&1) && !left.contains(&2),
+        "both stay moved here"
+    );
+    assert_eq!(server_uids(&imap, "Archive").await.len(), 2);
+}
+
+/// #655, the sibling in `queue_in_tx`: Flag queued while an Unflag is being
+/// sent no longer cancels the Unflag locally (the server still gets it); it
+/// is a new action, and after both are sent the store and the server agree.
+#[tokio::test]
+async fn an_opposite_action_while_one_is_being_sent_is_queued_not_cancelled() {
+    let hold = mailcrane_testkit::Hold::new();
+    let imap = fake(
+        &[],
+        &[Fault::HoldOnce {
+            text: "-FLAGS".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    imap.mailbox().add_flag("INBOX", 1, r"\Flagged").await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Unflag, &events);
+    let mut session = connect(&imap).await;
+    let replaying = replay(&s.store, &mut session, &events, s.account, NOW + 3600);
+    let flagging = async {
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
+        act(&s, 1, Action::Flag, &events);
+        hold.release();
+    };
+    let (report, ()) = tokio::join!(replaying, flagging);
+    report.expect("replay");
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("count"),
+        1,
+        "a new Flag action"
+    );
+    let report = replay(&s.store, &mut session, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay");
+    session.logout().await;
+    assert_eq!(report.done, 1);
+    assert_eq!(server_flags(&imap, "INBOX", 1).await, [r"\Flagged"]);
+    let local = s
+        .store
+        .get_message_header(s.message(1))
+        .expect("read")
+        .expect("exists")
+        .details
+        .flags;
+    assert!(local.flagged);
+}
