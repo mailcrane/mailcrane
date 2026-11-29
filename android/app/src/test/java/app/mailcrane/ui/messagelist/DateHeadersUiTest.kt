@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
 import app.mailcrane.core.MessageSummary
@@ -203,12 +204,24 @@ class DateHeadersUiTest {
         val threads = listOf(thread(30, yesterday))
         val many = (1L..4L).map { message(300 + it, now.toEpochSecond()) } + messages
         val (set, _) = showChanging(MessageListState(messages = many, isLoading = false))
-        val (before, frames, after) =
-            movement("Yesterday") {
-                set(MessageListState(messages = many, isLoading = false, grouped = true, threads = threads))
+        val before = headerY("Yesterday")
+        compose.mainClock.autoAdvance = false
+        set(MessageListState(messages = many, isLoading = false, grouped = true, threads = threads))
+        // Every "Yesterday" header in each frame: for a frame the leaving one and the arriving one may both be
+        // there, or neither (#1036 review).
+        val frames =
+            (1..60).flatMap {
+                compose.mainClock.advanceTimeByFrame()
+                compose
+                    .onAllNodesWithText("Yesterday")
+                    .fetchSemanticsNodes()
+                    .map { it.positionInRoot.y }
             }
-        // A slide would pass through the positions between the two places; a replaced header never does.
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val after = headerY("Yesterday")
         assertTrue("moved: $before, $after", kotlin.math.abs(before - after) > 0.5f)
+        // A slide would pass through the positions between the two places; a replaced header never does.
         assertTrue("not slid: $before, $frames, $after", !slid(before, frames, after) && !slid(after, frames, before))
     }
 
