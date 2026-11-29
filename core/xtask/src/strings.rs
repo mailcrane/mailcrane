@@ -3,7 +3,8 @@
 //! Translations arrive from Weblate. A translation that drops `%1$s`, adds
 //! `%2$d` or turns `%d` into `%s` compiles fine, then shows wrong text or
 //! throws when the app formats it. This check compares every
-//! `values-*/strings.xml` with the English `values/strings.xml`:
+//! `values-*/strings*.xml` with the English file of the same name in
+//! `values/` (`strings.xml`, or a per-area `strings_<area>.xml`, #909):
 //!
 //! - a `<string>` must use the same placeholders (argument number and
 //!   conversion) as the English one, in any order;
@@ -272,7 +273,7 @@ pub fn compare(base: &Resources, tr: &Resources) -> Vec<String> {
     for (name, got) in &tr.strings {
         match base.strings.get(name) {
             None => problems.push(format!(
-                "{name}: not in values/strings.xml (renamed or removed?)"
+                "{name}: not in the English file of this name (renamed, removed or moved?)"
             )),
             Some(want) if want != got => problems.push(format!(
                 "{name}: placeholders {} but English has {}",
@@ -285,7 +286,7 @@ pub fn compare(base: &Resources, tr: &Resources) -> Vec<String> {
     for (name, items) in &tr.plurals {
         let Some(want) = base.plurals.get(name) else {
             problems.push(format!(
-                "{name}: plurals not in values/strings.xml (renamed or removed?)"
+                "{name}: plurals not in the English file of this name (renamed, removed or moved?)"
             ));
             continue;
         };
@@ -312,43 +313,101 @@ pub fn compare(base: &Resources, tr: &Resources) -> Vec<String> {
     problems
 }
 
-/// Checks every `values-*/strings.xml` under `res` against `values/strings.xml`.
-/// Returns how many translations were checked.
+/// Whether `name` is a strings resource file: `strings.xml`, or a per-area
+/// `strings_<area>.xml` (#474 rule 109, #909).
+fn is_strings_file(name: &str) -> bool {
+    name == "strings.xml"
+        || (name.starts_with("strings_")
+            && name.ends_with(".xml")
+            && name.len() > "strings_.xml".len())
+}
+
+/// The strings files in `dir`, sorted by name.
+fn strings_files(dir: &Path) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map_err(|e| format!("can't list {}: {e}", dir.display()))?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| is_strings_file(n))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Checks every `values-*/strings*.xml` under `res` against the English file
+/// of the same name in `values/` (`values-de/strings_setup.xml` against
+/// `values/strings_setup.xml`, #909). A name defined in two English files is
+/// an error: Android would merge them silently, and a translation would be
+/// checked against only one. Returns how many translation files were checked.
 pub fn check_dir(res: &Path) -> Result<usize, String> {
     let read =
         |p: &Path| fs::read_to_string(p).map_err(|e| format!("can't read {}: {e}", p.display()));
-    let base_path = res.join("values/strings.xml");
-    let base = parse(&read(&base_path)?, &BTreeSet::new())
-        .map_err(|p| format!("values/strings.xml:\n  {}", p.join("\n  ")))?;
+    let english_dir = res.join("values");
+    let english_names = strings_files(&english_dir)?;
+    if !english_names.iter().any(|n| n == "strings.xml") {
+        return Err("can't read values/strings.xml: it doesn't exist".to_owned());
+    }
+    let mut problems = Vec::new();
+    let mut english: BTreeMap<String, Resources> = BTreeMap::new();
+    // Which English file defines each name, to catch one defined twice.
+    let mut defined: BTreeMap<String, String> = BTreeMap::new();
+    for name in &english_names {
+        let base = parse(&read(&english_dir.join(name))?, &BTreeSet::new())
+            .map_err(|p| format!("values/{name}:\n  {}", p.join("\n  ")))?;
+        let kinds = base
+            .strings
+            .keys()
+            .map(|k| (k, "string"))
+            .chain(base.plurals.keys().map(|k| (k, "plurals")));
+        for (key, kind) in kinds {
+            match defined.get(key) {
+                Some(first) => problems.push(format!(
+                    "values/{name}: {key} ({kind}) is already defined in values/{first}"
+                )),
+                None => {
+                    defined.insert(key.clone(), name.clone());
+                }
+            }
+        }
+        english.insert(name.clone(), base);
+    }
     let mut dirs: Vec<_> = fs::read_dir(res)
         .map_err(|e| format!("can't list {}: {e}", res.display()))?
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("values-"))
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("values-"))
         })
-        .filter(|p| p.join("strings.xml").is_file())
         .collect();
     dirs.sort();
-    let mut problems = Vec::new();
+    let mut checked = 0;
     for dir in &dirs {
-        let label = format!(
-            "{}/strings.xml",
-            dir.file_name().and_then(|n| n.to_str()).unwrap_or("?")
-        );
-        let found = match parse(&read(&dir.join("strings.xml"))?, &base.skipped) {
-            Ok(tr) => compare(&base, &tr),
-            Err(p) => p,
-        };
-        problems.extend(found.into_iter().map(|p| format!("{label}: {p}")));
+        let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        for name in strings_files(dir)? {
+            let label = format!("{folder}/{name}");
+            let Some(base) = english.get(&name) else {
+                problems.push(format!(
+                    "{label}: no English values/{name} to check it against"
+                ));
+                continue;
+            };
+            checked += 1;
+            let found = match parse(&read(&dir.join(&name))?, &base.skipped) {
+                Ok(tr) => compare(base, &tr),
+                Err(p) => p,
+            };
+            problems.extend(found.into_iter().map(|p| format!("{label}: {p}")));
+        }
     }
     if problems.is_empty() {
-        Ok(dirs.len())
+        Ok(checked)
     } else {
         Err(format!(
-            "translated strings don't match the English placeholders:\n  {}",
+            "translated strings don't match the English ones:\n  {}",
             problems.join("\n  ")
         ))
     }
@@ -484,6 +543,86 @@ mod tests {
         let err = check_dir(&dir).unwrap_err();
         assert!(err.contains("values-de/strings.xml: hello"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_area_files_are_checked_against_their_english_file() {
+        let dir = std::env::temp_dir().join(format!("xtask-strings-area-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("values")).unwrap();
+        fs::create_dir_all(dir.join("values-de")).unwrap();
+        let write = |file: &str, text: &str| fs::write(dir.join(file), text).unwrap();
+        write("values/strings.xml", BASE);
+        write(
+            "values/strings_setup.xml",
+            r#"<resources><string name="setup_step">Step %1$d of %2$d</string></resources>"#,
+        );
+        write(
+            "values-de/strings.xml",
+            r#"<resources><string name="hello">Hallo %1$s</string></resources>"#,
+        );
+        write(
+            "values-de/strings_setup.xml",
+            r#"<resources><string name="setup_step">Schritt %1$d von %2$d</string></resources>"#,
+        );
+        assert_eq!(check_dir(&dir), Ok(2));
+        // A bad placeholder in the per-area translation is caught, and named.
+        write(
+            "values-de/strings_setup.xml",
+            r#"<resources><string name="setup_step">Schritt %1$s von %2$d</string></resources>"#,
+        );
+        let err = check_dir(&dir).unwrap_err();
+        assert!(
+            err.contains("values-de/strings_setup.xml: setup_step"),
+            "{err}"
+        );
+        // A name translated in the wrong file isn't in that file's English.
+        write(
+            "values-de/strings_setup.xml",
+            r#"<resources><string name="hello">Hallo %1$s</string></resources>"#,
+        );
+        let err = check_dir(&dir).unwrap_err();
+        assert!(
+            err.contains(
+                "values-de/strings_setup.xml: hello: not in the English file of this name"
+            ),
+            "{err}"
+        );
+        // A translation file with no English file of that name.
+        write(
+            "values-de/strings_setup.xml",
+            r#"<resources><string name="setup_step">Schritt %1$d von %2$d</string></resources>"#,
+        );
+        write("values-de/strings_extra.xml", "<resources/>");
+        let err = check_dir(&dir).unwrap_err();
+        assert!(
+            err.contains("values-de/strings_extra.xml: no English values/strings_extra.xml"),
+            "{err}"
+        );
+        fs::remove_file(dir.join("values-de/strings_extra.xml")).unwrap();
+        // One name in two English files.
+        write(
+            "values/strings_setup.xml",
+            r#"<resources><string name="setup_step">Step %1$d of %2$d</string><string name="hello">Hi %1$s</string></resources>"#,
+        );
+        let err = check_dir(&dir).unwrap_err();
+        assert!(
+            err.contains(
+                "values/strings_setup.xml: hello (string) is already defined in values/strings.xml"
+            ),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_strings_files_count() {
+        assert!(is_strings_file("strings.xml"));
+        assert!(is_strings_file("strings_setup.xml"));
+        assert!(!is_strings_file("strings_.xml"));
+        assert!(!is_strings_file("colors.xml"));
+        assert!(!is_strings_file("strings.xml.bak"));
+        assert!(!is_strings_file("mystrings.xml"));
     }
 
     #[test]
