@@ -51,10 +51,10 @@ param(
     # Say what would change without writing.
     [switch] $DryRun,
     # Rule 128 (#1019): writes at least 1 s apart (1.1 s keeps under 60 a minute), and at most
-    # -MaxWrites a run: the workflow runs every 30 minutes, so 150 keeps it under 300 an hour. A big move
+    # -MaxWrites a run: the workflow runs every 15 minutes (#1031), so 75 keeps it under 300 an hour. A big move
     # (the first run after #1015) spreads over runs by itself: each run carries on from the boards' state.
     [int] $WritePauseMs = 1100,
-    [int] $MaxWrites = 150,
+    [int] $MaxWrites = 75,
     # With -DryRun and no fleet board yet: plan as if an empty one existed, to see the first move
     # before board-setup.ps1 creates it.
     [switch] $PlanFleet,
