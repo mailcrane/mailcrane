@@ -12,6 +12,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -45,6 +46,7 @@ class RowCountAndDateTest {
 
     private val message =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = 1,
             fromName = "Ana",
             fromAddr = "ana@example.org",

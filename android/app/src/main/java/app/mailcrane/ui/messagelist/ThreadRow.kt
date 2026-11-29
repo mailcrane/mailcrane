@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -15,6 +16,7 @@ internal fun threadAsSummary(
     newest: MessageSummary?,
 ): MessageSummary =
     MessageSummary(
+        priority = Priority.NORMAL,
         id = thread.newestMessageId,
         fromName = thread.participants.joinToString(", "),
         fromAddr = newest?.fromAddr.orEmpty(),

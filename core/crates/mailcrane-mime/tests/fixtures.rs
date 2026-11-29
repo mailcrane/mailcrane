@@ -318,3 +318,53 @@ fn html_blocks_are_lines_in_the_text() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn priority_headers() -> R {
+    use mailcrane_mime::Priority;
+    // #264: each header form, garbage as normal, and X-Priority first.
+    for (file, want) in [
+        ("priority-x-high.eml", Priority::High),
+        ("priority-importance-low.eml", Priority::Low),
+        ("priority-rfc2156-urgent.eml", Priority::High),
+        ("priority-garbage.eml", Priority::Normal),
+        ("priority-x-wins.eml", Priority::Low),
+        ("plain-ascii.eml", Priority::Normal),
+    ] {
+        assert_eq!(load(file)?.priority, want, "{file}");
+    }
+    Ok(())
+}
+
+#[test]
+fn priority_values() {
+    use mailcrane_mime::{priority_of, Priority};
+    let x = |v| priority_of(Some(v), None, None);
+    assert_eq!(x("1"), Priority::High);
+    assert_eq!(x("2 (High)"), Priority::High);
+    assert_eq!(x(" 3 (Normal)"), Priority::Normal);
+    assert_eq!(x("4 (Low)"), Priority::Low);
+    assert_eq!(x("5 (Lowest)"), Priority::Low);
+    for garbage in ["", "0", "6", "9", "high", "\u{0}1"] {
+        assert_eq!(x(garbage), Priority::Normal, "{garbage:?}");
+    }
+    let imp = |v| priority_of(None, Some(v), None);
+    assert_eq!(imp("HIGH"), Priority::High);
+    assert_eq!(imp("low"), Priority::Low);
+    assert_eq!(imp("normal"), Priority::Normal);
+    assert_eq!(
+        imp("urgent"),
+        Priority::Normal,
+        "Importance has no 'urgent'"
+    );
+    let prio = |v| priority_of(None, None, Some(v));
+    assert_eq!(prio("urgent"), Priority::High);
+    assert_eq!(prio("Non-Urgent"), Priority::Low);
+    assert_eq!(prio("normal"), Priority::Normal);
+    // An unparseable X-Priority falls through to Importance.
+    assert_eq!(
+        priority_of(Some("banana"), Some("high"), None),
+        Priority::High
+    );
+    assert_eq!(priority_of(None, None, None), Priority::Normal);
+}

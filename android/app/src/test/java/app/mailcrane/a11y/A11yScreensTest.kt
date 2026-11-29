@@ -19,6 +19,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.groups.GroupSections
@@ -67,6 +68,7 @@ class A11yScreensTest {
 
     private fun message(id: Long) =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = id,
             fromName = "Sender with a fairly long name $id",
             fromAddr = "sender$id@example.org",
@@ -80,6 +82,7 @@ class A11yScreensTest {
 
     private val detail =
         MessageDetail(
+            priority = Priority.NORMAL,
             id = 1,
             folderId = 7,
             from = MessageAddress("Ana Example", "ana@example.org"),

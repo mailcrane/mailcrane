@@ -16,6 +16,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.Priority
 import app.mailcrane.core.SenderCheck
 import app.mailcrane.core.SenderTrustChanges
 import app.mailcrane.core.SnoozeFailure
@@ -76,6 +77,7 @@ private fun detail(
     isSeen: Boolean = false,
     isFlagged: Boolean = false,
 ) = MessageDetail(
+    priority = Priority.NORMAL,
     id = ID,
     folderId = 7,
     from = MessageAddress("Ana", "ana@example.org"),

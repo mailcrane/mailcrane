@@ -197,6 +197,9 @@ pub struct ComposeDraft {
     /// (`rich_to_plain`) for drafts.
     #[uniffi(default = None)]
     pub rich: Option<RichDoc>,
+    /// The priority to send it with (#264). High and Low mark the message;
+    /// Normal adds nothing.
+    pub priority: crate::messages::Priority,
 }
 
 /// A run of text with the same formatting.
@@ -303,6 +306,7 @@ impl From<ComposeDraft> for core::ComposeDraft {
                 .collect(),
             forward_attachments_of: d.forward_attachments_of.map(mailcrane_store::MessageId),
             rich: d.rich.map(Into::into),
+            priority: d.priority.into(),
         }
     }
 }
@@ -329,6 +333,7 @@ impl From<core::ComposeDraft> for ComposeDraft {
                 .collect(),
             forward_attachments_of: d.forward_attachments_of.map(|m| m.0),
             rich: None,
+            priority: d.priority.into(),
         }
     }
 }
@@ -601,6 +606,7 @@ mod tests {
 
     fn draft(account_id: i64) -> ComposeDraft {
         ComposeDraft {
+            priority: Default::default(),
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
             cc: vec![],

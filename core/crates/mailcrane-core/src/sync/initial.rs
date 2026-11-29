@@ -478,6 +478,22 @@ impl<'a> FolderSyncer<'a> {
             if !list_ids.is_empty() {
                 self.store.set_list_ids(folder, &list_ids)?;
             }
+            // The sender's priority (#264), from the same header lines; only non-normal ones.
+            let priorities: Vec<(u32, mailcrane_store::Priority)> = fetched
+                .messages
+                .iter()
+                .filter_map(|d| {
+                    let uid = d.uid?;
+                    let parsed = mailcrane_mime::parse_message(d.header_fields.as_deref()?).ok()?;
+                    match crate::convert_priority(parsed.priority) {
+                        mailcrane_store::Priority::Normal => None,
+                        p => Some((uid, p)),
+                    }
+                })
+                .collect();
+            if !priorities.is_empty() {
+                self.store.set_priorities(folder, &priorities)?;
+            }
             total = total.saturating_add(rows.len());
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });

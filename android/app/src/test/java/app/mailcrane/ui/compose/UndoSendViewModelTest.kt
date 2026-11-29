@@ -6,6 +6,7 @@ import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
 import app.mailcrane.core.OutboxEntry
+import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendResult
@@ -113,7 +114,16 @@ class UndoSendViewModelTest {
 
     @Test
     fun undoReopensTheMessageAsADraftExactlyAsItWas() {
-        val waiting = ComposeDraft(1, listOf("bob@example.net"), emptyList(), listOf("c@example.com"), "Oops", "Body")
+        val waiting =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                listOf("c@example.com"),
+                "Oops",
+                "Body",
+                priority = Priority.NORMAL,
+            )
         val core = FakeUndoCore(waiting)
         var opened: Long? = null
         UndoSendViewModel(core).undo(77, onDraft = { opened = it }, onTooLate = {})

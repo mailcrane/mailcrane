@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -43,6 +44,7 @@ class SelectionUiTest {
 
     private fun message(id: Long) =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = id,
             fromName = "Sender $id",
             fromAddr = "sender$id@example.org",

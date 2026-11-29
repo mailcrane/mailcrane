@@ -42,6 +42,9 @@ pub struct JmapEmail {
     pub subject: String,
     pub has_attachment: bool,
     pub preview: String,
+    /// The `X-Priority`, `Importance` and `Priority` header values as text
+    /// (`header:…:asText`, RFC 8621 §4.1.2.3), for the sender's priority (#264).
+    pub priority_headers: [Option<String>; 3],
 }
 
 impl JmapEmail {
@@ -97,6 +100,10 @@ const LIST_PROPERTIES: &[&str] = &[
     "subject",
     "hasAttachment",
     "preview",
+    // The sender's priority (#264), parsed by the core from these.
+    "header:X-Priority:asText",
+    "header:Importance:asText",
+    "header:Priority:asText",
 ];
 
 fn clean(text: &str, max: usize) -> String {
@@ -227,6 +234,11 @@ pub fn parse_emails(args: &Value) -> Result<Vec<JmapEmail>, JmapError> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 preview: clean(text("preview").unwrap_or_default(), 256),
+                priority_headers: [
+                    text("header:X-Priority:asText").map(|v| clean(v, 64)),
+                    text("header:Importance:asText").map(|v| clean(v, 64)),
+                    text("header:Priority:asText").map(|v| clean(v, 64)),
+                ],
             })
         })
         .collect())

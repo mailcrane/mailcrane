@@ -5,6 +5,42 @@ use mail_parser::AddressList;
 
 /// Removes CR, LF and NUL, so a value can't smuggle in a new header line
 /// (AGENTS.md §4.6).
+/// The priority a message's headers give (#264). `X-Priority` counts first
+/// (the most widely written, as `1 (Highest)` or a bare digit), then
+/// `Importance`, then `Priority`; a value that doesn't parse is skipped, and
+/// none at all is normal.
+pub fn priority(
+    x_priority: Option<&str>,
+    importance: Option<&str>,
+    priority: Option<&str>,
+) -> crate::Priority {
+    use crate::Priority::{High, Low, Normal};
+    let x = x_priority.and_then(|v| {
+        // The leading digit: `1`, `1 (Highest)`, `2 (High)`.
+        match v.trim().chars().next()? {
+            '1' | '2' => Some(High),
+            '3' => Some(Normal),
+            '4' | '5' => Some(Low),
+            _ => None,
+        }
+    });
+    let word = |v: Option<&str>, high: &str, low: &str| {
+        let v = v?.trim();
+        if v.eq_ignore_ascii_case(high) {
+            Some(High)
+        } else if v.eq_ignore_ascii_case(low) {
+            Some(Low)
+        } else if v.eq_ignore_ascii_case("normal") {
+            Some(Normal)
+        } else {
+            None
+        }
+    };
+    x.or_else(|| word(importance, "high", "low"))
+        .or_else(|| word(priority, "urgent", "non-urgent"))
+        .unwrap_or(Normal)
+}
+
 pub fn clean(value: &str) -> String {
     value
         .chars()

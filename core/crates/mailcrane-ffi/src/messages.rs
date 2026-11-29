@@ -18,6 +18,46 @@ pub const MAX_PAGE: u32 = 500;
 /// Longer values are cut; a list row never shows more.
 const MAX_TEXT_CHARS: usize = 998;
 
+/// How urgent the sender marked a message, or how urgent to mark one being
+/// sent (#264): from `X-Priority`, `Importance` or `Priority`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl From<mailcrane_store::Priority> for Priority {
+    fn from(p: mailcrane_store::Priority) -> Self {
+        match p {
+            mailcrane_store::Priority::High => Self::High,
+            mailcrane_store::Priority::Normal => Self::Normal,
+            mailcrane_store::Priority::Low => Self::Low,
+        }
+    }
+}
+
+impl From<mailcrane_mime::Priority> for Priority {
+    fn from(p: mailcrane_mime::Priority) -> Self {
+        match p {
+            mailcrane_mime::Priority::High => Self::High,
+            mailcrane_mime::Priority::Normal => Self::Normal,
+            mailcrane_mime::Priority::Low => Self::Low,
+        }
+    }
+}
+
+impl From<Priority> for mailcrane_mime::Priority {
+    fn from(p: Priority) -> Self {
+        match p {
+            Priority::High => Self::High,
+            Priority::Normal => Self::Normal,
+            Priority::Low => Self::Low,
+        }
+    }
+}
+
 /// One row of a message list.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MessageSummary {
@@ -39,6 +79,8 @@ pub struct MessageSummary {
     pub is_flagged: bool,
     /// Whether the message has attachments.
     pub has_attachments: bool,
+    /// The sender's priority (#264); the list marks High.
+    pub priority: Priority,
     /// Its account, in the Unified Inbox (M4-01) and in a conversation
     /// (#571); 0 in single-folder lists.
     #[uniffi(default = 0)]
@@ -110,6 +152,7 @@ impl From<MessageHeader> for MessageSummary {
     fn from(m: MessageHeader) -> Self {
         let d = m.details;
         Self {
+            priority: m.priority.into(),
             id: m.id.0,
             from_name: display_line(d.from_name.as_deref().unwrap_or_default()),
             from_addr: display_line(d.from_addr.as_deref().unwrap_or_default()),
@@ -333,6 +376,8 @@ pub struct MessageDetail {
     pub is_seen: bool,
     /// Whether the message is flagged (`\Flagged`).
     pub is_flagged: bool,
+    /// The sender's priority (#264).
+    pub priority: Priority,
     /// The body.
     pub body: MessageBody,
     /// Attached files, not counting inline images shown in the body.
@@ -581,6 +626,7 @@ pub fn get_message(
         subject: display_line(&d.subject),
         is_seen: d.flags.seen,
         is_flagged: d.flags.flagged,
+        priority: header.priority.into(),
         body: MessageBody::NotDownloaded,
         attachments: Vec::new(),
         sender_check: None,

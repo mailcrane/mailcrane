@@ -11,6 +11,7 @@ fn addr(name: Option<&str>, email: &str) -> Address {
 
 fn draft() -> OutgoingMessage {
     OutgoingMessage {
+        priority: Default::default(),
         from: addr(Some("Ann Example"), "ann@example.org"),
         to: vec![addr(None, "bob@example.net")],
         cc: vec![],
@@ -473,4 +474,35 @@ fn an_outgoing_attachment_name_follows_the_received_name_rules() {
         let got = parsed.attachments.first().and_then(|a| a.filename.clone());
         assert_eq!(got.as_deref(), Some(want), "{name:?}");
     }
+}
+
+#[test]
+fn priority_is_written_for_high_and_low_only() {
+    // #264: X-Priority (de facto) and Importance (RFC 2156 §5.3).
+    let built = |priority| {
+        let mut d = draft();
+        d.priority = priority;
+        String::from_utf8(build_message(&d).unwrap()).unwrap()
+    };
+    let high = built(crate::Priority::High);
+    assert!(high.contains("\r\nX-Priority: 1 (Highest)\r\n"), "{high}");
+    assert!(high.contains("\r\nImportance: high\r\n"));
+    let low = built(crate::Priority::Low);
+    assert!(
+        low.contains("\r\nX-Priority: 5 (Lowest)\r\n") && low.contains("\r\nImportance: low\r\n")
+    );
+    let normal = built(crate::Priority::Normal);
+    assert!(
+        !normal.contains("X-Priority") && !normal.contains("Importance"),
+        "{normal}"
+    );
+    // And it reads back as it was written.
+    assert_eq!(
+        crate::parse_message(high.as_bytes()).unwrap().priority,
+        crate::Priority::High
+    );
+    assert_eq!(
+        crate::parse_message(low.as_bytes()).unwrap().priority,
+        crate::Priority::Low
+    );
 }

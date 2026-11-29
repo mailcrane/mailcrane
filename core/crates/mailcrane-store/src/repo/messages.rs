@@ -9,7 +9,7 @@ pub(super) const COLS: &str =
     "id, folder_id, uid, message_id_header, in_reply_to, references_json, \
     thread_id, subject, from_name, from_addr, to_json, cc_json, date, internal_date, size, \
     seen, flagged, answered, draft, deleted, keywords_json, has_attachments, snippet, body_state, \
-    local_keywords_json";
+    local_keywords_json, priority";
 
 /// `COLS` with an `m.` prefix, for queries that join `folders f`.
 pub(super) fn prefixed_cols() -> String {
@@ -89,6 +89,7 @@ pub(super) fn from_row(r: &Row<'_>) -> Result<MessageHeader, StoreError> {
         },
         body_state,
         local_keywords_json: r.get(24)?,
+        priority: crate::Priority::parse(&r.get::<_, String>(25)?),
     })
 }
 
@@ -122,6 +123,37 @@ impl Store {
             )
             .optional()?
             .map(MessageId))
+    }
+
+    /// Sets one message's priority (#264), as a JMAP email's header values give it.
+    pub fn set_priority(
+        &self,
+        message: MessageId,
+        priority: crate::Priority,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages SET priority = ?2 WHERE id = ?1",
+            params![message.0, priority.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Sets the priority of messages in `folder` by UID (#264), from the header lines fetched with
+    /// the list. Only non-normal ones need passing: a new row is normal.
+    pub fn set_priorities(
+        &self,
+        folder: FolderId,
+        priorities: &[(u32, crate::Priority)],
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        for (uid, priority) in priorities {
+            tx.execute(
+                "UPDATE messages SET priority = ?3 WHERE folder_id = ?1 AND uid = ?2",
+                params![folder.0, uid, priority.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The

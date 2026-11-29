@@ -349,6 +349,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        priority: Default::default(),
         account_id: s.account,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -422,6 +423,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        priority: Default::default(),
         account_id: s.account,
         to: vec!["Bob Example <bob@example.net>".into()],
         cc: vec![],
@@ -493,6 +495,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        priority: Default::default(),
         account_id: other,
         to: vec!["bob@example.net".into()],
         cc: vec![],
@@ -651,6 +654,7 @@ async fn sender(mailboxes: &[(&str, &str)], faults: &[mailcrane_testkit::Fault])
 impl Sender {
     fn draft(&self, subject: &str) -> mailcrane_core::compose::ComposeDraft {
         mailcrane_core::compose::ComposeDraft {
+            priority: Default::default(),
             account_id: self.account,
             to: vec!["bob@example.net".into()],
             cc: vec![],
@@ -1713,4 +1717,39 @@ async fn a_colour_flag_is_its_keyword_on_jmap() {
     assert_eq!(j.replay_actions(0).await.expect("replay").done, 1);
     let keywords = s.server.email_keywords("m2").expect("m2 on server");
     assert!(!keywords.iter().any(|k| k == "$label2"), "{keywords:?}");
+}
+
+#[tokio::test]
+async fn the_senders_priority_is_stored_at_header_sync() {
+    // #264: from header:…:asText, before any body is downloaded.
+    let s = setup().await;
+    let mut urgent = email("u1", "mb-inbox", "2026-11-26T08:00:00Z", false);
+    urgent.raw =
+        "From: ana@example.org\r\nSubject: Subject u1\r\nImportance: High\r\n\r\nBody\r\n".into();
+    s.server.deliver(urgent);
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let rows = s.store.list_messages(inbox, 10, 0).expect("list");
+    let by_subject = |subject: &str| {
+        rows.iter()
+            .find(|m| m.details.subject == subject)
+            .map(|m| (m.priority, m.body_state))
+            .expect("listed")
+    };
+    assert_eq!(
+        by_subject("Subject u1"),
+        (
+            mailcrane_store::Priority::High,
+            mailcrane_store::BodyState::None
+        )
+    );
+    assert_eq!(
+        by_subject("Subject m1").0,
+        mailcrane_store::Priority::Normal
+    );
 }

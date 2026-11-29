@@ -699,8 +699,10 @@ impl<'a> JmapSyncer<'a> {
                 self.store.set_jmap_state(self.account, EMAIL, &state)?;
             }
             for e in &emails {
-                self.store
-                    .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
+                let id =
+                    self.store
+                        .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
+                self.store.set_priority(id, jmap_priority(e))?;
                 stored = stored.saturating_add(1);
             }
             self.listener
@@ -925,6 +927,7 @@ impl<'a> JmapSyncer<'a> {
                 &e.id,
                 &e.blob_id,
             )?;
+            self.store.set_priority(upserted.id, jmap_priority(e))?;
             if upserted.held_back {
                 held.push(upserted.id);
             }
@@ -1005,6 +1008,16 @@ impl<'a> JmapSyncer<'a> {
 
 /// Whether a failed call is worth trying again later.
 /// Whether the server's state of an email shows `action` carried out.
+/// The sender's priority from a JMAP email's header values (#264).
+fn jmap_priority(e: &JmapEmail) -> mailcrane_store::Priority {
+    let [x, importance, priority] = &e.priority_headers;
+    crate::convert_priority(mailcrane_mime::priority_of(
+        x.as_deref(),
+        importance.as_deref(),
+        priority.as_deref(),
+    ))
+}
+
 fn applied(action: &mailcrane_jmap::EmailAction, email: Option<&JmapEmail>) -> bool {
     use mailcrane_jmap::EmailAction;
     match action {

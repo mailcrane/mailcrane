@@ -313,6 +313,40 @@ pub struct MessageHeader {
     /// Colour flags kept on this device only, as a JSON array of keywords:
     /// set where the server couldn't store them (#262). Sync never writes it.
     pub local_keywords_json: String,
+    /// The sender's priority (#264), set at header sync.
+    pub priority: Priority,
+}
+
+/// How urgent the sender marked a message (#264), as stored in `messages.priority`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Urgent.
+    High,
+    /// No priority given, or normal.
+    #[default]
+    Normal,
+    /// Not urgent.
+    Low,
+}
+
+impl Priority {
+    /// The name stored in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    /// From the stored name; anything else is normal.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "high" => Self::High,
+            "low" => Self::Low,
+            _ => Self::Normal,
+        }
+    }
 }
 
 /// The message a row must still hold for a delayed write keyed by its id to
