@@ -6,6 +6,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import app.mailcrane.core.UnsubscribeInfo
+import app.mailcrane.core.UnsubscribeMailto
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -14,7 +16,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/** #1057: the unsubscribe confirm names the address and the account, and Send and Edit first do their own thing. */
+/** #1057: the unsubscribe dialog, for an email it can send, names the address and the account, and offers Send and Edit first. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
 class UnsubscribeConfirmTest {
@@ -26,17 +28,28 @@ class UnsubscribeConfirmTest {
         val taps = mutableListOf<String>()
         compose.setContent {
             MailcraneTheme {
-                UnsubscribeConfirm(
-                    to = "unsub@lists.example.org",
-                    from = "me@example.com",
-                    onSend = { taps += "send" },
-                    onEdit = { taps += "edit" },
+                UnsubscribeDialog(
+                    info =
+                        UnsubscribeInfo(
+                            sender = "News",
+                            oneClick = false,
+                            mailto = UnsubscribeMailto("unsub@lists.example.org", null, null),
+                            webUrl = null,
+                        ),
+                    method = UnsubscribeMethod.EMAIL,
+                    onConfirm = { taps += "compose" },
                     onDismiss = { taps += "dismiss" },
+                    email =
+                        UnsubscribeEmail(
+                            from = "me@example.com",
+                            onSend = { taps += "send" },
+                            onEdit = { taps += "edit" },
+                        ),
                 )
             }
         }
         compose
-            .onNodeWithText("Send an unsubscribe email to unsub@lists.example.org from me@example.com?")
+            .onNodeWithText("Mailcrane will send an unsubscribe email to unsub@lists.example.org from me@example.com.")
             .assertIsDisplayed()
         compose.onNodeWithTag("unsubscribe-edit").performClick()
         compose.onNodeWithTag("unsubscribe-send").performClick()

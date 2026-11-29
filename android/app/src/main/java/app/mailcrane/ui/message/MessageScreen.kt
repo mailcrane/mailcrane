@@ -143,29 +143,29 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    // The unsubscribe email waiting for the user's Send or Edit first (#1057).
-    var confirmUnsubscribe by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
+    // An unsubscribe email the dialog can send straight away (#1057): only from an account this mailbox knows the
+    // message is in; otherwise the dialog's Unsubscribe opens compose as before, where the From can be chosen (in
+    // All inboxes it may be another account's message, #1089 self-review).
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
     val sent by rememberUpdatedState(onUnsubscribeSent)
     val composeTo by rememberUpdatedState(onComposeTo)
-    confirmUnsubscribe?.let { prefill ->
-        UnsubscribeConfirm(
-            to = prefill.to,
-            from = accountLabel.orEmpty(),
-            onSend = {
-                confirmUnsubscribe = null
-                viewModel.emailUnsubscribeSent()
-                // The result goes up to MailHome, which outlives this screen: a send that ends after the user
-                // left the message is still said (#1089 self-review).
-                unsubscriber.send(accountId, prefill) { result -> sent(result) }
-            },
-            onEdit = {
-                confirmUnsubscribe = null
-                composeTo(prefill)
-            },
-            onDismiss = { confirmUnsubscribe = null },
-        )
-    }
+    val ready = state as? MessageState.Ready
+    val mailto = ready?.unsubscribe?.mailto
+    val unsubscribeEmail =
+        if (mailto != null && accountLabel != null && folders.any { it.id == ready.message.folderId }) {
+            val prefill = ComposePrefill(mailto.address, mailto.subject ?: "unsubscribe", mailto.body ?: "")
+            UnsubscribeEmail(
+                from = accountLabel,
+                onSend = {
+                    viewModel.emailUnsubscribeSent()
+                    // The result goes up to MailHome, which outlives this screen (#1089 self-review).
+                    unsubscriber.send(accountId, prefill) { result -> sent(result) }
+                },
+                onEdit = { composeTo(prefill) },
+            )
+        } else {
+            null
+        }
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
@@ -202,17 +202,7 @@ fun MessageScreen(
                             },
                         ),
                     )
-                // Asked first: Send, or Edit first in compose as before (#1057). Sent straight away only from an
-                // account this mailbox knows the message is in; otherwise compose, where the From can be chosen (in
-                // All inboxes it may be another account's message, #1089 self-review).
-                is MessageEffect.ComposeUnsubscribe -> {
-                    val folder = (state as? MessageState.Ready)?.message?.folderId
-                    if (accountLabel != null && folders.any { it.id == folder }) {
-                        confirmUnsubscribe = effect.prefill
-                    } else {
-                        onComposeTo(effect.prefill)
-                    }
-                }
+                is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
                 is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
                 is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
                 is MessageEffect.Unsubscribed ->
@@ -335,6 +325,7 @@ fun MessageScreen(
                     },
             ),
         onUnsubscribe = viewModel::unsubscribe,
+        unsubscribeEmail = unsubscribeEmail,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
         inlinePart = viewModel::inlinePart,
@@ -356,6 +347,7 @@ fun MessageContent(
     actions: MessageActions = MessageActions(),
     onReply: (ReplyKind) -> Unit = {},
     onUnsubscribe: () -> Unit = {},
+    unsubscribeEmail: UnsubscribeEmail? = null,
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
@@ -419,6 +411,7 @@ fun MessageContent(
                         inlinePart,
                         onOpenLink,
                         onUnsubscribe,
+                        unsubscribeEmail,
                         onUnsnooze,
                         onOpenAttachment,
                         onSaveAttachment,
@@ -435,6 +428,7 @@ private fun Message(
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
     onUnsubscribe: () -> Unit,
+    unsubscribeEmail: UnsubscribeEmail?,
     onUnsnooze: () -> Unit,
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
@@ -443,7 +437,7 @@ private fun Message(
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Headers(message)
         DisplayNameBanner(message.senderCheck?.displayNameWarning)
-        state.unsubscribe?.let { UnsubscribeAction(it, state.unsubscribing, onUnsubscribe) }
+        state.unsubscribe?.let { UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail) }
         state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
         val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
         if (trackers.isNotEmpty()) TrackersIndicator(trackers)
@@ -853,40 +847,3 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
-
-/**
- * "Send an unsubscribe email to [to] from [from]?" (#1057): Send sends it now through the outbox (Undo send
- * applies); Edit first opens compose with it; the account is named, since the email confirms that address.
- */
-@Composable
-internal fun UnsubscribeConfirm(
-    to: String,
-    from: String,
-    onSend: () -> Unit,
-    onEdit: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.unsubscribe_confirm_title)) },
-        text = {
-            Text(
-                stringResource(R.string.unsubscribe_confirm_text, to, from),
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = onSend, modifier = Modifier.testTag("unsubscribe-send")) {
-                Text(stringResource(R.string.unsubscribe_confirm_send))
-            }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_confirm_cancel)) }
-                TextButton(onClick = onEdit, modifier = Modifier.testTag("unsubscribe-edit")) {
-                    Text(stringResource(R.string.unsubscribe_confirm_edit))
-                }
-            }
-        },
-    )
-}

@@ -21,6 +21,16 @@ import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.UnsubscribeInfo
 
+/**
+ * An unsubscribe email that can be sent straight away from account [from] (#1057): the dialog's Send calls
+ * [onSend]; Edit first calls [onEdit] (compose, as before).
+ */
+internal data class UnsubscribeEmail(
+    val from: String,
+    val onSend: () -> Unit,
+    val onEdit: () -> Unit,
+)
+
 /** The host of an unsubscribe page, for the confirmation ("example.net"). */
 internal fun unsubscribeHost(url: String?): String = url?.let { Uri.parse(it).host }.orEmpty()
 
@@ -33,6 +43,7 @@ internal fun UnsubscribeAction(
     info: UnsubscribeInfo,
     busy: Boolean,
     onConfirm: () -> Unit,
+    email: UnsubscribeEmail? = null,
 ) {
     val method = unsubscribeMethod(info) ?: return
     var asking by rememberSaveable { mutableStateOf(false) }
@@ -52,6 +63,19 @@ internal fun UnsubscribeAction(
                 onConfirm()
             },
             onDismiss = { asking = false },
+            email =
+                email?.let { e ->
+                    e.copy(
+                        onSend = {
+                            asking = false
+                            e.onSend()
+                        },
+                        onEdit = {
+                            asking = false
+                            e.onEdit()
+                        },
+                    )
+                },
         )
     }
 }
@@ -62,8 +86,33 @@ internal fun UnsubscribeDialog(
     method: UnsubscribeMethod,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    email: UnsubscribeEmail? = null,
 ) {
     val sender = info.sender.ifBlank { stringResource(R.string.message_unknown_sender) }
+    val to = info.mailto?.address
+    // An email it can send straight away (#1057): Send, or Edit first in compose; it names the account, since
+    // the email confirms that address is in use.
+    if (method == UnsubscribeMethod.EMAIL && email != null && to != null) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(stringResource(R.string.unsubscribe_confirm_title, sender)) },
+            text = { Text(stringResource(R.string.unsubscribe_send_text, to, email.from)) },
+            confirmButton = {
+                TextButton(onClick = email.onSend, modifier = Modifier.testTag("unsubscribe-send")) {
+                    Text(stringResource(R.string.unsubscribe_send))
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_cancel)) }
+                    TextButton(onClick = email.onEdit, modifier = Modifier.testTag("unsubscribe-edit")) {
+                        Text(stringResource(R.string.unsubscribe_edit_first))
+                    }
+                }
+            },
+        )
+        return
+    }
     val explanation =
         when (method) {
             UnsubscribeMethod.ONE_CLICK ->
