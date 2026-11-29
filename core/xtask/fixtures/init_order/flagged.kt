@@ -25,6 +25,16 @@ class Flagged(
     }
 
     private var afterCompanion = 0 // flagged
+    private val core = coreProvider.get() // flagged
+    @Named(Keys.of(")")) private val named = 1 // flagged
+
+    /*
+private val commentedOut = 1
+    */
+    private val help = """ // flagged
+not code
+"""
+    private val afterRawString by lazy { prefs.get() } // flagged
 
     private fun refresh() {
         val local = window + 1

@@ -21,6 +21,12 @@ class Clean(
     private fun refresh() {
         val local = window + 1
         var other = local
+        builder.apply {
+            init {
+                println("a DSL call named init, not a class's")
+            }
+            val alsoLocal = 2
+        }
     }
 
     companion object {
