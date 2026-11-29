@@ -1,6 +1,6 @@
-//! Flag changes held back for a queued action long enough that the sync
-//! cursor moved on, and the re-read they are owed (#708). See
-//! `migrations/0028_flags_owed.sql`.
+//! Flag changes held back for a queued action, and the re-read they are owed
+//! (#708). IMAP owes it as soon as a change is held back (#961); JMAP once its
+//! state moves on. See `migrations/0028_flags_owed.sql`.
 
 use super::{narrow, HAS_QUEUED_OP};
 use crate::{AccountId, FolderId, MessageId, Store, StoreError};

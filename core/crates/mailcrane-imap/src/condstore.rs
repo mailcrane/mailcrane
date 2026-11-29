@@ -8,7 +8,7 @@
 
 use crate::command::Arg;
 use crate::error::ImapError;
-use crate::fetch::{select_info, SelectInfo};
+use crate::fetch::{select_info, uid_set, SelectInfo};
 use crate::parser::Untagged;
 use crate::session::{expect_ok, has_cap, Session};
 
@@ -189,5 +189,29 @@ impl Session {
         Ok(collect_flags(done.untagged, |uid| {
             (low..=high).contains(&uid)
         }))
+    }
+
+    /// `UID FETCH <uid>,<uid>,... (UID FLAGS)` for exactly `uids`, in one
+    /// command (RFC 9051 §6.4.5; the set is a comma list, §9 `sequence-set`).
+    /// Only those UIDs are returned. The caller keeps each call to a few
+    /// thousand UIDs, so the command line stays short.
+    pub async fn uid_fetch_flags_of(&mut self, uids: &[u32]) -> Result<FetchedFlags, ImapError> {
+        if uids.is_empty() {
+            return Ok(FetchedFlags::default());
+        }
+        let set = uid_set(uids);
+        let done = self
+            .run_command(
+                "UID",
+                &[
+                    Arg::Raw("FETCH"),
+                    Arg::Str(set.as_bytes()),
+                    Arg::Raw("(UID FLAGS)"),
+                ],
+            )
+            .await?;
+        expect_ok(&done)?;
+        let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
+        Ok(collect_flags(done.untagged, |uid| wanted.contains(&uid)))
     }
 }

@@ -1235,6 +1235,50 @@ async fn a_refresh_pays_owed_flags() {
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
+/// #965 review: since every held change is owed (#961), many scattered UIDs
+/// can be owed at once. They're read as one UID set per command, not one
+/// command per run of consecutive UIDs.
+#[tokio::test]
+async fn scattered_owed_uids_are_read_in_one_command() {
+    let imap = fake(9, None, &[]).await;
+    let mailbox = imap.mailbox();
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    let ids: Vec<_> = [2, 5, 8]
+        .into_iter()
+        .map(|uid| message_id(&store, folder, uid))
+        .collect();
+    crate::actions::apply_action(
+        &store,
+        &ids,
+        crate::actions::Action::MarkRead,
+        ACTION_NOW,
+        &events,
+    )
+    .expect("applies");
+    for uid in [2, 5, 8] {
+        mailbox.add_flag(INBOX, uid, "\\Flagged").await;
+    }
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    for id in &ids {
+        assert!(crate::actions::undo(&store, *id, &events).expect("undo"));
+    }
+    let before = imap.received_commands().await.len();
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    // QRESYNC brings the changes with SELECT, so the only UID FETCH reads all
+    // three owed UIDs (2, 5 and 8, no two consecutive): three with one command
+    // per run.
+    let fetches = imap.received_commands().await[before..]
+        .iter()
+        .filter(|c| *c == "UID FETCH")
+        .count();
+    assert_eq!(fetches, 1);
+    assert!(store.flags_owed_ready(folder).expect("owed").is_empty());
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+}
+
 #[test]
 fn owed_uids_are_fetched_in_runs_of_consecutive_uids() {
     assert_eq!(
