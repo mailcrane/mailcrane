@@ -24,6 +24,15 @@ $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $all = $args -join ' '
 $log = Join-Path $env:FAKE_DIR 'calls.txt'
+# The fleet account, and review's clearance (rule 113): FAKE_CLEARED is the login that set
+# mailbot-review/cleared on the commit, or empty for none.
+if ($args[0] -eq 'api' -and $args[1] -eq 'user') { $env:FAKE_USER; exit 0 }
+if ($args[0] -eq 'api' -and "$($args[1])" -match '/commits/[0-9a-f]+/statuses') {
+    if ($env:FAKE_CLEARED) {
+        '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-29T10:00:00Z","creator":{"login":"' + $env:FAKE_CLEARED + '"}}]'
+    } else { '[]' }
+    exit 0
+}
 $count = Join-Path $env:FAKE_DIR 'views.txt'
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
@@ -39,8 +48,12 @@ Add-Content -LiteralPath $log -Value $all
 exit 0
 '@
 
-function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN') {
+function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
+        [string] $Cleared = 'fleet-bot') {
     $env:QA_PASS_GH = $fake
+    $env:FAKE_USER = 'fleet-bot'
+    $env:FAKE_CLEARED = $Cleared
+    Remove-Item Env:MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue
     $env:FAKE_DIR = $dir
     $env:FAKE_HEAD = $Head
     $env:FAKE_HEAD2 = $Head2
@@ -50,6 +63,18 @@ function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $H
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
 }
+
+# Rule 113 (#928): only a head review has cleared.
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Cleared ''
+Check ($r.Code -eq 2 -and $r.Out -match "review hasn't cleared aaaaaaa" -and $r.Calls -notmatch 'context=mailbot-qa/passed') 'an uncleared head is refused (exit 2), and no status is set'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Cleared 'outsider'
+Check ($r.Code -eq 2 -and $r.Calls -notmatch 'context=mailbot-qa/passed') "a clearance set by another account doesn't count (rule 96)"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light', '-Force') -Cleared ''
+Check ($r.Code -eq 0 -and $r.Out -match 'warning: #7 aaaaaaa isn''t cleared' -and $r.Calls -match 'context=mailbot-qa/passed') '-Force records the pass with a warning'
+Check ($r.Calls -match 'recorded with -Force before review cleared this head') '-Force says so in the verdict comment'
+$env:MERGE_FLEET_ACCOUNT = 'fleet-bot'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified')
+Check ($r.Code -eq 0) 'a cleared head passes (the fleet account from the environment too)'
 
 # 1. The tested head: status on its full SHA with the level, then the label, then the comment.
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified')
