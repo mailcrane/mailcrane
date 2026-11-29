@@ -44,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -133,7 +134,11 @@ fun MessageScreen(
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
-    LaunchedEffect(viewModel) { viewModel.onShown() }
+    // Leaving drops a link tap still waiting for the settings (#696 review).
+    DisposableEffect(viewModel) {
+        viewModel.onShown()
+        onDispose { viewModel.onHidden() }
+    }
     // "Mark as read: After 2 seconds" (M4-15): counts only while the message is on screen and the app is
     // in front, so leaving sooner keeps it unread.
     val markReadMode by viewModel.markReadMode.collectAsStateWithLifecycle()

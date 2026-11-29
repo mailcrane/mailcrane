@@ -841,4 +841,33 @@ class MessageViewModelTest {
             settings.open()
             assertEquals("cleaned:https://example.com/?utm_source=x", vm.linkPreview.value?.url)
         }
+
+    @Test
+    fun aLinkTappedThenLeftBeforeTheSettingsAreReadNeverOpensLater() =
+        runTest {
+            // #933 review: tap during the cold-start read, then leave; the decision must not land later.
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = false, confirmLinks = true))
+            val vm = messageViewModel(settings = settings)
+            vm.onLinkTapped("https://example.com/a")
+            vm.onHidden()
+            settings.open()
+            assertNull("no preview without a tap", vm.linkPreview.value)
+            vm.onLinkTapped("mailto:a@example.org")
+            // The only effect is this mailto: the dropped link sent nothing.
+            assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
+
+    @Test
+    fun onlyTheLatestOfSeveralWaitingTapsIsDecided() =
+        runTest {
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = false, confirmLinks = true))
+            val vm = messageViewModel(settings = settings)
+            vm.onLinkTapped("https://example.com/first")
+            vm.onLinkTapped("https://example.com/second")
+            settings.open()
+            assertEquals("https://example.com/second", vm.linkPreview.value?.url)
+            vm.dismissLinkPreview()
+            vm.onLinkTapped("mailto:a@example.org")
+            assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
 }
