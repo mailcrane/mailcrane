@@ -952,27 +952,30 @@ if ($Report) {
             @(($recentRaw | ConvertFrom-Json).data.repository.issue.comments.nodes | ForEach-Object {
                     [pscustomobject]@{ user = @{ login = "$($_.author.login)" }; created_at = $_.createdAt; body = $_.body } })
         } else { @() }
-        $previous0 = Get-PreviousReportData $comments $fleetLogin $at $(if ($Edition -eq 'daily') { 'daily' } else { '' })
+        $previous0 = Get-PreviousReportData $comments $fleetLogin $at
         $start0 = if ($sinceOverride) { $sinceOverride } else { Get-OwnerWindow $Edition $at $previous0 }
         $sinceIso = Format-OwnerTime $start0 "yyyy-MM-dd'T'HH:mm:ss'Z'"
         $mergedRaw = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "merged:>=$sinceIso", '--limit', '300', '--json', 'number,title,mergedAt,createdAt,labels')
         $merged = ConvertFrom-JsonList $mergedRaw
-        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--created', ">=$sinceIso", '--limit', '1000', '--json', 'status,conclusion,createdAt')
+        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--created', ">=$((Format-OwnerTime $start0.AddHours(-6) "yyyy-MM-dd'T'HH:mm:ss'Z'"))", '--limit', '1000', '--json', 'status,conclusion,createdAt,updatedAt')
         $runs = ConvertFrom-JsonList $runsRaw
-        $bugFields = 'number,title,state,createdAt,closedAt,labels'
+        $bugFields = 'number,title,state,stateReason,createdAt,closedAt,labels'
         $openBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'open', '--limit', '500', '--json', $bugFields)
         $closedBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'closed', '--search', "closed:>=$sinceIso", '--limit', '500', '--json', $bugFields)
         # Assigned first: ConvertFrom-JsonList returns its list as one object, and @() around the call would nest it.
         $openBugs = ConvertFrom-JsonList $openBugsRaw
         $closedBugs = ConvertFrom-JsonList $closedBugsRaw
         $bugs = @($openBugs) + @($closedBugs)
-        $dataLoss = ConvertFrom-JsonList (Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'data-loss', '--state', 'open', '--limit', '100', '--json', $bugFields))
-        $needsHuman = ConvertFrom-JsonList (Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'needs-human', '--state', 'open', '--limit', '100', '--json', 'number,title,createdAt'))
+        $dataLossRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'data-loss', '--state', 'open', '--limit', '100', '--json', $bugFields)
+        $dataLoss = ConvertFrom-JsonList $dataLossRaw
+        $needsHumanRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'needs-human', '--state', 'open', '--limit', '100', '--json', 'number,title,createdAt')
+        $needsHuman = ConvertFrom-JsonList $needsHumanRaw
         $issueRaw = Invoke-Gh @('api', "repos/$Repo/issues/917")
         $checklist = if ($issueRaw) { "$(($issueRaw | ConvertFrom-Json).body)" } else { '' }
         # The state and age of every issue or PR #917 names, in one query.
         $refs = @([regex]::Matches($checklist, '#(\d+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique | Select-Object -First 100)
         $states = [pscustomobject]@{}
+        $stateRaw = 'none needed'
         if ($refs.Count -gt 0) {
             $fields = ($refs | ForEach-Object { "i${_}: issueOrPullRequest(number: $_) { ... on Issue { state createdAt } ... on PullRequest { state createdAt } }" }) -join ' '
             $stateRaw = Invoke-Gh @('api', 'graphql', '-f', "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }", '-f', "o=$owner", '-f', "n=$name")
@@ -988,34 +991,41 @@ if ($Report) {
             $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
             if ($drive) { $diskGB = $drive.Free / 1GB }
         }
-        if (-not $recentRaw -or $null -eq $mergedRaw -or $null -eq $runsRaw -or $null -eq $openBugsRaw -or -not $issueRaw) {
+        # Every read: a failed one would otherwise show as an empty list, such as 'serious open: 0'.
+        if (-not $recentRaw -or $null -eq $mergedRaw -or $null -eq $runsRaw -or $null -eq $openBugsRaw -or $null -eq $closedBugsRaw -or
+            $null -eq $dataLossRaw -or $null -eq $needsHumanRaw -or -not $issueRaw -or -not $stateRaw) {
             # Not on stdout: the report is pasted as printed.
             Write-Warning "pr-sweep: can't read part of the report's data from GitHub; check the report before posting it."
         }
     }
-    $previous = Get-PreviousReportData $comments $fleetLogin $at $(if ($Edition -eq 'daily') { 'daily' } else { '' })
-    $since = if ($sinceOverride) { $sinceOverride } else { Get-OwnerWindow $Edition $at $previous }
-    $inWindow = { param($v) $t = ConvertTo-OwnerUtc $v; $null -ne $t -and $t -ge $since -and $t -le $at }
+    # The window starts where the last report of either edition ended; trends compare like with like (an
+    # hourly with the last hourly, a daily with the last daily), so an hour isn't set against a whole day.
+    $previousAny = Get-PreviousReportData $comments $fleetLogin $at
+    $previous = Get-PreviousReportData $comments $fleetLogin $at $Edition
+    # Not a variable named since: PowerShell names ignore case, and it would write into the [string] -Since parameter.
+    $windowStart = if ($sinceOverride) { $sinceOverride } else { Get-OwnerWindow $Edition $at $previousAny }
+    $inWindow = { param($v) $t = ConvertTo-OwnerUtc $v; $null -ne $t -and $t -ge $windowStart -and $t -le $at }
     $mergedIn = @($merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-OwnerUtc $_.mergedAt })
     $alpha = Get-AlphaTally $checklist $states
-    # G7: helpers are the seats other than the lead; busy = running and not idle (needs the board).
-    $helpers = @($ExpectedSeats | Where-Object { $_ -ne 'lead' })
+    # G7: helpers are the seats Get-SeatRows judges ($Seats: the dev seats, docs and qa); busy = not idle and
+    # not offline (needs the board). review, spec and coach have no idle signal, so they aren't counted.
+    $helpers = @($Seats)
     $busy = if ($NoBoard) { $null } else {
         $idle = @($seatRows | ForEach-Object { "$($_.Seat)" }) + @($offline | ForEach-Object { "$($_.Seat)" })
         @($helpers | Where-Object { $_ -notin $idle }).Count
     }
     $figures = [pscustomobject]@{
         Merged = $mergedIn.Count; MergedList = $mergedIn; Alpha = $alpha
-        Bugs = (Get-BugFigures $bugs $dataLoss $since $at); Times = (Get-MergeTimes $mergedIn)
-        Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $_.createdAt) }))
+        Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $at); Times = (Get-MergeTimes $mergedIn)
+        Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })) }))
         Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB
         NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
     }
     if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previous)) {
-        Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $since 'HH:mm') UTC: no report to post."
+        Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
         exit 3
     }
-    Format-OwnerReport $Edition $since $at $figures $previous | Write-Output
+    Format-OwnerReport $Edition $windowStart $at $figures $previous | Write-Output
     exit 0
 }
 

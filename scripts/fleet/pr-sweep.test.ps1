@@ -207,6 +207,11 @@ $n = Select-NewestRun @(
     @{ status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:50:00Z'; completedAt = '2026-11-29T14:30:00Z' })
 Check ("$($n.status)" -eq 'IN_PROGRESS') 'a run still going wins over an older success that finished after it started'
 
+# ConvertFrom-JsonList: a gh JSON array becomes separate items, and empty output an empty list.
+$jl = ConvertFrom-JsonList '[{"number":1},{"number":2}]'
+Check ($jl.Count -eq 2 -and $jl[1].number -eq 2) "ConvertFrom-JsonList splits gh's array into items (got $($jl.Count))"
+Check ((ConvertFrom-JsonList '').Count -eq 0) 'ConvertFrom-JsonList gives an empty list for empty output'
+
 # #1070: pr-sweep -Report prints the owner report from a fixture (owner-report.test.ps1 covers each figure).
 $repFixture = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-report-$PID.json"
 function Write-ReportFixture($Merged) {
@@ -215,7 +220,8 @@ function Write-ReportFixture($Merged) {
             comments = @(@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:41:00Z'
                     body = "**Mailcrane progress, x**`n<!-- report-data: {""edition"":""hourly"",""to"":""2026-11-29T14:40:00Z"",""merged"":5,""bugsOpen"":9,""serious"":[],""fleetDone"":1,""youDone"":0,""needs"":[""917:Add the release signing key""]} -->" })
             merged = @($Merged)
-            runs = @(@{ status = 'completed'; conclusion = 'success'; createdAt = '2026-11-29T15:00:00Z' }, @{ status = 'completed'; conclusion = 'cancelled'; createdAt = '2026-11-29T15:05:00Z' })
+            runs = @(@{ status = 'completed'; conclusion = 'success'; createdAt = '2026-11-29T15:00:00Z' }, @{ status = 'completed'; conclusion = 'cancelled'; createdAt = '2026-11-29T15:05:00Z' },
+                @{ status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T14:35:00Z'; updatedAt = '2026-11-29T14:50:00Z' })
             checklist = "- [ ] #975 attachments`n- [ ] **Add the release signing key** (#70)"
             issueStates = @{ '975' = @{ state = 'CLOSED'; createdAt = '2026-11-28T10:00:00Z' }; '70' = @{ state = 'OPEN'; createdAt = '2026-11-24T09:00:00Z' } }
             bugs = @(@{ number = 1; title = 'open bug'; state = 'OPEN'; createdAt = '2026-11-20T00:00:00Z'; labels = @(@{ name = 'bug' }) })
@@ -232,6 +238,10 @@ try {
     Check ($repText -match '14:40-15:40 UTC' -and $repText -match 'Changes merged: \*\*1\*\*' -and $repText -match '#978 Remote images for trusted senders') "-Report's window starts at the previous report's end, and lists the merge in plain words"
     Check ($repText -match 'fleet 1 of 1 done' -and $repText -match 'stale ticks on #917: #975' -and $repText -match 'Add the release signing key\*\* \(#70\)\. Waiting since 24 Nov') "-Report reads #917 with the closed issue and the maintainer's open item"
     Check ($repText -notmatch 'Helpers:' -and $repText -notmatch 'Computer:') "-Report with -NoBoard and no disk reading leaves helpers and disk out"
+    Check ($repText -match 'Test runs passed: \*\*50%\*\*' -and $repText -match '1 cancelled of 3') "-Report counts a run by when it finished: one started before the window and finished in it counts"
+    $sinceOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -Since '2026-11-29T00:00:00Z' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
+    Check ($sinceOut -match '00:00-15:40 UTC') "-Since sets the window's start"
+
     Write-ReportFixture @()
     $emptyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
     $emptyCode = $LASTEXITCODE

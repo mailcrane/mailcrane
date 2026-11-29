@@ -34,7 +34,7 @@ function Get-LabelNames($Item) { return @($Item.labels | ForEach-Object { if ($_
 # tail, and no @mention that would notify anyone.
 function ConvertTo-PlainTitle([string] $Title) {
     $t = "$Title" -replace '^\s*(\[[^\]]*\]\s*)+', ''
-    $t = $t -replace '^(feat|fix|docs|chore|ci|test|refactor|perf|build|style)(\([^)]*\))?!?:\s*', ''
+    $t = $t -replace '^(feat|fix|docs|chore|ci|test|refactor|perf|build|style|fleet|revert|deps)(\([^)]*\))?!?:\s*', ''
     $t = $t -replace '\s*\((#\d+[^)]*)\)\s*$', ''
     $t = $t -replace '\s*\((#\d+[^)]*)\)\s*$', ''
     $t = ($t -replace '[\r\n]+', ' ' -replace '\|', '\|' -replace '@', "@$([char]0x200B)").Trim()
@@ -116,7 +116,8 @@ function Get-BugFigures($Bugs, $DataLoss, [datetime] $Since, [datetime] $At) {
     foreach ($d in @($DataLoss | Where-Object { $_ -and "$($_.state)" -ne 'CLOSED' })) { $serious[[int]$d.number] = $d }
     return [pscustomobject]@{
         Found   = @($bugs | Where-Object { & $in $_.createdAt }).Count
-        Fixed   = @($bugs | Where-Object { "$($_.state)" -eq 'CLOSED' -and (& $in $_.closedAt) }).Count
+        # Closed as completed; a duplicate or 'not planned' isn't a fix.
+        Fixed   = @($bugs | Where-Object { "$($_.state)" -eq 'CLOSED' -and "$($_.stateReason)" -notin 'NOT_PLANNED', 'DUPLICATE' -and (& $in $_.closedAt) }).Count
         Open    = $open.Count
         Serious = @($serious.Values | Sort-Object { [int]$_.number })
     }
@@ -245,6 +246,8 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
         serious = @($b.Serious | ForEach-Object { [int]$_.number }); passPct = $pl.PassPct; wastedPct = $pl.WastedPct
         fleetDone = $a.FleetDone; youDone = $a.MaintainerDone; needs = @($f.NeedsYou | ForEach-Object { $_.Key })
     }
-    $out.Add("<!-- report-data: $(($data | ConvertTo-Json -Compress -Depth 4)) -->")
+    # '>' as \u003e, so a title holding '-->' can't close the comment early (it stays valid JSON).
+    $json = ($data | ConvertTo-Json -Compress -Depth 4) -replace '>', '\u003e'
+    $out.Add("<!-- report-data: $json -->")
     return , $out.ToArray()
 }

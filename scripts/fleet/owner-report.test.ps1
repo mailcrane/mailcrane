@@ -123,6 +123,20 @@ Check ($again -and $again.merged -eq 3) "a report's own data comment is read bac
 $noDisk = $fig.PSObject.Copy(); $noDisk.DiskGB = $null
 Check (((Format-OwnerReport 'hourly' $since2 $at $noDisk $prev) -join "`n") -notmatch 'Computer:') "G8: no disk line when it isn't measured (not on the fleet machine)"
 
+# Self-review fixes: the repo's own prefix; duplicates aren't fixes; a title with '-->' can't break the data
+# comment; an hourly report's trends compare with the last hourly, not a daily.
+Check ((ConvertTo-PlainTitle 'fleet: prepush refuses a push (#1051)') -eq 'Prepush refuses a push') "G10: the repo's own fleet: prefix is stripped"
+$dup = @([pscustomobject]@{ number = 7; title = 'dup'; state = 'CLOSED'; stateReason = 'DUPLICATE'; createdAt = '2026-11-01T00:00:00Z'; closedAt = '2026-11-29T21:00:00Z'; labels = (Lbl 'bug') },
+    [pscustomobject]@{ number = 8; title = 'done'; state = 'CLOSED'; stateReason = 'COMPLETED'; createdAt = '2026-11-01T00:00:00Z'; closedAt = '2026-11-29T21:00:00Z'; labels = (Lbl 'bug') })
+Check ((Get-BugFigures $dup @() $since2 $at).Fixed -eq 1) "G3: a bug closed as a duplicate isn't counted as fixed"
+$arrowFig = $fig.PSObject.Copy()
+$arrowFig.NeedsYou = @([pscustomobject]@{ Key = '917:Decide A --> B'; Title = 'Decide A --> B'; Ref = ''; Since = $null })
+$arrowText = (Format-OwnerReport 'hourly' $since2 $at $arrowFig $prev) -join "`n"
+$back = Get-PreviousReportData @([pscustomobject]@{ user = @{ login = $fleet }; created_at = '2026-11-29T21:21:00Z'; body = $arrowText }) $fleet $at.AddHours(1)
+Check ($back -and (@($back.needs) -contains '917:Decide A --> B') -and ([regex]::Matches($arrowText, '-->').Count -eq ([regex]::Matches($arrowText, '<!--').Count + 1))) "a title with '-->' stays inside the data comment and reads back"
+$mixed = @($comments[1], [pscustomobject]@{ user = @{ login = $fleet }; created_at = '2026-11-29T21:00:00Z'; body = '<!-- report-data: {"edition":"daily","to":"2026-11-29T21:00:00Z","merged":96} -->' })
+Check ((Get-PreviousReportData $mixed $fleet $at 'hourly').merged -eq 4 -and (Get-PreviousReportData $mixed $fleet $at).merged -eq 96) "trends compare with the last report of the same edition; the window with the last of either"
+
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0
