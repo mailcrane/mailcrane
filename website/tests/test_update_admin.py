@@ -135,9 +135,12 @@ class FakeGitHub:
         return copy.deepcopy(answer)
 
 
+MAIN_SHA = "e" * 40
+
+
 def build(**kwargs) -> dict:
     fake = kwargs.pop("fake", FakeGitHub(ROUTES))
-    return admin.build(fake, NOW, kwargs.get("fleet", FLEET), kwargs.get("sha", SHA))
+    return admin.build(fake, NOW, kwargs.get("fleet", FLEET), kwargs.get("sha", SHA), kwargs.get("main", MAIN_SHA))
 
 
 class UpdateAdminTest(unittest.TestCase):
@@ -241,6 +244,7 @@ class UpdateAdminTest(unittest.TestCase):
         first = build()
         other_sha = build(sha="c" * 40)
         self.assertEqual(first["input_hash"], other_sha["input_hash"])
+        self.assertEqual(first["input_hash"], build(main="f" * 40)["input_hash"])
         self.assertNotEqual(first["website_sha"], other_sha["website_sha"])
         routes = copy.deepcopy(ROUTES)
         routes["/issues/474/comments"].append(
@@ -253,8 +257,12 @@ class UpdateAdminTest(unittest.TestCase):
 
     def test_should_skip_needs_the_same_commit_and_hash(self) -> None:
         fresh = build()
-        same = {"website_sha": fresh["website_sha"], "input_hash": fresh["input_hash"]}
+        same = {"website_sha": fresh["website_sha"], "main_sha": MAIN_SHA, "input_hash": fresh["input_hash"]}
         self.assertTrue(admin.should_skip(fresh, same))
+        # A push to main that changed only goldens or the privacy policy: new main commit -> deploy.
+        self.assertFalse(admin.should_skip(fresh, dict(same, main_sha="f" * 40)))
+        # No main checkout (a local build): never skip.
+        self.assertFalse(admin.should_skip(build(main=None), dict(same, main_sha=None)))
         # A data_only run that replaced a pending push deploy: new commit, same data -> deploy.
         self.assertFalse(admin.should_skip(fresh, dict(same, website_sha="d" * 40)))
         self.assertFalse(admin.should_skip(fresh, dict(same, input_hash="0" * 64)))
@@ -269,6 +277,13 @@ class UpdateAdminTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             missing = Path(folder) / "admin-data.json"
             self.assertFalse(admin.skip_check("http://127.0.0.1:9/admin-data.json", missing))
+
+    def test_checkout_head(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(admin.checkout_head(Path(folder) / "missing"))
+        here = admin.checkout_head(Path(__file__).resolve().parent)
+        self.assertTrue(here is None or len(here) == 40)
 
     def test_safe_text(self) -> None:
         self.assertTrue(admin.is_safe_text("merged #803 at a4b608d, 2 h under 40 GB"))
