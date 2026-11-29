@@ -1,39 +1,27 @@
-# Records a fleet PR's Roborazzi screenshot goldens in CI and pushes them to the
-# PR's branch (#741), so nobody runs recordRoborazziDebug, the heaviest Gradle
-# job, on the laptop.
+# Records a fleet PR's Roborazzi screenshot goldens in CI (#741), so nobody runs
+# recordRoborazziDebug, the heaviest Gradle job, on the laptop. push-goldens.yml
+# then commits them to the PR's branch.
 #
-# Run it by hand: Actions → Record goldens → Run workflow, with the PR number
-# (or `gh workflow run record-goldens.yml -f pr=<n>`). Only someone with write
-# access can.
+# Run it ON THE PR'S BRANCH (the ref matters):
+#   gh workflow run record-goldens.yml --ref <pr-branch>
 #
-#   check   the PR must be open, from this repository, opened by the fleet's
-#           account and labelled fleet; its head is pinned for the rest.
-#   record  builds that head and records the goldens with no write token: the
-#           job has contents: read only, the checkout keeps no credentials, and
-#           android-setup comes from main with read-only caches, so the PR's
-#           code can't write main's caches. The PR is checked out under pr/.
-#           The goldens go up as an artifact.
-#   push    runs no PR code: it checks the branch still points at the pinned
-#           head, copies in only screenshot files with plain names, and pushes
-#           one commit with the roadmap app's token, so CI runs on it (a push
-#           made with the built-in token starts no workflows).
+# Why on the branch, not on main: a run's caches belong to its ref. A run on main
+# that builds a PR's code could write main's caches (the PR's Gradle reaches the
+# runner's cache token), and main's CI and debug-latest would restore them. On the
+# PR's branch the caches are the branch's own. This job has no secrets and only
+# contents: read, and it refuses to run on main.
 #
-# Third-party actions are pinned to a commit SHA; the comment gives the version
-# it was taken from.
+# It records the goldens and uploads them as the `goldens` artifact; nothing is
+# pushed from here.
 name: Record goldens
 
 on:
   workflow_dispatch:
-    inputs:
-      pr:
-        description: The fleet PR to record goldens for
-        required: true
-        type: number
 
 permissions: {}
 
 concurrency:
-  group: record-goldens-${{ inputs.pr }}
+  group: record-goldens-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -41,69 +29,36 @@ env:
   NDK_VERSION: "30.0.16248370"
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      head: ${{ steps.pr.outputs.head }}
-      branch: ${{ steps.pr.outputs.branch }}
-    steps:
-      - name: The PR is a fleet PR from this repository
-        id: pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ inputs.pr }}
-          FLEET: ${{ vars.FLEET_ACCOUNT }}
-        run: |
-          set -eu
-          [ -n "$FLEET" ] || { echo "::error::The FLEET_ACCOUNT variable isn't set."; exit 1; }
-          info="$(gh pr view "$PR" --repo "$REPO" --json state,isCrossRepository,author,labels,headRefOid,headRefName)"
-          state="$(jq -r .state <<< "$info")"
-          cross="$(jq -r .isCrossRepository <<< "$info")"
-          author="$(jq -r .author.login <<< "$info")"
-          fleet="$(jq -r '[.labels[].name] | index("fleet") != null' <<< "$info")"
-          [ "$state" = OPEN ] || { echo "::error::#$PR is $state, not open."; exit 1; }
-          [ "$cross" = false ] || { echo "::error::#$PR comes from a fork: goldens are recorded only for this repository's branches."; exit 1; }
-          [ "$author" = "$FLEET" ] || { echo "::error::#$PR was opened by $author, not by the fleet's account."; exit 1; }
-          [ "$fleet" = true ] || { echo "::error::#$PR has no fleet label."; exit 1; }
-          head="$(jq -r .headRefOid <<< "$info")"
-          branch="$(jq -r .headRefName <<< "$info")"
-          # A branch name is only ever used as data, but refuse anything odd anyway.
-          printf '%s' "$branch" | grep -Eq '^[A-Za-z0-9._/-]+$' || { echo "::error::#$PR's branch name isn't plain."; exit 1; }
-          echo "#$PR: $branch at $head"
-          { echo "head=$head"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
-
   record:
-    needs: check
+    # Never on main or a tag: the branch's own caches only.
+    if: github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/')
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
       contents: read
+      pull-requests: read
     steps:
-      # main's copy, so android-setup is main's (the PR can't change it).
+      - name: The branch belongs to an open fleet PR from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -eu
+          n="$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number,isCrossRepository,labels \
+            --jq '[.[] | select(.isCrossRepository == false and ([.labels[].name] | index("fleet") != null))] | length')"
+          [ "$n" = 1 ] || { echo "::error::$BRANCH isn't the branch of exactly one open fleet PR from this repository."; exit 1; }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
           persist-credentials: false
 
       - uses: ./.github/actions/android-setup
         with:
           cache-key: record-goldens
-          # The PR's code runs below: never save a cache from it.
-          read-only: 'true'
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.head }}
-          path: pr
-          persist-credentials: false
 
       - name: Record the goldens
-        working-directory: pr/android
+        working-directory: android
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
         run: ./gradlew --no-daemon :app:recordRoborazziDebug
@@ -111,71 +66,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: goldens
-          path: pr/android/app/src/test/screenshots/*.png
+          path: android/app/src/test/screenshots/*.png
           retention-days: 3
           if-no-files-found: error
-
-  push:
-    needs: [check, record]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    env:
-      HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
-    steps:
-      - name: Get the roadmap app's token
-        id: app
-        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: ${{ vars.ROADMAP_APP_ID }}
-          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
-          permission-contents: write
-
-      - name: The app's token is there
-        if: steps.app.outcome != 'success'
-        run: |
-          echo "::error::Pushing the goldens needs the roadmap app (ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY). They're in this run's goldens artifact meanwhile."
-          exit 1
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.branch }}
-          token: ${{ steps.app.outputs.token }}
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: goldens
-          path: ${{ runner.temp }}/goldens
-
-      - name: Commit and push the goldens
-        env:
-          HEAD: ${{ needs.check.outputs.head }}
-          BRANCH: ${{ needs.check.outputs.branch }}
-          PR: ${{ inputs.pr }}
-          GOLDENS: ${{ runner.temp }}/goldens
-        run: |
-          set -eu
-          # The branch must still be at the commit that was recorded.
-          now="$(git rev-parse HEAD)"
-          [ "$now" = "$HEAD" ] || { echo "::error::$BRANCH moved to ${now:0:7} while ${HEAD:0:7} was being recorded: run it again."; exit 1; }
-          dest=android/app/src/test/screenshots
-          count=0
-          for f in "$GOLDENS"/*; do
-            name="$(basename "$f")"
-            # Only plain PNG names, never a path or anything else.
-            printf '%s' "$name" | grep -Eq '^[a-z0-9_]+\.png$' || { echo "::error::refusing $name"; exit 1; }
-            cp "$f" "$dest/$name"
-            count=$((count + 1))
-          done
-          git add -- "$dest"
-          if git diff --cached --quiet; then
-            echo "The $count goldens are unchanged: nothing to push."
-            exit 0
-          fi
-          git -c user.name="mailcrane-roadmap[bot]" -c user.email="mailcrane-roadmap[bot]@users.noreply.github.com" \
-            commit -q -m "test(android): record screenshot goldens in CI (#741)" \
-            -m "Recorded by the Record goldens workflow for #$PR at ${HEAD:0:7}."
-          git push origin "HEAD:refs/heads/$BRANCH"
-          echo "Pushed $(git diff --stat HEAD~1 | tail -1) to $BRANCH."
