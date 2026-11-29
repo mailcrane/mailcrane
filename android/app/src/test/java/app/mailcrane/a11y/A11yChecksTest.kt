@@ -14,9 +14,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mailcrane.R
@@ -108,13 +111,34 @@ class A11yChecksTest {
         compose.setContent {
             Column {
                 Text("Title", modifier = Modifier.semantics { heading() })
-                FlowRow(Modifier.width(200.dp)) {
+                // Narrow enough that each text wraps, so line breaks are really checked (#1048 review).
+                FlowRow(Modifier.width(80.dp)) {
                     Text("Remote images are hidden", fontSize = 16.sp)
                     Text("Load remote images", fontSize = 16.sp)
                 }
             }
         }
         compose.assertAccessible("wrapped")
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithText("Remote images are hidden")
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        assertTrue("it wrapped", layouts.single().lineCount > 1)
+    }
+
+    @Test
+    fun aSentencesLastWordIsStillAWord() {
+        // #1048 review: "hidden." with its full stop isn't address-like.
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Text("Images hidden.", fontSize = 16.sp, modifier = Modifier.width(36.dp))
+            }
+        }
+        assertTrue(problems().contains("word broken across lines"))
     }
 
     @Test

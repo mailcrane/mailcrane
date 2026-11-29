@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -785,9 +784,9 @@ internal fun RuleEditor(
                                     ),
                                 )
                             },
-                            // An explicit minimum, so Material's 280 dp default doesn't push it onto its own
-                            // line at normal size (#1048 self-review).
-                            modifier = Modifier.weight(1f).widthIn(min = 96.dp),
+                            // A fixed intrinsic width the weight then widens: Material's 280 dp default
+                            // would make FlowRow put it on its own line at normal size (#1048 review).
+                            modifier = Modifier.weight(1f).width(96.dp),
                         )
                     } else {
                         Text("", Modifier.weight(1f))

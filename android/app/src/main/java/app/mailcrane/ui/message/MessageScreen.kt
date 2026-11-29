@@ -560,7 +560,8 @@ private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
         shape = MaterialTheme.shapes.medium,
     ) {
         // Text and button at their natural widths, the button at the end of the line; when both don't fit, the
-        // button takes a line of its own, so neither is squeezed into a narrow column at large text (#995). No
+        // button takes a line of its own, at its start, so neither is squeezed into a narrow column at large
+        // text (#995). No
         // weights: FlowRow would fit a weighted item by its longest word and squeeze it (#1048 self-review).
         FlowRow(
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),

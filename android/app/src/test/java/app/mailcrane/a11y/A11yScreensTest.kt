@@ -41,6 +41,7 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -120,12 +121,15 @@ class A11yScreensTest {
         content: @Composable () -> Unit,
     ) {
         show(content)
+        val found = mutableSetOf<String>()
         for (scale in listOf(1f, 2f)) {
             fontScale = scale
             compose.waitForIdle()
             // Checked: this loop rendered each scale but never asserted anything (since #329, found by #995).
-            compose.assertAccessible("$screen at ${scale}x", known = known)
+            found += compose.assertAccessible("$screen at ${scale}x", known = known)
         }
+        // A known problem that's gone (its fix landed) is taken out of the list, not left to hide a regression.
+        assertEquals("known problems no longer found on $screen", emptySet<String>(), known - found)
     }
 
     @Test
