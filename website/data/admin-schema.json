@@ -80,7 +80,7 @@
     "errors": {"type": "list", "max": 20, "items": {"type": "string", "max": 200, "text": true}},
     "generated_at": {"$ref": "time"},
     "website_sha": {"type": "string", "nullable": true, "pattern": "[0-9a-f]{40}"},
-    "main_sha": {"type": "string", "nullable": true, "pattern": "[0-9a-f]{40}"},
+    "main_inputs": {"type": "string", "nullable": true, "pattern": "[0-9a-f]{64}"},
     "input_hash": {"type": "string", "pattern": "[0-9a-f]{64}"}
   },
   "defs": {

@@ -135,12 +135,12 @@ class FakeGitHub:
         return copy.deepcopy(answer)
 
 
-MAIN_SHA = "e" * 40
+MAIN_INPUTS = "e" * 64
 
 
 def build(**kwargs) -> dict:
     fake = kwargs.pop("fake", FakeGitHub(ROUTES))
-    return admin.build(fake, NOW, kwargs.get("fleet", FLEET), kwargs.get("sha", SHA), kwargs.get("main", MAIN_SHA))
+    return admin.build(fake, NOW, kwargs.get("fleet", FLEET), kwargs.get("sha", SHA), kwargs.get("main", MAIN_INPUTS))
 
 
 class UpdateAdminTest(unittest.TestCase):
@@ -244,7 +244,7 @@ class UpdateAdminTest(unittest.TestCase):
         first = build()
         other_sha = build(sha="c" * 40)
         self.assertEqual(first["input_hash"], other_sha["input_hash"])
-        self.assertEqual(first["input_hash"], build(main="f" * 40)["input_hash"])
+        self.assertEqual(first["input_hash"], build(main="f" * 64)["input_hash"])
         self.assertNotEqual(first["website_sha"], other_sha["website_sha"])
         routes = copy.deepcopy(ROUTES)
         routes["/issues/474/comments"].append(
@@ -257,12 +257,12 @@ class UpdateAdminTest(unittest.TestCase):
 
     def test_should_skip_needs_the_same_commit_and_hash(self) -> None:
         fresh = build()
-        same = {"website_sha": fresh["website_sha"], "main_sha": MAIN_SHA, "input_hash": fresh["input_hash"]}
+        same = {"website_sha": fresh["website_sha"], "main_inputs": MAIN_INPUTS, "input_hash": fresh["input_hash"]}
         self.assertTrue(admin.should_skip(fresh, same))
-        # A push to main that changed only goldens or the privacy policy: new main commit -> deploy.
-        self.assertFalse(admin.should_skip(fresh, dict(same, main_sha="f" * 40)))
+        # A push to main that changed a golden or the privacy policy: new main inputs -> deploy.
+        self.assertFalse(admin.should_skip(fresh, dict(same, main_inputs="f" * 64)))
         # No main checkout (a local build): never skip.
-        self.assertFalse(admin.should_skip(build(main=None), dict(same, main_sha=None)))
+        self.assertFalse(admin.should_skip(build(main=None), dict(same, main_inputs=None)))
         # A data_only run that replaced a pending push deploy: new commit, same data -> deploy.
         self.assertFalse(admin.should_skip(fresh, dict(same, website_sha="d" * 40)))
         self.assertFalse(admin.should_skip(fresh, dict(same, input_hash="0" * 64)))
@@ -278,12 +278,42 @@ class UpdateAdminTest(unittest.TestCase):
             missing = Path(folder) / "admin-data.json"
             self.assertFalse(admin.skip_check("http://127.0.0.1:9/admin-data.json", missing))
 
-    def test_checkout_head(self) -> None:
+    def test_main_inputs_change_only_with_the_site_paths(self) -> None:
+        import subprocess
         import tempfile
+
         with tempfile.TemporaryDirectory() as folder:
-            self.assertIsNone(admin.checkout_head(Path(folder) / "missing"))
-        here = admin.checkout_head(Path(__file__).resolve().parent)
-        self.assertTrue(here is None or len(here) == 40)
+            repo = Path(folder)
+            self.assertIsNone(admin.main_inputs(repo / "missing"))
+
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                    check=True,
+                    capture_output=True,
+                )
+
+            git("init", "-q")
+            (repo / "docs").mkdir()
+            (repo / "docs" / "privacy.md").write_text("v1\n")
+            shots = repo / "android" / "app" / "src" / "test" / "screenshots"
+            shots.mkdir(parents=True)
+            (shots / "rules.png").write_bytes(b"one")
+            (repo / "README.md").write_text("a\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "one")
+            first = admin.main_inputs(repo)
+            self.assertRegex(first or "", r"\A[0-9a-f]{64}\Z")
+            (repo / "README.md").write_text("b\n")  # an unrelated merge: no change
+            git("commit", "-q", "-am", "two")
+            self.assertEqual(admin.main_inputs(repo), first)
+            (shots / "rules.png").write_bytes(b"two")  # a new golden
+            git("commit", "-q", "-am", "three")
+            second = admin.main_inputs(repo)
+            self.assertNotEqual(second, first)
+            (repo / "docs" / "privacy.md").write_text("v2\n")  # a policy change
+            git("commit", "-q", "-am", "four")
+            self.assertNotEqual(admin.main_inputs(repo), second)
 
     def test_safe_text(self) -> None:
         self.assertTrue(admin.is_safe_text("merged #803 at a4b608d, 2 h under 40 GB"))
