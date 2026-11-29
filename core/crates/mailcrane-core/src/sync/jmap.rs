@@ -31,6 +31,9 @@ const MAX_CHANGE_PAGES: usize = 200;
 /// Deepest mailbox nesting followed when building folder paths.
 const MAX_DEPTH: usize = 32;
 
+/// Refused downloads in a row after which a prefetch batch stops (#886 review).
+const PREFETCH_REFUSALS_STOP: usize = 3;
+
 /// Syncs one JMAP account over its session.
 pub struct JmapSyncer<'a> {
     store: &'a Store,
@@ -204,6 +207,9 @@ impl<'a> JmapSyncer<'a> {
             saved: 0,
             tried: batch.iter().map(|c| c.id).collect(),
         };
+        // Refusals in a row: a server refusing every download stops the batch
+        // and is reported once, rather than asked for each message (#886 review).
+        let mut refused_in_a_row = 0usize;
         for candidate in batch {
             let Some(row) = self.store.jmap_row(candidate.id)? else {
                 continue;
@@ -217,10 +223,18 @@ impl<'a> JmapSyncer<'a> {
             .await
             {
                 Ok(raw) => raw,
-                // Gone, or refused for this message only (#814): try the rest.
-                Err(JmapError::Http(404) | JmapError::BlobForbidden) => continue,
+                Err(JmapError::Http(404)) => continue,
+                // Refused for this message (#814): try the next, up to a few.
+                Err(JmapError::BlobForbidden) => {
+                    refused_in_a_row = refused_in_a_row.saturating_add(1);
+                    if refused_in_a_row >= PREFETCH_REFUSALS_STOP {
+                        return Err(JmapError::BlobForbidden.into());
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
+            refused_in_a_row = 0;
             if raw.len() > limit {
                 continue;
             }

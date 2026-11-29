@@ -127,6 +127,8 @@ struct State {
     refused_blobs: BTreeSet<String>,
     /// Whether uploads answer HTTP 403 (#814).
     refuse_uploads: bool,
+    /// Whether API requests answer HTTP 403, as for a refused account (#886).
+    refuse_api: bool,
     /// Emails left out of `Email/set` replies (in neither the done nor the
     /// not-done map, against RFC 8620 §5.3), with whether the change is
     /// still carried out (#448).
@@ -497,6 +499,12 @@ impl FakeJmap {
     /// From now on, every upload answers HTTP 403 (RFC 8620 §6.1, #814).
     pub fn refuse_uploads(&self) {
         lock(&self.state).refuse_uploads = true;
+    }
+
+    /// From now on, every API request answers HTTP 403, as a server refusing
+    /// the whole account would (#886).
+    pub fn refuse_api(&self) {
+        lock(&self.state).refuse_api = true;
     }
 
     /// From now on, changes to email `id` are refused with `forbidden`
@@ -1105,6 +1113,9 @@ async fn jmap_response(
                     .to_string(),
                 None,
             )
+        }
+        "/api" if is_post && lock(&config.state).refuse_api => {
+            reply(StatusCode::FORBIDDEN, String::new(), None)
         }
         "/api" if is_post => {
             let bytes = body_bytes(request).await;

@@ -278,6 +278,62 @@ async fn a_refused_message_download_is_that_message_not_the_account() {
 }
 
 #[tokio::test]
+async fn prefetch_stops_after_a_few_refused_downloads_and_reports_once() {
+    // #886 review: a server refusing every download stops the batch after three,
+    // reported once, instead of one request per message every run.
+    use mailcrane_core::sync::prefetch::Candidate;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    s.server.refuse_download("blob-m1");
+    s.server.refuse_download("blob-m2");
+    let ids: Vec<_> = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let batch: Vec<Candidate> = [ids[0], ids[1], ids[0], ids[1]]
+        .into_iter()
+        .map(|id| Candidate { id, uid: 0 })
+        .collect();
+    let downloads =
+        |paths: Vec<String>| paths.iter().filter(|p| p.starts_with("/download/")).count();
+    let before = downloads(
+        s.server
+            .requests()
+            .await
+            .into_iter()
+            .map(|r| r.path)
+            .collect(),
+    );
+    let err = j
+        .prefetch_batch(&batch, u32::MAX)
+        .await
+        .expect_err("stopped");
+    assert_eq!(
+        err.kind(),
+        mailcrane_core::events::SyncErrorKind::DownloadRefused
+    );
+    let after = downloads(
+        s.server
+            .requests()
+            .await
+            .into_iter()
+            .map(|r| r.path)
+            .collect(),
+    );
+    assert_eq!(after - before, 3, "stopped after three refusals");
+}
+
+#[tokio::test]
 async fn a_refused_upload_fails_that_send_not_the_account() {
     // #814: an upload 403 is a permanent refusal of this message, not "sign in" or "account refused".
     use mailcrane_core::compose::{send, ComposeDraft, SendError, SendOptions};

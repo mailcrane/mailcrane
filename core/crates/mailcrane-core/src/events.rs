@@ -23,8 +23,9 @@ pub enum SyncErrorKind {
     /// RFC 9051 §7.2.2): a server policy, not the password (#766).
     LoginDisabled,
     /// The server knows the account but won't let it in
-    /// (`[AUTHORIZATIONFAILED]`, `[CONTACTADMIN]`, JMAP `403`): the provider
-    /// has to fix it; a new password won't (#766).
+    /// (`[AUTHORIZATIONFAILED]`, `[CONTACTADMIN]`, a JMAP `403` on the session
+    /// or an API request): the provider has to fix it; a new password won't
+    /// (#766). A `403` on one download is [`SyncErrorKind::DownloadRefused`].
     AccountRefused,
     /// The server sent something unexpected, or refused a command.
     Protocol,
@@ -34,8 +35,8 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder or message does not exist (any more).
     NotFound,
-    /// The server refused to hand over this one message's content (a JMAP
-    /// `403` on its blob, RFC 8620 §6.2). The account is fine (#814).
+    /// The server refused to hand over this message's content (a JMAP `403`
+    /// on its blob, RFC 8620 §6.2, #814).
     DownloadRefused,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For
     /// [`CoreEvent::ActionFailed`]: the folder was refreshed from the server

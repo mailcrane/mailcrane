@@ -47,8 +47,8 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder or message does not exist (any more).
     NotFound,
-    /// The server refused to hand over this one message's content; the
-    /// account is fine (#814). Shown on that message.
+    /// The server refused to hand over this message's content (#814). Shown
+    /// on that message.
     DownloadRefused,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For an
     /// action that failed: its folder was refreshed from the server, so the
