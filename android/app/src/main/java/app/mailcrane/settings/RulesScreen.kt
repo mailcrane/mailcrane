@@ -73,6 +73,7 @@ import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.theme.outlinedButtonBorder
@@ -551,7 +552,12 @@ internal fun RulesList(
             )
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState(), flingBehavior = tapThroughFling()),
+        ) {
             Text(
                 text =
                     stringResource(
@@ -713,7 +719,7 @@ internal fun RuleEditor(
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState(), flingBehavior = tapThroughFling()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (tried && draft.toInput(0) == null) {

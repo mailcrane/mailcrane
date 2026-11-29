@@ -78,6 +78,7 @@ import app.mailcrane.ui.components.EmptyFolderState
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
+import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
@@ -511,6 +512,8 @@ private fun Messages(
         }
     LazyColumn(
         state = listState,
+        // A tap as the list comes to rest opens the row (#905).
+        flingBehavior = tapThroughFling(),
         modifier =
             Modifier.fillMaxSize().dragToSelect(
                 listState = listState,

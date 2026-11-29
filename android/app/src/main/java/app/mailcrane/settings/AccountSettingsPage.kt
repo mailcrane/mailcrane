@@ -61,6 +61,7 @@ import app.mailcrane.notify.MailNotifier
 import app.mailcrane.ui.account.SignInAgainBanner
 import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
+import app.mailcrane.ui.components.tapThroughFling
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -165,7 +166,7 @@ internal fun AccountSettingsPage(
                 Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .verticalScroll(pageScroll)
+                    .verticalScroll(pageScroll, flingBehavior = tapThroughFling())
                     .testTag("account-settings-${account.id}"),
             ) {
                 scope.sections(account.id)

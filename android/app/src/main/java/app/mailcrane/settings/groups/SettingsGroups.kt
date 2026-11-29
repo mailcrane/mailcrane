@@ -42,6 +42,7 @@ import app.mailcrane.settings.AppearanceSettings
 import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwipeSettings
+import app.mailcrane.ui.components.tapThroughFling
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -125,7 +126,10 @@ internal fun GroupScaffold(
     ) { padding ->
         val scroll = rememberScrollState()
         CompositionLocalProvider(LocalGroupScroll provides scroll) {
-            Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll), content = content)
+            Column(
+                Modifier.fillMaxSize().padding(padding).verticalScroll(scroll, flingBehavior = tapThroughFling()),
+                content = content,
+            )
         }
     }
 }

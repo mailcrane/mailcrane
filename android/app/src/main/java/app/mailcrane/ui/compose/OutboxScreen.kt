@@ -34,6 +34,7 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.OutboxEntryState
 import app.mailcrane.core.ScheduledBy
+import app.mailcrane.ui.components.tapThroughFling
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -152,7 +153,7 @@ fun OutboxContent(
                 Text(stringResource(R.string.outbox_empty))
             }
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+            LazyColumn(Modifier.fillMaxSize().padding(padding), flingBehavior = tapThroughFling()) {
                 items(items = entries, key = { it.id }) { entry ->
                     OutboxRow(entry, onRetry, onEdit, onDelete)
                     HorizontalDivider()
