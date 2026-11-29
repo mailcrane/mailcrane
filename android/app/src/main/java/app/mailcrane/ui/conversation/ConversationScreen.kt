@@ -155,7 +155,8 @@ class ConversationViewModel
         private var loading: Job? = null
 
         init {
-            viewModelScope.launch { load() }
+            // Through `reload`, so a newer read cancels the first one too (#987).
+            reload()
             viewModelScope.launch {
                 // The newest read wins: an older one finishing later can't overwrite it (#798 review).
                 core.events.collect { if (it is CoreEvent.MessagesChanged) reload() }
