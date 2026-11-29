@@ -39,7 +39,9 @@ param(
     # its matches collapse into one line (#793).
     [double] $LowSignalPercent = 20,
     # The account whose spec comments may carry a Files section (default: `gh api user`; tests pass it).
-    [string] $FleetAccount
+    [string] $FleetAccount,
+    # For the tests: a JSON list shaped like `gh pr list --json number,mergedAt`, used for a time -Since.
+    [string] $MergedFile
 )
 
 function Exit-Error([string] $Why) {
@@ -94,11 +96,36 @@ if (-not $NoFetch) {
     $remote, $branch = $Main -split '/', 2
     if ($null -eq (Invoke-Git @('fetch', '--quiet', $remote, $branch))) { Exit-Error "$Main couldn't be fetched" }
 }
-$range = if ($Since -match '^[0-9a-fA-F]{7,40}$') { @("$Since..$Main") } else { @("--since=$Since", $Main) }
-$log = Invoke-Git (@('log', '--first-parent', '--format=%H%x09%s') + $range)
+# A SHA gives an exact git range. For a time, no git date says when a commit landed: the merge queue
+# builds the commit, and GitHub moves main to it later (#740: committed 23:55:41Z, merged 00:10:31Z).
+# So a time asks GitHub which PRs merged since then (mergedAt, in UTC; one call), and takes their commits
+# from main's first-parent line.
+$wanted = $null
+if ($Since -match '^[0-9a-fA-F]{7,40}$') {
+    $log = Invoke-Git @('log', '--first-parent', '--format=%H%x09%s', "$Since..$Main")
+} else {
+    try { $cutoff = [datetimeoffset]::Parse($Since, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime }
+    catch { Exit-Error "-Since isn't a SHA or a time: $Since" }
+    $mergedJson = if ($MergedFile) { Get-Content -Raw -LiteralPath $MergedFile } else {
+        $ghm = if ($env:MERGE_FEED_GH) { $env:MERGE_FEED_GH } else { 'gh' }
+        $iso = $cutoff.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $out = & $ghm pr list --repo $Repo --state merged --base main --search "merged:>=$iso" --limit 200 --json number,mergedAt 2>$null
+        if ($LASTEXITCODE -ne 0) { Exit-Error "merged PRs since $iso couldn't be read" }
+        $out -join "`n"
+    }
+    $wanted = @{}
+    foreach ($pm in @($mergedJson | ConvertFrom-Json | ForEach-Object { $_ })) {
+        if ([datetimeoffset]::Parse("$($pm.mergedAt)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime -ge $cutoff) { $wanted["$($pm.number)"] = $true }
+    }
+    $log = Invoke-Git @('log', '--first-parent', '--format=%H%x09%s', '-n', '1000', $Main)
+}
 if ($null -eq $log) { Exit-Error "git log failed for $Since on $Main" }
 $merges = @(Get-Lines $log | ForEach-Object {
         $sha, $title = $_ -split "`t", 2
+        if ($null -ne $wanted) {
+            $n = ([regex]::Matches($title, '\(#(\d+)\)') | Select-Object -Last 1)
+            if (-not $n -or -not $wanted.ContainsKey($n.Groups[1].Value)) { return }
+        }
         $pr = ([regex]::Matches($title, '\(#(\d+)\)') | Select-Object -Last 1)
         [pscustomobject]@{
             sha = $sha; title = $title

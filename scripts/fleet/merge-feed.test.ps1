@@ -96,6 +96,24 @@ try {
     Check ($out2 -match 'low signal .*heavy\.ps1: 4 issues') 'heavy.ps1 named in over 20 % of issues collapses to one line (203-206)'
     Check ($out2 -notmatch 'affects: .*#20[3-6]') "low-signal matches aren't listed one by one"
 
+    # #740's case: the merge queue builds a commit (23:55:41Z) and GitHub merges it later (00:10:31Z).
+    # A time -Since goes by GitHub's mergedAt: #901 merged after 00:00Z is listed, though its commit is
+    # dated before; #900 merged before isn't.
+    Write-File 'early.txt' "early"
+    G add -A | Out-Null
+    $env:GIT_AUTHOR_DATE = '2030-01-01T23:40:00Z'; $env:GIT_COMMITTER_DATE = '2030-01-01T23:40:00Z'
+    G commit -q -m 'merged before (#900)' | Out-Null
+    Write-File 'late.txt' "late"
+    G add -A | Out-Null
+    $env:GIT_AUTHOR_DATE = '2030-01-01T23:55:41Z'; $env:GIT_COMMITTER_DATE = '2030-01-01T23:55:41Z'
+    G commit -q -m 'merged after (#901)' | Out-Null
+    Remove-Item Env:GIT_AUTHOR_DATE, Env:GIT_COMMITTER_DATE
+    $mergedFile = Join-Path ([IO.Path]::GetTempPath()) "merge-feed-merged-$PID.json"
+    @(@{ number = 900; mergedAt = '2030-01-01T23:41:00Z' }, @{ number = 901; mergedAt = '2030-01-02T00:10:31Z' }) | ConvertTo-Json | Set-Content -LiteralPath $mergedFile -Encoding utf8
+    $out3 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since '2030-01-02T00:00:00Z' -Main main -RepoDir $repo -IssuesFile $issuesFile -MergedFile $mergedFile -NoFetch -FleetAccount fleet-account 2>&1) -join "`n"
+    Remove-Item -Force $mergedFile -ErrorAction SilentlyContinue
+    Check ($out3 -match '#901 merged after' -and $out3 -notmatch '#900') "a -Since time goes by GitHub's mergedAt, not the commit's date"
+
     $before = "$(G rev-parse HEAD) $(G branch --show-current)"
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since $start -Main main -RepoDir $repo -IssuesFile $issuesFile -NoFetch -FleetAccount fleet-account | Out-Null
     Check ("$(G rev-parse HEAD) $(G branch --show-current)" -eq $before) 'read-only: nothing moves'
