@@ -7,9 +7,17 @@
 # that run; the job only downloads its `android-debug-apk` artifact, by that
 # run's id, and publishes it with its SHA-256.
 #
-# The release is deleted and created again each time, with the tag moved to the
-# new commit: /admin lists the 30 newest releases by creation date, and an
-# updated asset would keep the old date until the build drops off the list.
+# It's one release, made once and then updated in place (#767): its tag moves to
+# the new commit and its APK, SHA256SUMS and notes are replaced, so watchers
+# aren't notified of a new release on every merge. /admin lists the 30 newest
+# releases by creation date and finds this one by its tag; with nightly test
+# builds pruned to the newest 7 (scripts/prune_test_builds.py) it stays in that
+# list.
+#
+# A run publishes only a commit newer than the one the release has: runs queue
+# rather than cancel each other mid-upload, and a slow older run that finishes
+# last, or a re-run of an older one, is skipped with a notice.
+#
 # The debug build is signed with the shared, public debug key (ADR 0011): test
 # data only, never a v* tag, never the latest release.
 #
@@ -26,9 +34,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Two merges close together leave the newer build.
+  # One at a time, queued, never cancelled mid-upload; the newer-commit check
+  # below keeps an older run from replacing a newer build (#767).
   group: debug-latest
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -76,6 +85,15 @@ jobs:
           set -eu
           tag=debug-latest
           short="${HEAD_SHA:0:7}"
+          # Only a commit newer than the one the release has (#767).
+          current="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)"
+          if [ -n "$current" ]; then
+            status="$(gh api "repos/$GH_REPO/compare/$current...$HEAD_SHA" --jq .status)"
+            if [ "$status" != ahead ]; then
+              echo "::notice title=Skipped::$short isn't newer than ${current:0:7}, which debug-latest already has ($status)"
+              exit 0
+            fi
+          fi
           {
             echo "**Debug build** of \`main\` at $short (CI run $RUN_ID), package \`app.mailcrane.debug\`."
             echo
@@ -89,13 +107,22 @@ jobs:
             cat dist/SHA256SUMS
             echo '```'
           } > notes.md
-          # Created again rather than updated, with the tag moved (see the top).
           if gh release view "$tag" > /dev/null 2>&1; then
-            gh release delete "$tag" --yes --cleanup-tag
-          elif gh api "repos/$GH_REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
-            gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$tag"
+            # Updated in place (see the top): the tag moves, the assets and notes are replaced.
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$HEAD_SHA" -F force=true > /dev/null
+            for asset in $(gh release view "$tag" --json assets --jq '.assets[].name'); do
+              gh release delete-asset "$tag" "$asset" --yes
+            done
+            gh release upload "$tag" dist/mailcrane-debug-latest.apk dist/SHA256SUMS --clobber
+            gh release edit "$tag" --title "Debug build $short (test data only)" --notes-file notes.md \
+              --prerelease --latest=false
+          else
+            # The first time, or after someone deleted it by hand: a stale tag goes first.
+            if [ -n "$current" ]; then
+              gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$tag"
+            fi
+            gh release create "$tag" dist/mailcrane-debug-latest.apk dist/SHA256SUMS \
+              --prerelease --latest=false --target "$HEAD_SHA" \
+              --title "Debug build $short (test data only)" --notes-file notes.md
           fi
-          gh release create "$tag" dist/mailcrane-debug-latest.apk dist/SHA256SUMS \
-            --prerelease --latest=false --target "$HEAD_SHA" \
-            --title "Debug build $short (test data only)" --notes-file notes.md
           echo "::notice title=Published::$tag at $short"
