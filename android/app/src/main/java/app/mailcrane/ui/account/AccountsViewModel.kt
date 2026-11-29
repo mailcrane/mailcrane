@@ -6,10 +6,12 @@ import app.mailcrane.StartLog
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.RemoveAccountFailure
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.StartView
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,11 @@ import javax.inject.Inject
 data class AccountsState(
     /** Null until the saved accounts are read. */
     val accounts: List<AccountSummary>? = null,
+    /**
+     * The saved accounts couldn't be read at start (#792). The app shows that, with Try again, never the
+     * first-run screen, which would look like every account was gone.
+     */
+    val loadFailed: Boolean = false,
     /** The account shown; null when there are none. */
     val currentId: Long? = null,
     /** Removing an account failed. */
@@ -89,8 +96,28 @@ class AccountsViewModel
         val state: StateFlow<AccountsState> = _state.asStateFlow()
 
         init {
-            viewModelScope.launch {
-                val accounts = core.listAccounts()
+            viewModelScope.launch { start() }
+        }
+
+        private var starting: Job? = null
+
+        /** The start screen's Try again after the accounts couldn't be read (#792). */
+        fun retryStart() {
+            // A second tap while a try is running does nothing (#808 review).
+            if (starting?.isActive == true) return
+            _state.update { it.copy(loadFailed = false) }
+            starting = viewModelScope.launch { start() }
+        }
+
+        private suspend fun start() {
+            run {
+                val accounts =
+                    try {
+                        core.listAccounts()
+                    } catch (_: SyncFailure) {
+                        _state.update { it.copy(loadFailed = true) }
+                        return
+                    }
                 val view = settings.startView.first()
                 val choice =
                     startChoice(
@@ -121,8 +148,18 @@ class AccountsViewModel
             listed: List<AccountSummary>? = null,
             startInUnified: Boolean? = null,
             startFolderId: Long? = null,
+            /** An account just removed: never kept on screen, even if the re-read fails (#808 review). */
+            removed: Long? = null,
         ) {
-            val accounts = listed ?: core.listAccounts()
+            // A failed re-read keeps the accounts shown (#792), less one just removed; the next change reads
+            // again.
+            val accounts =
+                listed ?: try {
+                    core.listAccounts()
+                } catch (_: SyncFailure) {
+                    if (removed == null) return
+                    _state.value.accounts?.filterNot { it.id == removed } ?: return
+                }
             val current =
                 accounts.firstOrNull { it.id == preferred }?.id
                     ?: accounts.firstOrNull { it.id == _state.value.currentId }?.id
@@ -182,7 +219,7 @@ class AccountsViewModel
                 } catch (_: RemoveAccountFailure) {
                     _state.update { it.copy(removeFailed = true) }
                 }
-                reload(preferred = _state.value.currentId?.takeIf { it != id })
+                reload(preferred = _state.value.currentId?.takeIf { it != id }, removed = id)
             }
         }
     }

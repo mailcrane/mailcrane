@@ -139,6 +139,7 @@ class UniffiComposeCore(
             try {
                 suggestContacts(dbPath, accountId, prefix, limit.coerceAtLeast(0).toUInt())
             } catch (_: ContactsFailure) {
+                // Suggestions only (#792): none is right, typing the address still works.
                 emptyList()
             }
         }
