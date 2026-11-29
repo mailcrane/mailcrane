@@ -17,8 +17,8 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
 3. it is a draft, its CI hasn't passed on its head (`ci-ok` into main,
    `build` into website), it has a merge conflict, or a review thread is
    unresolved;
-4. its diff touches `android/` without `qa-verified` or `qa-light`
-   (rule 53); into website, anything outside `website/` and
+4. its diff touches `android/` without QA's `mailbot-qa/passed` status
+   on the head (rule 53, #762; the labels are display); into website, anything outside `website/` and
    `docs/changelog.d/`;
 5. the head isn't -ReviewedHead (the commit review cleared), which is
    required.
@@ -172,11 +172,12 @@ if ($website) {
 }
 $android = @($files | Where-Object { $_ -like 'android/*' })
 if ($android.Count -gt 0) {
-    $qa = @($labels | Where-Object { $_ -in 'qa-verified', 'qa-light' })
-    if ($qa.Count -eq 0) {
-        Exit-Refused "it changes $($android.Count) file(s) under android/ and has neither qa-verified nor qa-light."
+    # QA's pass on this exact head (#762): a label belongs to the PR, not to the commit QA tested.
+    $qaPass = Get-QaPass $Repo $head $me.Trim()
+    if (-not $qaPass) {
+        Exit-Refused "it changes $($android.Count) file(s) under android/ and QA hasn't passed this head: no $QaStatusContext status on $($head.Substring(0, 7)) (qa-pass.ps1 sets it)."
     }
-    Write-Output "merge: android/ changed; QA: $($qa -join ', ')."
+    Write-Output "merge: android/ changed; QA $($qaPass.Level) on this head."
 }
 
 # 5. The head review cleared.

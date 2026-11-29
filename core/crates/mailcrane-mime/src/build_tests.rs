@@ -449,3 +449,28 @@ fn new_message_ids_are_unique_and_safe() {
         .expect("id")
         .ends_with("@localhost"));
 }
+
+#[test]
+fn an_outgoing_attachment_name_follows_the_received_name_rules() {
+    // #711: bidi controls and paths went out as is; now every outgoing name goes through
+    // safe_filename, the same rules as a received name saved to disk.
+    let cases = [
+        ("invoice\u{202E}fdp.exe", "invoicefdp.exe"),
+        ("../../etc/passwd", "passwd"),
+        (r"a/b\c.pdf", "c.pdf"),
+        ("CON.txt", "_CON.txt"),
+        ("\u{202E}\u{2066}", "attachment"),
+    ];
+    for (name, want) in cases {
+        let mut message = draft();
+        message.attachments = vec![OutgoingAttachment {
+            filename: name.into(),
+            mime_type: "application/octet-stream".into(),
+            bytes: b"x".to_vec(),
+        }];
+        let raw = build_message(&message).expect("build");
+        let parsed = parse_message(&raw).expect("parse");
+        let got = parsed.attachments.first().and_then(|a| a.filename.clone());
+        assert_eq!(got.as_deref(), Some(want), "{name:?}");
+    }
+}

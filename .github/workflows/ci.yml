@@ -13,7 +13,14 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
+#   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
+#   qa-gate       on a pull request: fails while it has needs-qa and not
+#                 qa-verified or qa-light, so the merge queue waits for QA (#606)
 #   ci-ok         passes only if every job above passed or was rightly skipped
+#
+# A push to main that came through the merge queue builds only android-apk:
+# the queue already ran everything on that exact commit (#752). Push runs on
+# main are never cancelled, so every merge gets an APK.
 #   auto-ready    marks a green fleet draft ready for review, unless it has the
 #                 wip label (#639)
 #
@@ -43,12 +50,22 @@
 #
 # Third-party actions are pinned to a commit SHA; the comment gives the
 # version it was taken from.
+# A pull request also runs on `labeled` and `unlabeled`, so qa-gate sees QA's
+# label. Such a run skips the build jobs when every one this change needs
+# already passed for this exact commit (nothing in the code changed), and runs
+# them otherwise (also while the push's own run is still building them).
+#
+# label and qa-gate run main's scripts/pr_checks.py (checked out at the base
+# commit), never the PR's own, so a PR can't decide its own labels or gate.
+# A PR that adds a pr_checks.py command can't use it here until it merges.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    # labeled/unlabeled: qa-gate re-checks when QA labels the PR (#606).
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   # Ready for GitHub's merge queue; does nothing until it is turned on.
   merge_group:
   workflow_dispatch:
@@ -57,9 +74,16 @@ permissions:
   contents: read
 
 concurrency:
-  # The event too, so a hand-started run doesn't cancel main's push run.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # The event too, so a hand-started run doesn't cancel main's push run. A
+  # label change gets its own group, so labelling a PR never cancels the
+  # builds of the push before it (#606); a later label change cancels an
+  # earlier one, which is fine: qa-gate reads the labels as they are now.
+  group: >-
+    ci-${{ github.event_name }}-${{ github.ref }}-${{
+    contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) && 'labels' || 'code' }}
+  # A push to main is never cancelled, so every merge gets its APK (#752);
+  # after a queued merge that run builds only the APK, so it's short.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,12 +94,19 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # On a label change: whether CI's own jobs already passed for this commit
+      # (#606). On a push to main: whether the merge queue's CI already passed on
+      # this commit (#752).
+      actions: read
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
       apk: ${{ steps.pick.outputs.apk }}
       windows: ${{ steps.pick.outputs.windows }}
       fleet: ${{ steps.pick.outputs.fleet }}
+      prior: ${{ steps.pick.outputs.prior }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,9 +143,16 @@ jobs:
         id: pick
         env:
           EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           set -eu
+          : > "$RUNNER_TEMP/changed.txt"
+          prior=false
           base=""
           case "$EVENT" in
             pull_request) base="$(git rev-parse HEAD^1)" ;;
@@ -133,6 +171,7 @@ jobs:
             # --no-renames: a move out of android/ lists its old path too.
             files="$(git diff --name-only --no-renames "$base" HEAD)"
             printf 'changed files:\n%s\n' "$files"
+            printf '%s\n' "$files" > "$RUNNER_TEMP/changed.txt"
             android=false
             core=false
             fleet_files=false
@@ -176,14 +215,206 @@ jobs:
             fleet="$fleet_scripts"
             if [ "$workflows" = true ]; then fleet=true; fi
           fi
-          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet"
+          # A label change alone (#606): the code is as it was, so builds that
+          # already passed for this commit aren't run again. Every job this
+          # change needs must have passed, or they all run.
+          if [ "$EVENT" = pull_request ] && { [ "$ACTION" = labeled ] || [ "$ACTION" = unlabeled ]; }; then
+            # Only this repository's CI workflow counts: a job another workflow
+            # names `test` must never stand in for CI's own (#606 review).
+            jobs_dir="$RUNNER_TEMP/ci-jobs"
+            mkdir -p "$jobs_dir"
+            gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=50" \
+              --jq '.workflow_runs' > "$jobs_dir/runs.json" || echo '[]' > "$jobs_dir/runs.json"
+            for id in $(jq -r '.[] | select(.path == ".github/workflows/ci.yml") | .id' "$jobs_dir/runs.json"); do
+              gh api "repos/$REPO/actions/runs/$id/jobs" --paginate --jq '.jobs[]' | jq -s . > "$jobs_dir/$id.json" || true
+            done
+            passed="$(python3 scripts/pr_checks.py ci-passed "$jobs_dir/runs.json" "$jobs_dir" || true)"
+            has() { printf '%s\n' "$passed" | grep -qx "$1"; }
+            ok=true
+            [ "$lint" = false ] || has lint || ok=false
+            [ "$linux" = false ] || { has test && has android-lint && has android-test; } || ok=false
+            [ "$apk" = false ] || has android-apk || ok=false
+            [ "$windows" = false ] || has windows || ok=false
+            [ "$fleet" = false ] || has fleet || ok=false
+            if [ "$ok" = true ]; then
+              echo "label change: every needed build already passed for $HEAD_SHA"
+              lint=false
+              linux=false
+              apk=false
+              windows=false
+              fleet=false
+              prior=true
+            fi
+          fi
+          # A push to main that came through the merge queue (#752): the queue ran
+          # the full CI on this exact commit (main moves to the group's commit),
+          # so only the APK is built, for QA and debug-latest. Any other push to
+          # main, one that didn't come through the queue, runs everything.
+          if [ "$EVENT" = push ]; then
+            queued="$(gh api "repos/$REPO/actions/runs?event=merge_group&head_sha=$SHA&status=success" \
+              --jq '[.workflow_runs[] | select(.name == "CI")] | length' || echo 0)"
+            if [ "${queued:-0}" -gt 0 ]; then
+              echo "this commit passed CI in the merge queue: building the APK only"
+              lint=false
+              linux=false
+              windows=false
+              fleet=false
+              apk=true
+            fi
+          fi
+          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior"
           {
             echo "lint=$lint"
             echo "linux=$linux"
             echo "apk=$apk"
             echo "windows=$windows"
             echo "fleet=$fleet"
+            echo "prior=$prior"
           } >> "$GITHUB_OUTPUT"
+
+      # Code changes need a changelog fragment, unless the PR is labelled
+      # no-changelog (#606). Names and types are checked above.
+      - name: A changelog fragment is there
+        if: github.event_name == 'pull_request'
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$LABELS"
+
+  # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
+  # security. Plain pull_request, never pull_request_target, and only for
+  # this repository's branches: a fork's token can't label, and fork PRs are
+  # labelled by hand.
+  label:
+    if: >-
+      github.event_name == 'pull_request' &&
+      contains(fromJSON('["opened", "synchronize", "reopened"]'), github.event.action) &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # main's rules, not the PR's (see the top of this file).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Label by path
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -eu
+          if [ ! -f scripts/pr_checks.py ]; then
+            # Only until #606 is on main.
+            echo "main has no scripts/pr_checks.py yet: nothing to label"
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          # A push that changes the PR's own app code makes QA's verdict stale:
+          # its labels go, and the PR waits for QA again. A merge of main keeps them.
+          if [ "$ACTION" = synchronize ]; then
+            pushed="$RUNNER_TEMP/pushed.txt"
+            gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename' > "$pushed" || rm -f "$pushed"
+            if [ "$(python3 scripts/pr_checks.py qa-stale "$RUNNER_TEMP/files.txt" "$pushed")" = stale ]; then
+              current="$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')"
+              for stale in qa-verified qa-light; do
+                if printf '%s\n' "$current" | grep -qx "$stale"; then
+                  echo "the push changed the app: removing $stale"
+                  gh pr edit "$PR" --repo "$REPO" --remove-label "$stale"
+                fi
+              done
+            fi
+          fi
+          want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" | paste -sd, -)"
+          echo "labels: ${want:-none}"
+          [ -z "$want" ] && exit 0
+          # qa-light never stays beside needs-qa: it would let the change past qa-gate.
+          if printf '%s' "$want" | grep -q 'needs-qa'; then
+            gh pr edit "$PR" --repo "$REPO" --add-label "$want" --remove-label qa-light
+          else
+            gh pr edit "$PR" --repo "$REPO" --add-label "$want"
+          fi
+
+  # Fails while the PR waits for QA (#606). It reads the PR's labels now,
+  # not the event's: labels the label job just set raise no new event. Whether
+  # QA passed is QA's mailbot-qa/passed status on this exact head (#762, rule
+  # 100), never a label: a label stays on after an app change QA never saw.
+  qa-gate:
+    if: always() && github.event_name == 'pull_request'
+    needs: [label]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      # QA's mailbot-qa/passed status on the head (#762).
+      statuses: read
+    steps:
+      # main's rules, not the PR's (see the top of this file).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: QA has checked it, if it needs QA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FLEET: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -eu
+          if [ ! -f scripts/pr_checks.py ]; then
+            # Only until #606 is on main.
+            echo "main has no scripts/pr_checks.py yet: no gate"
+            exit 0
+          fi
+          labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
+          echo "labels: $labels"
+          # QA's pass on this exact head: the newest mailbot-qa/passed status is
+          # success and was set by the fleet's account. Without FLEET_ACCOUNT it
+          # fails closed: a same-repository PR's own workflow could post the
+          # status as github-actions[bot] (#762 review).
+          if [ -z "$FLEET" ]; then
+            echo "::warning::FLEET_ACCOUNT isn't set, so no QA status counts as a pass."
+          fi
+          gh api "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" > "$RUNNER_TEMP/statuses.json" \
+            || echo '[]' > "$RUNNER_TEMP/statuses.json"
+          set +e
+          passed="$(python3 scripts/pr_checks.py qa-passed "$RUNNER_TEMP/statuses.json" "$FLEET")"
+          code=$?
+          set -e
+          if [ "$code" = 2 ]; then
+            # Until #762 is on main, main's pr_checks.py has no qa-passed: the same
+            # rule inline, also failing closed without FLEET_ACCOUNT.
+            passed=false
+            if [ -n "$FLEET" ]; then
+              passed="$(jq -r --arg fleet "$FLEET" \
+                '[.[] | select(.context == "mailbot-qa/passed")][0] | (.state == "success" and .creator.login == $fleet)' \
+                "$RUNNER_TEMP/statuses.json" || echo false)"
+            fi
+          fi
+          [ "$passed" = true ] || passed=false
+          echo "QA passed this head: $passed"
+          set +e
+          python3 scripts/pr_checks.py qa-gate "$labels" "$passed"
+          code=$?
+          set -e
+          # Until #762 is on main, main's pr_checks.py takes only the labels
+          # (exit 2 is its usage error).
+          if [ "$code" = 2 ]; then
+            python3 scripts/pr_checks.py qa-gate "$labels"
+          else
+            exit "$code"
+          fi
 
   lint:
     needs: changes
@@ -478,7 +709,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
+    needs: [changes, label, qa-gate, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -506,12 +737,24 @@ jobs:
           NEED_APK: ${{ needs.changes.outputs.apk }}
           NEED_WINDOWS: ${{ needs.changes.outputs.windows }}
           NEED_FLEET: ${{ needs.changes.outputs.fleet }}
+          PRIOR: ${{ needs.changes.outputs.prior }}
+          LABEL: ${{ needs.label.result }}
+          QA_GATE: ${{ needs.qa-gate.result }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
             "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
             "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
             "fleet ($NEED_FLEET): $FLEET"
+          echo "label=$LABEL qa-gate=$QA_GATE prior=$PRIOR"
           [ "$CHANGES" = success ] || exit 1
+          # The labeller only runs on some events; when it ran, it must have
+          # worked, or qa-gate could miss needs-qa.
+          case "$LABEL" in success | skipped) ;; *) exit 1 ;; esac
+          # On a pull request qa-gate always runs and must pass (#606).
+          if [ "$EVENT" = pull_request ]; then
+            [ "$QA_GATE" = success ] || exit 1
+          fi
           # check <needed> <result>
           check() {
             case "$2" in

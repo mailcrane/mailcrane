@@ -64,6 +64,22 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
+# Free text goes to gh through a file, never as an argument: Windows PowerShell 5.1 doesn't escape
+# embedded double quotes for native programs, so a body with " was split (#811).
+function New-BodyFile([string] $Text) {
+    $path = [IO.Path]::GetTempFileName()
+    [IO.File]::WriteAllText($path, $Text, (New-Object Text.UTF8Encoding $false))
+    return $path
+}
+
+# A PR comment, its body passed through a file. $null when gh failed.
+function Add-PrComment([string] $Text) {
+    $file = New-BodyFile $Text
+    $r = Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body-file', $file)
+    Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+    return $r
+}
+
 function Get-Head {
     $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid')
     if (-not $json) { Exit-Error "#$Pr couldn't be read" }
@@ -88,7 +104,7 @@ if ($Revoke) {
     }
     # The label stands for the current head: revoking an older commit leaves it alone.
     if ($target -eq $head) { [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'review-cleared')) }
-    [void](Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: clearance taken back: $($Reason.Trim())"))
+    [void](Add-PrComment "**${seat}:** #$Pr ${short}: clearance taken back: $($Reason.Trim())")
     Write-Output "clear: #$Pr $short clearance taken back."
     exit 0
 }
@@ -116,7 +132,7 @@ if ($null -eq (Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', 
     Exit-Error "the status is set on $short, but the review-cleared label couldn't be added"
 }
 $text = if ("$Note".Trim()) { $Note.Trim() } else { 'no findings, cleared' }
-if ($null -eq (Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: $text"))) {
+if ($null -eq (Add-PrComment "**${seat}:** #$Pr ${short}: $text")) {
     Exit-Error "#$Pr $short is cleared (status and label), but the comment couldn't be posted"
 }
 Write-Output "clear: #$Pr $short cleared (status on $head, label, comment)."

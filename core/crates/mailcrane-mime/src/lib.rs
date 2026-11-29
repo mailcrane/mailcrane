@@ -11,6 +11,7 @@ pub mod address;
 pub mod auth;
 pub mod bidi;
 pub mod build;
+pub mod filename;
 mod headers;
 pub mod limits;
 mod model;
@@ -30,6 +31,7 @@ pub use build::{
     build_message, format_date, new_message_id, AddressField, BuildError, OutgoingAttachment,
     OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
+pub use filename::safe_filename;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, UnsanitisedHtml};
 pub use sanitize::{
     sanitize_html, LinkText, SanitizeOptions, SanitizedHtml, MAX_LINKS, MAX_LINK_TEXT_CHARS,
@@ -252,7 +254,7 @@ pub fn inline_part(raw: &[u8], content_id: &str) -> Result<Option<InlinePart>, M
 }
 
 /// One attached part, decoded, with its file name (as sent; not safe to
-/// use as a path, see the core's `sanitize_filename`).
+/// use as a path, see [`safe_filename`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttachmentData {
     pub filename: Option<String>,
@@ -359,7 +361,9 @@ mod tests {
             names,
             [
                 Some("Été à Paris – photo.png".to_owned()),
-                Some("notesBcc: x@evil.example.txt".to_owned()),
+                // The line break never survives; the colon goes too since #711 (the received-name
+                // rules: not allowed in a Windows file name).
+                Some("notesBcc x@evil.example.txt".to_owned()),
                 Some("attachment".to_owned()),
             ]
         );

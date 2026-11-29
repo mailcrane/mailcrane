@@ -9,7 +9,9 @@ use std::time::Duration;
 use mailcrane_imap::{save_folder_list, ImapAuth, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, FolderId, FolderRole, Security, Store, StoreError};
 
-use crate::account::credentials::{credential, refresh_if_needed, Credential, CredentialError};
+use crate::account::credentials::{
+    credential, needs_sign_in, refresh_if_needed, refresh_refused, Credential, CredentialError,
+};
 use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::secrets::SecretStore;
 use crate::sync::{log_failure, ImapLogin, SyncError};
@@ -35,7 +37,21 @@ pub fn imap_login(
         Ok(Credential::Password(mut p)) => ImapAuth::Password(Secret::new(std::mem::take(&mut *p))),
         Ok(Credential::OAuth(token)) => ImapAuth::XOAuth2(Secret::new(token.as_str())),
         Err(CredentialError::Storage) => return Err(SyncErrorKind::Storage),
-        Err(_) => return Err(SyncErrorKind::Auth),
+        // An OAuth account with no access token: sign in again only if its
+        // refresh token is gone (#663); otherwise it just couldn't be
+        // refreshed (offline), so the network is to blame.
+        Err(CredentialError::ReauthRequired) => {
+            return Err(match needs_sign_in(store, secrets, account) {
+                Ok(true) => SyncErrorKind::SignInAgain,
+                // Refused by the provider: permanent (#740 review).
+                Ok(false) if refresh_refused(store, account) => SyncErrorKind::Auth,
+                Ok(false) => SyncErrorKind::Network,
+                Err(_) => SyncErrorKind::Storage,
+            });
+        }
+        Err(CredentialError::Missing | CredentialError::Refused) => {
+            return Err(SyncErrorKind::Auth)
+        }
     };
     let security = match row.details.imap_security {
         Security::Tls => ImapSecurity::ImplicitTls,
@@ -84,7 +100,20 @@ pub async fn connect(
 ) -> Result<Session, SyncErrorKind> {
     remote_account(store, account)?;
     match refresh_if_needed(store, secrets, account, &[], OAUTH_TIMEOUT).await {
-        Err(CredentialError::ReauthRequired) => return Err(SyncErrorKind::Auth),
+        // The provider refused the refresh token (and it was deleted): no
+        // login is tried, and the app asks the user to sign in again (#663).
+        // Sign in again only if the refresh token is really gone (#740
+        // review): an unknown provider, say, is a permanent login error.
+        Err(CredentialError::ReauthRequired) => {
+            return Err(match needs_sign_in(store, secrets, account) {
+                Ok(true) => SyncErrorKind::SignInAgain,
+                Ok(false) => SyncErrorKind::Auth,
+                Err(_) => SyncErrorKind::Storage,
+            })
+        }
+        // The provider refused the refresh (not invalid_grant): permanent,
+        // so live updates stop instead of retrying (#740 review).
+        Err(CredentialError::Refused) => return Err(SyncErrorKind::Auth),
         Err(CredentialError::Storage) => return Err(SyncErrorKind::Storage),
         // Not reachable now: try the cached token.
         Err(CredentialError::Missing) | Ok(()) => {}

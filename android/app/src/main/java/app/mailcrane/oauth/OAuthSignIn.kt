@@ -47,6 +47,14 @@ object OAuthSignIn {
     private val resultsFlow = MutableSharedFlow<OAuthResult>(extraBufferCapacity = 4)
     val results: SharedFlow<OAuthResult> = resultsFlow.asSharedFlow()
 
+    /**
+     * Who started the sign-in now open in the browser (#740 review): results are broadcast, so each listener
+     * acts only on its own. Null for one started without an owner (adding an account).
+     */
+    @Volatile
+    var owner: String? = null
+        private set
+
     internal fun report(result: OAuthResult) {
         resultsFlow.tryEmit(result)
     }
@@ -56,7 +64,9 @@ object OAuthSignIn {
         context: Context,
         provider: OAuthProviderConfig,
         loginHint: String?,
+        owner: String? = null,
     ): Boolean {
+        this.owner = owner
         val url =
             try {
                 Uri.parse(oauthBegin(provider, loginHint).url)
