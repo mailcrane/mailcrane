@@ -200,7 +200,11 @@ private class FakeMailbox(
     var accountFolders: List<FolderSummary> = emptyList()
     var forGood = 0
 
+    /** Holds the count back until completed, as a slow database would (#579). */
+    var countGate: CompletableDeferred<Unit>? = null
+
     override suspend fun countDeletedForGood(selection: BulkSelection): Int {
+        countGate?.await()
         actionFailure?.let { throw it }
         return forGood
     }
@@ -984,6 +988,50 @@ class MessageListViewModelTest {
             assertEquals("deletes the swiped conversation", listOf(4L), selection.threadIds)
             assertEquals(MessageAction.Delete, action)
             assertFalse(undoable)
+        }
+
+    @Test
+    fun aSecondDeleteSwipeWhileTheFirstIsCountedIsDroppedAndTheFirstRowStaysAway() =
+        runTest {
+            // #579: the second swipe used to pass the guard while the first was still being counted.
+            val gate = CompletableDeferred<Unit>()
+            val core =
+                FakeMailbox(stored = 3).apply {
+                    forGood = 3
+                    countGate = gate
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.swipeThread(swipedThread(), SwipeAction.DELETE)
+            assertEquals("the first row stays swiped away", 4L, vm.state.value.deleteForGoodThread)
+            vm.swipeThread(swipedThread().copy(threadId = 5), SwipeAction.DELETE)
+            gate.complete(Unit)
+            assertEquals(3, vm.state.value.confirmDeleteForGood)
+            assertEquals("still the first one's question", 4L, vm.state.value.deleteForGoodThread)
+            vm.confirmDeleteForGood()
+            val deleted = core.bulkCalls.single().first
+            assertEquals("only the first is deleted", listOf(4L), deleted.threadIds)
+            assertEquals(
+                "deleted: the row stays away until the list drops it (#882 review)",
+                4L,
+                vm.state.value.deleteForGoodThread,
+            )
+            vm.cancelDeleteForGood()
+
+            // Answered: the next swipe asks again.
+            vm.swipeThread(swipedThread().copy(threadId = 5), SwipeAction.DELETE)
+            assertEquals(5L, vm.state.value.deleteForGoodThread)
+            vm.cancelDeleteForGood()
+            assertNull("cancelled: the row comes back", vm.state.value.deleteForGoodThread)
+        }
+
+    @Test
+    fun archivingConversationsAlreadyInArchiveSaysSo() =
+        runTest {
+            // #579: the core's AlreadyArchived is said, not a generic failure.
+            val core = FakeMailbox(stored = 3).apply { actionFailure = ActionFailure.AlreadyArchived() }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.swipeThread(swipedThread(), SwipeAction.ARCHIVE)
+            assertEquals(R.string.bulk_already_archived, vm.notices.first())
         }
 
     @Test

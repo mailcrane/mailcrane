@@ -1364,3 +1364,93 @@ async fn an_opposite_action_while_one_is_being_sent_is_queued_not_cancelled() {
         .flags;
     assert!(local.flagged);
 }
+
+/// #579: archiving a message that is already in Archive is said by the core
+/// (`AlreadyArchived`), not decided by the app from the folder's role, and
+/// nothing is queued.
+#[tokio::test]
+async fn archiving_a_message_already_in_archive_is_already_archived() {
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let archive = s.folder("Archive");
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(archive).await.expect("sync");
+    }
+    session.logout().await;
+    let archived = s
+        .store
+        .list_messages(archive, 10, 0)
+        .expect("list")
+        .first()
+        .map(|m| m.id)
+        .expect("the archived copy");
+    let result = apply_action(&s.store, &[archived], Action::Archive, NOW, &events);
+    assert!(
+        matches!(result, Err(ActionError::AlreadyArchived)),
+        "{result:?}"
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+
+    // A selection of only archived messages is too; one mixing in an Inbox
+    // message archives that one (#882 review).
+    let all = apply_bulk_action(&s.store, &[archived], Action::Archive, NOW, &events);
+    assert!(matches!(all, Err(ActionError::AlreadyArchived)), "{all:?}");
+    let inbox = s.message(2);
+    let mixed = apply_bulk_action(&s.store, &[archived, inbox], Action::Archive, NOW, &events)
+        .expect("archives the rest");
+    assert_eq!(mixed.messages, [inbox]);
+}
+
+/// #882 review: Gmail's All Mail holds every message, so archiving from it
+/// isn't "already archived" (it may still be labelled Inbox); it stays the
+/// silent nothing-to-do it was.
+#[tokio::test]
+async fn archiving_from_gmail_all_mail_is_not_already_archived() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .gmail_layout()
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let all_mail = s.folder("[Gmail]/All Mail");
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(all_mail).await.expect("sync");
+    }
+    session.logout().await;
+    let id = s
+        .store
+        .list_messages(all_mail, 10, 0)
+        .expect("list")
+        .first()
+        .map(|m| m.id)
+        .expect("in All Mail");
+    let result = apply_action(&s.store, &[id], Action::Archive, NOW, &events);
+    assert!(
+        matches!(result, Ok(Some(Applied { queued: false, .. }))),
+        "{result:?}"
+    );
+}

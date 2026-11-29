@@ -224,7 +224,8 @@ fn run_rules(
     for action in flags.into_iter().chain(moving) {
         match apply_action(store, &[header.id], action, now, listener) {
             Ok(Some(a)) if a.queued => applied += 1,
-            Ok(_) => {}
+            // Already in Archive: nothing to do, not a failure (#882 review).
+            Ok(_) | Err(crate::actions::ActionError::AlreadyArchived) => {}
             Err(crate::actions::ActionError::Store(e)) => return Err(e),
             // No Archive folder, a folder that's gone: skip that action.
             Err(_) => tracing::warn!(?action, "a rule's action could not be applied"),

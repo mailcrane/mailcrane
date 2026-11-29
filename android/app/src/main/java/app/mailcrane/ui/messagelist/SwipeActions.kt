@@ -38,6 +38,9 @@ internal suspend fun runSwipeAction(
         null
     } catch (_: ActionFailure.NoArchiveFolder) {
         R.string.action_no_archive_folder
+    } catch (_: ActionFailure.AlreadyArchived) {
+        // Already in Archive or All Mail: the core says so (#579), rather than "Archived".
+        R.string.conversation_already_archived
     } catch (_: ActionFailure.Waking) {
         // Coming back from snooze (#504): said as such, not as a generic failure.
         R.string.action_waking

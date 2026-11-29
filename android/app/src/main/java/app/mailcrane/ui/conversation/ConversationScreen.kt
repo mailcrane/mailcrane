@@ -42,7 +42,6 @@ import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.CoreEvent
-import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
@@ -215,29 +214,15 @@ class ConversationViewModel
             }
         }
 
-        private fun archive(message: MessageSummary) {
-            viewModelScope.launch {
-                val role =
-                    try {
-                        foldersOf(message.accountId).find { it.id == message.folderId }?.role
-                    } catch (_: SyncFailure) {
-                        null
-                    }
-                // Already in Archive (or Gmail's All Mail): the core would change nothing, so say that rather
-                // than "Archived".
-                if (role == FolderRole.ARCHIVE || role == FolderRole.ALL_MAIL) {
-                    _notices.send(R.string.conversation_already_archived)
-                } else {
-                    run(
-                        message.id,
-                        message.accountId,
-                        MessageAction.Archive,
-                        undoable = true,
-                        swipe = SwipeAction.ARCHIVE,
-                    )
-                }
-            }
-        }
+        // Already in Archive (or Gmail's All Mail) is the core's to say (#579): runSwipeAction shows it.
+        private fun archive(message: MessageSummary) =
+            run(
+                message.id,
+                message.accountId,
+                MessageAction.Archive,
+                undoable = true,
+                swipe = SwipeAction.ARCHIVE,
+            )
 
         // The account of the message the Move dialog is for (#839).
         private var movingAccount = 0L
@@ -474,27 +459,31 @@ fun ConversationContent(
         }
         LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("conversation")) {
             items(messages, key = { it.id }) { message ->
-                SwipeableRow(
-                    right = swipe.right,
-                    left = swipe.left,
-                    a11yLabel = { swipeA11yLabel(it, message) },
-                    onSwipe = { swipe.onSwipe(message, it) },
-                    removesRow = ::conversationSwipeRemovesRow,
-                ) {
-                    MessageRow(
-                        message = message,
-                        now = now,
-                        locale = locale,
-                        modifier = Modifier.clickable { onOpenMessage(message.id) },
-                        showAccount = false,
-                        // Inside a conversation each message shows its time too (#399).
-                        dateStyle = RowDateStyle.CONVERSATION,
+                // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
+                // the rows below close the gap, as in the list (#579, #341).
+                Column(Modifier.animateItem()) {
+                    SwipeableRow(
+                        right = swipe.right,
+                        left = swipe.left,
+                        a11yLabel = { swipeA11yLabel(it, message) },
+                        onSwipe = { swipe.onSwipe(message, it) },
+                        removesRow = ::conversationSwipeRemovesRow,
+                    ) {
+                        MessageRow(
+                            message = message,
+                            now = now,
+                            locale = locale,
+                            modifier = Modifier.clickable { onOpenMessage(message.id) },
+                            showAccount = false,
+                            // Inside a conversation each message shows its time too (#399).
+                            dateStyle = RowDateStyle.CONVERSATION,
+                        )
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 24.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant,
                     )
                 }
-                HorizontalDivider(
-                    modifier = Modifier.padding(start = 24.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
             }
         }
     }
