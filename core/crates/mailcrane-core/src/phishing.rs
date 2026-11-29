@@ -8,7 +8,9 @@
 //! Results the sender wrote into the message themselves are ignored.
 //! Nothing is looked up online.
 
-use mailcrane_mime::auth::{summarize, trusted_results_with, AuthSummary};
+use mailcrane_mime::auth::{
+    gmail_results, summarize, trusted_results_with, AuthSummary, TraceHeader,
+};
 use mailcrane_mime::ParsedMessage;
 
 mod display_name;
@@ -43,16 +45,43 @@ pub struct SenderCheck {
     pub display_name_warning: Option<DisplayNameWarning>,
 }
 
+/// The provider's trusted Authentication-Results header among `trace`, if
+/// any. The account's authserv-id setting (M5-08) takes priority when set
+/// ([`trusted_results_with`]). Otherwise a Gmail account (`gmail`, #441)
+/// trusts only Gmail's own header by order ([`gmail_results`]: exactly one
+/// right below its receipt hop), and any other account gets the default rule.
+pub fn trusted_header<'a>(
+    trace: &'a [TraceHeader],
+    provider_authserv_id: Option<&str>,
+    gmail: bool,
+) -> Option<&'a str> {
+    match provider_authserv_id {
+        Some(id) => trusted_results_with(trace, Some(id)),
+        None if gmail => gmail_results(trace),
+        None => trusted_results_with(trace, None),
+    }
+}
+
 /// Reads the trusted authentication results of `parsed` and checks the
 /// display name of its first From address. `provider_authserv_id` is the
 /// account's setting (M5-08), if any: see [`trusted_results_with`].
 pub fn sender_check(parsed: &ParsedMessage, provider_authserv_id: Option<&str>) -> SenderCheck {
+    sender_check_for(parsed, provider_authserv_id, false)
+}
+
+/// [`sender_check`] for an account that may be Gmail (#441): see
+/// [`trusted_header`].
+pub fn sender_check_for(
+    parsed: &ParsedMessage,
+    provider_authserv_id: Option<&str>,
+    gmail: bool,
+) -> SenderCheck {
     let from = parsed.from.first();
     let from_domain = from
         .and_then(|a| a.email.rsplit_once('@'))
         .map(|(_, d)| d)
         .unwrap_or_default();
-    let trusted = trusted_results_with(&parsed.trace, provider_authserv_id);
+    let trusted = trusted_header(&parsed.trace, provider_authserv_id, gmail);
     let auth = summarize(trusted.unwrap_or_default(), from_domain);
     SenderCheck {
         trusted: trusted.is_some(),

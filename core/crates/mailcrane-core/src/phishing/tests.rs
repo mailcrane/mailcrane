@@ -333,3 +333,39 @@ fn the_forged_gmail_fixture() {
     assert_eq!(sender_check(&parsed, Some("mx.google.com")).verdict, None);
     assert!(!sender_check(&parsed, Some("mx.google.com")).trusted);
 }
+
+/// #441: a Google account gets Gmail's verdict without the server name setting, by header order;
+/// a forged second mx.google.com header, another account, or the setting behave as decided.
+#[test]
+fn a_google_account_gets_gmails_verdict_without_the_setting() {
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        parse_message(&std::fs::read(&path).expect("fixture")).expect("parses")
+    };
+    let gmail = fixture("auth-gmail.eml");
+    let check = sender_check_for(&gmail, None, true);
+    assert!(check.trusted);
+    assert_eq!(check.verdict, Some(AuthVerdict::Verified));
+    // Not a Google account: nothing without the setting, as before.
+    assert_eq!(sender_check_for(&gmail, None, false).verdict, None);
+    assert_eq!(sender_check(&gmail, None).verdict, None);
+    // The setting still works, and takes priority.
+    assert_eq!(
+        sender_check_for(&gmail, Some("mx.google.com"), false).verdict,
+        Some(AuthVerdict::Verified)
+    );
+    assert_eq!(
+        sender_check_for(&gmail, Some("mx.example.org"), true).verdict,
+        None,
+        "a setting naming another server wins over the Gmail rule"
+    );
+    // Forged layouts give no verdict for a Google account.
+    for name in ["auth-gmail-forged.eml", "auth-gmail-forged-second.eml"] {
+        let check = sender_check_for(&fixture(name), None, true);
+        assert!(!check.trusted, "{name}");
+        assert_eq!(check.verdict, None, "{name}");
+    }
+}

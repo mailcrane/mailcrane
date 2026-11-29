@@ -515,6 +515,59 @@ pub fn trusted_results_with<'a>(
     confirmed
 }
 
+/// Gmail's own Authentication-Results, for a Google account without the
+/// authserv-id setting (#441, the lead's decision of 29 Nov). It relies on
+/// header order, which a sender can't control, not on Google removing forged
+/// headers: everything Gmail adds on receipt sits above the message's own
+/// headers. Fail-closed:
+///
+/// - the receipt hop is the topmost Received (after at most
+///   [`MAX_LITERAL_HOPS`] leading address-literal hops, Gmail's internal ones,
+///   #398) and its `by` must end in `.google.com`;
+/// - in the run of Authentication-Results right below that hop, before any
+///   other Received, there must be **exactly one** with authserv-id
+///   `mx.google.com` (without case or a trailing dot). None, or two (one is
+///   forged and there's no telling which), gives `None`.
+///
+/// Only that header is returned: the caller reads its clauses alone, so a
+/// clause Gmail left out is never filled from another header.
+pub fn gmail_results(trace: &[TraceHeader]) -> Option<&str> {
+    let mut literal = 0usize;
+    let mut hop = None;
+    for (i, header) in trace.iter().enumerate() {
+        if let TraceHeader::Received(r) = header {
+            if literal < MAX_LITERAL_HOPS && by_is_ip_literal(r) {
+                literal = literal.saturating_add(1);
+                continue;
+            }
+            hop = Some((i, r));
+            break;
+        }
+    }
+    let (at, receipt) = hop?;
+    let by = received_by(receipt)?;
+    let by = by.trim_end_matches('.').to_ascii_lowercase();
+    if !by.ends_with(".google.com") {
+        return None;
+    }
+    let mut ours = trace
+        .get(at.saturating_add(1)..)?
+        .iter()
+        .map_while(|h| match h {
+            TraceHeader::AuthenticationResults(a) => Some(a.as_str()),
+            TraceHeader::Received(_) => None,
+        })
+        .filter(|a| {
+            let id = strip_comments(a);
+            let id = id.split(';').next().unwrap_or_default();
+            let id = id.split_whitespace().next().unwrap_or_default();
+            id.trim_end_matches('.')
+                .eq_ignore_ascii_case("mx.google.com")
+        });
+    let first = ours.next()?;
+    ours.next().is_none().then_some(first)
+}
+
 /// The first Authentication-Results header with authserv-id `id` in the run
 /// of them at the start of `rest`, before any Received header.
 fn right_below<'a>(rest: &'a [TraceHeader], id: &str) -> Option<&'a str> {

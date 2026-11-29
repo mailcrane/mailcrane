@@ -671,8 +671,9 @@ pub fn get_message(
             let provider_id = store
                 .provider_authserv_id_for_message(id)
                 .map_err(|_| storage())?;
+            let gmail = store.is_gmail_for_message(id).map_err(|_| storage())?;
             detail.sender_check =
-                Some(phishing::sender_check(&parsed, provider_id.as_deref()).into());
+                Some(phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into());
             // Trusted image senders (#555): only for an authenticated From.
             let offer = trusted_images::image_trust_offer(&parsed, provider_id.as_deref());
             if offer.is_some() {

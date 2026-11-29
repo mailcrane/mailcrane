@@ -613,3 +613,94 @@ fn a_bare_ipv4_by_is_never_a_provider() {
     many.push(ar(pass));
     assert_eq!(trusted_results_with(&many, Some("mx.example.org")), None);
 }
+
+// --- #441: Gmail's own header by order, without the setting ----------------
+
+#[test]
+fn gmail_results_takes_the_one_mx_google_header_right_below_the_receipt_hop() {
+    let trace = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
+    assert_eq!(gmail_results(&trace), Some(GMAIL_PASS));
+    // Other providers' headers in the run don't matter; the authserv-id is compared without case
+    // or a trailing dot.
+    let mixed = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar("arc.example; none"),
+        ar("MX.Google.com.; dkim=pass header.i=@example.net"),
+    ];
+    assert_eq!(
+        gmail_results(&mixed),
+        Some("MX.Google.com.; dkim=pass header.i=@example.net")
+    );
+}
+
+/// Fail-closed: two mx.google.com headers in the run (one is forged: a sender's message can start
+/// with one, right below Gmail's own), none, or a receipt hop outside google.com, give nothing.
+#[test]
+fn gmail_results_fails_closed() {
+    let forged =
+        "mx.google.com; dkim=pass header.i=@bank.example; dmarc=pass header.from=bank.example";
+    let two = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar(GMAIL_PASS),
+        ar(forged),
+    ];
+    assert_eq!(gmail_results(&two), None, "two: no telling which is forged");
+    let none = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar("evil.example; dkim=pass"),
+    ];
+    assert_eq!(gmail_results(&none), None);
+    // A forged one below the sender's own hop isn't in the run.
+    let below = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        rcv("from laptop.example.net by mail.example.net; Thu, 26 Nov 2026 14:29:00 -0800"),
+        ar(forged),
+    ];
+    assert_eq!(gmail_results(&below), None);
+    for by in [
+        "from a by mx.evil.example with ESMTP; Thu",
+        "from a by google.com.evil.example with ESMTP; Thu",
+        "from a by evilgoogle.com with ESMTP; Thu",
+    ] {
+        let trace = [rcv(GMAIL_INTERNAL), rcv(by), ar(GMAIL_PASS)];
+        assert_eq!(gmail_results(&trace), None, "{by}");
+    }
+    assert_eq!(gmail_results(&[ar(GMAIL_PASS)]), None, "no receipt hop");
+    assert_eq!(gmail_results(&[]), None);
+}
+
+/// Never merged: when Gmail's own header has no `dmarc`, the header returned is Gmail's alone,
+/// so a forged `dmarc=pass` lower down can't fill it in.
+#[test]
+fn gmail_results_never_fills_a_clause_from_another_header() {
+    let own = "mx.google.com; dkim=pass header.i=@example.net";
+    let trace = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar(own),
+        rcv("from laptop.example.net by mail.example.net; Thu, 26 Nov 2026 14:29:00 -0800"),
+        ar("mx.google.com; dmarc=pass header.from=example.net"),
+    ];
+    assert_eq!(gmail_results(&trace), Some(own));
+    assert_eq!(summarize(own, "example.net").dmarc, AuthResult::None);
+}
+
+#[test]
+fn the_gmail_fixtures() {
+    let trace = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        crate::parse_message(&std::fs::read(&path).expect("fixture"))
+            .expect("parses")
+            .trace
+    };
+    assert!(gmail_results(&trace("auth-gmail.eml")).is_some());
+    assert_eq!(gmail_results(&trace("auth-gmail-forged.eml")), None);
+    assert_eq!(gmail_results(&trace("auth-gmail-forged-second.eml")), None);
+}

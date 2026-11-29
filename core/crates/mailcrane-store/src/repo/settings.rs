@@ -166,6 +166,26 @@ impl Store {
             .flatten())
     }
 
+    /// Whether the message's account is a Gmail account (#441): signed in with
+    /// Google, or on Gmail's IMAP host. Every account reaches its server over
+    /// TLS (`imap_security` allows only TLS and STARTTLS), and a local-only
+    /// account is never Gmail. The sender check then trusts Gmail's own
+    /// header by order (`ServerQuirk::GmailAuthResults`).
+    pub fn is_gmail_for_message(&self, message: crate::MessageId) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT a.local_only = 0 AND (COALESCE(a.oauth_provider = 'google', 0) \
+                 OR lower(rtrim(a.imap_host, '.')) IN ('imap.gmail.com', 'imap.googlemail.com')) \
+                 FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 JOIN accounts a ON a.id = f.account_id WHERE m.id = ?1",
+                params![message.0],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Sets the account's provider authserv-id, or clears it with `None`.
     /// Returns whether the account exists. An id that isn't a valid host
     /// name (see [`is_valid_authserv_id`]) is refused and nothing changes.
