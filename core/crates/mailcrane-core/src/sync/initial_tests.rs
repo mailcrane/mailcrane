@@ -386,7 +386,10 @@ async fn unknown_folder_and_message_are_errors_not_panics() {
             _ => None,
         })
         .collect();
-    assert_eq!(kinds, vec![SyncErrorKind::NotFound, SyncErrorKind::MessageGone]);
+    assert_eq!(
+        kinds,
+        vec![SyncErrorKind::NotFound, SyncErrorKind::MessageGone]
+    );
 }
 
 #[tokio::test]

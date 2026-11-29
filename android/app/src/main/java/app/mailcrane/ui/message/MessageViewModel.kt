@@ -172,6 +172,7 @@ class MessageViewModel
     ) : ViewModel() {
         /** The message shown: the one opened, or where it moved to (#748). */
         private var messageId: Long = openedId
+
         @AssistedFactory
         interface Factory {
             fun create(messageId: Long): MessageViewModel

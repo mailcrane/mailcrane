@@ -85,7 +85,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.R
-import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.InlinePart
@@ -93,6 +92,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
