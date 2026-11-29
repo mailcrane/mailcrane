@@ -114,6 +114,13 @@ fun MailboxScreen(
     LaunchedEffect(state.selectedFolderId) { state.selectedFolderId?.let { folderShown(it) } }
     val selected = state.selected
     val loadError = state.loadError
+    // Debug builds: whether an open request reaches the mailbox, and in which state (#926), ids only.
+    LaunchedEffect(openMessageId) {
+        if (openMessageId != null) {
+            val folder = selected?.id
+            NavLog.event("open request in mailbox: message $openMessageId, folder $folder, error ${loadError != null}")
+        }
+    }
     when {
         selected != null -> {
             // The open message is kept here until there is app-wide navigation. The list keeps its

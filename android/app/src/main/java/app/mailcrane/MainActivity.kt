@@ -28,6 +28,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import app.mailcrane.NavLog
 import app.mailcrane.contacts.LocalContactPhotos
 import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
@@ -73,6 +74,8 @@ class MainActivity : FragmentActivity() {
         val message = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
         val account = intent?.getLongExtra(EXTRA_ACCOUNT_ID, 0L) ?: 0L
         if (message > 0 && account > 0) openRequest = account to message
+        // Debug builds: where an open request goes (#926), ids only.
+        if (message > 0) NavLog.event("open request read: account $account message $message")
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -89,7 +92,11 @@ class MainActivity : FragmentActivity() {
         applySystemBarStyle(systemDark)
         super.onCreate(savedInstanceState)
         StartLog.activityRecreated = savedInstanceState != null
-        if (savedInstanceState == null) readOpenRequest(intent)
+        if (savedInstanceState == null) {
+            readOpenRequest(intent)
+        } else if (intent?.hasExtra(EXTRA_MESSAGE_ID) == true) {
+            NavLog.event("open request not read: activity recreated with saved state")
+        }
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
         // user allowed screenshots.
         lifecycleScope.launch {
