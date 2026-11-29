@@ -29,7 +29,9 @@ permissions:
   issues: read
   # /admin's data (#689): CI runs and their jobs, read only.
   actions: read
-  # The exit criteria (#689): each merged PR's review status and ci-ok check, read only.
+  # The exit criteria (#689): merged PRs (GraphQL's PullRequest needs this), their review
+  # status and ci-ok check, read only.
+  pull-requests: read
   statuses: read
   checks: read
 
