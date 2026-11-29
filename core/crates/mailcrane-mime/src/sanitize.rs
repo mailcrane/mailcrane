@@ -360,17 +360,6 @@ fn filter_attribute<'a>(
 /// declarations that hide it are also kept so the second stage can see them
 /// (the image is then removed).
 fn filter_style(style: &str, is_img: bool) -> String {
-    // A box with its own size and scrolling overflow clips what's inside
-    // (`height:0;overflow:auto` hides a remote image as `overflow:hidden`
-    // would, #1003), so on a sized element overflow stays visible.
-    let sized = style.split(';').any(|d| {
-        d.split_once(':').is_some_and(|(n, _)| {
-            matches!(
-                n.trim().to_ascii_lowercase().as_str(),
-                "height" | "max-height" | "width" | "max-width"
-            )
-        })
-    });
     let mut out: Vec<String> = Vec::new();
     for declaration in style.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -388,9 +377,7 @@ fn filter_style(style: &str, is_img: bool) -> String {
             || keyword_allowed(&name, value)
             || (policy::COLOUR_ONLY_CSS_PROPERTIES.contains(&name.as_str()) && is_colour(value))
             || (is_img && hides_image(&name, value));
-        let clips = sized && name.starts_with("overflow") && name != "overflow-wrap";
-        let pushes_away = name.starts_with("margin") && margin_too_negative(value);
-        if allowed && !clips && !pushes_away && css_value_is_safe(value) {
+        if allowed && !pulls_out_of_reach(&name, value) && css_value_is_safe(value) {
             let important = if important { " !important" } else { "" };
             out.push(format!("{name}:{value}{important}"));
         }
@@ -398,32 +385,48 @@ fn filter_style(style: &str, is_img: bool) -> String {
     out.join(";")
 }
 
-/// A margin pulling its box far enough to move it out of sight (#1003): any
-/// value below -20px (or -15pt), -1em/rem/ex/ch, or -2%, and any negative
-/// value in another unit (`-1in`, `-50vw`). Small negative margins, which
-/// layouts use to close a gap, stay.
-fn margin_too_negative(value: &str) -> bool {
-    value.split_whitespace().any(|part| {
-        let Some(number) = part.strip_prefix('-') else {
-            return false;
-        };
-        let split = number
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .unwrap_or(number.len());
-        let (n, unit) = number.split_at(split);
-        let Ok(n) = n.parse::<f32>() else {
-            // Not a number after the minus: not a length this understands.
-            return true;
-        };
-        match unit.to_ascii_lowercase().as_str() {
-            "" => n > 0.0,
-            "px" => n > 20.0,
-            "pt" => n > 15.0,
-            "em" | "rem" | "ex" | "ch" => n > 1.0,
-            "%" => n > 2.0,
-            _ => n > 0.0,
-        }
-    })
+/// Whether the declaration can move content left of or above the page's
+/// start, where no scrolling reaches it (#1003): a remote image there loads
+/// unseen without counting as a tracker. Content pushed right or down can be
+/// scrolled to, so only these go:
+///
+/// - any negative margin: small ones add up over nested boxes;
+/// - any negative `text-indent`;
+/// - a negative `letter-spacing` or `word-spacing`, except down to -0.2em,
+///   which is less than a letter or a space is wide, so each still moves the
+///   line forward and they can't add up to a backwards jump.
+fn pulls_out_of_reach(name: &str, value: &str) -> bool {
+    let negatives = || {
+        value
+            .split_whitespace()
+            .filter_map(|part| part.strip_prefix('-'))
+            .filter(|n| {
+                n.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == '.')
+            })
+    };
+    match name {
+        _ if name.starts_with("margin") => negatives().any(|n| !is_zero(n)),
+        "text-indent" => negatives().any(|n| !is_zero(n)),
+        "letter-spacing" | "word-spacing" => negatives().any(|n| {
+            let in_em = n
+                .strip_suffix("em")
+                .filter(|v| !v.ends_with('r'))
+                .and_then(|v| v.parse::<f32>().ok());
+            !is_zero(n) && !in_em.is_some_and(|e| e <= 0.2)
+        }),
+        _ => false,
+    }
+}
+
+/// `n` (a length without its sign) is zero: `0`, `0px`, `0.0em`.
+fn is_zero(n: &str) -> bool {
+    let digits: String = n
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    digits.parse::<f32>().is_ok_and(|v| v == 0.0)
 }
 
 /// A value and whether it ended in one `!important` (`! important`, any
@@ -669,6 +672,37 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Parses `12`, `12px` (and nothing else) as pixels.
+/// A CSS length of at most [`policy::TRACKER_MAX_PX`] pixels, in any unit
+/// (#1003 self-review: `max-width:0`, `width:0em` and `0.1in` shrink an image
+/// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
+/// phone.
+fn tiny_length(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    let end = v
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(v.len());
+    let (number, unit) = v.split_at(end);
+    let Ok(n) = number.parse::<f32>() else {
+        return false;
+    };
+    let px = match unit.trim() {
+        "" | "px" => n,
+        "pt" => n * 4.0 / 3.0,
+        "pc" => n * 16.0,
+        "in" => n * 96.0,
+        "cm" => n * 96.0 / 2.54,
+        "mm" => n * 96.0 / 25.4,
+        "q" => n * 96.0 / 101.6,
+        "em" | "rem" => n * 16.0,
+        "ex" | "ch" => n * 8.0,
+        "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
+        _ => return false,
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let max = policy::TRACKER_MAX_PX as f32;
+    px <= max
+}
+
 fn parse_px(value: &str) -> Option<u32> {
     let v = value.trim().to_ascii_lowercase();
     let digits = v.strip_suffix("px").unwrap_or(&v).trim();
@@ -710,7 +744,12 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     let prop = prop.trim().to_ascii_lowercase();
                     // A kept `!important` mustn't hide a tracker (#967 self-review).
                     let (val, _) = split_important(val.trim());
-                    if matches!(prop.as_str(), "width" | "height") && tiny(val) {
+                    // Its own size in any unit, `max-` ones too (#1003 self-review).
+                    if matches!(
+                        prop.as_str(),
+                        "width" | "height" | "max-width" | "max-height"
+                    ) && tiny_length(val)
+                    {
                         return Some(TrackerKind::Tiny);
                     }
                     if hides_image(&prop, val) {

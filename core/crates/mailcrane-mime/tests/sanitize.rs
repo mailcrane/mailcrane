@@ -580,9 +580,8 @@ fn layout_keywords_are_kept() {
         ("float:left", "float:left"),
         ("clear:both", "clear:both"),
         ("box-sizing:border-box", "box-sizing:border-box"),
-        ("overflow:auto", "overflow:auto"),
-        ("overflow-x:auto", "overflow-x:auto"),
-        ("overflow-y:scroll", "overflow-y:scroll"),
+        ("overflow:visible", "overflow:visible"),
+        ("overflow-x:visible", "overflow-x:visible"),
         ("word-break:break-all", "word-break:break-all"),
         ("overflow-wrap:anywhere", "overflow-wrap:anywhere"),
     ] {
@@ -605,6 +604,10 @@ fn layout_properties_with_other_values_are_dropped() {
         // Hiding a wrapper would hide a remote image from the tracker check (#967 review).
         "display:none",
         "overflow:hidden",
+        // A scrolling box clips once something holds it small (#1003).
+        "overflow:auto",
+        "overflow-x:auto",
+        "overflow-y:scroll",
         "overflow-y:clip",
         "word-break:auto-phrase",
         "overflow-wrap:url(x)",
@@ -806,53 +809,100 @@ fn a_wrapper_cant_hide_a_remote_image_from_the_tracker_check() {
 }
 
 #[test]
-fn a_sized_scrolling_box_or_a_far_margin_cant_hide_a_remote_image() {
-    // #1003: `overflow:auto|scroll` clips on a box with its own size, as `overflow:hidden` would, and a far negative
-    // margin moves a box out of sight. Neither is kept, so the image shows (or is counted, if tiny).
+fn nothing_can_pull_a_remote_image_out_of_reach() {
+    // #1003: a scrolling box clips once anything holds it small, and a negative offset moves content left of or
+    // above the page's start, where no scrolling reaches it. None of these is kept.
     let cases = [
         ("overflow:auto;height:0", "overflow"),
         ("overflow-y:scroll;max-height:0", "overflow"),
-        ("overflow-x:auto;width:0", "overflow"),
-        ("max-width:1px;overflow:scroll", "overflow"),
+        ("display:table-cell;overflow:auto", "overflow"),
         ("margin-left:-9999px", "margin"),
-        ("margin:0 0 0 -100em", "margin"),
-        ("margin-top:-50%", "margin"),
-        ("margin-left:-5in", "margin"),
+        ("margin-left:-20px", "margin"),
+        ("margin:0 0 0 -1em", "margin"),
+        ("font-size:10000px;margin-left:-1em", "margin"),
+        ("margin-top:-2%", "margin"),
+        ("text-indent:-9999px", "text-indent"),
+        ("text-indent:-1em", "text-indent"),
+        ("letter-spacing:-3px", "letter-spacing"),
+        ("word-spacing:-1em", "word-spacing"),
+        ("letter-spacing:-0.5rem", "letter-spacing"),
     ];
     for (wrapper, dropped) in cases {
         let out = run(
             &format!("<div style=\"{wrapper}\"><img src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\"></div>"),
             true,
         );
-        let style = out
-            .html
-            .split("<div")
-            .nth(1)
-            .and_then(|d| d.split('>').next())
-            .unwrap_or_default()
-            .to_owned();
-        assert!(!style.contains(dropped), "{wrapper}: {}", out.html);
+        assert!(
+            !out.html.contains(&format!("{dropped}:")),
+            "{wrapper}: {}",
+            out.html
+        );
     }
-    // On an image too: pushed out of sight, it isn't kept that way.
+    // Small negative margins add up over nested boxes, so even -1px goes.
+    let nested = format!(
+        "{}<img src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">{}",
+        "<div style=\"margin-left:-1px\">".repeat(50),
+        "</div>".repeat(50)
+    );
+    assert!(!run(&nested, true).html.contains("margin"));
+    // On an image too.
     let out = run("<img style=\"margin-left:-9999px\" src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">", true);
     assert!(!out.html.contains("margin"), "{}", out.html);
 }
 
 #[test]
-fn ordinary_overflow_and_small_negative_margins_stay() {
-    // #1003: what layouts need is kept: scrolling where nothing sets a size, and the small negative margins
-    // that close a gap.
+fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
+    // #1003 self-review (pre-existing): `max-width:0`, `0em` and the like shrink an image as surely as `1px`.
     for style in [
-        "overflow-x:auto",
-        "overflow-y:scroll",
+        "max-width:0;max-height:0",
+        "width:0em",
+        "height:0.01in",
+        "max-height:0.1em",
+        "width:0%",
+    ] {
+        let out = run(
+            &format!("<img style=\"{style}\" src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">"),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
+    }
+    // A normal size isn't.
+    let out = run("<img style=\"max-width:100%;width:600px\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">", true);
+    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}
+
+#[test]
+fn what_layouts_need_stays() {
+    // #1003: offsets that push right or down (reachable by scrolling) and small negative spacing stay.
+    for style in [
+        "overflow:visible",
         "overflow-wrap:break-word;width:100px",
-        "margin-left:-1px",
-        "margin:0 -10px",
-        "margin-top:-0.5em",
-        "margin-left:-1%",
         "margin:0 auto",
+        "margin-left:20px",
+        "text-indent:2em",
+        "letter-spacing:-0.02em",
+        "word-spacing:-0.1em",
+        "letter-spacing:1px",
     ] {
         let out = run(&format!("<div style=\"{style}\">x</div>"), false);
         assert!(out.html.contains(style), "{style}: {}", out.html);
     }
+}
+
+#[test]
+fn the_hidden_image_fixture_keeps_no_hiding_style() -> R {
+    // AGENTS.md section 7: a fixture for the MIME change.
+    let body = layout_fixture("hidden-remote-image.eml")?;
+    let out = run(&body, true);
+    for hiding in [
+        "overflow:auto",
+        "overflow-y:scroll",
+        "margin-left:-",
+        "text-indent:-",
+        "max-width:0",
+    ] {
+        assert!(!out.html.contains(hiding), "{hiding}: {}", out.html);
+    }
+    assert_eq!(out.trackers_removed, 1, "the image shrunk by its own style");
+    Ok(())
 }
