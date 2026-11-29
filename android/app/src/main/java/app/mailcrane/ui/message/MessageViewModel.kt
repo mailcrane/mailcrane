@@ -61,14 +61,6 @@ sealed interface MessageEffect {
     data object Close : MessageEffect
 
     /**
-     * A Delete would delete message [messageId] for good (it is in Trash already, or the account has none): ask
-     * first, as the list does, and [MessageViewModel.deleteForGood] only once confirmed (#1068).
-     */
-    data class ConfirmDeleteForGood(
-        val messageId: Long,
-    ) : MessageEffect
-
-    /**
      * The message was archived, deleted or moved out of the folder. The screen shows what "After deleting
      * or moving" says (M4-15): the next or previous message, or the list.
      */
@@ -252,6 +244,14 @@ class MessageViewModel
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
         private val snoozeRefresh = Channel<Unit>(Channel.CONFLATED)
 
+        private val _confirmForGood = MutableStateFlow<Long?>(null)
+
+        /**
+         * The message a Delete would delete for good, waiting for the user's yes (#1068); null when nothing is
+         * asked. Per message (this view model's), so the question can't carry over to another one.
+         */
+        val confirmForGood: StateFlow<Long?> = _confirmForGood.asStateFlow()
+
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
 
@@ -376,9 +376,9 @@ class MessageViewModel
         fun archive(accountId: Long) = actWithUndo(MessageAction.Archive, SwipeAction.ARCHIVE, accountId)
 
         /**
-         * Moves the message to Trash with Undo, as [archive] does (#1008). One the core says a Delete deletes for
-         * good (it is in Trash already) takes the plain path, with nothing to undo and no offer. Then
-         * [MessageEffect.Left].
+         * Moves the message to Trash with Undo, as [archive] does (#1008), then [MessageEffect.Left]. One the core
+         * says a Delete deletes for good (it is in Trash already) deletes nothing yet: [confirmForGood] asks first,
+         * and [deleteForGood] deletes it once confirmed (#1068).
          */
         fun delete(accountId: Long) = actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
 
@@ -391,6 +391,7 @@ class MessageViewModel
             id: Long,
             accountId: Long,
         ) {
+            _confirmForGood.value = null
             if (id != messageId || leaving) return
             leaving = true
             viewModelScope.launch {
@@ -404,12 +405,20 @@ class MessageViewModel
                         return@launch
                     }
                 leaving = false
+                // The message checked, by its id: a body fetch may have followed it to a new id meanwhile, and the
+                // new one wasn't checked (#1088 review).
+                if (id != messageId) return@launch
                 if (stillForGood) {
-                    act(MessageAction.Delete, close = MessageEffect.Left)
+                    act(MessageAction.Delete, close = MessageEffect.Left, target = id)
                 } else {
                     actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
                 }
             }
+        }
+
+        /** The "Delete for good?" question was dismissed: the message stays (#1068). */
+        fun cancelDeleteForGood() {
+            _confirmForGood.value = null
         }
 
         /**
@@ -436,9 +445,10 @@ class MessageViewModel
                         action == MessageAction.Delete && core.countDeletedForGood(oneMessage(id, folder)) > 0
                     val offeredAt = clock.now()
                     if (forGood) {
-                        // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms.
+                        // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms. State,
+                        // not a one-off effect, so it can't wait unread and pop up at a later open (#1088 review).
                         leaving = false
-                        _effects.send(MessageEffect.ConfirmDeleteForGood(id))
+                        _confirmForGood.value = id
                         return@launch
                     }
                     core.swipeAction(id, action, undoable = true)
@@ -627,6 +637,7 @@ class MessageViewModel
             action: MessageAction,
             close: MessageEffect?,
             onRefused: () -> Unit = {},
+            target: Long = messageId,
         ) {
             // Nothing else that closes the message while an Archive, Delete or Move is on its way: the list's
             // Undo takes back the newest action, which would then be the wrong one (#1040 review).
@@ -635,9 +646,9 @@ class MessageViewModel
             viewModelScope.launch {
                 try {
                     if (action is MessageAction.ColourFlag) {
-                        colourOrder.withLock { core.applyAction(messageId, action) }
+                        colourOrder.withLock { core.applyAction(target, action) }
                     } else {
-                        core.applyAction(messageId, action)
+                        core.applyAction(target, action)
                     }
                     if (close != null) _effects.send(close)
                 } catch (e: ActionFailure) {
@@ -691,6 +702,8 @@ class MessageViewModel
         fun onHidden() {
             linkTap?.cancel()
             linkTap = null
+            // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
+            _confirmForGood.value = null
         }
 
         private suspend fun decideLink(

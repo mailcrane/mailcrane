@@ -101,7 +101,6 @@ import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
-import app.mailcrane.ui.messagelist.DeleteForGoodDialog
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
@@ -136,16 +135,12 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    // A Delete that would be for good, waiting for the user's yes (#1068): the message it was asked about.
-    var confirmForGood by rememberSaveable { mutableStateOf<Long?>(null) }
+    // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
+    val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
     confirmForGood?.let { asked ->
-        DeleteForGoodDialog(
-            count = 1,
-            onConfirm = {
-                confirmForGood = null
-                viewModel.deleteForGood(asked, accountId)
-            },
-            onDismiss = { confirmForGood = null },
+        DeleteThisForGoodDialog(
+            onConfirm = { viewModel.deleteForGood(asked, accountId) },
+            onDismiss = viewModel::cancelDeleteForGood,
         )
     }
     val back by rememberUpdatedState(onBack)
@@ -171,7 +166,6 @@ fun MessageScreen(
             when (effect) {
                 MessageEffect.Close -> back()
                 MessageEffect.Left -> left()
-                is MessageEffect.ConfirmDeleteForGood -> confirmForGood = effect.messageId
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(
@@ -826,3 +820,22 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/** "Delete this message for good?" for the open message (#1068): it's in Trash, so nothing can undo it. */
+@Composable
+private fun DeleteThisForGoodDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.message_delete_forever_title)) },
+        text = { Text(stringResource(R.string.message_delete_forever_text)) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.testTag("delete-for-good")) {
+                Text(stringResource(R.string.bulk_delete_forever_confirm), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.message_move_cancel)) } },
+    )
+}
