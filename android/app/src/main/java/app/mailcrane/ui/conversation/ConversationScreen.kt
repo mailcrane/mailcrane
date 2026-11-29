@@ -162,8 +162,9 @@ class ConversationViewModel
          */
         fun close() {
             closed = true
-            _undo.value.offer?.let { offer ->
-                if (undoTimeLeft(offer) > 0) handOff.handToList(offer)
+            val left = _undo.value
+            left.offer?.let { offer ->
+                if (undoTimeLeft(offer) > 0) handOff.handToList(offer, left.offerAccount)
                 offerDone(offer)
             }
         }
@@ -192,7 +193,7 @@ class ConversationViewModel
                 SwipeAction.ARCHIVE -> archive(message)
                 else -> {
                     val (coreAction, undoable) = swipeCoreAction(message, action) ?: return
-                    run(message.id, coreAction, undoable, action)
+                    run(message.id, message.accountId, coreAction, undoable, action)
                 }
             }
         }
@@ -204,6 +205,7 @@ class ConversationViewModel
             viewModelScope.launch {
                 try {
                     // The conversation spans folders: offer the message's account's folders, except its own.
+                    movingAccount = message.accountId
                     _moveTargets.value =
                         message.id to
                         foldersOf(message.accountId).filter { it.takesMoves && it.id != message.folderId }
@@ -226,16 +228,31 @@ class ConversationViewModel
                 if (role == FolderRole.ARCHIVE || role == FolderRole.ALL_MAIL) {
                     _notices.send(R.string.conversation_already_archived)
                 } else {
-                    run(message.id, MessageAction.Archive, undoable = true, swipe = SwipeAction.ARCHIVE)
+                    run(
+                        message.id,
+                        message.accountId,
+                        MessageAction.Archive,
+                        undoable = true,
+                        swipe = SwipeAction.ARCHIVE,
+                    )
                 }
             }
         }
+
+        // The account of the message the Move dialog is for (#839).
+        private var movingAccount = 0L
 
         /** The Move swipe, once a folder is picked. */
         fun move(folderId: Long) {
             val messageId = _moveTargets.value?.first ?: return
             _moveTargets.value = null
-            run(messageId, MessageAction.Move(folderId), undoable = false, swipe = SwipeAction.MOVE)
+            run(
+                messageId,
+                movingAccount,
+                MessageAction.Move(folderId),
+                undoable = false,
+                swipe = SwipeAction.MOVE,
+            )
         }
 
         /** The Move dialog was closed without a pick. */
@@ -258,6 +275,7 @@ class ConversationViewModel
 
         private fun run(
             messageId: Long,
+            accountId: Long,
             action: MessageAction,
             undoable: Boolean,
             swipe: SwipeAction,
@@ -271,10 +289,10 @@ class ConversationViewModel
                     // The screen has gone: the list hears about it, within the Undo window only (#815).
                     _undo.update { it.copy(inFlight = it.inFlight - 1) }
                     if (refused != null) {
-                        handOff.notice(refused)
+                        handOff.notice(refused, accountId, clock.now())
                     } else if (undoable) {
                         val offer = UndoOffer(messageId, swipe, offeredAt)
-                        if (undoTimeLeft(offer) > 0) handOff.handToList(offer)
+                        if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
                     }
                     return@launch
                 }
@@ -282,6 +300,7 @@ class ConversationViewModel
                     it.copy(
                         inFlight = it.inFlight - 1,
                         offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
+                        offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
                     )
                 }
                 if (refused != null) _notices.send(refused)
@@ -325,6 +344,8 @@ class ConversationViewModel
 data class SwipeUndo(
     val inFlight: Int = 0,
     val offer: UndoOffer? = null,
+    /** The account of [offer]'s message, for the list it may be handed to (#839). */
+    val offerAccount: Long = 0,
 )
 
 @Composable
