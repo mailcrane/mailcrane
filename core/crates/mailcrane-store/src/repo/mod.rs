@@ -4,6 +4,7 @@ mod accounts;
 mod attachments;
 mod contacts;
 mod drafts;
+mod flags_owed;
 mod folders;
 mod jmap;
 mod messages;

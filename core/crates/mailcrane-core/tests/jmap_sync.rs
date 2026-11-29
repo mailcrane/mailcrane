@@ -1359,3 +1359,47 @@ async fn an_agreeing_change_is_still_asked_for_again_after_an_undo() {
         "read, as on the server"
     );
 }
+
+/// #708 on JMAP: a change held back past the limit lets the Email state move
+/// on, and once the action is gone the owed `Email/get` brings the server's
+/// keywords back.
+#[tokio::test]
+async fn a_change_held_past_the_limit_is_owed_and_paid_once_the_action_is_gone() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    elsewhere(&s, "m2", "$flagged", true).await;
+    j.sync_folder(inbox).await.expect("first held sync");
+    let held_at = s.store.jmap_state(s.account, "Email").expect("state");
+    // One more than incremental::HOLD_SYNCS (10).
+    for _ in 0..10 {
+        j.sync_folder(inbox).await.expect("held sync");
+    }
+    assert_ne!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        held_at,
+        "the Email state moved on"
+    );
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m2"),
+        (false, true),
+        "the owed re-read brought the flag"
+    );
+}
