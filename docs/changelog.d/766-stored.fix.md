@@ -1,0 +1,1 @@
+When a server rejects an account's sign-in, Mailcrane now remembers it and stops trying to log in to that account until you sign in again, so repeated attempts can't get the account locked. Mail waiting to be sent stays in the outbox, marked with the reason, instead of failing.
