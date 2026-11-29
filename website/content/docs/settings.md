@@ -67,5 +67,6 @@ Tap an account under Accounts. The top bar shows its name and address. Below tha
 - **Account colour:** the colour of the dot that marks this account's messages in the list.
 - **Rules:** how many rules apply to this account, counting the ones for every account. Tap it to see and change them.
 - **Server settings:** the servers the account connects to: incoming and outgoing server, port, security and username. These are the settings the account was added with, and they can't be changed here. Your password is never shown.
+- **Trusted image senders:** the addresses and domains whose messages load remote images without asking. Remove one to be asked again from the next message you open.
 - **Advanced:** **My provider's authentication server name.** Set it only if your provider's security checks never show a "Verified" chip on your mail. Leave it empty if you're not sure.
 - **Remove account:** removes the account after you confirm. Its mail, drafts and password are deleted from this phone. Nothing is deleted on the mail server.

@@ -31,6 +31,8 @@ Without always-on sync, Mailcrane checks about every 15 minutes. Turn on **Setti
 
 Remote images are hidden until you tap **Load remote images**, because loading them tells the sender you opened the message. Images from known tracking services stay blocked even then.
 
+If you trust a sender, tap **Always for** their address, or **Always for** their domain, next to **Load remote images**. Their messages then load images without asking. Mailcrane offers this only when your provider's checks confirm that the message really comes from that address or domain; if a later message fails those checks, it asks again. There's no setting that loads images from everyone. To stop trusting a sender, remove them under **Settings → your account → Trusted image senders**.
+
 ## Reporting a problem
 
 For a project or website issue, search [open GitHub issues](https://github.com/mailcrane/mailcrane/issues) or start a [Discussion](https://github.com/mailcrane/mailcrane/discussions). Include the app version and platform when relevant, but never include passwords, account details, message contents, or private screenshots.
