@@ -26,7 +26,7 @@ if ($args[0] -eq 'issue' -and $args[1] -eq 'view') {
     if ($args[2] -eq $env:FAKE_MISSING) { exit 1 }
     $env:FAKE_ISSUE; exit 0
 }
-if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'user') { if ($env:FAKE_NO_USER) { exit 1 }; 'fleet-account'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'search\(') { $env:FAKE_SEARCH; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { $env:FAKE_LINKED; exit 0 }
 if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') {
@@ -159,6 +159,12 @@ $allowed = @(
     'gh issue edit 649 --add-label fleet'
 )
 foreach ($c in $allowed) { Check (-not (Test-CloseCommand $c)) "guard allows: $c" }
+
+# 8. #830: without the fleet's account the default mode refuses, even for a merged PR.
+$env:FAKE_NO_USER = '1'
+$r = Invoke-Close @('703') -Linked '[{"number":805,"mergedAt":"2026-11-28T20:00:00Z","author":{"login":"fleet-account"},"baseRefName":"main"}]'
+Remove-Item Env:\FAKE_NO_USER
+Check ($r.Code -eq 1 -and -not $r.Calls -and $r.Out -match "can't tell the fleet's account") 'no fleet account: nothing is closed'
 
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }

@@ -190,6 +190,27 @@ $gapText = ($gaps | ForEach-Object { "$($_.Issue):$($_.Missing)" }) -join ','
 Check ($gapText -eq '602:no Status,555:not on the board') "board gaps: #602 has a Seat but no Status, #555 isn't on the board; #600 is complete (got '$gapText')"
 Check (($gaps | Where-Object { $_.Issue -eq 555 }).Fix -eq "scripts/fleet/project-sync.ps1 -Item 555 -Status 'In progress' -Seat <seat>") 'a draft PR suggests In progress'
 
+# #830: with no fleet account (MERGE_FLEET_ACCOUNT empty, gh signed out) it stops instead of checking clearances.
+$noUserDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-nouser-$PID"
+New-Item -ItemType Directory -Force $noUserDir | Out-Null
+$fakeGh = Join-Path $noUserDir 'gh.ps1'
+Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'; exit 0 }
+exit 1
+'@
+$env:PR_SWEEP_GH = $fakeGh
+$savedAccount = $env:MERGE_FLEET_ACCOUNT
+Remove-Item Env:\MERGE_FLEET_ACCOUNT, Env:\PR_SWEEP_LIB -ErrorAction SilentlyContinue
+try {
+    $sweepOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1')) -join "`n"
+    $sweepCode = $LASTEXITCODE
+    Check ($sweepCode -eq 2 -and $sweepOut -match "can't tell the fleet's account") "no fleet account: it stops (got $sweepCode): $sweepOut"
+} finally {
+    Remove-Item Env:\PR_SWEEP_GH -ErrorAction SilentlyContinue
+    if ($savedAccount) { $env:MERGE_FLEET_ACCOUNT = $savedAccount }
+    Remove-Item -Recurse -Force -LiteralPath $noUserDir -ErrorAction SilentlyContinue
+}
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
