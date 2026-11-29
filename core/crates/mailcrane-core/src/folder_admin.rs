@@ -18,7 +18,7 @@
 //! - Two folders under the same parent can't have the same name.
 
 use mailcrane_imap::{mutf7, ChangeError, FolderCommandError, Session};
-use mailcrane_store::{AccountId, Folder, FolderId, NewFolder, Store, StoreError};
+use mailcrane_store::{AccountId, Folder, FolderId, FolderRole, NewFolder, Store, StoreError};
 
 /// The longest folder name accepted, in characters.
 pub const MAX_FOLDER_NAME_CHARS: usize = 100;
@@ -441,20 +441,36 @@ pub fn move_targets_in(
 
 /// The personal namespace prefix the folder list suggests, for servers
 /// that don't answer NAMESPACE and for showing the list without connecting
-/// (#325): `INBOX` plus its delimiter when the Inbox has one and every other
-/// folder is under it, as on Courier-style servers. `None` otherwise,
-/// including when the Inbox is the only folder.
+/// (#325): `INBOX` plus its delimiter when the Inbox has one and the personal
+/// folders are under it, as on Courier- and Cyrus-style servers. Personal means
+/// the special-use folders when the account has any (other namespaces in the
+/// list, such as `user.bob.Shared`, don't count; #1002), else every folder.
+/// `None` otherwise, including when the Inbox is the only folder.
 pub fn derive_namespace(folders: &[Folder]) -> Option<String> {
     let inbox = folders
         .iter()
         .find(|f| f.details.remote_name.eq_ignore_ascii_case("INBOX"))?;
     let d = delimiter_of(inbox)?;
     let prefix = format!("{}{d}", inbox.details.remote_name);
-    let mut others = folders.iter().filter(|f| f.id != inbox.id).peekable();
-    others.peek()?;
-    others
-        .all(|f| f.details.remote_name.starts_with(&prefix))
-        .then_some(prefix)
+    let others: Vec<&Folder> = folders.iter().filter(|f| f.id != inbox.id).collect();
+    if others.is_empty() {
+        return None;
+    }
+    // The special-use folders (Sent, Drafts, Trash…, RFC 6154) are always personal, never in a
+    // shared or other users' namespace (`user.bob.Shared`, RFC 2342 §5). When the account has
+    // any, they decide; folders of other namespaces in the list don't (#1002). Without any,
+    // every folder has to be under the prefix.
+    let special: Vec<&&Folder> = others
+        .iter()
+        .filter(|f| f.details.role.is_some_and(|r| r != FolderRole::Inbox))
+        .collect();
+    let under = |f: &&Folder| f.details.remote_name.starts_with(&prefix);
+    let personal = if special.is_empty() {
+        others.iter().all(under)
+    } else {
+        special.into_iter().all(under)
+    };
+    personal.then_some(prefix)
 }
 
 /// The folder a namespace prefix hangs under: `INBOX` for `INBOX.`, if it's

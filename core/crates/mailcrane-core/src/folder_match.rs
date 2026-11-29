@@ -90,7 +90,7 @@ mod tests {
     );
 
     /// Accounts and the Snoozed folder each has.
-    const ACCOUNTS: [Account; 9] = [
+    const ACCOUNTS: [Account; 12] = [
         // A top-level Snoozed.
         (&[("INBOX", "/"), ("Snoozed", "/")], Some("Snoozed")),
         (&[("INBOX", "/"), ("snoozed", "/")], Some("snoozed")),
@@ -117,13 +117,46 @@ mod tests {
         (&[("INBOX", "/"), ("Work/Snoozed", "/")], None),
         (&[("INBOX", "."), ("INBOX.Work.Snoozed", ".")], None),
         (&[("INBOX", "/")], None),
+        // #1002: another namespace in the list (`user.bob.Shared`, RFC 2342 §5). The special-use
+        // folders (Sent) are all under INBOX., so INBOX.Snoozed is Mailcrane's.
+        (
+            &[
+                ("INBOX", "."),
+                ("INBOX.Sent", "."),
+                ("user.bob.Shared", "."),
+                ("INBOX.Snoozed", "."),
+            ],
+            Some("INBOX.Snoozed"),
+        ),
+        // A special-use folder at the top: not Courier-style, so INBOX/Snoozed is the user's.
+        (
+            &[("INBOX", "/"), ("Sent", "/"), ("INBOX/Snoozed", "/")],
+            None,
+        ),
+        // No special-use folder to go by: every folder must be under INBOX.
+        (
+            &[
+                ("INBOX", "."),
+                ("user.bob.Shared", "."),
+                ("INBOX.Snoozed", "."),
+            ],
+            None,
+        ),
     ];
 
     fn list(names: &[(&str, &str)]) -> Vec<Folder> {
         names
             .iter()
             .zip(1..)
-            .map(|((n, d), id)| folder(id, n, Some(d), None))
+            .map(|((n, d), id)| {
+                // Special use by name, as a server would mark it (RFC 6154).
+                let role = match n.rsplit(['.', '/']).next() {
+                    Some("Sent") => Some(FolderRole::Sent),
+                    Some("Trash") => Some(FolderRole::Trash),
+                    _ => None,
+                };
+                folder(id, n, Some(d), role)
+            })
             .collect()
     }
 

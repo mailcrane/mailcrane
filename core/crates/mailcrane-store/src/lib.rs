@@ -21,7 +21,10 @@ macro_rules! snoozed_folder_sql {
              AND NOT EXISTS (SELECT 1 FROM folders o WHERE o.account_id = i.account_id \
                  AND o.id <> i.id \
                  AND substr(o.remote_name, 1, length(i.remote_name) + 1) \
-                     <> i.remote_name || substr(i.delimiter, 1, 1)) \
+                     <> i.remote_name || substr(i.delimiter, 1, 1) \
+                 AND ((o.role IS NOT NULL AND o.role <> 'inbox') \
+                     OR NOT EXISTS (SELECT 1 FROM folders r WHERE r.account_id = i.account_id \
+                         AND r.id <> i.id AND r.role IS NOT NULL AND r.role <> 'inbox'))) \
              ORDER BY c.remote_name LIMIT 1)))"
     };
 }
