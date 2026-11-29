@@ -18,24 +18,26 @@ pub type Finding = (usize, String);
 /// The properties in `source` declared below an `init` block of their class.
 pub fn check_source(source: &str) -> Vec<Finding> {
     let mut found = Vec::new();
-    // The indent of the newest `init {` whose class is still open.
-    let mut init_indent: Option<usize> = None;
+    // The indents of the `init {` blocks whose classes are still open, outermost first: a nested
+    // class or object with its own `init` doesn't make the outer one's forgotten when it closes.
+    let mut inits: Vec<usize> = Vec::new();
     for (i, line) in source.lines().enumerate() {
         let text = line.trim_start();
         if text.is_empty() || text.starts_with("//") || text.starts_with('*') {
             continue;
         }
         let indent = line.len() - text.len();
-        if let Some(n) = init_indent {
-            if indent < n {
-                // The class closed (or a sibling at an outer level began).
-                init_indent = None;
-            } else if indent == n && is_initialized_property(text) {
-                found.push((i + 1, text.to_owned()));
-            }
+        // A line further out closes the classes of the inits deeper than it.
+        while inits.last().is_some_and(|&n| indent < n) {
+            inits.pop();
         }
-        if text.starts_with("init {") || text == "init{" || text.starts_with("init{") {
-            init_indent = Some(indent);
+        if inits.last() == Some(&indent) && is_initialized_property(text) {
+            found.push((i + 1, text.to_owned()));
+        }
+        if (text.starts_with("init {") || text.starts_with("init{"))
+            && inits.last() != Some(&indent)
+        {
+            inits.push(indent);
         }
     }
     found
@@ -55,8 +57,25 @@ fn is_initialized_property(text: &str) -> bool {
         "final ",
     ];
     let mut rest = text;
-    while let Some(m) = MODIFIERS.iter().find(|m| rest.starts_with(**m)) {
-        rest = &rest[m.len()..];
+    loop {
+        if let Some(m) = MODIFIERS.iter().find(|m| rest.starts_with(**m)) {
+            rest = &rest[m.len()..];
+        } else if let Some(after) = rest.strip_prefix('@') {
+            // An annotation on the same line (`@Volatile`, `@JvmField`, `@Suppress("x")`).
+            let end = after
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == ':'))
+                .unwrap_or(after.len());
+            let mut tail = &after[end..];
+            if tail.starts_with('(') {
+                let Some(close) = tail.find(')') else {
+                    return false;
+                };
+                tail = &tail[close + 1..];
+            }
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
     }
     if !(rest.starts_with("val ") || rest.starts_with("var ")) {
         return false;
@@ -123,7 +142,7 @@ mod tests {
             .filter(|(_, l)| l.contains("// flagged"))
             .map(|(i, _)| i + 1)
             .collect();
-        assert_eq!(want.len(), 4, "the fixture marks four");
+        assert_eq!(want.len(), 6, "the fixture marks six");
         assert_eq!(lines, want);
     }
 
