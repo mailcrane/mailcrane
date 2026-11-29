@@ -110,10 +110,15 @@ jobs:
           if gh release view "$tag" > /dev/null 2>&1; then
             # Updated in place (see the top): the tag moves, the assets and notes are replaced.
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$HEAD_SHA" -F force=true > /dev/null
-            for asset in $(gh release view "$tag" --json assets --jq '.assets[].name'); do
-              gh release delete-asset "$tag" "$asset" --yes
-            done
+            # Upload first (--clobber replaces the same names), so the release is never
+            # without an APK; then drop any asset under another name.
             gh release upload "$tag" dist/mailcrane-debug-latest.apk dist/SHA256SUMS --clobber
+            for asset in $(gh release view "$tag" --json assets --jq '.assets[].name'); do
+              case "$asset" in
+                mailcrane-debug-latest.apk | SHA256SUMS) ;;
+                *) gh release delete-asset "$tag" "$asset" --yes ;;
+              esac
+            done
             gh release edit "$tag" --title "Debug build $short (test data only)" --notes-file notes.md \
               --prerelease --latest=false
           else
