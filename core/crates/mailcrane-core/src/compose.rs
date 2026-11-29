@@ -516,7 +516,16 @@ pub async fn send(
     options: &SendOptions,
 ) -> Result<SendReport, SendError> {
     let prepared = prepare_send(store, secrets, draft, options)?;
-    send_prepared(prepared).await
+    let result = send_prepared(prepared).await;
+    if matches!(result, Err(SendError::SignInAgain)) {
+        // The server rejected the credentials (#867 review): no more logins.
+        crate::account::stored::record_sign_out(
+            store,
+            draft.account_id,
+            mailcrane_store::SignInScope::Sending,
+        );
+    }
+    result
 }
 
 /// Sends over JMAP (RFC 8621 §7): imports the message, submits it with the

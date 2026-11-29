@@ -218,3 +218,22 @@ async fn a_refused_refresh_is_a_permanent_login_error_not_offline() {
     assert!(!refresh_refused(&store, account));
     assert!(stored::imap_login(&store, &secrets, account, None).is_ok());
 }
+
+#[test]
+fn a_signed_out_account_is_never_logged_in_on_the_pool_path_either() {
+    // #867 review: the pool, IDLE and prefetch log in through imap_login; it refuses too.
+    let (store, secrets, account) = oauth_account();
+    keep_refresh_token(&secrets, account);
+    store
+        .set_sign_in_needed(
+            account,
+            mailcrane_store::SignInScope::Receiving,
+            mailcrane_store::SignInMethod::OAuth,
+            1,
+        )
+        .expect("signed out");
+    assert_eq!(
+        stored::imap_login(&store, &secrets, account, None).err(),
+        Some(SyncErrorKind::SignInAgain)
+    );
+}

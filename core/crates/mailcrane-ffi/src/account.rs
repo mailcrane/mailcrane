@@ -502,10 +502,59 @@ pub(crate) async fn sign_in_again_with(
     }
     crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, account_id)
         .map_err(|_| AddAccountError::SaveFailed)?;
-    // Signed in again: every scope may log in again (#766).
-    Store::open(db_path)
-        .and_then(|store| store.clear_sign_in_needed(mailcrane_store::AccountId(account_id)))
-        .map_err(|_| AddAccountError::SaveFailed)
+    // Signed in again: every scope may log in again (#766). Best effort: the
+    // tokens are kept either way, and the next sign-in clears it (#867 review).
+    let cleared = Store::open(db_path)
+        .and_then(|store| store.clear_sign_in_needed(mailcrane_store::AccountId(account_id)));
+    if cleared.is_err() {
+        tracing::warn!(account = account_id, "couldn't clear the sign-out");
+    }
+    Ok(())
+}
+
+/// Saves a new password for a password account the server signed out
+/// (#766), once it logs in to the account's own stored servers; then sync and
+/// sending resume. The server and username stay as stored. A refusal keeps
+/// the old password.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn update_password(
+    db_path: String,
+    account_id: i64,
+    password: String,
+) -> Result<(), AddAccountError> {
+    crate::worker::on_worker_thread(move || async move {
+        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        update_password_with(
+            &db_path,
+            secrets.as_ref(),
+            account_id,
+            password,
+            &core::SetupOptions::default(),
+        )
+        .await
+    })
+    .await
+    .unwrap_or(Err(AddAccountError::NotReady))
+}
+
+pub(crate) async fn update_password_with(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    account_id: i64,
+    password: String,
+    options: &core::SetupOptions,
+) -> Result<(), AddAccountError> {
+    let password = Secret::from_string(password);
+    let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+    mailcrane_core::account::stored::update_password(
+        &store,
+        secrets,
+        mailcrane_store::AccountId(account_id),
+        &password,
+        options,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 async fn add_with(
@@ -961,6 +1010,74 @@ mod tests {
         )
         .await;
         assert_eq!(got, Err(AddAccountError::AlreadyAdded));
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_password_account_signs_in_again_with_a_checked_password() {
+        // #867 review: a password account had no way to clear its sign-out. update_password checks the
+        // new password against the account's own stored servers, then saves it and clears the state,
+        // and mail that waited is due at once. A wrong one keeps the old secret and the state.
+        use mailcrane_core::secrets::SecretKey;
+        use mailcrane_testkit::{FakeImap, FakeSmtp};
+        let imap = FakeImap::builder()
+            .user("alice@example.org", "s3cret-value")
+            .start()
+            .await
+            .expect("fake imap");
+        let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+        let secrets = mailcrane_testkit::MemorySecretStore::new();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("mailcrane.sqlite");
+        let db_path = db_path.to_str().expect("utf-8 path");
+        let mut config = config();
+        config.imap = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(imap.starttls_addr().port()),
+            security: ConnectionSecurity::StartTls,
+        };
+        config.smtp = ServerConfig {
+            host: "localhost".into(),
+            port: u32::from(smtp.addr().port()),
+            security: ConnectionSecurity::Tls,
+        };
+        let options = core::SetupOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        };
+        let id = add_with(db_path, &secrets, config, "s3cret-value".into(), &options)
+            .await
+            .expect("account added");
+        let account = mailcrane_store::AccountId(id);
+        let store = Store::open(db_path).expect("store");
+        store
+            .set_sign_in_needed(
+                account,
+                mailcrane_store::SignInScope::Receiving,
+                mailcrane_store::SignInMethod::Password,
+                1,
+            )
+            .expect("signed out");
+
+        assert_eq!(
+            update_password_with(db_path, &secrets, id, "wrong".into(), &options).await,
+            Err(AddAccountError::AuthFailed {
+                server: MailServer::Imap
+            })
+        );
+        assert!(
+            !store.sign_in_needed(account).expect("read").is_empty(),
+            "still signed out"
+        );
+
+        update_password_with(db_path, &secrets, id, "s3cret-value".into(), &options)
+            .await
+            .expect("signed in again");
+        assert!(store.sign_in_needed(account).expect("read").is_empty());
+        let saved = secrets
+            .get(&SecretKey::account_password(id))
+            .expect("read")
+            .expect("saved");
+        assert_eq!(saved.expose(), b"s3cret-value");
     }
 
     #[tokio::test]

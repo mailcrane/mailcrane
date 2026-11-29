@@ -409,10 +409,9 @@ pub async fn sync<R: DnsResolver>(
 
     // Signed out (#766): ManageSieve logs in with the same credentials, and
     // RFC 5804 has no code for a rejected password, so it waits for the
-    // account to sign in again rather than risk a lockout.
-    if store.needs_sign_in_for(account, mailcrane_store::SignInScope::Receiving)?
-        || store.needs_sign_in_for(account, mailcrane_store::SignInScope::Rules)?
-    {
+    // account to sign in again rather than risk a lockout. (Nothing records
+    // the Rules scope on its own, for the same reason.)
+    if store.needs_sign_in_for(account, mailcrane_store::SignInScope::Receiving)? {
         return Ok(SyncOutcome::Skipped);
     }
     let targets = endpoints(dns, login).await;

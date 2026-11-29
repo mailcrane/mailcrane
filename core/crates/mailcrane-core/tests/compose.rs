@@ -249,6 +249,25 @@ Noon?\r\n";
     }
 
     #[tokio::test]
+    async fn a_rejected_login_on_a_direct_send_is_recorded() {
+        // #867 review: the direct send recorded nothing, so every Send logged in again.
+        let s = setup(&[Fault::RejectLogin], Security::Tls).await;
+        assert_eq!(
+            run(&s, &draft(s.account)).await,
+            Err(SendError::SignInAgain)
+        );
+        assert!(s
+            .store
+            .needs_sign_in_for(s.account, mailcrane_store::SignInScope::Sending)
+            .expect("read"));
+        // And the next one doesn't try.
+        assert_eq!(
+            run(&s, &draft(s.account)).await,
+            Err(SendError::SignInAgain)
+        );
+    }
+
+    #[tokio::test]
     async fn failures_are_classified() {
         let cases = [
             // 535: the credentials were rejected, so sign in again to send (#766).

@@ -901,7 +901,18 @@ impl SyncEngine {
                 .run(account, login, retry, &ctx, |session, (store, listener)| {
                     job(store, session, listener)
                 })
-                .map_err(|e| self.report(account, e.kind()))
+                .map_err(|e| {
+                    let kind = e.kind();
+                    if kind == events::SyncErrorKind::SignInAgain {
+                        // A rejected login on the pool's path too (#867 review).
+                        stored::record_sign_out(
+                            &ctx.0,
+                            account,
+                            mailcrane_store::SignInScope::Receiving,
+                        );
+                    }
+                    self.report(account, kind)
+                })
         })
     }
 

@@ -1,4 +1,4 @@
-//! Accounts a server signed out (#766, migration 0028): per scope, so
+//! Accounts a server signed out (#766, migration 0029): per scope, so
 //! receiving can work while sending is refused.
 
 use crate::error::StoreError;
@@ -135,10 +135,16 @@ impl Store {
         )?)
     }
 
-    /// The account signed in again: every scope works again.
+    /// The account signed in again: every scope works again, and mail that
+    /// waited for it is due at once (#867 review).
     pub fn clear_sign_in_needed(&self, account: AccountId) -> Result<(), StoreError> {
         self.conn.execute(
             "DELETE FROM sign_in_needed WHERE account_id = ?1",
+            params![account.0],
+        )?;
+        self.conn.execute(
+            "UPDATE outbox SET next_attempt_at = 0
+             WHERE account_id = ?1 AND state = 'queued' AND last_error = 'sign_in_again'",
             params![account.0],
         )?;
         Ok(())

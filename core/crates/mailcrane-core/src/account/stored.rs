@@ -33,6 +33,13 @@ pub fn imap_login(
     extra_root_cert: Option<&[u8]>,
 ) -> Result<ImapLogin, SyncErrorKind> {
     let row = remote_account(store, account)?;
+    // Signed out (#766): no login at all, whichever path asks (#867 review).
+    if store
+        .needs_sign_in_for(account, SignInScope::Receiving)
+        .map_err(|_| SyncErrorKind::Storage)?
+    {
+        return Err(SyncErrorKind::SignInAgain);
+    }
     let auth = match credential(store, secrets, account) {
         // Moved, not copied: the emptied original is wiped on drop (#521).
         Ok(Credential::Password(mut p)) => ImapAuth::Password(Secret::new(std::mem::take(&mut *p))),
@@ -135,6 +142,65 @@ pub fn record_sign_out(store: &Store, account: AccountId, scope: SignInScope) {
     }
 }
 
+/// Saves a new password for password account `account` once it logs in to
+/// the account's own stored servers, then lets every scope log in again
+/// (#766, #867 review). The server and username are the stored ones; only the
+/// password changes. Refused like setup refuses (wrong password, server
+/// unreachable), keeping the old secret.
+pub async fn update_password(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    password: &crate::secrets::Secret,
+    options: &crate::account::setup::SetupOptions,
+) -> Result<(), crate::account::setup::AddAccountError> {
+    use crate::account::setup::{self as setup, AddAccountError};
+    if store
+        .oauth_provider(account)
+        .map_err(|_| AddAccountError::SaveFailed)?
+        .is_some()
+    {
+        // An OAuth account signs in again through its provider.
+        return Err(AddAccountError::SaveFailed);
+    }
+    let d = store
+        .get_account(account)
+        .map_err(|_| AddAccountError::SaveFailed)?
+        .ok_or(AddAccountError::SaveFailed)?
+        .details;
+    let security = |s: mailcrane_store::Security| match s {
+        mailcrane_store::Security::Tls => setup::Security::Tls,
+        mailcrane_store::Security::Starttls => setup::Security::StartTls,
+    };
+    let config = setup::ManualAccountConfig {
+        email: d.email,
+        display_name: d.display_name,
+        imap: setup::ServerConfig {
+            host: d.imap_host,
+            port: u32::from(d.imap_port),
+            security: security(d.imap_security),
+        },
+        smtp: setup::ServerConfig {
+            host: d.smtp_host,
+            port: u32::from(d.smtp_port),
+            security: security(d.smtp_security),
+        },
+        username: d.username,
+    };
+    setup::check_account(&config, password, options).await?;
+    secrets
+        .put(
+            &crate::secrets::SecretKey::account_password(account.0),
+            password,
+        )
+        .map_err(|_| AddAccountError::SaveFailed)?;
+    store
+        .clear_sign_in_needed(account)
+        .map_err(|_| AddAccountError::SaveFailed)?;
+    note_bare_rejection(store.cache_scope(), account, None);
+    Ok(())
+}
+
 /// [`connect`]'s login, once the account may be tried.
 async fn log_in(
     store: &Store,
@@ -184,6 +250,11 @@ async fn log_in(
 /// retry, may be a hiccup.
 const BARE_REJECTIONS_APART_SECS: i64 = 120;
 
+/// The longest a run of bare `NO`s lasts: a second one later than this after
+/// the first starts a new run instead (#867 review: a NO at night and
+/// another in the morning prove nothing).
+const BARE_REJECTIONS_WITHIN_SECS: i64 = 30 * 60;
+
 /// The first of a run of bare `NO`s to a login, per database and account,
 /// with no successful login since. Kept in memory: after a restart the run
 /// starts again, which only delays the sign-out.
@@ -223,7 +294,14 @@ fn bare_rejection_in(
         }
         (Some(now), Some(i)) => {
             let first = runs.get(i).map_or(now, |r| r.2);
-            if now.saturating_sub(first) >= BARE_REJECTIONS_APART_SECS {
+            let apart = now.saturating_sub(first);
+            if apart > BARE_REJECTIONS_WITHIN_SECS {
+                // Too long ago: this one starts a new run.
+                if let Some(run) = runs.get_mut(i) {
+                    run.2 = now;
+                }
+                false
+            } else if apart >= BARE_REJECTIONS_APART_SECS {
                 runs.swap_remove(i);
                 true
             } else {
@@ -274,6 +352,18 @@ mod bare_tests {
         ));
         assert!(!bare_rejection_in(&mut runs, "other", a, Some(2_400)));
         assert!(bare_rejection_in(&mut runs, "db", a, Some(2_400)));
+        // #867 review: a second one long after the first starts a new run.
+        assert!(!bare_rejection_in(&mut runs, "db", a, Some(10_000)));
+        assert!(
+            !bare_rejection_in(&mut runs, "db", a, Some(10_000 + 31 * 60)),
+            "a new run"
+        );
+        assert!(bare_rejection_in(
+            &mut runs,
+            "db",
+            a,
+            Some(10_000 + 31 * 60 + 120)
+        ));
     }
 }
 
