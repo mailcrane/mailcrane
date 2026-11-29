@@ -138,8 +138,9 @@ const PROSE_TLDS: &[&str] = &[
 /// A part that is one word counts when it looks like a URL or host, as
 /// before; failing that, when it does once punctuation is removed from its
 /// host (`paypal!.com`, with the `!` hidden), unless it holds an `@` (an
-/// address isn't a host). In a part of several words, each word counts when
-/// it has a scheme, starts with `www.`, or ends in one of [`PROSE_TLDS`].
+/// address isn't a host). In a part of several words, each word counts the
+/// same way (with the punctuation fallback too) when it also has a scheme,
+/// starts with `www.`, or ends in one of [`PROSE_TLDS`].
 fn text_sites(text: &str) -> Vec<TextSite> {
     if text.len() > MAX_LINK_BYTES {
         return Vec::new();
@@ -170,7 +171,13 @@ fn text_sites(text: &str) -> Vec<TextSite> {
             let marked = lower.starts_with("http://")
                 || lower.starts_with("https://")
                 || lower.starts_with("www.");
-            let Some(site) = text_site(word) else {
+            // As for one word, a host hidden by punctuation counts (#990 review), with the same ending rule.
+            let site = text_site(word).or_else(|| {
+                (!word.contains('@'))
+                    .then(|| text_site(&without_punctuation(word)))
+                    .flatten()
+            });
+            let Some(site) = site else {
                 continue;
             };
             let tld = site.ascii.rsplit('.').next().unwrap_or_default();

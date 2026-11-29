@@ -259,9 +259,10 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     struct Open {
         href: String,
         /// What the reader sees, invisible characters already removed
-        /// (except the override pair), `\n` at line breaks.
+        /// (except the override pair), `\n` at line breaks, spaces collapsed.
         seen: String,
-        /// Every character, invisible ones removed, no breaks added.
+        /// Every character, invisible ones removed, the same line breaks,
+        /// spaces collapsed.
         full: String,
     }
     // Only the first part of long text is needed.
@@ -301,8 +302,13 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                 seen.push_visible(&chunk, &mut link.seen);
             }
             if link.full.len() < BUDGET {
-                link.full
-                    .extend(chunk.chars().filter(|c| !invisible_in_link_text(*c)));
+                for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
+                    if c.is_whitespace() {
+                        visible::push_space(&mut link.full);
+                    } else {
+                        link.full.push(c);
+                    }
+                }
             }
         }
         let Some(tag) = parse_tag(html, lt) else {
@@ -319,7 +325,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                 }
                 if seen.close(&name) {
                     if let Some(link) = open.as_mut() {
-                        link.seen.push('\n');
+                        visible::push_break(&mut link.seen);
+                        visible::push_break(&mut link.full);
                     }
                 }
                 let close = rest.find('>').map_or(rest.len(), |i| i.saturating_add(1));
@@ -338,11 +345,12 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         let opened = seen.open(tag.name, &attrs);
         if let Some(link) = open.as_mut() {
             if opened.pulls_left {
-                // It's drawn over the space before it.
-                link.seen.truncate(link.seen.trim_end().len());
+                // It's drawn over the space before it; a line break stays (#990 review).
+                link.seen.truncate(link.seen.trim_end_matches(' ').len());
             }
             if opened.breaks {
-                link.seen.push('\n');
+                visible::push_break(&mut link.seen);
+                visible::push_break(&mut link.full);
             }
         }
         if is_link {

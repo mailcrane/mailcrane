@@ -153,6 +153,8 @@ const NARROW_SPACE_FONT_PX: f32 = 8.0;
 enum Len {
     Px(f32),
     Em(f32),
+    /// Of the containing block's width, taken as a phone's 400px.
+    Percent(f32),
 }
 
 impl Len {
@@ -160,14 +162,16 @@ impl Len {
         match self {
             Self::Px(p) => p,
             Self::Em(e) => e * font_px,
+            Self::Percent(p) => p * 4.0,
         }
     }
 
     fn em(self, font_px: f32) -> f32 {
+        let px = self.px(font_px);
         match self {
-            Self::Px(p) if font_px > 0.0 => p / font_px,
-            Self::Px(p) => p,
             Self::Em(e) => e,
+            _ if font_px > 0.0 => px / font_px,
+            _ => px,
         }
     }
 
@@ -177,17 +181,47 @@ impl Len {
     }
 }
 
-/// A length: a number with a unit, or a bare 0. Percentages aren't lengths
-/// here (see [`FontSize`]).
+/// A CSS number at the start of `v` (sign, digits, fraction, exponent:
+/// `0e0`, `-1.5E+2`) and the rest (#990 review: `0e0px` is 0px).
+fn split_number(v: &str) -> Option<(f32, &str)> {
+    let b = v.as_bytes();
+    let mut i = 0;
+    if matches!(b.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let digits_from = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let int_end = digits_from(i);
+    let mut end = int_end;
+    if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end = digits_from(end + 1);
+    }
+    if end == i {
+        return None;
+    }
+    if matches!(b.get(end), Some(b'e' | b'E')) {
+        let mut j = end + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if b.get(j).is_some_and(u8::is_ascii_digit) {
+            end = digits_from(j);
+        }
+    }
+    let n: f32 = v.get(..end)?.parse().ok().filter(|n: &f32| n.is_finite())?;
+    Some((n, v.get(end..)?))
+}
+
+/// A length: a number with a unit, a percentage, or a bare 0.
 fn parse_len(v: &str) -> Option<Len> {
-    let v = v.trim();
-    let split = v
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
-        .unwrap_or(v.len());
-    let (num, unit) = v.split_at(split);
-    let n: f32 = num.parse().ok().filter(|n: &f32| n.is_finite())?;
+    let (n, unit) = split_number(v.trim())?;
     match unit {
         "" if n == 0.0 => Some(Len::Px(0.0)),
+        "%" => Some(Len::Percent(n)),
         "px" => Some(Len::Px(n)),
         "pt" => Some(Len::Px(n * 4.0 / 3.0)),
         "pc" => Some(Len::Px(n * 16.0)),
@@ -238,6 +272,7 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
         parse_len(v).map(|l| match l {
             Len::Px(p) => FontSize::Px(p),
             Len::Em(e) => FontSize::Times(e),
+            Len::Percent(p) => FontSize::Times(p / 100.0),
         })
     })
 }
@@ -289,6 +324,9 @@ struct Frame {
     vertical_align: Option<Len>,
     margin_left: Option<Len>,
     margin_right: Option<Len>,
+    /// `display:inline|inline-block|table-cell` or `float:left|right`: it
+    /// sits beside what's around it instead of starting a new line.
+    inline_level: bool,
     /// A line break or block has started inside it, so its first line (the
     /// one `text-indent` moves) is over.
     past_first_line: bool,
@@ -341,6 +379,10 @@ impl Frame {
                 }
                 "margin-left" => self.margin_left = parse_len(value).or(self.margin_left),
                 "margin-right" => self.margin_right = parse_len(value).or(self.margin_right),
+                "display" => {
+                    self.inline_level = matches!(value, "inline" | "inline-block" | "table-cell");
+                }
+                "float" if matches!(value, "left" | "right") => self.inline_level = true,
                 _ => {}
             }
         }
@@ -376,10 +418,11 @@ impl Visibility {
     /// it over the space before it.
     pub(super) fn open(&mut self, name: &str, attrs: &[(&str, String)]) -> Opened {
         let name = name.to_ascii_lowercase();
-        let breaks = name == "br" || BLOCK.contains(&name.as_str());
+        let frame = Frame::new(&name, attrs);
+        let breaks = breaks_line(&frame);
         if breaks {
-            for frame in &mut self.stack {
-                frame.past_first_line = true;
+            for open in &mut self.stack {
+                open.past_first_line = true;
             }
         }
         if VOID.contains(&name.as_str()) {
@@ -388,7 +431,6 @@ impl Visibility {
                 pulls_left: false,
             };
         }
-        let frame = Frame::new(&name, attrs);
         let pulls_left = frame
             .margin_left
             .is_some_and(|m| m.px(self.font_px()) < 0.0);
@@ -397,7 +439,7 @@ impl Visibility {
         Opened { breaks, pulls_left }
     }
 
-    /// A closing tag. Returns whether it ends a block.
+    /// A closing tag. Returns whether it ends a line.
     pub(super) fn close(&mut self, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
         let Some(at) = self.stack.iter().rposition(|f| f.name == name) else {
@@ -405,13 +447,13 @@ impl Visibility {
         };
         let font_px = self.font_px();
         let closed = self.stack.split_off(at);
-        self.drop_leading_space = closed
-            .first()
-            .and_then(|f| f.margin_right)
-            .is_some_and(|m| m.px(font_px) < 0.0);
-        if BLOCK.contains(&name.as_str()) {
-            for frame in &mut self.stack {
-                frame.past_first_line = true;
+        let Some(frame) = closed.first() else {
+            return false;
+        };
+        self.drop_leading_space = frame.margin_right.is_some_and(|m| m.px(font_px) < 0.0);
+        if breaks_line(frame) {
+            for open in &mut self.stack {
+                open.past_first_line = true;
             }
             return true;
         }
@@ -484,26 +526,59 @@ impl Visibility {
             return;
         }
         let look = self.look();
-        if look.hidden {
-            return;
-        }
         for c in text.chars() {
+            // The override pair is kept even from hidden text: an override
+            // runs on past its element, reversing the visible text after it
+            // (#990 review). `drawn_order` reads them.
+            if matches!(c, '\u{202E}' | '\u{202C}') {
+                if !out.ends_with(c) {
+                    out.push(c);
+                }
+                continue;
+            }
             // Invisible characters go now, so they can't use up the length
-            // budget (#990 self-review); the override pair stays for
-            // `drawn_order`.
-            if invisible_in_link_text(c) && !matches!(c, '\u{202E}' | '\u{202C}') {
+            // budget (#990 self-review).
+            if look.hidden || invisible_in_link_text(c) {
                 continue;
             }
             if c.is_whitespace() {
                 if look.narrow_space || self.drop_leading_space {
                     continue;
                 }
+                push_space(out);
             } else {
                 self.drop_leading_space = false;
+                out.push(c);
             }
-            out.push(c);
         }
     }
+}
+
+/// Appends one space unless `out` is empty or already ends in whitespace, so
+/// padding with spaces can't use up the length budget (#990 review).
+pub(super) fn push_space(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+}
+
+/// Appends a line break (`\n`), in place of any space just before it.
+pub(super) fn push_break(out: &mut String) {
+    out.truncate(out.trim_end_matches(' ').len());
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+/// Whether the element starts a new line: `<br>`, or a block that isn't made
+/// inline-level by its style. Table cells sit side by side, so they don't
+/// (#990 review: breaking where the reader sees one line can split a host,
+/// and joining across a real break can make one up).
+fn breaks_line(frame: &Frame) -> bool {
+    frame.name == "br"
+        || (BLOCK.contains(&frame.name.as_str())
+            && !frame.inline_level
+            && !matches!(frame.name.as_str(), "td" | "th"))
 }
 
 /// What an opening tag does to the text around it.

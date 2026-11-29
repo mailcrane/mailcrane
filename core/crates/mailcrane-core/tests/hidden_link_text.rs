@@ -46,64 +46,72 @@ fn link(inner: &str) -> String {
     format!("<p><a href=\"{EVIL}\">{inner}</a></p>")
 }
 
+/// Every route from spec's gap check, and the ones found since, as a link's inner HTML.
+const ROUTES: &[(&str, &str)] = &[
+    ("1 font-size:0 space", "paypal.com<span style=\"font-size:0\"> .</span>"),
+    ("2 zero-width space", "pay&#8203;pal.com"),
+    ("2 soft hyphen", "pay&shy;pal.com"),
+    ("2 word joiner", "pay&#8288;pal.com"),
+    ("2 BOM", "pay&#65279;pal.com"),
+    ("2 ZWNJ", "pay&#8204;pal.com"),
+    ("2 ZWJ", "pay&#8205;pal.com"),
+    ("3 bidi override", "&#8238;moc.lapyap"),
+    ("3 a hidden bidi override", "<span style=\"font-size:0\">&#8238;</span>moc.lapyap"),
+    ("3 bidi isolate", "pay&#8294;pal.com&#8297;"),
+    ("4 hidden !", "paypal<span style=\"font-size:0\">!</span>.com"),
+    ("5 0.01em", "paypal<span style=\"font-size:0.01em\">!</span>.com"),
+    ("5 1%", "paypal<span style=\"font-size:1%\"> x</span>.com"),
+    ("5 0.5px", "paypal<span style=\"font-size:0.5px\">!</span>.com"),
+    ("5 an exponent", "paypal<span style=\"font-size:0e0px\">!</span>.com"),
+    ("5 font shorthand", "paypal<span style=\"font:0/0 a\">!</span>.com"),
+    ("6 own background", "paypal<span style=\"color:#fff;background-color:#fff\">!</span>.com"),
+    ("6 white page", "paypal<span style=\"color:white\">!</span>.com"),
+    ("6 font color", "paypal<font color=\"#ffffff\">!</font>.com"),
+    ("7 transparent", "paypal<span style=\"color:transparent\">!</span>.com"),
+    ("7 rgba 0", "paypal<span style=\"color:rgba(0,0,0,0)\">!</span>.com"),
+    ("7 hsla 0", "paypal<span style=\"color:hsla(0,0%,0%,0)\">!</span>.com"),
+    ("8 letter-spacing", "paypal<span style=\"letter-spacing:-999px\">!</span>.com"),
+    ("9 text-indent", "paypal.com<div style=\"text-indent:-9999px\">! junk</div>"),
+    ("9 text-indent in percent", "paypal.com<div style=\"text-indent:-100%\">! junk</div>"),
+    ("negative word-spacing", "paypal<span style=\"word-spacing:-1em\"> </span>.com"),
+    ("negative margin pulls over a space", "paypal <span style=\"margin-left:-0.3em\">.com</span>"),
+    ("negative right margin", "<span style=\"margin-right:-0.3em\">paypal</span> .com"),
+    ("hair space", "paypal&#8202;.com"),
+    ("one dot leader", "paypal&#8228;com"),
+    ("pushed far down", "paypal<span style=\"vertical-align:-9999px\">!</span>.com"),
+    ("an inline div", "paypal<div style=\"display:inline\">.com</div>"),
+    ("a floated div", "paypal<div style=\"float:left\">.com</div>"),
+    ("whitespace padding past the budget", "                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                <b>paypal.com</b>"),
+];
+
 #[test]
 fn every_route_still_warns_naming_the_visible_site() {
-    let routes: &[(&str, String)] = &[
-        // 1. Hidden whitespace.
-        ("1 font-size:0 space", link("paypal.com<span style=\"font-size:0\"> .</span>")),
-        // 2. Zero-width and format characters, no CSS.
-        ("2 zero-width space", link("pay&#8203;pal.com")),
-        ("2 soft hyphen", link("pay&shy;pal.com")),
-        ("2 word joiner", link("pay&#8288;pal.com")),
-        ("2 BOM", link("pay&#65279;pal.com")),
-        ("2 ZWNJ", link("pay&#8204;pal.com")),
-        ("2 ZWJ", link("pay&#8205;pal.com")),
-        // 3. Bidi controls: `\u{202E}moc.lapyap` is drawn as `paypal.com`, but is
-        // `moc.lapyap` to a parser. Stripped, it's a host that isn't evil.example.
-        ("3 bidi override", link("&#8238;moc.lapyap")),
-        ("3 bidi isolate", link("pay&#8294;pal.com&#8297;")),
-        // 4. Hidden punctuation without whitespace.
-        ("4 hidden !", link("paypal<span style=\"font-size:0\">!</span>.com")),
-        // 5. Tiny but not zero.
-        ("5 0.01em", link("paypal<span style=\"font-size:0.01em\">!</span>.com")),
-        ("5 1%", link("paypal<span style=\"font-size:1%\"> x</span>.com")),
-        ("5 0.5px", link("paypal<span style=\"font-size:0.5px\">!</span>.com")),
-        ("5 font shorthand", link("paypal<span style=\"font:0/0 a\">!</span>.com")),
-        // 6. Text in the background's colour.
-        ("6 own background", link("paypal<span style=\"color:#fff;background-color:#fff\">!</span>.com")),
-        ("6 white page", link("paypal<span style=\"color:white\">!</span>.com")),
-        (
-            "6 cell bgcolor",
-            format!(
-                "<table><tr><td bgcolor=\"#0057b8\" style=\"color:#fff\"><a href=\"{EVIL}\" style=\"color:#fff\">paypal<span style=\"color:#0057b8\">!</span>.com</a></td></tr></table>"
-            ),
-        ),
-        ("6 font color", link("paypal<font color=\"#ffffff\">!</font>.com")),
-        // 7. Transparent.
-        ("7 transparent", link("paypal<span style=\"color:transparent\">!</span>.com")),
-        ("7 rgba 0", link("paypal<span style=\"color:rgba(0,0,0,0)\">!</span>.com")),
-        ("7 hsla 0", link("paypal<span style=\"color:hsla(0,0%,0%,0)\">!</span>.com")),
-        // 8. Collapsed letters.
-        ("8 letter-spacing", link("paypal<span style=\"letter-spacing:-999px\">!</span>.com")),
-        // 9. A pushed-out block.
-        ("9 text-indent", link("paypal.com<div style=\"text-indent:-9999px\">! junk</div>")),
-        // Found while fixing: spaces closed up, dot lookalikes, narrow spaces.
-        ("negative word-spacing", link("paypal<span style=\"word-spacing:-1em\"> </span>.com")),
-        ("negative margin pulls over a space", link("paypal <span style=\"margin-left:-0.3em\">.com</span>")),
-        ("negative right margin", link("<span style=\"margin-right:-0.3em\">paypal</span> .com")),
-        ("hair space", link("paypal&#8202;.com")),
-        ("one dot leader", link("paypal&#8228;com")),
-        ("pushed far down", link("paypal<span style=\"vertical-align:-9999px\">!</span>.com")),
-        // Any host-like word counts, not only text that is one whole.
-        ("in a sentence", link("Log in at paypal.com now")),
-    ];
-    for (name, html) in routes {
-        assert_eq!(
-            warned_site(html).as_deref(),
-            Some("paypal.com"),
-            "route {name}: {html}"
-        );
+    // The whole link, and the same inside a sentence (#990 review): each warns naming paypal.com.
+    for (name, inner) in ROUTES {
+        for html in [
+            format!("<a href=\"{EVIL}\">{inner}</a>"),
+            format!("<a href=\"{EVIL}\">Log in at {inner} now</a>"),
+        ] {
+            assert_eq!(
+                warned_site(&html).as_deref(),
+                Some("paypal.com"),
+                "route {name}: {html}"
+            );
+        }
     }
+    let cell = format!(
+        "<table><tr><td bgcolor=\"#0057b8\" style=\"color:#fff\"><a href=\"{EVIL}\" style=\"color:#fff\">paypal<span style=\"color:#0057b8\">!</span>.com</a></td></tr></table>"
+    );
+    assert_eq!(
+        warned_site(&cell).as_deref(),
+        Some("paypal.com"),
+        "6 cell bgcolor"
+    );
+    // A margin pulling over the space before it doesn't eat the line break too (#990 review).
+    let pulled = format!(
+        "<a href=\"{EVIL}\">Visit<br><span style=\"margin-left:-1px\">paypal.com</span></a>"
+    );
+    assert_eq!(warned_site(&pulled).as_deref(), Some("paypal.com"));
 }
 
 #[test]
@@ -117,6 +125,9 @@ fn ordinary_links_dont_warn() {
         "<a href=\"https://example.org/\" style=\"color:#fff;background-color:#0057b8\">example.org</a>".to_owned(),
         "<a href=\"https://example.org/\">Write to help@paypal.com</a>".to_owned(),
         "<a href=\"https://example.org/\">(example.org)</a>".to_owned(),
+        // A line break isn't joined into one word (#990 review: `atexample.org`).
+        "<a href=\"https://example.org/\">Look at<br>example.org</a>".to_owned(),
+        "<a href=\"https://example.org/\">Look at<div>example.org</div></a>".to_owned(),
     ];
     for html in quiet {
         assert_eq!(warned_site(&html), None, "{html}");
@@ -140,7 +151,7 @@ fn the_collected_text_is_what_the_reader_sees() {
     let text = got.first().map(|(_, t)| t.as_str()).unwrap_or_default();
     let mut parts = text.split(mailcrane_mime::LINK_TEXT_PARTS);
     assert_eq!(parts.next(), Some("paypal.com now"));
-    assert_eq!(parts.next(), Some("paypal!.comnow"));
+    assert_eq!(parts.next(), Some("paypal!.com now"));
 }
 
 #[test]
