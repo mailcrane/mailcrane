@@ -122,6 +122,14 @@ pub enum AddAccountError {
     /// The server refused the username or password.
     #[error("the {server:?} server refused the login")]
     AuthFailed { server: Protocol },
+    /// The server doesn't allow logging in this way at all (`LOGINDISABLED`,
+    /// RFC 9051 §7.2.2): a server policy, not a wrong password (#766).
+    #[error("the {server:?} server doesn't allow login")]
+    LoginDisabled { server: Protocol },
+    /// The server knows the account but won't let it in
+    /// (`[AUTHORIZATIONFAILED]`, `[CONTACTADMIN]`): the provider has to fix it.
+    #[error("the {server:?} server refused this account")]
+    AccountRefused { server: Protocol },
     /// The server did not finish within [`CHECK_TIMEOUT`].
     #[error("the {server:?} server timed out")]
     Timeout { server: Protocol },
@@ -336,7 +344,12 @@ fn map_imap(err: mailcrane_imap::ImapError) -> AddAccountError {
     match err {
         E::TlsFailure => AddAccountError::TlsFailure { server },
         E::StartTlsNotOffered => AddAccountError::StartTlsNotOffered { server },
-        E::AuthFailed | E::LoginDisabled => AddAccountError::AuthFailed { server },
+        // At setup the user is typing the password: a bare NO means it's wrong.
+        E::AuthFailed | E::AuthRejected => AddAccountError::AuthFailed { server },
+        // Its own outcome, not "wrong password" (#766).
+        E::LoginDisabled => AddAccountError::LoginDisabled { server },
+        E::AccountRefused => AddAccountError::AccountRefused { server },
+        E::LoginUnavailable => AddAccountError::CannotConnect { server },
         E::Timeout => AddAccountError::Timeout { server },
         // `InvalidInput` can't happen after `validate`; the rest mean the
         // server is not a working IMAP server at that address.
@@ -358,7 +371,10 @@ fn map_smtp(err: mailcrane_smtp::SmtpError) -> AddAccountError {
     match err {
         E::TlsFailure => AddAccountError::TlsFailure { server },
         E::StartTlsNotOffered => AddAccountError::StartTlsNotOffered { server },
-        E::AuthFailed => AddAccountError::AuthFailed { server },
+        // At setup the password is being typed: both read as "not accepted".
+        E::AuthFailed | E::CredentialsRejected | E::AppPasswordRequired => {
+            AddAccountError::AuthFailed { server }
+        }
         E::Timeout => AddAccountError::Timeout { server },
         E::CannotConnect
         | E::InvalidInput

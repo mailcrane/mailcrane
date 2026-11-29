@@ -371,9 +371,13 @@ async fn authenticate(conn: &mut Conn, caps: &Reply, auth: &SmtpAuth) -> Result<
         match reply.code {
             235 => return Ok(()),
             400..=499 => return Err(classify(reply.code, &reply.text())),
-            // Wrong credentials: do not retry with another mechanism.
+            // RFC 4954 §6: 534 means the mechanism or password won't do here
+            // (Gmail: an app password or a web sign-in first) (#766).
+            534 => return Err(SmtpError::AppPasswordRequired),
+            // RFC 4954 §6: the explicit rejection of the credentials. Don't
+            // retry them with another mechanism.
+            535 => return Err(SmtpError::CredentialsRejected),
             _ if !login => return Err(SmtpError::AuthFailed),
-            535 => return Err(SmtpError::AuthFailed),
             _ => {}
         }
     }
@@ -389,6 +393,8 @@ async fn authenticate(conn: &mut Conn, caps: &Reply, auth: &SmtpAuth) -> Result<
     match reply.code {
         235 => Ok(()),
         400..=499 => Err(classify(reply.code, &reply.text())),
+        534 => Err(SmtpError::AppPasswordRequired),
+        535 => Err(SmtpError::CredentialsRejected),
         _ => Err(SmtpError::AuthFailed),
     }
 }
@@ -424,11 +430,17 @@ async fn authenticate_xoauth2(
     match reply.code {
         235 => Ok(()),
         334 => {
-            // The error description; an empty line ends the exchange.
-            let _ = conn.command("").await?;
-            Err(SmtpError::AuthFailed)
+            // The error description; an empty line ends the exchange, and
+            // the server then rejects the token (535): explicit (#766).
+            let end = conn.command("").await?;
+            Err(if end.code == 535 {
+                SmtpError::CredentialsRejected
+            } else {
+                SmtpError::AuthFailed
+            })
         }
         400..=499 => Err(classify(reply.code, &reply.text())),
+        535 => Err(SmtpError::CredentialsRejected),
         _ => Err(SmtpError::AuthFailed),
     }
 }

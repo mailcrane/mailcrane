@@ -71,6 +71,7 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::InvalidSender => "invalid_sender",
         SendError::MissingCredentials => "missing_credentials",
         SendError::SignInAgain => "sign_in_again",
+        SendError::AppPasswordRequired => "app_password_required",
         SendError::Storage => "storage",
         SendError::CannotConnect => "network",
         SendError::TlsFailure => "tls",

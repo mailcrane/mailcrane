@@ -127,9 +127,22 @@ async fn wrong_password_is_auth_failed() {
         let result = connect(&config(&imap, security), "wrong-password").await;
         assert!(matches!(result, Err(ImapError::AuthFailed)), "{result:?}");
 
+        // A bare NO, no response code: proves nothing alone (#766).
         let imap = fake(&[Fault::RejectLogin], &[]).await;
         let result = connect(&config(&imap, security), PASSWORD).await;
-        assert!(matches!(result, Err(ImapError::AuthFailed)), "{result:?}");
+        assert!(matches!(result, Err(ImapError::AuthRejected)), "{result:?}");
+
+        // RFC 5530 §3 codes.
+        for (code, want) in [
+            ("EXPIRED", "AuthFailed"),
+            ("UNAVAILABLE", "LoginUnavailable"),
+            ("AUTHORIZATIONFAILED", "AccountRefused"),
+            ("CONTACTADMIN", "AccountRefused"),
+        ] {
+            let imap = fake(&[Fault::RejectLoginWith(code.into())], &[]).await;
+            let result = connect(&config(&imap, security), PASSWORD).await;
+            assert_eq!(result.err().map(|e| e.name()), Some(want), "{code}");
+        }
     }
 }
 
@@ -570,5 +583,6 @@ async fn xoauth2_needs_the_server_to_offer_it() {
     let config = config(&imap, ImapSecurity::ImplicitTls);
     let token = ImapAuth::XOAuth2(Secret::new("ya29.token"));
     let err = Session::connect_auth(&config, USER, &token).await.err();
-    assert!(matches!(err, Some(ImapError::AuthFailed)), "{err:?}");
+    // No usable mechanism isn't a rejection of the credentials (#802 review).
+    assert!(matches!(err, Some(ImapError::AuthRejected)), "{err:?}");
 }

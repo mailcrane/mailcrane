@@ -15,8 +15,10 @@
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
 #   qa-gate       on a pull request: fails while it has needs-qa and not
-#                 qa-verified or qa-light, so the merge queue waits for QA (#606)
-#   ci-ok         passes only if every job above passed or was rightly skipped
+#                 qa-verified or qa-light (#606). Shown on the PR, but not part
+#                 of ci-ok: merge.ps1 and auto-queue require QA's pass at merge
+#   ci-ok         passes only if every job above except qa-gate passed or was
+#                 rightly skipped
 #
 # A push to main that came through the merge queue builds only android-apk:
 # the queue already ran everything on that exact commit (#752). Push runs on
@@ -51,9 +53,8 @@
 # Third-party actions are pinned to a commit SHA; the comment gives the
 # version it was taken from.
 # A pull request also runs on `labeled` and `unlabeled`, so qa-gate sees QA's
-# label. Such a run skips the build jobs when every one this change needs
-# already passed for this exact commit (nothing in the code changed), and runs
-# them otherwise (also while the push's own run is still building them).
+# label. Such a run builds nothing: the code's own run on that head has the
+# build results, and merge.ps1 needs every ci-ok on the head to pass.
 #
 # label and qa-gate run main's scripts/pr_checks.py (checked out at the base
 # commit), never the PR's own, so a PR can't decide its own labels or gate.
@@ -215,36 +216,19 @@ jobs:
             fleet="$fleet_scripts"
             if [ "$workflows" = true ]; then fleet=true; fi
           fi
-          # A label change alone (#606): the code is as it was, so builds that
-          # already passed for this commit aren't run again. Every job this
-          # change needs must have passed, or they all run.
+          # A label change alone (#606): the code is as it was, so no build job
+          # runs; only qa-gate and ci-ok do. The code's own run on this head
+          # carries the build results, and merge.ps1 needs every ci-ok on the
+          # head to pass, so a red code run still blocks the merge. Running the
+          # builds again doubled CI on every labelled PR.
           if [ "$EVENT" = pull_request ] && { [ "$ACTION" = labeled ] || [ "$ACTION" = unlabeled ]; }; then
-            # Only this repository's CI workflow counts: a job another workflow
-            # names `test` must never stand in for CI's own (#606 review).
-            jobs_dir="$RUNNER_TEMP/ci-jobs"
-            mkdir -p "$jobs_dir"
-            gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=50" \
-              --jq '.workflow_runs' > "$jobs_dir/runs.json" || echo '[]' > "$jobs_dir/runs.json"
-            for id in $(jq -r '.[] | select(.path == ".github/workflows/ci.yml") | .id' "$jobs_dir/runs.json"); do
-              gh api "repos/$REPO/actions/runs/$id/jobs" --paginate --jq '.jobs[]' | jq -s . > "$jobs_dir/$id.json" || true
-            done
-            passed="$(python3 scripts/pr_checks.py ci-passed "$jobs_dir/runs.json" "$jobs_dir" || true)"
-            has() { printf '%s\n' "$passed" | grep -qx "$1"; }
-            ok=true
-            [ "$lint" = false ] || has lint || ok=false
-            [ "$linux" = false ] || { has test && has android-lint && has android-test; } || ok=false
-            [ "$apk" = false ] || has android-apk || ok=false
-            [ "$windows" = false ] || has windows || ok=false
-            [ "$fleet" = false ] || has fleet || ok=false
-            if [ "$ok" = true ]; then
-              echo "label change: every needed build already passed for $HEAD_SHA"
-              lint=false
-              linux=false
-              apk=false
-              windows=false
-              fleet=false
-              prior=true
-            fi
+            echo "label change: no builds; the code run on $HEAD_SHA has them"
+            lint=false
+            linux=false
+            apk=false
+            windows=false
+            fleet=false
+            prior=true
           fi
           # A push to main that came through the merge queue (#752): the queue ran
           # the full CI on this exact commit (main moves to the group's commit),
@@ -709,7 +693,10 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, label, qa-gate, lint, test, android-lint, android-test, android-apk, windows, fleet]
+    # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
+    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready,
+    # which waits on ci-ok, and QA, which waits on ready, would wait on each other.
+    needs: [changes, label, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -739,22 +726,17 @@ jobs:
           NEED_FLEET: ${{ needs.changes.outputs.fleet }}
           PRIOR: ${{ needs.changes.outputs.prior }}
           LABEL: ${{ needs.label.result }}
-          QA_GATE: ${{ needs.qa-gate.result }}
           EVENT: ${{ github.event_name }}
         run: |
           echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
             "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
             "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
             "fleet ($NEED_FLEET): $FLEET"
-          echo "label=$LABEL qa-gate=$QA_GATE prior=$PRIOR"
+          echo "label=$LABEL prior=$PRIOR"
           [ "$CHANGES" = success ] || exit 1
           # The labeller only runs on some events; when it ran, it must have
           # worked, or qa-gate could miss needs-qa.
           case "$LABEL" in success | skipped) ;; *) exit 1 ;; esac
-          # On a pull request qa-gate always runs and must pass (#606).
-          if [ "$EVENT" = pull_request ]; then
-            [ "$QA_GATE" = success ] || exit 1
-          fi
           # check <needed> <result>
           check() {
             case "$2" in

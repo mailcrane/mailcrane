@@ -94,6 +94,14 @@ pub enum AddAccountError {
     AuthFailed { server: MailServer },
     #[error("the server timed out")]
     Timeout { server: MailServer },
+    /// The server doesn't allow logging in this way (`LOGINDISABLED`): a
+    /// server policy, not a wrong password (#766).
+    #[error("the server doesn't allow login")]
+    LoginDisabled { server: MailServer },
+    /// The server won't let this account in; the provider has to fix it
+    /// (#766).
+    #[error("the server refused this account")]
+    AccountRefused { server: MailServer },
     #[error("the account could not be saved")]
     SaveFailed,
     /// The same account is already in the app (#346). Nothing was saved.
@@ -195,6 +203,12 @@ impl From<core::AddAccountError> for AddAccountError {
                 server: server.into(),
             },
             E::AuthFailed { server } => Self::AuthFailed {
+                server: server.into(),
+            },
+            E::LoginDisabled { server } => Self::LoginDisabled {
+                server: server.into(),
+            },
+            E::AccountRefused { server } => Self::AccountRefused {
                 server: server.into(),
             },
             E::Timeout { server } => Self::Timeout {
