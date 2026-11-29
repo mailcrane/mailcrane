@@ -162,13 +162,119 @@ async fn log_in(
         Err(CredentialError::Missing) | Ok(()) => {}
     }
     let login = imap_login(store, secrets, account, extra_root_cert)?;
-    Session::connect_auth(&login.config, &login.username, &login.auth)
-        .await
-        .map_err(|e| {
+    match Session::connect_auth(&login.config, &login.username, &login.auth).await {
+        Ok(session) => {
+            note_bare_rejection(store.cache_scope(), account, None);
+            Ok(session)
+        }
+        Err(e) => {
+            let bare = matches!(e, mailcrane_imap::ImapError::AuthRejected);
             let e = SyncError::from(e);
             log_failure("connect", &e, None);
-            e.kind()
-        })
+            if bare && note_bare_rejection(store.cache_scope(), account, Some(unix_now())) {
+                return Err(SyncErrorKind::SignInAgain);
+            }
+            Err(e.kind())
+        }
+    }
+}
+
+/// How far apart two bare `NO`s to a login must be before they count as the
+/// server rejecting the credentials (#766): one alone, or two in a quick
+/// retry, may be a hiccup.
+const BARE_REJECTIONS_APART_SECS: i64 = 120;
+
+/// The first of a run of bare `NO`s to a login, per database and account,
+/// with no successful login since. Kept in memory: after a restart the run
+/// starts again, which only delays the sign-out.
+static BARE_REJECTIONS: std::sync::Mutex<Vec<(String, i64, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Notes a bare `NO` at `now` (or, with `None`, a login that worked).
+/// Returns whether it is the second of a run, at least
+/// [`BARE_REJECTIONS_APART_SECS`] after the first: then it counts as a
+/// rejection of the credentials and the run starts over.
+fn note_bare_rejection(scope: &str, account: AccountId, now: Option<i64>) -> bool {
+    let mut runs = BARE_REJECTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    bare_rejection_in(&mut runs, scope, account, now)
+}
+
+/// [`note_bare_rejection`] on `runs`, for tests.
+fn bare_rejection_in(
+    runs: &mut Vec<(String, i64, i64)>,
+    scope: &str,
+    account: AccountId,
+    now: Option<i64>,
+) -> bool {
+    let at = runs
+        .iter()
+        .position(|(s, a, _)| s == scope && *a == account.0);
+    match (now, at) {
+        (None, Some(i)) => {
+            runs.swap_remove(i);
+            false
+        }
+        (None, None) => false,
+        (Some(now), None) => {
+            runs.push((scope.to_owned(), account.0, now));
+            false
+        }
+        (Some(now), Some(i)) => {
+            let first = runs.get(i).map_or(now, |r| r.2);
+            if now.saturating_sub(first) >= BARE_REJECTIONS_APART_SECS {
+                runs.swap_remove(i);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod bare_tests {
+    use super::*;
+
+    #[test]
+    fn two_bare_rejections_two_minutes_apart_count_and_a_login_resets_them() {
+        // #766: one bare NO, or two in a quick retry, prove nothing; two at least 2 minutes apart
+        // with no login between do.
+        let mut runs = Vec::new();
+        let a = AccountId(1);
+        assert!(!bare_rejection_in(&mut runs, "db", a, Some(1_000)));
+        assert!(
+            !bare_rejection_in(&mut runs, "db", a, Some(1_060)),
+            "too soon"
+        );
+        assert!(
+            bare_rejection_in(&mut runs, "db", a, Some(1_120)),
+            "two minutes after the first"
+        );
+        // The run starts over.
+        assert!(!bare_rejection_in(&mut runs, "db", a, Some(2_000)));
+        // A login that works in between resets it.
+        assert!(!bare_rejection_in(&mut runs, "db", a, None));
+        assert!(!bare_rejection_in(&mut runs, "db", a, Some(2_200)));
+        // Another account, or another database, is its own run.
+        assert!(!bare_rejection_in(
+            &mut runs,
+            "db",
+            AccountId(2),
+            Some(2_400)
+        ));
+        assert!(!bare_rejection_in(&mut runs, "other", a, Some(2_400)));
+        assert!(bare_rejection_in(&mut runs, "db", a, Some(2_400)));
+    }
 }
 
 /// Lists the account's folders on `session` and saves them, keeping each
