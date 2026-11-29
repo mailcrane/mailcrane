@@ -1,0 +1,256 @@
+[
+  {
+    "id": "about",
+    "light": "qa/about-light.webp",
+    "caption": "About Mailcrane",
+    "alt": "The About Mailcrane screen: the version, the website, a Privacy policy row that says Mailcrane collects nothing, the source code on GitHub and the licence.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-801/801-r8-smoke-2/about.png (PR #801)"
+  },
+  {
+    "id": "account-page",
+    "dark": "qa/account-page-dark.webp",
+    "caption": "An account's page",
+    "alt": "Part of an account's page in dark theme: its colour, its rules, its server settings and a Remove account button.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-859/cab8014/account-page-dark.png (PR #859)"
+  },
+  {
+    "id": "all-inboxes",
+    "light": "qa/all-inboxes-light.webp",
+    "caption": "All inboxes",
+    "alt": "All inboxes in light theme: conversations from two accounts in one list under Today, Yesterday and November headers, each sender with a coloured initial.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-864/09fa3fc/case3-all-inboxes.png (PR #864)"
+  },
+  {
+    "id": "always-on-explainer",
+    "light": "qa/always-on-explainer-light.webp",
+    "caption": "Keeping always-on sync running",
+    "alt": "A dialog over the Notifications settings that explains how to stop Android pausing Mailcrane so always-on sync can keep running, with Not now and Open battery settings buttons.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-893/dbe5483/893-battery-explainer.png (PR #893)"
+  },
+  {
+    "id": "compose",
+    "light": "qa/compose-light.webp",
+    "dark": "qa/compose-dark.webp",
+    "caption": "Writing a message",
+    "alt": "The New message screen in light theme, with To, Subject, a bold, italic, bullet, numbered list and link toolbar, and a Plain text button.",
+    "alt_dark": "The same New message screen in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-454/454-api34/compose-light.png (PR #454); mailcrane/qa-screenshots pr-454/454-api34/compose-dark.png (PR #454)"
+  },
+  {
+    "id": "compose-recipient",
+    "light": "qa/compose-recipient-light.webp",
+    "caption": "A reply with its recipient",
+    "alt": "A reply being written: the recipient shows as a chip, Frank Example, and the quoted message is below.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-801/801-r8-smoke-2/compose.png (PR #801)"
+  },
+  {
+    "id": "conversation",
+    "light": "qa/conversation-light.webp",
+    "dark": "qa/conversation-dark.webp",
+    "caption": "A conversation",
+    "alt": "A conversation called Re: Release plans in light theme: four messages from three people, newest at the bottom.",
+    "alt_dark": "The same conversation in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-785/0285a34/case2-conversation.png (PR #785); mailcrane/qa-screenshots pr-785/0285a34/case2-conversation-dark.png (PR #785)"
+  },
+  {
+    "id": "drawer-accounts",
+    "light": "qa/drawer-accounts-light.webp",
+    "caption": "Several accounts in the menu",
+    "alt": "The side menu with two accounts, one marked Sign in again, an All inboxes row with its count, and the folders below.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-895/f6d0413/02-drawer-signin-again.png (PR #895)"
+  },
+  {
+    "id": "folders-drawer",
+    "light": "qa/folders-drawer-light.webp",
+    "dark": "qa/folders-drawer-dark.webp",
+    "caption": "Folders in the menu",
+    "alt": "The side menu's folder list in light theme: Inbox with its count, Drafts, Sent, Archive, Spam, Trash, Snoozed, Manage folders, Drafts on this device and Settings.",
+    "alt_dark": "The same folder list in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-458/2909de9/drawer-light.png (PR #458); mailcrane/qa-screenshots pr-458/2909de9/drawer-dark.png (PR #458)"
+  },
+  {
+    "id": "html-newsletter",
+    "light": "qa/html-newsletter-light.webp",
+    "dark": "qa/html-newsletter-dark.webp",
+    "caption": "A newsletter that fits the screen",
+    "alt": "A two-column newsletter, The Weekly Example, opened in light theme: both columns, a long link and a Read more button fit the screen without zooming.",
+    "alt_dark": "The same two-column newsletter in dark theme, on a light card.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-967/f553500/layout-newsletter-600-light.png (PR #967); mailcrane/qa-screenshots pr-967/f553500/layout-newsletter-600-dark.png (PR #967)"
+  },
+  {
+    "id": "html-simple",
+    "light": "qa/html-simple-light.webp",
+    "dark": "qa/html-simple-dark.webp",
+    "caption": "An HTML email at the screen's width",
+    "alt": "A simple HTML email from Bob Example opened in light theme: a short note with a link and three levels of quoting, wrapped to the screen's width.",
+    "alt_dark": "The same simple HTML email in dark theme, shown on a light card so its own colours stay readable.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-967/f553500/layout-simple-light.png (PR #967); mailcrane/qa-screenshots pr-967/f553500/layout-simple-dark.png (PR #967)"
+  },
+  {
+    "id": "html-simple-large",
+    "light": "qa/html-simple-large-light.webp",
+    "caption": "Large text",
+    "alt": "The simple HTML email with the phone's largest font size: the headers and body text are much larger and still wrap to the screen.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-967/f553500/layout-simple-font2.png (PR #967)"
+  },
+  {
+    "id": "manage-folders",
+    "light": "qa/manage-folders-light.webp",
+    "dark": "qa/manage-folders-dark.webp",
+    "caption": "Managing folders",
+    "alt": "Manage folders in light theme: Inbox, Starred, Important, Drafts, Sent, Archive, Spam and Trash, with a New folder button.",
+    "alt_dark": "The same Manage folders screen in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-482/fbbdd70/manage-folders-light.png (PR #482); mailcrane/qa-screenshots pr-482/fbbdd70/manage-folders-dark.png (PR #482)"
+  },
+  {
+    "id": "message-large",
+    "light": "qa/message-large-light.webp",
+    "caption": "Large text",
+    "alt": "An open message, Re: Release plans, with the phone's font size set large: the headers and body are bigger and nothing is cut off.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-600/e55245c/large.png (PR #600)"
+  },
+  {
+    "id": "privacy-security",
+    "dark": "qa/privacy-security-dark.webp",
+    "caption": "Privacy and security settings",
+    "alt": "The Privacy and security settings in dark theme: Remove tracking from links and Confirm links before opening are on; Hide message content outside the app and App lock are off.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-873/9909335/privacy-order.png (PR #873)"
+  },
+  {
+    "id": "rule-editor",
+    "light": "qa/rule-editor-light.webp",
+    "dark": "qa/rule-editor-dark.webp",
+    "caption": "Making a rule",
+    "alt": "The New rule screen in light theme: a name, a From contains condition, a Move to action, and switches for Don't run later rules on it, Only this account and On.",
+    "alt_dark": "The same New rule screen in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-707/87229f5/editor-light.png (PR #707); mailcrane/qa-screenshots pr-707/87229f5/editor-dark.png (PR #707)"
+  },
+  {
+    "id": "rules-list",
+    "light": "qa/rules-list-light.webp",
+    "caption": "An account's rules",
+    "alt": "An account's Rules page, which explains that rules run on this device, in order, on new mail in the inbox.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-859/cab8014/rules-page.png (PR #859)"
+  },
+  {
+    "id": "search-results",
+    "light": "qa/search-results-light.webp",
+    "caption": "Search",
+    "alt": "Search results for Release in light theme, with From, Has attachment, Unread and Flagged filters above four matching messages.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-962/17d1c75/01-results-before-move.png (PR #962)"
+  },
+  {
+    "id": "select",
+    "light": "qa/select-light.webp",
+    "dark": "qa/select-dark.webp",
+    "caption": "Selecting several messages",
+    "alt": "Four messages selected in the inbox in light theme, with Mark read, Star, Archive, Delete and Move buttons at the top.",
+    "alt_dark": "The same selection in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-627/4daa6c3/sel-light.png (PR #627); mailcrane/qa-screenshots pr-627/4daa6c3/sel-dark.png (PR #627)"
+  },
+  {
+    "id": "server-settings",
+    "light": "qa/server-settings-light.webp",
+    "dark": "qa/server-settings-dark.webp",
+    "caption": "An account's server settings",
+    "alt": "An account's Server settings in light theme: incoming mail over IMAP and outgoing mail over SMTP, each with its server, port, SSL/TLS security and username.",
+    "alt_dark": "The same Server settings screen in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-859/cab8014/server-settings-light.png (PR #859); mailcrane/qa-screenshots pr-859/cab8014/server-settings-dark.png (PR #859)"
+  },
+  {
+    "id": "settings-search",
+    "light": "qa/settings-search-light.webp",
+    "caption": "A setting found by search",
+    "alt": "An account's page opened from a Settings search, with the Sign-in section highlighted: Signs in with a password, and Update password.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-903/5d03360/01-sign-in-highlight.png (PR #903)"
+  },
+  {
+    "id": "settings-top",
+    "dark": "qa/settings-top-dark.webp",
+    "caption": "Settings, grouped",
+    "alt": "The top level of Settings in dark theme: the accounts with an Add account link, then groups such as Inbox and reading, Writing, Swipe actions, Notifications, Appearance, Privacy and security and Advanced, each with a one-line summary.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-873/9909335/notifications-blocked.png (PR #873)"
+  },
+  {
+    "id": "snoozed",
+    "light": "qa/snoozed-light.webp",
+    "caption": "A snoozed message",
+    "alt": "An open message with a banner that says Snoozed until Fri 27 Nov, 1:00 PM, and an Unsnooze button.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-455/3d4437b/00-snoozed-banner-light.png (PR #455)"
+  },
+  {
+    "id": "swipe-settings",
+    "light": "qa/swipe-settings-light.webp",
+    "caption": "Choosing the swipe actions",
+    "alt": "The Swipe actions setting: a sample message being swiped right to show its action, with the choices for swiping right and left below.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-594/594/drag-right-light.png (PR #594)"
+  },
+  {
+    "id": "tablet-two-pane",
+    "light": "qa/tablet-two-pane-light.webp",
+    "caption": "Two panes on a tablet",
+    "alt": "Mailcrane on a tablet in landscape: the account and folder list, the message list and an open message side by side.",
+    "width": 960,
+    "height": 600,
+    "source": "mailcrane/qa-screenshots pr-566/566/sbs-a-before-archive.png (PR #566)"
+  },
+  {
+    "id": "update-password",
+    "light": "qa/update-password-light.webp",
+    "dark": "qa/update-password-dark.webp",
+    "caption": "Updating a password",
+    "alt": "The Update password dialog on an account's page in light theme, with a New password field and Cancel and Save buttons.",
+    "alt_dark": "The same Update password dialog in dark theme.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-895/f6d0413/09-dialog-light.png (PR #895); mailcrane/qa-screenshots pr-895/f6d0413/09-dialog-dark.png (PR #895)"
+  }
+]
