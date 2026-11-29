@@ -2,7 +2,7 @@
 //! user can always open the link. Nothing here touches the network.
 
 use mailcrane_mime::auth::org_domain;
-use mailcrane_mime::invisible_in_link_text;
+use mailcrane_mime::{invisible_in_link_text, LINK_TEXT_PARTS};
 use url::{Host, Url};
 
 /// Longest link examined in full (bytes).
@@ -114,27 +114,67 @@ const WRAPPING: &[char] = &[
     '\u{BB}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
 ];
 
-/// Every site the link text names (#976): each word that looks like a URL or
-/// a host, not only text that is one whole. Invisible characters are removed
-/// first, and dot lookalikes read as dots. A word that only looks like a host
-/// once its punctuation goes (`paypal!.com`, with the `!` hidden) counts too,
-/// unless it holds an `@` (an address isn't a host).
+/// Top-level domains a word in a sentence must end in to count as a site
+/// (#990 self-review): the common generic ones and country codes that don't
+/// double as file or language extensions (`.md`, `.rs`, `.py`, `.sh`, `.js`
+/// are left out), so `README.md` or `Node.js` in prose isn't a site. Text
+/// that is one word, a URL or a `www.` host counts whatever its domain.
+const PROSE_TLDS: &[&str] = &[
+    "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "io", "co", "app", "dev", "ai",
+    "me", "tv", "xyz", "online", "site", "shop", "store", "top", "club", "live", "news", "blog",
+    "cloud", "tech", "email", "bank", "pro", "mobi", "eu", "uk", "us", "ca", "au", "nz", "ie",
+    "de", "fr", "nl", "be", "ch", "at", "it", "es", "pt", "dk", "se", "no", "fi", "is", "pl", "cz",
+    "sk", "hu", "ro", "bg", "gr", "tr", "ru", "ua", "by", "kz", "cn", "jp", "kr", "tw", "hk", "sg",
+    "my", "id", "th", "vn", "ph", "in", "pk", "mx", "br", "ar", "cl", "pe", "za", "ng", "ke", "eg",
+    "il", "ae", "sa",
+];
+
+/// Every site the link text names (#976). Each part of the text (what the
+/// reader sees, and the full text when different; see
+/// [`mailcrane_mime::LinkText`]) is checked on its own, so a wrong guess about
+/// what's hidden can't drop a host. Invisible characters are removed and dot
+/// lookalikes read as dots.
+///
+/// A part that is one word counts when it looks like a URL or host, as
+/// before; failing that, when it does once punctuation is removed from its
+/// host (`paypal!.com`, with the `!` hidden), unless it holds an `@` (an
+/// address isn't a host). In a part of several words, each word counts when
+/// it has a scheme, starts with `www.`, or ends in one of [`PROSE_TLDS`].
 fn text_sites(text: &str) -> Vec<TextSite> {
     if text.len() > MAX_LINK_BYTES {
         return Vec::new();
     }
-    let cleaned: String = text
-        .chars()
-        .filter(|c| !invisible_in_link_text(*c))
-        .map(|c| if DOT_LOOKALIKES.contains(&c) { '.' } else { c })
-        .collect();
     let mut sites = Vec::new();
-    for word in cleaned.split_whitespace() {
-        let word = word.trim_matches(WRAPPING);
-        if let Some(site) = text_site(word) {
-            sites.push(site);
-        } else if !word.contains('@') {
-            if let Some(site) = text_site(&without_punctuation(word)) {
+    for part in text.split(LINK_TEXT_PARTS) {
+        let cleaned: String = part
+            .chars()
+            .filter(|c| !invisible_in_link_text(*c))
+            .map(|c| if DOT_LOOKALIKES.contains(&c) { '.' } else { c })
+            .collect();
+        let words: Vec<&str> = cleaned
+            .split_whitespace()
+            .map(|w| w.trim_matches(WRAPPING))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if let [word] = words.as_slice() {
+            let site = text_site(word).or_else(|| {
+                (!word.contains('@'))
+                    .then(|| text_site(&without_punctuation(word)))
+                    .flatten()
+            });
+            sites.extend(site);
+            continue;
+        }
+        for word in words {
+            let lower = word.to_lowercase();
+            let marked = lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("www.");
+            let Some(site) = text_site(word) else {
+                continue;
+            };
+            let tld = site.ascii.rsplit('.').next().unwrap_or_default();
+            if marked || tld.starts_with("xn--") || PROSE_TLDS.contains(&tld) {
                 sites.push(site);
             }
         }

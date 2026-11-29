@@ -22,11 +22,18 @@
 //! left (or right) margin pulls its neighbour over it. Dropping a space can
 //! only join two words, which never hides a host from the check.
 //!
+//! This is a model of a browser, not a browser: it can't know every default
+//! style, cascade or dark-mode rendering. So the check never relies on it
+//! alone. The link text also carries the full text, every character as
+//! written, and core warns if either names another site (#990 self-review).
+//! Text this wrongly calls hidden is still in the full text; text it wrongly
+//! calls visible is in both, as it was before #976.
+//!
 //! `CAN_HIDE` and `CANT_HIDE` classify every allowed property, and a test
 //! fails if the allow-list gains one that's in neither list.
 
 use super::colour::{parse_colour, Rgba};
-use super::split_important;
+use super::{invisible_in_link_text, split_important};
 
 /// Elements that never have content or a closing tag.
 const VOID: &[&str] = &[
@@ -481,6 +488,12 @@ impl Visibility {
             return;
         }
         for c in text.chars() {
+            // Invisible characters go now, so they can't use up the length
+            // budget (#990 self-review); the override pair stays for
+            // `drawn_order`.
+            if invisible_in_link_text(c) && !matches!(c, '\u{202E}' | '\u{202C}') {
+                continue;
+            }
             if c.is_whitespace() {
                 if look.narrow_space || self.drop_leading_space {
                     continue;

@@ -72,15 +72,24 @@ pub struct SanitizedHtml {
 
 /// Most links collected from one message.
 pub const MAX_LINKS: usize = 500;
-/// Most characters kept of a link's visible text.
+/// Most characters kept of each part of a link's text.
 pub const MAX_LINK_TEXT_CHARS: usize = 200;
+
+/// Separates the parts of [`LinkText::text`] (#976): U+2063 INVISIBLE
+/// SEPARATOR. Every invisible character is removed from both parts, so the
+/// sender can't put one in.
+pub const LINK_TEXT_PARTS: char = '\u{2063}';
 
 /// A link in sanitised HTML and the text the reader sees for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkText {
     /// The `href`, as the web view will report it when tapped.
     pub href: String,
-    /// The visible text, tags removed, whitespace collapsed, at most
+    /// For the link check: the text the reader sees (tags and hidden text
+    /// removed, in drawn order, a space at each line break) and, when it's
+    /// different, [`LINK_TEXT_PARTS`] and the full text as written (every
+    /// character, logical order, as before #976). Invisible characters are
+    /// removed and whitespace collapsed in both; each part is at most
     /// [`MAX_LINK_TEXT_CHARS`] characters. May be empty.
     pub text: String,
 }
@@ -206,9 +215,11 @@ pub fn invisible_in_link_text(c: char) -> bool {
 
 /// `text` in the order it's drawn where a right-to-left override (U+202E)
 /// reverses a run up to its pop (U+202C) or the end (#976):
-/// `\u{202E}moc.lapyap` is drawn as `paypal.com`. Overrides don't nest here;
-/// a second override just continues the run. The two controls are dropped;
-/// other invisible characters go later, in [`invisible_in_link_text`].
+/// `\u{202E}moc.lapyap` is drawn as `paypal.com`. A line break (`\n`, which
+/// the collector puts at each block and `<br>`) ends the run too, as it
+/// ends the paragraph. Overrides don't nest here; a second override just
+/// continues the run. The two controls are dropped. If this gets an order
+/// wrong, the full text (logical order) is still checked.
 fn drawn_order(text: &str) -> Cow<'_, str> {
     const RLO: char = '\u{202E}';
     const PDF: char = '\u{202C}';
@@ -221,9 +232,12 @@ fn drawn_order(text: &str) -> Cow<'_, str> {
     for c in text.chars() {
         match c {
             RLO => reversing = true,
-            PDF if reversing => {
+            PDF | '\n' if reversing => {
                 out.extend(run.drain(..).rev());
                 reversing = false;
+                if c == '\n' {
+                    out.push(c);
+                }
             }
             c if reversing => run.push(c),
             c => out.push(c),
@@ -236,24 +250,44 @@ fn drawn_order(text: &str) -> Cow<'_, str> {
 /// Collects `<a href>` and the text a reader sees for it up to the matching
 /// `</a>`, from sanitised HTML (every tag is well formed there). Links don't
 /// nest in the output, but if one opens before the last closes, the first
-/// ends. Text the reader can't see is left out (#976, [`visible`]), as are
-/// [invisible characters](invisible_in_link_text); a block or line break
-/// inside the link separates the words either side.
+/// ends. [`LinkText::text`] holds the text the reader sees (#976,
+/// [`visible`]; a block or line break separates the words either side) and,
+/// when different, the full text, so a wrong guess about what's visible
+/// can't drop a host from the check.
 fn collect_links(html: &str) -> Vec<LinkText> {
+    /// The open link.
+    struct Open {
+        href: String,
+        /// What the reader sees, invisible characters already removed
+        /// (except the override pair), `\n` at line breaks.
+        seen: String,
+        /// Every character, invisible ones removed, no breaks added.
+        full: String,
+    }
+    // Only the first part of long text is needed.
+    const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
+    let collapse = |s: &str| -> String {
+        let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
+        let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        words.chars().take(MAX_LINK_TEXT_CHARS).collect()
+    };
     let mut links = Vec::new();
     let mut pos = 0;
     let mut seen = visible::Visibility::default();
-    // The open link: its href and the visible text collected so far.
-    let mut open: Option<(String, String)> = None;
-    let finish = |links: &mut Vec<LinkText>, open: &mut Option<(String, String)>| {
-        if let Some((href, raw)) = open.take() {
-            let raw: String = drawn_order(&raw)
-                .chars()
-                .filter(|c| !invisible_in_link_text(*c))
-                .collect();
-            let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            let text = text.chars().take(MAX_LINK_TEXT_CHARS).collect();
-            links.push(LinkText { href, text });
+    let mut open: Option<Open> = None;
+    let finish = |links: &mut Vec<LinkText>, open: &mut Option<Open>| {
+        if let Some(link) = open.take() {
+            let visible = collapse(&drawn_order(&link.seen));
+            let full = collapse(&link.full);
+            let text = if full == visible {
+                visible
+            } else {
+                format!("{visible}{LINK_TEXT_PARTS}{full}")
+            };
+            links.push(LinkText {
+                href: link.href,
+                text,
+            });
         }
     };
     while links.len() < MAX_LINKS {
@@ -261,10 +295,14 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             break;
         };
         let lt = pos.saturating_add(rel);
-        if let Some((_, raw)) = open.as_mut() {
-            // Only the first part of long text is needed.
-            if raw.len() < MAX_LINK_TEXT_CHARS.saturating_mul(8) {
-                seen.push_visible(&unescape(html.get(pos..lt).unwrap_or_default()), raw);
+        if let Some(link) = open.as_mut() {
+            let chunk = unescape(html.get(pos..lt).unwrap_or_default());
+            if link.seen.len() < BUDGET {
+                seen.push_visible(&chunk, &mut link.seen);
+            }
+            if link.full.len() < BUDGET {
+                link.full
+                    .extend(chunk.chars().filter(|c| !invisible_in_link_text(*c)));
             }
         }
         let Some(tag) = parse_tag(html, lt) else {
@@ -280,8 +318,8 @@ fn collect_links(html: &str) -> Vec<LinkText> {
                     finish(&mut links, &mut open);
                 }
                 if seen.close(&name) {
-                    if let Some((_, raw)) = open.as_mut() {
-                        raw.push(' ');
+                    if let Some(link) = open.as_mut() {
+                        link.seen.push('\n');
                     }
                 }
                 let close = rest.find('>').map_or(rest.len(), |i| i.saturating_add(1));
@@ -298,18 +336,22 @@ fn collect_links(html: &str) -> Vec<LinkText> {
         }
         let attrs: Vec<(&str, String)> = tag.attrs.iter().map(|(n, v)| (*n, unescape(v))).collect();
         let opened = seen.open(tag.name, &attrs);
-        if let Some((_, raw)) = open.as_mut() {
+        if let Some(link) = open.as_mut() {
             if opened.pulls_left {
                 // It's drawn over the space before it.
-                raw.truncate(raw.trim_end().len());
+                link.seen.truncate(link.seen.trim_end().len());
             }
             if opened.breaks {
-                raw.push(' ');
+                link.seen.push('\n');
             }
         }
         if is_link {
             if let Some((_, href)) = attrs.iter().find(|(n, _)| *n == "href") {
-                open = Some((href.clone(), String::new()));
+                open = Some(Open {
+                    href: href.clone(),
+                    seen: String::new(),
+                    full: String::new(),
+                });
             }
         }
     }
@@ -1001,8 +1043,12 @@ mod tests {
             html.push_str("</a>");
             let out = run(&html, false);
             for link in &out.links {
-                prop_assert!(link.text.chars().count() <= MAX_LINK_TEXT_CHARS);
-                prop_assert!(!link.text.chars().any(invisible_in_link_text));
+                let parts: Vec<&str> = link.text.split(LINK_TEXT_PARTS).collect();
+                prop_assert!(parts.len() <= 2);
+                for part in parts {
+                    prop_assert!(part.chars().count() <= MAX_LINK_TEXT_CHARS);
+                    prop_assert!(!part.chars().any(invisible_in_link_text));
+                }
             }
         }
     }

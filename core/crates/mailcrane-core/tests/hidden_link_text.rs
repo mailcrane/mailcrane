@@ -136,5 +136,56 @@ fn the_collected_text_is_what_the_reader_sees() {
     let got = links(&link(
         "pay&#8203;pal<span style=\"font-size:0\">!</span>.com<br>now",
     ));
-    assert_eq!(got.first().map(|(_, t)| t.as_str()), Some("paypal.com now"));
+    // The first part is what the reader sees; the full text follows when it differs.
+    let text = got.first().map(|(_, t)| t.as_str()).unwrap_or_default();
+    let mut parts = text.split(mailcrane_mime::LINK_TEXT_PARTS);
+    assert_eq!(parts.next(), Some("paypal.com now"));
+    assert_eq!(parts.next(), Some("paypal!.comnow"));
+}
+
+#[test]
+fn a_wrong_guess_about_hidden_text_cant_drop_a_visible_host() {
+    // #990 self-review: the visible-text model isn't a browser, so the full text is checked too.
+    let cases: &[(&str, String)] = &[
+        ("link colour beats a white parent", format!("<p style=\"color:#fff\"><a href=\"{EVIL}\">paypal.com</a></p>")),
+        ("heading size beats a tiny parent", format!("<span style=\"font-size:4px\"><a href=\"{EVIL}\"><h1>paypal.com</h1></a></span>")),
+        ("see-through background", link("<span style=\"background-color:rgba(0,0,0,0.11)\">paypal.com</span>")),
+        ("earlier !important wins", link("<span style=\"color:#000 !important;color:#fff\">paypal.com</span>")),
+        ("text-indent on an inline", link("<span style=\"text-indent:-9999px\">paypal.com</span>")),
+        ("negative right margin only pulls what follows", link("<span style=\"margin-right:-200px\">paypal.com</span>")),
+        ("vertical-align on a cell", format!("<table><tr><td style=\"vertical-align:-9999px\"><a href=\"{EVIL}\">paypal.com</a></td></tr></table>")),
+        (
+            "an inline div",
+            format!("<a href=\"{EVIL}\">paypal<div style=\"display:inline\">.com</div></a>"),
+        ),
+        ("an override ended by a block", format!("<a href=\"{EVIL}\">&#8238;<div>paypal.com/login</div></a>")),
+        ("invisible padding past the budget", link(&format!("{}<b>paypal.com</b>", "&#8203;".repeat(600)))),
+        ("negative font size is invalid", link("<span style=\"font-size:-5px\">paypal.com</span>")),
+        ("legacy bgcolor without #", format!("<table><tr><td bgcolor=\"0057b8\"><a href=\"{EVIL}\" style=\"color:#fff\">paypal.com</a></td></tr></table>")),
+        ("white text, as on a darkened page", link("<span style=\"color:#fff\">paypal.com</span>")),
+    ];
+    for (name, html) in cases {
+        assert_eq!(
+            warned_site(html).as_deref(),
+            Some("paypal.com"),
+            "{name}: {html}"
+        );
+    }
+}
+
+#[test]
+fn file_and_code_names_in_a_sentence_arent_sites() {
+    // #990 self-review: words in a sentence count only with a scheme, `www.` or a known domain ending.
+    for (href, text) in [
+        ("https://nodejs.org/", "Learn Node.js today"),
+        ("https://github.com/x/y", "See README.md"),
+        ("https://github.com/x/y", "edit main.rs here"),
+        ("https://example.org/", "Click here.Thanks"),
+    ] {
+        let html = format!("<a href=\"{href}\">{text}</a>");
+        assert_eq!(warned_site(&html), None, "{text}");
+    }
+    // A single word still counts as before, whatever its ending.
+    let html = format!("<a href=\"{EVIL}\">README.md</a>");
+    assert_eq!(warned_site(&html).as_deref(), Some("readme.md"));
 }
