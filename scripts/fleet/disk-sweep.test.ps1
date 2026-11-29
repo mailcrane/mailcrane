@@ -52,17 +52,29 @@ try {
     $crates = 'mailcrane-x,mailcrane-y'
 
     # A dry run deletes nothing.
-    $dry = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly
+    $dry = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly -FreeGB 100
     Assert-Equal 14 (Get-Count (Join-Path $build 'mailcrane-x')) 'dry run keeps everything'
     Assert-Equal $true (($dry -join "`n") -match 'cargo build/\s+[\d.,]+ GB\s+\(8 items\)') 'dry run counts 6 + 2 build dirs'
 
-    # -Apply without -HeavyJobHeld refuses.
-    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly -Apply | Out-Null
-    Assert-Equal 1 $LASTEXITCODE '-Apply needs -HeavyJobHeld'
+    # -Apply outside heavy.ps1 refuses (#721), even with the old -HeavyJobHeld flag.
+    Remove-Item Env:MAILCRANE_HEAVY -ErrorAction SilentlyContinue
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly -FreeGB 100 -Apply | Out-Null
+    Assert-Equal 1 $LASTEXITCODE '-Apply outside heavy.ps1 refuses'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly -FreeGB 100 -Apply -HeavyJobHeld | Out-Null
+    Assert-Equal 1 $LASTEXITCODE '-HeavyJobHeld alone no longer allows -Apply'
     Assert-Equal 14 (Get-Count (Join-Path $build 'mailcrane-x')) 'refused -Apply deletes nothing'
 
-    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly -Apply -HeavyJobHeld | Out-Null
-    Assert-Equal 0 $LASTEXITCODE '-Apply runs'
+    # heavy.ps1 sets MAILCRANE_HEAVY=1 for the command it runs (a private mutex, so no seat's build is waited on).
+    $env:MAILCRANE_HEAVY_MUTEX = "Global\mailcrane-sweep-test-$PID"
+    $env:MAILCRANE_HEAVY_LOCK_FILE = Join-Path ([IO.Path]::GetTempPath()) "sweep-test-$PID.lock"
+    $seen = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'heavy.ps1') powershell.exe -NoProfile -Command 'Write-Output "marker=$env:MAILCRANE_HEAVY"'
+    Remove-Item Env:MAILCRANE_HEAVY_MUTEX, Env:MAILCRANE_HEAVY_LOCK_FILE -ErrorAction SilentlyContinue
+    Assert-Equal $true (($seen -join "`n") -match 'marker=1') 'heavy.ps1 marks the command it runs'
+
+    # Inside heavy.ps1 (its marker set), -Apply deletes.
+    $env:MAILCRANE_HEAVY = '1'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates $crates -Targets mailcrane_x -CargoOnly -FreeGB 100 -Apply | Out-Null
+    Assert-Equal 0 $LASTEXITCODE '-Apply runs inside heavy.ps1'
     # 14 of ours: the 8 newest stay (2 new + 6 old), 6 old go.
     Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-x')) 'keeps the 8 newest of a crate'
     Assert-Equal $true (Test-Path (Join-Path $build 'mailcrane-x\00000000000000aa')) 'keeps the newest'
@@ -77,9 +89,19 @@ try {
 
     # Nothing younger than 24 h goes, even past the newest 8.
     for ($i = 0; $i -lt 12; $i++) { New-Unit (Join-Path $build ("mailcrane-z\{0:x16}" -f (500 + $i))) (1 + $i) }
-    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -HeavyJobHeld | Out-Null
-    Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-z')) 'under 24 h: all kept'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 100 | Out-Null
+    Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-z')) 'under 24 h with plenty of space: all kept'
+
+    # Under 50 GB free (#761) the cutoff is 6 h: of 12 units 1 to 12 h old, the 8 newest stay (1-8 h)
+    # and the 4 older than 6 h beyond them go. -KeepHours given by hand still wins.
+    $low = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -FreeGB 40
+    Assert-Equal $true (($low -join "`n") -match 'under 50 GB free .*cutoff is 6 h') 'low space says the cutoff is 6 h'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 -KeepHours 24 | Out-Null
+    Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-z')) 'an explicit -KeepHours overrides the low-space cutoff'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 | Out-Null
+    Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-z')) 'under 50 GB: units over 6 h beyond the newest 8 go'
 } finally {
+    Remove-Item Env:MAILCRANE_HEAVY -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 

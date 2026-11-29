@@ -22,7 +22,10 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import javax.crypto.SecretKey
+import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
 class KeystoreSecretStoreTest {
@@ -109,10 +112,47 @@ class KeystoreSecretStoreTest {
         assertArrayEquals("pw-again-example".toByteArray(), store.get(key))
     }
 
+    @Test
+    fun concurrentFirstWritesAllStayReadable() {
+        // #676: with no key yet, each of two writes at once created one, the second replaced the first, and the
+        // first secret came back Invalidated. Several rounds, as the race needs the writes to overlap.
+        repeat(ROUNDS) { round ->
+            deleteKey()
+            val start = CountDownLatch(1)
+            val failures = ConcurrentLinkedQueue<Throwable>()
+            val writers =
+                (0 until WRITERS).map { i ->
+                    thread {
+                        try {
+                            start.await()
+                            store.put("account/$i/secret-$round", "value-$i-$round".toByteArray())
+                        } catch (e: Throwable) {
+                            failures += e
+                        }
+                    }
+                }
+            start.countDown()
+            writers.forEach { it.join() }
+            assertTrue("writes failed: $failures", failures.isEmpty())
+            for (i in 0 until WRITERS) {
+                assertArrayEquals(
+                    "round $round, writer $i",
+                    "value-$i-$round".toByteArray(),
+                    store.get("account/$i/secret-$round"),
+                )
+            }
+        }
+    }
+
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     private fun deleteKey() {
         val ks = keyStore()
         if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+    }
+
+    private companion object {
+        const val ROUNDS = 5
+        const val WRITERS = 8
     }
 }

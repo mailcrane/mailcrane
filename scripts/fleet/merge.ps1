@@ -12,7 +12,8 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    fleet's to merge). The one exception is Renovate (`app/renovate`) with
    the `dependencies` label (#609);
 2. review hasn't cleared the head: no `mailbot-review/cleared` commit
-   status set to success on it by the fleet's account (#690);
+   status set to success on it by the fleet's account (#690); or a
+   "Depends on #N" in its body isn't merged or closed yet (#647);
 3. it is a draft, its CI hasn't passed on its head (`ci-ok` into main,
    `build` into website), it has a merge conflict, or a review thread is
    unresolved;
@@ -88,11 +89,12 @@ function Get-FirstFailedStep($Check) {
 }
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'depends-on.ps1')
 
 $owner, $name = $Repo.Split('/', 2)
 
 $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
-    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable')
+    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable,body')
 if (-not $json) { Exit-Error "can't read #$Pr (gh pr view failed)." }
 $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
@@ -130,6 +132,10 @@ $clearedAt = Get-ReviewClearance $Repo $head $me.Trim()
 if (-not $clearedAt) {
     Exit-Refused "review hasn't cleared this head: no $ReviewStatusContext status set to success on $($head.Substring(0, 7)) by $($me.Trim())."
 }
+
+# Every "Depends on #N" in the body is done (#647): merged PRs and closed issues.
+$deps = Get-OpenDependencies $Repo "$($info.body)"
+if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not merged or closed yet." }
 
 # 3. Ready, green, mergeable, every thread resolved.
 if ($info.isDraft) { Exit-Refused 'it is a draft.' }

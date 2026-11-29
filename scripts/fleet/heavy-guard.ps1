@@ -92,8 +92,8 @@ if (-not $text) { exit 0 }
 if (Test-HeavyCommand $text) {
     [Console]::Error.WriteLine(
         'Refused (#602, rule 59): Gradle and cargo build/test/clippy/xtask ci run only through the heavy-job ' +
-        'wrapper, which lets one heavy command run at a time on this machine. Take locks/heavy-job, then ' +
-        'run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>). ' +
+        'wrapper, whose mutex lets one heavy command run at a time on this machine and queues the rest. ' +
+        'Run it as: scripts/fleet/heavy.ps1 <command...>   (Git Bash: scripts/fleet/heavy.sh <command...>). ' +
         'cargo fmt, cargo check and scripts/fleet/prepush are not affected.')
     exit 2
 }

@@ -1,15 +1,22 @@
 package app.mailcrane.ui.conversation
 
 import android.app.Application
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.ThreadSummary
+import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.ThreadRow
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -90,4 +97,66 @@ class ConversationContentTest {
         compose.onNodeWithContentDescription("Plans", substring = true).performClick()
         assertEquals(true, clicked)
     }
+
+    /** #552: a message inside a conversation swipes as a list row does, with the list's swipe settings. */
+    @Test
+    fun aMessageInAConversationSwipes() {
+        val swiped = mutableListOf<Pair<Long, SwipeAction>>()
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    onOpenMessage = {},
+                    swipe =
+                        SwipeHandlers(
+                            right = SwipeAction.FLAG,
+                            left = SwipeAction.ARCHIVE,
+                            onSwipe = { message, action -> swiped += message.id to action },
+                        ),
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("Bob", substring = true).performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        assertEquals(listOf(2L to SwipeAction.ARCHIVE), swiped)
+    }
+
+    /**
+     * #572 QA, case 2: archiving hides the copy here at once, so the row stays swiped away (and the list drops
+     * it) instead of springing back and vanishing a moment later. A flag swipe still springs back.
+     */
+    @Test
+    fun anArchivedMessagesRowStaysSwipedAwayAndAFlaggedOneSpringsBack() {
+        compose.setContent {
+            MailcraneTheme {
+                ConversationContent(
+                    title = "Lunch?",
+                    messages = listOf(message(1, "Ana", "Lunch?"), message(2, "Bob", "Re: Lunch?")),
+                    onBack = {},
+                    onOpenMessage = {},
+                    swipe = SwipeHandlers(right = SwipeAction.FLAG, left = SwipeAction.ARCHIVE),
+                )
+            }
+        }
+        val archived = compose.onNodeWithContentDescription("Bob", substring = true)
+        val start = left(archived)
+        compose.mainClock.autoAdvance = false
+        archived.performTouchInput { swipeLeft() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertTrue("still swiped away after a second", left(archived) < start - 100f)
+
+        val flagged = compose.onNodeWithContentDescription("Ana", substring = true)
+        val flagStart = left(flagged)
+        flagged.performTouchInput { swipeRight() }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals("a flag swipe springs back", flagStart, left(flagged), 1f)
+    }
+
+    // Where the row is, unclipped: a row swiped off the screen has a negative x.
+    private fun left(row: SemanticsNodeInteraction) =
+        row
+            .fetchSemanticsNode()
+            .positionInRoot.x
 }

@@ -261,6 +261,8 @@ fn all_attachments(
             .ok_or(SendError::Storage)?;
         for a in mailcrane_mime::attachments_of(&raw).map_err(|_| SendError::Storage)? {
             out.push(mailcrane_mime::OutgoingAttachment {
+                // The sender's raw name: building cleans it like every outgoing name, bidi controls
+                // and paths included (`clean_filename`, #711).
                 filename: a.filename.unwrap_or_default(),
                 mime_type: a.mime_type,
                 bytes: a.bytes,

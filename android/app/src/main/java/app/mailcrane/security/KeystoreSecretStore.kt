@@ -102,8 +102,17 @@ class KeystoreSecretStore internal constructor(
 
     private fun loadKey(): SecretKey? = keyStore().getKey(keyAlias, null) as? SecretKey
 
+    /**
+     * The key, created on first use. Created under [KEY_LOCK] and looked up again once it's held: two first
+     * writes at once (the password and the OAuth token at account setup) used to create a key each, and the
+     * second replaced the first, so the first secret could no longer be read (#676).
+     */
     private fun getOrCreateKey(): SecretKey {
         loadKey()?.let { return it }
+        return synchronized(KEY_LOCK) { loadKey() ?: createKey() }
+    }
+
+    private fun createKey(): SecretKey {
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
         generator.init(
             KeyGenParameterSpec
@@ -141,6 +150,9 @@ class KeystoreSecretStore internal constructor(
         }
 
     companion object {
+        /** Held while a key is created, by every store in the process (one per alias would do; keys are rare). */
+        private val KEY_LOCK = Any()
+
         /** The DataStore file name; must match the backup and data extraction rules in `res/xml`. */
         const val FILE_NAME = "mailcrane_secrets"
         const val KEY_ALIAS = "mailcrane_secrets_v1"

@@ -24,7 +24,7 @@ use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
 use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
-use mailcrane_store::RemoteFlags;
+use mailcrane_store::{RemoteApplied, RemoteFlags};
 use std::collections::HashSet;
 
 /// How a folder was brought up to date.
@@ -218,10 +218,12 @@ impl FolderSyncer<'_> {
         let stored = self.store.list_uids(folder)?;
         let expunged = in_ranges(&stored, &answer.vanished);
         let rows = to_rows(&answer.changed, cached.high);
-        let changed = self.apply(folder, &expunged, &rows)?;
+        let applied = self.apply(folder, &expunged, &rows)?;
+        let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, &answer.info).await?;
-        // Re-ask for the same changes next time if any response was lost.
-        let keep = if answer.changed.skipped.is_empty() {
+        // Re-ask for the same changes next time if any response was lost, or
+        // a change was held back for a queued action (#632).
+        let keep = if answer.changed.skipped.is_empty() && applied.held_back == 0 {
             highest
         } else {
             modseq
@@ -265,9 +267,11 @@ impl FolderSyncer<'_> {
             .filter(|uid| !present.contains(uid))
             .collect();
         let rows = to_rows(&fetched, cached.high);
-        let changed = self.apply(folder, &expunged, &rows)?;
+        let applied = self.apply(folder, &expunged, &rows)?;
+        let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, info).await?;
-        let keep = if fetched.skipped.is_empty() {
+        // As qresync: a lost response or a held-back change is asked for again.
+        let keep = if fetched.skipped.is_empty() && applied.held_back == 0 {
             highest
         } else {
             modseq
@@ -308,15 +312,26 @@ impl FolderSyncer<'_> {
             Vec::new()
         };
         let rows = to_rows(&fetched, cached.high);
-        let changed = self.apply(folder, &expunged, &rows)?;
+        let applied = self.apply(folder, &expunged, &rows)?;
+        let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, info).await?;
         // The flags were read after SELECT reported this HIGHESTMODSEQ, so
         // every change up to it is stored. If anything was unreadable,
-        // store none, so the next sync compares again.
-        let highest = if fetched.skipped.is_empty() {
-            info.highestmodseq
-        } else {
+        // store none, so the next sync compares again. If a change was held
+        // back for a queued action, keep the old modseq, so the next
+        // CONDSTORE sync asks for it again (#632): cheaper than a compare.
+        // Only when it isn't above the server's: compare also runs after the
+        // server's HIGHESTMODSEQ went back, and `CHANGEDSINCE` from a modseq
+        // the server hasn't reached would skip every change until it does
+        // (#659 review). Then store none, and compare again next time.
+        let highest = if !fetched.skipped.is_empty() {
             None
+        } else if applied.held_back > 0 {
+            cached
+                .modseq
+                .filter(|m| info.highestmodseq.is_some_and(|server| *m <= server))
+        } else {
+            info.highestmodseq
         };
         self.save_state(folder, info, highest)?;
         Ok(SyncReport {
@@ -353,11 +368,19 @@ impl FolderSyncer<'_> {
         folder: FolderId,
         expunged: &[u32],
         rows: &[RemoteFlags],
-    ) -> Result<usize, SyncError> {
+    ) -> Result<RemoteApplied, SyncError> {
         if expunged.is_empty() && rows.is_empty() {
-            return Ok(0);
+            return Ok(RemoteApplied::default());
         }
-        let changed = self.store.apply_remote_changes(folder, expunged, rows)?;
+        let applied = self.store.apply_remote_changes(folder, expunged, rows)?;
+        let changed = applied.changed;
+        if applied.held_back > 0 {
+            tracing::debug!(
+                folder = folder.0,
+                held_back = applied.held_back,
+                "flag changes held back for queued actions"
+            );
+        }
         if changed > 0 {
             tracing::debug!(
                 folder = folder.0,
@@ -368,7 +391,7 @@ impl FolderSyncer<'_> {
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         }
-        Ok(changed)
+        Ok(applied)
     }
 
     /// Fetches headers for messages above `high`, oldest first, so that a
