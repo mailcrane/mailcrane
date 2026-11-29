@@ -76,6 +76,12 @@ object CoreModule {
 
     @Provides
     @Singleton
+    fun provideAccountDetailsCore(
+        @ApplicationContext context: Context,
+    ): AccountDetailsCore = UniffiAccountDetailsCore(dbPath = dbPath(context))
+
+    @Provides
+    @Singleton
     fun provideRulesCore(
         @ApplicationContext context: Context,
     ): RulesCore = UniffiRulesCore(dbPath = dbPath(context))

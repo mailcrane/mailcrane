@@ -180,7 +180,7 @@ class MailNotifier
             account: Long,
             email: String,
         ): String {
-            val id = "mail-$account"
+            val id = channelId(account)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val system = context.getSystemService(NotificationManager::class.java)
                 system?.createNotificationChannelGroup(
@@ -213,6 +213,9 @@ class MailNotifier
             const val ACTION_ARCHIVE = "app.mailcrane.notify.ARCHIVE"
             const val ACTION_MARK_READ = "app.mailcrane.notify.MARK_READ"
             private const val GROUP_CHANNELS = "accounts"
+
+            /** The notification channel of [account]'s new mail; the account's settings page opens it (#775). */
+            fun channelId(account: Long): String = "mail-$account"
 
             // Message notifications use the message id; summaries live below zero.
             fun notificationId(messageId: Long): Int = (messageId and 0x3fffffff).toInt()

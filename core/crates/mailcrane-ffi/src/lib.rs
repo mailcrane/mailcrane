@@ -8,6 +8,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod account;
+pub mod account_details;
 #[cfg(test)]
 mod accounts_tests;
 pub mod actions;
