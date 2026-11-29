@@ -2,7 +2,10 @@ package app.mailcrane.settings
 
 import android.app.Application
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -46,7 +49,8 @@ class AccountPageStructureTest {
         shown: MutableList<String> = mutableListOf(),
     ) = compose.setContent {
         MailcraneTheme {
-            Column {
+            // Scrolling, as on the page: the rows are taller than the test screen.
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 AccountRowsContent(
                     account = account,
                     state = state,
@@ -91,8 +95,12 @@ class AccountPageStructureTest {
     fun theRulesRowCountsAndOpensThisAccountsRules() {
         val opened = mutableListOf<AccountSubPage>()
         showRows(opened = opened)
-        compose.onNodeWithText("2 rules").assertIsDisplayed().performClick()
-        compose.onNodeWithTag("account-server").performClick()
+        compose
+            .onNodeWithText("2 rules")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        compose.onNodeWithTag("account-server").performScrollTo().performClick()
         assertEquals(listOf(AccountSubPage.RULES, AccountSubPage.SERVER), opened)
     }
 
