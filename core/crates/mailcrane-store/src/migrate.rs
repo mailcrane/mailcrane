@@ -42,6 +42,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0034_draft_priority.sql"),
     include_str!("../migrations/0035_draft_attachments.sql"),
     include_str!("../migrations/0036_trusted_image_senders.sql"),
+    include_str!("../migrations/0037_op_kept_copy.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -366,7 +367,7 @@ mod tests {
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
-        // (#264, #949), 0035's (#975).
+        // (#264, #949), 0035's (#975), 0037's (#999).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(", rich_json TEXT, forward_of INTEGER", "")
@@ -375,6 +376,11 @@ mod tests {
             .replace(
                 ", priority TEXT NOT NULL DEFAULT 'normal'
     CHECK (priority IN ('high', 'normal', 'low'))",
+                "",
+            )
+            .replace(
+                ", kept_here INTEGER NOT NULL DEFAULT 0
+    CHECK (kept_here IN (0, 1)), kept_header TEXT",
                 "",
             );
         for name in [
