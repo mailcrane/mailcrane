@@ -208,14 +208,17 @@ $n = Select-NewestRun @(
 Check ("$($n.status)" -eq 'IN_PROGRESS') 'a run still going wins over an older success that finished after it started'
 
 # #974: the hourly report's data block.
-$repAt = [datetime]'2026-11-29T15:40:00Z'
+# UTC throughout: a [datetime] literal with Z is local time, and DateTime comparisons ignore the zone.
+$repAt = ([datetime]'2026-11-29T15:40:00Z').ToUniversalTime()
 $repComments = @(
     @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T13:37:00Z'; body = '**mailbot.lead: report, 29 Nov 13:40 UTC (hourly)**' },
     @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:37:03Z'; body = '**mailbot.lead: report, 29 Nov 14:40 UTC (hourly)**' },
     @{ user = @{ login = 'someone-else' }; created_at = '2026-11-29T15:00:00Z'; body = '**mailbot.lead: report, forged' },
     @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T15:10:00Z'; body = 'a note, not a report' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
 $repSince = Get-ReportSince $repComments 'fleet-account' $repAt
-Check ($repSince -eq [datetime]'2026-11-29T14:37:03Z') "the window starts at the fleet's newest report, not another author's or a non-report (got $repSince)"
+Check ($repSince -eq ([datetime]'2026-11-29T14:37:03Z').ToUniversalTime()) "the window starts at the fleet's newest report, not another author's or a non-report (got $repSince)"
+$marked = @([pscustomobject]@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:37:03Z'; body = "**mailbot.lead: report, x`n<!-- pr-sweep report data to 2026-11-29T14:30:00Z -->" })
+Check ((Get-ReportSince $marked 'fleet-account' $repAt) -eq ([datetime]'2026-11-29T14:30:00Z').ToUniversalTime()) "a report with an end marker starts the next window where its data ended, not when it was posted"
 Check ((Get-ReportSince @() 'fleet-account' $repAt) -eq $repAt.AddHours(-1)) 'with no report yet, the window is the last hour'
 $tally = Get-ChecklistTally "- [ ] **#70 Release builds signed.** x`n- [x] **Gmail** y`n- [ ] #905 Drawer first tap`n- [x] #895 Update password`n- [X] #696 Swipes`n  - [ ] not a list item of either kind`nplain text"
 Check ($tally.FleetDone -eq 2 -and $tally.FleetAll -eq 3 -and $tally.MaintainerDone -eq 1 -and $tally.MaintainerAll -eq 2) "the checklist tally splits fleet and maintainer items (got $($tally.FleetDone)/$($tally.FleetAll), $($tally.MaintainerDone)/$($tally.MaintainerAll))"
@@ -253,6 +256,11 @@ Check ($repText -match 'Seats offline: spec \(last seen 15:01') 'seats offline a
 $odd = Format-SweepReport $repSince $repAt @([pscustomobject]@{ number = 1; title = 'no time' }, [pscustomobject]@{ number = 2; title = 'bad'; mergedAt = 'soon' }) @() $tally @() @{} @()
 Check (($odd -join "`n") -match 'Merged since 14:37 \(0\)') 'a merge without a readable time is skipped, not a crash'
 Check (@($repLines | Where-Object { $_ -eq '- _(the lead)_' }).Count -eq 3) 'the headline, decisions and problems are left for the lead'
+Check ($repLines[-1] -eq '<!-- pr-sweep report data to 2026-11-29T15:40:00Z -->') "the block ends with its data's end time (got '$($repLines[-1])')"
+Check ((Get-ReportSince @([pscustomobject]@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T15:47:00Z'; body = $repText }) 'fleet-account' $repAt.AddHours(1)) -eq $repAt) 'a pasted block is read back: the next window starts at its end'
+Check ($repText -notmatch 'Owners need the project board') 'with the board read, no owner note'
+$noBoardText = (Format-SweepReport $repSince $repAt @() @() $tally $repRows @{} @() $false) -join "`n"
+Check ($noBoardText -match 'Owners need the project board') 'with -NoBoard, the block says owners are unknown'
 $list = ConvertFrom-JsonList '[{"n":1},{"n":2}]'
 Check ($list.Count -eq 2 -and $list[1].n -eq 2) "a JSON array from gh becomes separate items (got $($list.Count))"
 Check ((ConvertFrom-JsonList '').Count -eq 0) 'no output from gh is an empty list'

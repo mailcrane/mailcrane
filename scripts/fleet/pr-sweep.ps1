@@ -619,14 +619,28 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
 # judgment. The parts below are pure, for the tests; the live reads are in the main section.
 $ReportPrefix = '**mailbot.lead: report'
 
-# The window's start: the newest report comment on #561 by the fleet's account (rule 96: who wrote it,
-# not what it says, decides), before $At; otherwise an hour before $At.
+# The block's last line records where its data ends, so the next window starts there and nothing that
+# happens while the lead writes falls between two reports.
+$ReportEndMarker = '<!-- pr-sweep report data to {0} -->'
+$ReportEndPattern = '<!-- pr-sweep report data to (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) -->'
+
+# The window's start, from the newest report comment on #561 by the fleet's account (rule 96: who wrote
+# it, not what it says, decides which comments count) posted before $At: where its data ended (its end
+# marker), or, for a report without one, when it was posted. With no report, an hour before $At.
 function Get-ReportSince($Comments, [string] $Fleet, [datetime] $At) {
-    $times = @($Comments | Where-Object {
-            "$($_.user.login)" -and "$($_.user.login)" -eq $Fleet -and "$($_.body)".StartsWith($ReportPrefix)
-        } | ForEach-Object { ([datetime]$_.created_at).ToUniversalTime() } | Where-Object { $_ -lt $At } | Sort-Object)
-    if ($times.Count -gt 0) { return $times[-1] }
-    return $At.AddHours(-1)
+    $at = $At.ToUniversalTime()
+    $reports = @($Comments | Where-Object {
+            "$($_.user.login)" -and "$($_.user.login)" -eq $Fleet -and "$($_.body)".StartsWith($ReportPrefix) -and
+            $null -ne (ConvertTo-ReportUtc $_.created_at) -and (ConvertTo-ReportUtc $_.created_at) -lt $at
+        } | Sort-Object { ConvertTo-ReportUtc $_.created_at })
+    if ($reports.Count -eq 0) { return $at.AddHours(-1) }
+    $last = $reports[-1]
+    if ("$($last.body)" -match $ReportEndPattern) {
+        $end = [datetime]::ParseExact($Matches[1], "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+        if ($end -lt $at) { return $end }
+    }
+    return ConvertTo-ReportUtc $last.created_at
 }
 
 # #917's checkboxes: fleet items start with an issue number, the maintainer's with bold text.
@@ -661,19 +675,19 @@ function ConvertFrom-JsonList($Raw) {
     return , @(($Raw | ConvertFrom-Json) | ForEach-Object { $_ })
 }
 
-function Format-ReportTime([datetime] $T) {
-    return $T.ToUniversalTime().ToString('d MMM HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+function Format-ReportTime([datetime] $T, [string] $Format = 'd MMM HH:mm') {
+    return $T.ToUniversalTime().ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
 }
 
 # The data block, as lines. $Merged: number, title, mergedAt. $Runs: workflowName, status, conclusion,
 # createdAt. $Rows: Get-SweepRows' rows. $PrSeat: PR number to seat. $Offline: SEATS OFFLINE's rows.
-function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $Tally, $Rows, [hashtable] $PrSeat, $Offline) {
+function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $Tally, $Rows, [hashtable] $PrSeat, $Offline, [bool] $OwnersKnown = $true) {
     $since = $Since.ToUniversalTime()
     $at = $At.ToUniversalTime()
     $out = [System.Collections.Generic.List[string]]::new()
     $out.Add("$ReportPrefix, $(Format-ReportTime $at) UTC (hourly)**")
     $out.Add('')
-    $out.Add("Data from ``pr-sweep.ps1 -Report``, $(Format-ReportTime $since)-$($at.ToString('HH:mm')) UTC (since the last report). The lead adds the headline and the judgment lines.")
+    $out.Add("Data from ``pr-sweep.ps1 -Report``, $(Format-ReportTime $since)-$(Format-ReportTime $at 'HH:mm') UTC (since the last report's data). The lead adds the headline and the judgment lines.")
     $out.Add('')
     $out.Add('### Headline')
     $out.Add('- _(the lead)_')
@@ -682,7 +696,7 @@ function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $
 
     $inWindow = { param($v) $t = ConvertTo-ReportUtc $v; $null -ne $t -and $t -ge $since -and $t -le $at }
     $merged = @($Merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-ReportUtc $_.mergedAt })
-    $out.Add("### Merged since $($since.ToString('HH:mm')) ($($merged.Count))")
+    $out.Add("### Merged since $(Format-ReportTime $since 'HH:mm') ($($merged.Count))")
     if ($merged.Count -eq 0) { $out.Add('None.') } else {
         $out.Add('| PR | Title |')
         $out.Add('|---|---|')
@@ -711,6 +725,7 @@ function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $
 
     $open = @($Rows | Sort-Object { [int]$_.PR })
     $out.Add("### In flight ($($open.Count) open)")
+    if (-not $OwnersKnown) { $out.Add('_Owners need the project board, which this run didn''t read (-NoBoard), so they show as ?._') }
     if ($open.Count -eq 0) { $out.Add('None.') } else {
         $out.Add('| PR | Stage | Waiting on | Owner |')
         $out.Add('|---|---|---|---|')
@@ -740,6 +755,8 @@ function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $
     $out.Add('')
     $out.Add('### Problems & fixes')
     $out.Add('- _(the lead)_')
+    $out.Add('')
+    $out.Add(($ReportEndMarker -f (Format-ReportTime $at "yyyy-MM-dd'T'HH:mm:ss'Z'")))
     return , $out.ToArray()
 }
 
@@ -838,22 +855,30 @@ if ($Report) {
         $since = Get-ReportSince @($rep.comments) $fleetLogin $at
         $merged = @($rep.merged); $runs = @($rep.runs); $checklist = "$($rep.checklist)"
     } else {
-        # Reports from the last day are enough to find the newest; one page, no paging.
-        $recent = Invoke-Gh @('api', "repos/$Repo/issues/561/comments?per_page=100&since=$($at.AddDays(-1).ToString('yyyy-MM-ddTHH:mm:ssZ'))")
-        $since = Get-ReportSince (ConvertFrom-JsonList $recent) $fleetLogin $at
-        $sinceIso = $since.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        # #561's newest 50 comments (the REST list is oldest first, so one page can end before the newest
+        # report), in the REST shape Get-ReportSince reads.
+        $commentQuery = 'query($o: String!, $n: String!) { repository(owner: $o, name: $n) { issue(number: 561) { comments(last: 50) { nodes { author { login } createdAt body } } } } }'
+        $owner, $name = $Repo.Split('/', 2)
+        $recentRaw = Invoke-Gh @('api', 'graphql', '-f', "query=$commentQuery", '-f', "o=$owner", '-f', "n=$name")
+        $recent = if ($recentRaw) {
+            @(($recentRaw | ConvertFrom-Json).data.repository.issue.comments.nodes | ForEach-Object {
+                    [pscustomobject]@{ user = @{ login = "$($_.author.login)" }; created_at = $_.createdAt; body = $_.body } })
+        }
+        $since = Get-ReportSince @($recent) $fleetLogin $at
+        $sinceIso = Format-ReportTime $since "yyyy-MM-dd'T'HH:mm:ss'Z'"
         $mergedRaw = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "merged:>=$sinceIso", '--limit', '200', '--json', 'number,title,mergedAt')
         $merged = ConvertFrom-JsonList $mergedRaw
         $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--created', ">=$sinceIso", '--limit', '1000', '--json', 'workflowName,status,conclusion,createdAt')
         $runs = ConvertFrom-JsonList $runsRaw
         $issueRaw = Invoke-Gh @('api', "repos/$Repo/issues/917")
         $checklist = if ($issueRaw) { "$(($issueRaw | ConvertFrom-Json).body)" } else { '' }
-        if (-not $recent -or $null -eq $mergedRaw -or $null -eq $runsRaw -or -not $issueRaw) {
-            Write-Output "pr-sweep: can't read part of the report's data from GitHub; check the block before posting it."
+        if (-not $recentRaw -or $null -eq $mergedRaw -or $null -eq $runsRaw -or -not $issueRaw) {
+            # Not on stdout: the block is pasted as printed, and must start with the report's prefix.
+            Write-Warning "pr-sweep: can't read part of the report's data from GitHub; check the block before posting it."
         }
     }
     $prSeat = if ($signals.PrSeat) { $signals.PrSeat } else { @{} }
-    Format-SweepReport $since $at $merged $runs (Get-ChecklistTally $checklist) $rows $prSeat $offline | Write-Output
+    Format-SweepReport $since $at $merged $runs (Get-ChecklistTally $checklist) $rows $prSeat $offline (-not $NoBoard) | Write-Output
     exit 0
 }
 
