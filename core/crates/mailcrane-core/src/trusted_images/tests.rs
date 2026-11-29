@@ -129,6 +129,19 @@ fn values_are_normalised_or_refused() {
     ] {
         assert_eq!(normalize(Domain, bad), None, "{bad:?}");
     }
+    // Control, bidi and invisible characters (#978 review).
+    for bad in [
+        "x\u{202e}moc.knab@evil.example",
+        "ana\u{200b}@example.org",
+        "ana\u{2066}@example.org",
+        "ana\u{1b}@example.org",
+        "ana\u{7f}@example.org",
+        "ana@exa\u{200d}mple.org",
+        "ana\u{feff}@example.org",
+    ] {
+        assert_eq!(normalize(Address, bad), None, "{bad:?}");
+    }
+    assert_eq!(normalize(Domain, "exa\u{202e}mple.org"), None);
     for bad in [
         "",
         "@example.org",
@@ -218,6 +231,13 @@ fn dkim_alone_or_dmarc_alone_for_exactly_the_from_domain() {
             "spf=pass smtp.mailfrom=example.net; dkim=none; dmarc=none",
             false,
         ),
+        // A `;` inside a quoted, sender-written value is not a result separator (#978 review).
+        (
+            "spf=pass smtp.mailfrom=\"x; dkim=pass header.d=example.net \"@evil.example; \
+             dkim=pass header.d=evil.example; dmarc=none",
+            false,
+        ),
+        ("dkim=pass header.i=@example.net; dmarc=none", true),
     ] {
         let m = message(results);
         assert_eq!(

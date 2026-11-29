@@ -43,12 +43,17 @@ value alone lets a forger who knows (or guesses) the list get the same treatment
   is what every tracking-pixel vendor would want users to turn on.
 - **Authenticated From, not From text:** without it, trust is a key anyone can copy. DKIM or DMARC for the
   exact From domain is the strongest signal a mail client has without verifying signatures itself, and the
-  provider has already done that work. Requiring one of the two (not both) matches the sender check's
-  "Verified" chip: DMARC pass, or an aligned DKIM pass. SPF alone isn't enough: it covers the envelope
+  provider has already done that work. Requiring one of the two (not both) is close to the sender check's
+  "Verified" chip (DMARC pass, or an aligned DKIM pass), but stricter for DKIM: the signature must be for
+  exactly the From domain, not just aligned with it. SPF alone isn't enough: it covers the envelope
   sender, not the From the user sees.
 - **Exact domains:** "and every subdomain" would let anyone who can send from any host under the domain,
   such as a shared marketing platform's `bounce.example.com`, inherit the trust. A user who wants a
-  subdomain adds it too.
+  subdomain adds it too. This is about which *entry* matches the From: a trusted `example.com` covers only
+  mail whose From domain is exactly `example.com`. How that From is authenticated is a separate question:
+  a DKIM pass must be for exactly that domain, while a DMARC pass for it is accepted as the domain's owner
+  configured it, relaxed alignment included (RFC 7489 §3.1). With DMARC, the owner of `example.com` has
+  published which hosts may send as it, so mail that passes was sent with its approval.
 - **Options we didn't pick:** a global "always load" (rejected by the lead); trusting contacts automatically
   (contacts are often addresses typed once, and the address book isn't authenticated); loading through a
   proxy (a network call ADR 0006 doesn't allow, and it would see every image).

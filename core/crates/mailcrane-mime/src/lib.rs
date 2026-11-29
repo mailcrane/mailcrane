@@ -31,6 +31,7 @@ pub use build::{
     build_message, format_date, new_message_id, AddressField, BuildError, OutgoingAttachment,
     OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
+pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 

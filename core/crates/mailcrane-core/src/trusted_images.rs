@@ -13,7 +13,7 @@
 //! domains as A-labels, and CR, LF, NUL or more than [`MAX_VALUE_LEN`]
 //! characters refused. Nothing about the list is logged.
 
-use mailcrane_mime::auth::{dkim_pass_domains, summarize, trusted_results_with, AuthResult};
+use mailcrane_mime::auth::{parse, summarize, trusted_results_with, AuthResult};
 use mailcrane_mime::ParsedMessage;
 use mailcrane_store::{AccountId, Store, StoreError, TrustKind, TrustedImageSender};
 
@@ -42,7 +42,13 @@ pub struct TrustOffer {
 
 /// `value` normalised for `kind`, or `None` if it can't be trusted.
 pub fn normalize(kind: TrustKind, value: &str) -> Option<String> {
-    if value.contains(['\r', '\n', '\0']) {
+    // Control, bidi and invisible characters could make a value read as another
+    // one (`x\u{202e}moc.knab@…` shown as a bank's address; #978 review). The
+    // value is refused, not cleaned: the app sends it back to `trust`, and it has
+    // to keep matching the From.
+    if value.chars().any(|c| {
+        c.is_control() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c)
+    }) {
         return None;
     }
     let value = value.trim();
@@ -99,11 +105,20 @@ pub fn image_trust_offer(
     };
     let dmarc = auth.dmarc == AuthResult::Pass && same(&auth.dmarc_domain);
     // Any DKIM pass for exactly the From domain, not only the first aligned one: a subdomain's
-    // signature listed first mustn't hide the domain's own (#978 review).
-    let dkim = dkim_pass_domains(header)
-        .iter()
-        .filter_map(|d| normalize_domain(d))
-        .any(|d| d == domain);
+    // signature listed first mustn't hide the domain's own (#978 review). Read through the
+    // RFC 8601 parser, which knows quoted strings: a `;` inside a sender-written value such as
+    // `smtp.mailfrom="x; dkim=pass header.d=bank.example"@evil.example` is not a result.
+    let dkim = parse(header).results.iter().any(|r| {
+        r.method == "dkim"
+            && r.result == AuthResult::Pass
+            && r.property("header.d")
+                .or_else(|| {
+                    r.property("header.i")
+                        .and_then(|i| i.rsplit_once('@').map(|(_, d)| d))
+                })
+                .and_then(normalize_domain)
+                .is_some_and(|d| d == domain)
+    });
     (dmarc || dkim).then_some(TrustOffer { address, domain })
 }
 
