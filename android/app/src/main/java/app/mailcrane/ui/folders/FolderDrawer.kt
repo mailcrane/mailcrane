@@ -33,6 +33,7 @@ import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.ui.components.AccountDot
+import app.mailcrane.ui.components.tapThroughFling
 
 /** Indent per nesting level. */
 private val INDENT_STEP = 16.dp
@@ -75,7 +76,7 @@ fun FolderDrawer(
         // One scrolling list for everything. The folders used to get only the height left over by
         // the rows around them, which in landscape (several accounts, a short window) was none, so
         // the permanent pane showed "Folders" with nothing under it (#336).
-        LazyColumn(Modifier.fillMaxSize().testTag("drawer-list")) {
+        LazyColumn(Modifier.fillMaxSize().testTag("drawer-list"), flingBehavior = tapThroughFling()) {
             // With several accounts (M4-01): switch between them, or see every inbox together.
             if (accounts.size > 1) {
                 item(key = "accounts-title") {

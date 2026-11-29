@@ -55,6 +55,7 @@ import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.settings.groups.THEME_CHOICES
 import app.mailcrane.settings.groups.undoSendLabel
+import app.mailcrane.ui.components.tapThroughFling
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
@@ -428,7 +429,7 @@ fun SettingsContent(
             )
         },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll, flingBehavior = tapThroughFling())) {
             accountSection()
             HorizontalDivider(Modifier.padding(top = 8.dp))
             for (group in SETTINGS_GROUPS) {

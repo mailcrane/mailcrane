@@ -30,6 +30,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
+import app.mailcrane.ui.components.tapThroughFling
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -114,7 +115,7 @@ internal fun LicencesContent(
         return
     }
     LicencesScaffold(stringResource(R.string.about_licences), onBack) { modifier ->
-        LazyColumn(modifier) {
+        LazyColumn(modifier, flingBehavior = tapThroughFling()) {
             item {
                 Text(
                     stringResource(R.string.about_licences_intro, licences.libraries.size),

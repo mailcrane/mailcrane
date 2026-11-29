@@ -34,6 +34,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.DraftSummary
+import app.mailcrane.ui.components.tapThroughFling
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -145,7 +146,7 @@ fun LocalDraftsContent(
                     Text(stringResource(R.string.local_drafts_empty))
                 }
             else ->
-                LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+                LazyColumn(Modifier.fillMaxSize().padding(padding), flingBehavior = tapThroughFling()) {
                     if (loadFailed) item(key = "load-failed") { LoadFailedLine(onRetry) }
                     items(items = drafts, key = { it.id }) { draft ->
                         DraftRow(draft) { onOpen(draft.id) }

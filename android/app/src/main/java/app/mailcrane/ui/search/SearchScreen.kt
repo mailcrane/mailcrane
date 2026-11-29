@@ -74,6 +74,7 @@ import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.NoResultsState
+import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.messagelist.MessageRow
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -471,7 +472,7 @@ private fun Results(
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now = remember { ZonedDateTime.now() }
-    LazyColumn(Modifier.fillMaxSize()) {
+    LazyColumn(Modifier.fillMaxSize(), flingBehavior = tapThroughFling()) {
         items(results, key = { it.id }) { message ->
             MessageRow(
                 message = message,

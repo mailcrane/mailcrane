@@ -50,6 +50,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.ui.components.tapThroughFling
 
 /** Indent per folder level, as in the drawer. */
 private val LEVEL_INDENT = 16.dp
@@ -142,7 +143,7 @@ fun ManageFoldersContent(
                     modifier = Modifier.padding(16.dp),
                 )
             }
-            LazyColumn(Modifier.fillMaxSize().testTag("manage-folders")) {
+            LazyColumn(Modifier.fillMaxSize().testTag("manage-folders"), flingBehavior = tapThroughFling()) {
                 items(items = state.folders, key = { it.id }) { folder ->
                     FolderRow(
                         folder = folder,
@@ -296,7 +297,12 @@ private fun MoveDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.folders_move_title, folderName(dialog.folder))) },
         text = {
-            Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()).selectableGroup()) {
+            Column(
+                Modifier
+                    .heightIn(max = 400.dp)
+                    .verticalScroll(rememberScrollState(), flingBehavior = tapThroughFling())
+                    .selectableGroup(),
+            ) {
                 if (targets == null) {
                     Text(stringResource(R.string.folders_loading))
                 } else if (!targets.toTop && targets.folders.isEmpty()) {

@@ -55,6 +55,7 @@ import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
+import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.messagelist.MessageRow
@@ -457,7 +458,10 @@ fun ConversationContent(
             }
             return@Scaffold
         }
-        LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("conversation")) {
+        LazyColumn(
+            Modifier.fillMaxSize().padding(padding).testTag("conversation"),
+            flingBehavior = tapThroughFling(),
+        ) {
             items(messages, key = { it.id }) { message ->
                 // A message that leaves the conversation (moved to Spam or Trash, archived) goes smoothly, and
                 // the rows below close the gap, as in the list (#579, #341).

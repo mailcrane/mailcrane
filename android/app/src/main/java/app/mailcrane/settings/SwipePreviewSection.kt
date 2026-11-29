@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.swipeA11yLabel
@@ -116,7 +117,9 @@ private fun SwipePicker(
         title = { Text(stringResource(title)) },
         text = {
             // Scrolls: six choices don't fit in landscape or at large text sizes (#594 review).
-            Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+            Column(
+                Modifier.verticalScroll(rememberScrollState(), flingBehavior = tapThroughFling()).selectableGroup(),
+            ) {
                 for (action in SwipeAction.entries) {
                     ListItem(
                         leadingContent = { RadioButton(selected = current == action, onClick = null) },
