@@ -18,15 +18,17 @@ on:
   workflow_dispatch:
     inputs:
       data_only:
-        # Set only by admin-data.yml. Reserved for #689: such a run may skip a
-        # deploy when nothing but the data could have changed. Nothing reads it
-        # yet, so every run still builds and deploys.
+        # Set only by admin-data.yml. Such a run skips the deploy when the
+        # deployed site was built from the same website commit with the same
+        # /admin data (#689, #845). Every other run always deploys.
         description: Started for /admin's data only (admin-data.yml)
         type: boolean
         default: false
 permissions:
   contents: read
   issues: read
+  # /admin's data (#689): CI runs and their jobs, read only.
+  actions: read
 
 concurrency:
   group: website-${{ github.ref }}
@@ -37,6 +39,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.skip.outputs.skip }}
     defaults:
       run:
         working-directory: website
@@ -92,6 +96,18 @@ jobs:
         run: python3 scripts/build_privacy.py .policy/docs/privacy.md
       - name: Copy the feature screenshots from main's goldens
         run: python3 scripts/export_screens.py .policy/android/app/src/test/screenshots
+      # Public data only, from an allow-list (data/admin-schema.json); never committed (#689).
+      - name: Generate the /admin data
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+        run: python3 scripts/update_admin.py
+      # Only admin-data.yml's runs may skip, and only when the deployed site has the same
+      # website commit and the same data. Any doubt means deploy.
+      - name: Skip the deploy if nothing changed
+        id: skip
+        if: github.event_name == 'workflow_dispatch' && inputs.data_only
+        run: python3 scripts/update_admin.py --skip-check https://mailcrane.app/admin-data.json
       - name: Build site
         run: zola build
       - name: Check links offline
@@ -104,13 +120,13 @@ jobs:
           path: website/public
           retention-days: 7
       - name: Upload Pages artifact
-        if: github.ref == 'refs/heads/website'
+        if: github.ref == 'refs/heads/website' && steps.skip.outputs.skip != 'true'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/public
 
   deploy:
-    if: github.ref == 'refs/heads/website'
+    if: github.ref == 'refs/heads/website' && needs.build.outputs.skip != 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:

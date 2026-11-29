@@ -251,6 +251,25 @@ class UpdateAdminTest(unittest.TestCase):
     def test_bad_website_sha_is_left_out(self) -> None:
         self.assertIsNone(build(sha="not-a-sha")["website_sha"])
 
+    def test_should_skip_needs_the_same_commit_and_hash(self) -> None:
+        fresh = build()
+        same = {"website_sha": fresh["website_sha"], "input_hash": fresh["input_hash"]}
+        self.assertTrue(admin.should_skip(fresh, same))
+        # A data_only run that replaced a pending push deploy: new commit, same data -> deploy.
+        self.assertFalse(admin.should_skip(fresh, dict(same, website_sha="d" * 40)))
+        self.assertFalse(admin.should_skip(fresh, dict(same, input_hash="0" * 64)))
+        self.assertFalse(admin.should_skip(fresh, None))
+        self.assertFalse(admin.should_skip(fresh, []))
+        # No commit recorded (a local build): never skip.
+        no_sha = build(sha="")
+        self.assertFalse(admin.should_skip(no_sha, {"website_sha": None, "input_hash": no_sha["input_hash"]}))
+
+    def test_skip_check_deploys_when_unsure(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder) / "admin-data.json"
+            self.assertFalse(admin.skip_check("http://127.0.0.1:9/admin-data.json", missing))
+
     def test_safe_text(self) -> None:
         self.assertTrue(admin.is_safe_text("merged #803 at a4b608d, 2 h under 40 GB"))
         for bad in ("a@b.co", "github_pat_" + "x" * 30, "AKIA" + "A" * 16, "see msg-4411",
