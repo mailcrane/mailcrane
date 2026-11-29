@@ -95,7 +95,11 @@ android {
         }
         release {
             buildConfigField("boolean", "GOOGLE_SIGN_IN", "true")
-            isMinifyEnabled = false
+            // R8 shrinks the code and the resources (#769): the dex was 13 MB in the
+            // APK and 37.7 MB installed, unshrunk. Keep rules: proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // No git commit in the APK, so builds from any checkout match (F-Droid
             // reproducible builds, M6-04).
             vcsInfo { include = false }
