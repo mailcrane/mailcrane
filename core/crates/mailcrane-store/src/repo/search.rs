@@ -2,7 +2,7 @@
 //! user term quoted) and the filters; this runs them with bound parameters.
 
 use super::messages::{from_row, one_copy_each};
-use crate::{AccountId, FolderId, MessageHeader, MessageId, Store, StoreError};
+use crate::{AccountId, ColourLabel, FolderId, MessageHeader, MessageId, Store, StoreError};
 use rusqlite::{params, types::Value};
 
 /// What to search for. Every field narrows the results; an empty filter
@@ -23,6 +23,9 @@ pub struct SearchFilter {
     pub unread: bool,
     pub flagged: bool,
     pub has_attachment: bool,
+    /// Colour flags each result must have, on the server or kept on this
+    /// device (#262).
+    pub labels: Vec<ColourLabel>,
     /// Header date at or after this (Unix seconds).
     pub after: Option<i64>,
     /// Header date before this (Unix seconds).
@@ -83,6 +86,27 @@ impl Store {
         }
         if filter.has_attachment {
             sql.push_str(" AND m.has_attachments = 1");
+        }
+        // A colour flag: its keyword in the server's keywords or in those kept
+        // on this device, ignoring case; unreadable JSON is no keywords (#262).
+        for label in &filter.labels {
+            let keyword = Value::Text(label.keyword().to_owned());
+            for column in ["m.keywords_json", "m.local_keywords_json"] {
+                let clause = if column == "m.keywords_json" {
+                    " AND ("
+                } else {
+                    " OR "
+                };
+                bind(
+                    &mut sql,
+                    &format!(
+                        "{clause}EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({column}) \
+                         THEN {column} ELSE '[]' END) WHERE lower(value) = ?)"
+                    ),
+                    keyword.clone(),
+                );
+            }
+            sql.push(')');
         }
         if let Some(after) = filter.after {
             bind(&mut sql, " AND m.date >= ?", Value::Integer(after));

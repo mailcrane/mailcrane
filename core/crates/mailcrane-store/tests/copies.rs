@@ -137,6 +137,7 @@ fn search(m: &Mailbox, folder: Option<FolderId>, limit: u32) -> Result<Vec<Messa
         unread: false,
         flagged: false,
         has_attachment: false,
+        labels: Vec::new(),
         after: None,
         before: None,
         limit,
