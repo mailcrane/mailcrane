@@ -20,8 +20,8 @@ New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false
 
 # Claude Code's folder name for a project's sessions.
-$sd = Get-SessionDir 'C:\Users\Alex\Documents\mailcrane\.worktrees\docs' 'X:\cfg'
-Check ($sd -eq 'X:\cfg\projects\C--Users-Alex-Documents-mailcrane--worktrees-docs') "the session folder is the path with every non-alphanumeric as '-' (got $sd)"
+$sd = Get-SessionDir 'C:\Repo\mailcrane\.worktrees\docs' 'X:\cfg'
+Check ($sd -eq 'X:\cfg\projects\C--Repo-mailcrane--worktrees-docs') "the session folder is the path with every non-alphanumeric as '-' (got $sd)"
 
 # Sessions by name: the last custom-title record decides (a renamed session isn't the seat's).
 $sessions = Join-Path $tmp 'sessions'
@@ -34,7 +34,10 @@ $title = { param($n) '{"type":"custom-title","customTitle":"' + $n + '","session
 $found = Find-NamedSessions $sessions 'mailbot.dev1'
 Check (($found -join ',') -eq 'aaa') "only the session whose last title is mailbot.dev1 is found, not a renamed one, mailbot.dev10 or a message quoting it (got '$($found -join ',')')"
 [IO.File]::WriteAllText("$sessions\eee.jsonl", ((& $title 'mailbot.dev1') + "`n"), $utf8)
-Check ((Find-NamedSessions $sessions 'mailbot.dev1').Count -eq 2) 'two sessions with the name are both found (so neither is resumed)'
+(Get-Item "$sessions\aaa.jsonl").LastWriteTimeUtc = [datetime]'2026-11-29T10:00:00Z'
+(Get-Item "$sessions\eee.jsonl").LastWriteTimeUtc = [datetime]'2026-11-29T15:00:00Z'
+$two = Find-NamedSessions $sessions 'mailbot.dev1'
+Check (($two -join ',') -eq 'eee,aaa') "several sessions with the name: newest first, so the crashed one is resumed (got '$($two -join ',')')"
 Check ((Find-NamedSessions (Join-Path $tmp 'none') 'mailbot.dev1').Count -eq 0) 'no session folder: no sessions'
 
 # The arguments.
@@ -52,14 +55,29 @@ Check (($fresh -join ' ') -notmatch '--resume') 'unattended without a unique ses
 $now = [datetime]'2026-11-29T16:00:00Z'
 Check ((Get-UnattendedRefusal 'lead' $false '' $null $now) -match "lead doesn't restart itself") 'never the lead'
 Check ((Get-UnattendedRefusal 'dev1' $true '' $null $now) -match 'is running') 'never a running seat'
-Check ((Get-UnattendedRefusal 'dev1' $false 'mailbot.dev1' $null $now) -match 'heavy-job mutex') 'never the heavy-job holder'
-Check ($null -eq (Get-UnattendedRefusal 'dev1' $false 'mailbot.dev2' $null $now)) "another seat's heavy job doesn't stop it"
+Check ((Get-UnattendedRefusal 'dev1' $false 'dev1' $null $now) -match 'heavy-job mutex') "never the heavy-job holder (heavy.ps1's lock says 'dev1')"
+Check ((Get-UnattendedRefusal 'dev1' $false 'mailbot.dev1' $null $now) -match 'heavy-job mutex') "the 'mailbot.dev1' form too"
+Check ($null -eq (Get-UnattendedRefusal 'dev1' $false 'dev2' $null $now)) "another seat's heavy job doesn't stop it"
+Check ((Get-UnattendedRefusal 'dev1' $false '' $null $now $false) -match 'worktree is gone') 'never into a missing worktree (a new folder could prompt)'
 Check ((Get-UnattendedRefusal 'dev1' $false '' $now.AddMinutes(-30) $now) -match 'at most once an hour') 'not twice within an hour'
 Check ($null -eq (Get-UnattendedRefusal 'dev1' $false '' $now.AddMinutes(-61) $now)) 'again after an hour'
 $state = Join-Path $tmp 'unattended-restarts.json'
 [IO.File]::WriteAllText($state, '{"dev1":"2026-11-29T15:30:00.0000000Z"}', $utf8)
 Check ((Get-LastUnattendedRestart $state 'dev1') -eq ([datetime]'2026-11-29T15:30:00Z').ToUniversalTime()) 'the last restart is read back'
 Check ($null -eq (Get-LastUnattendedRestart $state 'dev2')) 'a seat never restarted has no time'
+
+# A crashed seat's leftover window: a start-fleet window for that seat, found by its encoded script.
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. (Join-Path $PSScriptRoot 'seat-memory.ps1')
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+$enc = { param($seat) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((New-SeatWindowCommand $seat @('--agent', 'x') 'p' 'C:\t'))) }
+$procs = @(
+    [pscustomobject]@{ ProcessId = 11; Name = 'powershell.exe'; CommandLine = "powershell -NoExit -EncodedCommand $(& $enc 'dev1')" },
+    [pscustomobject]@{ ProcessId = 12; Name = 'powershell.exe'; CommandLine = "powershell -NoExit -EncodedCommand $(& $enc 'dev2')" },
+    [pscustomobject]@{ ProcessId = 13; Name = 'powershell.exe'; CommandLine = 'powershell -NoExit' },
+    [pscustomobject]@{ ProcessId = 14; Name = 'cmd.exe'; CommandLine = "cmd /c -NoExit -EncodedCommand $(& $enc 'dev1')" })
+$left = Find-LeftoverWindows $procs 'dev1'
+Check (($left -join ',') -eq '11') "only dev1's start-fleet window is a leftover, not dev2's, a hand-opened terminal or another program (got '$($left -join ',')')"
 
 # The window's script against a fake claude, which writes what it got to a file.
 $bin = Join-Path $tmp 'bin'

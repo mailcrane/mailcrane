@@ -38,10 +38,11 @@ scripts/fleet/start-fleet.ps1 -Restart dev1 -Unattended
 Brings back a seat that crashed or vanished, with no keypress (#984), for when the maintainer is away.
 No development-channels flag (its prompt can't be skipped), so the seat polls dev_msg_history at every
 wake-up instead of getting live pushes. A per-seat --settings file pre-approves the project's synapse
-MCP server. It resumes the seat's session by ID when exactly one session has the name mailbot.<seat>,
-and otherwise starts a fresh one, never the session picker. It refuses for the lead, while the seat is
-running (any claude process with -n mailbot.<seat>), while it holds the heavy-job mutex, and within an
-hour of its last unattended restart. -DryRun prints the exact command line. A normal -Restart -Confirm
+MCP server. It resumes, by ID, the newest session named mailbot.<seat> (the one that crashed), or starts
+a fresh one if there's none; an ID never opens the session picker. It closes the crashed seat's leftover
+window first. It refuses for the lead, while the seat is running (any claude process with
+-n mailbot.<seat>), while it holds the heavy-job mutex, when its worktree is gone, and within an hour of
+its last unattended restart. -DryRun prints the exact command line. A normal -Restart -Confirm
 with the maintainer present brings back live delivery.
 #>
 # No positional binding: under 'powershell -File', '-Seats lead, dev1' would
@@ -106,12 +107,14 @@ function Get-SessionDir([string] $Dir, [string] $ConfigDir = '') {
     return [IO.Path]::Combine($ConfigDir, 'projects', ($Dir -replace '[^A-Za-z0-9]', '-'))
 }
 
-# The IDs (file names) of the sessions in $SessionDir named $Name: a session's name is its last
-# custom-title record, which -n and /rename write.
+# The IDs (file names) of the sessions in $SessionDir named $Name, newest first (by last write): a
+# session's name is its last custom-title record, which -n and /rename write. Every launch of a seat
+# starts a new session with the same name, so there are usually several; the newest is the one that
+# crashed.
 function Find-NamedSessions([string] $SessionDir, [string] $Name) {
     if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return , @() }
     $needle = '"customTitle":' + (ConvertTo-Json $Name -Compress)
-    $ids = foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File)) {
+    $ids = foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File | Sort-Object LastWriteTimeUtc -Descending)) {
         $last = Select-String -LiteralPath $f.FullName -Pattern '"type":"custom-title"' -SimpleMatch | Select-Object -Last 1
         if ($last -and $last.Line.Contains($needle)) { $f.BaseName }
     }
@@ -148,14 +151,24 @@ claude $argText $(ConvertTo-Quoted $Prompt)
 }
 
 # Why an unattended restart must not happen now, or $null when it may (#984).
-function Get-UnattendedRefusal([string] $Seat, [bool] $Running, [string] $HeavyHolder, $LastRestart, [datetime] $Now) {
+# heavy.ps1's lock names the seat as DEV_SYNC_SEAT has it ('dev1'); 'mailbot.dev1' is accepted too.
+function Get-UnattendedRefusal([string] $Seat, [bool] $Running, [string] $HeavyHolder, $LastRestart, [datetime] $Now, [bool] $WorktreeExists = $true) {
     if ($Seat -eq 'lead') { return "the lead doesn't restart itself: the maintainer restarts the lead's window by hand" }
     if ($Running) { return "mailbot.$Seat is running (a claude process with '-n mailbot.$Seat'): -Unattended is for a seat that crashed or vanished; a running seat restarts with -Restart -Confirm while the maintainer is present" }
-    if ($HeavyHolder -and $HeavyHolder -eq "mailbot.$Seat") { return "mailbot.$Seat holds the heavy-job mutex: its job may still be running" }
+    if ($HeavyHolder -and $HeavyHolder -in @($Seat, "mailbot.$Seat")) { return "mailbot.$Seat holds the heavy-job mutex: its job may still be running" }
+    if (-not $WorktreeExists) { return "mailbot.$Seat's worktree is gone: a new folder could stop at a prompt, so restart it with the maintainer present" }
     if ($LastRestart -and ($Now - $LastRestart).TotalMinutes -lt $unattendedMinutes) {
         return "mailbot.$Seat was restarted unattended at $($LastRestart.ToString('HH:mm')) UTC, and it's at most once an hour: put it in the report and alert the maintainer instead"
     }
     return $null
+}
+
+# A crashed seat's leftover start-fleet windows (PowerShell process IDs), from seat-memory.ps1's
+# Test-StartFleetWindow. Only for a seat that isn't running: then no window of its holds a live claude.
+function Find-LeftoverWindows($Processes, [string] $Seat) {
+    return , @(@($Processes) | Where-Object {
+            "$($_.Name)" -match '(?i)^(powershell|pwsh)(\.exe)?$' -and (Test-StartFleetWindow "$($_.CommandLine)" $Seat)
+        } | ForEach-Object { [int]$_.ProcessId })
 }
 
 # When a seat was last restarted unattended, from the state file, as UTC, or $null.
@@ -294,22 +307,28 @@ $unattendedSettings = ''
 $resumeId = ''
 $unattendedState = Join-Path $root '.worktrees\unattended-restarts.json'
 if ($Unattended -and -not $Restart) { Stop-Fleet '-Unattended goes with -Restart <seat> (#984).' }
+# The Synapse identity and window name, as -Seats uses them: 'Dev1' would be another identity.
+if ($Restart) { $Restart = $Restart.Trim().ToLowerInvariant() }
+$leftover = @()
 if ($Restart -and $Unattended) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
     $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
     . (Join-Path $PSScriptRoot 'seat-memory.ps1')
     Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
-    $running = (Get-MissingSeats (Get-FleetProcessList '') @($Restart)).Count -eq 0
-    $why = Get-UnattendedRefusal $Restart $running (Get-HeavyHolder) (Get-LastUnattendedRestart $unattendedState $Restart) ([datetime]::UtcNow)
-    if ($why) { Stop-Fleet "won't restart mailbot.$Restart unattended: $why." }
+    $procs = Get-FleetProcessList ''
+    $running = (Get-MissingSeats $procs @($Restart)).Count -eq 0
     $seatDir = if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" }
+    $why = Get-UnattendedRefusal $Restart $running (Get-HeavyHolder) (Get-LastUnattendedRestart $unattendedState $Restart) ([datetime]::UtcNow) (Test-Path -LiteralPath $seatDir)
+    if ($why) { Stop-Fleet "won't restart mailbot.$Restart unattended: $why." }
+    $leftover = Find-LeftoverWindows $procs $Restart
     $unattendedSettings = Join-Path $root ".worktrees\unattended-$Restart.settings.json"
     $named = Find-NamedSessions (Get-SessionDir $seatDir) "mailbot.$Restart"
-    if ($named.Count -eq 1) { $resumeId = $named[0] }
-    $resumeText = if ($resumeId) { "resumes session $resumeId" } elseif ($named.Count -gt 1) { "a fresh session ($($named.Count) sessions are named mailbot.$Restart, so none is resumed)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
+    if ($named.Count -gt 0) { $resumeId = $named[0] }
+    $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
         $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $unattendedSettings $resumeId
+        foreach ($w in $leftover) { Write-Host "  would close the crashed seat's leftover window (PowerShell pid $w)" }
         Write-Host "  would write $unattendedSettings with {""enabledMcpjsonServers"":[""synapse""]}"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
         Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
@@ -397,6 +416,12 @@ if ($restartWindow) {
     Write-Host "  closed mailbot.$Restart's window"
 }
 
+foreach ($w in $leftover) {
+    # The crashed seat's window stays open (-NoExit) with its title: closed, so there aren't two
+    # mailbot.<seat> windows and nobody closes the live one by mistake.
+    & taskkill.exe /PID $w /T /F 2>&1 | Out-Null
+    Write-Host "  closed mailbot.$Restart's leftover window (PowerShell pid $w)"
+}
 if ($unattendedSettings) {
     # Pre-approves the project's synapse MCP server for this seat only (#984); the maintainer's global
     # settings aren't touched.
