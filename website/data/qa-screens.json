@@ -36,6 +36,28 @@
     "source": "mailcrane/qa-screenshots pr-893/dbe5483/893-battery-explainer.png (PR #893)"
   },
   {
+    "id": "colour-flags-dots",
+    "light": "qa/colour-flags-dots-light.webp",
+    "dark": "qa/colour-flags-dots-dark.webp",
+    "caption": "A colour flag on a conversation",
+    "alt": "The inbox with an orange Work dot beside the message count on the “Re: Release plans” conversation.",
+    "alt_dark": "The same inbox in the dark theme, with the orange Work dot on “Re: Release plans”.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-944/af4d0ed/dots-light.png and dots-dark.png (PR #944)"
+  },
+  {
+    "id": "colour-flags-sheet",
+    "light": "qa/colour-flags-sheet-light.webp",
+    "dark": "qa/colour-flags-sheet-dark.webp",
+    "caption": "Choosing colour flags",
+    "alt": "The Colour flags sheet over the message list, listing Important, Work, Personal, To do and Later, each with its coloured dot and a checkbox; Work is ticked.",
+    "alt_dark": "The same Colour flags sheet in the dark theme, with Work ticked.",
+    "width": 540,
+    "height": 1200,
+    "source": "mailcrane/qa-screenshots pr-944/af4d0ed/sheet-light.png and sheet-dark.png (PR #944)"
+  },
+  {
     "id": "compose",
     "light": "qa/compose-light.webp",
     "dark": "qa/compose-dark.webp",
