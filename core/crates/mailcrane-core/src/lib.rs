@@ -18,6 +18,7 @@ pub mod links;
 pub mod notify;
 pub mod oauth;
 pub mod outbox;
+pub mod pgp;
 pub mod phishing;
 pub mod rules;
 pub mod sasl;
