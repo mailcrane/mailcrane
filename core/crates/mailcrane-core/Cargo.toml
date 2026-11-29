@@ -26,6 +26,7 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 mailcrane-imap = { path = "../mailcrane-imap" }
 mailcrane-jmap = { path = "../mailcrane-jmap" }
 mailcrane-mime = { path = "../mailcrane-mime" }
+mailcrane-pgp = { path = "../mailcrane-pgp" }
 mailcrane-sieve = { path = "../mailcrane-sieve" }
 mailcrane-smtp = { path = "../mailcrane-smtp" }
 mailcrane-store = { path = "../mailcrane-store" }
@@ -44,5 +45,7 @@ zeroize = "1.9.2"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 mailcrane-testkit = { path = "../mailcrane-testkit" }
 proptest = "1"
+# The same rPGP build mailcrane-pgp uses, only to strip a test key's revocations (#525).
+pgp = { version = "0.21.1", default-features = false }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tempfile = "3.27.0"

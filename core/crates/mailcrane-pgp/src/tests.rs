@@ -472,3 +472,128 @@ fn the_primary_user_id_is_named() {
     bare.details.users.clear();
     assert_eq!(KeyInfo::from_public(&bare).unwrap().primary_user_id, None);
 }
+
+/// A key padded the way a flooder would: `n` user ids, each carrying a
+/// signature made by another key (carol's), plus that signature on the key's
+/// own user id (#857 review). rPGP's parser keeps signed user ids, so all of
+/// it is in the bytes.
+fn flooded(fixture: &str, n: usize) -> SignedPublicKey {
+    use pgp::types::{PacketHeaderVersion, SignedUser};
+    let mut key = public_fixture(fixture);
+    let carol = public_fixture("carol-sign-only.pub.asc");
+    let foreign = carol.details.users[0].signatures[0].clone();
+    if let Some(user) = key.details.users.first_mut() {
+        user.signatures.push(foreign.clone());
+    }
+    for i in 0..n {
+        let id = pgp::packet::UserId::from_str(
+            PacketHeaderVersion::New,
+            format!("padding padding padding {i} <p{i}@example.org>"),
+        )
+        .unwrap();
+        key.details
+            .users
+            .push(SignedUser::new(id, vec![foreign.clone()]));
+    }
+    key
+}
+
+fn flooded_alice() -> SignedPublicKey {
+    flooded("alice.pub.asc", 200)
+}
+
+#[test]
+fn merging_drops_whatever_the_primary_key_did_not_sign() {
+    let alice = binary(&public_fixture("alice.pub.asc"));
+    let flooded = binary(&flooded_alice());
+    assert!(flooded.len() > alice.len() + 2000);
+    // Into a stored copy, as a stored copy, or merged with itself: the junk never stays.
+    for (stored, incoming) in [(&alice, &flooded), (&flooded, &alice), (&flooded, &flooded)] {
+        let merged = merge_public(stored, incoming).unwrap();
+        assert_eq!(merged, alice, "only alice's own signatures remain");
+    }
+    assert_eq!(
+        public_key_info(&merge_public(&alice, &flooded).unwrap()).unwrap(),
+        public_key_info(&alice).unwrap()
+    );
+}
+
+#[test]
+fn a_flooded_copy_cannot_lock_out_a_later_revocation() {
+    // A stored copy padded close to the input limit (as the old merge would
+    // have kept it) still takes a revocation: the merge drops the padding.
+    let mut stripped = flooded("erin-revoked.pub.asc", 4000);
+    stripped.details.revocation_signatures.clear();
+    let stored = binary(&stripped);
+    assert!(stored.len() > MAX_INPUT_BYTES / 2, "{}", stored.len());
+    assert!(stored.len() <= MAX_INPUT_BYTES);
+    let revoked = binary(&public_fixture("erin-revoked.pub.asc"));
+    let merged = merge_public(&stored, &revoked).unwrap();
+    assert!(public_key_info(&merged).unwrap().revoked);
+    assert!(
+        merged.len() < 10_000,
+        "the padding is gone: {}",
+        merged.len()
+    );
+}
+
+#[test]
+fn a_secret_key_takes_the_merged_public_signatures() {
+    // A revocation known to the public copy reaches the secret key rebuilt
+    // from it (#857 review: an older secret backup mustn't hide it).
+    let secret = generate("Rebuilt <rebuilt@example.org>").unwrap();
+    let key = SignedSecretKey::from_bytes(Cursor::new(secret.expose())).unwrap();
+    let mut public = key.to_public_key();
+    public.details.revocation_signatures.push(revocation(&key));
+    let public = binary(&public);
+    assert!(!secret.info().revoked);
+    let rebuilt = secret.with_public_signatures(&public).unwrap();
+    assert!(rebuilt.info().revoked);
+    assert_eq!(rebuilt.info().fingerprint, secret.info().fingerprint);
+    // Still the same secret: it signs, and the signature checks against the public copy.
+    let sig = rebuilt.sign_detached(b"data").unwrap();
+    verify_detached(&public, b"data", &sig).unwrap();
+    // Another key's public part is refused.
+    let other = binary(&public_fixture("alice.pub.asc"));
+    assert!(matches!(
+        secret.with_public_signatures(&other),
+        Err(KeyError::DifferentKey)
+    ));
+}
+
+/// A key revocation signature by the key itself, as GnuPG's revocation
+/// certificate holds.
+pub(crate) fn revocation(key: &SignedSecretKey) -> pgp::packet::Signature {
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    let mut config = SignatureConfig::v4(
+        SignatureType::KeyRevocation,
+        key.primary_key.algorithm(),
+        HashAlgorithm::Sha256,
+    );
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(
+            pgp::types::Timestamp::now(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            key.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    config
+        .sign_key(
+            &key.primary_key,
+            &Password::empty(),
+            key.primary_key.public_key(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn every_user_id_packet_is_listed_signed_or_not() {
+    let flooded = flooded_alice();
+    let mut keys = parse_keys(&binary(&flooded)).unwrap();
+    let key = keys.remove(0);
+    assert_eq!(key.info().user_ids.len(), 1, "only alice's own counts");
+    assert_eq!(key.all_user_ids().len(), 201, "but every packet is seen");
+}
