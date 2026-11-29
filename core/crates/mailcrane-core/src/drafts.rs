@@ -271,7 +271,11 @@ pub async fn upload_drafts(
             report.remaining = report.remaining.saturating_add(1);
             continue;
         }
-        match upload_one(store, session, draft, folder, &raw_name, now).await {
+        // One draft's files in memory at a time: the list has none (#989 review).
+        let Some(draft) = store.get_draft(draft.id)? else {
+            continue;
+        };
+        match upload_one(store, session, &draft, folder, &raw_name, now).await {
             Ok(conflicts) => {
                 report.uploaded = report.uploaded.saturating_add(1);
                 report.conflicts = report.conflicts.saturating_add(conflicts);

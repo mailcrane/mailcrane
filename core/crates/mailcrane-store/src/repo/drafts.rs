@@ -129,17 +129,14 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     })
 }
 
-/// Refuses attachments over [`MAX_DRAFT_ATTACHMENT_BYTES`] together.
-fn check_attachments(attachments: &[DraftAttachment]) -> Result<(), StoreError> {
-    let total = attachments
+/// Whether `attachments` fit in a draft: [`MAX_DRAFT_ATTACHMENT_BYTES`] together. A save never
+/// fails for this (#989 review): the text is what can't be lost, so a draft over the limit is
+/// saved without them (the compose screen already says they're too large to send).
+fn attachments_fit(attachments: &[DraftAttachment]) -> bool {
+    attachments
         .iter()
-        .fold(0usize, |sum, a| sum.saturating_add(a.bytes.len()));
-    if total > MAX_DRAFT_ATTACHMENT_BYTES {
-        return Err(StoreError::Invalid {
-            field: "draft_attachments",
-        });
-    }
-    Ok(())
+        .fold(0usize, |sum, a| sum.saturating_add(a.bytes.len()))
+        <= MAX_DRAFT_ATTACHMENT_BYTES
 }
 
 fn write_attachments(
@@ -197,7 +194,6 @@ impl Store {
         message_id_header: &str,
         now: i64,
     ) -> Result<DraftId, StoreError> {
-        check_attachments(&fields.attachments)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
@@ -221,7 +217,9 @@ impl Store {
             ],
         )?;
         let id = DraftId(tx.last_insert_rowid());
-        write_attachments(&tx, id, &fields.attachments)?;
+        if attachments_fit(&fields.attachments) {
+            write_attachments(&tx, id, &fields.attachments)?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -234,7 +232,6 @@ impl Store {
         fields: &DraftFields,
         now: i64,
     ) -> Result<bool, StoreError> {
-        check_attachments(&fields.attachments)?;
         let tx = self.conn.unchecked_transaction()?;
         let n = tx.execute(
             "UPDATE drafts SET to_list = ?2, cc_list = ?3, bcc_list = ?4, subject = ?5, \
@@ -256,8 +253,9 @@ impl Store {
                 fields.forward_of.map(|m| m.0)
             ],
         )?;
-        if n > 0 {
-            // The new version's attachments replace the old ones.
+        // The new version's attachments replace the old ones; over the limit, the last ones that
+        // fit are kept with the new text.
+        if n > 0 && attachments_fit(&fields.attachments) {
             tx.execute(
                 "DELETE FROM draft_attachments WHERE draft_id = ?1",
                 params![id.0],
@@ -330,7 +328,9 @@ impl Store {
         }
     }
 
-    /// The account's drafts, most recently changed first.
+    /// The account's drafts, most recently changed first, **without their attachments**
+    /// (`fields.attachments` is empty; #989 review): a list, a count or the uploader's queue never
+    /// holds every draft's files at once. [`Self::get_draft`] reads one draft with them.
     pub fn list_drafts(&self, account: AccountId) -> Result<Vec<Draft>, StoreError> {
         let sql = format!(
             "SELECT {COLS} FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC, id DESC"
@@ -341,11 +341,7 @@ impl Store {
         while let Some(r) = rows.next()? {
             drafts.push(from_row(r)?);
         }
-        drop(rows);
-        drafts
-            .into_iter()
-            .map(|d| self.with_attachments(d))
-            .collect()
+        Ok(drafts)
     }
 
     /// UIDs in `folder` that belong to drafts other than `except`.

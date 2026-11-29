@@ -474,20 +474,31 @@ fn a_draft_holds_at_most_what_a_message_may_carry_and_its_files_go_with_it() {
         ..fields("x")
     };
     let id = save_draft(&store, account, None, &fits, NOW).expect("at the limit");
-    let over = DraftFields {
-        attachments: vec![file(half), file(half + 1)],
-        ..fields("x")
-    };
-    assert!(
-        save_draft(&store, account, Some(id), &over, NOW).is_err(),
-        "over the limit"
-    );
-    assert!(save_draft(&store, account, None, &over, NOW).is_err());
-    // The refused version changed nothing.
     assert_eq!(
         store.get_draft(id).expect("read").expect("kept").fields,
         fits
     );
+    // Over the limit the text is still saved (#989 review): never lose what was typed. The last
+    // attachments that fit stay with it, and a new draft has none.
+    let over = DraftFields {
+        attachments: vec![file(half), file(half + 1)],
+        ..fields("typed after")
+    };
+    save_draft(&store, account, Some(id), &over, NOW).expect("text saved");
+    let kept = store.get_draft(id).expect("read").expect("kept").fields;
+    assert_eq!(kept.body, "typed after");
+    assert_eq!(kept.attachments, fits.attachments);
+    let new_id = save_draft(&store, account, None, &over, NOW).expect("text saved");
+    let new = store.get_draft(new_id).expect("read").expect("kept").fields;
+    assert_eq!(new.body, "typed after");
+    assert!(new.attachments.is_empty());
+    // A list never holds the files.
+    assert!(store
+        .list_drafts(account)
+        .expect("list")
+        .iter()
+        .all(|d| d.fields.attachments.is_empty()));
+    delete_draft(&store, new_id, NOW).expect("deleted");
     delete_draft(&store, id, NOW).expect("deleted");
     let left: i64 = rusqlite::Connection::open(&path)
         .expect("open")
