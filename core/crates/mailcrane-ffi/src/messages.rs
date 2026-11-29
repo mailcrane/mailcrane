@@ -509,7 +509,11 @@ fn cid_url(content_id: &str) -> String {
 /// The viewport is the device width with no `initial-scale`, so the app's
 /// web view can zoom a fixed-width (often 600 px) newsletter out to fit the
 /// screen; `initial-scale=1` kept it at full size, cut off on the right
-/// (#342).
+/// (#342). Its CSS also keeps one wide element from zooming the whole message
+/// out under that overview (#958): a `pre` wraps, a table cell may break a long
+/// URL or token (`break-word`, so ordinary words stay whole), nested quotes
+/// keep a line and some space but don't eat the width, and images never
+/// exceed it.
 fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
     format!(
@@ -520,7 +524,10 @@ fn html_document(body: &str, allow_remote: bool) -> String {
          img-src {CID_SCHEME}: data:{remote}; style-src 'unsafe-inline'\">\
          <meta name=\"viewport\" content=\"width=device-width\">\
          <style>body{{margin:16px;overflow-wrap:break-word}}\
-         img{{max-width:100%;height:auto}}</style>\
+         img{{max-width:100%;height:auto}}\
+         pre{{white-space:pre-wrap}}\
+         td,th{{overflow-wrap:break-word}}\
+         blockquote{{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}}</style>\
          </head><body>{body}</body></html>"
     )
 }
@@ -979,6 +986,15 @@ mod tests {
         // #342: no initial-scale, so wide mail can be zoomed out to fit.
         assert!(html.contains("<meta name=\"viewport\" content=\"width=device-width\">"));
         assert!(!html.contains("initial-scale"));
+        // #958: one wide element mustn't zoom the whole message out.
+        for rule in [
+            "pre{white-space:pre-wrap}",
+            "td,th{overflow-wrap:break-word}",
+            "blockquote{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}",
+            "img{max-width:100%;height:auto}",
+        ] {
+            assert!(html.contains(rule), "missing {rule}");
+        }
         assert!(html.contains(
             "content=\"default-src 'none'; img-src mailcrane-cid: data:; \
              style-src 'unsafe-inline'\""

@@ -564,3 +564,243 @@ fn sanitize_link_collection_is_capped_and_changes_nothing() {
     );
     assert_eq!(odd.links.len(), 2);
 }
+
+// #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.
+
+fn style_kept(style: &str) -> String {
+    let out = run(&format!("<div style=\"{style}\">x</div>"), false);
+    out.html
+}
+
+#[test]
+fn layout_keywords_are_kept() {
+    for (style, kept) in [
+        ("display:block", "display:block"),
+        ("display:inline-block", "display:inline-block"),
+        ("float:left", "float:left"),
+        ("clear:both", "clear:both"),
+        ("box-sizing:border-box", "box-sizing:border-box"),
+        ("overflow:auto", "overflow:auto"),
+        ("overflow-x:auto", "overflow-x:auto"),
+        ("overflow-y:scroll", "overflow-y:scroll"),
+        ("word-break:break-all", "word-break:break-all"),
+        ("overflow-wrap:anywhere", "overflow-wrap:anywhere"),
+    ] {
+        let out = style_kept(style);
+        assert!(out.contains(kept), "{style} was dropped: {out}");
+    }
+}
+
+#[test]
+fn layout_properties_with_other_values_are_dropped() {
+    for style in [
+        "display:-webkit-box",
+        "display:flex",
+        "display:contents",
+        "float:center",
+        "float:expression(alert(1))",
+        "clear:everything",
+        "box-sizing:padding-box",
+        "overflow:overlay",
+        // Hiding a wrapper would hide a remote image from the tracker check (#967 review).
+        "display:none",
+        "overflow:hidden",
+        "overflow-y:clip",
+        "word-break:auto-phrase",
+        "overflow-wrap:url(x)",
+        // Still dropped entirely: it could put content over other content.
+        "position:absolute",
+        "position:fixed",
+    ] {
+        let out = style_kept(style);
+        assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}
+
+#[test]
+fn background_keeps_a_colour_and_nothing_else() {
+    for (style, kept) in [
+        ("background:#fff", "background:#fff"),
+        ("background:#1a73e8", "background:#1a73e8"),
+        ("background:red", "background:red"),
+        (
+            "background:rgb(26, 115, 232)",
+            "background:rgb(26, 115, 232)",
+        ),
+    ] {
+        let out = style_kept(style);
+        assert!(out.contains(kept), "{style} was dropped: {out}");
+    }
+    for style in [
+        "background:url(https://example.org/x.png)",
+        "background:red url(https://example.org/x.png)",
+        "background:linear-gradient(red, blue)",
+        "background:#fff no-repeat",
+        "background:image-set(x)",
+        "background:#ggg",
+        "background:var(--x)",
+    ] {
+        let out = style_kept(style);
+        assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}
+
+#[test]
+fn layout_attributes_are_kept_only_where_allowed() {
+    let out = run(
+        "<table><tr><td nowrap>€ 19,90</td></tr></table>\
+         <img src=\"cid:a@example.org\" align=\"left\" border=\"0\" hspace=\"8\" vspace=\"4\" width=\"40\" height=\"40\">",
+        false,
+    );
+    assert!(out.html.contains("nowrap"), "{}", out.html);
+    for attr in [
+        "align=\"left\"",
+        "border=\"0\"",
+        "hspace=\"8\"",
+        "vspace=\"4\"",
+    ] {
+        assert!(out.html.contains(attr), "img {attr} dropped: {}", out.html);
+    }
+    // Not on other tags.
+    let out = run(
+        "<div nowrap hspace=\"8\" vspace=\"4\" border=\"1\">x</div>",
+        false,
+    );
+    for attr in ["nowrap", "hspace", "vspace", "border"] {
+        assert!(!out.html.contains(attr), "div kept {attr}: {}", out.html);
+    }
+}
+
+#[test]
+fn style_blocks_class_and_the_messages_viewport_still_go() {
+    // #958: these stay dropped; scoped CSS would be its own design.
+    let out = run(
+        "<meta name=\"viewport\" content=\"width=600\"><style>@media (max-width:600px){.c{display:block}}</style>\
+         <div class=\"c\">x</div>",
+        false,
+    );
+    assert!(!out.html.contains("viewport"), "{}", out.html);
+    assert!(!out.html.contains("@media"), "{}", out.html);
+    assert!(!out.html.contains("class"), "{}", out.html);
+}
+
+#[test]
+fn a_trailing_important_is_kept_and_nothing_hides_behind_it() {
+    // #958, the lead's decision: `!important` used to be dropped everywhere ("important" holds "import").
+    for (style, kept) in [
+        ("width:100% !important", "width:100% !important"),
+        ("max-width:600px!important", "max-width:600px !important"),
+        ("display:block ! IMPORTANT", "display:block !important"),
+        (
+            "background:hsl(210deg 50% 50%)",
+            "background:hsl(210deg 50% 50%)",
+        ),
+        ("background:#fff !important", "background:#fff !important"),
+    ] {
+        let out = style_kept(style);
+        assert!(out.contains(kept), "{style} lost: {out}");
+    }
+    for style in [
+        "color:red !important blue",
+        "color:@import x",
+        "background:url(https://example.org/x.png) !important",
+        "width:expression(alert(1)) !important",
+        r"color:\69mport !important",
+        "width:100% !important !important",
+        "position:absolute !important",
+    ] {
+        let out = style_kept(style);
+        assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}
+
+#[test]
+fn a_tracker_hidden_or_shrunk_with_important_is_still_removed() {
+    // #967 self-review: the kept `!important` mustn't hide a tracking pixel from the second stage.
+    for style in [
+        "display:none !important",
+        "visibility:hidden !important",
+        "opacity:0 !important",
+        "width:1px !important;height:1px !important",
+    ] {
+        let out = run(
+            &format!("<p>x</p><img src=\"https://t.example.org/p.gif\" style=\"{style}\">"),
+            true,
+        );
+        assert!(
+            !out.html.contains("t.example.org"),
+            "{style}: tracker kept: {}",
+            out.html
+        );
+        assert_eq!(out.trackers_removed, 1, "{style}: not counted");
+    }
+}
+
+/// The body of a single-part text/html `.eml` fixture in `tests/fixtures/mime/`.
+fn layout_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read_to_string(&path)?.replace("\r\n", "\n");
+    let (_, body) = raw.split_once("\n\n").ok_or("no body")?;
+    Ok(body.to_owned())
+}
+
+#[test]
+fn the_layout_fixtures_keep_their_layout() -> R {
+    // #958: the five synthetic layouts, sanitised: what their layout depends on survives.
+    let news = run(&layout_fixture("layout-newsletter-600.eml")?, false).html;
+    for kept in [
+        "width=\"600\"",
+        "max-width:600px",
+        "display:inline-block",
+        "background:#1a73e8",
+    ] {
+        assert!(news.contains(kept), "newsletter lost {kept}");
+    }
+    let receipt = run(&layout_fixture("layout-receipt-nested.eml")?, false).html;
+    assert!(receipt.contains("nowrap"), "receipt lost nowrap");
+    assert!(receipt.contains("<pre"), "receipt lost its pre");
+    let responsive = run(&layout_fixture("layout-responsive-media.eml")?, false).html;
+    assert!(
+        !responsive.contains("@media (") && !responsive.contains("class="),
+        "style or class kept: {responsive}"
+    );
+    assert!(
+        responsive.contains("display:inline-block"),
+        "inline layout lost"
+    );
+    let center = run(&layout_fixture("layout-center-align.eml")?, false).html;
+    for kept in ["align=\"left\"", "hspace=\"8\"", "vspace=\"4\""] {
+        assert!(center.contains(kept), "center-align lost {kept}");
+    }
+    let simple = run(&layout_fixture("layout-simple.eml")?, false).html;
+    assert_eq!(simple.matches("<blockquote").count(), 3, "quotes lost");
+    Ok(())
+}
+
+#[test]
+fn a_wrapper_cant_hide_a_remote_image_from_the_tracker_check() {
+    // #967 review: `display:none` or `overflow:hidden` on a wrapper isn't kept, so it can't hide an image.
+    for wrapper in [
+        "display:none",
+        "height:0;overflow:hidden",
+        "max-height:0;overflow:clip",
+    ] {
+        let out = run(
+            &format!("<div style=\"{wrapper}\"><img src=\"https://t.example.org/o.gif\" width=\"300\" height=\"200\"></div>"),
+            true,
+        );
+        assert!(
+            !out.html.contains("display:none"),
+            "{wrapper}: {}",
+            out.html
+        );
+        assert!(
+            !out.html.contains("overflow:hidden") && !out.html.contains("overflow:clip"),
+            "{wrapper}: {}",
+            out.html
+        );
+    }
+}

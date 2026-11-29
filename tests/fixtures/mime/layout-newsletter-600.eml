@@ -1,0 +1,37 @@
+From: Example News <news@example.org>
+To: Ann <ann@example.org>
+Subject: Layout: a 600px table newsletter
+Date: Sun, 29 Nov 2026 09:00:00 +0000
+Message-ID: <layout-newsletter@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html>
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>News</title></head>
+<body style="margin:0;padding:0;background:#eeeeee">
+<table width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#eeeeee">
+<tr><td align="center">
+<table width="600" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="max-width:600px;margin:0 auto">
+<tr><td style="padding:24px;font-family:Arial,sans-serif;font-size:24px;font-weight:bold">The Weekly Example</td></tr>
+<tr><td style="padding:0 24px 16px;font-family:Arial,sans-serif;font-size:16px;line-height:24px">
+This week: a two-column layout, a long link, and a button, as many newsletters send them.
+</td></tr>
+<tr><td style="padding:0 24px">
+<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="50%" valign="top" style="padding-right:8px;font-family:Arial,sans-serif;font-size:14px">
+<b>Left column</b><br>Some text that wraps across a few lines in the left column of the newsletter.</td>
+<td width="50%" valign="top" style="padding-left:8px;font-family:Arial,sans-serif;font-size:14px">
+<b>Right column</b><br>More text in the right column, so both columns have something to say.</td>
+</tr></table>
+</td></tr>
+<tr><td style="padding:16px 24px;font-family:Arial,sans-serif;font-size:14px">
+A long link that shouldn't zoom the page out:
+https://example.org/newsletter/2026/11/29/a-very-long-path-without-any-spaces-that-goes-on-and-on-and-on/?utm_source=example&amp;utm_medium=email
+</td></tr>
+<tr><td align="center" style="padding:16px 24px 32px">
+<a href="https://example.org/read" style="display:inline-block;padding:12px 24px;background:#1a73e8;color:#ffffff;text-decoration:none;font-family:Arial,sans-serif">Read more</a>
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body></html>
