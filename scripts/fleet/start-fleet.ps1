@@ -78,10 +78,22 @@ $roles = @{
 
 # Per-seat default model (#507, #474 rule 32): emulator checks don't need
 # the larger model. Seats not listed here use the account default (dev3
-# moved to it with #595). -Model overrides every seat.
+# moved to it with #595). docs, spec and coach join qa on the smaller model
+# for a one-day trial from 29 Nov (#1092, the maintainer's token card B);
+# coach compares their output and tokens. dev, review and lead stay on the
+# default. -Model overrides every seat.
 $seatModels = @{
-    qa = 'sonnet'
+    qa    = 'sonnet'
+    docs  = 'sonnet'
+    spec  = 'sonnet'
+    coach = 'sonnet'
 }
+
+# Every seat compacts its context at about 200k tokens (#1092, the maintainer's token card A), not near
+# the end of a 1M window: each turn re-reads the whole context, so a smaller one costs less. It's Claude
+# Code's documented --autocompact flag (a token count, 100k or more; it overrides a saved /autocompact for
+# that launch: code.claude.com/docs/en/model-config.md, "Set the auto-compact window").
+$AutoCompactWindow = '200000'
 
 function Get-SeatModel([string] $Seat) {
     if ($Model) { return $Model }
@@ -128,7 +140,7 @@ function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [str
     [string] $SettingsFile = '', [string] $ResumeId = '') {
     $a = @()
     if (-not $SettingsFile) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
-    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode)
+    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode, '--autocompact', $AutoCompactWindow)
     if ($SeatModel) { $a += @('--model', $SeatModel) }
     if ($SettingsFile) { $a += @('--settings', $SettingsFile) }
     if ($ResumeId) { $a += @('--resume', $ResumeId) }
