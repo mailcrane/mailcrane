@@ -20,7 +20,9 @@ The spec, docs and coach seats were added on 2026-11-28 (#582), by the maintaine
 
 Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-it)).
 
-**Models** (#507, approved by the maintainer on 2026-11-27; dev3 moved to Opus on 2026-11-28, #595): `qa` runs on Sonnet, because emulator checks don't need the larger model. Every other seat uses the account's default model (Opus).
+**Models** (#507, approved by the maintainer on 2026-11-27; dev3 moved to Opus on 2026-11-28, #595; #1092 on 2026-11-29): `qa` runs on Sonnet, because emulator checks don't need the larger model. `docs`, `spec` and `coach` run on Sonnet too, as a one-day trial from 29 Nov (the maintainer's token card B): coach compares their output and tokens with the day before, and the lead reports whether it stays. `lead`, `review` and the dev seats use the account's default model (Opus). `start-fleet.ps1 -Model` overrides every seat.
+
+**Context** (#1092, token card A): every seat starts with `--autocompact 200000`, so Claude Code compacts its context at about 200k tokens instead of near the end of a 1M window. Every turn re-reads the whole context, so a smaller one costs fewer tokens. The setting applies when a seat starts or restarts.
 
 ## The source of truth
 

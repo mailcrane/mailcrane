@@ -47,7 +47,13 @@ Check (($attended -join ' ') -notmatch '--settings|--resume') 'attended: no --se
 $settings = 'C:\Repo Path\.worktrees\unattended-dev1.settings.json'
 $un = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' 'sonnet' $settings 'aaa'
 Check (($un -join ' ') -notmatch 'dangerously|channels') 'unattended: no development-channels flag'
-Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
+Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
+# #1092: every seat compacts at 200k tokens (attended too, after the channels flag's list); docs, spec and
+# coach run on sonnet with qa, while dev, review and lead keep the account default.
+$at = Get-SeatClaudeArgs 'docs' 'mailcrane-docs' 'auto' 'sonnet'
+Check (($at -join '|') -eq '--dangerously-load-development-channels|server:synapse|--agent|mailcrane-docs|-n|mailbot.docs|--permission-mode|auto|--autocompact|200000|--model|sonnet') "attended: --autocompact 200000 after the channels flag (got $($at -join '|'))"
+foreach ($seat in 'qa', 'docs', 'spec', 'coach') { Check ((Get-SeatModel $seat) -eq 'sonnet') "$seat runs on sonnet (got '$(Get-SeatModel $seat)')" }
+foreach ($seat in 'lead', 'dev1', 'dev2', 'dev3', 'review') { Check (-not (Get-SeatModel $seat)) "$seat keeps the account default (got '$(Get-SeatModel $seat)')" }
 $fresh = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $settings ''
 Check (($fresh -join ' ') -notmatch '--resume') 'unattended without a unique session: no --resume'
 

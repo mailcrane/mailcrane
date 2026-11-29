@@ -35,7 +35,7 @@ struct Step {
 }
 
 /// Steps in the order `ci` runs them. `bindings` is not part of `ci`.
-const CI_STEPS: [Step; 6] = [
+const CI_STEPS: [Step; 7] = [
     Step {
         name: "design",
         run: design,
@@ -55,6 +55,14 @@ const CI_STEPS: [Step; 6] = [
     Step {
         name: "deny",
         run: deny,
+    },
+    // Its own step (#1016): a RustSec advisory published today can fail it on
+    // every branch at once (RUSTSEC-2026-0620, rule 127), so CI can run it as
+    // a separate job outside the fast-fail group, once ci.yml gives it one (for
+    // now it stays in the lint job). A plain `ci` still runs it.
+    Step {
+        name: "advisories",
+        run: advisories,
     },
     Step {
         name: "android",
@@ -96,8 +104,11 @@ Commands:
             cargo clippy --workspace --all-targets -- -D warnings,
             and clippy on mailcrane-ffi with --features debug-fixtures
   test      cargo test --workspace, then the fixture loader tests (#289)
-  deny      cargo deny check, then a check that android/app/licences/rust-licences.txt
-            is current (needs cargo-about 0.9.3)
+  deny      cargo deny check bans licenses sources, then a check that
+            android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
+  advisories
+            cargo deny check advisories: RustSec advisories against the locked
+            dependencies, its own step so CI can run it outside fast-fail (#1016)
   android   ktlintCheck, lintDebug, verifyRoborazziDebug (the unit tests and screenshot
             tests), assembleDebug and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that
@@ -600,18 +611,49 @@ fn check_release_guard(
     Ok(())
 }
 
-fn deny(ctx: &Ctx) -> Result<Outcome, Error> {
+/// `deny`'s check: bans, licences and sources, never advisories (#1016).
+const DENY_ARGS: [&str; 5] = ["deny", "check", "bans", "licenses", "sources"];
+/// `advisories`'s check.
+const ADVISORIES_ARGS: [&str; 3] = ["deny", "check", "advisories"];
+
+/// Why `cargo deny` can't run here, if it can't.
+fn deny_missing(ctx: &Ctx) -> Option<Outcome> {
     if !ctx.core.join("deny.toml").is_file() {
-        return Ok(Outcome::Skipped("core/deny.toml does not exist yet".into()));
+        return Some(Outcome::Skipped("core/deny.toml does not exist yet".into()));
     }
     if !has_tool("cargo-deny", "--version") {
-        return Ok(Outcome::Skipped("cargo-deny is not installed".into()));
+        return Some(Outcome::Skipped("cargo-deny is not installed".into()));
     }
-    if !run(&ctx.core, &cargo(), &["deny", "check"])? {
-        return Ok(Outcome::Failed("`cargo deny check` failed".into()));
+    None
+}
+
+/// What we decide: banned crates, licences and sources. Advisories are the
+/// `advisories` step (#1016).
+fn deny(ctx: &Ctx) -> Result<Outcome, Error> {
+    if let Some(skipped) = deny_missing(ctx) {
+        return Ok(skipped);
+    }
+    if !run(&ctx.core, &cargo(), &DENY_ARGS)? {
+        return Ok(Outcome::Failed(
+            "`cargo deny check bans licenses sources` failed".into(),
+        ));
     }
     // The open-source licences list (#366) uses the same allowed licences.
     licences::check(ctx)
+}
+
+/// RustSec advisories against the locked dependencies (#1016): what the world
+/// publishes, which can change without a commit here.
+fn advisories(ctx: &Ctx) -> Result<Outcome, Error> {
+    if let Some(skipped) = deny_missing(ctx) {
+        return Ok(skipped);
+    }
+    if !run(&ctx.core, &cargo(), &ADVISORIES_ARGS)? {
+        return Ok(Outcome::Failed(
+            "`cargo deny check advisories` failed".into(),
+        ));
+    }
+    Ok(Outcome::Passed)
 }
 
 /// The Gradle wrapper in `android/` and that directory, or why the Android
@@ -1093,7 +1135,18 @@ mod tests {
     #[test]
     fn ci_runs_every_step_and_android_whole() {
         let all = names(&parse(&["--strict"]).unwrap());
-        assert_eq!(all, ["design", "fmt", "lint", "test", "deny", "android"]);
+        assert_eq!(
+            all,
+            [
+                "design",
+                "fmt",
+                "lint",
+                "test",
+                "deny",
+                "advisories",
+                "android"
+            ]
+        );
     }
 
     #[test]
@@ -1102,6 +1155,18 @@ mod tests {
         assert_eq!(names(&o), ["android-lint", "android-apk"]);
         let o = parse(&["--only", "design,fmt,lint,deny"]).unwrap();
         assert_eq!(names(&o), ["design", "fmt", "lint", "deny"]);
+    }
+
+    /// #1016: advisories run on their own, and `deny` no longer includes them.
+    #[test]
+    fn only_advisories_runs_just_that_check() {
+        let o = parse(&["--only", "advisories"]).unwrap();
+        assert_eq!(names(&o), ["advisories"]);
+        let o = parse(&["--skip", "advisories"]).unwrap();
+        assert!(names(&o).contains(&"deny") && !names(&o).contains(&"advisories"));
+        // `deny` itself never checks advisories, so one isn't checked twice (#1034 review).
+        assert!(!DENY_ARGS.contains(&"advisories"));
+        assert_eq!(ADVISORIES_ARGS, ["deny", "check", "advisories"]);
     }
 
     #[test]
