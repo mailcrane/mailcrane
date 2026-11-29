@@ -203,11 +203,13 @@ class DateHeadersUiTest {
         val threads = listOf(thread(30, yesterday))
         val many = (1L..4L).map { message(300 + it, now.toEpochSecond()) } + messages
         val (set, _) = showChanging(MessageListState(messages = many, isLoading = false))
-        val (_, frames, after) =
+        val (before, frames, after) =
             movement("Yesterday") {
                 set(MessageListState(messages = many, isLoading = false, grouped = true, threads = threads))
             }
-        assertTrue("in its new place at once: $frames, $after", frames.all { kotlin.math.abs(it - after) < 0.5f })
+        // A slide would pass through the positions between the two places; a replaced header never does.
+        assertTrue("moved: $before, $after", kotlin.math.abs(before - after) > 0.5f)
+        assertTrue("not slid: $before, $frames, $after", !slid(before, frames, after) && !slid(after, frames, before))
     }
 
     @Test
