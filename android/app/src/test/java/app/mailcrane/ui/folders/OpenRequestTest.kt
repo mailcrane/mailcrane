@@ -1,0 +1,39 @@
+package app.mailcrane.ui.folders
+
+import app.mailcrane.core.FolderRole
+import app.mailcrane.core.FolderSummary
+import app.mailcrane.core.UNIFIED_FOLDER_ID
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+/** #926: a message opened from a notification or the widget opens in its own folder, the inbox. */
+class OpenRequestTest {
+    private fun folder(
+        id: Long,
+        role: FolderRole?,
+    ) = FolderSummary(id = id, displayName = "F$id", role = role, depth = 0u, unreadCount = 0u)
+
+    private val inbox = folder(1, FolderRole.INBOX)
+    private val archive = folder(2, FolderRole.ARCHIVE)
+    private val work = folder(3, null)
+    private val folders = listOf(inbox, archive, work)
+
+    @Test
+    fun fromAnotherFolderTheInboxIsSelectedFirst() {
+        // QA's case: Archive was last shown.
+        assertEquals(1L, openRequestFolder(archive, folders))
+        assertEquals(1L, openRequestFolder(work, folders))
+    }
+
+    @Test
+    fun theInboxOrAllInboxesStays() {
+        assertNull(openRequestFolder(inbox, folders))
+        assertNull(openRequestFolder(folder(UNIFIED_FOLDER_ID, null), folders))
+    }
+
+    @Test
+    fun withoutAnInboxNothingIsSelectedAndTheMessageStillOpens() {
+        assertNull(openRequestFolder(archive, listOf(archive, work)))
+    }
+}

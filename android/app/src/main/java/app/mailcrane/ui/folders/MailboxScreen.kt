@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.FolderRole
+import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AfterMoveAction
 import app.mailcrane.settings.RuleDraft
@@ -122,12 +123,15 @@ fun MailboxScreen(
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
             // isn't a list to step through; J/K steps through the folder list even beside a conversation.
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
-            LaunchedEffect(openMessageId) {
+            // From a notification or the widget (#926): in its own folder, the inbox (both only show inbox mail),
+            // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). Kept
+            // while the request is pending, so a start folder or a branch change can't send it elsewhere; the
+            // request is cleared only once the message is on screen (in `detail`), never before.
+            LaunchedEffect(openMessageId, selected.id) {
                 if (openMessageId != null) {
-                    // From a notification or the widget: its folder's list, not whatever opened last (#641 review).
+                    openRequestFolder(selected, state.folders)?.let(viewModel::select)
                     openedFrom = OpenedFrom.LIST
                     openMessage = openMessageId
-                    onMessageOpened()
                 }
             }
             val saved = rememberSaveableStateHolder()
@@ -230,6 +234,10 @@ fun MailboxScreen(
             }
             val detail: @Composable () -> Unit = {
                 if (messageId != null) {
+                    // On screen now: the open request is done (#926).
+                    val requested by rememberUpdatedState(openMessageId)
+                    val opened by rememberUpdatedState(onMessageOpened)
+                    LaunchedEffect(messageId) { if (messageId == requested) opened() }
                     MessageScreen(
                         messageId = messageId,
                         onBack = { openMessage = null },
@@ -503,4 +511,16 @@ private fun Message(
             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
         }
     }
+}
+
+/**
+ * The folder an open request from outside (a notification, the widget) selects first, or null to stay (#926):
+ * those only show inbox mail, so the account's inbox, unless the inbox or All inboxes is already shown.
+ */
+internal fun openRequestFolder(
+    selected: FolderSummary,
+    folders: List<FolderSummary>,
+): Long? {
+    if (selected.id == UNIFIED_FOLDER_ID || selected.role == FolderRole.INBOX) return null
+    return folders.firstOrNull { it.role == FolderRole.INBOX }?.id
 }
