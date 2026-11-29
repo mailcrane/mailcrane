@@ -341,6 +341,10 @@ pub struct MessageDetail {
     /// `None` until the body is downloaded, or if it can't be parsed.
     #[uniffi(default = None)]
     pub sender_check: Option<SenderCheck>,
+    /// Its colour flags (#262), in Thunderbird's order: on the server, or
+    /// kept on this device where the server couldn't store them.
+    #[uniffi(default = [])]
+    pub colour_flags: Vec<crate::actions::ColourFlag>,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -577,6 +581,10 @@ pub fn get_message(
         body: MessageBody::NotDownloaded,
         attachments: Vec::new(),
         sender_check: None,
+        colour_flags: crate::actions::ColourFlag::union_of(&[
+            d.keywords_json.clone(),
+            header.local_keywords_json.clone(),
+        ]),
     };
     let Some(raw) = raw else {
         return Ok(detail);

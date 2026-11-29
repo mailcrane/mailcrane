@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
@@ -469,6 +470,24 @@ class MessageViewModel
             } catch (_: app.mailcrane.core.AttachmentFailure) {
                 null
             }
+
+        /** Sets ([on]) or clears colour flag [flag] (#262); the screen shows the new state at once. */
+        fun setColourFlag(
+            flag: ColourFlag,
+            on: Boolean,
+        ) {
+            val ready = _state.value as? MessageState.Ready ?: return
+            val before = ready.message.colourFlags
+            val after = if (on) (before + flag).distinct().sortedBy { it.ordinal } else before - flag
+            if (after == before) return
+            _state.value = ready.copy(message = ready.message.copy(colourFlags = after))
+            act(MessageAction.ColourFlag(flag, on), close = null) {
+                // Refused: show them as they were.
+                (_state.value as? MessageState.Ready)?.let {
+                    _state.value = it.copy(message = it.message.copy(colourFlags = before))
+                }
+            }
+        }
 
         /** Flags or unflags the message; the screen shows the new state at once. */
         fun toggleFlag() {

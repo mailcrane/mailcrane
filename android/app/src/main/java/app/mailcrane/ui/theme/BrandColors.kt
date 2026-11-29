@@ -7,16 +7,20 @@ import androidx.compose.ui.graphics.Color
 
 data class MailcraneExtendedColors(
     val success: Color,
+    /** Colour flags' dots (#262), in ColourFlag order: Important, Work, Personal, To do, Later. */
+    val labels: List<Color>,
 )
 
 val MailcraneLightExtendedColors =
     MailcraneExtendedColors(
         success = Color(0xFF157A4C),
+        labels = listOf(Color(0xFFC62828), Color(0xFFB45309), Color(0xFF2E7D32), Color(0xFF1565C0), Color(0xFF7B1FA2)),
     )
 
 val MailcraneDarkExtendedColors =
     MailcraneExtendedColors(
         success = Color(0xFF3DBE83),
+        labels = listOf(Color(0xFFF28B82), Color(0xFFFDBA74), Color(0xFF81C995), Color(0xFF8AB4F8), Color(0xFFD7AEFB)),
     )
 
 val MailcraneLightColors =

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tint with app:tint / android:tint, e.g. ?attr/colorOnSurface -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24"
+    android:tint="?android:attr/colorControlNormal">
+    <path android:strokeColor="@android:color/white" android:strokeWidth="1.75"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M4 4.5h7l8.5 8.5-6.5 6.5L4.5 11z"/>
+    <path android:fillColor="@android:color/white" android:pathData="M8.25 7a1.25 1.25 0 1 1 0 2.5a1.25 1.25 0 1 1 0-2.5z"/>
+</vector>

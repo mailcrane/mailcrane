@@ -7,6 +7,7 @@ import app.mailcrane.core.ActionKind
 import app.mailcrane.core.BulkApplied
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.BulkUndo
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -88,6 +89,17 @@ private class FakeMailbox(
     var threads: List<ThreadSummary> = emptyList()
     var unified: List<MessageSummary> = emptyList()
     var unifiedSyncs = 0
+
+    /** #262: accounts with a "colours are kept on this phone" notice still to show, and those shown. */
+    var pendingNotices: List<Long> = emptyList()
+    val noticesShown = mutableListOf<Long>()
+
+    override suspend fun pendingColourNotices(): List<Long> = pendingNotices
+
+    override suspend fun colourNoticeShown(accountId: Long) {
+        noticesShown += accountId
+        pendingNotices = pendingNotices - accountId
+    }
 
     override suspend fun listUnifiedInbox(
         offset: Int,
@@ -1069,6 +1081,44 @@ class MessageListViewModelTest {
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.ARCHIVE)
             assertEquals(R.string.bulk_already_archived, vm.notices.first())
+        }
+
+    @Test
+    fun aColourFlagOnTheSelectionIsOneBulkActionWithUndo() =
+        runTest {
+            // #262: ticked colours are those every selected row has; a pick sets it on all, with Undo.
+            val core = FakeMailbox(stored = 3)
+            core.messages =
+                listOf(
+                    summary(3).copy(colourFlags = listOf(ColourFlag.WORK, ColourFlag.TO_DO)),
+                    summary(2).copy(colourFlags = listOf(ColourFlag.WORK)),
+                    summary(1),
+                )
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.toggleMessage(3)
+            vm.toggleMessage(2)
+            assertEquals(setOf(ColourFlag.WORK), vm.state.value.selectedColourFlags)
+            vm.colourFlagSelection(ColourFlag.LATER, on = true)
+            val (_, action, undoable) = core.bulkCalls.single()
+            assertEquals(MessageAction.ColourFlag(ColourFlag.LATER, true), action)
+            assertTrue(undoable)
+            assertEquals(BulkUndoKind.COLOURED, vm.bulkOffer().kind)
+            assertFalse("selecting ends", vm.state.value.selecting)
+        }
+
+    @Test
+    fun theKeptOnThisPhoneNoticeShowsOnceAndIsMarkedShown() =
+        runTest {
+            // #262 part A2: pending notices (from a background replay) show when a list opens, then never again.
+            val core = FakeMailbox(stored = 1).apply { pendingNotices = listOf(7L) }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            assertEquals(R.string.colour_flags_local_only, vm.notices.first())
+            assertEquals(listOf(7L), core.noticesShown)
+            // A new one, as it happens.
+            core.pendingNotices = listOf(8L)
+            core.events.emit(CoreEvent.ColourFlagsLocalOnly(8L))
+            assertEquals(R.string.colour_flags_local_only, vm.notices.first())
+            assertEquals(listOf(7L, 8L), core.noticesShown)
         }
 
     @Test

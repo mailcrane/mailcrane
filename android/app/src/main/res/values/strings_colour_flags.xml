@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Colour flags (#262): Thunderbird's tags, synced as $label1 to $label5. The names are the app's own. -->
+<resources>
+    <string name="colour_flag_important">Important</string>
+    <string name="colour_flag_work">Work</string>
+    <string name="colour_flag_personal">Personal</string>
+    <string name="colour_flag_to_do">To do</string>
+    <string name="colour_flag_later">Later</string>
+    <!-- More colour flags than the row shows, e.g. "+2". -->
+    <string name="colour_flags_more">+%1$d</string>
+    <!-- TalkBack, in a message row's description, e.g. "Colour flags: Work, To do." -->
+    <string name="message_a11y_colour_flags">Colour flags: %1$s.</string>
+    <string name="colour_flags_title">Colour flags</string>
+    <!-- The menu item and the selection bar's button that open the sheet. -->
+    <string name="colour_flags_action">Colour flags…</string>
+    <string name="colour_flags_local_only">Your mail server can’t store colour flags, so they’re kept on this phone.</string>
+    <plurals name="bulk_coloured">
+        <item quantity="one">Colour flag changed on %1$d message</item>
+        <item quantity="other">Colour flag changed on %1$d messages</item>
+    </plurals>
+</resources>

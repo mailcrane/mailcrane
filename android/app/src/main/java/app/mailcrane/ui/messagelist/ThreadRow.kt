@@ -24,6 +24,8 @@ internal fun threadAsSummary(
         isSeen = thread.unreadCount == 0u,
         isFlagged = thread.isFlagged,
         hasAttachments = thread.hasAttachments,
+        // Its messages' colour flags here, each once (#262).
+        colourFlags = thread.colourFlags,
     )
 
 @Composable
