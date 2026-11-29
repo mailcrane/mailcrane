@@ -713,6 +713,8 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.TLS -> R.string.sync_error_tls
         SyncErrorKind.AUTH -> R.string.sync_error_auth
         SyncErrorKind.SIGN_IN_AGAIN -> R.string.sync_error_sign_in_again
+        SyncErrorKind.LOGIN_DISABLED -> R.string.sync_error_login_disabled
+        SyncErrorKind.ACCOUNT_REFUSED -> R.string.sync_error_account_refused
         SyncErrorKind.PROTOCOL -> R.string.sync_error_protocol
         SyncErrorKind.TIMEOUT -> R.string.sync_error_timeout
         SyncErrorKind.STORAGE -> R.string.sync_error_storage

@@ -148,6 +148,14 @@ try {
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"
     Check (-not (Test-Path $changes) -and $out -match '#1 \| merge: #1 passes every check \(dry run') "a dry run changes nothing:`n$out"
+
+    # #830: with no fleet account nothing is queued or changed, and it says why.
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $env:MERGE_FLEET_ACCOUNT = ' '
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $code = $LASTEXITCODE
+    $env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+    Check ($code -eq 2 -and -not (Test-Path $changes) -and $out -match 'MERGE_FLEET_ACCOUNT is empty') "no fleet account: nothing queued (got $code):`n$out"
 } finally {
     Remove-Item Env:\AUTO_QUEUE_GH, Env:\MERGE_PS1_GH, Env:\MERGE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

@@ -438,6 +438,9 @@ pub enum SendFailure {
     /// again" (#663).
     #[error("sign in again")]
     SignInAgain,
+    /// The server wants an app-specific password for sending (#766).
+    #[error("an app password is required")]
+    AppPasswordRequired,
     #[error("storage failure")]
     Storage,
     #[error("cannot connect to the server")]
@@ -475,6 +478,7 @@ impl From<core::SendError> for SendFailure {
             E::InvalidSender => Self::InvalidSender,
             E::MissingCredentials => Self::MissingCredentials,
             E::SignInAgain => Self::SignInAgain,
+            E::AppPasswordRequired => Self::AppPasswordRequired,
             E::Storage => Self::Storage,
             E::CannotConnect => Self::CannotConnect,
             E::TlsFailure => Self::TlsFailure,

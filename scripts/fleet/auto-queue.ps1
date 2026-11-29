@@ -40,7 +40,10 @@ param(
 
 $gh = if ($env:AUTO_QUEUE_GH) { $env:AUTO_QUEUE_GH } else { 'gh' }
 $merge = Join-Path $PSScriptRoot 'merge.ps1'
-$account = "$env:MERGE_FLEET_ACCOUNT"
+$account = "$env:MERGE_FLEET_ACCOUNT".Trim()
+# Without the fleet's account no clearance can be checked (#830). Its workflow sets it from FLEET_ACCOUNT;
+# an empty one queues nothing.
+if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so no clearance can be checked: nothing queued."; exit 2 }
 
 function Invoke-Gh([string[]] $Arguments) {
     # Windows PowerShell turns a native program's stderr into errors; read only stdout and the exit code.
@@ -111,7 +114,14 @@ foreach ($pr in ($prs | Sort-Object number)) {
             Invoke-Gh @('pr', 'edit', "$n", '--repo', $Repo, '--remove-label', 'review-cleared') | Out-Null
             # The one note about an eviction (the rebase fan-out, #701, posts none).
             $note = "**auto-queue:** the merge queue removed this PR ($($removed.reason)) after review cleared $short. Fix it and push; review re-clears the new head, and auto-queue re-queues it (#690)."
-            Invoke-Gh @('pr', 'comment', "$n", '--repo', $Repo, '--body', $note) | Out-Null
+            # Through a file: Windows PowerShell splits a native argument holding double quotes (#811).
+            $noteFile = [IO.Path]::GetTempFileName()
+            try {
+                [IO.File]::WriteAllText($noteFile, $note, (New-Object Text.UTF8Encoding $false))
+                Invoke-Gh @('pr', 'comment', "$n", '--repo', $Repo, '--body-file', $noteFile) | Out-Null
+            } finally {
+                Remove-Item -Force -LiteralPath $noteFile -ErrorAction SilentlyContinue
+            }
         }
         continue
     }

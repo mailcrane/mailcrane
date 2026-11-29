@@ -38,11 +38,13 @@ param(
     # Ignored since #721 (the Synapse lock is retired; -Apply checks it runs inside heavy.ps1). Kept so
     # older command lines still parse.
     [switch] $HeavyJobHeld,
-    # Hash directories younger than this are kept: 24 h, or 6 h while the drive has under
-    # -LowSpaceGB free (#761). Giving -KeepHours yourself overrides both.
+    # Hash directories younger than this are kept: 24 h, 6 h while the drive has under -LowSpaceGB
+    # free (#761), 2 h under -CriticalSpaceGB (#795). Giving -KeepHours yourself overrides all three.
     [double] $KeepHours = 24,
     [double] $LowSpaceGB = 50,
     [double] $LowSpaceKeepHours = 6,
+    [double] $CriticalSpaceGB = 40,
+    [double] $CriticalSpaceKeepHours = 2,
     # For the tests: the free space to assume, in GB, instead of measuring the drive.
     [double] $FreeGB = -1,
     # How many of the newest hash directories of each crate or target are kept, whatever their age.
@@ -146,9 +148,12 @@ if ($freeNow -lt 0) {
     $d = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
     $freeNow = if ($d) { $d.Free / 1GB } else { [double]::MaxValue }
 }
-$lowSpace = $freeNow -lt $LowSpaceGB
-if ($lowSpace -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $LowSpaceKeepHours }
-if ($lowSpace) { Write-Output ('disk-sweep: under {0} GB free ({1:n1} GB), so the cutoff is {2} h.' -f $LowSpaceGB, $freeNow, $KeepHours) }
+# Two tiers: under -CriticalSpaceGB, 2 h (#795: active seats write about 6.5 GB of test builds an hour).
+$tierGB = $null
+if ($freeNow -lt $CriticalSpaceGB) { $tierGB = $CriticalSpaceGB; $tierHours = $CriticalSpaceKeepHours }
+elseif ($freeNow -lt $LowSpaceGB) { $tierGB = $LowSpaceGB; $tierHours = $LowSpaceKeepHours }
+if ($null -ne $tierGB -and -not $PSBoundParameters.ContainsKey('KeepHours')) { $KeepHours = $tierHours }
+if ($null -ne $tierGB) { Write-Output ('disk-sweep: under {0} GB free ({1:n1} GB), so the cutoff is {2} h.' -f $tierGB, $freeNow, $KeepHours) }
 $cutoff = [datetime]::UtcNow.AddHours(-$KeepHours)
 $report = [ordered]@{}
 $deleted = 0.0

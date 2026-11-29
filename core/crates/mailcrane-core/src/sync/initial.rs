@@ -105,7 +105,14 @@ impl SyncError {
                     SyncErrorKind::Network
                 }
                 ImapError::TlsFailure | ImapError::StartTlsNotOffered => SyncErrorKind::Tls,
-                ImapError::AuthFailed | ImapError::LoginDisabled => SyncErrorKind::Auth,
+                // Only an explicit rejection asks to sign in again (#766,
+                // RFC 5530 §3).
+                ImapError::AuthFailed => SyncErrorKind::SignInAgain,
+                // A bare NO proves nothing alone (#766).
+                ImapError::AuthRejected => SyncErrorKind::Auth,
+                ImapError::LoginUnavailable => SyncErrorKind::Network,
+                ImapError::LoginDisabled => SyncErrorKind::LoginDisabled,
+                ImapError::AccountRefused => SyncErrorKind::AccountRefused,
                 ImapError::Timeout => SyncErrorKind::Timeout,
                 ImapError::Store(_) => SyncErrorKind::Storage,
                 _ => SyncErrorKind::Protocol,
@@ -115,7 +122,10 @@ impl SyncError {
                 match e {
                     J::Network => SyncErrorKind::Network,
                     J::Tls => SyncErrorKind::Tls,
-                    J::Unauthorized => SyncErrorKind::Auth,
+                    // HTTP 401: the credentials were rejected (#766).
+                    J::Unauthorized => SyncErrorKind::SignInAgain,
+                    // HTTP 403: known, but not allowed in.
+                    J::Forbidden => SyncErrorKind::AccountRefused,
                     J::Timeout => SyncErrorKind::Timeout,
                     _ => SyncErrorKind::Protocol,
                 }

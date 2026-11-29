@@ -58,6 +58,8 @@
     <string name="setup_error_tls_smtp">Couldn’t set up a secure connection to the outgoing mail server. Its certificate may not be trusted, or the security setting may be wrong.</string>
     <string name="setup_error_starttls_imap">The incoming mail server doesn’t offer STARTTLS. Try SSL/TLS instead. Your password wasn’t sent.</string>
     <string name="setup_error_starttls_smtp">The outgoing mail server doesn’t offer STARTTLS. Try SSL/TLS instead. Your password wasn’t sent.</string>
+    <string name="setup_error_login_disabled">This mail server doesn’t allow signing in this way. Check the security setting, or ask your provider.</string>
+    <string name="setup_error_account_refused">The mail server knows this account but won’t let it in. Contact your email provider.</string>
     <string name="setup_error_auth_imap">The incoming mail server didn’t accept the username or password.</string>
     <string name="setup_error_auth_smtp">The outgoing mail server didn’t accept the username or password.</string>
     <string name="setup_error_timeout_imap">The incoming mail server took too long to answer. Check the server name and port, or try again later.</string>
@@ -236,7 +238,9 @@
     <string name="sync_error_network">Couldn’t reach the mail server. Check your connection.</string>
     <string name="sync_error_tls">Couldn’t make a secure connection to the mail server.</string>
     <string name="sync_error_auth">The mail server didn’t accept your login details.</string>
-    <string name="sync_error_sign_in_again">Your sign-in for this account has expired. Sign in again to keep getting mail.</string>
+    <string name="sync_error_sign_in_again">The mail server no longer accepts your sign-in for this account. Sign in again to keep getting mail.</string>
+    <string name="sync_error_login_disabled">This mail server doesn’t allow signing in this way. Check the server settings or ask your provider.</string>
+    <string name="sync_error_account_refused">The mail server won’t let this account in. Contact your email provider.</string>
     <string name="sync_error_protocol">The mail server sent something unexpected.</string>
     <string name="sync_error_timeout">The mail server took too long to answer.</string>
     <string name="sync_error_storage">Couldn’t read or save mail on this device.</string>
@@ -280,7 +284,8 @@
     <string name="compose_error_account_not_found">This account no longer exists on this device.</string>
     <string name="compose_error_invalid_sender">This account’s email address can’t be used to send mail.</string>
     <string name="compose_error_missing_credentials">The login details for this account are missing on this device.</string>
-    <string name="compose_error_sign_in_again">Your sign-in for this account has expired. Sign in again, then send.</string>
+    <string name="compose_error_sign_in_again">The mail server no longer accepts your sign-in for this account. Sign in again, then send.</string>
+    <string name="compose_error_app_password">The mail server needs an app password to send from this account. Create one with your provider, then sign in again with it.</string>
     <string name="compose_error_storage">Couldn’t read this account’s settings on this device.</string>
     <string name="compose_error_cannot_connect">Couldn’t reach the outgoing mail server. Check your connection.</string>
     <string name="compose_error_tls">Couldn’t make a secure connection to the outgoing mail server.</string>
@@ -585,7 +590,8 @@
     <string name="outbox_will_retry">Couldn’t send yet. Trying again automatically.</string>
     <string name="outbox_failed">Not sent: the server refused it.</string>
     <string name="outbox_failed_auth">Not sent: the server didn’t accept your login details.</string>
-    <string name="outbox_failed_sign_in_again">Not sent: your sign-in for this account has expired. Sign in again, then retry.</string>
+    <string name="outbox_failed_sign_in_again">Not sent: the mail server no longer accepts your sign-in. Sign in again, then retry.</string>
+    <string name="outbox_failed_app_password">Not sent: the mail server needs an app password for this account.</string>
     <string name="outbox_failed_recipients">Not sent: the server refused every recipient.</string>
     <string name="outbox_failed_too_large">Not sent: the message is too large.</string>
     <string name="outbox_retry">Retry</string>
@@ -815,4 +821,45 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="sign_in_again_failed">Couldn’t sign in again. Make sure you choose the same account, then try again.</string>
     <!-- Under an account in the account list when it must sign in again (#663). -->
     <string name="account_needs_sign_in">Sign in again</string>
+    <!-- Settings search (#772 part 1) -->
+    <string name="settings_screen_inbox_reading">Inbox and reading</string>
+    <string name="settings_screen_writing">Writing</string>
+    <string name="settings_screen_swipe_actions">Swipe actions</string>
+    <string name="settings_screen_privacy_security">Privacy and security</string>
+    <string name="settings_screen_encryption">Encryption</string>
+    <string name="settings_screen_account">Account</string>
+    <string name="search_sign_in">Sign-in and password</string>
+    <string name="search_settings_hint">Search settings</string>
+    <string name="search_settings_none">No settings match</string>
+    <!-- Breadcrumb separator in a search result, for example "Appearance › Theme". -->
+    <string name="search_breadcrumb_separator">" › "</string>
+    <!-- What TalkBack reads for a search result: %1$s is the setting, %2$s where it lives. -->
+    <string name="search_result_description">%1$s, in %2$s</string>
+    <!-- Words people search for a setting by (comma-separated words inside one string are fine). -->
+    <string name="search_syn_threads">threads, conversations</string>
+    <string name="search_syn_unread">unread, read</string>
+    <string name="search_syn_next_message">next message, after archive</string>
+    <string name="search_syn_open_app">open the app, start</string>
+    <string name="search_syn_delay">delay, cancel send</string>
+    <string name="search_syn_gesture">gesture, swipe</string>
+    <string name="search_syn_alerts">alerts, new mail</string>
+    <string name="search_syn_battery">battery</string>
+    <string name="search_syn_push">push, background sync</string>
+    <string name="search_syn_dark">dark mode</string>
+    <string name="search_syn_night">night</string>
+    <string name="search_syn_colours">colours, colors</string>
+    <string name="search_syn_compact">compact, comfortable</string>
+    <string name="search_syn_avatars">avatars, pictures</string>
+    <string name="search_syn_tracking">tracking</string>
+    <string name="search_syn_pin">PIN, lock</string>
+    <string name="search_syn_fingerprint">fingerprint, biometric</string>
+    <string name="search_syn_wifi">Wi-Fi, mobile data</string>
+    <string name="search_syn_data">download, attachments</string>
+    <string name="search_syn_version">version</string>
+    <string name="search_syn_licence">licence, license, open source</string>
+    <string name="search_syn_sign_off">sign-off</string>
+    <string name="search_syn_sent">sent folder, copy</string>
+    <string name="search_syn_filters">filters</string>
+    <string name="search_syn_password">password</string>
+    <string name="search_syn_log_in">sign in, log in, login</string>
 </resources>

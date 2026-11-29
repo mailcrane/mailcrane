@@ -950,3 +950,58 @@ fn an_imap_save_never_lands_in_a_renumbered_folder() {
     ));
     assert!(store.get_body(new).expect("body").is_none());
 }
+
+#[tokio::test]
+async fn only_an_explicit_login_rejection_asks_to_sign_in_again() {
+    // #766 (RFC 5530 §3): what a refused IMAP login means, by its response code. Only
+    // AUTHENTICATIONFAILED and EXPIRED ask for new credentials; UNAVAILABLE is temporary; the
+    // provider's refusals and LOGINDISABLED have their own kinds; a bare NO proves nothing alone.
+    let cases = [
+        (Some("AUTHENTICATIONFAILED"), SyncErrorKind::SignInAgain),
+        (Some("EXPIRED"), SyncErrorKind::SignInAgain),
+        (Some("UNAVAILABLE"), SyncErrorKind::Network),
+        (Some("AUTHORIZATIONFAILED"), SyncErrorKind::AccountRefused),
+        (Some("CONTACTADMIN"), SyncErrorKind::AccountRefused),
+        (None, SyncErrorKind::Auth),
+    ];
+    for (code, want) in cases {
+        let fault = match code {
+            Some(c) => Fault::RejectLoginWith(c.to_owned()),
+            None => Fault::RejectLogin,
+        };
+        let imap = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .fault(fault)
+            .start()
+            .await
+            .expect("fake imap starts");
+        let mut config =
+            ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
+                .with_extra_root_cert(imap.root_cert_der().to_vec());
+        config.command_timeout = Duration::from_millis(500);
+        let Err(err) = Session::connect(&config, USER, &Secret::new(PASSWORD)).await else {
+            panic!("{code:?}: the login was accepted");
+        };
+        assert_eq!(SyncError::from(err).kind(), want, "{code:?}");
+    }
+    assert_eq!(
+        SyncError::from(mailcrane_imap::ImapError::LoginDisabled).kind(),
+        SyncErrorKind::LoginDisabled
+    );
+}
+
+#[test]
+fn jmap_401_asks_to_sign_in_again_and_403_is_the_providers() {
+    // #766: HTTP 401 rejected the credentials; 403 knows the account but won't let it in; the
+    // network and 5xx stay temporary.
+    use mailcrane_jmap::JmapError as J;
+    assert_eq!(
+        SyncError::from(J::Unauthorized).kind(),
+        SyncErrorKind::SignInAgain
+    );
+    assert_eq!(
+        SyncError::from(J::Forbidden).kind(),
+        SyncErrorKind::AccountRefused
+    );
+    assert_eq!(SyncError::from(J::Network).kind(), SyncErrorKind::Network);
+}

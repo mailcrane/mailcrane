@@ -13,8 +13,18 @@ pub enum SmtpError {
     /// STARTTLS was required but the server does not offer it. Nothing was
     /// sent in clear text.
     StartTlsNotOffered,
-    /// The server refused the username and password.
+    /// Logging in didn't work for another reason than the credentials: no
+    /// mechanism we support, or a reply that isn't the explicit rejection
+    /// (`504`, `530`, `538`, an odd step) (#802 review).
     AuthFailed,
+    /// The server rejected the credentials explicitly: `535` (RFC 4954 §6),
+    /// including a refused XOAUTH2 token. Only this asks the user to sign in
+    /// again (#766).
+    CredentialsRejected,
+    /// The server wants an app-specific password, or a web sign-in first
+    /// (`534`, as Gmail's `5.7.9` and `5.7.14`): the account password alone
+    /// won't do (#766).
+    AppPasswordRequired,
     /// Every recipient was refused.
     RecipientsRejected { rejected: Vec<String> },
     /// A 4xx reply: try again later.
@@ -37,6 +47,8 @@ impl fmt::Display for SmtpError {
             Self::TlsFailure => f.write_str("TLS failure"),
             Self::StartTlsNotOffered => f.write_str("the server does not offer STARTTLS"),
             Self::AuthFailed => f.write_str("authentication failed"),
+            Self::CredentialsRejected => f.write_str("the credentials were rejected"),
+            Self::AppPasswordRequired => f.write_str("an app password is required"),
             Self::RecipientsRejected { .. } => f.write_str("all recipients were rejected"),
             Self::Temporary { code, .. } => write!(f, "temporary failure ({code})"),
             Self::Permanent { code, .. } => write!(f, "permanent failure ({code})"),
