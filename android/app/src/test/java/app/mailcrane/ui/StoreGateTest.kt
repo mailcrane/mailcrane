@@ -53,10 +53,13 @@ class StoreGateTest {
         }
     }
 
-    private fun show(core: FakeCheck) =
+    private fun show(core: FakeCheck) {
+        // Made outside the composable, as lint's ViewModelConstructorInComposable asks.
+        val viewModel = StoreCheckViewModel(core)
         compose.setContent {
-            MailcraneTheme { StoreGate(StoreCheckViewModel(core)) { Text("MAIL HOME") } }
+            MailcraneTheme { StoreGate(viewModel) { Text("MAIL HOME") } }
         }
+    }
 
     @Test
     fun anOpenStoreShowsTheMail() {
