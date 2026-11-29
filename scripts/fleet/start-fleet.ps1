@@ -91,9 +91,16 @@ $seatModels = @{
 
 # The user-level plugins a seat keeps (#1098 B): every other plugin enabled in the maintainer's user
 # settings is turned off for the seat's session, so its skills, agents and MCP servers aren't listed in
-# every call. Seat -> plugin IDs as the user settings name them ('name@marketplace'). Empty for every
-# seat today: the fleet uses only the project's synapse server. A role that needs a plugin opts in here.
-$seatPlugins = @{}
+# every call. Seat -> plugin IDs as the settings name them ('name@marketplace'). A role that needs a
+# plugin opts in here. The Rust seats keep rust-analyzer: it's their code intelligence (diagnostics
+# after an edit to core/), an LSP, not an MCP server (#1099 review).
+$rustAnalyzer = 'rust-analyzer-lsp@claude-plugins-official'
+$seatPlugins = @{
+    dev1   = @($rustAnalyzer)
+    dev2   = @($rustAnalyzer)
+    dev3   = @($rustAnalyzer)
+    review = @($rustAnalyzer)
+}
 
 # Every seat compacts its context at about 200k tokens (#1092, the maintainer's token card A), not near
 # the end of a 1M window: each turn re-reads the whole context, so a smaller one costs less. It's Claude
@@ -142,13 +149,17 @@ function Find-NamedSessions([string] $SessionDir, [string] $Name) {
 # A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
 # values and would swallow the /loop prompt after it, so an ordinary option always follows it. Unattended
 # (#984): no channels flag, and --resume with a session ID when one is given. Both pass the per-seat
-# --settings file (#1098 B, see Get-SeatSettings).
+# --settings file (#1098 B, see Get-SeatSettings), and with $McpConfig (the project's .mcp.json) only
+# its servers: --strict-mcp-config ignores every other MCP configuration, the user-scope servers in
+# ~/.claude.json, plugin servers and claude.ai connectors included (#1099 review; claude --help).
+# --mcp-config takes a list of values too, so --settings always follows it.
 function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [string] $SeatModel = '',
-    [string] $SettingsFile = '', [string] $ResumeId = '', [bool] $Unattended = $false) {
+    [string] $SettingsFile = '', [string] $ResumeId = '', [bool] $Unattended = $false, [string] $McpConfig = '') {
     $a = @()
     if (-not $Unattended) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
     $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode, '--autocompact', $AutoCompactWindow)
     if ($SeatModel) { $a += @('--model', $SeatModel) }
+    if ($McpConfig -and $SettingsFile) { $a += @('--strict-mcp-config', '--mcp-config', $McpConfig) }
     if ($SettingsFile) { $a += @('--settings', $SettingsFile) }
     if ($ResumeId) { $a += @('--resume', $ResumeId) }
     return , $a
@@ -161,24 +172,35 @@ function Get-UserSettingsPath {
 }
 
 # A seat's --settings content (#1098 B), as JSON: only the project's synapse MCP server pre-approved
-# (#984), and every plugin enabled in the user settings at $UserSettings turned off, unless $seatPlugins
-# keeps it for $Seat. The IDs are read at every start, so a newly installed plugin is off too. A missing
-# or unreadable user settings file gives an empty map and a warning, never a failed start. Nothing is
-# written to the user's or the project's settings, and no plugin is uninstalled.
-function Get-SeatSettings([string] $Seat, [string] $UserSettings) {
+# (#984), and every plugin enabled in the user settings at $UserSettings, or in the project's
+# $ProjectSettings (settings.json, then settings.local.json: a later scope wins, as in Claude Code),
+# turned off unless $seatPlugins keeps it for $Seat. The IDs are read at every start, so a newly
+# installed plugin is off too. A missing or unreadable user settings file gives an empty map and a
+# warning (a missing project file is normal), never a failed start. Nothing is written to the user's
+# or the project's settings, and no plugin is uninstalled.
+function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $ProjectSettings = @()) {
     $plugins = [ordered]@{}
-    $user = $null
-    if ($UserSettings -and (Test-Path -LiteralPath $UserSettings)) {
-        try { $user = Get-Content -Raw -LiteralPath $UserSettings | ConvertFrom-Json }
-        catch { Write-Warning "start-fleet: can't read $UserSettings ($($_.Exception.Message)); the seat's plugins stay as they are" }
-    } else {
-        Write-Warning "start-fleet: no user settings at $UserSettings; no plugin to turn off"
+    $enabled = [ordered]@{}
+    if (-not ($UserSettings -and (Test-Path -LiteralPath $UserSettings))) {
+        Write-Warning "start-fleet: no user settings at $UserSettings; no user plugin to turn off"
+    }
+    foreach ($file in @($UserSettings) + @($ProjectSettings)) {
+        if (-not ($file -and (Test-Path -LiteralPath $file))) { continue }
+        try {
+            # UTF-8: Claude Code writes these without a BOM, which Windows PowerShell 5.1 would read in
+            # the ANSI code page (#1099 review).
+            $json = Get-Content -Raw -Encoding UTF8 -LiteralPath $file | ConvertFrom-Json
+        } catch {
+            Write-Warning "start-fleet: can't read $file ($($_.Exception.Message)); its plugins stay as they are"
+            continue
+        }
+        if ($json -and $json.enabledPlugins) {
+            foreach ($p in $json.enabledPlugins.PSObject.Properties) { $enabled[$p.Name] = ($p.Value -eq $true) }
+        }
     }
     $keep = @($seatPlugins[$Seat])
-    if ($user -and $user.enabledPlugins) {
-        foreach ($p in $user.enabledPlugins.PSObject.Properties) {
-            if ($p.Value -eq $true) { $plugins[$p.Name] = ($keep -contains $p.Name) }
-        }
+    foreach ($name in $enabled.Keys) {
+        if ($enabled[$name]) { $plugins[$name] = ($keep -contains $name) }
     }
     $settings = [ordered]@{ enabledMcpjsonServers = @('synapse'); enabledPlugins = $plugins }
     return ConvertTo-Json -InputObject $settings -Compress -Depth 4
@@ -371,6 +393,9 @@ if ($Restart) { $Restart = $Restart.Trim().ToLowerInvariant() }
 $leftover = @()
 $isUnattended = $false
 function Get-SeatSettingsFile([string] $Seat) { return Join-Path $root ".worktrees\seat-$Seat.settings.json" }
+# The project's MCP servers (synapse) and its plugin settings, for every seat (#1099 review).
+$projectMcp = Join-Path $root '.mcp.json'
+$projectSettings = @((Join-Path $root '.claude\settings.json'), (Join-Path $root '.claude\settings.local.json'))
 if ($Restart -and $Unattended) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
@@ -389,9 +414,9 @@ if ($Restart -and $Unattended) {
     $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
         $file = Get-SeatSettingsFile $Restart
-        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true
+        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true $projectMcp
         foreach ($w in $leftover) { Write-Host "  would close the crashed seat's leftover window (PowerShell pid $w)" }
-        Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath))"
+        Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath) $projectSettings)"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
         Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
         exit 0
@@ -423,7 +448,7 @@ if ($DryRun) {
         $seatModel = Get-SeatModel $seat
         $modelText = if ($seatModel) { $seatModel } else { 'account default' }
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
-        Write-Host "    with --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath))"
+        Write-Host "    with --strict-mcp-config --mcp-config $projectMcp --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings)"
     }
     exit 0
 }
@@ -493,8 +518,10 @@ foreach ($seat in $Seats) {
     # aren't touched.
     $settingsFile = Get-SeatSettingsFile $seat
     New-Item -ItemType Directory -Force (Split-Path $settingsFile -Parent) | Out-Null
-    [IO.File]::WriteAllText($settingsFile, (Get-SeatSettings $seat (Get-UserSettingsPath)), (New-Object Text.UTF8Encoding $false))
-    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended
+    [IO.File]::WriteAllText($settingsFile, (Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings), (New-Object Text.UTF8Encoding $false))
+    # The file's name before #1098 B, written by -Unattended only: no longer read.
+    Remove-Item -LiteralPath (Join-Path $root ".worktrees\unattended-$seat.settings.json") -ErrorAction SilentlyContinue
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $projectMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '10G'"
@@ -518,6 +545,6 @@ if ($isUnattended) {
     Write-Host 'Check within 3 minutes that it checked in (dev_sync_status). With the maintainer present, -Restart -Confirm brings back live delivery.'
 } else {
     Write-Host ''
-    Write-Host 'First launch in each window: accept the folder trust, the "synapse" MCP server and the development-channels warning.'
+    Write-Host 'First launch in each window: accept the folder trust and the development-channels warning (the synapse MCP server is pre-approved).'
     Write-Host 'Close a window to stop that seat.'
 }

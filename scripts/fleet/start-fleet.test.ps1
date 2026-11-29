@@ -43,8 +43,8 @@ Check ((Find-NamedSessions (Join-Path $tmp 'none') 'mailbot.dev1').Count -eq 0) 
 # The arguments.
 $attended = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' ''
 Check ($attended[0] -eq '--dangerously-load-development-channels' -and $attended[1] -eq 'server:synapse' -and $attended[2] -eq '--agent') 'attended: the channels flag first, then an ordinary option'
-Check (($attended -join ' ') -notmatch '--settings|--resume') 'attended: no --settings or --resume'
-$settings = 'C:\Repo Path\.worktrees\unattended-dev1.settings.json'
+Check (($attended -join ' ') -notmatch '--settings|--resume|--mcp-config') 'attended without a settings file (no real start since #1098 B): no --settings, --mcp-config or --resume'
+$settings = 'C:\Repo Path\.worktrees\seat-dev1.settings.json'
 $un = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' 'sonnet' $settings 'aaa' $true
 Check (($un -join ' ') -notmatch 'dangerously|channels') 'unattended: no development-channels flag'
 Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
@@ -81,7 +81,33 @@ $seatPlugins['qa'] = @('b@m')
 $kept = (Get-SeatSettings 'qa' $userSettings) | ConvertFrom-Json
 Check ($kept.enabledPlugins.'b@m' -eq $true -and $kept.enabledPlugins.'a@m' -eq $false) 'a seat that lists a plugin keeps it; the others stay off'
 $seatPlugins.Remove('qa')
-Check ($seatPlugins.Count -eq 0) 'no seat keeps a plugin today'
+# #1099 review: the Rust seats keep rust-analyzer (their LSP); everyone else has it off.
+foreach ($seat in 'dev1', 'dev2', 'dev3', 'review') { Check (@($seatPlugins[$seat]) -contains 'rust-analyzer-lsp@claude-plugins-official') "$seat keeps rust-analyzer" }
+foreach ($seat in 'lead', 'qa', 'spec', 'docs', 'coach') { Check (-not $seatPlugins.ContainsKey($seat)) "$seat keeps no plugin" }
+[IO.File]::WriteAllText($userSettings, '{"enabledPlugins":{"rust-analyzer-lsp@claude-plugins-official":true,"a@m":true}}', $utf8)
+$dev = (Get-SeatSettings 'dev1' $userSettings) | ConvertFrom-Json
+$qa = (Get-SeatSettings 'qa' $userSettings) | ConvertFrom-Json
+Check ($dev.enabledPlugins.'rust-analyzer-lsp@claude-plugins-official' -eq $true -and $dev.enabledPlugins.'a@m' -eq $false) 'dev1: rust-analyzer on, other plugins off'
+Check ($qa.enabledPlugins.'rust-analyzer-lsp@claude-plugins-official' -eq $false) 'qa: rust-analyzer off'
+# #1099 review: plugins enabled at project or local scope are turned off too; a later scope wins.
+$projectFile = Join-Path $tmp 'project-settings.json'
+$localFile = Join-Path $tmp 'local-settings.json'
+[IO.File]::WriteAllText($projectFile, '{"enabledPlugins":{"p@m":true,"a@m":false}}', $utf8)
+[IO.File]::WriteAllText($localFile, '{"enabledPlugins":{"l@m":true,"p@m":false,"a@m":true}}', $utf8)
+$scoped = (Get-SeatSettings 'qa' $userSettings @($projectFile, $localFile, (Join-Path $tmp 'absent.json'))) | ConvertFrom-Json
+Check ($scoped.enabledPlugins.'l@m' -eq $false -and $scoped.enabledPlugins.'a@m' -eq $false) "a plugin enabled locally, or re-enabled there, is off (got $($scoped.enabledPlugins | ConvertTo-Json -Compress))"
+Check (-not ($scoped.enabledPlugins.PSObject.Properties.Name -contains 'p@m')) 'a plugin the local scope turned off needs no entry'
+# A non-ASCII value in a BOM-less UTF-8 file is read as UTF-8 under Windows PowerShell 5.1.
+[IO.File]::WriteAllText($userSettings, '{"enabledPlugins":{"caf' + [char]0x00E9 + '@m":true}}', $utf8)
+$accent = Get-SeatSettings 'qa' $userSettings
+Check ($accent -match ('caf' + [char]0x00E9 + '@m')) "the settings are read as UTF-8 (got $accent)"
+# #1099 review: only the project's MCP servers, user-scope and plugin servers ignored; --settings follows
+# --mcp-config, which takes a list of values.
+$mcp = 'C:\Repo Path\.mcp.json'
+$strict = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $seatFile '' $false $mcp
+Check (($strict -join '|') -eq "--dangerously-load-development-channels|server:synapse|--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--strict-mcp-config|--mcp-config|$mcp|--settings|$seatFile") "attended: --strict-mcp-config --mcp-config <.mcp.json>, then --settings (got $($strict -join '|'))"
+$strictUn = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $seatFile 'aaa' $true $mcp
+Check (($strictUn -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--strict-mcp-config|--mcp-config|$mcp|--settings|$seatFile|--resume|aaa") "unattended: the same, then --resume (got $($strictUn -join '|'))"
 
 # The refusals.
 $now = [datetime]'2026-11-29T16:00:00Z'
