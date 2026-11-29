@@ -15,6 +15,7 @@ import androidx.compose.ui.test.swipeUp
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.folders.FolderDrawer
 import app.mailcrane.ui.messagelist.MessageListContent
@@ -56,6 +57,7 @@ class TapThroughFlingTest {
 
     private fun message(id: Long) =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = id,
             fromName = "Sender $id",
             fromAddr = "sender$id@example.org",
