@@ -98,4 +98,14 @@ class StoreGateTest {
         compose.onNodeWithText("Couldn’t open your mail").assertIsDisplayed()
         compose.onNodeWithText("Try again").assertIsDisplayed()
     }
+
+    @Test
+    fun anUnexpectedFailureIsTheGenericScreenNotACrash() {
+        // #877 review: a panic in the core or a library that didn't load used to end the app at start.
+        val core =
+            object : StoreCheckCore {
+                override suspend fun checkStore(): StoreCheck = throw IllegalStateException("native failure")
+            }
+        assertEquals(StoreCheck.Failed, StoreCheckViewModel(core).state.value)
+    }
 }

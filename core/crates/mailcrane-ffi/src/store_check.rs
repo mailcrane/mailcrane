@@ -38,7 +38,12 @@ pub fn check_store(db_path: String) -> StoreCheck {
 pub(crate) fn check_of(opened: Result<(), StoreError>) -> StoreCheck {
     match opened {
         Ok(()) => StoreCheck::Ok,
-        Err(StoreError::DiskFull) => StoreCheck::DiskFull,
+        // An upgrade out of space, or a full disk met before it: the WAL
+        // header, a temp table, the -wal/-shm files (#877 review).
+        Err(e) if e.is_disk_full() => StoreCheck::DiskFull,
+        // A negative version was never written by any Mailcrane: damaged,
+        // not newer, so no "install the newer version" (#877 review).
+        Err(StoreError::NewerSchema { found, .. }) if found < 0 => StoreCheck::Corrupt,
         Err(StoreError::NewerSchema { found, supported }) => {
             StoreCheck::NewerSchema { found, supported }
         }
@@ -110,5 +115,27 @@ mod tests {
             StoreCheck::Corrupt
         );
         assert_eq!(check_of(Err(StoreError::Waking)), StoreCheck::Failed);
+        // SQLITE_FULL before the upgrade is still out of space.
+        let full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+        assert_eq!(
+            check_of(Err(StoreError::Sqlite(full))),
+            StoreCheck::DiskFull
+        );
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert_eq!(check_of(Err(StoreError::Sqlite(busy))), StoreCheck::Failed);
+        // A damaged header is corrupt, not newer.
+        assert_eq!(
+            check_of(Err(StoreError::NewerSchema {
+                found: -3,
+                supported: 28
+            })),
+            StoreCheck::Corrupt
+        );
     }
 }

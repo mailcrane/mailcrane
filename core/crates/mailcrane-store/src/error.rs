@@ -40,6 +40,19 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// Whether the device ran out of space: [`StoreError::DiskFull`] from an
+    /// upgrade, or SQLite's `SQLITE_FULL` met anywhere else, such as while
+    /// opening a database whose WAL files must be created (#877 review).
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            StoreError::DiskFull => true,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => {
+                e.code == rusqlite::ErrorCode::DiskFull
+            }
+            _ => false,
+        }
+    }
+
     /// The variant's name, e.g. `"Sqlite"`. Safe to log: a fixed string.
     pub fn name(&self) -> &'static str {
         match self {
@@ -133,6 +146,20 @@ pub fn sqlite_code_name(code: i32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_full_disk_is_recognised_wherever_sqlite_met_it() {
+        let failure = |code| {
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        assert!(StoreError::DiskFull.is_disk_full());
+        assert!(failure(rusqlite::ffi::SQLITE_FULL).is_disk_full());
+        assert!(!failure(rusqlite::ffi::SQLITE_BUSY).is_disk_full());
+        assert!(!StoreError::Waking.is_disk_full());
+    }
+
     use super::*;
     use rusqlite::Connection;
 

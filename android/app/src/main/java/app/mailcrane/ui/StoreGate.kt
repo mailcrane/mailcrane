@@ -1,12 +1,24 @@
 package app.mailcrane.ui
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -16,7 +28,9 @@ import app.mailcrane.core.StoreCheck
 import app.mailcrane.core.StoreCheckCore
 import app.mailcrane.ui.components.EmptyState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,8 +61,20 @@ class StoreCheckViewModel
         }
 
         private fun check() {
-            // Off the main thread: an open can wait for an upgrade (#658 review).
-            checking = viewModelScope.launch { _state.value = core.checkStore() }
+            // Off the main thread: an open can wait for an upgrade (#658 review). Anything unexpected (a panic
+            // in the core, the library not loading) is the generic screen with Try again, never a crash at
+            // start (#877 review).
+            checking =
+                viewModelScope.launch {
+                    _state.value =
+                        try {
+                            core.checkStore()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            StoreCheck.Failed
+                        }
+                }
         }
     }
 
@@ -64,8 +90,8 @@ fun StoreGate(
     val check by viewModel.state.collectAsStateWithLifecycle()
     when (val result = check) {
         StoreCheck.Ok -> content()
-        // Opening: a blank frame, as while the accounts load.
-        null -> Surface(color = MaterialTheme.colorScheme.surface) {}
+        // Opening: a blank frame, as while the accounts load; after a second, a big upgrade says so (#877 review).
+        null -> Surface(color = MaterialTheme.colorScheme.surface) { Opening() }
         else -> Surface(color = MaterialTheme.colorScheme.surface) { StoreProblem(result, viewModel::retry) }
     }
 }
@@ -103,3 +129,28 @@ internal fun StoreProblem(
             )
     }
 }
+
+/** What shows while the store opens: nothing at first, then "Updating your data…" if it takes a while. */
+@Composable
+private fun Opening() {
+    var slow by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(SLOW_OPEN_MS)
+        slow = true
+    }
+    if (!slow) return
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator()
+        Text(
+            stringResource(R.string.store_updating),
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier.padding(top = 16.dp),
+        )
+    }
+}
+
+private const val SLOW_OPEN_MS = 1_000L
