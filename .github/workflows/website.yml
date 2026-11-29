@@ -12,6 +12,9 @@ on:
     paths:
       - website/**
       - .github/workflows/website.yml
+  # roadmap-sync.yml on main starts it on the website ref after an issue change,
+  # the daily run or a privacy change (#844), so the site has one build.
+  workflow_dispatch:
 permissions:
   contents: read
   issues: read
@@ -27,12 +30,16 @@ jobs:
       run:
         working-directory: website
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing pushes; the base fetch below is of a public repository.
+          persist-credentials: false
       # The privacy page is built from the policy on main, its only copy (#475), and the feature
       # screenshots from main's screenshot goldens (#710), so both follow the app.
       - name: Check out the privacy policy and the screenshot goldens from main
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: main
           path: website/.policy
           sparse-checkout: |
@@ -80,14 +87,14 @@ jobs:
         run: lychee --offline public/
       - name: Upload preview for reviewers
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: website-preview
           path: website/public
           retention-days: 7
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/website'
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: website/public
 
@@ -105,4 +112,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
