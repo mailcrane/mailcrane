@@ -1,0 +1,15 @@
+From: Bob Example <bob@example.com>
+To: Ann <ann@example.org>
+Subject: Layout: a simple HTML message
+Date: Sun, 29 Nov 2026 09:15:00 +0000
+Message-ID: <layout-simple@example.org>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body><div dir="ltr">Hi Ann,<br><br>A short note, written in a webmail editor, with a link: https://example.org/notes/2026-11-29<br><br>
+<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">
+<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">
+<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">
+Three levels of quoting, as a long thread leaves them.
+</blockquote></blockquote></blockquote>
+Bob</div></body></html>
