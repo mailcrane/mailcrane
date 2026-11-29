@@ -72,6 +72,16 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
+# A display step (the label, the comment) after the status that decides: tried once more after a short
+# pause when gh fails, since those failures have been transient (three in half an hour on 29 Nov, with
+# the rate limit fine). The status itself is never retried here: it's the step that decides.
+function Invoke-Retried([scriptblock] $Step) {
+    $r = & $Step
+    if ($null -ne $r) { return $r }
+    Start-Sleep -Seconds $(if ($env:FLEET_RETRY_SECONDS) { [int]$env:FLEET_RETRY_SECONDS } else { 2 })
+    return (& $Step)
+}
+
 # A PR comment through a file: Windows PowerShell splits a native argument that holds double quotes,
 # so a comment body never goes on the command line (#811).
 function Add-Comment([string] $Body) {
@@ -147,12 +157,13 @@ if ($now -ne $head) {
     Exit-Refused "the head moved to $($now.Substring(0, 7)) while $short was being passed. $short keeps its status (it was tested); the new head has no QA pass, so test it."
 }
 
-if ($null -eq (Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', $label))) {
+if ($null -eq (Invoke-Retried { Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', $label) })) {
     Exit-Error "the status is set on $short, but the $label label couldn't be added"
 }
 $text = "QA $Level at $short" + $(if ("$Note".Trim()) { ": $($Note.Trim())" } else { '' }) +
     $(if ($forced) { " (recorded with -Force before review cleared this head, rule 113)" } else { '' })
-if ($null -eq (Add-Comment "**${seat}:** #$Pr ${short}: $text")) {
+$verdict = "**${seat}:** #$Pr ${short}: $text"
+if ($null -eq (Invoke-Retried { Add-Comment $verdict })) {
     Exit-Error "#$Pr $short has its QA pass (status and label), but the comment couldn't be posted"
 }
 Write-Output "qa-pass: #$Pr $short passed QA ($Level; status on $head, label, comment)."

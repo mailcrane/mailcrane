@@ -72,6 +72,16 @@ function New-BodyFile([string] $Text) {
     return $path
 }
 
+# A display step (the label, the comment) after the status that decides: tried once more after a short
+# pause when gh fails, since those failures have been transient (three in half an hour on 29 Nov, with
+# the rate limit fine). The status itself is never retried here: it's the step that decides.
+function Invoke-Retried([scriptblock] $Step) {
+    $r = & $Step
+    if ($null -ne $r) { return $r }
+    Start-Sleep -Seconds $(if ($env:FLEET_RETRY_SECONDS) { [int]$env:FLEET_RETRY_SECONDS } else { 2 })
+    return (& $Step)
+}
+
 # A PR comment, its body passed through a file. $null when gh failed.
 function Add-PrComment([string] $Text) {
     $file = New-BodyFile $Text
@@ -128,11 +138,12 @@ if ($now -ne $head) {
     Exit-Refused "the head moved to $($now.Substring(0, 7)) while $short was being cleared. $short keeps its status (it was reviewed); the new head isn't cleared, so review it."
 }
 
-if ($null -eq (Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', 'review-cleared'))) {
+if ($null -eq (Invoke-Retried { Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', 'review-cleared') })) {
     Exit-Error "the status is set on $short, but the review-cleared label couldn't be added"
 }
 $text = if ("$Note".Trim()) { $Note.Trim() } else { 'no findings, cleared' }
-if ($null -eq (Add-PrComment "**${seat}:** #$Pr ${short}: $text")) {
+$comment = "**${seat}:** #$Pr ${short}: $text"
+if ($null -eq (Invoke-Retried { Add-PrComment $comment })) {
     Exit-Error "#$Pr $short is cleared (status and label), but the comment couldn't be posted"
 }
 Write-Output "clear: #$Pr $short cleared (status on $head, label, comment)."
