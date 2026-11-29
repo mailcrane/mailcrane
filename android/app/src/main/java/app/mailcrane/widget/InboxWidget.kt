@@ -141,7 +141,9 @@ private fun WidgetBody(
                         Intent(context, MainActivity::class.java)
                             .setAction("app.mailcrane.action.OPEN_MESSAGE.${m.id}")
                             .putExtra(EXTRA_MESSAGE_ID, m.id)
-                            .putExtra(EXTRA_ACCOUNT_ID, m.accountId),
+                            .putExtra(EXTRA_ACCOUNT_ID, m.accountId)
+                            // As the notification's (#926): an existing MainActivity is handed the intent.
+                            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
                     )
                 Column(GlanceModifier.fillMaxWidth().padding(vertical = 3.dp).clickable(open)) {
                     Text(

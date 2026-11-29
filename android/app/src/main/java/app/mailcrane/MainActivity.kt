@@ -80,7 +80,16 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // The intent the Activity holds is this one now (#926).
+        setIntent(intent)
         readOpenRequest(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // A request not shown yet survives the Activity being recreated (#926).
+        val request = openRequest ?: return
+        outState.putLongArray(STATE_OPEN_REQUEST, longArrayOf(request.first, request.second))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -94,8 +103,11 @@ class MainActivity : FragmentActivity() {
         StartLog.activityRecreated = savedInstanceState != null
         if (savedInstanceState == null) {
             readOpenRequest(intent)
-        } else if (intent?.hasExtra(EXTRA_MESSAGE_ID) == true) {
-            NavLog.event("open request not read: activity recreated with saved state")
+        } else {
+            savedInstanceState.getLongArray(STATE_OPEN_REQUEST)?.takeIf { it.size == 2 }?.let {
+                openRequest = it[0] to it[1]
+                NavLog.event("open request restored after recreation: message ${it[1]}")
+            }
         }
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
         // user allowed screenshots.
@@ -239,3 +251,6 @@ class MainActivity : FragmentActivity() {
 }
 
 private const val SNOOZE_CHECK_MS = 60_000L
+
+/** The saved-state key of an open request not shown yet (#926). */
+private const val STATE_OPEN_REQUEST = "app.mailcrane.state.OPEN_REQUEST"
