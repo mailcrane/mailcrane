@@ -11,8 +11,7 @@
 # 30-minute schedule repairs a missed event or a field changed by hand.
 #
 # It checks out main, never a PR's branch, and runs nothing from a PR: PR data is
-# read through the API as data. pull_request_target is used only so label and
-# draft events on PRs reach it.
+# read through the API as data. It runs on a schedule and by hand only (#1031).
 #
 # Token: the roadmap GitHub App's (#599), minted only in this job with Projects
 # write (organisation) and read access to the repository; the action masks it
@@ -21,13 +20,13 @@
 # from the repository variable FLEET_ACCOUNT.
 name: Board sync
 
+# Every 15 minutes and by hand, no longer on each issue and PR event (#1031): events
+# started about 130 runs an hour, 120 of them cancelled in this one concurrency
+# group, competing with CI for runners. Each run reconciles the whole board, so
+# nothing waits more than 15 minutes.
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers]
-    types: [opened, reopened, ready_for_review, converted_to_draft, labeled, unlabeled, edited, closed]
-  issues:
-    types: [opened, labeled, unlabeled, closed, reopened]
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions: {}

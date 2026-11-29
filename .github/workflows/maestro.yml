@@ -3,16 +3,22 @@
 # The flows (android/maestro/*.yaml) start from the debug app's "Load test
 # mail" (synthetic fixtures, never a server or a real account).
 #
-# Not on every pull request, given the cost: on merge-queue groups, nightly,
-# by hand, and on pull requests that change the flows or this workflow. It is
-# not part of ci-ok and not a required check.
+# Not on every pull request, given the cost: on pushes to main that change the
+# app, nightly, by hand, and on pull requests that change the flows or this
+# workflow. It is not part of ci-ok and not a required check, so it no longer
+# runs in the merge queue (#1031): there it took an emulator job for every
+# queued PR, fleet and docs PRs included, and gated nothing.
 #
 # Third-party actions are pinned to a commit SHA; the comment gives the
 # version it was taken from.
 name: Maestro
 
 on:
-  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/maestro.yml"
   schedule:
     # Every night at 02:47 UTC.
     - cron: "47 2 * * *"
