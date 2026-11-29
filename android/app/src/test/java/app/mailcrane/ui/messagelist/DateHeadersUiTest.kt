@@ -137,22 +137,32 @@ class DateHeadersUiTest {
             .fetchSemanticsNode()
             .positionInRoot.y
 
-    /** [label]'s position before the change, a few frames in, and once settled. */
+    /**
+     * [label]'s position before the change, every frame's after it (one at a time, for up to a second), and once
+     * settled: a slide shows positions between the two ends; a snap shows none.
+     */
     private fun movement(
         label: String,
         change: () -> Unit,
-    ): Triple<Float, Float, Float> {
+    ): Triple<Float, List<Float>, Float> {
         val before = headerY(label)
         compose.mainClock.autoAdvance = false
         change()
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeBy(64)
-        val during = headerY(label)
+        val frames =
+            (1..60).map {
+                compose.mainClock.advanceTimeByFrame()
+                headerY(label)
+            }
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        return Triple(before, during, headerY(label))
+        return Triple(before, frames, headerY(label))
     }
+
+    private fun slid(
+        before: Float,
+        frames: List<Float>,
+        after: Float,
+    ) = frames.any { it < before - 0.5f && it > after + 0.5f }
 
     @Test
     fun aHeaderBelowADeletedRowSlidesUpRatherThanJumping() {
@@ -160,10 +170,10 @@ class DateHeadersUiTest {
         // and ends where the list puts it. Before, rows slid and headers snapped.
         val twoToday = listOf(message(5, now.toEpochSecond())) + messages
         val (set, _) = showChanging(MessageListState(messages = twoToday, isLoading = false))
-        val (before, during, after) =
+        val (before, frames, after) =
             movement("Yesterday") { set(MessageListState(messages = messages, isLoading = false)) }
         assertTrue("it moved up", after < before)
-        assertTrue("part-way, not snapped: $before > $during > $after", during < before && during > after)
+        assertTrue("part-way, not snapped: $before, $frames, $after", slid(before, frames, after))
     }
 
     @Test
@@ -175,11 +185,11 @@ class DateHeadersUiTest {
         val three = listOf(thread(20, now.toEpochSecond()), thread(21, now.toEpochSecond()), thread(22, yesterday))
         val (set, _) =
             showChanging(MessageListState(messages = messages, isLoading = false, grouped = true, threads = three))
-        val (before, during, after) =
+        val (before, frames, after) =
             movement("Yesterday") {
                 set(MessageListState(messages = messages, isLoading = false, grouped = true, threads = three.drop(1)))
             }
-        assertTrue("part-way, not snapped: $before > $during > $after", during < before && during > after)
+        assertTrue("part-way, not snapped: $before, $frames, $after", slid(before, frames, after))
     }
 
     @Test
@@ -191,9 +201,10 @@ class DateHeadersUiTest {
         compose.onNode(hasScrollToIndexAction()).performScrollToIndex(20)
         compose.waitForIdle()
         assertTrue("scrolled past Today", list.firstVisibleItemIndex > 5)
-        val (before, during, after) =
+        val (before, frames, after) =
             movement("Yesterday") { set(MessageListState(messages = today.drop(1) + older, isLoading = false)) }
-        assertEquals("still pinned during", before, during, 0.5f)
+        val still = frames.all { kotlin.math.abs(it - before) < 0.5f }
+        assertTrue("still pinned while it settles: $before, $frames", still)
         assertEquals("still pinned after", before, after, 0.5f)
     }
 
