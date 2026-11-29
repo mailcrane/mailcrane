@@ -1876,6 +1876,20 @@ fn internal_date_now() -> String {
     )
 }
 
+/// The tagged refusal for a login under `faults`, or None to accept it.
+fn login_refusal(tag: &str, faults: &[Fault]) -> Option<String> {
+    for f in faults {
+        match f {
+            Fault::RejectLoginWith(code) => {
+                return Some(format!("{tag} NO [{code}] login refused\r\n"))
+            }
+            Fault::RejectLogin => return Some(format!("{tag} NO authentication failed\r\n")),
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod envelope_tests {
     use super::envelope;
@@ -2033,18 +2047,4 @@ mod envelope_tests {
             "{env}"
         );
     }
-}
-
-/// The tagged refusal for a login under `faults`, or None to accept it.
-fn login_refusal(tag: &str, faults: &[Fault]) -> Option<String> {
-    for f in faults {
-        match f {
-            Fault::RejectLoginWith(code) => {
-                return Some(format!("{tag} NO [{code}] login refused\r\n"))
-            }
-            Fault::RejectLogin => return Some(format!("{tag} NO authentication failed\r\n")),
-            _ => {}
-        }
-    }
-    None
 }

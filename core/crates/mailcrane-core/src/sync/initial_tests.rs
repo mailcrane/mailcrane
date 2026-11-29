@@ -979,10 +979,9 @@ async fn only_an_explicit_login_rejection_asks_to_sign_in_again() {
             ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
                 .with_extra_root_cert(imap.root_cert_der().to_vec());
         config.command_timeout = Duration::from_millis(500);
-        let err = Session::connect(&config, USER, &Secret::new(PASSWORD))
-            .await
-            .err()
-            .expect("refused");
+        let Err(err) = Session::connect(&config, USER, &Secret::new(PASSWORD)).await else {
+            panic!("{code:?}: the login was accepted");
+        };
         assert_eq!(SyncError::from(err).kind(), want, "{code:?}");
     }
     assert_eq!(
