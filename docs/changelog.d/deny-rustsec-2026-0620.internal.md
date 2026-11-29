@@ -1,0 +1,1 @@
+cargo deny passes again: RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 through rPGP) is ignored with its reason; the affected AVX-512 backend is only used in nightly builds, and the app is built with stable.
