@@ -11,7 +11,7 @@ Mailcrane says which server failed (incoming or outgoing) and why. Check the pas
 
 ## New mail arrives late
 
-Without always-on sync, Mailcrane checks about every 15 minutes. Turn on **Always-on sync** under Notifications in Settings for mail within a minute. If notifications are still late, Android may be saving battery: Settings explains how to turn off battery optimisation for Mailcrane.
+Without always-on sync, Mailcrane checks about every 15 minutes. Turn on **Settings → Notifications → Always-on sync** for mail within a minute. If notifications are still late, Android may be saving battery: Settings explains how to turn off battery optimisation for Mailcrane.
 
 ## Pictures are missing from a message
 

@@ -48,7 +48,7 @@ Many providers want an **app password** rather than your normal one when two-ste
 
 1. Open a [bug report](https://github.com/mailcrane/mailcrane/issues/new?template=bug_report.yml) on GitHub (you'll need a free GitHub account).
 2. Say what happened, what you expected, and the steps that lead to it.
-3. Add your phone's model and Android version, your email provider (its name only, such as "Gmail" or "Fastmail"), and the Mailcrane version from **Settings → About**.
+3. Add your phone's model and Android version, your email provider (its name only, such as "Gmail" or "Fastmail"), and the Mailcrane version from **Settings → About Mailcrane**.
 4. A screenshot helps, as long as it shows no real mail.
 
 **Never paste a password, a real email address or the content of a real message** into a bug report, a screenshot or a log: issues on GitHub are public. If the bug only shows with one particular message, describe it (for example "an HTML newsletter with a big table") instead of attaching it.
