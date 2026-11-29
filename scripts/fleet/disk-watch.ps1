@@ -59,7 +59,14 @@ Write-Output ('DISK LOW: {0:0.0} GB free (under {1} GB); a sweep would reclaim {
 if ($FreeGB -lt $SweepGB) {
     $state = $null
     if (Test-Path -LiteralPath $StateFile) { try { $state = Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json } catch { $state = $null } }
-    $running = $state -and $state.pid -and (Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue)
+    # The PID counts only while it's still the process this script started: Windows reuses PIDs.
+    $running = $false
+    if ($state -and $state.pid) {
+        $p = Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue
+        if ($p -and $state.startTicks) {
+            try { $running = [math]::Abs($p.StartTime.ToUniversalTime().Ticks - [long]$state.startTicks) -lt [TimeSpan]::TicksPerSecond * 5 } catch { $running = $false }
+        }
+    }
     if ($running) {
         Write-Output "DISK LOW: the sweep started at $($state.started) is still waiting or running (PID $($state.pid))."
     } else {
@@ -68,7 +75,8 @@ if ($FreeGB -lt $SweepGB) {
         $proc = Start-Process -FilePath $ps -ArgumentList $argList -WindowStyle Hidden -PassThru
         $dir = Split-Path $StateFile -Parent
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-        [pscustomobject]@{ pid = $proc.Id; started = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') } |
+        $startTicks = try { $proc.StartTime.ToUniversalTime().Ticks } catch { 0 }
+        [pscustomobject]@{ pid = $proc.Id; startTicks = $startTicks; started = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') } |
             ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding utf8
         Write-Output ('DISK LOW: under {0} GB, so disk-sweep -Apply was started through heavy.ps1 (PID {1}); it waits for the heavy-job slot.' -f $SweepGB, $proc.Id)
     }

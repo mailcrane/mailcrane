@@ -60,10 +60,18 @@ try {
     Start-Sleep -Milliseconds 800
     Check ((Get-Starts) -eq 1) "25 GB again: still one start ($(Get-Starts))"
 
+    # A reused PID: the state names a live process that isn't the sweep (this test's own), so a sweep starts.
+    $reused = Join-Path $dir 'reused.json'
+    Set-Content -LiteralPath $reused -Encoding utf8 -Value ('{"pid":' + $PID + ',"startTicks":1,"started":"2026-11-29T00:00:00Z"}')
+    $before = Get-Starts
+    $r = Invoke-Watch 25 $reused
+    Check ($r.Out -match 'was started') "a reused PID doesn't count as a pending sweep: $($r.Out)"
+    Wait-Starts ($before + 1)
+
     $r = Invoke-Watch 5 (Join-Path $dir 's5.json')
     Check ($r.Code -eq 1 -and $r.Out -match 'DISK LOW: 5\.0' -and $r.Out -match 'was started' -and $r.Out -match 'DISK CRITICAL: 5\.0 GB free.*dev_notify_human urgent') "5 GB: the row, the sweep and DISK CRITICAL (exit $($r.Code)): $($r.Out)"
-    Wait-Starts 2
-    Check ((Get-Starts) -eq 2) "5 GB: its own sweep started ($(Get-Starts))"
+    Wait-Starts 3
+    Check ((Get-Starts) -eq 3) "5 GB: its own sweep started ($(Get-Starts))"
 
     # pr-sweep prints the row; -NoDisk skips it.
     $fixture = Join-Path $dir 'prs.json'
