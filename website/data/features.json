@@ -251,8 +251,11 @@
         },
         {
           "title": "Colour flags",
-          "text": "Mark messages with five colours: Important, Work, Personal, To do and Later, one message or many at once. They use the same tags as Thunderbird, so the colours match on your computer, on IMAP and JMAP accounts. Separate from the star.",
-          "soon": true
+          "text": "Mark messages with five colours: Important, Work, Personal, To do and Later, one message or many at once, with Undo. They use the same tags as Thunderbird, so the colours match on your computer where your mail server allows it. Separate from the star.",
+          "shots": [
+            "colour-flags-sheet",
+            "colour-flags-dots"
+          ]
         },
         {
           "title": "Rules on your server",
