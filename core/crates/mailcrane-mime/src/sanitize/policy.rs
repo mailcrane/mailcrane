@@ -223,11 +223,12 @@ pub(super) const CSS_PROPERTIES: &[&str] = &[
 
 /// Layout properties kept only with one of their listed keyword values
 /// (#958, the lead's decision): enough for real email layouts (columns that
-/// float, cells that wrap or scroll), and nothing that positions content over
-/// other content or hides it. `position` stays out, and so do `display:none`
-/// and `overflow:hidden`/`clip`: a hidden wrapper would hide a remote image
-/// from the tracker check (#967 review). An image's own `display:none` is
-/// still seen, through the tracker path.
+/// float, cells that wrap), and nothing that positions content over other
+/// content or hides it. `position` stays out, and so do `display:none` and
+/// every `overflow` but `visible`: a hidden wrapper would hide a remote image
+/// from the tracker check (#967 review), and a scrolling one clips just the
+/// same once anything (its own size, a fixed table) holds it small (#1003).
+/// An image's own `display:none` is still seen, through the tracker path.
 pub(super) const KEYWORD_CSS_PROPERTIES: &[(&str, &[&str])] = &[
     (
         "display",
@@ -244,9 +245,9 @@ pub(super) const KEYWORD_CSS_PROPERTIES: &[(&str, &[&str])] = &[
     ("float", &["left", "right", "none"]),
     ("clear", &["left", "right", "both", "none"]),
     ("box-sizing", &["content-box", "border-box"]),
-    ("overflow", &["visible", "auto", "scroll"]),
-    ("overflow-x", &["visible", "auto", "scroll"]),
-    ("overflow-y", &["visible", "auto", "scroll"]),
+    ("overflow", &["visible"]),
+    ("overflow-x", &["visible"]),
+    ("overflow-y", &["visible"]),
     (
         "word-break",
         &["normal", "break-all", "keep-all", "break-word"],
