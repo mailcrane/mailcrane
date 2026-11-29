@@ -1,0 +1,41 @@
+# Throwaway (rule 97): release APK size before and after R8 (#769). Not for main.
+name: tmp 769 r8 size
+on:
+  push:
+    branches: [tmp-769-r8-size]
+permissions:
+  contents: read
+env:
+  NDK_VERSION: "30.0.16248370"
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main, 769-r8-release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: tmp-769-r8
+      - name: Build the release APK
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: ./gradlew --no-daemon :app:assembleRelease
+      - name: Sizes
+        run: |
+          set -eu
+          apk=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "RESULT ${{ matrix.ref }}: APK $(stat -c %s "$apk") B ($apk)"
+          unzip -lv "$apk" | awk -v ref="${{ matrix.ref }}" '
+            /classes[0-9]*\.dex$/ {dexc+=$3; dexu+=$1}
+            /lib\/arm64-v8a\/.*\.so$/ {arm+=$3}
+            /lib\/x86_64\/.*\.so$/ {x86+=$3}
+            /resources\.arsc$|^.* res\// {res+=$3}
+            END {printf "RESULT %s: dex %d B in the APK (%d B unpacked), arm64 native %d B, x86_64 native %d B, res %d B\n", ref, dexc, dexu, arm, x86, res}'
