@@ -34,6 +34,9 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder or message does not exist (any more).
     NotFound,
+    /// The server refused to hand over this one message's content (a JMAP
+    /// `403` on its blob, RFC 8620 §6.2). The account is fine (#814).
+    DownloadRefused,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For
     /// [`CoreEvent::ActionFailed`]: the folder was refreshed from the server
     /// (renumbered, or a JMAP server couldn't say what changed), so a change

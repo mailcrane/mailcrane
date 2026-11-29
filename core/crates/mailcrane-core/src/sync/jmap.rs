@@ -217,7 +217,8 @@ impl<'a> JmapSyncer<'a> {
             .await
             {
                 Ok(raw) => raw,
-                Err(JmapError::Http(404)) => continue,
+                // Gone, or refused for this message only (#814): try the rest.
+                Err(JmapError::Http(404) | JmapError::BlobForbidden) => continue,
                 Err(e) => return Err(e.into()),
             };
             if raw.len() > limit {

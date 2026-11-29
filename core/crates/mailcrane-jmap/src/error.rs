@@ -18,9 +18,14 @@ pub enum JmapError {
     /// The server refused the credentials (HTTP 401 or 403).
     #[error("authentication failed")]
     Unauthorized,
-    /// HTTP 403: the server knows the account but won't let it in (#766).
+    /// HTTP 403 on the session or an API request: the server knows the
+    /// account but won't let it in (#766).
     #[error("the server refused this account")]
     Forbidden,
+    /// HTTP 403 on one blob download or upload (RFC 8620 §6): the server
+    /// refused that file, not the account (#814).
+    #[error("the server refused this file")]
+    BlobForbidden,
     /// Any other unexpected HTTP status.
     #[error("HTTP status {0}")]
     Http(u16),

@@ -47,6 +47,9 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder or message does not exist (any more).
     NotFound,
+    /// The server refused to hand over this one message's content; the
+    /// account is fine (#814). Shown on that message.
+    DownloadRefused,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For an
     /// action that failed: its folder was refreshed from the server, so the
     /// change was dropped.
@@ -74,6 +77,7 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::Timeout => Self::Timeout,
             events::SyncErrorKind::Storage => Self::Storage,
             events::SyncErrorKind::NotFound => Self::NotFound,
+            events::SyncErrorKind::DownloadRefused => Self::DownloadRefused,
             events::SyncErrorKind::FolderReset => Self::FolderReset,
             events::SyncErrorKind::FolderResetUnfinished => Self::FolderResetUnfinished,
             events::SyncErrorKind::Busy => Self::Busy,

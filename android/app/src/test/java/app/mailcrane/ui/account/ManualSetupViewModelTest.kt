@@ -1,5 +1,6 @@
 package app.mailcrane.ui.account
 
+import app.mailcrane.R
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.Field
@@ -80,6 +81,8 @@ class ManualSetupViewModelTest {
                 AddAccountException.AuthFailed(
                     MailServer.SMTP,
                 ) to SetupError(SetupFailure.AUTH_FAILED, MailServer.SMTP),
+                AddAccountException.AppPasswordRequired(MailServer.SMTP) to
+                    SetupError(SetupFailure.APP_PASSWORD_REQUIRED, MailServer.SMTP),
                 AddAccountException.Timeout(MailServer.IMAP) to SetupError(SetupFailure.TIMEOUT, MailServer.IMAP),
                 AddAccountException.SaveFailed() to SetupError(SetupFailure.SAVE_FAILED),
                 AddAccountException.AlreadyAdded() to SetupError(SetupFailure.ALREADY_ADDED),
@@ -93,6 +96,15 @@ class ManualSetupViewModelTest {
             assertFalse(vm.state.value.checking)
             assertEquals("pw", vm.state.value.password)
         }
+    }
+
+    @Test
+    fun anAppPasswordRequestNamesAppPasswordsNotAWrongPassword() {
+        // #814: SMTP 534 at setup shows the app-password hint, not "didn't accept the username or password".
+        assertEquals(
+            R.string.setup_error_app_password,
+            SetupError(SetupFailure.APP_PASSWORD_REQUIRED, MailServer.SMTP).message(),
+        )
     }
 
     @Test

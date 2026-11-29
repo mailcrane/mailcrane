@@ -255,6 +255,66 @@ async fn bodies_are_downloaded_once() {
 }
 
 #[tokio::test]
+async fn a_refused_message_download_is_that_message_not_the_account() {
+    // #814: a 403 on one blob is DownloadRefused for that message, never AccountRefused,
+    // and the account keeps syncing.
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    s.server.refuse_download("blob-m1");
+    s.server.refuse_download("blob-m2");
+    let message = s.store.list_messages(inbox, 1, 0).expect("list")[0].id;
+    let err = j.fetch_body(message).await.expect_err("refused");
+    assert_eq!(
+        err.kind(),
+        mailcrane_core::events::SyncErrorKind::DownloadRefused
+    );
+    j.sync_folder(inbox).await.expect("the account still syncs");
+}
+
+#[tokio::test]
+async fn a_refused_upload_fails_that_send_not_the_account() {
+    // #814: an upload 403 is a permanent refusal of this message, not "sign in" or "account refused".
+    use mailcrane_core::compose::{send, ComposeDraft, SendError, SendOptions};
+    use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
+    use mailcrane_testkit::MemorySecretStore;
+    let s = setup().await;
+    s.server.refuse_uploads();
+    let secrets = MemorySecretStore::new();
+    secrets
+        .put(
+            &SecretKey::account_password(s.account.0),
+            &Secret::from_string("pw".into()),
+        )
+        .expect("password");
+    let draft = ComposeDraft {
+        account_id: s.account,
+        to: vec!["bob@example.net".into()],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Hi".into(),
+        body_text: "Hi\n".into(),
+        in_reply_to: None,
+        references: vec![],
+        attachments: Vec::new(),
+        forward_attachments_of: None,
+        rich: None,
+    };
+    let options = SendOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![s.server.root_cert_der().to_vec()],
+    };
+    let result = send(&s.store, &secrets, &draft, &options).await;
+    assert_eq!(result.err(), Some(SendError::Refused { temporary: false }));
+    assert!(s.server.submissions().is_empty(), "nothing was submitted");
+}
+
+#[tokio::test]
 async fn queued_actions_reach_the_server() {
     use mailcrane_core::actions::{apply_action, Action};
     let s = setup().await;

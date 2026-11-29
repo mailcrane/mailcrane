@@ -134,7 +134,8 @@ pub async fn upload(
     match r.status {
         200..=299 => {}
         401 => return Err(JmapError::Unauthorized),
-        403 => return Err(JmapError::Forbidden),
+        // This upload, not the account (RFC 8620 §6.1, #814).
+        403 => return Err(JmapError::BlobForbidden),
         413 => return Err(JmapError::TooLarge),
         other => return Err(JmapError::Http(other)),
     }
