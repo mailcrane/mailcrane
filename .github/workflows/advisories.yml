@@ -2,12 +2,15 @@
 # new advisory is seen once, on main, before it turns `cargo deny` red on every pull request. On
 # 29 Nov RUSTSEC-2026-0620 did that from about 16:40, and the first report came at 17:03.
 #
-# On an advisory it opens one issue labelled fleet, area:ci and incident, naming the advisory IDs, or
-# updates the open one when the IDs change (one comment per change, never one per hour). When main is
-# clear again it says so once on the open issue; the lead closes it (docs/fleet.md, "Advisories").
-# A run that fails without an advisory ID (the database couldn't be fetched) only warns.
+# On an error-level advisory diagnostic (a vulnerability, or a yanked crate, which deny.toml denies) it
+# opens one issue labelled fleet, area:ci and incident, naming what fails, or comments on the open one
+# when that changes or comes back after a "clear" note (never once an hour). When main is clear again it
+# says so once on the open issue; the lead closes it (docs/fleet.md, "Advisories"). A run that fails with
+# no error diagnostic (the database couldn't be fetched) only warns. The run is red only when it opens
+# or updates the issue.
 #
-# It reads nothing from issues or pull requests to decide (rule 96): only cargo-deny's output on main.
+# What it trusts (rule 96): cargo-deny's JSON output on main; from GitHub, only its own issue and its
+# own comments, chosen by author (github-actions), never by what a comment says.
 name: Advisories
 
 on:
@@ -35,11 +38,7 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          # Same version as rust-toolchain.toml.
-          toolchain: "1.100.0"
-
+      # No toolchain step: rustup reads rust-toolchain.toml itself, so there's no second pin to update.
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-deny
@@ -48,13 +47,35 @@ jobs:
         working-directory: core
         run: |
           set +e
-          cargo deny check advisories > "$RUNNER_TEMP/deny.txt" 2>&1
+          cargo deny --format json check advisories 2> "$RUNNER_TEMP/deny.json" > /dev/null
           code=$?
           set -e
-          cat "$RUNNER_TEMP/deny.txt"
           echo "$code" > "$RUNNER_TEMP/code.txt"
-          { grep -o -E 'RUSTSEC-[0-9]{4}-[0-9]{4}' "$RUNNER_TEMP/deny.txt" || true; } | sort -u | paste -sd ' ' > "$RUNNER_TEMP/ids.txt"
-          echo "exit $code; advisories: $(cat "$RUNNER_TEMP/ids.txt")"
+          # Error-level diagnostics only (warnings, such as an ignore that no longer matches, don't
+          # count): an advisory's ID, or "yanked: <crate> <version>".
+          python3 - "$RUNNER_TEMP/deny.json" > "$RUNNER_TEMP/ids.txt" <<'PY'
+          import json, sys
+          found = set()
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              try:
+                  d = json.loads(line)
+              except ValueError:
+                  continue
+              f = d.get("fields") or {}
+              if d.get("type") != "diagnostic" or f.get("severity") != "error":
+                  continue
+              advisory = (f.get("advisory") or {}).get("id")
+              if advisory:
+                  found.add(advisory)
+              else:
+                  krate = ((f.get("graphs") or [{}])[0].get("Krate") or {})
+                  found.add(f"{f.get('code', 'error')}: {krate.get('name', '?')} {krate.get('version', '')}".strip())
+          print(", ".join(sorted(found)))
+          PY
+          echo "exit $code; failing: $(cat "$RUNNER_TEMP/ids.txt")"
 
       - name: Open, update or clear the incident issue
         env:
@@ -66,16 +87,21 @@ jobs:
           set -euo pipefail
           code="$(cat "$RUNNER_TEMP/code.txt")"
           ids="$(cat "$RUNNER_TEMP/ids.txt")"
-          short="${SHA:0:7}"
-          # The open incident issue this workflow made, if any (its title starts "Advisory on main").
-          open="$(gh issue list --repo "$REPO" --state open --label incident --search 'in:title "Advisory on main"' \
+          # The commit actually checked (main as checked out), not the run's trigger.
+          short="$(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD)"
+          # The open incident issue this workflow made: by its author and label (rule 96), titled
+          # "Advisory on main".
+          open="$(gh issue list --repo "$REPO" --state open --label incident --author app/github-actions \
             --json number,title --jq '[.[] | select(.title | startswith("Advisory on main"))][0] | if . then "\(.number)\t\(.title)" else "" end')"
           number="${open%%$'\t'*}"
           title_now="${open#*$'\t'}"
+          # This workflow's own newest comment on it (by author, never by what anyone else wrote).
+          last=""
+          if [ -n "$open" ]; then
+            last="$(gh issue view "$number" --repo "$REPO" --json comments --jq '[.comments[] | select(.author.login == "github-actions")][-1].body // ""')"
+          fi
           if [ "$code" = 0 ]; then
             if [ -n "$open" ]; then
-              # Said once: skip when the newest comment is already the clear note.
-              last="$(gh issue view "$number" --repo "$REPO" --json comments --jq '.comments[-1].body // ""')"
               case "$last" in
                 *"<!-- advisories:clear -->"*) echo "main is clear; #$number already says so" ;;
                 *) gh issue comment "$number" --repo "$REPO" --body "**Advisories:** \`cargo deny check advisories\` passes on main at \`$short\` again ([run]($RUN_URL)). The lead can close this once every open PR's CI has re-run (docs/fleet.md, \"Advisories\").
@@ -87,19 +113,21 @@ jobs:
             exit 0
           fi
           if [ -z "$ids" ]; then
-            echo "::warning title=Advisories::cargo deny failed without an advisory ID (the database may not have been fetched); see the log"
+            echo "::warning title=Advisories::cargo deny failed with no error diagnostic (the database may not have been fetched); see the log"
             exit 0
           fi
           title="Advisory on main: $ids"
-          body="**Advisories (#1016):** \`cargo deny check advisories\` fails on main at \`$short\` ([run]($RUN_URL)) with: **$ids**.
+          body="**Advisories (#1016):** \`cargo deny check advisories\` fails on main at \`$short\` ([run]($RUN_URL)): **$ids**.
 
           Every pull request's lint job fails the same way until this is handled. What the lead does (docs/fleet.md, \"Advisories\", rule 127): read each advisory and decide whether Mailcrane is affected, then dispatch a patched-version bump, or a \`deny.toml\` ignore with its reason, as one PR that jumps the queue."
           if [ -z "$open" ]; then
             gh issue create --repo "$REPO" --title "$title" --label fleet --label area:ci --label incident --body "$body"
-          elif [ "$title_now" != "$title" ]; then
-            gh issue edit "$number" --repo "$REPO" --title "$title"
+          elif [ "$title_now" != "$title" ] || [[ "$last" == *"<!-- advisories:clear -->"* ]]; then
+            # What fails changed, or it came back after the "clear" note: one comment.
+            [ "$title_now" = "$title" ] || gh issue edit "$number" --repo "$REPO" --title "$title"
             gh issue comment "$number" --repo "$REPO" --body "$body"
           else
-            echo "#$number already names $ids"
+            echo "::warning title=Advisories::#$number already names $ids"
+            exit 0
           fi
           exit 1
