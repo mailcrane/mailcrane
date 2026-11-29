@@ -3,9 +3,10 @@
 Marks a specced issue agent-ready (#1076), so a seat can take it.
 
 .DESCRIPTION
-Spec runs this as the last step of a spec, after posting the spec comment (which starts with
-`**mailbot.spec: spec` or holds the marker `<!-- mailcrane:spec -->`). pr-sweep's SPECCED-UNLABELLED row
-names this command for any issue whose spec is over 2 hours old without the label.
+Whoever passes a spec for dispatch (the lead today, see .claude/agents/mailcrane-lead.md) runs this to add
+the label. pr-sweep's SPECCED-UNLABELLED row names this command for an issue whose spec comment (opening
+with `**mailbot.spec: spec`, or holding the marker `<!-- mailcrane:spec -->`) is over 2 hours old without
+the label.
 
 .PARAMETER Issue
 The issue number.

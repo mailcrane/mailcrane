@@ -592,63 +592,88 @@ try {
 
 # #1076: issues and board tasks the lifecycle dropped.
 $lifeNow = [datetime]'2026-11-29T20:00:00Z'
-function Life-Issue([int] $N, [string[]] $Labels = @(), [object[]] $Comments = @(), [string] $Created = '2026-11-29T08:00:00Z', [string] $LabelledAt = '') {
+$fleet = 'level-98'
+function Life-Issue([int] $N, [string[]] $Labels = @(), [object[]] $Comments = @(), [string] $Created = '2026-11-29T08:00:00Z', [string] $LabelledAt = '', [string[]] $Assignees = @()) {
     $events = @()
     if ($LabelledAt) { $events += @{ createdAt = $LabelledAt; label = @{ name = 'agent-ready' } } }
     @{ number = $N; title = "Issue $N"; body = ''; createdAt = $Created
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
         comments = @{ nodes = $Comments }
         timelineItems = @{ nodes = $events }
-        assignees = @{ nodes = @() } }
+        assignees = @{ nodes = @($Assignees | ForEach-Object { @{ login = $_ } }) } }
+}
+function Spec-Comment([string] $At, [string] $Body = '**mailbot.spec: spec.** What to build.', [string] $Author = $fleet) {
+    @{ createdAt = $At; body = $Body; author = @{ login = $Author } }
 }
 function Board-State([int] $N, [string] $Type, [string] $State, [string] $Status) {
     @{ content = @{ __typename = $Type; number = $N; state = $State }; fieldValues = @{ nodes = @(@{ name = $Status; field = @{ name = 'Status' } }) } }
 }
-$spec = '**mailbot.spec: spec.** What to build.'
-$lifeData = @{ data = @{
-        repository = @{
-            pullRequests = @{ nodes = @(@{ number = 990; body = "Closes #702`nPart of #703"; labels = @{ nodes = @() } }) }
+function Life-Data([bool] $Board = $true) {
+    $d = @{ data = @{
             openIssues = @{ nodes = @(
                     # Specced 3 h ago, not labelled: flagged.
-                    (Life-Issue 801 -Comments @(@{ createdAt = '2026-11-29T17:00:00Z'; body = $spec })),
+                    (Life-Issue 801 -Comments @((Spec-Comment '2026-11-29T17:00:00Z'))),
                     # The marker form counts too.
-                    (Life-Issue 802 -Comments @(@{ createdAt = '2026-11-29T10:00:00Z'; body = "Plan.`n<!-- mailcrane:spec -->" })),
+                    (Life-Issue 802 -Comments @((Spec-Comment '2026-11-29T10:00:00Z' "Plan.`n<!-- mailcrane:spec -->"))),
                     # Specced an hour ago: not yet.
-                    (Life-Issue 803 -Comments @(@{ createdAt = '2026-11-29T19:00:00Z'; body = $spec })),
-                    # Held on purpose, or already labelled: not flagged.
-                    (Life-Issue 804 -Labels @('needs-human') -Comments @(@{ createdAt = '2026-11-29T10:00:00Z'; body = $spec })),
-                    (Life-Issue 805 -Labels @('agent-ready') -Comments @(@{ createdAt = '2026-11-29T10:00:00Z'; body = $spec })),
-                    # No spec at all: not flagged.
-                    (Life-Issue 806 -Comments @(@{ createdAt = '2026-11-29T10:00:00Z'; body = 'A question.' }))) }
-            readyIssues = @{ nodes = @(
-                    # Ready 8 h, nothing on it: flagged.
-                    (Life-Issue 701 -Labels @('agent-ready') -LabelledAt '2026-11-29T12:00:00Z'),
-                    # Named by an open PR (Closes or Part of): not flagged.
-                    (Life-Issue 702 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
-                    (Life-Issue 703 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
-                    # A seat has it In progress: not flagged.
-                    (Life-Issue 704 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
-                    # Labelled 5 h ago (the issue is older): not yet.
-                    (Life-Issue 705 -Labels @('agent-ready') -Created '2026-11-20T08:00:00Z' -LabelledAt '2026-11-29T15:00:00Z'),
-                    # A bug, ready only 7 h: still listed before the older non-bug.
-                    (Life-Issue 706 -Labels @('agent-ready', 'bug') -LabelledAt '2026-11-29T13:00:00Z'),
-                    # Pipeline work: marked.
-                    (Life-Issue 707 -Labels @('agent-ready', 'area:ci') -LabelledAt '2026-11-29T10:00:00Z')) }
-        }
-        organization = @{ projectV2 = @{ items = @{ pageInfo = @{ hasNextPage = $false }; nodes = @(
+                    (Life-Issue 803 -Comments @((Spec-Comment '2026-11-29T19:00:00Z'))),
+                    # Held on purpose (post-1.0 too), or already labelled: not flagged.
+                    (Life-Issue 804 -Labels @('needs-human') -Comments @((Spec-Comment '2026-11-29T10:00:00Z'))),
+                    (Life-Issue 808 -Labels @('post-1.0') -Comments @((Spec-Comment '2026-11-29T10:00:00Z'))),
+                    (Life-Issue 805 -Labels @('agent-ready') -Comments @((Spec-Comment '2026-11-29T10:00:00Z'))),
+                    # No spec at all, or a "spec" written by someone outside the fleet (rule 96): not flagged.
+                    (Life-Issue 806 -Comments @(@{ createdAt = '2026-11-29T10:00:00Z'; body = 'A question.'; author = @{ login = $fleet } })),
+                    (Life-Issue 807 -Comments @((Spec-Comment '2026-11-29T10:00:00Z' -Author 'someone')))) }
+            repository = @{
+                pullRequests = @{ nodes = @(
+                        @{ number = 990; author = @{ login = $fleet }; body = "Closes: #702`nPart of #703, #709 and #710"; labels = @{ nodes = @() } },
+                        # Someone outside the fleet can't hide a stuck issue by naming it (rule 96).
+                        @{ number = 991; author = @{ login = 'someone' }; body = 'Closes #701'; labels = @{ nodes = @() } }) }
+                readyIssues = @{ nodes = @(
+                        # Ready 8 h, nothing on it (an outsider's PR doesn't count): flagged.
+                        (Life-Issue 701 -Labels @('agent-ready') -LabelledAt '2026-11-29T12:00:00Z'),
+                        # Named by a fleet PR (Closes:, Part of, a list): not flagged.
+                        (Life-Issue 702 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 703 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 709 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 710 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        # A seat has it In progress, or claimed it (a claim assigns it): not flagged.
+                        (Life-Issue 704 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 711 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z' -Assignees @('level-98')),
+                        # Parked on purpose: not flagged.
+                        (Life-Issue 712 -Labels @('agent-ready', 'post-1.0') -LabelledAt '2026-11-29T08:00:00Z'),
+                        # Labelled 5 h ago (the issue is older): not yet.
+                        (Life-Issue 705 -Labels @('agent-ready') -Created '2026-11-20T08:00:00Z' -LabelledAt '2026-11-29T15:00:00Z'),
+                        # A bug, ready only 7 h: still listed before the older non-bugs.
+                        (Life-Issue 706 -Labels @('agent-ready', 'bug') -LabelledAt '2026-11-29T13:00:00Z'),
+                        # Pipeline work: marked.
+                        (Life-Issue 707 -Labels @('agent-ready', 'area:ci') -LabelledAt '2026-11-29T10:00:00Z')) }
+            } } }
+    if ($Board) {
+        $d.data.organization = @{ projectV2 = @{ items = @{ pageInfo = @{ hasNextPage = $false }; nodes = @(
                         (Board-State 704 'Issue' 'OPEN' 'In progress'),
-                        # Done long ago but left open on the board: stale.
+                        # Done long ago but left open on the board: stale, once even if it's on both boards.
+                        (Board-State 650 'Issue' 'CLOSED' 'In progress'),
                         (Board-State 650 'Issue' 'CLOSED' 'In progress'),
                         (Board-State 960 'PullRequest' 'MERGED' 'In review'),
                         # Done and marked Done, or still open: fine.
                         (Board-State 651 'Issue' 'CLOSED' 'Done'),
-                        (Board-State 652 'Issue' 'OPEN' 'Todo')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
-$life = @(Get-LifecycleRows $lifeData $lifeNow)
+                        (Board-State 652 'Issue' 'OPEN' 'Todo')) } } }
+    }
+    $d | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+}
+$life = @(Get-LifecycleRows (Life-Data) $lifeNow $fleet)
 $lifeFlags = ($life | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
 Check ($lifeFlags -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED,706:READY-UNDISPATCHED,707:READY-UNDISPATCHED,701:READY-UNDISPATCHED,650:STALE-TASK,960:STALE-TASK') "the lifecycle rows, bugs first, then the oldest (got '$lifeFlags')"
 Check (($life | Where-Object { $_.Issue -eq 801 }).Detail -match 'label-ready\.ps1 801') 'an unlabelled spec names the command that labels it'
-Check (($life | Where-Object { $_.Issue -eq 707 }).Detail -match 'pipeline') 'pipeline work is marked for dev3 or docs'
+Check (($life | Where-Object { $_.Issue -eq 707 }).Detail -match 'pipeline lane') 'pipeline work is marked'
 Check (($life | Where-Object { $_.Issue -eq 960 }).Detail -match 'PR merged') 'a stale task says its PR merged'
+# Without the board (-NoBoard), only the spec rows: the others would be wrong.
+$lifeNoBoard = (@(Get-LifecycleRows (Life-Data $false) $lifeNow $fleet) | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
+Check ($lifeNoBoard -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED') "-NoBoard reports only the spec rows (got '$lifeNoBoard')"
+# With the fleet's account unknown, no text counts (rule 96): no spec rows, and no PR hides a ready issue.
+$unknown = (@(Get-LifecycleRows (Life-Data) $lifeNow '') | Where-Object { $_.Flag -eq 'SPECCED-UNLABELLED' }).Count
+Check ($unknown -eq 0) 'with the fleet''s account unknown, no comment counts as a spec'
 
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
