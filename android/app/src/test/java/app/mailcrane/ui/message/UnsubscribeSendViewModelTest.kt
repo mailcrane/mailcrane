@@ -14,9 +14,17 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ComposeResult
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Before
 import org.junit.Test
 
 private class FakeSendCore : ComposeCore {
@@ -55,10 +63,14 @@ private class FakeSendCore : ComposeCore {
         draft: ComposeDraft,
         delaySeconds: Int,
     ): Long {
+        hold?.await()
         if (refuse) throw SendFailure.AccountNotFound()
         queued += draft to delaySeconds
         return 55
     }
+
+    /** The next enqueue waits for this. */
+    var hold: CompletableDeferred<Unit>? = null
 
     override suspend fun listAccounts() = emptyList<AccountSummary>()
 
@@ -113,7 +125,28 @@ private class FakeSendCore : ComposeCore {
 }
 
 /** #1057: Send in the unsubscribe confirm goes through the outbox, as compose sends. */
+@OptIn(ExperimentalCoroutinesApi::class)
 class UnsubscribeSendViewModelTest {
+    @Before
+    fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
+
+    @After
+    fun tearDown() = Dispatchers.resetMain()
+
+    @Test
+    fun aSecondSendWhileTheFirstIsOnItsWayIsIgnored() {
+        // #1089 self-review: one email to the list, however often Send is tapped.
+        val slow = CompletableDeferred<Unit>()
+        val core = FakeSendCore().apply { hold = slow }
+        val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 0L })
+        val results = mutableListOf<ComposeResult?>()
+        vm.send(4, prefill) { results += it }
+        vm.send(4, prefill) { results += it }
+        slow.complete(Unit)
+        assertEquals(1, core.queued.size)
+        assertEquals(1, results.size)
+    }
+
     private val prefill = ComposePrefill(to = "unsub@lists.example.org", subject = "", body = "remove me")
 
     @Test

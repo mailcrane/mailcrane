@@ -175,7 +175,13 @@ fun MailHome(
                         prefill = null
                         composing = true
                     },
-                    onUnsubscribeSent = showResult,
+                    onUnsubscribeSent = { result ->
+                        if (result != null) {
+                            showResult(result)
+                        } else {
+                            notice = resources.getString(R.string.unsubscribe_send_failed)
+                        }
+                    },
                     onComposeTo = {
                         prefill = it
                         reply = null

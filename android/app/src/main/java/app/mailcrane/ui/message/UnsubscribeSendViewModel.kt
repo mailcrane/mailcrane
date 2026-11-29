@@ -27,13 +27,26 @@ class UnsubscribeSendViewModel
         private val settings: AppSettings,
         private val clock: UndoClock,
     ) : ViewModel() {
-        /** Sends [prefill] from [accountId]; [onDone] gets the result, or null when nothing was sent. */
+        private var sending = false
+
+        /**
+         * Sends [prefill] from [accountId]; [onDone] gets the result, or null when nothing was sent. One at a time:
+         * a second Send while one is on its way is ignored, so the list gets one email (#1089 self-review).
+         */
         fun send(
             accountId: Long,
             prefill: ComposePrefill,
             onDone: (ComposeResult?) -> Unit,
         ) {
-            viewModelScope.launch { onDone(sendNow(accountId, prefill)) }
+            if (sending) return
+            sending = true
+            viewModelScope.launch {
+                try {
+                    onDone(sendNow(accountId, prefill))
+                } finally {
+                    sending = false
+                }
+            }
         }
 
         /** [send]'s work: the result, or null when the core refused it. */
@@ -48,6 +61,7 @@ class UnsubscribeSendViewModel
                     to = listOf(prefill.to),
                     cc = emptyList(),
                     bcc = emptyList(),
+                    // Read by the list's server, not shown to a person: the word RFC 2369 lists use.
                     subject = prefill.subject.ifBlank { "unsubscribe" },
                     bodyText = prefill.body,
                 )

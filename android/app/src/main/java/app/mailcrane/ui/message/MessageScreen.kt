@@ -125,8 +125,11 @@ fun MessageScreen(
     onLeft: () -> Unit = onBack,
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
-    /** The unsubscribe email went to the outbox or out (#1057): the result is shown as compose's is. */
-    onUnsubscribeSent: (ComposeResult) -> Unit = {},
+    /**
+     * The unsubscribe email went to the outbox or out (#1057), shown as compose's result is; null: nothing was
+     * sent, which is said too.
+     */
+    onUnsubscribeSent: (ComposeResult?) -> Unit = {},
     /** The account's address, named in the unsubscribe confirm (#1057). */
     accountLabel: String? = null,
     onCreateRule: ((String) -> Unit)? = null,
@@ -139,25 +142,22 @@ fun MessageScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
+    val resources = LocalResources.current
     // The unsubscribe email waiting for the user's Send or Edit first (#1057).
     var confirmUnsubscribe by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
-    val scope = rememberCoroutineScope()
     val sent by rememberUpdatedState(onUnsubscribeSent)
     val composeTo by rememberUpdatedState(onComposeTo)
     confirmUnsubscribe?.let { prefill ->
         UnsubscribeConfirm(
             to = prefill.to,
-            from = accountLabel,
+            from = accountLabel.orEmpty(),
             onSend = {
                 confirmUnsubscribe = null
-                unsubscriber.send(accountId, prefill) { result ->
-                    if (result != null) {
-                        sent(result)
-                    } else {
-                        scope.launch { snackbar.showSnackbar(resources.getString(R.string.unsubscribe_send_failed)) }
-                    }
-                }
+                viewModel.emailUnsubscribeSent()
+                // The result goes up to MailHome, which outlives this screen: a send that ends after the user
+                // left the message is still said (#1089 self-review).
+                unsubscriber.send(accountId, prefill) { result -> sent(result) }
             },
             onEdit = {
                 confirmUnsubscribe = null
@@ -166,7 +166,6 @@ fun MessageScreen(
             onDismiss = { confirmUnsubscribe = null },
         )
     }
-    val resources = LocalResources.current
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
@@ -203,8 +202,17 @@ fun MessageScreen(
                             },
                         ),
                     )
-                // Asked first: Send, or Edit first in compose as before (#1057).
-                is MessageEffect.ComposeUnsubscribe -> confirmUnsubscribe = effect.prefill
+                // Asked first: Send, or Edit first in compose as before (#1057). Sent straight away only from an
+                // account this mailbox knows the message is in; otherwise compose, where the From can be chosen (in
+                // All inboxes it may be another account's message, #1089 self-review).
+                is MessageEffect.ComposeUnsubscribe -> {
+                    val folder = (state as? MessageState.Ready)?.message?.folderId
+                    if (accountLabel != null && folders.any { it.id == folder }) {
+                        confirmUnsubscribe = effect.prefill
+                    } else {
+                        onComposeTo(effect.prefill)
+                    }
+                }
                 is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
                 is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
                 is MessageEffect.Unsubscribed ->
@@ -853,7 +861,7 @@ private fun Modifier.messageShortcuts(
 @Composable
 internal fun UnsubscribeConfirm(
     to: String,
-    from: String?,
+    from: String,
     onSend: () -> Unit,
     onEdit: () -> Unit,
     onDismiss: () -> Unit,
@@ -863,7 +871,7 @@ internal fun UnsubscribeConfirm(
         title = { Text(stringResource(R.string.unsubscribe_confirm_title)) },
         text = {
             Text(
-                stringResource(R.string.unsubscribe_confirm_text, to, from ?: "—"),
+                stringResource(R.string.unsubscribe_confirm_text, to, from),
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             )
         },

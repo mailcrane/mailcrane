@@ -90,7 +90,7 @@ fun MailboxScreen(
     onOpenDraft: (DraftRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     /** An unsubscribe email sent from a message (#1057): shown as compose's result is. */
-    onUnsubscribeSent: (ComposeResult) -> Unit = {},
+    onUnsubscribeSent: (ComposeResult?) -> Unit = {},
     viewModel: FolderDrawerViewModel =
         hiltViewModel<FolderDrawerViewModel, FolderDrawerViewModel.Factory>(
             key = "folders-$accountId",

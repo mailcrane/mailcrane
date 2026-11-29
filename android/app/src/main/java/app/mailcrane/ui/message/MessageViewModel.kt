@@ -500,6 +500,11 @@ class MessageViewModel
             }
         }
 
+        /** The unsubscribe email was sent from the confirm (#1057): the action goes, so it isn't sent twice. */
+        fun emailUnsubscribeSent() {
+            (_state.value as? MessageState.Ready)?.let { _state.value = it.copy(unsubscribe = null) }
+        }
+
         /** Snoozes the message until [wakeAt] (Unix seconds) and closes it: it leaves this folder. */
         fun snooze(wakeAt: Long) =
             snoozeAction {
