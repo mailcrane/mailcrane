@@ -97,8 +97,73 @@ impl FolderSyncer<'_> {
     /// whose `UIDVALIDITY` changed, gets a first sync instead. On failure
     /// everything already stored is kept, and a `SyncError` event is sent.
     pub async fn sync_changes(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
-        let result = self.sync_changes_inner(folder).await;
+        let mut result = self.sync_changes_inner(folder).await;
+        if let Ok(report) = &mut result {
+            // While the folder is still selected: flags owed since the cursor
+            // moved past a long-held change (#708). Best effort: what isn't
+            // read now stays owed for the next sync.
+            match self.pay_owed_flags(folder).await {
+                Ok(n) => report.changed = report.changed.saturating_add(n),
+                Err(e) => tracing::debug!(folder = folder.0, error = %e, "owed flags not read yet"),
+            }
+        }
         self.report(result)
+    }
+
+    /// Re-reads the flags of `folder`'s owed messages that nothing is queued
+    /// on any more, stores the server's, and forgets the debt (#708).
+    async fn pay_owed_flags(&mut self, folder: FolderId) -> Result<usize, SyncError> {
+        let ready = self.store.flags_owed_ready(folder)?;
+        if ready.is_empty() {
+            return Ok(0);
+        }
+        let uids: Vec<u32> = ready.iter().map(|(_, uid)| *uid).collect();
+        let fetched = self.fetch_flags_windowed(&uids).await?;
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let rows: Vec<RemoteFlags> = to_rows(&fetched, u32::MAX)
+            .into_iter()
+            .filter(|row| wanted.contains(&row.uid))
+            .collect();
+        let applied = self.apply(folder, &[], &rows)?;
+        // A row that a new action holds again stays owed.
+        let paid: Vec<_> = ready
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !applied.held_ids.contains(id))
+            .collect();
+        self.store.flags_paid(&paid)?;
+        Ok(applied.changed)
+    }
+
+    /// Whether to move the cursor past held-back changes anyway: after
+    /// [`HOLD_SYNCS`] syncs in a row holding something back, or once the first
+    /// of them is [`HOLD_SECS`] old (#708). Then the held messages are owed a
+    /// re-read (`flags_owed`) and the count starts again. Without anything
+    /// held, the count is cleared.
+    fn give_up_holding(
+        &self,
+        folder: FolderId,
+        applied: &RemoteApplied,
+    ) -> Result<bool, SyncError> {
+        let scope = format!("folder:{}", folder.0);
+        if applied.held_back == 0 {
+            self.store.clear_held_syncs(&scope)?;
+            return Ok(false);
+        }
+        let now = unix_now();
+        let (count, since) = self.store.note_held_sync(&scope, now)?;
+        if count <= HOLD_SYNCS && now.saturating_sub(since) < HOLD_SECS {
+            return Ok(false);
+        }
+        self.store.owe_flags(&applied.held_ids)?;
+        self.store.clear_held_syncs(&scope)?;
+        tracing::info!(
+            folder = folder.0,
+            held = applied.held_back,
+            syncs = count,
+            "held-back flag changes owed; the sync moves on"
+        );
+        Ok(true)
     }
 
     pub(super) async fn sync_changes_inner(
@@ -222,8 +287,11 @@ impl FolderSyncer<'_> {
         let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, &answer.info).await?;
         // Re-ask for the same changes next time if any response was lost, or
-        // a change was held back for a queued action (#632).
-        let keep = if answer.changed.skipped.is_empty() && applied.held_back == 0 {
+        // a change was held back for a queued action (#632), unless it has
+        // been held too long and is owed a re-read instead (#708).
+        let gave_up = self.give_up_holding(folder, &applied)?;
+        let held = applied.held_back > 0 && !gave_up;
+        let keep = if answer.changed.skipped.is_empty() && !held {
             highest
         } else {
             modseq
@@ -271,7 +339,9 @@ impl FolderSyncer<'_> {
         let changed = applied.changed;
         let new = self.fetch_new(folder, cached.high, info).await?;
         // As qresync: a lost response or a held-back change is asked for again.
-        let keep = if fetched.skipped.is_empty() && applied.held_back == 0 {
+        let gave_up = self.give_up_holding(folder, &applied)?;
+        let held = applied.held_back > 0 && !gave_up;
+        let keep = if fetched.skipped.is_empty() && !held {
             highest
         } else {
             modseq
@@ -324,9 +394,11 @@ impl FolderSyncer<'_> {
         // server's HIGHESTMODSEQ went back, and `CHANGEDSINCE` from a modseq
         // the server hasn't reached would skip every change until it does
         // (#659 review). Then store none, and compare again next time.
+        let gave_up = self.give_up_holding(folder, &applied)?;
+        let held = applied.held_back > 0 && !gave_up;
         let highest = if !fetched.skipped.is_empty() {
             None
-        } else if applied.held_back > 0 {
+        } else if held {
             cached
                 .modseq
                 .filter(|m| info.highestmodseq.is_some_and(|server| *m <= server))
@@ -437,3 +509,16 @@ impl FolderSyncer<'_> {
 #[cfg(test)]
 #[path = "incremental_tests.rs"]
 mod tests;
+
+/// Syncs in a row that may keep a folder's cursor behind a held-back change
+/// before it moves on and owes the message a re-read (#708).
+pub(super) const HOLD_SYNCS: u32 = 10;
+
+/// How long a held-back change may keep the cursor behind, in seconds (#708).
+pub(super) const HOLD_SECS: i64 = 86_400;
+
+pub(super) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
