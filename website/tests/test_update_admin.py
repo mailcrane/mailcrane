@@ -360,11 +360,13 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=None):
+def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=(), labels=(), qa=None, body=""):
     statuses = []
     if cleared:
         statuses.append({"context": "mailbot-review/cleared", "state": "SUCCESS", "createdAt": cleared,
                          "creator": {"login": cleared_by}})
+    if qa:
+        statuses.append({"context": "mailbot-qa/passed", "state": "SUCCESS", "createdAt": qa, "creator": {"login": FLEET}})
     statuses.append({"context": "qa-gate", "state": "SUCCESS", "createdAt": merged, "creator": {"login": "github-actions"}})
     checks = [{"name": "lint", "conclusion": "SUCCESS", "completedAt": merged}]
     if green:
@@ -372,7 +374,9 @@ def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=N
     return {
         "number": number,
         "mergedAt": merged,
-        "timelineItems": {"nodes": [{"createdAt": queued}] if queued else []},
+        "body": body,
+        "labels": {"nodes": [{"name": name} for name in labels]},
+        "timelineItems": {"nodes": [{"createdAt": t} for t in queued]},
         "commits": {"nodes": [{"commit": {"status": {"contexts": statuses},
                                           "statusCheckRollup": {"contexts": {"nodes": checks}}}}]},
     }
@@ -383,22 +387,35 @@ class LeadWaitTest(unittest.TestCase):
         {"search": {"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": [
             # Cleared 10:00, green 10:05, queued 10:07, merged 10:30: waited 2 min; 30 min to merge.
             pr_node(1, "2026-11-29T10:30:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:05:00Z",
-                    queued="2026-11-29T10:07:00Z"),
+                    queued=["2026-11-29T10:07:00Z"]),
             # Cleared by someone else: not counted at all (rule 96).
             pr_node(2, "2026-11-29T10:30:00Z", "2026-11-29T10:00:00Z", cleared_by="outsider",
-                    green="2026-11-29T10:05:00Z", queued="2026-11-29T10:06:00Z"),
+                    green="2026-11-29T10:05:00Z", queued=["2026-11-29T10:06:00Z"]),
+            # Android: ready only at QA's pass (10:40), queued 10:41 -> 1 min, not 40.
+            pr_node(7, "2026-11-29T11:10:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:01:00Z",
+                    queued=["2026-11-29T10:41:00Z"], labels=["area:android", "needs-qa"], qa="2026-11-29T10:40:00Z"),
+            # Android merged with no QA status: not a lead wait.
+            pr_node(8, "2026-11-29T11:10:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:01:00Z",
+                    queued=["2026-11-29T10:30:00Z"], labels=["area:android"]),
         ]}},
         {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
             # A website PR: no queue, so only cleared to merged (10 min).
             pr_node(3, "2026-11-29T09:10:00Z", "2026-11-29T09:00:00Z"),
-            # Queued (by hand) before it was green: no lead wait; 60 min to merge.
+            # Queued (by hand) before it was green, then again 10:50: the first entry after ready
+            # (10:20) counts -> 30 min.
             pr_node(4, "2026-11-29T11:00:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:20:00Z",
-                    queued="2026-11-29T10:10:00Z"),
+                    queued=["2026-11-29T10:10:00Z", "2026-11-29T10:50:00Z", "2026-11-29T10:55:00Z"]),
             # Green after clearing: the wait starts at green (11:10), queued 11:20 -> 10 min.
             pr_node(5, "2026-11-29T11:40:00Z", "2026-11-29T11:00:00Z", green="2026-11-29T11:10:00Z",
-                    queued="2026-11-29T11:20:00Z"),
+                    queued=["2026-11-29T11:20:00Z"]),
             # Not cleared (Renovate, a hand merge): not counted.
-            pr_node(6, "2026-11-29T11:00:00Z", green="2026-11-29T10:00:00Z", queued="2026-11-29T10:01:00Z"),
+            pr_node(6, "2026-11-29T11:00:00Z", green="2026-11-29T10:00:00Z", queued=["2026-11-29T10:01:00Z"]),
+            # Depends on #5, merged at 11:40, after this one was ready (11:00): waiting on #5, left out.
+            pr_node(9, "2026-11-29T11:50:00Z", "2026-11-29T10:55:00Z", green="2026-11-29T11:00:00Z",
+                    queued=["2026-11-29T11:41:00Z"], body="Fixes a thing.\n\nDepends on #5"),
+            # Depends on #3, merged at 09:10, before this one was ready: counted (2 min).
+            pr_node(10, "2026-11-29T11:30:00Z", "2026-11-29T11:00:00Z", green="2026-11-29T11:01:00Z",
+                    queued=["2026-11-29T11:03:00Z"], body="- Depends on: #3"),
         ]}},
     ]
 
@@ -411,20 +428,36 @@ class LeadWaitTest(unittest.TestCase):
 
         return query, calls
 
-    def test_lead_wait_and_cleared_to_merged(self) -> None:
+    def test_the_shared_definition(self) -> None:
         query, calls = self.fake()
         exit_ = admin.lead_wait(query, FLEET, NOW)
         self.assertEqual([c["after"] for c in calls], [None, "c1"])  # follows the pages
-        self.assertIn("merged:>=2026-11-28T12:00:00Z", calls[0]["q"])  # the last 24 hours
-        self.assertEqual(exit_["lead_wait_count"], 2)  # PRs 1 and 5
-        self.assertEqual(exit_["lead_wait_p90"], 10.0)
-        self.assertEqual(exit_["cleared_to_merged_count"], 4)  # PRs 1, 3, 4, 5
-        self.assertEqual(exit_["cleared_to_merged_p90"], 60.0)
+        # The last 24 h would start at 28 Nov 12:00; the window never starts before #700 (21:29).
+        self.assertIn("merged:>=2026-11-28T21:29:00Z", calls[0]["q"])
+        self.assertEqual(exit_["since"], "2026-11-28T21:29:00Z")
+        # Counted: #1 (2), #7 (1, from QA's pass), #4 (30, first entry after ready), #5 (10), #10 (2).
+        self.assertEqual(exit_["lead_wait_count"], 5)
+        self.assertEqual(exit_["lead_wait_median"], 2.0)
+        self.assertEqual(exit_["lead_wait_p90"], 30.0)
+        self.assertEqual(exit_["lead_wait_worst"], [{"number": 4, "minutes": 30.0}, {"number": 5, "minutes": 10.0},
+                                                    {"number": 1, "minutes": 2.0}])
+        # Cleared to merged: #1 30, #7 70, #8 70, #3 10, #4 60, #5 40, #9 55, #10 30.
+        self.assertEqual(exit_["cleared_to_merged_count"], 8)
+        self.assertEqual(exit_["cleared_to_merged_p90"], 70.0)
+
+    def test_the_window_is_24_hours_once_past_the_floor(self) -> None:
+        query, calls = self.fake()
+        admin.lead_wait(query, FLEET, datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc))
+        self.assertIn("merged:>=2026-11-30T12:00:00Z", calls[0]["q"])
+
+    def test_depends_on_lines(self) -> None:
+        text = "x\nDepends on #852\n- depends on: #12\n* Depends on #13\nnot Depends on #9 inline"
+        self.assertEqual(admin.DEPENDS_ON.findall(text), ["852", "12", "13"])
 
     def test_exit_in_the_data_fits_the_schema(self) -> None:
         query, _ = self.fake()
         data = admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA, None, None, query)
-        self.assertEqual(data["exit"]["lead_wait_count"], 2)
+        self.assertEqual(data["exit"]["lead_wait_count"], 5)
         self.assertEqual(admin.check(data, admin.load_schema()), [])
         # Without a query function (or a fleet account) the section is null, not an error.
         self.assertIsNone(admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA)["exit"])

@@ -118,12 +118,34 @@
         "hours": {
           "type": "int"
         },
+        "since": {
+          "$ref": "time"
+        },
+        "lead_wait_median": {
+          "type": "number",
+          "nullable": true
+        },
         "lead_wait_p90": {
           "type": "number",
           "nullable": true
         },
         "lead_wait_count": {
           "type": "int"
+        },
+        "lead_wait_worst": {
+          "type": "list",
+          "max": 3,
+          "items": {
+            "type": "object",
+            "fields": {
+              "number": {
+                "type": "int"
+              },
+              "minutes": {
+                "type": "number"
+              }
+            }
+          }
         },
         "cleared_to_merged_p90": {
           "type": "number",

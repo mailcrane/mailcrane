@@ -77,7 +77,14 @@ Get = Callable[[str], object]
 Query = Callable[[str, dict], object]
 
 REVIEW_STATUS = "mailbot-review/cleared"
+QA_STATUS = "mailbot-qa/passed"
 EXIT_HOURS = 24
+# The lead-wait window never starts before #700's merge (auto-queue): earlier waits measure a
+# process that no longer exists (the coach's definition, 29 Nov 09:01).
+EXIT_FLOOR = datetime(2026, 11, 28, 21, 29, tzinfo=timezone.utc)
+# A PR's own "Depends on #N" lines: it can't be queued before N merges.
+DEPENDS_ON = re.compile(r"(?im)^\s*(?:[-*]\s*)?depends on:?\s*#(\d+)")
+LEAD_WAIT_WORST = 3
 LEAD_WAIT_QUERY = """
 query($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 50, after: $after) {
@@ -86,7 +93,9 @@ query($q: String!, $after: String) {
       ... on PullRequest {
         number
         mergedAt
-        timelineItems(last: 5, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT]) {
+        body
+        labels(first: 30) { nodes { name } }
+        timelineItems(first: 20, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT]) {
           nodes { ... on AddedToMergeQueueEvent { createdAt } }
         }
         commits(last: 1) {
@@ -349,83 +358,121 @@ def reports(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
     return rows
 
 
-def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
-    """The exit-criteria timings for PRs merged in the last EXIT_HOURS (the lead's decision on #689).
+def fleet_status_times(contexts: list, name: str, fleet: str) -> list[datetime]:
+    """When the fleet account set status `name` to success on a commit (rule 96: only its own count)."""
+    times = [
+        parse_time(c.get("createdAt"))
+        for c in contexts
+        if isinstance(c, dict)
+        and c.get("context") == name
+        and c.get("state") == "SUCCESS"
+        and (c.get("creator") or {}).get("login") == fleet
+    ]
+    return [t for t in times if t]
 
-    - lead wait: from the head being cleared (the fleet account's REVIEW_STATUS, rule 96) and green
-      (ci-ok passed) to the PR entering the merge queue; p90 target < 5 min;
-    - cleared to merged: from that status to the merge; p90 target <= 30 min (it includes the queue's CI).
-    A PR the fleet didn't clear (Renovate, a hand merge) isn't counted. Website PRs have no queue, so
-    they count only for cleared to merged.
+
+def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
+    """The exit-criteria timings for merged PRs: one definition shared with the coach's reports (#689).
+
+    - ready: the latest of, on the merged head, the fleet's REVIEW_STATUS, ci-ok passing and, for a PR
+      CI labelled needs-qa or area:android, the fleet's QA_STATUS. An Android PR waiting on QA isn't
+      waiting on the lead.
+    - lead wait: from ready to the first merge-queue entry after it; p90 target < 5 min. A PR whose own
+      "Depends on #N" names a PR merged after its ready time is left out: it was waiting on N.
+    - cleared to merged: from REVIEW_STATUS to the merge; p90 target <= 30 min (it includes the queue).
+    The window is the last EXIT_HOURS, never before EXIT_FLOOR. A PR the fleet didn't clear isn't
+    counted; website PRs have no queue, so they count only for cleared to merged.
     """
-    since = iso(now - timedelta(hours=EXIT_HOURS))
-    waits: list[float] = []
-    to_merge: list[float] = []
+    since = max(now - timedelta(hours=EXIT_HOURS), EXIT_FLOOR)
+    prs: list[dict] = []
+    merged_at_of: dict[int, datetime] = {}
     # Counts only, for the build log: which step found nothing, if the result is empty.
-    seen = {"prs": 0, "with_status": 0, "cleared_any": 0, "cleared_fleet": 0, "green": 0, "queued": 0}
+    seen = {"prs": 0, "cleared_fleet": 0, "green": 0, "android": 0, "qa_passed": 0, "queued": 0, "depends": 0}
     after = None
     for _ in range(10):
-        data = query(LEAD_WAIT_QUERY, {"q": f"repo:{REPOSITORY} is:pr is:merged merged:>={since}", "after": after})
+        data = query(LEAD_WAIT_QUERY, {"q": f"repo:{REPOSITORY} is:pr is:merged merged:>={iso(since)}", "after": after})
         search = data.get("search") if isinstance(data, dict) else None
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise RuntimeError("lead wait: unexpected search answer")
         for pr in search["nodes"]:
-            if not isinstance(pr, dict):
+            if not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
                 continue
             merged_at = parse_time(pr.get("mergedAt"))
-            commits = ((pr.get("commits") or {}).get("nodes") or [{}])
+            if merged_at is None:
+                continue
+            seen["prs"] += 1
+            merged_at_of[pr["number"]] = merged_at
+            commits = (pr.get("commits") or {}).get("nodes") or [{}]
             commit = (commits[-1] or {}).get("commit") or {}
             contexts = ((commit.get("status") or {}).get("contexts")) or []
-            seen["prs"] += 1
-            seen["with_status"] += bool(contexts)
-            seen["cleared_any"] += any(
-                isinstance(c, dict) and c.get("context") == REVIEW_STATUS and c.get("state") == "SUCCESS" for c in contexts
-            )
-            cleared = [
-                parse_time(c.get("createdAt"))
-                for c in contexts
-                if isinstance(c, dict)
-                and c.get("context") == REVIEW_STATUS
-                and c.get("state") == "SUCCESS"
-                and ((c.get("creator") or {}).get("login") == fleet)
-            ]
-            cleared = [t for t in cleared if t]
-            seen["cleared_fleet"] += bool(cleared)
-            if not cleared or merged_at is None:
-                continue
-            cleared_at = max(cleared)
-            if merged_at >= cleared_at:
-                to_merge.append((merged_at - cleared_at).total_seconds() / 60)
             checks = (((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes")) or []
-            green = [
-                parse_time(c.get("completedAt"))
-                for c in checks
-                if isinstance(c, dict) and c.get("name") == "ci-ok" and c.get("conclusion") == "SUCCESS"
-            ]
-            green = [t for t in green if t]
-            queued = [
-                parse_time(e.get("createdAt"))
-                for e in ((pr.get("timelineItems") or {}).get("nodes") or [])
-                if isinstance(e, dict)
-            ]
-            queued = [t for t in queued if t]
-            seen["green"] += bool(green)
-            seen["queued"] += bool(queued)
-            if not green or not queued:
-                continue
-            ready = max(cleared_at, max(green))
-            last_queued = max(queued)
-            if last_queued >= ready:
-                waits.append((last_queued - ready).total_seconds() / 60)
+            labels = {n.get("name") for n in ((pr.get("labels") or {}).get("nodes") or []) if isinstance(n, dict)}
+            body = pr.get("body") if isinstance(pr.get("body"), str) else ""
+            prs.append({
+                "number": pr["number"],
+                "merged_at": merged_at,
+                "cleared": fleet_status_times(contexts, REVIEW_STATUS, fleet),
+                "qa": fleet_status_times(contexts, QA_STATUS, fleet),
+                "android": bool(labels & {"needs-qa", "area:android"}),
+                "green": [
+                    t for t in (
+                        parse_time(c.get("completedAt"))
+                        for c in checks
+                        if isinstance(c, dict) and c.get("name") == "ci-ok" and c.get("conclusion") == "SUCCESS"
+                    ) if t
+                ],
+                "queued": sorted(
+                    t for t in (
+                        parse_time(e.get("createdAt"))
+                        for e in ((pr.get("timelineItems") or {}).get("nodes") or [])
+                        if isinstance(e, dict)
+                    ) if t
+                ),
+                "depends": {int(n) for n in DEPENDS_ON.findall(body)} - {pr["number"]},
+            })
         page = search.get("pageInfo") or {}
         if not page.get("hasNextPage"):
             break
         after = page.get("endCursor")
+
+    waits: list[tuple[float, int]] = []
+    to_merge: list[float] = []
+    for pr in prs:
+        if not pr["cleared"]:
+            continue
+        seen["cleared_fleet"] += 1
+        cleared_at = max(pr["cleared"])
+        if pr["merged_at"] >= cleared_at:
+            to_merge.append((pr["merged_at"] - cleared_at).total_seconds() / 60)
+        if not pr["green"]:
+            continue
+        seen["green"] += 1
+        ready = max(cleared_at, max(pr["green"]))
+        if pr["android"]:
+            seen["android"] += 1
+            if not pr["qa"]:
+                continue  # merged without QA's status: not something the lead waited on
+            seen["qa_passed"] += 1
+            ready = max(ready, max(pr["qa"]))
+        queued = [t for t in pr["queued"] if t >= ready]
+        if not queued:
+            continue
+        seen["queued"] += 1
+        if any(merged_at_of.get(n, ready) > ready for n in pr["depends"]):
+            seen["depends"] += 1
+            continue
+        waits.append(((queued[0] - ready).total_seconds() / 60, pr["number"]))
+
     print("admin-data: exit inputs " + ", ".join(f"{k} {v}" for k, v in seen.items()), file=sys.stderr)
+    minutes = [w for w, _ in waits]
+    worst = sorted(waits, key=lambda item: (-item[0], item[1]))[:LEAD_WAIT_WORST]
     return {
         "hours": EXIT_HOURS,
-        "lead_wait_p90": percentile(waits, 0.9),
-        "lead_wait_count": len(waits),
+        "since": iso(since),
+        "lead_wait_median": round(median(minutes), 1) if minutes else None,
+        "lead_wait_p90": percentile(minutes, 0.9),
+        "lead_wait_count": len(minutes),
+        "lead_wait_worst": [{"number": n, "minutes": round(w, 1)} for w, n in worst],
         "cleared_to_merged_p90": percentile(to_merge, 0.9),
         "cleared_to_merged_count": len(to_merge),
     }
