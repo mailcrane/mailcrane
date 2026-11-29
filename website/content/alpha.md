@@ -46,6 +46,7 @@ You can change the password Mailcrane uses at any time: **Settings → your acco
 
 - Signing in with a Microsoft account (Outlook.com, Hotmail, Microsoft 365) isn't built yet.
 - Mailcrane isn't on F-Droid or Google Play yet: the alpha is the test build only.
+- Right after you open Settings, a row can show its default value for a moment before your setting appears. It's only the display: a tap always changes your saved setting ([#921](https://github.com/mailcrane/mailcrane/issues/921)).
 - The rest of the current list is on GitHub: [open issues labelled alpha-known](https://github.com/mailcrane/mailcrane/issues?q=is%3Aissue+is%3Aopen+label%3Aalpha-known).
 
 ## Report a bug
