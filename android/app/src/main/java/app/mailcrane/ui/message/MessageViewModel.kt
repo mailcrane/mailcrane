@@ -482,9 +482,11 @@ class MessageViewModel
             if (after == before) return
             _state.value = ready.copy(message = ready.message.copy(colourFlags = after))
             act(MessageAction.ColourFlag(flag, on), close = null) {
-                // Refused: show them as they were.
+                // Refused: this colour only goes back; another change made meanwhile stays.
                 (_state.value as? MessageState.Ready)?.let {
-                    _state.value = it.copy(message = it.message.copy(colourFlags = before))
+                    val now = it.message.colourFlags
+                    val reverted = if (on) now - flag else (now + flag).distinct().sortedBy { f -> f.ordinal }
+                    _state.value = it.copy(message = it.message.copy(colourFlags = reverted))
                 }
             }
         }

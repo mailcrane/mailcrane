@@ -88,12 +88,15 @@ data class MessageListState(
             messages.filter { it.id in selectedMessages }.all { it.isFlagged } &&
                 threads.filter { it.threadId in selectedThreads }.all { it.isFlagged }
 
-    /** The colour flags every selected row has, ticked in the selection's sheet (#262). */
+    /**
+     * The colour flags every selected row has, ticked in the selection's sheet (#262). A conversation's
+     * colours are the union of its messages', so it never counts as having one for all of them: with one
+     * selected, nothing is ticked, and a pick sets the colour on every message.
+     */
     val selectedColourFlags: Set<ColourFlag>
         get() {
-            val rows =
-                messages.filter { it.id in selectedMessages }.map { it.colourFlags.toSet() } +
-                    threads.filter { it.threadId in selectedThreads }.map { it.colourFlags.toSet() }
+            if (threads.any { it.threadId in selectedThreads }) return emptySet()
+            val rows = messages.filter { it.id in selectedMessages }.map { it.colourFlags.toSet() }
             return rows.reduceOrNull { all, row -> all intersect row }.orEmpty()
         }
 
@@ -723,27 +726,47 @@ class MessageListViewModel
                 refresh()
             }
             // "Colours are kept on this phone" (#262): as it happens, and any a background replay couldn't
-            // show. Marked shown only once it is sent to the screen.
+            // show. Listening first, then the first check, so an event between them isn't missed.
             viewModelScope.launch {
-                showColourNotices()
-                core.events.filter { it is CoreEvent.ColourFlagsLocalOnly }.collect { showColourNotices() }
+                core.events.filter { it is CoreEvent.ColourFlagsLocalOnly }.collect { checkColourNotices() }
             }
+            viewModelScope.launch { checkColourNotices() }
         }
 
-        private suspend fun showColourNotices() {
+        private val _colourNotice = MutableStateFlow(false)
+
+        /**
+         * Whether to say colours are kept on this phone (#262). State, not a one-off notice: only the list on
+         * screen shows it, and it is marked shown ([colourNoticeShown]) once its snackbar has appeared.
+         */
+        val colourNotice: StateFlow<Boolean> = _colourNotice.asStateFlow()
+
+        private suspend fun checkColourNotices() {
             val pending =
                 try {
                     core.pendingColourNotices()
                 } catch (_: Exception) {
                     return
                 }
-            if (pending.isEmpty()) return
-            _notices.send(R.string.colour_flags_local_only)
-            for (account in pending) {
-                try {
-                    core.colourNoticeShown(account)
-                } catch (_: Exception) {
-                    // Shown again next time: better twice than never.
+            if (pending.isNotEmpty()) _colourNotice.value = true
+        }
+
+        /** The screen showed the notice: each account's is marked shown, and it isn't shown again. */
+        fun colourNoticeShown() {
+            _colourNotice.value = false
+            viewModelScope.launch {
+                val pending =
+                    try {
+                        core.pendingColourNotices()
+                    } catch (_: Exception) {
+                        return@launch
+                    }
+                for (account in pending) {
+                    try {
+                        core.colourNoticeShown(account)
+                    } catch (_: Exception) {
+                        // Shown again next time: better twice than never.
+                    }
                 }
             }
         }

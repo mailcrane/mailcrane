@@ -1107,18 +1107,32 @@ class MessageListViewModelTest {
         }
 
     @Test
-    fun theKeptOnThisPhoneNoticeShowsOnceAndIsMarkedShown() =
+    fun theKeptOnThisPhoneNoticeIsMarkedShownOnlyOnceTheScreenShowedIt() =
         runTest {
-            // #262 part A2: pending notices (from a background replay) show when a list opens, then never again.
+            // #262: pending notices (from a background replay) are offered when a list opens; the account is
+            // marked shown only when the screen says it showed the snackbar (#944 review).
             val core = FakeMailbox(stored = 1).apply { pendingNotices = listOf(7L) }
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
-            assertEquals(R.string.colour_flags_local_only, vm.notices.first())
+            assertTrue(vm.colourNotice.value)
+            assertTrue("not before it is shown", core.noticesShown.isEmpty())
+            vm.colourNoticeShown()
+            assertFalse(vm.colourNotice.value)
             assertEquals(listOf(7L), core.noticesShown)
             // A new one, as it happens.
             core.pendingNotices = listOf(8L)
             core.events.emit(CoreEvent.ColourFlagsLocalOnly(8L))
-            assertEquals(R.string.colour_flags_local_only, vm.notices.first())
-            assertEquals(listOf(7L, 8L), core.noticesShown)
+            assertTrue(vm.colourNotice.value)
+        }
+
+    @Test
+    fun aSelectedConversationTicksNoColour() =
+        runTest {
+            // #944 review: a conversation's colours are its messages' union, so none is "on every message".
+            val core = FakeMailbox(stored = 3)
+            core.threads = listOf(thread(4, count = 2u).copy(colourFlags = listOf(ColourFlag.WORK)))
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.toggleThread(4)
+            assertEquals(emptySet<ColourFlag>(), vm.state.value.selectedColourFlags)
         }
 
     @Test

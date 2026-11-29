@@ -256,6 +256,16 @@ fun MessageListScreen(
     }
     // Colour flags for the selection (#262): a pick sets or clears it on every selected row, with Undo.
     var colouring by rememberSaveable { mutableStateOf(false) }
+    // Selecting ended some other way (a reload, another action): the sheet doesn't come back by itself.
+    LaunchedEffect(state.selecting) { if (!state.selecting) colouring = false }
+    val colourNotice by viewModel.colourNotice.collectAsStateWithLifecycle()
+    val keptHere = stringResource(R.string.colour_flags_local_only)
+    LaunchedEffect(colourNotice) {
+        if (colourNotice) {
+            snackbar.showSnackbar(keptHere)
+            viewModel.colourNoticeShown()
+        }
+    }
     if (colouring && state.selecting) {
         ColourFlagSheet(
             on = state.selectedColourFlags,

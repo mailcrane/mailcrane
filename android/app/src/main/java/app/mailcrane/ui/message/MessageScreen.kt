@@ -234,6 +234,8 @@ fun MessageScreen(
     var snoozing by rememberSaveable { mutableStateOf(false) }
     var colouring by rememberSaveable { mutableStateOf(false) }
     val ready = state as? MessageState.Ready
+    // The message went (or reloads): the sheet doesn't come back by itself.
+    LaunchedEffect(ready == null) { if (ready == null) colouring = false }
     if (colouring && ready != null) {
         ColourFlagSheet(
             on = ready.message.colourFlags.toSet(),
