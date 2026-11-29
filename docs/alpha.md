@@ -9,6 +9,7 @@ Mailcrane isn't finished. The alpha is a pre-release build for a small group of 
 - Things will break, sometimes badly. Keep using your usual email app alongside it.
 - An update may need to sync your mail again from the server. Nothing is lost on the server: Mailcrane only keeps a copy on your phone.
 - Features come and go between builds, and some screens are plain or unfinished.
+- Right after you open Settings, a row can show its default value for a moment before your setting appears. It's only the display: a tap always changes your saved setting ([#921](https://github.com/mailcrane/mailcrane/issues/921)).
 
 Every bug you report helps. You don't need to be technical to report one.
 
