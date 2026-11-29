@@ -35,6 +35,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0027_ids_never_reused.sql"),
     include_str!("../migrations/0028_flags_owed.sql"),
     include_str!("../migrations/0029_sign_in_needed.sql"),
+    include_str!("../migrations/0030_pgp_keys.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
