@@ -39,3 +39,20 @@ jobs:
             /lib\/x86_64\/.*\.so$/ {x86+=$3}
             /resources\.arsc$|^.* res\// {res+=$3}
             END {printf "RESULT %s: dex %d B in the APK (%d B unpacked), arm64 native %d B, x86_64 native %d B, res %d B\n", ref, dexc, dexu, arm, x86, res}'
+      # For QA's release smoke test: the R8 build signed with the shared, public
+      # debug key (ADR 0011). Test data only; package app.mailcrane.
+      - name: Sign for QA
+        if: matrix.ref == '769-r8-release'
+        run: |
+          set -eu
+          apk=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$bt/zipalign" -f -p 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" sign --ks android/debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias androiddebugkey --out "$RUNNER_TEMP/mailcrane-release-r8-debugsigned.apk" "$RUNNER_TEMP/aligned.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.ref == '769-r8-release'
+        with:
+          name: release-r8-debugsigned
+          path: ${{ runner.temp }}/mailcrane-release-r8-debugsigned.apk
+          retention-days: 7
