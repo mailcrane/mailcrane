@@ -58,6 +58,8 @@ import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.notify.MailNotifier
+import app.mailcrane.settings.groups.Highlightable
+import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.account.SignInAgainBanner
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -94,11 +96,17 @@ internal fun AccountSettingsPage(
     onBack: () -> Unit,
     onRemove: (Long) -> Unit,
     onChanged: () -> Unit = {},
+    /**
+     * The registry key Search opened this page for (#881): that row is highlighted, and `rules` opens the
+     * Rules page directly.
+     */
+    highlight: String? = null,
     sections: @Composable AccountPageScope.(Long) -> Unit = { _ -> AccountRows(account, onChanged) },
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
-    var subPage by rememberSaveable { mutableStateOf<AccountSubPage?>(null) }
-    var rulesOpened by rememberSaveable { mutableStateOf(false) }
+    val openRules = highlight == RULES_KEY
+    var subPage by rememberSaveable { mutableStateOf(if (openRules) AccountSubPage.RULES else null) }
+    var rulesOpened by rememberSaveable { mutableStateOf(openRules) }
     val scope =
         remember {
             object : AccountPageScope {
@@ -166,7 +174,9 @@ internal fun AccountSettingsPage(
                     .verticalScroll(pageScroll)
                     .testTag("account-settings-${account.id}"),
             ) {
-                scope.sections(account.id)
+                CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+                    scope.sections(account.id)
+                }
                 // Last, and it asks first (P7).
                 OutlinedButton(
                     onClick = { confirmRemove = true },
@@ -282,16 +292,18 @@ internal fun AccountRowsContent(
     advanced: @Composable () -> Unit,
 ) {
     StatusLine(account, state.details?.protocol)
-    SignInRow(account, state.details?.signIn, state.detailsFailed, signInAgain)
-    signature()
+    Highlightable(listOf("sign_in")) {
+        SignInRow(account, state.details?.signIn, state.detailsFailed, signInAgain)
+    }
+    Highlightable(listOf("signature")) { signature() }
     OpeningRow(
         title = R.string.account_page_notifications_header,
         summary = stringResource(R.string.account_page_notifications_summary),
         tag = "account-notifications",
         onClick = onNotifications,
     )
-    sentCopies()
-    colour()
+    Highlightable(listOf("save_sent")) { sentCopies() }
+    Highlightable(listOf("account_color")) { colour() }
     OpeningRow(
         title = R.string.account_page_rules_header,
         summary =
@@ -306,7 +318,7 @@ internal fun AccountRowsContent(
         tag = "account-server",
         onClick = { onOpen(AccountSubPage.SERVER) },
     )
-    advanced()
+    Highlightable(listOf("authserv_id")) { advanced() }
 }
 
 /** The protocol and whether the account is signed in: "IMAP · Signed in", or "Sign in again". */
@@ -490,3 +502,6 @@ internal fun accountName(account: AccountSummary): String = account.displayName.
 /** Whether the address is worth showing under the name: not when the name is the address (#396). */
 internal fun showsAddressApart(account: AccountSummary): Boolean =
     account.displayName.isNotBlank() && !account.displayName.trim().equals(account.email.trim(), ignoreCase = true)
+
+/** The Rules entry's registry key: Search opens the Rules page itself (#881). */
+private const val RULES_KEY = "rules"

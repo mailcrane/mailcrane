@@ -193,7 +193,11 @@ fun SettingsScreen(
             onOpen = { target, key, accountId ->
                 searching = false
                 when (target) {
-                    SettingsScreenId.Account -> openAccount = accountId
+                    SettingsScreenId.Account -> {
+                        // Its row highlighted on the account's page, Rules opened (#881).
+                        openAccount = accountId
+                        highlight = key
+                    }
                     SettingsScreenId.Top -> Unit
                     SettingsScreenId.About -> screen = target
                     else -> {
@@ -219,6 +223,7 @@ fun SettingsScreen(
             onBack = { openAccount = null },
             onRemove = onRemoveAccount,
             onChanged = onAccountsChanged,
+            highlight = highlight,
         )
         return
     }

@@ -5,15 +5,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -24,6 +30,7 @@ import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SignInKind
+import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -63,6 +70,50 @@ class AccountPageStructureTest {
                     advanced = { Text("ADVANCED") },
                 )
             }
+        }
+    }
+
+    @Test
+    fun aSearchedAccountSettingIsHighlightedOnTheAccountsPage() {
+        // #881: each account-wide registry entry but Rules (which opens its own page) is one highlighted row.
+        var key by mutableStateOf<String?>(null)
+        compose.setContent {
+            MailcraneTheme {
+                CompositionLocalProvider(LocalSettingsHighlight provides key) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        AccountRowsContent(
+                            account = account,
+                            state = AccountPageState(details = IMAP_DETAILS, ruleCount = 2),
+                            onNotifications = {},
+                            onOpen = {},
+                            signInAgain = { Text("SIGN-IN-AGAIN-FLOW") },
+                            signature = { Text("SIGNATURE") },
+                            sentCopies = { Text("SENT-COPIES") },
+                            colour = { Text("COLOUR") },
+                            advanced = { Text("ADVANCED") },
+                        )
+                    }
+                }
+            }
+        }
+        val onThePage =
+            settingsRegistry.filter { it.scope == SettingScope.Account && it.key != "rules" }.map { it.key }
+        assertEquals(listOf("signature", "save_sent", "account_color", "authserv_id", "sign_in"), onThePage)
+        val shownAs =
+            mapOf(
+                "signature" to "SIGNATURE",
+                "save_sent" to "SENT-COPIES",
+                "account_color" to "COLOUR",
+                "authserv_id" to "ADVANCED",
+                "sign_in" to "Signs in with a password",
+            )
+        for (each in onThePage) {
+            key = each
+            compose.waitForIdle()
+            compose.onAllNodesWithTag("settings-highlight").assertCountEquals(1)
+            compose
+                .onNodeWithTag("settings-highlight")
+                .assert(hasAnyDescendant(hasText(shownAs.getValue(each))))
         }
     }
 
