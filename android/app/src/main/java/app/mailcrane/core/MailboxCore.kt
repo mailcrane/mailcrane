@@ -144,7 +144,7 @@ interface MailboxCore {
     ): List<MessageSummary> = emptyList()
 
     /** Syncs every account's inbox; one account failing doesn't stop the others. @throws SyncFailure if all fail */
-    suspend fun syncUnifiedInbox() {}
+    suspend fun syncUnifiedInbox(): UnifiedSyncReport = UnifiedSyncReport()
 
     /** Unread messages across every account's inbox. */
     suspend fun unifiedUnreadCount(): Int = 0
@@ -398,30 +398,40 @@ class UniffiMailboxCore(
             listUnifiedInbox(dbPath, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
-    override suspend fun syncUnifiedInbox() {
+    override suspend fun syncUnifiedInbox(): UnifiedSyncReport {
+        // An account signed out for receiving makes no login (#766): not tried, not a failure; its banner
+        // shows instead (#770). Signed out for sending only, it still syncs.
         val inboxes =
             withContext(io) {
-                listAccounts(dbPath).mapNotNull { account ->
-                    listFolders(dbPath, account.id).firstOrNull { it.role == FolderRole.INBOX }?.id
+                listAccounts(dbPath).filterNot { it.receivingSignedOut }.mapNotNull { account ->
+                    listFolders(dbPath, account.id)
+                        .firstOrNull { it.role == FolderRole.INBOX }
+                        ?.let { account to it.id }
                 }
             }
         // Accounts sync side by side; each has its own lock in the core.
         val failures =
             coroutineScope {
                 inboxes
-                    .map { inbox ->
+                    .map { (account, inbox) ->
                         async(io) {
                             try {
                                 engine.syncFolder(inbox)
                                 null
-                            } catch (e: SyncFailure) {
-                                e
+                            } catch (e: SyncFailure.Failed) {
+                                AccountSyncFailure(account.id, account.email, e.kind)
                             }
                         }
                     }.awaitAll()
                     .filterNotNull()
             }
-        if (inboxes.isNotEmpty() && failures.size == inboxes.size) throw failures.first()
+        // Every account tried failed: as before, the list's own error, a sign-in first so the accounts are
+        // read again.
+        if (inboxes.isNotEmpty() && failures.size == inboxes.size) {
+            val first = failures.firstOrNull { it.kind == SyncErrorKind.SIGN_IN_AGAIN } ?: failures.first()
+            throw SyncFailure.Failed(first.kind)
+        }
+        return UnifiedSyncReport(failures)
     }
 
     override suspend fun unifiedUnreadCount(): Int =
@@ -632,3 +642,18 @@ class UniffiMailboxCore(
 
     override fun stop(accountId: Long) = engine.stopLiveUpdates(accountId)
 }
+
+/** One account the Unified Inbox couldn't sync (#770): which, and why. */
+data class AccountSyncFailure(
+    val accountId: Long,
+    val email: String,
+    val kind: SyncErrorKind,
+)
+
+/**
+ * How a Unified Inbox sync went, per account (#770). Accounts signed out for receiving aren't tried and aren't
+ * failures: their banner shows instead (#766).
+ */
+data class UnifiedSyncReport(
+    val failures: List<AccountSyncFailure> = emptyList(),
+)

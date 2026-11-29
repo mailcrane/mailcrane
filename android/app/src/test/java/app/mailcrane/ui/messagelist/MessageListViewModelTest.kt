@@ -1,6 +1,7 @@
 package app.mailcrane.ui.messagelist
 
 import app.mailcrane.R
+import app.mailcrane.core.AccountSyncFailure
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.ActionKind
 import app.mailcrane.core.BulkApplied
@@ -17,6 +18,7 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
+import app.mailcrane.core.UnifiedSyncReport
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
@@ -25,6 +27,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -85,8 +89,11 @@ private class FakeMailbox(
         limit: Int,
     ): List<MessageSummary> = unified.drop(offset).take(limit)
 
-    override suspend fun syncUnifiedInbox() {
+    var unifiedReport = UnifiedSyncReport()
+
+    override suspend fun syncUnifiedInbox(): UnifiedSyncReport {
         unifiedSyncs++
+        return unifiedReport
     }
 
     var threadReads = 0
@@ -579,6 +586,35 @@ class MessageListViewModelTest {
             assertEquals("once on opening, once on refresh", 2, core.unifiedSyncs)
             assertEquals(0, core.syncCalls)
         }
+
+    @Test
+    fun oneAccountFailingInTheUnifiedInboxIsReportedForThatAccount() =
+        runTest {
+            // #770: one account's sign-in expired and another's network failed while a third synced. Each is
+            // reported naming its account (a sign-in first, so the accounts are read again); no list error.
+            val core =
+                FakeMailbox(stored = 0).apply {
+                    unifiedReport =
+                        UnifiedSyncReport(
+                            listOf(
+                                AccountSyncFailure(2, "b.user@example.com", SyncErrorKind.NETWORK),
+                                AccountSyncFailure(1, "a.user@example.com", SyncErrorKind.SIGN_IN_AGAIN),
+                                AccountSyncFailure(3, "c.user@example.com", SyncErrorKind.BUSY),
+                            ),
+                        )
+                }
+            val vm = MessageListViewModel(core, FakeAppSettings(), UNIFIED_FOLDER_ID, TestUndoClock())
+            val reported = vm.accountFailures.take(2).toList()
+            assertEquals(
+                listOf(
+                    AccountSyncFailure(1, "a.user@example.com", SyncErrorKind.SIGN_IN_AGAIN),
+                    AccountSyncFailure(2, "b.user@example.com", SyncErrorKind.NETWORK),
+                ),
+                reported,
+            )
+            assertFalse(vm.state.value.isRefreshing)
+        }
+
     // Multi-select (M4-14).
 
     private fun folder(

@@ -70,6 +70,15 @@ interface MailcraneCore {
         accountId: Long,
     ): Unit = throw AddAccountException.NotReady()
 
+    /**
+     * Saves a new password for password account [accountId] once it logs in to the account's own servers, then
+     * lets sync and sending log in again (#766). A refusal keeps the old password. @throws AddAccountException
+     */
+    suspend fun updatePassword(
+        accountId: Long,
+        password: String,
+    ): Unit = throw AddAccountException.NotReady()
+
     /** Removes an account, its password and all its mail from this device. @throws RemoveAccountFailure */
     suspend fun removeAccount(accountId: Long) {}
 }
@@ -119,6 +128,11 @@ class UniffiMailcraneCore(
         signInId: String,
         accountId: Long,
     ) = app.mailcrane.core.signInAgain(dbPath, signInId, accountId)
+
+    override suspend fun updatePassword(
+        accountId: Long,
+        password: String,
+    ) = app.mailcrane.core.updatePassword(dbPath, accountId, password)
 
     override suspend fun listAccounts(): List<AccountSummary> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

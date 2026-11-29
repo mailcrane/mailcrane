@@ -2,10 +2,13 @@ package app.mailcrane.ui.account
 
 import android.app.Application
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import app.mailcrane.R
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.CoreEvent
@@ -49,6 +52,16 @@ private class SignInAgainCore(
         accountId: Long,
     ) {
         calls += signInId to accountId
+        refusal?.let { throw it }
+    }
+
+    val passwords = mutableListOf<Pair<Long, String>>()
+
+    override suspend fun updatePassword(
+        accountId: Long,
+        password: String,
+    ) {
+        passwords += accountId to password
         refusal?.let { throw it }
     }
 }
@@ -223,6 +236,86 @@ class SignInAgainTest {
             MailcraneTheme { SignInAgainContent("ann@example.org", SignInAgainStep.IDLE, canSignIn = false) {} }
         }
         compose.onAllNodesWithText("Sign in again").assertCountEquals(0)
+    }
+
+    @Test
+    fun aCheckedNewPasswordSignsThePasswordAccountInAgain() =
+        runTest {
+            // #766 part 3: Update password; the core checks it, then live updates restart and the inbox syncs.
+            val core = SignInAgainCore()
+            val vm = viewModel(core)
+            val signedIn = mutableListOf<Long>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
+            vm.updatePassword(7, "new-s3cret")
+            assertEquals(listOf(7L to "new-s3cret"), core.passwords)
+            assertEquals(listOf(7L), signedIn)
+            assertEquals(null, vm.passwordError.value)
+            assertEquals(listOf("stop 7", "start 7"), live.calls)
+            assertEquals(listOf(10L), inbox.synced)
+        }
+
+    @Test
+    fun aRefusedNewPasswordSaysWhyAsSetupDoesAndKeepsTheOldOne() {
+        val core = SignInAgainCore(refusal = AddAccountException.AuthFailed(MailServer.IMAP))
+        val vm = viewModel(core)
+        vm.updatePassword(7, "wrong")
+        assertEquals(SetupError(SetupFailure.AUTH_FAILED, MailServer.IMAP), vm.passwordError.value)
+        assertEquals(SignInAgainStep.IDLE, vm.step.value)
+        assertTrue("no restart after a refusal", live.calls.isEmpty())
+        vm.dismissPasswordError()
+        assertEquals(null, vm.passwordError.value)
+    }
+
+    @Test
+    fun aPasswordAccountsBannerSaysThePasswordStoppedWorkingAndOffersUpdatePassword() {
+        var taps = 0
+        compose.setContent {
+            MailcraneTheme {
+                SignInAgainContent(
+                    "ann@example.org",
+                    SignInAgainStep.IDLE,
+                    canSignIn = true,
+                    password = true,
+                ) { taps++ }
+            }
+        }
+        compose.onNodeWithText("stopped accepting the password for ann@example.org", substring = true).assertExists()
+        compose.onNodeWithText("Update password").performClick()
+        assertEquals(1, taps)
+    }
+
+    @Test
+    fun aSendingOnlySignOutSaysMailStillArrives() {
+        compose.setContent {
+            MailcraneTheme {
+                SignInAgainContent("ann@example.org", SignInAgainStep.IDLE, canSignIn = true, sendingOnly = true) {}
+            }
+        }
+        compose.onNodeWithText("can’t send from ann@example.org", substring = true).assertExists()
+        compose.onNodeWithText("New mail still arrives", substring = true).assertExists()
+    }
+
+    @Test
+    fun updatePasswordShowsTheAccountsServerAndSavesWhatWasTyped() {
+        val saved = mutableListOf<String>()
+        compose.setContent {
+            MailcraneTheme {
+                UpdatePasswordContent(
+                    username = "ann@example.org",
+                    server = "imap.example.org",
+                    checking = false,
+                    error = "The server didn’t accept it.",
+                    onSave = { saved += it },
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithText("For ann@example.org on imap.example.org").assertExists()
+        compose.onNodeWithText("The server didn’t accept it.").assertExists()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        compose.onNodeWithTag("update-password-field").performTextInput("new-s3cret")
+        compose.onNodeWithText("Save").performClick()
+        assertEquals(listOf("new-s3cret"), saved)
     }
 
     @Test

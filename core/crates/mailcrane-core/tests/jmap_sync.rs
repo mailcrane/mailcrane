@@ -1482,3 +1482,83 @@ async fn an_undo_while_the_change_is_being_sent_is_too_late() {
         vec!["mb-trash".to_string()]
     );
 }
+
+#[tokio::test]
+async fn a_jmap_password_account_updates_its_password_against_its_own_server() {
+    // #766 part 3: a JMAP account has no IMAP or SMTP server, so the new password is
+    // checked against its saved session URL; a wrong one keeps the old one and the sign-out.
+    use mailcrane_core::account::setup::{AddAccountError, Protocol, SetupOptions};
+    use mailcrane_core::account::stored::update_password;
+    use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
+    use mailcrane_testkit::MemorySecretStore;
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "new-s3cret")
+        .start()
+        .await
+        .expect("server");
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_jmap_account(
+            &NewAccount {
+                display_name: "Alice".into(),
+                email: "alice@example.org".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                imap_security: Security::Tls,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_security: Security::Tls,
+                username: "alice@example.org".into(),
+            },
+            &server.base_url(),
+        )
+        .expect("account");
+    store
+        .set_sign_in_needed(
+            account,
+            mailcrane_store::SignInScope::Receiving,
+            mailcrane_store::SignInMethod::Password,
+            1,
+        )
+        .expect("signed out");
+    let secrets = MemorySecretStore::new();
+    let options = SetupOptions {
+        timeout: HANG_GUARD,
+        extra_root_certs: vec![server.root_cert_der().to_vec()],
+    };
+
+    let wrong = update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("old-guess".into()),
+        &options,
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong,
+            Err(AddAccountError::AuthFailed {
+                server: Protocol::Imap
+            })
+        ),
+        "{wrong:?}"
+    );
+    assert!(!store.sign_in_needed(account).expect("read").is_empty());
+
+    update_password(
+        &store,
+        &secrets,
+        account,
+        &Secret::from_string("new-s3cret".into()),
+        &options,
+    )
+    .await
+    .expect("updated");
+    assert!(store.sign_in_needed(account).expect("read").is_empty());
+    let saved = secrets
+        .get(&SecretKey::account_password(account.0))
+        .expect("read")
+        .expect("saved");
+    assert_eq!(saved.expose(), b"new-s3cret");
+}

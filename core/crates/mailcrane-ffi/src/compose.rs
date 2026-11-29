@@ -7,7 +7,7 @@
 use mailcrane_core::compose::{self as core, PreparedSend};
 use mailcrane_core::secrets::SecretStore;
 use mailcrane_mime::AddressProblem;
-use mailcrane_store::{AccountId, Store};
+use mailcrane_store::{AccountId, SignInScope, Store};
 
 use crate::secrets;
 use crate::sync::{SyncErrorKind, SyncFailure};
@@ -29,6 +29,19 @@ pub struct AccountSummary {
     /// account signed out before that was recorded.
     #[uniffi(default = false)]
     pub needs_sign_in: bool,
+    /// Signed out for receiving (#766): sync and live updates make no login,
+    /// so the Unified Inbox skips it and shows its sign-in (#770). A refused
+    /// OAuth refresh counts for both receiving and sending.
+    #[uniffi(default = false)]
+    pub receiving_signed_out: bool,
+    /// Signed out for sending only matters to the outbox and compose: mail
+    /// still arrives (#766).
+    #[uniffi(default = false)]
+    pub sending_signed_out: bool,
+    /// Signs in with a password, not an OAuth provider: "Sign in again"
+    /// opens Update password (#766).
+    #[uniffi(default = false)]
+    pub signs_in_with_password: bool,
 }
 
 /// Lists the accounts in the database, oldest first, for the From picker.
@@ -44,23 +57,31 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
     let secrets = secrets::secret_store().ok();
     Ok(accounts
         .into_iter()
-        .map(|a| AccountSummary {
-            id: a.id.0,
-            // Any scope the server signed out, a refused OAuth refresh included
-            // (#766): read from the store, so listing decrypts no token (#770).
-            needs_sign_in: !store
+        .map(|a| {
+            // The scopes the server signed out (#766). Unreadable: none, so the
+            // account still lists and syncing reports what's wrong.
+            let scopes: Vec<SignInScope> = store
                 .sign_in_needed(a.id)
-                .map(|n| n.is_empty())
-                .unwrap_or(true)
-                // A refresh token gone without a recorded sign-out (deleted
-                // before this version, say) still shows (#867 review).
-                || secrets.as_ref().is_some_and(|s| {
-                    mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
-                        .unwrap_or(false)
-                }),
-            email: a.details.email,
-            display_name: a.details.display_name,
-            color: crate::messages::marker_color(&colors, a.id.0),
+                .map(|n| n.into_iter().map(|r| r.scope).collect())
+                .unwrap_or_default();
+            // A refresh token gone without a recorded sign-out (deleted before
+            // this version, say) signs out every scope (#867 review).
+            let token_gone = secrets.as_ref().is_some_and(|s| {
+                mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
+                    .unwrap_or(false)
+            });
+            let receiving = token_gone || scopes.contains(&SignInScope::Receiving);
+            let sending = token_gone || scopes.contains(&SignInScope::Sending);
+            AccountSummary {
+                id: a.id.0,
+                needs_sign_in: token_gone || !scopes.is_empty(),
+                receiving_signed_out: receiving,
+                sending_signed_out: sending,
+                signs_in_with_password: store.oauth_provider(a.id).ok().flatten().is_none(),
+                email: a.details.email,
+                display_name: a.details.display_name,
+                color: crate::messages::marker_color(&colors, a.id.0),
+            }
         })
         .collect())
 }
@@ -673,9 +694,13 @@ mod tests {
                 display_name: "Ann".into(),
                 color: crate::messages::account_color(id.0),
                 needs_sign_in: false,
+                receiving_signed_out: false,
+                sending_signed_out: false,
+                signs_in_with_password: true,
             }]
         );
-        // A signed-out scope shows, read from the store (#766, #770).
+        // A signed-out scope shows, read from the store (#766, #770): sending
+        // only leaves receiving alone, so the Unified Inbox still syncs it.
         Store::open(&db_path)
             .expect("store")
             .set_sign_in_needed(
@@ -685,7 +710,9 @@ mod tests {
                 1,
             )
             .expect("record");
-        assert!(list_accounts(db_path.clone()).expect("list")[0].needs_sign_in);
+        let listed = &list_accounts(db_path.clone()).expect("list")[0];
+        assert!(listed.needs_sign_in && listed.sending_signed_out);
+        assert!(!listed.receiving_signed_out);
         Store::open(&db_path)
             .expect("store")
             .clear_sign_in_needed(id)

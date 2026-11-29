@@ -135,6 +135,19 @@ fun MessageListScreen(
     LaunchedEffect(viewModel) {
         viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
     }
+    // The Unified Inbox: one account that couldn't sync (#770), named.
+    LaunchedEffect(viewModel) {
+        viewModel.accountFailures.collect { failure ->
+            if (failure.kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
+            snackbar.showSnackbar(
+                resources.getString(
+                    R.string.sync_error_for_account,
+                    failure.email,
+                    resources.getString(errorText(failure.kind)),
+                ),
+            )
+        }
+    }
     // Swipes' and bulk actions' Undo: only the newest shows, for what is left of its own window (#656).
     LaunchedEffect(viewModel) {
         followUndoOffers(
