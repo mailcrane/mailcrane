@@ -50,8 +50,10 @@ g --passphrase '' --local-user alice@example.org --output inline-signed-alice.as
 rm inline.txt
 
 # #898 review: signatures that verify but mustn't show as Valid, and inputs that must read.
-# A SHA-1 signature (a weak hash, RFC 9580 §9.5).
+# SHA-1 signatures (a weak hash, RFC 9580 §9.5): Ed25519 (rPGP won't verify it) and RSA (it verifies).
 g --passphrase '' --armor --local-user alice@example.org --digest-algo SHA1 --output entity-alice-sha1.sig.asc --detach-sign entity.txt
+g --passphrase 'correct horse example' --import ../bob-rsa.sec-protected.asc
+g --passphrase 'correct horse example' --armor --local-user bob@example.org --digest-algo SHA1 --output entity-bob-sha1.sig.asc --detach-sign entity.txt
 # A signature that has expired: made at 04:00 on 29 Nov 2026 (after alice's key) with a one-hour expiry.
 g --passphrase '' --armor --local-user alice@example.org --faked-system-time 20261129T040000 --default-sig-expire seconds=3600 --output entity-alice-expired-sig.sig.asc --detach-sign entity.txt
 # Cleartext with lines GnuPG dash-escapes.

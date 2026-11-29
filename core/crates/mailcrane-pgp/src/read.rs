@@ -538,14 +538,14 @@ fn judge(
             (Signer::Subkey(sub.key), sub.revoked, sub.expires_at)
         };
         let fingerprint = hex_upper(primary.fingerprint().as_bytes());
-        // Before verifying: a weak hash is never valid, whether or not rPGP
-        // still checks it (it refuses SHA-1 for some key types and then the
-        // signature would read as changed content).
-        if weak_hash(sig) {
-            return SignatureStatus::WeakHash { fingerprint };
-        }
+        // Verified first: a signature that only names a key proves nothing
+        // about it, so a forged one is Bad, never attributed (#898 review).
         if !verifies(signer) {
             return SignatureStatus::Bad { fingerprint };
+        }
+        // It verifies, but over a hash collisions can forge: not valid.
+        if weak_hash(sig) {
+            return SignatureStatus::WeakHash { fingerprint };
         }
         let Ok(info) = KeyInfo::from_public(key) else {
             return SignatureStatus::Bad { fingerprint };

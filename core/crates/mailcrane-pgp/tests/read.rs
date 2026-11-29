@@ -393,13 +393,41 @@ fn a_signature_by_a_revoked_subkey_is_revoked() {
 }
 
 #[test]
-fn a_sha1_signature_is_a_weak_hash_not_valid() {
-    let alice = alice_public();
+fn a_sha1_signature_that_verifies_is_a_weak_hash_not_valid() {
+    // RSA verifies SHA-1, so this one verifies, and it still isn't valid.
+    let bob = public("bob-rsa.pub.asc");
     assert_eq!(
-        statuses("entity-alice-sha1.sig.asc", &[&alice]),
+        statuses("entity-bob-sha1.sig.asc", &[&bob]),
         vec![SignatureStatus::WeakHash {
-            fingerprint: gpg_fingerprint("alice")
+            fingerprint: gpg_fingerprint("bob")
         }]
+    );
+}
+
+#[test]
+fn a_sha1_signature_over_other_text_is_bad_not_attributed() {
+    // #898 review: a weak signature that doesn't verify proves nothing about
+    // the key it names, so it's Bad, never WeakHash with that fingerprint.
+    let bob = public("bob-rsa.pub.asc");
+    let mut altered = entity();
+    altered.extend_from_slice(
+        b"one more line
+",
+    );
+    let got =
+        verify_detached_signature(&altered, &message("entity-bob-sha1.sig.asc"), &[&bob]).unwrap();
+    assert_eq!(
+        got,
+        vec![SignatureStatus::Bad {
+            fingerprint: gpg_fingerprint("bob")
+        }]
+    );
+    // An Ed25519 SHA-1 signature, which rPGP won't verify, isn't valid either.
+    let alice = alice_public();
+    let got = statuses("entity-alice-sha1.sig.asc", &[&alice]);
+    assert!(
+        !matches!(got[..], [SignatureStatus::Valid { .. }]),
+        "{got:?}"
     );
 }
 
