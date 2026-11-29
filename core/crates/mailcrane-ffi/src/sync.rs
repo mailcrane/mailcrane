@@ -132,6 +132,17 @@ pub enum CoreEvent {
     },
 }
 
+/// `folders` in first-seen order, each once.
+fn dedup(folders: Vec<i64>) -> Vec<i64> {
+    let mut seen = Vec::with_capacity(folders.len());
+    for f in folders {
+        if !seen.contains(&f) {
+            seen.push(f);
+        }
+    }
+    seen
+}
+
 /// How many stored copies [`SyncEngine::fetch_body_following`] tries.
 const MAX_FOLLOW_TRIES: usize = 5;
 
@@ -140,10 +151,15 @@ const MAX_FOLLOW_TRIES: usize = 5;
 pub struct FollowedBody {
     /// The message to show: the one opened, or the copy it moved to.
     pub message_id: i64,
-    /// Set when the copy was found but its body didn't download (offline,
-    /// sign-in, a refusal): the app shows this, and Retry loads
+    /// Set when it couldn't be shown: `MessageGone` when neither it nor a
+    /// stored copy is on the server; otherwise the copy was found but its
+    /// body didn't download (offline, sign-in, a refusal), and Retry loads
     /// `message_id`, the copy, not the gone original.
     pub failure: Option<SyncErrorKind>,
+    /// Folders holding a row the server said is gone (the opened message, and
+    /// copies tried): the app has them synced in the background, which confirms
+    /// that and removes the rows (#1026). Opening itself never writes.
+    pub stale_folders: Vec<i64>,
 }
 
 /// A new message to notify about (M4-05). Holds only what a notification
@@ -350,55 +366,81 @@ impl SyncEngine {
     /// copy's body is fetched and its id returned, for the app to show. The
     /// copy is looked up before anything can refresh the folder (#962 review:
     /// a refresh deletes the stale row the lookup reads). Nothing is changed
-    /// locally and no folder is synced: the stale row goes on its folder's
-    /// next sync, which is what confirms the message is gone (#986
-    /// self-review: one missing fetch, such as a JMAP replica's 404, isn't
-    /// proof enough to delete it).
+    /// locally and no folder is synced here: the folders of rows the server
+    /// said are gone come back in `stale_folders`, for the app to have synced
+    /// in the background, which confirms it and removes them (#1026; one
+    /// missing fetch, such as a JMAP replica's 404, isn't proof enough to
+    /// delete a row, #986 self-review).
     ///
     /// Stored copies are tried best first ([`Store::moved_copies`]), up to
-    /// five; one that's gone too gives way to the next (#1030 review). With
-    /// none left, `MessageGone` comes back. When the copy's download fails another way (offline, sign-in),
-    /// the copy's id comes back with that failure, so Retry loads the copy
-    /// (#986).
+    /// five; one that's gone too gives way to the next (#1030 review), and so
+    /// does one that fails another way, which is returned with that failure
+    /// only if none opens, so Retry loads it (#986, #1025 self-review). With
+    /// nothing left, the opened id comes back with `failure: MessageGone`.
+    /// `Err` is for storage errors and failures on the opened message itself.
     pub fn fetch_body_following(&self, message_id: i64) -> Result<FollowedBody, SyncFailure> {
-        let shown = |message_id: i64| FollowedBody {
-            message_id,
-            failure: None,
-        };
-        let gone = match self.fetch_body(message_id) {
-            Ok(()) => return Ok(shown(message_id)),
+        match self.fetch_body(message_id) {
+            Ok(()) => {
+                return Ok(FollowedBody {
+                    message_id,
+                    failure: None,
+                    stale_folders: Vec::new(),
+                })
+            }
             Err(SyncFailure::Failed {
                 kind: SyncErrorKind::MessageGone,
-            }) => SyncFailure::Failed {
-                kind: SyncErrorKind::MessageGone,
-            },
+            }) => {}
             Err(other) => return Err(other),
-        };
+        }
         let store = self.open_store()?;
+        let folder_of = |id: i64| {
+            store
+                .get_message_header(MessageId(id))
+                .ok()
+                .flatten()
+                .map(|h| h.details.folder_id.0)
+        };
+        let mut stale: Vec<i64> = folder_of(message_id).into_iter().collect();
         let copies = store
             .moved_copies(MessageId(message_id))
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
-        drop(store);
-        // The best copy first; one gone too (a stale row, such as the original
-        // when following from its copy, #1030 review) gives way to the next.
-        // At most a few round trips.
+        // Copies best first. One gone too (a stale row, such as the original
+        // when following from its copy, #1030 review) gives way to the next;
+        // so does one that fails another way, which is shown only if none
+        // opens (#1025 self-review). At most a few round trips.
+        let mut failed_copy: Option<(i64, SyncErrorKind)> = None;
         for copy in copies.into_iter().take(MAX_FOLLOW_TRIES) {
             match self.fetch_body(copy.0) {
-                Ok(()) => return Ok(shown(copy.0)),
-                Err(SyncFailure::Failed {
-                    kind: SyncErrorKind::MessageGone,
-                }) => continue,
-                // Offline, sign-in and the rest: this copy, with the real
-                // error, so Retry loads it (#980 self-review, #986).
-                Err(SyncFailure::Failed { kind }) => {
+                Ok(()) => {
                     return Ok(FollowedBody {
                         message_id: copy.0,
-                        failure: Some(kind),
+                        failure: None,
+                        stale_folders: dedup(stale),
                     })
+                }
+                Err(SyncFailure::Failed {
+                    kind: SyncErrorKind::MessageGone,
+                }) => stale.extend(folder_of(copy.0)),
+                Err(SyncFailure::Failed { kind }) => {
+                    failed_copy.get_or_insert((copy.0, kind));
                 }
             }
         }
-        Err(gone)
+        let stale_folders = dedup(stale);
+        // A copy that failed another way: it, with the real error, so Retry
+        // loads it (#980 self-review, #986). Otherwise it's simply gone.
+        Ok(match failed_copy {
+            Some((copy, kind)) => FollowedBody {
+                message_id: copy,
+                failure: Some(kind),
+                stale_folders,
+            },
+            None => FollowedBody {
+                message_id,
+                failure: Some(SyncErrorKind::MessageGone),
+                stale_folders,
+            },
+        })
     }
 
     /// Downloads the message body once and keeps it for offline reading.

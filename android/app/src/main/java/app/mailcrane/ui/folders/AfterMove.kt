@@ -62,6 +62,39 @@ fun neighboursIn(
 }
 
 /**
+ * The message J/K opens, [delta] steps along [order] from the open one (#1025): from the message shown (the
+ * copy, after a followed move) or the one opened, whichever [order] holds. When it holds neither (the message
+ * moved away, or its stale row went on a refresh), from the [neighbours] taken when it opened; with none of
+ * those (opened from search, or nothing open), the first in [order].
+ */
+fun messageAtStep(
+    order: List<Long>,
+    shown: Long?,
+    opened: Long?,
+    delta: Int,
+    neighbours: Neighbours?,
+): Long? {
+    val i = listOfNotNull(shown, opened).firstNotNullOfOrNull { id -> order.indexOf(id).takeIf { it >= 0 } }
+    return when {
+        i != null -> order.getOrNull(i + delta)
+        opened != null && neighbours != null -> if (delta > 0) neighbours.next else neighbours.previous
+        // Opened from search, or nothing open: the first, as before.
+        else -> order.firstOrNull()
+    }
+}
+
+/**
+ * [order] without the message that left (#1025): the one acted on (the copy, after a followed move) and the one
+ * opened, a stale row by then. J/K must never reach the copy, now in Trash, where a second Delete would delete
+ * it for good (#566).
+ */
+fun withoutLeft(
+    order: List<Long>,
+    opened: Long?,
+    acted: Long,
+): List<Long> = order - setOfNotNull(opened, acted)
+
+/**
  * The message to show after the open one was archived, deleted or moved (M4-15), or null for the list.
  * [neighbours] are the open message's, from when it opened; [current] holds those of them still in that list
  * now, read from the store (#514, #580). A neighbour the list no longer holds is gone too, so the list shows.

@@ -120,8 +120,13 @@ fun MessageScreen(
     folders: List<FolderSummary> = emptyList(),
     /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
     accountId: Long,
-    /** The message was archived, deleted or moved (M4-15); the caller shows what comes next. */
-    onLeft: () -> Unit = onBack,
+    /**
+     * The message was archived, deleted or moved (M4-15); the caller shows what comes next. Its id is the one
+     * acted on: the copy, after following a move (#1025).
+     */
+    onLeft: (Long) -> Unit = { onBack() },
+    /** The id of the message shown, as it changes: the copy once a move is followed (#1025). */
+    onShownId: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     onCreateRule: ((String) -> Unit)? = null,
@@ -137,6 +142,8 @@ fun MessageScreen(
     val resources = LocalResources.current
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
+    val shown by rememberUpdatedState(onShownId)
+    LaunchedEffect(viewModel) { viewModel.shownId.collect { shown(it) } }
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
     // Leaving drops a link tap still waiting for the settings (#696 review).
     DisposableEffect(viewModel) {
@@ -157,7 +164,7 @@ fun MessageScreen(
         viewModel.effects.collect { effect ->
             when (effect) {
                 MessageEffect.Close -> back()
-                MessageEffect.Left -> left()
+                is MessageEffect.Left -> left(effect.messageId)
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(
