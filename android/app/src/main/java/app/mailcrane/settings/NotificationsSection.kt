@@ -71,7 +71,11 @@ class NotificationSettingsViewModel
 
 /** "Notifications" (M4-05): new mail notifications, and always-on sync. */
 @Composable
-fun NotificationsSection(viewModel: NotificationSettingsViewModel = hiltViewModel()) {
+fun NotificationsSection(
+    /** False on the Notifications screen, whose title already says it (#774). */
+    showHeading: Boolean = true,
+    viewModel: NotificationSettingsViewModel = hiltViewModel(),
+) {
     val enabled by viewModel.enabled.collectAsStateWithLifecycle()
     val alwaysOn by viewModel.alwaysOn.collectAsStateWithLifecycle()
     var allowed by remember { mutableStateOf(viewModel.allowed()) }
@@ -101,12 +105,15 @@ fun NotificationsSection(viewModel: NotificationSettingsViewModel = hiltViewMode
     val on = enabled && allowed
     val blocked = enabled && !allowed
     Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.settings_notifications_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
+        if (showHeading) {
+            Text(
+                text = stringResource(R.string.settings_notifications_header),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier =
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+            )
+        }
         ListItem(
             supportingContent = {
                 Text(

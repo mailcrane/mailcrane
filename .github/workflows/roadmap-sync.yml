@@ -113,6 +113,7 @@ jobs:
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # zizmor: ignore[artipacked] this job pushes the sync branch with these credentials; it uploads no artifact.
         with:
           ref: main
           # Pushes made with this token start CI on the sync PR.

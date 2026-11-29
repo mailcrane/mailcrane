@@ -35,9 +35,11 @@ import app.mailcrane.security.LockUi
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
 import app.mailcrane.ui.MailHome
+import app.mailcrane.ui.StoreGate
 import app.mailcrane.ui.account.AccountsViewModel
 import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
+import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
 import app.mailcrane.ui.theme.FollowSystemBars
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
@@ -135,7 +137,8 @@ class MainActivity : FragmentActivity() {
                     when (lock) {
                         LockUi.LOADING -> Surface(color = MaterialTheme.colorScheme.surface) {}
                         LockUi.LOCKED -> LockScreen(appLock)
-                        LockUi.UNLOCKED -> AppContent()
+                        // The store opens first, so a failed upgrade is said, not shown as no mail (#682).
+                        LockUi.UNLOCKED -> StoreGate { AppContent() }
                     }
                 }
             }
@@ -170,6 +173,11 @@ class MainActivity : FragmentActivity() {
                     accountsModel.added(it)
                 })
             }
+            // A failed read is said, never shown as "no accounts" (the first-run screen, #792).
+            accounts.loadFailed && accounts.accounts == null ->
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    StartReadFailedState(onRetry = accountsModel::retryStart)
+                }
             accounts.accounts == null -> Surface(color = MaterialTheme.colorScheme.surface) {}
             id != null ->
                 // A new key per account, so its screens start fresh.

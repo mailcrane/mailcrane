@@ -154,6 +154,7 @@ fun MessageScreen(
                         resources.getString(
                             when (effect.reason) {
                                 ActionRefusal.NO_ARCHIVE_FOLDER -> R.string.action_no_archive_folder
+                                ActionRefusal.ALREADY_ARCHIVED -> R.string.conversation_already_archived
                                 ActionRefusal.CANNOT_SNOOZE -> R.string.snooze_no_message_id
                                 ActionRefusal.WAKING -> R.string.snooze_waking_try_again
                                 ActionRefusal.LEAVING_WHILE_WAKING -> R.string.action_waking

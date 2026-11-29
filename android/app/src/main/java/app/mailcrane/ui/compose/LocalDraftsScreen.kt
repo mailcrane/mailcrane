@@ -2,7 +2,9 @@ package app.mailcrane.ui.compose
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -13,6 +15,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -59,16 +62,25 @@ class LocalDraftsViewModel
         /** Null while loading. */
         val drafts: StateFlow<List<DraftSummary>?> = _drafts.asStateFlow()
 
+        private val _loadFailed = MutableStateFlow(false)
+
+        /**
+         * The last read failed (#792): said with Try again, never shown as "no drafts", which would look like
+         * unsent work was lost. The drafts read before stay.
+         */
+        val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
+
         fun refresh() {
             viewModelScope.launch {
-                _drafts.value =
-                    try {
-                        core.listDrafts(accountId)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
+                try {
+                    _drafts.value = core.listDrafts(accountId)
+                    _loadFailed.value = false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Any failure, the core's or the binding's, is said and never crashes (#808 review).
+                    _loadFailed.value = true
+                }
             }
         }
     }
@@ -87,7 +99,14 @@ fun LocalDraftsScreen(
 ) {
     LaunchedEffect(viewModel) { viewModel.refresh() }
     val drafts by viewModel.drafts.collectAsStateWithLifecycle()
-    LocalDraftsContent(drafts = drafts, onOpen = onOpen, onBack = onBack)
+    val loadFailed by viewModel.loadFailed.collectAsStateWithLifecycle()
+    LocalDraftsContent(
+        drafts = drafts,
+        onOpen = onOpen,
+        onBack = onBack,
+        loadFailed = loadFailed,
+        onRetry = viewModel::refresh,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -96,6 +115,9 @@ fun LocalDraftsContent(
     drafts: List<DraftSummary>?,
     onOpen: (Long) -> Unit,
     onBack: () -> Unit,
+    /** The last read failed (#792): said above whatever was read before, never as "no drafts". */
+    loadFailed: Boolean = false,
+    onRetry: () -> Unit = {},
 ) {
     Scaffold(
         topBar = {
@@ -113,6 +135,10 @@ fun LocalDraftsContent(
         },
     ) { padding ->
         when {
+            loadFailed && drafts.isNullOrEmpty() ->
+                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    LoadFailedLine(onRetry)
+                }
             drafts == null -> Unit
             drafts.isEmpty() ->
                 Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
@@ -120,6 +146,7 @@ fun LocalDraftsContent(
                 }
             else ->
                 LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+                    if (loadFailed) item(key = "load-failed") { LoadFailedLine(onRetry) }
                     items(items = drafts, key = { it.id }) { draft ->
                         DraftRow(draft) { onOpen(draft.id) }
                     }
@@ -165,5 +192,17 @@ private fun DraftRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/** "Couldn't read the drafts" with Try again (#792). */
+@Composable
+private fun LoadFailedLine(onRetry: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(stringResource(R.string.local_drafts_load_failed))
+        TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
     }
 }

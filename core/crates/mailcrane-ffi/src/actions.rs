@@ -82,6 +82,9 @@ pub enum ActionFailure {
     /// The account has no Archive folder.
     #[error("the account has no Archive folder")]
     NoArchiveFolder,
+    /// The messages are already in Archive, or Gmail's All Mail (#579).
+    #[error("already archived")]
+    AlreadyArchived,
     /// A message or the destination folder doesn't exist.
     #[error("not found")]
     NotFound,
@@ -108,6 +111,7 @@ impl From<ActionError> for ActionFailure {
     fn from(error: ActionError) -> Self {
         match error {
             ActionError::NoArchiveFolder => Self::NoArchiveFolder,
+            ActionError::AlreadyArchived => Self::AlreadyArchived,
             // A virtual folder (#390) is no destination; the apps never offer one.
             ActionError::UnknownMessage
             | ActionError::UnknownFolder

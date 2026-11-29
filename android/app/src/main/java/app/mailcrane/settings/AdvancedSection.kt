@@ -49,23 +49,32 @@ class AdvancedSettingsViewModel
 
 /** "Advanced": "Download messages in the background" (M4-25). */
 @Composable
-fun AdvancedSection(viewModel: AdvancedSettingsViewModel = hiltViewModel()) {
+fun AdvancedSection(
+    /** False on the Advanced screen, whose title already says it (#774). */
+    showHeading: Boolean = true,
+    viewModel: AdvancedSettingsViewModel = hiltViewModel(),
+) {
     val setting by viewModel.backgroundDownload.collectAsStateWithLifecycle()
-    AdvancedContent(setting, viewModel::setBackgroundDownload)
+    AdvancedContent(setting, showHeading, viewModel::setBackgroundDownload)
 }
 
 @Composable
 fun AdvancedContent(
     backgroundDownload: BackgroundDownloadSetting,
+    showHeading: Boolean = true,
+    // Last, so callers can pass it as a trailing lambda.
     onBackgroundDownloadChange: (BackgroundDownloadSetting) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.settings_advanced_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
+        if (showHeading) {
+            Text(
+                text = stringResource(R.string.settings_advanced_header),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier =
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+            )
+        }
         ListItem(
             supportingContent = { Text(stringResource(R.string.settings_background_download_summary)) },
         ) {

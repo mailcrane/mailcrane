@@ -85,7 +85,8 @@ pub struct PendingOp {
     pub dest_folder_id: Option<FolderId>,
     /// Progress through a multi-command action; 0 at the start.
     pub step: u8,
-    /// Failed attempts so far.
+    /// Attempts so far: each send counts one when it starts (#655), so
+    /// this includes one that may still be in progress or was cut short.
     pub attempts: u32,
     /// Unix seconds before which it isn't tried again.
     pub next_attempt_at: i64,
@@ -743,6 +744,35 @@ impl Store {
         }
         tx.commit()?;
         Ok(dropped)
+    }
+
+    /// Claims `op` just before it is sent (#655): counts the attempt now, in
+    /// its own transaction, so from here on Undo and an opposite action see
+    /// it as tried and leave it alone (`attempts = 0 AND step = 0` is the
+    /// untried test). Returns its messages as they are now, since an Undo
+    /// may have taken some out after [`Store::pending_ops`] read it, or
+    /// `None` when it is gone: undone meanwhile, so nothing is sent.
+    ///
+    /// Only while its attempts are still `attempts`, the count that was read:
+    /// of two replays running at once, only one claims it and sends it
+    /// (#875 review); the other gets `None` too.
+    ///
+    /// A failure after the claim is deferred with the attempts read before
+    /// it plus one, which is the claimed value, so it isn't counted twice.
+    /// A crash between the claim and the send leaves it counted as one
+    /// attempt: it is replayed as usual, and Undo says too late for it.
+    pub fn claim_op(&self, op: OpId, attempts: u32) -> Result<Option<Vec<OpMessage>>, StoreError> {
+        let tx = self.write_tx()?;
+        let claimed = tx.execute(
+            "UPDATE pending_ops SET attempts = attempts + 1 WHERE id = ?1 AND attempts = ?2",
+            params![op.0, attempts],
+        )?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        let messages = load_messages(&tx, op)?;
+        tx.commit()?;
+        Ok(Some(messages))
     }
 
     /// The action failed for now: records the attempt and when to try next.

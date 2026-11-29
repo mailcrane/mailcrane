@@ -32,6 +32,10 @@ fresh review.
 
 .EXAMPLE
 scripts/fleet/merge-check.ps1 -Pr 693 -ReviewedHead 9835575
+
+.EXAMPLE
+scripts/fleet/merge-check.ps1 -Pr 833 -ReviewedHead f771eff -Main origin/website
+For a PR into the website branch: -Main is the base it compares against and fetches.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -82,9 +86,10 @@ if ($ReviewedHead -notmatch '^[0-9a-fA-F]{7,40}$') { Exit-Error "-ReviewedHead m
 if (-not $Head) {
     if ($Pr -le 0) { Exit-Error 'give -Pr (or -Head for a local check)' }
     $gh = if ($env:MERGE_CHECK_GH) { $env:MERGE_CHECK_GH } else { 'gh' }
-    $json = & $gh pr view "$Pr" --repo $Repo --json headRefOid 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $json) { Exit-Error "#$Pr couldn't be read" }
-    $Head = "$(($json -join "`n" | ConvertFrom-Json).headRefOid)"
+    # Not $json: PowerShell names ignore case, so that would be the -Json switch (#835).
+    $prJson = & $gh pr view "$Pr" --repo $Repo --json headRefOid 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $prJson) { Exit-Error "#$Pr couldn't be read" }
+    $Head = "$(($prJson -join "`n" | ConvertFrom-Json).headRefOid)"
     $remote = ($Main -split '/', 2)[0]
     if ($null -eq (Invoke-Git @('fetch', '--quiet', $remote, "+refs/pull/$Pr/head:refs/merge-check/pr-$Pr"))) { Exit-Error "the PR head couldn't be fetched" }
     if ($null -eq (Invoke-Git @('fetch', '--quiet', $remote, (($Main -split '/', 2)[1])))) { Exit-Error "$Main couldn't be fetched" }

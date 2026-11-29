@@ -6,6 +6,7 @@ import android.net.Network
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.CoreEventListener
 import app.mailcrane.core.OutboxFailure
+import app.mailcrane.core.OutboxStatus
 import app.mailcrane.core.SyncEngine
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
@@ -47,14 +48,15 @@ class OutboxSender
                 // Before anything sends: a message left "sending" by a stopped app is checked against the
                 // Sent folder. Doing this while another sender is busy could resend its message.
                 val accounts = accounts()
-                val engine = SyncEngine(dbPath, NoEvents)
-                for (account in accounts) {
-                    try {
-                        engine.recoverOutbox(account)
-                    } catch (_: SyncFailure) {
-                        // Offline: those messages stay "sending" until the next start.
-                    }
+                if (accounts == null) {
+                    // Unreadable now (#792): not "nothing to send". The worker tries again, and every
+                    // account's interrupted sends are checked before its first send (#838).
+                    ready.complete(Unit)
+                    OutboxWorker.schedule(context)
+                    return@launch
                 }
+                // Offline: those messages stay "sending", and are checked again before the next send.
+                sends.startUp(accounts) { recover(dbPath, it) }
                 ready.complete(Unit)
                 accounts.forEach(::kick)
                 if (accounts.isNotEmpty()) OutboxWorker.schedule(context)
@@ -68,7 +70,7 @@ class OutboxSender
 
         /** Sends every account's outbox now. */
         fun kickAll() {
-            scope.launch { accounts().forEach(::kick) }
+            scope.launch { accounts()?.forEach(::kick) ?: OutboxWorker.schedule(context) }
         }
 
         /**
@@ -76,48 +78,60 @@ class OutboxSender
          * rather than restarted: cancelling it mid-send would leave a message "sending".
          */
         fun kick(accountId: Long) {
-            val wake = wakeups.getOrPut(accountId) { Channel(Channel.CONFLATED) }
-            if (loops[accountId]?.isActive == true) {
-                wake.trySend(Unit)
-                return
-            }
-            loops[accountId] =
-                scope.launch {
-                    ready.await()
-                    while (true) {
-                        val status =
-                            try {
-                                sendOutbox(dbPath, accountId)
-                            } catch (_: SyncFailure) {
-                                null
-                            }
-                        if (status != null && status.remaining == 0u) {
-                            // Sent: save copies to the Sent folder (M2-07). Failures wait for the next sync.
-                            try {
-                                copies.replayActions(accountId)
-                            } catch (_: SyncFailure) {
-                                // Retried by the next sync or send.
-                            }
-                            break
-                        }
-                        val now = System.currentTimeMillis()
-                        val wait =
-                            status?.nextAttemptAt?.let { (it * 1_000 - now).coerceIn(MIN_WAIT_MS, MAX_WAIT_MS) }
-                                ?: DEFAULT_WAIT_MS
-                        withTimeoutOrNull(wait) { wake.receive() }
-                    }
+            val wake = wakeups.computeIfAbsent(accountId) { Channel(Channel.CONFLATED) }
+            // Atomic, as kicks come from several threads: never two loops for one account (#838 review).
+            var started = false
+            loops.compute(accountId) { _, running ->
+                if (running?.isActive == true) {
+                    wake.trySend(Unit)
+                    running
+                } else {
+                    started = true
+                    loop(accountId, wake)
                 }
-            OutboxWorker.schedule(context)
+            }
+            if (started) OutboxWorker.schedule(context)
         }
+
+        private fun loop(
+            accountId: Long,
+            wake: Channel<Unit>,
+        ): Job =
+            scope.launch {
+                ready.await()
+                while (true) {
+                    val status =
+                        try {
+                            sendAccount(dbPath, accountId)
+                        } catch (_: SyncFailure) {
+                            null
+                        }
+                    if (status != null && status.remaining == 0u) {
+                        // Sent: save copies to the Sent folder (M2-07). Failures wait for the next sync.
+                        try {
+                            copies.replayActions(accountId)
+                        } catch (_: SyncFailure) {
+                            // Retried by the next sync or send.
+                        }
+                        break
+                    }
+                    val now = System.currentTimeMillis()
+                    val wait =
+                        status?.nextAttemptAt?.let { (it * 1_000 - now).coerceIn(MIN_WAIT_MS, MAX_WAIT_MS) }
+                            ?: DEFAULT_WAIT_MS
+                    withTimeoutOrNull(wait) { wake.receive() }
+                }
+            }
 
         /** Makes sure the outbox is sent at [sendAt] (Unix seconds), even if the app isn't running then. */
         fun sendAt(sendAt: Long) = OutboxWorker.scheduleAt(context, sendAt)
 
-        private fun accounts(): List<Long> =
+        /** The accounts with queued mail; null when they can't be read, never an empty "nothing queued" (#792). */
+        private fun accounts(): List<Long>? =
             try {
                 outboxAccounts(dbPath)
             } catch (_: OutboxFailure) {
-                emptyList()
+                null
             }
 
         private object NoEvents : CoreEventListener {
@@ -131,5 +145,25 @@ class OutboxSender
 
             /** Opens once start-up recovery has run; every sender in the process waits for it. */
             val ready = CompletableDeferred<Unit>()
+
+            /** Every sender in the process, one at a time per account (#838 review). */
+            internal val sends = AccountSends()
+
+            /** Checks [accountId]'s messages left "sending" against its Sent folder. Blocking. */
+            private fun recover(
+                dbPath: String,
+                accountId: Long,
+            ) {
+                SyncEngine(dbPath, NoEvents).recoverOutbox(accountId)
+            }
+
+            /**
+             * Sends [accountId]'s outbox, after checking its interrupted sends if that hasn't succeeded yet,
+             * never while another sender of the account is busy. [OutboxWorker] sends through here too.
+             */
+            internal suspend fun sendAccount(
+                dbPath: String,
+                accountId: Long,
+            ): OutboxStatus = sends.send(accountId, { recover(dbPath, it) }) { sendOutbox(dbPath, it) }
         }
     }

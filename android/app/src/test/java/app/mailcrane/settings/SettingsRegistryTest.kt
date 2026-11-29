@@ -1,0 +1,155 @@
+package app.mailcrane.settings
+
+import android.app.Application
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.datastore.preferences.core.Preferences
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.push.UnifiedPushState
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class)
+class SettingsRegistryTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val app: Application = ApplicationProvider.getApplicationContext()
+    private val accounts = listOf(SearchAccount(1, "Ann"), SearchAccount(2, "Bob"))
+
+    private fun search(query: String) = searchSettings(query, accounts, app::getString)
+
+    @Test
+    fun everyStoredSettingIsInTheRegistry() {
+        // #772: the orphan test. Every DataStore key the app keeps is a setting in the registry, or named
+        // internal on purpose.
+        val stored =
+            DataStoreAppSettings::class.java.declaredFields
+                .filter { Preferences.Key::class.java.isAssignableFrom(it.type) }
+                .map {
+                    it.isAccessible = true
+                    (it.get(null) as Preferences.Key<*>).name
+                }
+        assertTrue("found the keys", stored.size > 10)
+        val registered = settingsRegistry.map { it.key }.toSet()
+        val missing = stored.filter { it !in registered && it !in internalSettingKeys }
+        assertEquals("settings missing from the registry", emptyList<String>(), missing)
+        // And the per-account settings.
+        for (key in listOf("signature", "save_sent", "account_color", "authserv_id", "rules", "sign_in")) {
+            assertTrue(key, settingsRegistry.any { it.key == key && it.scope == SettingScope.Account })
+        }
+        assertEquals("keys are unique", registered.size, settingsRegistry.size)
+        // The push switch is kept in its own SharedPreferences file (#816 review).
+        val push = UnifiedPushState::class.java
+
+        fun const(name: String) = push.getDeclaredField(name).apply { isAccessible = true }.get(null) as String
+        assertTrue("push switch", "${const("FILE")}.${const("KEY_ENABLED")}" in registered)
+    }
+
+    @Test
+    fun searchMatchesTitlesSummariesAndSynonymsIgnoringCaseAndAccents() {
+        for (query in listOf("theme", "DARK", "night", "Thème")) {
+            assertTrue(query, search(query).any { it.entry.key == "theme_mode" })
+        }
+        for (query in listOf("password", "sign in")) {
+            assertTrue(query, search(query).any { it.entry.key == "sign_in" })
+        }
+        // #816 review: punctuation, hyphens and several words.
+        assertTrue("wifi", search("wifi").any { it.entry.key == "background_download" })
+        assertTrue("sign off", search("sign off").any { it.entry.key == "signature" })
+        assertTrue("dark theme", search("dark theme").any { it.entry.key == "theme_mode" })
+        assertTrue("theme dark", search("theme dark").any { it.entry.key == "theme_mode" })
+        assertTrue("unifiedpush", search("UnifiedPush").any { it.entry.key == "unifiedpush.enabled" })
+        assertTrue(search("").isEmpty())
+        assertTrue(search("   ").isEmpty())
+        assertTrue(search("zzz-no-such-setting").isEmpty())
+    }
+
+    @Test
+    fun resultsSayWhereTheSettingLivesAndNameTheAccount() {
+        // The place only, not the setting's own title again (#816 review).
+        val theme = search("theme").first { it.entry.key == "theme_mode" }
+        assertEquals("Appearance", theme.breadcrumb)
+        val signatures = search("signature").filter { it.entry.key == "signature" }
+        assertEquals(listOf(1L, 2L), signatures.map { it.accountId })
+        assertEquals(listOf("Ann", "Bob"), signatures.map { it.breadcrumb })
+    }
+
+    @Test
+    fun settingsTheScreenHidesAreLeftOut() {
+        // #816 review: dynamic colour before Android 12, app-lock extras with the lock off, always-on sync
+        // with notifications off, the start view with no accounts.
+        val hidden = SettingsShown(sdk = 30, appLockOn = false, notificationsOn = false, accountCount = 0)
+
+        fun keys(q: String) = searchSettings(q, accounts, app::getString, hidden).map { it.entry.key }
+        assertTrue(keys("colours").none { it == "dynamic_color" })
+        assertTrue(keys("lock").none { it == "app_lock_timeout_seconds" || it == "app_lock_allow_screenshots" })
+        assertTrue(keys("battery").none { it == "always_on_sync" })
+        assertTrue(keys("open the app").none { it == "start_view" })
+        assertTrue("shown by default", search("colours").any { it.entry.key == "dynamic_color" })
+    }
+
+    @Test
+    fun twoAccountsWithOneNameAreToldApartByAddress() {
+        val named =
+            searchAccountNames(
+                listOf(
+                    Triple(1L, "Alex", "alex@example.org"),
+                    Triple(2L, "Alex", "alex@example.net"),
+                    Triple(3L, " ", "c@example.com"),
+                    Triple(4L, "Dana", "dana@example.org"),
+                ),
+            )
+        assertEquals(listOf("alex@example.org", "alex@example.net", "c@example.com", "Dana"), named.map { it.name })
+    }
+
+    @Test
+    fun theScreenSaysWhenNothingMatchesAndReadsEachResultWithItsPlace() {
+        val results = search("signature")
+        compose.setContent {
+            MailcraneTheme {
+                SettingsSearchContent(SettingsSearchState("signature", results, loaded = true), {}, { _, _, _ -> }, {})
+            }
+        }
+        compose.onAllNodesWithText("No settings match").assertCountEquals(0)
+        val first = results.first()
+        compose
+            .onAllNodes(hasContentDescription("${first.title}, in ${first.breadcrumb}"))
+            .assertCountEquals(1)
+    }
+
+    @Test
+    fun noMatchesSaysSo() {
+        compose.setContent {
+            MailcraneTheme {
+                SettingsSearchContent(
+                    SettingsSearchState("zzz", emptyList(), loaded = true),
+                    {},
+                    { _, _, _ -> },
+                    {},
+                )
+            }
+        }
+        compose.onNodeWithText("No settings match").assertExists()
+    }
+
+    @Test
+    fun noMatchesWaitsForTheAccounts() {
+        // #816 review: an account-only query mustn't flash "No settings match" before the accounts are read.
+        compose.setContent {
+            MailcraneTheme { SettingsSearchContent(SettingsSearchState("signature"), {}, { _, _, _ -> }, {}) }
+        }
+        compose.onAllNodesWithText("No settings match").assertCountEquals(0)
+    }
+}

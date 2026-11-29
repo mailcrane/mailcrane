@@ -39,7 +39,7 @@ pub fn list_threads(
     offset: u32,
     limit: u32,
 ) -> Result<Vec<ThreadSummary>, SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
     // Mail stored before threading existed, or by a sync that was cut off.
     threading::assign_new(&store, None).map_err(storage)?;
@@ -73,8 +73,15 @@ pub fn list_thread_messages(
     db_path: String,
     thread_id: i64,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
+    // As list_threads: a member stored by a sync that hasn't threaded it yet
+    // isn't missed (#745). Best effort: a busy or failed threading write (a
+    // sync holding the lock) still reads what is stored, never fails the read,
+    // which would empty an open conversation (#785 review).
+    if let Err(e) = threading::assign_new(&store, None) {
+        tracing::warn!(error = %e, "threading before reading a conversation failed");
+    }
     let rows = store
         .thread_messages(ThreadId(thread_id))
         .map_err(storage)?;
@@ -99,6 +106,17 @@ pub fn list_thread_messages(
             Ok(summary)
         })
         .collect()
+}
+
+/// A store error as the app hears it: a database held by another connection
+/// (a sync writing) is `Busy`, a passing state the app treats as such, not a
+/// storage failure (#798 review).
+fn store_failure(e: mailcrane_store::StoreError) -> SyncFailure {
+    if e.is_busy() {
+        failed(events::SyncErrorKind::Busy)
+    } else {
+        failed(events::SyncErrorKind::Storage)
+    }
 }
 
 #[cfg(test)]
@@ -184,5 +202,68 @@ mod tests {
             assert_eq!(message.account_id, account.0);
             assert_eq!(message.folder_id, folder.0);
         }
+    }
+    /// #745: a sync stores a member in another folder (an archived copy) and
+    /// announces it before threading it. Reading the conversation then still
+    /// includes it, as list_threads would.
+    #[test]
+    fn a_member_not_threaded_yet_is_in_its_conversation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let folder = |name: &str| {
+            store
+                .upsert_folder(&NewFolder {
+                    account_id: account,
+                    remote_name: name.into(),
+                    display_name: name.into(),
+                    delimiter: None,
+                    role: None,
+                    uidvalidity: None,
+                    uidnext: None,
+                    highestmodseq: None,
+                    is_subscribed: true,
+                    selectable: true,
+                    virtual_role: None,
+                })
+                .expect("folder")
+        };
+        let inbox = folder("INBOX");
+        let archive = folder("Archive");
+        store
+            .upsert_message_header(&header(inbox, 1, "a@x", "[]", "Plan"))
+            .expect("m");
+        threading::assign_new(&store, None).expect("thread");
+        let thread = store
+            .list_threads(inbox, 0, 10)
+            .expect("threads")
+            .first()
+            .map(|t| t.thread_id)
+            .expect("one thread");
+        // Stored by the Archive sync, not threaded yet.
+        store
+            .upsert_message_header(&header(archive, 7, "b@x", "[\"a@x\"]", "Re: Plan"))
+            .expect("m");
+        drop(store);
+        let messages = list_thread_messages(path, thread.0).expect("messages");
+        assert_eq!(
+            messages.len(),
+            2,
+            "the archived reply is in the conversation"
+        );
+        assert!(messages.iter().any(|m| m.folder_id == archive.0));
     }
 }

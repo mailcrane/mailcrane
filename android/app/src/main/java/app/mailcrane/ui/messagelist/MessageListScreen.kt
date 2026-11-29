@@ -44,6 +44,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
@@ -82,8 +83,11 @@ import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -96,6 +100,8 @@ import java.util.Locale
 fun MessageListScreen(
     folderId: Long,
     title: String,
+    /** The account whose mailbox this is, for what a closed conversation hands over (#839); null takes any. */
+    accountId: Long? = null,
     onOpenMessage: (Long) -> Unit,
     onCompose: (() -> Unit)? = null,
     composeFabModifier: Modifier = Modifier,
@@ -112,8 +118,6 @@ fun MessageListScreen(
     /** A sync found the account's sign-in expired (#663): re-read the accounts, so the banner shows. */
     onSignInExpired: () -> Unit = {},
     /** An Undo handed over by a conversation that closed while offering it (#571), and its "shown". */
-    handedUndo: UndoOffer? = null,
-    onHandedUndoShown: () -> Unit = {},
     viewModel: MessageListViewModel =
         hiltViewModel<MessageListViewModel, MessageListViewModel.Factory>(
             key = "folder-$folderId",
@@ -121,6 +125,8 @@ fun MessageListScreen(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Each time the list comes back on screen, it catches up on what it missed (#745).
+    LaunchedEffect(viewModel) { viewModel.onShown() }
     val shown by rememberUpdatedState(onShownMessages)
     LaunchedEffect(state.messages) { shown(state.messages.map { it.id }) }
     val snackbar = remember { SnackbarHostState() }
@@ -151,13 +157,20 @@ fun MessageListScreen(
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
-    val handedShown by rememberUpdatedState(onHandedUndoShown)
-    // A conversation's last Undo, handed over when it closed (#571): it joins the list's own offers, shown for
-    // what is left of its window like any other (#656).
-    LaunchedEffect(handedUndo) {
-        val offer = handedUndo ?: return@LaunchedEffect
-        viewModel.takeOffer(offer)
-        handedShown()
+    // What a closed conversation handed over (#571, #815): its Undo joins the list's own offers, for the time
+    // left, and a late swipe's refusal is said here.
+    // Only what belongs to this list's account, or any in All inboxes (#839).
+    LaunchedEffect(viewModel, accountId) {
+        viewModel.handedOffers.collect { handed ->
+            if (handed != null && viewModel.takesFor(handed.accountId, accountId)) viewModel.takeHanded(handed)
+        }
+    }
+    LaunchedEffect(viewModel, accountId) {
+        viewModel.handedNotices.collect { notice ->
+            if (notice != null && viewModel.takesFor(notice.accountId, accountId) && viewModel.takeNotice(notice)) {
+                snackbar.showSnackbar(resources.getString(notice.message))
+            }
+        }
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     var moving by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -603,6 +616,7 @@ private fun ThreadItem(
             left = swipe.left,
             a11yLabel = { threadSwipeA11yLabel(it, thread) },
             onSwipe = { swipe.onSwipeThread(thread, it) },
+            keepAway = { state.deleteForGoodThread == thread.threadId },
         ) {
             ThreadRow(
                 thread = thread,
@@ -768,6 +782,8 @@ internal fun SwipeableRow(
     onSwipe: (SwipeAction) -> Unit,
     /** Whether an action takes the row out of its list, so it stays swiped away until the list drops it. */
     removesRow: (SwipeAction) -> Boolean = ::swipeRemovesRow,
+    /** While true, a row swiped away stays away past [SWIPE_REMOVE_TIMEOUT_MS]: a question about it is open (#579). */
+    keepAway: () -> Boolean = { false },
     /**
      * For Settings' sample row (#553): when set, a swipe reports its direction (`true` for start to end)
      * instead of running [onSwipe], the row always springs straight back, and TalkBack gets one action per
@@ -815,6 +831,7 @@ internal fun SwipeableRow(
     val currentLeft by rememberUpdatedState(left)
     val currentOnSwipe by rememberUpdatedState(onSwipe)
     val currentRemovesRow by rememberUpdatedState(removesRow)
+    val currentKeepAway by rememberUpdatedState(keepAway)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
@@ -824,7 +841,14 @@ internal fun SwipeableRow(
                 val toward = currentOnSwipeToward
                 if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
-                    if (toward == null && currentRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                    if (toward == null && currentRemovesRow(action)) {
+                        // Back as soon as an open question about it is answered with Cancel (#882 review),
+                        // else after the timeout, and never while a question is still open.
+                        withTimeoutOrNull(SWIPE_REMOVE_TIMEOUT_MS) {
+                            snapshotFlow { currentKeepAway() }.dropWhile { !it }.first { !it }
+                        }
+                        snapshotFlow { currentKeepAway() }.first { !it }
+                    }
                     state.reset()
                 }
             }
