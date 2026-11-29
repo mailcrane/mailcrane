@@ -28,6 +28,10 @@ struct State {
     next: u32,
     /// Every grant_type seen, in order.
     grants: Vec<String>,
+    /// Refuse every refresh with this error code (not `invalid_grant`).
+    refuse: Option<String>,
+    /// Answer every request with 503 and an HTML page (an outage).
+    outage: bool,
 }
 
 impl State {
@@ -128,6 +132,19 @@ impl FakeTokenEndpoint {
         lock(&self.state).refresh_tokens.clear();
     }
 
+    /// Refuse every refresh with the OAuth error `code` (for example
+    /// `invalid_client`), or answer normally again with `None`.
+    pub fn refuse_refreshes(&self, code: Option<&str>) {
+        lock(&self.state).refuse = code.map(str::to_owned);
+    }
+
+    /// Answer every request with `503 Service Unavailable` and an HTML page,
+    /// as a provider in an outage or a proxy in front of it does, or answer
+    /// normally again.
+    pub fn outage(&self, down: bool) {
+        lock(&self.state).outage = down;
+    }
+
     /// Issue a new refresh token on every refresh.
     pub fn rotate_refresh_tokens(&self) {
         lock(&self.state).rotate = true;
@@ -149,6 +166,12 @@ fn answer(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
         )
     };
     let mut s = lock(state);
+    if s.outage {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            b"<html><body>Service unavailable</body></html>".to_vec(),
+        );
+    }
     let grant = field("grant_type");
     s.grants.push(grant.clone());
     match grant.as_str() {
@@ -172,6 +195,9 @@ fn answer(state: &Mutex<State>, body: &[u8]) -> (StatusCode, Vec<u8>) {
             )
         }
         "refresh_token" => {
+            if let Some(code) = s.refuse.clone() {
+                return error(&code);
+            }
             let old = field("refresh_token");
             if !s.refresh_tokens.contains(&old) {
                 return error("invalid_grant");

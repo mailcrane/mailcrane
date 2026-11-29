@@ -70,6 +70,7 @@ pub fn error_code(error: &SendError) -> &'static str {
         SendError::AccountNotFound => "account_not_found",
         SendError::InvalidSender => "invalid_sender",
         SendError::MissingCredentials => "missing_credentials",
+        SendError::SignInAgain => "sign_in_again",
         SendError::Storage => "storage",
         SendError::CannotConnect => "network",
         SendError::TlsFailure => "tls",

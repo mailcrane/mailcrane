@@ -48,7 +48,9 @@ The project's own workflows add new issues and PRs from this repository and move
 4. **Pull request merged:** set Status to **Done**, save, and switch it on.
 5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
 
-The lead sets the rest on dispatch and at each hand-off:
+**Status and Seat are automatic** (#753): `.github/workflows/board-sync.yml` runs `scripts/fleet/board-sync.ps1` on PR and issue events and every 30 minutes. A fleet PR's Status follows its state (draft: In progress; ready: In review; `needs-qa` without a QA label: QA), and its Seat comes from the body's `Owner: mailbot.<seat>` line, which every fleet PR carries (the template has it) and which counts only on the fleet account's own PRs. An issue follows the open fleet PR that closes it; otherwise `agent-ready` makes it Ready. A Status set by hand on an issue is left alone. The workflow uses the roadmap app's token, which needs Projects (read and write) on the organisation.
+
+The lead sets Group, Phase and Priority, and corrects anything by hand, with:
 
 ```powershell
 scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3
@@ -171,6 +173,7 @@ These came from things that cost time in the fleet's first days. The working lis
 - Memory: every Gradle run ends with `./gradlew --stop` (heavy.ps1 does it). When free memory drops under about 4 GB, the lead may call memory-short mode (no local builds; draft PRs, with CI as the compile and test check) until it lifts it.
 
 **Review**
+- UI specs and reviews apply `docs/design/ux-principles.md` (cite the principle numbers). QA checks P3, P7 and P8 on every device check (#771).
 - One full pass per PR: every finding in round 1, with the review tool run before posting, not after.
 - At most two rounds. Round 2 checks the fixes and anything new in the diff. After that only real bugs (crash, data loss, security, wrong behaviour) block; nits and new edge cases go into one follow-up issue that the dev files and links.
 - When edge cases keep coming, ask in round 1 for an oracle: a property or differential test.
@@ -246,7 +249,7 @@ It creates the worktrees, wires each one to Synapse, and opens one terminal wind
 
 If `sccache` is installed (`cargo install sccache --locked`), every seat builds through it with one shared cache in `.worktrees/sccache` (up to 10G), so a new worktree doesn't rebuild every dependency (#531). Each seat keeps its own `CARGO_TARGET_DIR`. Without sccache nothing changes; the script and `-DryRun` say which applies. It takes effect when seats start.
 
-**Disk space** (#615): each seat's cargo target directory grows by about 20 GB a day, because every source change leaves a new hash directory. The fleet deletes only what can be rebuilt or has a copy elsewhere: cargo or Gradle build output, and CI-built APKs of closed PRs. Never a worktree, a branch, uncommitted work, an open PR's artifacts, screenshots, or anything outside `.worktrees/`, without the maintainer (#474 rule 64). `scripts/fleet/disk-sweep.ps1` shows, in GB, what is stale: the workspace's own cargo build and incremental directories untouched for over 24 hours (the 8 newest of each crate or target always stay), and the APKs of closed PRs in `qa-artifacts`. It also reports what it never deletes: AVDs, system images, the Gradle caches, Temp and `qa-target`. It's a dry run by default. `-Apply -HeavyJobHeld` deletes, only when run through heavy.ps1 (so it holds the mutex) and no cargo, rustc or Java process is running, and only under `.worktrees/`. The lead runs it at the first wake-up of each day and whenever the drive has under 50 GB free, and adds "disk: X GB free, swept Y GB" to the report. `scripts/fleet/disk-sweep.test.ps1` checks its rules on a fixture.
+**Disk space** (#615): each seat's cargo target directory grows by about 20 GB a day, because every source change leaves a new hash directory. The fleet deletes only what can be rebuilt or has a copy elsewhere: cargo or Gradle build output, and CI-built APKs of closed PRs. Never a worktree, a branch, uncommitted work, an open PR's artifacts, screenshots, or anything outside `.worktrees/`, without the maintainer (#474 rule 64). `scripts/fleet/disk-sweep.ps1` shows, in GB, what is stale: the workspace's own cargo build and incremental directories untouched for over 24 hours (6 hours while the drive has under 50 GB free, #761) (the 8 newest of each crate or target always stay), and the APKs of closed PRs in `qa-artifacts`. It also reports what it never deletes: AVDs, system images, the Gradle caches, Temp and `qa-target`. It's a dry run by default. `-Apply -HeavyJobHeld` deletes, only when run through heavy.ps1 (so it holds the mutex) and no cargo, rustc or Java process is running, and only under `.worktrees/`. The lead runs it at the first wake-up of each day and whenever the drive has under 50 GB free, and adds "disk: X GB free, swept Y GB" to the report. `scripts/fleet/disk-sweep.test.ps1` checks its rules on a fixture.
 
 ## Known gaps
 

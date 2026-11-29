@@ -14,6 +14,11 @@ pub enum SyncErrorKind {
     Tls,
     /// The server refused the credentials.
     Auth,
+    /// The provider no longer accepts the account's sign-in: its OAuth
+    /// refresh token expired or was revoked (`invalid_grant`, RFC 6749
+    /// §5.2; weekly in Google's Testing mode). Nothing retries it; the user
+    /// signs in again for the same account (#663).
+    SignInAgain,
     /// The server sent something unexpected, or refused a command.
     Protocol,
     /// The server took too long.

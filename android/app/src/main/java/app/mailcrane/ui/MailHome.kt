@@ -1,5 +1,6 @@
 package app.mailcrane.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.BoundsTransform
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -12,10 +13,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,6 +30,8 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import app.mailcrane.R
+import app.mailcrane.ui.components.showUndo
+import app.mailcrane.ui.components.undoTimeLeft
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ComposeScreen
@@ -39,7 +40,7 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
-import kotlinx.coroutines.withTimeoutOrNull
+import java.io.Serializable
 
 /**
  * The signed-in part of the app: the mailbox, and the compose screen, which grows out of the compose
@@ -69,27 +70,25 @@ fun MailHome(
     var prefill by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val resources = LocalResources.current
-    // A sent message still waiting, as (outbox id, seconds), while Undo is offered.
-    var undoable by rememberSaveable { mutableStateOf<Pair<Long, Int>?>(null) }
+    // A sent message still waiting while Undo is offered. It keeps when it was sent, not only how long it
+    // waits: after a rotation the snackbar shows for what is left, never the full wait again (#656).
+    var undoable by rememberSaveable { mutableStateOf<PendingSend?>(null) }
     val undoSnackbar = remember { SnackbarHostState() }
     val undoer: UndoSendViewModel = hiltViewModel()
     val pending = undoable
     LaunchedEffect(pending) {
         if (pending == null) return@LaunchedEffect
-        val (outboxId, seconds) = pending
         // Offered for as long as the message waits; after that it's on its way.
-        val result =
-            withTimeoutOrNull(seconds * 1_000L) {
-                undoSnackbar.showSnackbar(
-                    message = resources.getString(R.string.undo_send_sending),
-                    actionLabel = resources.getString(R.string.undo_send_undo),
-                    duration = SnackbarDuration.Indefinite,
-                )
-            }
+        val undo =
+            undoSnackbar.showUndo(
+                message = resources.getString(R.string.undo_send_sending),
+                actionLabel = resources.getString(R.string.undo_send_undo),
+                timeLeftMs = pending.timeLeft(SystemClock.elapsedRealtime()),
+            )
         undoable = null
-        if (result == SnackbarResult.ActionPerformed) {
+        if (undo) {
             undoer.undo(
-                outboxId = outboxId,
+                outboxId = pending.outboxId,
                 onDraft = {
                     draft = DraftRequest(draftId = it)
                     reply = null
@@ -120,7 +119,9 @@ fun MailHome(
                                     )
                                 }
                         }
-                        if (result is ComposeResult.Undoable) undoable = result.outboxId to result.seconds
+                        if (result is ComposeResult.Undoable) {
+                            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
+                        }
                         if (result is ComposeResult.Scheduled) {
                             notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
                         }
@@ -223,4 +224,17 @@ internal fun ComposeOrMailbox(
             }
         }
     }
+}
+
+/**
+ * A sent message waiting [seconds] in the outbox while Undo is offered, sent at [sentAt] on
+ * `SystemClock.elapsedRealtime()`, which keeps counting through a rotation or the app's process ending.
+ */
+internal data class PendingSend(
+    val outboxId: Long,
+    val seconds: Int,
+    val sentAt: Long,
+) : Serializable {
+    /** What is left at [now] of the wait; 0 once the message is on its way (#656). */
+    fun timeLeft(now: Long): Long = undoTimeLeft(sentAt, now, seconds * 1_000L)
 }

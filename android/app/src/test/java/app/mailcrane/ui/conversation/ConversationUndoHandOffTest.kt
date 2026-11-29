@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -33,7 +34,7 @@ class ConversationUndoHandOffTest {
                 thread = listOf(threadMessage(1))
                 deleteRemoves = true
             }
-        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
         var closed = false
         var handed: UndoOffer? = null
         compose.setContent {
@@ -52,7 +53,7 @@ class ConversationUndoHandOffTest {
         compose.runOnIdle { vm.swipe(threadMessage(1), SwipeAction.DELETE) }
         compose.waitForIdle()
         assertTrue("the empty conversation closed", closed)
-        assertEquals("its Undo went to the list", UndoOffer(1, SwipeAction.DELETE), handed)
+        assertEquals("its Undo went to the list", UndoOffer(1, SwipeAction.DELETE, 0), handed)
         assertNull("and isn't left for the next opening", vm.undo.value.offer)
     }
 
@@ -60,7 +61,7 @@ class ConversationUndoHandOffTest {
     @Test
     fun leavingByBackHandsTheUndoToTheList() {
         val core = FakeThreadCore().apply { deleteRemoves = true }
-        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
         var shown by mutableStateOf(true)
         var handed: UndoOffer? = null
         compose.setContent {
@@ -83,7 +84,7 @@ class ConversationUndoHandOffTest {
         assertNull("still open (message 2 is left), so not handed yet", handed)
         shown = false
         compose.waitForIdle()
-        assertEquals(UndoOffer(1, SwipeAction.DELETE), handed)
+        assertEquals(UndoOffer(1, SwipeAction.DELETE, 0), handed)
         assertNull("not left for the next opening", vm.undo.value.offer)
     }
 }
