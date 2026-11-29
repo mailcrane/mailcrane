@@ -2,7 +2,7 @@
 title = "Troubleshooting"
 description = "Fixes for common problems, and how to report one safely."
 template = "page.html"
-weight = 4
+weight = 5
 +++
 
 ## Adding an account fails
