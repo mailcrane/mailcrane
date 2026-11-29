@@ -170,6 +170,11 @@ impl FolderSyncer<'_> {
             self.store.clear_held_syncs(&scope)?;
             return Ok(false);
         }
+        // Owed a re-read at once, not only once holding is given up (#961): keeping the old
+        // modseq asks for the change again only while the server's mod-sequences stay above it.
+        // A reset that lands on the stored value makes the next sync see "nothing changed", and
+        // the held change was lost. The debt is paid once nothing is queued on the message.
+        self.store.owe_flags(&applied.held_ids)?;
         let now = unix_now();
         let (count, since) = self.store.note_held_sync(&scope, now)?;
         if count <= HOLD_SYNCS && now.saturating_sub(since) < HOLD_SECS {

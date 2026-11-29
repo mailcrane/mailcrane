@@ -1114,6 +1114,25 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
     (store_state(&store, folder), server_state(&imap).await)
 }
 
+/// #961: the property test's minimal failing case, fixed. The server flags uid 4, the user marks it
+/// read here (queued), a message arrives, the server marks uid 4 read too, and its mod-sequences
+/// reset. The server's `\Flagged` must still reach the store, with every strategy.
+#[tokio::test]
+async fn a_flag_held_back_across_a_modseq_reset_is_not_lost() {
+    let steps = [
+        Step::ResetModseq,
+        Step::Remote(Op::Flag(3, 1)),
+        Step::Local(3, 0),
+        Step::Remote(Op::Deliver),
+        Step::Remote(Op::Flag(3, 0)),
+        Step::ResetModseq,
+    ];
+    for (quirk, _) in STRATEGIES {
+        let (store, server) = run_held(quirk, &steps).await;
+        assert_eq!(store, server, "{quirk:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
