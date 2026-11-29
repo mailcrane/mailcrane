@@ -1,0 +1,105 @@
+# Checks main's dependencies against the RustSec advisory database every hour (#1016, rule 127), so a
+# new advisory is seen once, on main, before it turns `cargo deny` red on every pull request. On
+# 29 Nov RUSTSEC-2026-0620 did that from about 16:40, and the first report came at 17:03.
+#
+# On an advisory it opens one issue labelled fleet, area:ci and incident, naming the advisory IDs, or
+# updates the open one when the IDs change (one comment per change, never one per hour). When main is
+# clear again it says so once on the open issue; the lead closes it (docs/fleet.md, "Advisories").
+# A run that fails without an advisory ID (the database couldn't be fetched) only warns.
+#
+# It reads nothing from issues or pull requests to decide (rule 96): only cargo-deny's output on main.
+name: Advisories
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories
+  cancel-in-progress: false
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          # Same version as rust-toolchain.toml.
+          toolchain: "1.100.0"
+
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny
+
+      - name: Check advisories
+        working-directory: core
+        run: |
+          set +e
+          cargo deny check advisories > "$RUNNER_TEMP/deny.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/deny.txt"
+          echo "$code" > "$RUNNER_TEMP/code.txt"
+          { grep -o -E 'RUSTSEC-[0-9]{4}-[0-9]{4}' "$RUNNER_TEMP/deny.txt" || true; } | sort -u | paste -sd ' ' > "$RUNNER_TEMP/ids.txt"
+          echo "exit $code; advisories: $(cat "$RUNNER_TEMP/ids.txt")"
+
+      - name: Open, update or clear the incident issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          code="$(cat "$RUNNER_TEMP/code.txt")"
+          ids="$(cat "$RUNNER_TEMP/ids.txt")"
+          short="${SHA:0:7}"
+          # The open incident issue this workflow made, if any (its title starts "Advisory on main").
+          open="$(gh issue list --repo "$REPO" --state open --label incident --search 'in:title "Advisory on main"' \
+            --json number,title --jq '[.[] | select(.title | startswith("Advisory on main"))][0] | if . then "\(.number)\t\(.title)" else "" end')"
+          number="${open%%$'\t'*}"
+          title_now="${open#*$'\t'}"
+          if [ "$code" = 0 ]; then
+            if [ -n "$open" ]; then
+              # Said once: skip when the newest comment is already the clear note.
+              last="$(gh issue view "$number" --repo "$REPO" --json comments --jq '.comments[-1].body // ""')"
+              case "$last" in
+                *"<!-- advisories:clear -->"*) echo "main is clear; #$number already says so" ;;
+                *) gh issue comment "$number" --repo "$REPO" --body "**Advisories:** \`cargo deny check advisories\` passes on main at \`$short\` again ([run]($RUN_URL)). The lead can close this once every open PR's CI has re-run (docs/fleet.md, \"Advisories\").
+          <!-- advisories:clear -->" ;;
+              esac
+            else
+              echo "main is clear"
+            fi
+            exit 0
+          fi
+          if [ -z "$ids" ]; then
+            echo "::warning title=Advisories::cargo deny failed without an advisory ID (the database may not have been fetched); see the log"
+            exit 0
+          fi
+          title="Advisory on main: $ids"
+          body="**Advisories (#1016):** \`cargo deny check advisories\` fails on main at \`$short\` ([run]($RUN_URL)) with: **$ids**.
+
+          Every pull request's lint job fails the same way until this is handled. What the lead does (docs/fleet.md, \"Advisories\", rule 127): read each advisory and decide whether Mailcrane is affected, then dispatch a patched-version bump, or a \`deny.toml\` ignore with its reason, as one PR that jumps the queue."
+          if [ -z "$open" ]; then
+            gh issue create --repo "$REPO" --title "$title" --label fleet --label area:ci --label incident --body "$body"
+          elif [ "$title_now" != "$title" ]; then
+            gh issue edit "$number" --repo "$REPO" --title "$title"
+            gh issue comment "$number" --repo "$REPO" --body "$body"
+          else
+            echo "#$number already names $ids"
+          fi
+          exit 1
