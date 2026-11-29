@@ -97,6 +97,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
+import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
@@ -231,6 +232,17 @@ fun MessageScreen(
         )
     }
     var snoozing by rememberSaveable { mutableStateOf(false) }
+    var colouring by rememberSaveable { mutableStateOf(false) }
+    val ready = state as? MessageState.Ready
+    // The message went (or reloads): the sheet doesn't come back by itself.
+    LaunchedEffect(ready == null) { if (ready == null) colouring = false }
+    if (colouring && ready != null) {
+        ColourFlagSheet(
+            on = ready.message.colourFlags.toSet(),
+            onToggle = viewModel::setColourFlag,
+            onDismiss = { colouring = false },
+        )
+    }
     val askNotifications = rememberNotificationPermissionRequest()
     if (snoozing) {
         SnoozeSheet(
@@ -267,6 +279,7 @@ fun MessageScreen(
                 onToggleFlag = viewModel::toggleFlag,
                 onMove = viewModel::moveTo,
                 onSnooze = { snoozing = true },
+                onColourFlags = { colouring = true },
                 onCreateRule =
                     onCreateRule?.let { create ->
                         {

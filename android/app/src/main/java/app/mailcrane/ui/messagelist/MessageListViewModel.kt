@@ -6,6 +6,7 @@ import app.mailcrane.R
 import app.mailcrane.core.AccountSyncFailure
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.BulkSelection
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -86,6 +87,18 @@ data class MessageListState(
         get() =
             messages.filter { it.id in selectedMessages }.all { it.isFlagged } &&
                 threads.filter { it.threadId in selectedThreads }.all { it.isFlagged }
+
+    /**
+     * The colour flags every selected row has, ticked in the selection's sheet (#262): a ticked one clears,
+     * an unticked one sets. A conversation counts the colours every one of its messages has (#944 review).
+     */
+    val selectedColourFlags: Set<ColourFlag>
+        get() {
+            val rows =
+                messages.filter { it.id in selectedMessages }.map { it.colourFlags.toSet() } +
+                    threads.filter { it.threadId in selectedThreads }.map { it.colourFlagsOnAll.toSet() }
+            return rows.reduceOrNull { all, row -> all intersect row }.orEmpty()
+        }
 
     /** The accounts of the selected rows (0 for rows outside the Unified Inbox, which name none). */
     val selectedAccounts: Set<Long>
@@ -242,6 +255,20 @@ class MessageListViewModel
         private var window = PAGE_SIZE
 
         private val reading = Mutex()
+
+        private val _colourNotice = MutableStateFlow(false)
+
+        // Accounts whose "shown" couldn't be saved: not raised again from this list (#944 review), or a failing
+        // write would show the notice over and over.
+        // Declared before `init` too, which reads it at once.
+        private val unsaved = mutableSetOf<Long>()
+
+        /**
+         * Whether to say colours are kept on this phone (#262). Declared before `init`, which reads it at once with an immediate
+         * dispatcher. State, not a one-off notice: only the list on
+         * screen shows it, and it is marked shown ([colourNoticeShown]) once its snackbar has appeared.
+         */
+        val colourNotice: StateFlow<Boolean> = _colourNotice.asStateFlow()
 
         private var shownBefore = false
 
@@ -715,7 +742,61 @@ class MessageListViewModel
                 reload()
                 refresh()
             }
+            // "Colours are kept on this phone" (#262): as it happens, and any a background replay couldn't
+            // show. Listening first, then the first check, so an event between them isn't missed.
+            viewModelScope.launch {
+                core.events.filter { it is CoreEvent.ColourFlagsLocalOnly }.collect { checkColourNotices() }
+            }
+            viewModelScope.launch { checkColourNotices() }
         }
+
+        private suspend fun checkColourNotices() {
+            val pending =
+                try {
+                    core.pendingColourNotices()
+                } catch (_: ActionFailure) {
+                    return
+                }
+            if (pending.any { it !in unsaved }) _colourNotice.value = true
+        }
+
+        /**
+         * The accounts to tell now, read again just before showing (#944 review): another folder's list may have
+         * shown and marked them since this one raised its flag. Empty: nothing to show, and the flag goes down.
+         */
+        suspend fun colourNoticeAccounts(): List<Long> {
+            val pending =
+                try {
+                    core.pendingColourNotices().filter { it !in unsaved }
+                } catch (_: ActionFailure) {
+                    emptyList()
+                }
+            if (pending.isEmpty()) _colourNotice.value = false
+            return pending
+        }
+
+        /** The notice for [accounts] is on screen: exactly those are marked shown, not any added since. */
+        fun colourNoticeShown(accounts: List<Long>) {
+            _colourNotice.value = false
+            viewModelScope.launch {
+                for (account in accounts) {
+                    try {
+                        core.colourNoticeShown(account)
+                    } catch (_: ActionFailure) {
+                        // Shown again by the next list: better twice than never, but not again from this one.
+                        unsaved += account
+                    }
+                }
+                // One that arrived while it was on screen: shown next.
+                checkColourNotices()
+            }
+        }
+
+        /** Sets ([on]) or clears colour flag [flag] on the selection (#262), with Undo, then ends selecting. */
+        fun colourFlagSelection(
+            flag: ColourFlag,
+            on: Boolean,
+        ) = runBulk(MessageAction.ColourFlag(flag, on), BulkUndoKind.COLOURED)
 
         /**
          * The list is on screen again (back from a message or a conversation, which replace it in single
@@ -874,7 +955,7 @@ class MessageListViewModel
     }
 
 /** What a bulk action did, for its snackbar. */
-enum class BulkUndoKind { ARCHIVED, DELETED, DELETED_FOR_GOOD, MOVED }
+enum class BulkUndoKind { ARCHIVED, DELETED, DELETED_FOR_GOOD, MOVED, COLOURED }
 
 /** An Undo the list offers, made at [offeredAt] on the ViewModel's [UndoClock] (#656). */
 sealed interface ListUndoOffer {

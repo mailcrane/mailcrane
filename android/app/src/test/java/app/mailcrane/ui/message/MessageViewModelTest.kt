@@ -4,6 +4,7 @@ import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
@@ -32,6 +33,7 @@ import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.errorText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -230,9 +232,20 @@ private class FakeMessageCore(
         action: MessageAction,
     ) {
         assertEquals(ID, messageId)
+        holdNext?.let {
+            holdNext = null
+            it.await()
+        }
         actionFailure?.let { throw it }
+        if (action == refuse) throw ActionFailure.NotFound()
         actions += action
     }
+
+    /** The next action waits for this before it lands. */
+    var holdNext: CompletableDeferred<Unit>? = null
+
+    /** This action is refused. */
+    var refuse: MessageAction? = null
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -655,6 +668,42 @@ class MessageViewModelTest {
             vm.archive()
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.NO_ARCHIVE_FOLDER), vm.effects.first())
             assertTrue(vm.state.value is MessageState.Ready)
+        }
+
+    @Test
+    fun quickColourTicksReachTheCoreInTheOrderTheyWereMade() =
+        runTest {
+            // #944 review: on then off at once; the first is slow. Without one-at-a-time, off lands first.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            val slow = CompletableDeferred<Unit>()
+            core.holdNext = slow
+            vm.setColourFlag(ColourFlag.WORK, on = true)
+            vm.setColourFlag(ColourFlag.WORK, on = false)
+            slow.complete(Unit)
+            runCurrent()
+            val on = MessageAction.ColourFlag(ColourFlag.WORK, true)
+            val off = MessageAction.ColourFlag(ColourFlag.WORK, false)
+            assertEquals(listOf(on, off), core.actions)
+            assertTrue(ready(vm).message.colourFlags.isEmpty())
+        }
+
+    @Test
+    fun aRefusedColourGoesBackAloneAndAnotherMadeMeanwhileStays() =
+        runTest {
+            // #944 review: Work is refused after Later was ticked; only Work goes back.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            val slow = CompletableDeferred<Unit>()
+            core.holdNext = slow
+            core.refuse = MessageAction.ColourFlag(ColourFlag.WORK, true)
+            vm.setColourFlag(ColourFlag.WORK, on = true)
+            vm.setColourFlag(ColourFlag.LATER, on = true)
+            assertEquals(listOf(ColourFlag.WORK, ColourFlag.LATER), ready(vm).message.colourFlags)
+            slow.complete(Unit)
+            runCurrent()
+            assertEquals(listOf(ColourFlag.LATER), ready(vm).message.colourFlags)
+            assertEquals(listOf(MessageAction.ColourFlag(ColourFlag.LATER, true)), core.actions)
         }
 
     @Test

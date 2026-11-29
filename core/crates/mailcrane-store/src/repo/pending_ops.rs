@@ -569,6 +569,35 @@ fn revert_local(
     folder: FolderId,
     m: OpMessage,
 ) -> Result<bool, StoreError> {
+    // Undoing a colour that was set: only the server's keywords go back. A copy kept on the phone
+    // from before stays (#944 review); clearing it is for a real removal, not an undo.
+    if let OpKind::AddKeyword(label) = kind {
+        let n = tx.execute(
+            &format!(
+                "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
+                keywords_with(false)
+            ),
+            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+        )?;
+        return Ok(n > 0);
+    }
+    // Undoing a clear: the server's keyword goes back, and on an account whose
+    // server keeps colours on this device (it has a `local_colour_notice` row,
+    // never removed) the kept copy the clear dropped goes back too, or the next
+    // flag sync would lose it (#944 review).
+    if let OpKind::RemoveKeyword(label) = kind {
+        let back = apply_local(tx, OpKind::AddKeyword(label), folder, m)?;
+        let kept_here: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM local_colour_notice WHERE account_id = \
+             (SELECT account_id FROM folders WHERE id = ?1))",
+            params![folder.0],
+            |r| r.get(0),
+        )?;
+        if back && kept_here {
+            local_colour_in(tx, folder, m, label, true)?;
+        }
+        return Ok(back);
+    }
     match kind.opposite() {
         Some(opposite) => apply_local(tx, opposite, folder, m),
         None => {
