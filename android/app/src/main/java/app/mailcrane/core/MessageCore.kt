@@ -37,6 +37,16 @@ interface MessageCore {
         action: MessageAction,
     )
 
+    /**
+     * Like [applyAction], and with [undoable] the core holds the server change for the Undo window, so the list
+     * can take it back (#640, #1008). [MailboxCore.swipeAction] is the real one. @throws ActionFailure
+     */
+    suspend fun swipeAction(
+        messageId: Long,
+        action: MessageAction,
+        undoable: Boolean,
+    ) = applyAction(messageId, action)
+
     /** How the message can be unsubscribed from, or null (M4-10). Reads only the database. */
     suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? = null
 

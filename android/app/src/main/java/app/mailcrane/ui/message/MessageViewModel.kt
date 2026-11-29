@@ -18,12 +18,18 @@ import app.mailcrane.core.SnoozeFailure
 import app.mailcrane.core.SnoozeInfo
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UnsubscribeFailure
 import app.mailcrane.core.UnsubscribeInfo
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.MARK_READ_DELAY_MS
 import app.mailcrane.settings.MarkReadMode
+import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.undoTimeLeft
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.messagelist.UndoHandOff
+import app.mailcrane.ui.messagelist.UndoOffer
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -168,6 +174,8 @@ class MessageViewModel
         private val linkCleaner: LinkCleaner,
         private val linkChecker: LinkChecker,
         private val senderTrust: SenderTrustChanges,
+        private val clock: UndoClock,
+        private val handOff: UndoHandOff,
         @Assisted openedId: Long,
     ) : ViewModel() {
         /**
@@ -336,11 +344,48 @@ class MessageViewModel
                 }
         }
 
-        /** Moves the message to the account's Archive folder; then [MessageEffect.Left]. */
-        fun archive() = act(MessageAction.Archive, close = MessageEffect.Left)
+        /**
+         * Moves the message to the account's Archive folder, then [MessageEffect.Left]. Held like a swipe, so the
+         * list shows "Archived · Undo" for it, a message of [accountId] (#1008).
+         */
+        fun archive(accountId: Long) = actWithUndo(MessageAction.Archive, SwipeAction.ARCHIVE, accountId)
 
-        /** Moves the message to Trash (or deletes it for good if it's in Trash); then [MessageEffect.Left]. */
-        fun delete() = act(MessageAction.Delete, close = MessageEffect.Left)
+        /**
+         * Moves the message to Trash with Undo, as [archive] does (#1008). [inTrash]: it is in Trash already, so
+         * it is deleted for good, with nothing to undo and no offer. Then [MessageEffect.Left].
+         */
+        fun delete(
+            accountId: Long,
+            inTrash: Boolean,
+        ) = if (inTrash) {
+            act(MessageAction.Delete, close = MessageEffect.Left)
+        } else {
+            actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
+        }
+
+        /**
+         * [action] through the core's held path (as a swipe, #640), then its Undo handed to the list and
+         * [MessageEffect.Left] (#1008). The offer's time starts before the call, where the core's hold starts, and
+         * one already spent isn't handed over. A refusal is said as [act] says it, with no offer.
+         */
+        private fun actWithUndo(
+            action: MessageAction,
+            swipe: SwipeAction,
+            accountId: Long,
+        ) {
+            viewModelScope.launch {
+                val offeredAt = clock.now()
+                try {
+                    core.swipeAction(messageId, action, undoable = true)
+                } catch (e: ActionFailure) {
+                    refused(e)
+                    return@launch
+                }
+                val offer = UndoOffer(messageId, swipe, offeredAt)
+                if (undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS) > 0) handOff.handToList(offer, accountId)
+                _effects.send(MessageEffect.Left)
+            }
+        }
 
         /** Moves the message to folder [folderId]; then [MessageEffect.Left]. */
         fun moveTo(folderId: Long) = act(MessageAction.Move(folderId), close = MessageEffect.Left)
@@ -498,18 +543,23 @@ class MessageViewModel
                     if (close != null) _effects.send(close)
                 } catch (e: ActionFailure) {
                     onRefused()
-                    val reason =
-                        when (e) {
-                            is ActionFailure.NoArchiveFolder -> ActionRefusal.NO_ARCHIVE_FOLDER
-                            is ActionFailure.AlreadyArchived -> ActionRefusal.ALREADY_ARCHIVED
-                            is ActionFailure.Waking -> ActionRefusal.LEAVING_WHILE_WAKING
-                            else -> ActionRefusal.FAILED
-                        }
-                    // Waking: the message now shows as waking, with these actions disabled until it lands.
-                    if (e is ActionFailure.Waking) snoozeRefresh.trySend(Unit)
-                    _effects.send(MessageEffect.ActionRefused(reason))
+                    refused(e)
                 }
             }
+        }
+
+        /** Says why the core refused an action. */
+        private suspend fun refused(e: ActionFailure) {
+            val reason =
+                when (e) {
+                    is ActionFailure.NoArchiveFolder -> ActionRefusal.NO_ARCHIVE_FOLDER
+                    is ActionFailure.AlreadyArchived -> ActionRefusal.ALREADY_ARCHIVED
+                    is ActionFailure.Waking -> ActionRefusal.LEAVING_WHILE_WAKING
+                    else -> ActionRefusal.FAILED
+                }
+            // Waking: the message now shows as waking, with these actions disabled until it lands.
+            if (e is ActionFailure.Waking) snoozeRefresh.trySend(Unit)
+            _effects.send(MessageEffect.ActionRefused(reason))
         }
 
         /**
