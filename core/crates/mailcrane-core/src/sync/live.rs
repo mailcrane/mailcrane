@@ -539,25 +539,32 @@ impl Conn for ImapConn<'_> {
         // One writer per account: a sync the app started finishes first.
         let lock = self.write_lock.clone();
         let _writing = lock.lock().await;
-        self.sync_inbox().await?;
-        // What a sync from the app does next, so mail that arrives live is
-        // treated the same: rules on new inbox mail (M4-09), the actions
-        // they queue, and threading (M4-02). A failure in these only leaves
-        // the work for the next sync.
-        let now = unix_now();
-        if crate::rules::apply_new(self.store, self.account, now, self.listener).is_ok() {
-            let session = self.session.as_mut().ok_or(SyncErrorKind::Network)?;
-            let replayed =
-                crate::actions::replay(self.store, session, self.listener, self.account, now).await;
-            // Carrying out actions may select other folders, and IDLE
-            // watches the selected one: select the inbox again, catching
-            // anything that arrived meanwhile.
-            if replayed.is_ok_and(|r| r.done > 0 || r.failed > 0) {
-                self.sync_inbox().await?;
+        let result: Result<(), SyncErrorKind> = async {
+            self.sync_inbox().await?;
+            // What a sync from the app does next, so mail that arrives live is
+            // treated the same: rules on new inbox mail (M4-09), the actions
+            // they queue, and threading (M4-02). A failure in these only leaves
+            // the work for the next sync.
+            let now = unix_now();
+            if crate::rules::apply_new(self.store, self.account, now, self.listener).is_ok() {
+                let session = self.session.as_mut().ok_or(SyncErrorKind::Network)?;
+                let replayed =
+                    crate::actions::replay(self.store, session, self.listener, self.account, now)
+                        .await;
+                // Carrying out actions may select other folders, and IDLE
+                // watches the selected one: select the inbox again, catching
+                // anything that arrived meanwhile.
+                if replayed.is_ok_and(|r| r.done > 0 || r.failed > 0) {
+                    self.sync_inbox().await?;
+                }
             }
+            Ok(())
         }
-        let _ = crate::threading::assign_new(self.store, Some(self.account));
-        Ok(())
+        .await;
+        // Even when a step failed, headers already stored are threaded and
+        // announced, so an open conversation picks them up (#745, #785 review).
+        crate::threading::assign_new_and_announce(self.store, self.account, self.listener);
+        result
     }
 
     async fn idle(

@@ -40,13 +40,19 @@ async fn setup() -> Setup {
 
 /// [`setup`] with `store`.
 async fn setup_with(store: Store) -> Setup {
-    let server = FakeJmap::builder()
+    setup_faulted(store, &[]).await
+}
+
+/// [`setup_with`] on a server with `faults`.
+async fn setup_faulted(store: Store, faults: &[mailcrane_testkit::Fault]) -> Setup {
+    let mut builder = FakeJmap::builder()
         .email(email("m1", "mb-inbox", "2026-11-20T08:00:00Z", true))
         .email(email("m2", "mb-inbox", "2026-11-25T08:00:00Z", false))
-        .email(email("s1", "mb-sent", "2026-11-24T08:00:00Z", true))
-        .start()
-        .await
-        .expect("server");
+        .email(email("s1", "mb-sent", "2026-11-24T08:00:00Z", true));
+    for fault in faults {
+        builder = builder.fault(fault.clone());
+    }
+    let server = builder.start().await.expect("server");
     let account = store
         .insert_jmap_account(
             &NewAccount {
@@ -1217,6 +1223,9 @@ enum Step {
     Local(usize, usize),
     Undo,
     Replay,
+    /// #655: Undo of the newest action lands while a replay runs, after this
+    /// many yields.
+    UndoDuringReplay(u8),
     /// Another client sets or clears a keyword on m1 or m2.
     Elsewhere(usize, usize, bool),
     Sync,
@@ -1231,6 +1240,7 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (0..2usize, 0..4usize).prop_map(|(m, a)| Step::Local(m, a)),
         1 => Just(Step::Undo),
         2 => Just(Step::Replay),
+        1 => (0u8..24).prop_map(Step::UndoDuringReplay),
         3 => (0..2usize, 0..2usize, any::<bool>()).prop_map(|(m, k, on)| Step::Elsewhere(m, k, on)),
         2 => Just(Step::Sync),
     ]
@@ -1277,6 +1287,20 @@ async fn run_held(steps: &[Step]) -> Result<(), String> {
             }
             Step::Replay => {
                 j.replay_actions(0).await.expect("replay");
+            }
+            Step::UndoDuringReplay(yields) => {
+                let id = acted.pop();
+                let replaying = j.replay_actions(0);
+                let undoing = async {
+                    for _ in 0..*yields {
+                        tokio::task::yield_now().await;
+                    }
+                    if let Some(id) = id {
+                        let _ = undo(&s.store, id, &NoListener);
+                    }
+                };
+                let (replayed, ()) = tokio::join!(replaying, undoing);
+                replayed.expect("replay");
             }
             Step::Elsewhere(m, k, on) => elsewhere(&s, IDS[*m], KEYWORDS[*k], *on).await,
             Step::Sync => {
@@ -1357,5 +1381,104 @@ async fn an_agreeing_change_is_still_asked_for_again_after_an_undo() {
         seen_flagged(&s.store, inbox, "Subject m2"),
         (true, false),
         "read, as on the server"
+    );
+}
+
+/// #708 on JMAP: a change held back past the limit lets the Email state move
+/// on, and once the action is gone the owed `Email/get` brings the server's
+/// keywords back.
+#[tokio::test]
+async fn a_change_held_past_the_limit_is_owed_and_paid_once_the_action_is_gone() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    apply_action(&s.store, &[m2], Action::MarkRead, 0, &NoListener).expect("mark read");
+    elsewhere(&s, "m2", "$flagged", true).await;
+    j.sync_folder(inbox).await.expect("first held sync");
+    let held_at = s.store.jmap_state(s.account, "Email").expect("state");
+    // One more than incremental::HOLD_SYNCS (10).
+    for _ in 0..10 {
+        j.sync_folder(inbox).await.expect("held sync");
+    }
+    assert_ne!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        held_at,
+        "the Email state moved on"
+    );
+    assert!(undo(&s.store, m2, &NoListener).expect("undo"));
+    j.sync_folder(inbox).await.expect("sync after undo");
+    assert_eq!(
+        seen_flagged(&s.store, inbox, "Subject m2"),
+        (false, true),
+        "the owed re-read brought the flag"
+    );
+}
+
+/// #655 on JMAP: an Undo that lands while `Email/set` is on its way (the
+/// fake holds it until the test has called `undo`) is too late, and the
+/// delete still reaches the server. Before, the op still looked untried, so
+/// Undo put the message back here while the server moved it to Trash.
+#[tokio::test]
+async fn an_undo_while_the_change_is_being_sent_is_too_late() {
+    use mailcrane_core::actions::{apply_action, undo, Action};
+    let hold = mailcrane_testkit::Hold::new();
+    let s = setup_faulted(
+        Store::open_in_memory().expect("store"),
+        &[mailcrane_testkit::Fault::HoldOnce {
+            text: "Email/set".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    apply_action(&s.store, &[m2], Action::Delete, 0, &NoListener).expect("delete");
+    let replaying = j.replay_actions(0);
+    let undoing = async {
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
+        let undone = undo(&s.store, m2, &NoListener).expect("runs");
+        hold.release();
+        undone
+    };
+    let (report, undone) = tokio::join!(replaying, undoing);
+    assert!(!undone, "too late: the server is changing it");
+    assert_eq!(report.expect("replay").done, 1);
+    assert!(
+        !subjects(&s.store, inbox).contains(&"Subject m2".to_string()),
+        "stays deleted here"
+    );
+    assert_eq!(
+        s.server.email_mailboxes("m2").expect("still on server"),
+        vec!["mb-trash".to_string()]
     );
 }

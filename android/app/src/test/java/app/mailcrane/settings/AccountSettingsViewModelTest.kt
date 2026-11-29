@@ -1,9 +1,23 @@
 package app.mailcrane.settings
 
+import app.mailcrane.core.AccountDetails
+import app.mailcrane.core.AccountDetailsCore
+import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.AccountSettingsCore
 import app.mailcrane.core.AccountSignature
+import app.mailcrane.core.ConnectionSecurity
+import app.mailcrane.core.RuleActionInfo
+import app.mailcrane.core.RuleConditionInfo
+import app.mailcrane.core.RuleInfo
+import app.mailcrane.core.RuleInput
+import app.mailcrane.core.RulesCore
+import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.SaveSentSetting
+import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SettingsFailure
+import app.mailcrane.core.SignInKind
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -12,6 +26,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -170,4 +185,104 @@ class AccountSettingsViewModelTest {
         )
         assertFalse(refreshed)
     }
+
+    @Test
+    fun theAccountPageReadsTheDetailsAndCountsTheRulesItsRulesPageLists() {
+        // #775: this account's rules and the ones for every account, not another account's.
+        val rules = PageRules(listOf(rule(1, null), rule(2, 7), rule(3, 8)))
+        val details = PageDetails(IMAP_DETAILS)
+        val vm = AccountPageViewModel(details, rules, 7)
+        vm.refresh()
+        assertEquals(IMAP_DETAILS, vm.state.value.details)
+        assertEquals(2, vm.state.value.ruleCount)
+        assertFalse(vm.state.value.detailsFailed)
+
+        // A rule added on the Rules page counts when the page shows again.
+        rules.rules += rule(4, 7)
+        vm.refresh()
+        assertEquals(3, vm.state.value.ruleCount)
+    }
+
+    @Test
+    fun aFailedReadKeepsWhatWasShownAndSaysSoOnlyWhenThereIsNothing() {
+        val rules = PageRules(listOf(rule(1, 7)))
+        val details = PageDetails(null, failing = true)
+        val vm = AccountPageViewModel(details, rules, 7)
+        vm.refresh()
+        assertTrue(vm.state.value.detailsFailed)
+        assertNull(vm.state.value.details)
+
+        details.failing = false
+        details.details = IMAP_DETAILS
+        vm.refresh()
+        details.failing = true
+        rules.failing = true
+        vm.refresh()
+        assertEquals(IMAP_DETAILS, vm.state.value.details)
+        assertFalse(vm.state.value.detailsFailed)
+        assertEquals(1, vm.state.value.ruleCount)
+    }
+}
+
+internal val IMAP_DETAILS =
+    AccountDetails(
+        protocol = AccountProtocol.IMAP,
+        signIn = SignInKind.PASSWORD,
+        username = "ann@example.com",
+        incoming = ServerConfig("imap.example.com", 993u, ConnectionSecurity.TLS),
+        outgoing = ServerConfig("smtp.example.com", 587u, ConnectionSecurity.START_TLS),
+    )
+
+private fun rule(
+    id: Long,
+    accountId: Long?,
+) = RuleInfo(
+    id,
+    RuleInput(
+        accountId = accountId,
+        name = "Rule $id",
+        enabled = true,
+        matchAll = true,
+        stopProcessing = false,
+        conditions = listOf(RuleConditionInfo.Subject("x")),
+        actions = listOf(RuleActionInfo.Flag),
+    ),
+)
+
+private class PageDetails(
+    var details: AccountDetails?,
+    var failing: Boolean = false,
+) : AccountDetailsCore {
+    override suspend fun accountDetails(accountId: Long): AccountDetails? {
+        if (failing) throw SyncFailure.Failed(SyncErrorKind.STORAGE)
+        return details
+    }
+}
+
+private class PageRules(
+    var rules: List<RuleInfo>,
+) : RulesCore {
+    var failing = false
+
+    override suspend fun listRules(): List<RuleInfo> {
+        if (failing) throw RulesFailure.Storage()
+        return rules
+    }
+
+    override suspend fun saveRule(
+        id: Long?,
+        rule: RuleInput,
+    ): Long = 0L
+
+    override suspend fun deleteRule(id: Long) = Unit
+
+    override suspend fun setRuleEnabled(
+        id: Long,
+        enabled: Boolean,
+    ) = Unit
+
+    override suspend fun moveRule(
+        id: Long,
+        index: Int,
+    ) = Unit
 }

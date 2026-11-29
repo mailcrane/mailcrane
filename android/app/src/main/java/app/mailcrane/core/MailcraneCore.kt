@@ -54,7 +54,10 @@ interface MailcraneCore {
         password: String,
     ): Long = throw AddAccountException.NotReady()
 
-    /** The saved accounts, oldest first (M4-01). */
+    /**
+     * The saved accounts, oldest first (M4-01). @throws SyncFailure when they can't be read: never an empty
+     * list for a failure, which would look like no accounts at all (#792).
+     */
     suspend fun listAccounts(): List<AccountSummary> = emptyList()
 
     /**
@@ -119,11 +122,7 @@ class UniffiMailcraneCore(
 
     override suspend fun listAccounts(): List<AccountSummary> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                app.mailcrane.core.listAccounts(dbPath)
-            } catch (_: SyncFailure) {
-                emptyList()
-            }
+            app.mailcrane.core.listAccounts(dbPath)
         }
 
     override suspend fun removeAccount(accountId: Long) =

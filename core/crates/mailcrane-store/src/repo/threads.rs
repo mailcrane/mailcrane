@@ -12,6 +12,8 @@ use rusqlite::params;
 pub struct UnthreadedMessage {
     pub id: MessageId,
     pub account_id: AccountId,
+    /// Its folder, so whoever threads it can say which folders changed (#745).
+    pub folder_id: FolderId,
     pub message_id_header: Option<String>,
     pub in_reply_to: Option<String>,
     pub references_json: String,
@@ -68,7 +70,7 @@ impl Store {
     ) -> Result<Vec<UnthreadedMessage>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, f.account_id, m.message_id_header, m.in_reply_to, m.references_json, \
-             m.subject, m.date FROM messages m JOIN folders f ON f.id = m.folder_id \
+             m.subject, m.date, m.folder_id FROM messages m JOIN folders f ON f.id = m.folder_id \
              WHERE m.thread_id IS NULL AND (?1 IS NULL OR f.account_id = ?1) ORDER BY m.id",
         )?;
         let rows = stmt.query_map(params![account.map(|a| a.0)], |r| {
@@ -80,6 +82,7 @@ impl Store {
                 references_json: r.get(4)?,
                 subject: r.get(5)?,
                 date: r.get(6)?,
+                folder_id: FolderId(r.get(7)?),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

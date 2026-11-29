@@ -557,6 +557,22 @@ async fn handle_imap_command(
         }
     }
     for fault in faults {
+        if let Fault::HoldOnce { text, hold } = fault {
+            let key = format!("hold:{text}");
+            let first = line.contains(&text.to_ascii_uppercase())
+                && match shared.fired.lock() {
+                    Ok(mut fired) if !fired.contains(&key) => {
+                        fired.push(key);
+                        true
+                    }
+                    _ => false,
+                };
+            if first {
+                hold.hold().await;
+            }
+        }
+    }
+    for fault in faults {
         if let Fault::MalformedReplyOnce(text) = fault {
             let key = format!("malformed:{text}");
             let first = line.contains(&text.to_ascii_uppercase())

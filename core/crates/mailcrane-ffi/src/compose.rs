@@ -23,9 +23,10 @@ pub struct AccountSummary {
     /// else the automatic one.
     #[uniffi(default = 0)]
     pub color: u32,
-    /// The account signs in with OAuth and the provider no longer accepts
-    /// it (its refresh token expired or was revoked): show "Sign in again"
-    /// (#663). Always false for a password account.
+    /// A server signed the account out (#766): a rejected login, or a
+    /// refused OAuth refresh (#663). Show "Sign in again". Read from the
+    /// store's `sign_in_needed`, plus the refresh-token check for an OAuth
+    /// account signed out before that was recorded.
     #[uniffi(default = false)]
     pub needs_sign_in: bool,
 }
@@ -45,10 +46,18 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
         .into_iter()
         .map(|a| AccountSummary {
             id: a.id.0,
-            needs_sign_in: secrets.as_ref().is_some_and(|s| {
-                mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
-                    .unwrap_or(false)
-            }),
+            // Any scope the server signed out, a refused OAuth refresh included
+            // (#766): read from the store, so listing decrypts no token (#770).
+            needs_sign_in: !store
+                .sign_in_needed(a.id)
+                .map(|n| n.is_empty())
+                .unwrap_or(true)
+                // A refresh token gone without a recorded sign-out (deleted
+                // before this version, say) still shows (#867 review).
+                || secrets.as_ref().is_some_and(|s| {
+                    mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
+                        .unwrap_or(false)
+                }),
             email: a.details.email,
             display_name: a.details.display_name,
             color: crate::messages::marker_color(&colors, a.id.0),
@@ -519,7 +528,21 @@ async fn send_with(
     let account = mailcrane_store::AccountId(draft.account_id);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
     let prepared = prepare(db_path, secrets, draft, options)?;
-    let report = core::send_prepared(prepared).await?;
+    let report = match core::send_prepared(prepared).await {
+        Ok(report) => report,
+        Err(core::SendError::SignInAgain) => {
+            // Record it, so no further login is tried (#867 review).
+            if let Ok(store) = Store::open(db_path) {
+                mailcrane_core::account::stored::record_sign_out(
+                    &store,
+                    account,
+                    mailcrane_store::SignInScope::Sending,
+                );
+            }
+            return Err(core::SendError::SignInAgain.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
     Ok(SendResult {
         rejected: report.rejected,
         queued: false,
@@ -652,6 +675,21 @@ mod tests {
                 needs_sign_in: false,
             }]
         );
+        // A signed-out scope shows, read from the store (#766, #770).
+        Store::open(&db_path)
+            .expect("store")
+            .set_sign_in_needed(
+                id,
+                mailcrane_store::SignInScope::Sending,
+                mailcrane_store::SignInMethod::Password,
+                1,
+            )
+            .expect("record");
+        assert!(list_accounts(db_path.clone()).expect("list")[0].needs_sign_in);
+        Store::open(&db_path)
+            .expect("store")
+            .clear_sign_in_needed(id)
+            .expect("clear");
 
         let options = core::SendOptions {
             timeout: HANG_GUARD,

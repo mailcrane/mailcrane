@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -18,7 +19,11 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
+import app.mailcrane.settings.groups.GroupSections
+import app.mailcrane.settings.groups.GroupSettings
+import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
@@ -155,8 +160,22 @@ class A11yScreensTest {
     @Test
     fun settings() =
         checkAtBothScales("settings") {
-            run { SettingsContent(cleanLinks = true, onCleanLinksChange = {}, onBack = {}) }
+            run { SettingsContent(onBack = {}) }
         }
+
+    /** Each group screen (#774), as the flat list covered its rows before (#873 review). */
+    @Test
+    fun settingsGroups() {
+        var group by mutableStateOf(SETTINGS_GROUPS.first())
+        show { SettingsGroupScreen(group, GroupSettings(), GroupSections(), onBack = {}) }
+        for (each in SETTINGS_GROUPS) {
+            group = each
+            for (scale in listOf(1f, 2f)) {
+                fontScale = scale
+                compose.waitForIdle()
+            }
+        }
+    }
 
     @Test
     fun manageFolders() =

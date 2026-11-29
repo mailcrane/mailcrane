@@ -17,6 +17,7 @@
 name: Push goldens
 
 on:
+  # zizmor: ignore[dangerous-triggers] main's copy runs; no PR code runs (only plain PNGs are copied); the run's event, branch and repository and the PR's author, label and head are checked first (see above).
   workflow_run:
     workflows: [Record goldens]
     types: [completed]
@@ -77,6 +78,7 @@ jobs:
           exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # zizmor: ignore[artipacked] the job pushes the goldens commit with these credentials; it uploads no artifact.
         with:
           ref: ${{ github.event.workflow_run.head_branch }}
           token: ${{ steps.app.outputs.token }}

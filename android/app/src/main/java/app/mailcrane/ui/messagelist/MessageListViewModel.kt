@@ -27,6 +27,7 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -66,6 +67,8 @@ data class MessageListState(
     val selectedThreads: Set<Long> = emptySet(),
     /** How many selected messages a Delete would delete for good, while asking first; 0 when not asking. */
     val confirmDeleteForGood: Int = 0,
+    /** The swiped conversation a "Delete for good?" is being asked about: its row stays swiped away (#579). */
+    val deleteForGoodThread: Long? = null,
 ) {
     /** Multi-select is on: taps toggle rows and the top bar shows the bulk actions. */
     val selecting: Boolean get() = selectedMessages.isNotEmpty() || selectedThreads.isNotEmpty()
@@ -105,6 +108,7 @@ class MessageListViewModel
         settings: AppSettings,
         @Assisted private val folderId: Long,
         private val clock: UndoClock,
+        private val handOff: UndoHandOff = UndoHandOff(),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -156,6 +160,30 @@ class MessageListViewModel
             }
         }
 
+        /** Undo offers a closed conversation handed to the list (#815). */
+        val handedOffers: StateFlow<HandedUndo?> = handOff.pending
+
+        /** Notices for swipes that completed after their conversation closed (#815). */
+        val handedNotices: StateFlow<HandedNotice?> = handOff.notice
+
+        /** Whether this list takes what was handed for [accountId]: its own account's, or any in All inboxes (#839). */
+        fun takesFor(
+            accountId: Long,
+            listAccount: Long?,
+        ): Boolean = unified || listAccount == null || accountId == listAccount
+
+        /** The list on screen takes a handed offer. */
+        fun takeHanded(handed: HandedUndo) {
+            takeOffer(handed.offer)
+            handOff.taken(handed)
+        }
+
+        /** A handed notice was shown or dropped; true when still fresh enough to show (#839). */
+        fun takeNotice(notice: HandedNotice): Boolean {
+            handOff.noticeTaken(notice)
+            return clock.now() - notice.at < UNDO_WINDOW_MS
+        }
+
         /** The screen is done with [offer]; a newer offer made meanwhile stays. */
         fun undoOfferDone(offer: ListUndoOffer) {
             _undoOffer.compareAndSet(offer, null)
@@ -196,7 +224,14 @@ class MessageListViewModel
             }
             try {
                 val threads = core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
-                _state.update { it.copy(threads = threads) }
+                _state.update { s ->
+                    s.copy(
+                        threads = threads,
+                        // A conversation deleted for good holds its swiped row away until the list drops it
+                        // (#882 review).
+                        deleteForGoodThread = s.deleteForGoodThread?.takeIf { id -> threads.any { it.threadId == id } },
+                    )
+                }
             } catch (e: SyncFailure.Failed) {
                 _errors.send(e.kind)
             }
@@ -397,22 +432,37 @@ class MessageListViewModel
          */
         private var pendingDelete: BulkSelection? = null
 
+        // A delete is being counted or asked about. Set before the count is awaited, so a second swipe in the
+        // meantime is dropped rather than asking twice or replacing the first (#579).
+        private var deleteAsked = false
+
         private fun requestDeleteOf(
             selection: BulkSelection,
             fromSelection: Boolean,
         ) {
+            if (deleteAsked) {
+                // A swiped delete is still being counted: say so rather than doing nothing (#882 review).
+                if (fromSelection) viewModelScope.launch { _notices.send(R.string.delete_wait_for_other) }
+                return
+            }
+            deleteAsked = true
+            if (!fromSelection) _state.update { it.copy(deleteForGoodThread = selection.threadIds.firstOrNull()) }
             viewModelScope.launch {
                 val forGood =
                     try {
                         core.countDeletedForGood(selection)
                     } catch (_: ActionFailure) {
+                        deleteDone()
                         _notices.send(R.string.action_not_applied)
                         return@launch
                     }
                 if (forGood > 0) {
                     pendingDelete = if (fromSelection) null else selection
                     _state.update { it.copy(confirmDeleteForGood = forGood) }
-                } else if (fromSelection) {
+                    return@launch
+                }
+                deleteDone()
+                if (fromSelection) {
                     runBulk(MessageAction.Delete, BulkUndoKind.DELETED)
                 } else {
                     runBulkOn(selection, MessageAction.Delete, BulkUndoKind.DELETED)
@@ -420,23 +470,38 @@ class MessageListViewModel
             }
         }
 
+        /** No delete is being asked about any more. */
+        private fun deleteDone() {
+            deleteAsked = false
+            pendingDelete = null
+            _state.update { it.copy(confirmDeleteForGood = 0, deleteForGoodThread = null) }
+        }
+
         /** "Delete for good" in the dialog: deletes with no Undo, since a permanent delete can't promise one. */
         fun confirmDeleteForGood() {
-            _state.update { it.copy(confirmDeleteForGood = 0) }
             val swiped = pendingDelete
+            val row = _state.value.deleteForGoodThread
+            deleteAsked = false
             pendingDelete = null
+            // The swiped row stays away until the list drops the conversation (#882 review): it springs back
+            // only if nothing was deleted, or the list still has it once the usual wait is over.
+            _state.update { it.copy(confirmDeleteForGood = 0) }
             if (swiped != null) {
-                runBulkOn(swiped, MessageAction.Delete, undo = null)
+                runBulkOn(swiped, MessageAction.Delete, undo = null) { changed ->
+                    viewModelScope.launch {
+                        if (changed) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                        _state.update { s ->
+                            if (s.deleteForGoodThread == row) s.copy(deleteForGoodThread = null) else s
+                        }
+                    }
+                }
             } else {
                 runBulk(MessageAction.Delete, undo = null)
             }
         }
 
         /** The dialog was dismissed: nothing is deleted and the selection stays. */
-        fun cancelDeleteForGood() {
-            pendingDelete = null
-            _state.update { it.copy(confirmDeleteForGood = 0) }
-        }
+        fun cancelDeleteForGood() = deleteDone()
 
         private fun currentSelection(): BulkSelection? {
             val current = _state.value
@@ -462,8 +527,11 @@ class MessageListViewModel
             selection: BulkSelection,
             action: MessageAction,
             undo: BulkUndoKind?,
+            /** Runs once the core answered: true when it changed something. */
+            onSettled: (Boolean) -> Unit = {},
         ) {
             viewModelScope.launch {
+                var changed = false
                 try {
                     // Before the call: the core's hold starts inside it, so the Undo window must not
                     // start later than the hold does (#679 review).
@@ -477,8 +545,11 @@ class MessageListViewModel
                     }
                     // Messages a wake is moving right now were left out (#544): say so, never silently.
                     if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
+                    changed = applied.messageIds.isNotEmpty()
                 } catch (e: ActionFailure.NoArchiveFolder) {
                     _notices.send(R.string.action_no_archive_folder)
+                } catch (e: ActionFailure.AlreadyArchived) {
+                    _notices.send(R.string.bulk_already_archived)
                 } catch (e: ActionFailure.MixedAccounts) {
                     _notices.send(R.string.bulk_move_one_account)
                 } catch (e: ActionFailure.Waking) {
@@ -487,6 +558,7 @@ class MessageListViewModel
                 } catch (e: ActionFailure) {
                     _notices.send(R.string.action_not_applied)
                 }
+                onSettled(changed)
             }
         }
 
@@ -538,7 +610,7 @@ class MessageListViewModel
                 SwipeAction.ARCHIVE -> runBulkOn(selection, MessageAction.Archive, BulkUndoKind.ARCHIVED)
                 // One "Delete for good?" at a time: a second swiped delete while one waits is dropped, and its row
                 // comes back (#560 review).
-                SwipeAction.DELETE -> if (pendingDelete == null) requestDeleteOf(selection, fromSelection = false)
+                SwipeAction.DELETE -> requestDeleteOf(selection, fromSelection = false)
                 SwipeAction.READ_UNREAD ->
                     runBulkOn(
                         selection,
@@ -631,6 +703,22 @@ class MessageListViewModel
                 refresh()
             }
         }
+
+        /**
+         * The list is on screen again (back from a message or a conversation, which replace it in single
+         * pane): re-reads what it shows, so a change it missed meanwhile, such as a conversation's count
+         * after archiving one of its messages, is caught up (#745).
+         */
+        fun onShown() {
+            // The first showing is the one init already reads for (#785 review).
+            if (!shownBefore) {
+                shownBefore = true
+                return
+            }
+            viewModelScope.launch { reload() }
+        }
+
+        private var shownBefore = false
 
         /** Syncs the folder with the server; progress shows until it finishes or fails. */
         fun refresh() {

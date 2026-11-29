@@ -8,6 +8,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod account;
+pub mod account_details;
 #[cfg(test)]
 mod accounts_tests;
 pub mod actions;
@@ -31,6 +32,7 @@ pub mod search;
 pub mod secrets;
 pub mod settings;
 pub mod snooze;
+pub mod store_check;
 pub mod sync;
 pub mod threads;
 pub mod unsubscribe;

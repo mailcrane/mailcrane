@@ -414,6 +414,13 @@ pub(crate) fn send_settings(
     account_id: AccountId,
     options: &SendOptions,
 ) -> Result<Transport, SendError> {
+    // Signed out for sending (#766): no login until the user signs in again.
+    if store
+        .needs_sign_in_for(account_id, mailcrane_store::SignInScope::Sending)
+        .map_err(|_| SendError::Storage)?
+    {
+        return Err(SendError::SignInAgain);
+    }
     let protocol = store
         .account_protocol(account_id)
         .map_err(|_| SendError::Storage)?
@@ -509,7 +516,16 @@ pub async fn send(
     options: &SendOptions,
 ) -> Result<SendReport, SendError> {
     let prepared = prepare_send(store, secrets, draft, options)?;
-    send_prepared(prepared).await
+    let result = send_prepared(prepared).await;
+    if matches!(result, Err(SendError::SignInAgain)) {
+        // The server rejected the credentials (#867 review): no more logins.
+        crate::account::stored::record_sign_out(
+            store,
+            draft.account_id,
+            mailcrane_store::SignInScope::Sending,
+        );
+    }
+    result
 }
 
 /// Sends over JMAP (RFC 8621 §7): imports the message, submits it with the

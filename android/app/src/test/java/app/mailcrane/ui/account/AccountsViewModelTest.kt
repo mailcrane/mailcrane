@@ -6,6 +6,8 @@ import app.mailcrane.core.MailServer
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.ManualAccountConfig
 import app.mailcrane.core.RemoveAccountFailure
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.StartView
@@ -39,7 +41,20 @@ private class FakeAccounts(
         password: String,
     ): Long = 0
 
-    override suspend fun listAccounts(): List<AccountSummary> = accounts.toList()
+    /** When set, reading the accounts fails, as an unreadable database would (#792). */
+    var listFailure: SyncFailure? = null
+
+    /** The next this many reads fail (#838). */
+    var failingReads = 0
+
+    override suspend fun listAccounts(): List<AccountSummary> {
+        listFailure?.let { throw it }
+        if (failingReads > 0) {
+            failingReads--
+            throw SyncFailure.Failed(SyncErrorKind.BUSY)
+        }
+        return accounts.toList()
+    }
 
     override suspend fun removeAccount(accountId: Long) {
         if (failRemove) throw RemoveAccountFailure.Storage()
@@ -82,6 +97,62 @@ class AccountsViewModelTest {
             val empty = AccountsViewModel(FakeAccounts(mutableListOf()), FakeAppSettings())
             assertEquals(emptyList<AccountSummary>(), empty.state.value.accounts)
             assertEquals(null, empty.state.value.currentId)
+        }
+
+    @Test
+    fun aFailedAccountReadAtStartNeverLooksLikeNoAccounts() =
+        runTest {
+            // #792: the first-run screen (accounts empty) must not show for a read that failed.
+            val core = FakeAccounts(mutableListOf(acct(1)))
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            val vm = AccountsViewModel(core, FakeAppSettings())
+            assertTrue(vm.state.value.loadFailed)
+            assertEquals("unknown, not empty", null, vm.state.value.accounts)
+            core.listFailure = null
+            vm.retryStart()
+            assertFalse(vm.state.value.loadFailed)
+            assertEquals(1L, vm.state.value.currentId)
+        }
+
+    @Test
+    fun aRemovedAccountNeverStaysOnScreenWhenTheReReadFails() =
+        runTest {
+            // #808 review: removed, then the re-read fails: the account is gone from what's shown anyway.
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
+            val vm = AccountsViewModel(core, FakeAppSettings())
+            vm.select(1)
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            vm.remove(1)
+            assertEquals(
+                listOf(2L),
+                vm.state.value.accounts
+                    ?.map { it.id },
+            )
+            assertEquals(2L, vm.state.value.currentId)
+        }
+
+    @Test
+    fun aFailedReadAfterAddingIsTriedOnceMoreThenSaid() =
+        runTest {
+            // #838: never "nothing was saved". One failure: the retry shows the new account.
+            val core = FakeAccounts(mutableListOf(acct(1)))
+            val vm = AccountsViewModel(core, FakeAppSettings())
+            core.accounts += acct(2)
+            core.failingReads = 1
+            vm.added(2)
+            assertEquals(2L, vm.state.value.currentId)
+            // Two failures: the start-failure state, with Try again.
+            core.accounts += acct(3)
+            core.failingReads = 2
+            vm.added(3)
+            assertTrue(vm.state.value.loadFailed)
+            assertEquals(null, vm.state.value.accounts)
+            vm.retryStart()
+            assertFalse(vm.state.value.loadFailed)
+            val after = vm.state.value.accounts
+            assertEquals(3, after?.size)
+            // Try again opens the account just added, not the last one used (#838 review).
+            assertEquals(3L, vm.state.value.currentId)
         }
 
     @Test

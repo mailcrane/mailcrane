@@ -31,8 +31,12 @@ import app.mailcrane.settings.RulesList
 import app.mailcrane.settings.RulesState
 import app.mailcrane.settings.SaveSentContent
 import app.mailcrane.settings.SettingsContent
+import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SignatureContent
 import app.mailcrane.settings.SignatureState
+import app.mailcrane.settings.groups.GroupSections
+import app.mailcrane.settings.groups.GroupSettings
+import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
@@ -131,7 +135,13 @@ class ScreenshotTest {
         }
 
     @Test
-    fun settings() = capture("settings") { SettingsContent(cleanLinks = true, onCleanLinksChange = {}, onBack = {}) }
+    fun settings() = capture("settings") { SettingsContent(onBack = {}) }
+
+    @Test
+    fun settingsAppearance() =
+        capture("settings_appearance") {
+            SettingsGroupScreen(SettingsScreenId.Appearance, GroupSettings(), GroupSections(), onBack = {})
+        }
 
     @Test
     fun accountSettings() =
