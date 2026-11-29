@@ -16,6 +16,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoveredSettings
+import app.mailcrane.core.Field
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SettingsSource
