@@ -103,6 +103,35 @@ class SetupStepsTest {
     }
 
     @Test
+    fun theGoogleOfferKeepsEditSettings() {
+        // #939 review.
+        var edited = 0
+        confirm(
+            handledByGoogle = true,
+            googleSignIn = true,
+            actions = ManualSetupActions(onEditSettings = { edited++ }),
+        )
+        compose.onNodeWithText("Edit settings").performScrollTo().performClick()
+        assertEquals(1, edited)
+    }
+
+    @Test
+    fun whenNothingWasFoundTheFormStillOffersGoogle() {
+        // #939 review: discovery found nothing or timed out for a domain Google may host.
+        var google = 0
+        compose.setContent {
+            MailcraneTheme {
+                ManualFormContent(
+                    ManualSetupUiState(email = "ana@example.org", step = SetupStep.MANUAL, googleSignIn = true),
+                    ManualSetupActions(onSignInWithGoogle = { google++ }),
+                )
+            }
+        }
+        compose.onNodeWithText("Sign in with Google").performScrollTo().performClick()
+        assertEquals(1, google)
+    }
+
+    @Test
     fun aDomainHostedElsewhereShowsNoGoogleOption() {
         confirm(handledByGoogle = false, googleSignIn = true)
         compose.onAllNodesWithText("Sign in with Google").assertCountEquals(0)

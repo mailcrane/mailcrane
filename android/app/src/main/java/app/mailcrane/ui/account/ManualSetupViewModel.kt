@@ -188,7 +188,10 @@ class ManualSetupViewModel
             val problems =
                 buildMap {
                     if (!email.contains('@')) put(Field.EMAIL, FieldProblem.MALFORMED_EMAIL)
-                    if (current.password.isEmpty()) put(Field.PASSWORD, FieldProblem.EMPTY)
+                    // Where Google sign-in exists, a Workspace domain may need no password at all, so
+                    // none is asked for until the password path (#939 review): nobody types their
+                    // Google password just to get to the Google button.
+                    if (current.password.isEmpty() && !current.googleSignIn) put(Field.PASSWORD, FieldProblem.EMPTY)
                 }
             if (problems.isNotEmpty()) {
                 _state.update { it.copy(fieldErrors = problems) }
@@ -333,6 +336,11 @@ class ManualSetupViewModel
         fun submit() {
             val current = _state.value
             if (current.checking) return
+            // The confirm step's password path, reached without one (#939 review): ask here.
+            if (current.step == SetupStep.CONFIRM && current.password.isEmpty()) {
+                _state.update { it.copy(fieldErrors = mapOf(Field.PASSWORD to FieldProblem.EMPTY)) }
+                return
+            }
             _state.update { it.copy(checking = true, error = null, fieldErrors = emptyMap()) }
             viewModelScope.launch {
                 val result =

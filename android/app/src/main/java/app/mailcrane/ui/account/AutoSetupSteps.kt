@@ -153,7 +153,18 @@ internal fun ConfirmStepContent(
                 enabled = !state.checking,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(stringResource(R.string.setup_use_app_password)) }
+            // The found settings can still be edited from here (#939 review).
+            OutlinedButton(
+                onClick = actions.onEditSettings,
+                enabled = !state.checking,
+                modifier = Modifier.fillMaxWidth(),
+                border = outlinedButtonBorder(!state.checking),
+            ) { Text(stringResource(R.string.setup_auto_edit)) }
         } else {
+            // Continue didn't ask for a password where Google sign-in exists (#939 review): ask for it here.
+            if (state.googleSignIn && (state.password.isEmpty() || state.fieldErrors[Field.PASSWORD] != null)) {
+                PasswordField(state, actions, enabled = !state.checking)
+            }
             ProgressButton(
                 busy = state.checking,
                 busyLabel = R.string.setup_checking,

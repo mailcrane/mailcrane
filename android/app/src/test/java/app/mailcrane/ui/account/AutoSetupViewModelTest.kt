@@ -106,6 +106,24 @@ class AutoSetupViewModelTest {
     }
 
     @Test
+    fun withGoogleSignInContinueNeedsNoPasswordAndTheConfirmStepAsksForIt() {
+        // #939 review: a Workspace user mustn't type a password (maybe their Google one) just to reach the
+        // Google offer; the password path asks for it on the confirm step instead.
+        val core = FakeCore({ listOf(found) })
+        val vm = ManualSetupViewModel(core, googleSignIn = true)
+        vm.onEmailChange("ana@example.org")
+        vm.discover()
+        assertEquals(SetupStep.CONFIRM, vm.state.value.step)
+        vm.submit()
+        assertEquals(mapOf(Field.PASSWORD to FieldProblem.EMPTY), vm.state.value.fieldErrors)
+        assertEquals(SetupStep.CONFIRM, vm.state.value.step)
+        assertEquals(null, core.lastPassword)
+        vm.onPasswordChange("app-password")
+        vm.submit()
+        assertEquals("app-password", core.lastPassword)
+    }
+
+    @Test
     fun editSettingsOpensTheFilledForm() {
         val vm = ManualSetupViewModel(FakeCore({ listOf(found) }))
         vm.typeCredentials()

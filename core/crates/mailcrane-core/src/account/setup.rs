@@ -389,7 +389,9 @@ pub fn server_message(raw: &str) -> Option<String> {
             space = true;
             continue;
         }
-        if c.is_control() {
+        // Controls, and invisible format characters (zero-width space and
+        // joiners, soft hyphen, BOM: #939 review) that could hide a link.
+        if c.is_control() || is_invisible_format(c) {
             continue;
         }
         if space && !out.is_empty() {
@@ -406,6 +408,15 @@ pub fn server_message(raw: &str) -> Option<String> {
         out = format!("{}…", cut.trim_end());
     }
     Some(out)
+}
+
+/// Zero-width and other invisible format characters (Unicode Cf) that a
+/// server could use to make text read differently than it is.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
+    )
 }
 
 fn map_imap(err: mailcrane_imap::ImapError) -> AddAccountError {

@@ -79,10 +79,10 @@ impl DiscoveredConfig {
     /// offers Sign in with Google, since many Workspace admins turn app
     /// passwords off. No lookup of its own: it reads what discovery found.
     pub fn handled_by_google(&self) -> bool {
-        self.imap
-            .host
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case("imap.gmail.com")
+        let host = self.imap.host.trim_end_matches('.');
+        // Gmail's two names (#939 review).
+        host.eq_ignore_ascii_case("imap.gmail.com")
+            || host.eq_ignore_ascii_case("imap.googlemail.com")
     }
 }
 

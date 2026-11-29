@@ -360,6 +360,9 @@ mod account {
             // generic credentials failure; the server's words come beside it, cleaned.
             let capture = LogCapture::default();
             let _guard = tracing::subscriber::set_default(capture.clone());
+            // Call sites another test reached first, with no subscriber, cache "off":
+            // re-ask them, or the capture would miss events and prove nothing.
+            tracing::callsite::rebuild_interest_cache();
             let servers = servers(&[Fault::RejectLoginWithAlert(ALERT.into())], &[]).await;
             let config = config_for(&servers, Security::Tls, Security::StartTls);
             let refusal = check_account_reporting(&config, &pw(PASSWORD), &options_for(&servers))

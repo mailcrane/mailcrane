@@ -233,6 +233,11 @@ fn a_server_message_is_cleaned_before_it_can_be_shown() {
         Some("Sign in at lpmaxe.live now")
     );
     assert_eq!(server_message(" \u{200E}\u{0}\t "), None);
+    // Invisible format characters go too (#939 review).
+    assert_eq!(
+        server_message("exa\u{200B}mple.org\u{FEFF}/re\u{AD}set\u{2060}").as_deref(),
+        Some("example.org/reset")
+    );
     let long = "a".repeat(500);
     let cut = server_message(&long).expect("kept");
     assert_eq!(cut.chars().count(), SERVER_MESSAGE_MAX_CHARS);

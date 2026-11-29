@@ -27,6 +27,7 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -165,7 +166,7 @@ fun ManualSetupContent(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ManualFormContent(
+internal fun ManualFormContent(
     state: ManualSetupUiState,
     actions: ManualSetupActions,
 ) {
@@ -271,6 +272,15 @@ private fun ManualFormContent(
                 } else {
                     Text(stringResource(R.string.setup_submit))
                 }
+            }
+            // Discovery found nothing, or timed out, for a domain Google may host (#939 review): Sign in with
+            // Google stays one tap away, as step one used to offer it, where this build has it (#405).
+            if (state.googleSignIn && !state.jmap) {
+                OutlinedButton(
+                    onClick = actions.onSignInWithGoogle,
+                    enabled = enabled,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.setup_google_sign_in)) }
             }
             Spacer(Modifier.height(16.dp))
         }
