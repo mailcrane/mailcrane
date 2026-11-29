@@ -268,8 +268,9 @@ class ConversationViewModelTest {
             assertEquals("still shown", shown, vm.messages.value)
             assertEquals(R.string.sync_error_busy, vm.notices.first())
             core.readFailure = null
+            core.thread = listOf(threadMessage(1))
             core.events.tryEmit(CoreEvent.MessagesChanged(1))
-            assertEquals(shown, vm.messages.value)
+            assertEquals("the recovery read ran", listOf(threadMessage(1)), vm.messages.value)
         }
 
     /** #572 review, on the monotonic clock (#656): an Undo left over past its window has no time left. */

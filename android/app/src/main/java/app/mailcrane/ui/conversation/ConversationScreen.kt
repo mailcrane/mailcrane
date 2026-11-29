@@ -72,6 +72,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -121,7 +122,8 @@ class ConversationViewModel
         init {
             viewModelScope.launch { load() }
             viewModelScope.launch {
-                core.events.collect { if (it is CoreEvent.MessagesChanged) load() }
+                // The newest read wins: an older one finishing later can't overwrite it (#798 review).
+                core.events.collect { if (it is CoreEvent.MessagesChanged) reload() }
             }
         }
 
@@ -145,7 +147,7 @@ class ConversationViewModel
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
 
-        /** One-off messages from swipes, as string resources. */
+        /** One-off messages from swipes and failed reads, as string resources. */
         val notices: Flow<Int> = _notices.receiveAsFlow()
 
         private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
@@ -271,8 +273,13 @@ class ConversationViewModel
         }
 
         /** Try again after a failed first read (#798 review). */
-        fun retryLoad() {
-            viewModelScope.launch { load() }
+        fun retryLoad() = reload()
+
+        private var loading: Job? = null
+
+        private fun reload() {
+            loading?.cancel()
+            loading = viewModelScope.launch { load() }
         }
     }
 
