@@ -40,6 +40,15 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// mailcrane-mime's form of a stored priority (#949): to build a message from stored fields.
+pub(crate) fn mime_priority(p: mailcrane_store::Priority) -> mailcrane_mime::Priority {
+    match p {
+        mailcrane_store::Priority::High => mailcrane_mime::Priority::High,
+        mailcrane_store::Priority::Normal => mailcrane_mime::Priority::Normal,
+        mailcrane_store::Priority::Low => mailcrane_mime::Priority::Low,
+    }
+}
+
 /// The store's form of a priority mailcrane-mime parsed (#264).
 pub(crate) fn convert_priority(p: mailcrane_mime::Priority) -> mailcrane_store::Priority {
     match p {

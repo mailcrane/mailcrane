@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.BulkSelection
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
@@ -51,6 +52,8 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -240,6 +243,10 @@ class MessageViewModel
 
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
+
+        // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
+        // ticks run on IO threads and could otherwise reach the core in either order.
+        private val colourOrder = Mutex()
 
         init {
             load()
@@ -537,6 +544,26 @@ class MessageViewModel
                 null
             }
 
+        /** Sets ([on]) or clears colour flag [flag] (#262); the screen shows the new state at once. */
+        fun setColourFlag(
+            flag: ColourFlag,
+            on: Boolean,
+        ) {
+            val ready = _state.value as? MessageState.Ready ?: return
+            val before = ready.message.colourFlags
+            val after = if (on) (before + flag).distinct().sortedBy { it.ordinal } else before - flag
+            if (after == before) return
+            _state.value = ready.copy(message = ready.message.copy(colourFlags = after))
+            act(MessageAction.ColourFlag(flag, on), close = null) {
+                // Refused: this colour only goes back; another change made meanwhile stays.
+                (_state.value as? MessageState.Ready)?.let {
+                    val now = it.message.colourFlags
+                    val reverted = if (on) now - flag else (now + flag).distinct().sortedBy { f -> f.ordinal }
+                    _state.value = it.copy(message = it.message.copy(colourFlags = reverted))
+                }
+            }
+        }
+
         /** Flags or unflags the message; the screen shows the new state at once. */
         fun toggleFlag() {
             val ready = _state.value as? MessageState.Ready ?: return
@@ -557,7 +584,11 @@ class MessageViewModel
         ) {
             viewModelScope.launch {
                 try {
-                    core.applyAction(messageId, action)
+                    if (action is MessageAction.ColourFlag) {
+                        colourOrder.withLock { core.applyAction(messageId, action) }
+                    } else {
+                        core.applyAction(messageId, action)
+                    }
                     if (close != null) _effects.send(close)
                 } catch (e: ActionFailure) {
                     onRefused()

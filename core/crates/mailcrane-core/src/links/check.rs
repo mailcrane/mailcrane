@@ -2,6 +2,7 @@
 //! user can always open the link. Nothing here touches the network.
 
 use mailcrane_mime::auth::org_domain;
+use mailcrane_mime::{invisible_in_link_text, LINK_TEXT_PARTS};
 use url::{Host, Url};
 
 /// Longest link examined in full (bytes).
@@ -92,15 +93,124 @@ pub fn check_link(href: &str, text: Option<&str>) -> LinkCheck {
         out.warnings.push(LinkWarning::Http);
     }
     if !too_long {
-        if let Some(text_host) = text.and_then(text_site) {
-            if org_domain(&text_host.ascii) != org_domain(&out.ascii_host) {
-                out.warnings.push(LinkWarning::TextHostMismatch {
-                    text_host: text_host.display,
-                });
-            }
+        let link_site = org_domain(&out.ascii_host);
+        let other = text
+            .into_iter()
+            .flat_map(text_sites)
+            .find(|site| org_domain(&site.ascii) != link_site);
+        if let Some(text_host) = other {
+            out.warnings.push(LinkWarning::TextHostMismatch {
+                text_host: text_host.display,
+            });
         }
     }
     out
+}
+
+/// Characters around a word that aren't part of a host: `(example.com)`,
+/// `example.com,` and the like.
+const WRAPPING: &[char] = &[
+    '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', ',', ';', ':', '!', '?', '.', '\u{AB}',
+    '\u{BB}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+];
+
+/// Two-letter endings that are file or code extensions in prose far more
+/// often than sites (`README.md`, `main.rs`, `setup.py`, `run.sh`, `Node.js`):
+/// in a sentence, a word ending in one isn't counted (#990 self-review).
+const CODE_EXTENSIONS: &[&str] = &[
+    "md", "rs", "py", "sh", "js", "ts", "cs", "rb", "go", "kt", "so", "gz", "db",
+];
+
+/// Longer top-level domains a word in a sentence may end in to count as a
+/// site (#990 self-review), besides every two-letter country code not in
+/// [`CODE_EXTENSIONS`]: the common generic ones. So `Click here.Thanks` isn't
+/// a site. Text that is one word, a URL or a `www.` host counts whatever its
+/// domain.
+const PROSE_TLDS: &[&str] = &[
+    "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "app", "dev", "xyz", "online",
+    "site", "shop", "store", "top", "club", "live", "news", "blog", "cloud", "tech", "email",
+    "bank", "pro", "mobi", "asia", "page", "link", "click", "help", "support", "services",
+    "website", "space", "world", "today", "company", "digital", "media", "agency", "group",
+    "global", "finance", "money", "pay", "secure", "login", "account",
+];
+
+/// Every site the link text names (#976). Each part of the text (what the
+/// reader sees, and the full text when different; see
+/// [`mailcrane_mime::LinkText`]) is checked on its own, so a wrong guess about
+/// what's hidden can't drop a host. Invisible characters are removed and dot
+/// lookalikes read as dots.
+///
+/// A part that is one word counts when it looks like a URL or host, as
+/// before; failing that, when it does once punctuation is removed from its
+/// host (`paypal!.com`, with the `!` hidden), unless it holds an `@` (an
+/// address isn't a host). In a part of several words, each word counts the
+/// same way (with the punctuation fallback too) when it also has a scheme,
+/// starts with `www.`, or ends in one of [`PROSE_TLDS`].
+fn text_sites(text: &str) -> Vec<TextSite> {
+    if text.len() > MAX_LINK_BYTES {
+        return Vec::new();
+    }
+    let mut sites = Vec::new();
+    for part in text.split(LINK_TEXT_PARTS) {
+        let cleaned: String = part
+            .chars()
+            .filter(|c| !invisible_in_link_text(*c))
+            .map(|c| if DOT_LOOKALIKES.contains(&c) { '.' } else { c })
+            .collect();
+        let words: Vec<&str> = cleaned
+            .split_whitespace()
+            .map(|w| w.trim_matches(WRAPPING))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if let [word] = words.as_slice() {
+            let site = text_site(word).or_else(|| {
+                (!word.contains('@'))
+                    .then(|| text_site(&without_punctuation(word)))
+                    .flatten()
+            });
+            sites.extend(site);
+            continue;
+        }
+        for word in words {
+            let lower = word.to_lowercase();
+            let marked = lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("www.");
+            // As for one word, a host hidden by punctuation counts (#990 review), with the same ending rule.
+            let site = text_site(word).or_else(|| {
+                (!word.contains('@'))
+                    .then(|| text_site(&without_punctuation(word)))
+                    .flatten()
+            });
+            let Some(site) = site else {
+                continue;
+            };
+            let tld = site.ascii.rsplit('.').next().unwrap_or_default();
+            // Every two-letter country code but the ones that double as file or code extensions (#990 review:
+            // `swedbank.lt`), the common longer ones, and internationalised ones.
+            let country = tld.len() == 2 && !CODE_EXTENSIONS.contains(&tld);
+            if marked || country || tld.starts_with("xn--") || PROSE_TLDS.contains(&tld) {
+                sites.push(site);
+            }
+        }
+    }
+    sites
+}
+
+/// `word` with every character in its host part that can't be in a host
+/// removed, and the rest (path, query) as it is.
+fn without_punctuation(word: &str) -> String {
+    let (scheme, rest) = match word.find("://") {
+        Some(i) => word.split_at(i.saturating_add(3)),
+        None => ("", word),
+    };
+    let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (head, tail) = rest.split_at(cut);
+    let head: String = head
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    format!("{scheme}{head}{tail}")
 }
 
 struct TextSite {
@@ -143,6 +253,24 @@ fn canonical_href(href: &str) -> String {
 /// The dots other than `.` that IDNA treats as label separators (UTS #46):
 /// ideographic, fullwidth and halfwidth full stops.
 const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
+
+/// Characters drawn as a full stop that aren't one (#976, and #990 review):
+/// the ones Unicode's `confusables.txt` maps to `.`. One dot leader, small
+/// full stop, Syriac supralinear and sublinear full stops, Vai full stop,
+/// Kharoshthi punctuation dot, Arabic-Indic and extended Arabic-Indic zero,
+/// Lisu tone mark, and the word separator middle dot.
+const DOT_LOOKALIKES: [char; 10] = [
+    '\u{2024}',
+    '\u{FE52}',
+    '\u{0701}',
+    '\u{0702}',
+    '\u{A60E}',
+    '\u{10A50}',
+    '\u{0660}',
+    '\u{06F0}',
+    '\u{A4F8}',
+    '\u{2E31}',
+];
 
 /// The site link text names, if it looks like a URL or a bare domain.
 fn text_site(text: &str) -> Option<TextSite> {

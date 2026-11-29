@@ -1145,7 +1145,7 @@ async fn select_response(
         mailbox.uidnext(folder).await
     );
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
-    if quirks.contains(&Quirk::NoCustomKeywords) {
+    if quirks.contains(&Quirk::NoCustomKeywords) || quirks.contains(&Quirk::SessionOnlyKeywords) {
         out.push_str("* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)]\r\n");
     } else {
         out.push_str(
