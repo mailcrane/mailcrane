@@ -426,6 +426,7 @@ fun MailboxScreen(
                                     it.needsSignIn && (selected.id == UNIFIED_FOLDER_ID || it.id == accountId)
                                 }
                             MessageListScreen(
+                                accountId = accountId,
                                 banner =
                                     if (needing.isEmpty()) {
                                         null

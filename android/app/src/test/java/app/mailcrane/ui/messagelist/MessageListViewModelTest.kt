@@ -491,6 +491,21 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun aListTakesOnlyItsOwnAccountsHandOffAndOnlyFreshNotices() =
+        runTest {
+            // #839: an Undo handed for account 2 isn't taken by account 1's list; All inboxes takes any.
+            val clock = TestUndoClock(10_000)
+            val vm = MessageListViewModel(FakeMailbox(stored = 1), FakeAppSettings(), FOLDER, clock)
+            assertTrue(vm.takesFor(accountId = 1, listAccount = 1))
+            assertFalse(vm.takesFor(accountId = 2, listAccount = 1))
+            val all = MessageListViewModel(FakeMailbox(stored = 1), FakeAppSettings(), UNIFIED_FOLDER_ID, clock)
+            assertTrue(all.takesFor(accountId = 2, listAccount = 1))
+            // A refusal notice is shown only within the Undo window.
+            assertTrue(vm.takeNotice(HandedNotice(1, 1, at = 10_000 - UNDO_WINDOW_MS + 1)))
+            assertFalse(vm.takeNotice(HandedNotice(1, 1, at = 10_000 - UNDO_WINDOW_MS)))
+        }
+
+    @Test
     fun undoTooLateAndRefusedSwipesAreExplained() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { undoResult = false }

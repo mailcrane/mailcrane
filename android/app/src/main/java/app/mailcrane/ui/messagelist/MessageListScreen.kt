@@ -96,6 +96,8 @@ import java.util.Locale
 fun MessageListScreen(
     folderId: Long,
     title: String,
+    /** The account whose mailbox this is, for what a closed conversation hands over (#839); null takes any. */
+    accountId: Long? = null,
     onOpenMessage: (Long) -> Unit,
     onCompose: (() -> Unit)? = null,
     composeFabModifier: Modifier = Modifier,
@@ -151,9 +153,18 @@ fun MessageListScreen(
     }
     // What a closed conversation handed over (#571, #815): its Undo joins the list's own offers, for the time
     // left, and a late swipe's refusal is said here.
-    LaunchedEffect(viewModel) { viewModel.handedOffers.collect { it?.let(viewModel::takeHanded) } }
-    LaunchedEffect(viewModel) {
-        viewModel.handedNotices.collect { snackbar.showSnackbar(resources.getString(it)) }
+    // Only what belongs to this list's account, or any in All inboxes (#839).
+    LaunchedEffect(viewModel, accountId) {
+        viewModel.handedOffers.collect { handed ->
+            if (handed != null && viewModel.takesFor(handed.accountId, accountId)) viewModel.takeHanded(handed)
+        }
+    }
+    LaunchedEffect(viewModel, accountId) {
+        viewModel.handedNotices.collect { notice ->
+            if (notice != null && viewModel.takesFor(notice.accountId, accountId) && viewModel.takeNotice(notice)) {
+                snackbar.showSnackbar(resources.getString(notice.message))
+            }
+        }
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     var moving by rememberSaveable { mutableStateOf<Long?>(null) }
