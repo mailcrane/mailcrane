@@ -247,6 +247,11 @@ jobs:
             --out "mailcrane-$VERSION.apk" aligned.apk
           rm -f aligned.apk "mailcrane-$VERSION.apk.idsig"
 
+          # Per-ABI APKs (#769): the universal APK without the other ABI's native
+          # libraries, signed with the same key. Smaller downloads from GitHub; the
+          # universal APK and the AAB stay as they are.
+          BT="$bt" bash ../scripts/split_abi_apks.sh "mailcrane-$VERSION-unsigned.apk" "mailcrane-$VERSION" "$ks"
+
           cp "mailcrane-$VERSION-unsigned.aab" "mailcrane-$VERSION.aab"
           jarsigner -keystore "$ks" -storepass:env ANDROID_KEYSTORE_PASSWORD \
             -keypass:env ANDROID_KEY_PASSWORD -sigalg SHA256withRSA -digestalg SHA-256 \
@@ -286,7 +291,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          files="mailcrane-$VERSION.apk mailcrane-$VERSION.aab SHA256SUMS"
+          files="mailcrane-$VERSION.apk mailcrane-$VERSION-arm64-v8a.apk mailcrane-$VERSION-x86_64.apk mailcrane-$VERSION.aab SHA256SUMS"
           if gh release view "$TAG" > /dev/null 2>&1; then
             # A re-run: replace the files, keep the text a maintainer may have edited.
             gh release upload "$TAG" $files --clobber
