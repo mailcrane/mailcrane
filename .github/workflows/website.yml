@@ -13,15 +13,26 @@ on:
       - website/**
       - .github/workflows/website.yml
   # roadmap-sync.yml on main starts it on the website ref after an issue change,
-  # the daily run or a privacy change (#844), so the site has one build.
+  # the daily run or a privacy change (#844), and admin-data.yml every 30
+  # minutes and on each push to main, for /admin's data (#853). One build.
   workflow_dispatch:
+    inputs:
+      data_only:
+        # Set only by admin-data.yml. Reserved for #689: such a run may skip a
+        # deploy when nothing but the data could have changed. Nothing reads it
+        # yet, so every run still builds and deploys.
+        description: Started for /admin's data only (admin-data.yml)
+        type: boolean
+        default: false
 permissions:
   contents: read
   issues: read
 
 concurrency:
   group: website-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a PR's newer push cancels its older build. Pushes and dispatches to
+  # website queue, so a dispatched run never cancels a content deploy (#853).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
