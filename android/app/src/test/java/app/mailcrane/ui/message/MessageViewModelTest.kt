@@ -126,6 +126,7 @@ private class FakeMessageCore(
         allowRemote: Boolean,
     ): MessageDetail {
         assertTrue("$messageId", messageId == ID || messageId == movedTo)
+        gets += messageId
         calls += "get(remote=$allowRemote)"
         val body =
             when {
@@ -161,6 +162,9 @@ private class FakeMessageCore(
 
     /** How often the view model asked the core to fetch with a move followed. */
     var followed = 0
+
+    /** Every id [getMessage] was asked for. */
+    val gets = mutableListOf<Long>()
 
     override suspend fun fetchBodyFollowing(messageId: Long): Long {
         followed++
@@ -329,6 +333,8 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             assertTrue(vm.state.value is MessageState.Ready)
             assertEquals(1, core.followed)
+            // The copy is what's shown, not the gone original (#962 self-review).
+            assertEquals(8L, core.gets.last())
         }
 
     @Test

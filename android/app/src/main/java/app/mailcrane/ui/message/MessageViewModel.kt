@@ -170,7 +170,11 @@ class MessageViewModel
         private val senderTrust: SenderTrustChanges,
         @Assisted openedId: Long,
     ) : ViewModel() {
-        /** The message shown: the one opened, or where it moved to (#748). */
+        /**
+         * The message shown: the one opened, or where it moved to (#748). Volatile: the web view's thread reads
+         * it for inline images (#962 self-review).
+         */
+        @Volatile
         private var messageId: Long = openedId
 
         @AssistedFactory
