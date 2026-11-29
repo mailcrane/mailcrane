@@ -13,7 +13,6 @@ import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.outboxAccounts
-import app.mailcrane.core.sendOutbox
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.TimeUnit
 
@@ -39,7 +38,8 @@ class OutboxWorker(
         for (account in accounts) {
             left +=
                 try {
-                    sendOutbox(dbPath, account).remaining
+                    // Under the same per-account lock as the app's send loops (#838 review).
+                    OutboxSender.sendAccount(dbPath, account).remaining
                 } catch (_: SyncFailure) {
                     1u
                 }

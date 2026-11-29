@@ -101,6 +101,9 @@ class AccountsViewModel
 
         private var starting: Job? = null
 
+        // An account added while its list couldn't be read (#838): the next start opens it, not the last one.
+        private var pendingAdded: Long? = null
+
         /** The start screen's Try again after the accounts couldn't be read (#792). */
         fun retryStart() {
             // A second tap while a try is running does nothing (#808 review).
@@ -133,6 +136,12 @@ class AccountsViewModel
                     choice.folderId,
                 )
                 if (choice.resetToLast) settings.setStartView(StartView.Last)
+                val added = pendingAdded?.takeIf { id -> accounts.any { it.id == id } }
+                pendingAdded = null
+                if (added != null) {
+                    reload(preferred = added, listed = accounts)
+                    return
+                }
                 // In the same state update as the account, so no frame shows the inbox first (#373 review).
                 reload(
                     preferred = choice.accountId,
@@ -198,9 +207,26 @@ class AccountsViewModel
             viewModelScope.launch { reload(preferred = _state.value.currentId) }
         }
 
-        /** A new account was saved: show it. */
+        /**
+         * A new account was saved: show it. A failed re-read is tried once more, then the start-failure state
+         * shows (Try again), never the welcome screen or the old accounts as if nothing was saved (#838).
+         */
         fun added(id: Long) {
-            viewModelScope.launch { reload(preferred = id) }
+            viewModelScope.launch {
+                val accounts =
+                    try {
+                        core.listAccounts()
+                    } catch (_: SyncFailure) {
+                        try {
+                            core.listAccounts()
+                        } catch (_: SyncFailure) {
+                            pendingAdded = id
+                            _state.update { it.copy(accounts = null, currentId = null, loadFailed = true) }
+                            return@launch
+                        }
+                    }
+                reload(preferred = id, listed = accounts)
+            }
         }
 
         /** Removes account [id] (the screen has asked first) and shows another one, if any. */
