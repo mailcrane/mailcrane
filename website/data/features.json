@@ -1,5 +1,5 @@
 {
-  "_comment": "Features merged on main. Claim only what is merged; set \"soon\": true for work in progress, or \"tag\" for a short label instead (\"Awaiting Google verification\"). \"highlight\": true puts a card on the home page (keep six to eight). Each group's \"status\" (works, partly or planned) and \"status_note\" is the one place the site says how far an area is; keep it in step with the README's project status table and ROADMAP.md. \"screens\": a list of files from data/screens.json shown when the card is opened on /features/ (#688); a card without one shows \"Screenshot coming\".",
+  "_comment": "Features merged on main. Claim only what is merged; set \"soon\": true for work in progress, or \"tag\" for a short label instead (\"Awaiting Google verification\"). \"highlight\": true puts a card on the home page (keep six to eight). Each group's \"status\" (works, partly or planned) and \"status_note\" is the one place the site says how far an area is; keep it in step with the README's project status table and ROADMAP.md. \"screens\": a list of files from data/screens.json or data/golden-screens.json shown when the card is opened on /features/ (#688); a card without one shows \"Screenshot coming\".",
   "groups": [
     {
       "id": "privacy",
@@ -78,7 +78,8 @@
           "title": "Several accounts",
           "text": "Add as many accounts as you like, each with its own colour and signature. The same account can't be added twice by mistake.",
           "screens": [
-            "folders-light.png"
+            "folders-light.png",
+            "account-settings-light.png"
           ]
         },
         {
@@ -105,7 +106,11 @@
         },
         {
           "title": "Conversations",
-          "text": "Replies are grouped with the message they answer, including your own from the Sent folder. Turn it off if you prefer single messages."
+          "text": "Replies are grouped with the message they answer, including your own from the Sent folder. Turn it off if you prefer single messages.",
+          "screens": [
+            "conversations-light.png",
+            "conversations-dark.png"
+          ]
         },
         {
           "title": "Instant search, even offline",
@@ -165,7 +170,9 @@
           "title": "Formatting, attachments and signatures",
           "text": "Bold, italic, lists and links, files of any kind, and a signature per account. Drafts save as you type and sync to your other devices.",
           "screens": [
-            "compose-light.png"
+            "compose-light.png",
+            "compose-dark.png",
+            "account-settings-light.png"
           ]
         },
         {
@@ -190,7 +197,11 @@
         },
         {
           "title": "Rules",
-          "text": "Move, archive, flag or mark mail read by sender, recipient, subject, attachment or mailing list."
+          "text": "Move, archive, flag or mark mail read by sender, recipient, subject, attachment or mailing list.",
+          "screens": [
+            "rules-light.png",
+            "rules-dark.png"
+          ]
         },
         {
           "title": "Rules on your server",
@@ -248,7 +259,10 @@
         },
         {
           "title": "Accessible",
-          "text": "Designed for TalkBack and large text. A full accessibility review, including colour contrast, comes before 1.0."
+          "text": "Designed for TalkBack and large text. A full accessibility review, including colour contrast, comes before 1.0.",
+          "screens": [
+            "large-text.png"
+          ]
         },
         {
           "title": "In your language",

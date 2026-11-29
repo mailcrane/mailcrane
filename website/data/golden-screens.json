@@ -1,0 +1,65 @@
+[
+  {
+    "file": "rules-light.png",
+    "golden": "rules_light.png",
+    "theme": "light",
+    "caption": "Rules",
+    "alt": "The Rules screen in light mode: a note that rules run on this device in order on new mail, then two rules, “Receipts to a folder” switched on and “Flag the boss” switched off, each with arrows to change its place",
+    "width": 411,
+    "height": 891
+  },
+  {
+    "file": "rules-dark.png",
+    "golden": "rules_dark.png",
+    "theme": "dark",
+    "caption": "Rules",
+    "alt": "The same Rules screen in dark mode, with light text on a dark background",
+    "width": 411,
+    "height": 891
+  },
+  {
+    "file": "conversations-light.png",
+    "golden": "message_list_light.png",
+    "theme": "light",
+    "caption": "Conversations",
+    "alt": "The inbox in light mode under a “January 2025” header: two conversations, “Re: Release plans” with 4 messages and “Re: Lunch on Friday?” with 2, each showing its people and a preview line",
+    "width": 411,
+    "height": 891
+  },
+  {
+    "file": "conversations-dark.png",
+    "golden": "message_list_dark.png",
+    "theme": "dark",
+    "caption": "Conversations",
+    "alt": "The same inbox of conversations in dark mode",
+    "width": 411,
+    "height": 891
+  },
+  {
+    "file": "large-text.png",
+    "golden": "message_list_large.png",
+    "theme": "light",
+    "caption": "Large text",
+    "alt": "The inbox with the system text size at 200 %: the header, names, subjects and previews are all larger, and long names end with an ellipsis instead of overlapping",
+    "width": 411,
+    "height": 891
+  },
+  {
+    "file": "account-settings-light.png",
+    "golden": "account_settings_light.png",
+    "theme": "light",
+    "caption": "Account settings",
+    "alt": "An account's settings in light mode: whether to save sent messages to the Sent folder, a signature switched on with the text “Ann, example.org”, and a choice of account colours",
+    "width": 411,
+    "height": 768
+  },
+  {
+    "file": "compose-dark.png",
+    "golden": "compose_dark.png",
+    "theme": "dark",
+    "caption": "Compose",
+    "alt": "The New message screen in dark mode, with To, Cc/Bcc, Subject, the formatting buttons for bold, italic, lists and links, an attach button, and a Plain text switch",
+    "width": 411,
+    "height": 891
+  }
+]
