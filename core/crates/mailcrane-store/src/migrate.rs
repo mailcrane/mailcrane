@@ -278,6 +278,27 @@ mod tests {
         Ok(())
     }
 
+    /// Migration N is file `000N_*.sql` at index N - 1 of `MIGRATIONS`: no
+    /// gap, no duplicate number, no file left out of the list. Two PRs that
+    /// both took the next free number fail here at rebase (#525, #685).
+    #[test]
+    fn migration_file_numbers_match_their_place_in_the_list() -> R {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.retain(|n| n.ends_with(".sql"));
+        names.sort();
+        assert_eq!(names.len(), MIGRATIONS.len(), "{names:?}");
+        for (i, (name, sql)) in names.iter().zip(MIGRATIONS).enumerate() {
+            let want = format!("{:04}_", i + 1);
+            assert!(name.starts_with(&want), "{name} should start with {want}");
+            let text = std::fs::read_to_string(dir.join(name))?;
+            assert_eq!(&text.as_str(), sql, "{name} is not MIGRATIONS[{i}]");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_migration_another_store_already_applied_is_skipped() -> R {
         // #630 review: two stores opening the file at once both read v25
