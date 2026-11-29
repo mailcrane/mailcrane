@@ -14,8 +14,10 @@
 //!
 //! Each then fetches headers for UIDs above the highest stored one,
 //! oldest first, so a failure leaves no gap. `HIGHESTMODSEQ` is saved only
-//! after every change up to it is stored (RFC 7162 §3.1.2.1): a failure
-//! part way means the next sync asks for the same changes again. A
+//! after every change up to it is stored, or owed a re-read (`flags_owed`:
+//! a change held back for a queued action, or an unreadable response; #971),
+//! RFC 7162 §3.1.2.1: a failure part way means the next sync asks for the
+//! same changes again. A
 //! `NOMODSEQ` answer (§3.1.2.2) or a `HIGHESTMODSEQ` lower than the stored
 //! one (the server lost its mod-sequences) falls back to strategy 3 for
 //! that folder.
@@ -158,44 +160,46 @@ impl FolderSyncer<'_> {
             .map(|(id, _)| *id)
             .collect();
         self.store.flags_paid(&paid)?;
+        // A message whose response can never be read stays owed and is asked
+        // for again each sync (#1052 review): say so, by UID only (AGENTS.md §4.4).
+        for (_, uid) in ready
+            .iter()
+            .filter(|(id, uid)| !read.contains(uid) && !applied.held_ids.contains(id))
+        {
+            tracing::warn!(
+                folder = folder.0,
+                uid,
+                "owed flags still unreadable; asked for again next sync"
+            );
+        }
         Ok(applied.changed)
     }
 
-    /// Records held-back changes and decides whether to move the cursor past
-    /// them anyway. Every held message is owed a re-read of its flags
-    /// (`flags_owed`) as soon as it is held back (#961). The cursor moves on
-    /// after [`HOLD_SYNCS`] syncs in a row holding something back, or once the
-    /// first of them is [`HOLD_SECS`] old (#708); then the count starts again.
-    /// Without anything held, the count is cleared.
-    fn give_up_holding(
+    /// Owes a re-read (`flags_owed`) to every message whose change this sync couldn't take
+    /// (#961, #971): one held back for a queued action, or a stored one whose FETCH response
+    /// couldn't be read (`skipped` with a UID up to `high`). The debt is paid once nothing is
+    /// queued on the message, in this sync or a later one, so the cursor never has to wait for
+    /// these and a mod-sequence reset can't hide them (RFC 7162 §3.1.2.1). A skipped UID above
+    /// `high` is new this sync and `fetch_new` reads it with its flags. Returns whether a skipped
+    /// response had no UID: it could be any message, so nothing can be owed, and the caller
+    /// stores no modseq, so the next sync compares everything.
+    fn owe_untaken(
         &self,
         folder: FolderId,
         applied: &RemoteApplied,
+        skipped: &[Option<u32>],
+        high: u32,
     ) -> Result<bool, SyncError> {
-        let scope = format!("folder:{}", folder.0);
-        if applied.held_back == 0 {
-            self.store.clear_held_syncs(&scope)?;
-            return Ok(false);
+        let mut owed = applied.held_ids.clone();
+        for uid in skipped.iter().flatten().filter(|uid| **uid <= high) {
+            if let Some(id) = self.store.message_at(folder, *uid)? {
+                owed.push(id);
+            }
         }
-        // Owed a re-read at once, not only once holding is given up (#961): keeping the old
-        // modseq asks for the change again (CHANGEDSINCE, RFC 7162 §3.1.4; QRESYNC, §3.2.5) only
-        // while the server's mod-sequences stay above it. A reset that lands on the stored value
-        // makes the next sync see "nothing changed" (§3.1.2.1), and the held change was lost.
-        // The debt is paid once nothing is queued on the message.
-        self.store.owe_flags(&applied.held_ids)?;
-        let now = unix_now();
-        let (count, since) = self.store.note_held_sync(&scope, now)?;
-        if count <= HOLD_SYNCS && now.saturating_sub(since) < HOLD_SECS {
-            return Ok(false);
+        if !owed.is_empty() {
+            self.store.owe_flags(&owed)?;
         }
-        self.store.clear_held_syncs(&scope)?;
-        tracing::info!(
-            folder = folder.0,
-            held = applied.held_back,
-            syncs = count,
-            "held back too long; the sync cursor moves on"
-        );
-        Ok(true)
+        Ok(skipped.contains(&None))
     }
 
     async fn sync_strategy(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
@@ -271,9 +275,6 @@ impl FolderSyncer<'_> {
         info: &SelectInfo,
     ) -> Result<SyncReport, SyncError> {
         let new = self.fill_newest(folder, info).await?;
-        // A folder filled again holds nothing back yet (#841 review).
-        self.store
-            .clear_held_syncs(&format!("folder:{}", folder.0))?;
         Ok(SyncReport {
             strategy: Strategy::Initial,
             new,
@@ -317,20 +318,17 @@ impl FolderSyncer<'_> {
         let rows = to_rows(&answer.changed, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
+        // What this sync couldn't take is owed at once (#971), before anything
+        // else can fail (#1052 review), so the cursor moves on. A response
+        // without a UID leaves nothing to owe: the old modseq is kept, so the
+        // same changes are asked for again, and VANISHED still applies.
+        let unknown = self.owe_untaken(folder, &applied, &answer.changed.skipped, cached.high)?;
         let new = self.fetch_new(folder, cached.high, &answer.info).await?;
-        // Re-ask for the same changes next time if any response was lost, or
-        // a change was held back for a queued action (#632), unless it has
-        // been held too long (#708). Either way a held message is also owed a
-        // re-read, which survives a mod-sequence reset (#961); keeping the
-        // cursor for it as well is now redundant, and goes in #971.
-        let gave_up = self.give_up_holding(folder, &applied)?;
-        let held = applied.held_back > 0 && !gave_up;
-        let keep = if answer.changed.skipped.is_empty() && !held {
-            highest
-        } else {
-            modseq
-        };
-        self.save_state(folder, &answer.info, Some(keep))?;
+        self.save_state(
+            folder,
+            &answer.info,
+            Some(if unknown { modseq } else { highest }),
+        )?;
         Ok(SyncReport {
             strategy: Strategy::Qresync,
             new,
@@ -371,16 +369,10 @@ impl FolderSyncer<'_> {
         let rows = to_rows(&fetched, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
+        // As qresync: owed first, and the old modseq kept on a UID-less skip.
+        let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
         let new = self.fetch_new(folder, cached.high, info).await?;
-        // As qresync: a lost response or a held-back change is asked for again.
-        let gave_up = self.give_up_holding(folder, &applied)?;
-        let held = applied.held_back > 0 && !gave_up;
-        let keep = if fetched.skipped.is_empty() && !held {
-            highest
-        } else {
-            modseq
-        };
-        self.save_state(folder, info, Some(keep))?;
+        self.save_state(folder, info, Some(if unknown { modseq } else { highest }))?;
         Ok(SyncReport {
             strategy: Strategy::Condstore,
             new,
@@ -418,27 +410,14 @@ impl FolderSyncer<'_> {
         let rows = to_rows(&fetched, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
-        let new = self.fetch_new(folder, cached.high, info).await?;
         // The flags were read after SELECT reported this HIGHESTMODSEQ, so
-        // every change up to it is stored. If anything was unreadable,
-        // store none, so the next sync compares again. If a change was held
-        // back for a queued action, keep the old modseq, so the next
-        // CONDSTORE sync asks for it again (#632): cheaper than a compare.
-        // Only when it isn't above the server's: compare also runs after the
-        // server's HIGHESTMODSEQ went back, and `CHANGEDSINCE` from a modseq
-        // the server hasn't reached would skip every change until it does
-        // (#659 review). Then store none, and compare again next time.
-        let gave_up = self.give_up_holding(folder, &applied)?;
-        let held = applied.held_back > 0 && !gave_up;
-        let highest = if !fetched.skipped.is_empty() {
-            None
-        } else if held {
-            cached
-                .modseq
-                .filter(|m| info.highestmodseq.is_some_and(|server| *m <= server))
-        } else {
-            info.highestmodseq
-        };
+        // every change up to it is stored, or owed (#971): a held-back change
+        // or an unreadable response for a stored UID, owed before anything
+        // else can fail (#1052 review). A response without a UID leaves nothing
+        // to owe: store none, and compare again next time.
+        let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
+        let new = self.fetch_new(folder, cached.high, info).await?;
+        let highest = if unknown { None } else { info.highestmodseq };
         self.save_state(folder, info, highest)?;
         Ok(SyncReport {
             strategy: Strategy::Compare,
@@ -548,8 +527,9 @@ mod tests;
 /// this many stays well under the usual 8 KiB command-line limits.
 pub(super) const OWED_PER_FETCH: usize = 500;
 
-/// Syncs in a row that may keep a folder's cursor behind a held-back change
-/// before it moves on (#708).
+/// Syncs in a row that may keep JMAP's Email state behind a held-back change
+/// before it moves on (#708). IMAP's cursor no longer waits: a held change is
+/// owed a re-read instead (#971).
 pub(super) const HOLD_SYNCS: u32 = 10;
 
 /// How long a held-back change may keep the cursor behind, in seconds (#708).
