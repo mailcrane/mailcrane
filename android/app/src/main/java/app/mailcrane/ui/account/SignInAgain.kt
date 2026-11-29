@@ -3,26 +3,39 @@ package app.mailcrane.ui.account
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
+import app.mailcrane.core.AccountDetails
+import app.mailcrane.core.AccountDetailsCore
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AddAccountException
 import app.mailcrane.core.LiveUpdatesEngine
@@ -76,6 +89,7 @@ class SignInAgainViewModel
         private val core: MailcraneCore,
         private val mailbox: MailboxCore,
         private val live: LiveUpdatesEngine,
+        private val accounts: AccountDetailsCore = NoAccountDetails,
     ) : ViewModel() {
         private val _step = MutableStateFlow(SignInAgainStep.IDLE)
         val step: StateFlow<SignInAgainStep> = _step.asStateFlow()
@@ -90,6 +104,55 @@ class SignInAgainViewModel
 
         /** The account the open sign-in is for; null when none is open. */
         private var forAccount: Long? = null
+
+        private val _passwordError = MutableStateFlow<SetupError?>(null)
+
+        /** Why the last Update password was refused, worded as setup words it (#766); null when none. */
+        val passwordError: StateFlow<SetupError?> = _passwordError.asStateFlow()
+
+        /**
+         * Update password for a password account the server signed out (#766): the core checks [password]
+         * against the account's own servers before keeping it. Then live updates restart and the inbox syncs,
+         * as after an OAuth sign-in.
+         */
+        fun updatePassword(
+            accountId: Long,
+            password: String,
+        ) {
+            if (_step.value == SignInAgainStep.CHECKING) return
+            _passwordError.value = null
+            _step.value = SignInAgainStep.CHECKING
+            viewModelScope.launch {
+                try {
+                    core.updatePassword(accountId, password)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: AddAccountException) {
+                    _passwordError.value = e.toSetupError()
+                    _step.value = SignInAgainStep.IDLE
+                    return@launch
+                }
+                _step.value = SignInAgainStep.IDLE
+                _signedIn.tryEmit(accountId)
+                resume(accountId)
+            }
+        }
+
+        /** The Update password dialog was opened or closed: an earlier refusal goes (#895 review). */
+        fun dismissPasswordError() {
+            _passwordError.value = null
+        }
+
+        /** The account's login name and incoming server, for Update password; empty if unreadable. */
+        suspend fun detailsFor(accountId: Long): AccountDetailsLoader =
+            try {
+                accounts.accountDetails(accountId)?.let { AccountDetailsLoader(it.username, it.incoming.host) }
+                    ?: AccountDetailsLoader()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SyncFailure) {
+                AccountDetailsLoader()
+            }
 
         /** The [OAuthSignIn.owner] this view model's sign-ins carry, so it ignores other screens' (#740 review). */
         fun ownerFor(accountId: Long) = "sign-in-again-$accountId"
@@ -180,8 +243,10 @@ class SignInAgainViewModel
     }
 
 /**
- * "Sign in again" for [account] (#663), above its messages: its sign-in expired or was revoked, so mail isn't
- * syncing. [onSignedIn] once it is signed in again, so the accounts are read again and the banner goes.
+ * "Sign in again" for [account] (#663, #766), above its messages: a server signed it out. An OAuth account
+ * reopens its provider's sign-in; a password account opens Update password. When only sending is signed out,
+ * the banner says so: mail still arrives. [onSignedIn] once it is signed in again, so the accounts are read
+ * again and the banner goes.
  */
 @Composable
 fun SignInAgainBanner(
@@ -192,19 +257,171 @@ fun SignInAgainBanner(
     val step by viewModel.step.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val signedIn by rememberUpdatedState(onSignedIn)
+    var updatingPassword by rememberSaveable(account.id) { mutableStateOf(false) }
     LaunchedEffect(viewModel) { OAuthSignIn.results.collect(viewModel::onResult) }
-    LaunchedEffect(viewModel) { viewModel.signedIn.collect { signedIn() } }
+    LaunchedEffect(viewModel) {
+        viewModel.signedIn.collect {
+            updatingPassword = false
+            signedIn()
+        }
+    }
     SignInAgainContent(
         email = account.email,
         step = step,
-        // Sign in with Google is in release builds only (#405).
-        canSignIn = OAuthSignIn.AVAILABLE,
+        sendingOnly = account.sendingSignedOut && !account.receivingSignedOut,
+        password = account.signsInWithPassword,
+        // Sign in with Google is in release builds only (#405); Update password works everywhere.
+        canSignIn = account.signsInWithPassword || OAuthSignIn.AVAILABLE,
         onSignIn = {
-            viewModel.start(account.id)?.let { provider ->
-                if (!OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))) {
-                    viewModel.notStarted()
+            if (account.signsInWithPassword) {
+                viewModel.dismissPasswordError()
+                updatingPassword = true
+            } else {
+                viewModel.start(account.id)?.let { provider ->
+                    if (!OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))) {
+                        viewModel.notStarted()
+                    }
                 }
             }
+        },
+    )
+    if (updatingPassword) {
+        UpdatePasswordDialog(
+            account = account,
+            viewModel = viewModel,
+            onDismiss = {
+                updatingPassword = false
+                viewModel.dismissPasswordError()
+            },
+        )
+    }
+}
+
+/**
+ * One [SignInAgainBanner] per account, each keyed by its id (#895 review): an open Update password dialog and
+ * what's typed in it stay with their account when the list is re-read and reordered.
+ */
+@Composable
+fun SignInAgainBanners(
+    accounts: List<AccountSummary>,
+    onSignedIn: () -> Unit,
+    banner: @Composable (AccountSummary) -> Unit = { SignInAgainBanner(it, onSignedIn = onSignedIn) },
+) {
+    Column {
+        accounts.forEach { account -> key(account.id) { banner(account) } }
+    }
+}
+
+/**
+ * Update password (#766): a new password for [account], checked against its own servers before it's kept.
+ * The server and username are the account's own, shown and not editable. A refusal says why, worded as setup
+ * words it, and keeps the old password.
+ */
+@Composable
+fun UpdatePasswordDialog(
+    account: AccountSummary,
+    viewModel: SignInAgainViewModel,
+    onDismiss: () -> Unit,
+) {
+    val details = rememberAccountDetails(account.id, viewModel)
+    val step by viewModel.step.collectAsStateWithLifecycle()
+    val error by viewModel.passwordError.collectAsStateWithLifecycle()
+    UpdatePasswordContent(
+        username = details.username ?: account.email,
+        server = details.server,
+        checking = step == SignInAgainStep.CHECKING,
+        error = error?.let { stringResource(it.message()) },
+        onSave = { viewModel.updatePassword(account.id, it) },
+        onDismiss = onDismiss,
+    )
+}
+
+/** The account's login name and incoming server, for Update password; null until read, or if unreadable. */
+data class AccountDetailsLoader(
+    val username: String? = null,
+    val server: String? = null,
+)
+
+@Composable
+private fun rememberAccountDetails(
+    accountId: Long,
+    viewModel: SignInAgainViewModel,
+): AccountDetailsLoader {
+    var loaded by remember(accountId) { mutableStateOf(AccountDetailsLoader()) }
+    LaunchedEffect(accountId) { loaded = viewModel.detailsFor(accountId) }
+    return loaded
+}
+
+/** No account details: for tests that don't need them. */
+internal object NoAccountDetails : AccountDetailsCore {
+    override suspend fun accountDetails(accountId: Long): AccountDetails? = null
+}
+
+@Composable
+internal fun UpdatePasswordContent(
+    username: String,
+    server: String?,
+    checking: Boolean,
+    error: String?,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    // Not saveable: a password isn't kept in the saved state.
+    var password by remember { mutableStateOf("") }
+    // A pasted trailing line break is dropped; one inside can't be sent (#895 review).
+    val toSave = password.trimEnd('\r', '\n')
+    val unusable = toSave.any { it == '\r' || it == '\n' || it == '\u0000' }
+    AlertDialog(
+        onDismissRequest = { if (!checking) onDismiss() },
+        title = { Text(stringResource(R.string.update_password_title)) },
+        text = {
+            Column {
+                Text(
+                    if (server != null) {
+                        stringResource(R.string.update_password_for_on, username, server)
+                    } else {
+                        stringResource(R.string.update_password_for, username)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text(stringResource(R.string.update_password_field)) },
+                    singleLine = true,
+                    enabled = !checking,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp).testTag("update-password-field"),
+                )
+                val status =
+                    when {
+                        checking -> stringResource(R.string.update_password_checking)
+                        unusable -> stringResource(R.string.update_password_line_break)
+                        else -> error
+                    }
+                if (status != null) {
+                    Text(
+                        status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color =
+                            if (checking && !unusable) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                        modifier = Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(toSave) }, enabled = !checking && toSave.isNotEmpty() && !unusable) {
+                Text(stringResource(R.string.update_password_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !checking) { Text(stringResource(R.string.accounts_cancel)) }
         },
     )
 }
@@ -214,18 +431,32 @@ internal fun SignInAgainContent(
     email: String,
     step: SignInAgainStep,
     canSignIn: Boolean,
+    /** Only sending is signed out: mail still arrives (#766). */
+    sendingOnly: Boolean = false,
+    /** A password account: the action is Update password (#766). */
+    password: Boolean = false,
+    // Last, so callers can pass it as a trailing lambda.
     onSignIn: () -> Unit,
 ) {
     Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp)) {
             Text(
-                stringResource(R.string.sign_in_again_banner, email),
+                stringResource(
+                    when {
+                        sendingOnly && password -> R.string.sign_in_again_banner_sending_password
+                        sendingOnly -> R.string.sign_in_again_banner_sending
+                        password -> R.string.sign_in_again_banner_password
+                        else -> R.string.sign_in_again_banner
+                    },
+                    email,
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 modifier = Modifier.padding(end = 8.dp),
             )
+            // A password account's progress shows in its dialog.
             val status =
-                when (step) {
+                when (if (password) SignInAgainStep.IDLE else step) {
                     SignInAgainStep.WAITING -> R.string.sign_in_again_waiting
                     SignInAgainStep.CHECKING -> R.string.sign_in_again_checking
                     SignInAgainStep.FAILED -> R.string.sign_in_again_failed
@@ -243,9 +474,13 @@ internal fun SignInAgainContent(
                             .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
-            if (canSignIn && step != SignInAgainStep.CHECKING) {
+            if (canSignIn && (password || step != SignInAgainStep.CHECKING)) {
                 // Still offered while waiting: a browser closed without finishing would otherwise leave no way on.
-                TextButton(onClick = onSignIn) { Text(stringResource(R.string.sign_in_again_action)) }
+                TextButton(onClick = onSignIn) {
+                    Text(
+                        stringResource(if (password) R.string.update_password_title else R.string.sign_in_again_action),
+                    )
+                }
             }
         }
     }

@@ -882,7 +882,7 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="account_page_sign_in_google">Signs in with Google</string>
     <string name="account_page_sign_in_password">Signs in with a password</string>
     <string name="account_page_update_password">Update password</string>
-    <string name="account_page_update_password_later">Changing the password here isn’t available yet.</string>
+    <string name="account_page_update_password_summary">Change the password Mailcrane uses for this account</string>
     <string name="account_page_notifications_header">Notifications</string>
     <string name="account_page_notifications_summary">Sound, vibration and how they show, in your phone’s settings</string>
     <string name="account_page_rules_header">Rules</string>
@@ -918,6 +918,18 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="settings_status_app_lock_off">App lock off</string>
     <string name="settings_status_blocked">Off in your phone’s settings</string>
     <string name="settings_privacy_header">Privacy</string>
+    <!-- Sign in again for every account, and Update password (#766 part 3) -->
+    <string name="sign_in_again_banner_password">The mail server stopped accepting the password for %1$s, so mail isn’t syncing.</string>
+    <string name="sign_in_again_banner_sending">Mailcrane can’t send from %1$s until you sign in again. New mail still arrives.</string>
+    <string name="update_password_title">Update password</string>
+    <string name="update_password_for">For %1$s</string>
+    <string name="update_password_for_on">For %1$s on %2$s</string>
+    <string name="update_password_field">New password</string>
+    <string name="update_password_checking">Checking the new password with your mail server…</string>
+    <string name="update_password_save">Save</string>
+    <string name="update_password_line_break">A password can’t contain a line break.</string>
+    <string name="sign_in_again_banner_sending_password">Mailcrane can’t send from %1$s until you update its password. New mail still arrives.</string>
+    <string name="sync_error_for_account">%1$s: %2$s</string>
     <!-- Per-object refusals and the app-password hint (#814) -->
     <string name="setup_error_app_password">This provider won’t take this password from Mailcrane. Create an app password in your account’s security settings and enter it here, or first sign in to your account in a web browser, then try again.</string>
     <string name="sync_error_download_refused">The mail server won’t let this message be downloaded.</string>

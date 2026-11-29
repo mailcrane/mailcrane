@@ -3,6 +3,7 @@ package app.mailcrane.ui.messagelist
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
+import app.mailcrane.core.AccountSyncFailure
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
@@ -128,6 +129,14 @@ class MessageListViewModel
          * was saving mail at the same time and fetches it anyway (issue #282).
          */
         val errors: Flow<SyncErrorKind> = _errors.receiveAsFlow().filter { it != SyncErrorKind.BUSY }
+
+        private val _accountFailures = Channel<AccountSyncFailure>(Channel.BUFFERED)
+
+        /**
+         * In the Unified Inbox, one account that couldn't sync while others did (#770): a sign-in to re-read the
+         * accounts for, or a notice naming the account. [SyncErrorKind.BUSY] is left out, as for [errors].
+         */
+        val accountFailures: Flow<AccountSyncFailure> = _accountFailures.receiveAsFlow()
 
         // In order, so a later notice never replaces an earlier one (#541), and each once while waiting, as
         // when a folder reset drops several changes at once. State, not a one-shot event: a notice whose
@@ -726,8 +735,25 @@ class MessageListViewModel
             _state.update { it.copy(isRefreshing = true) }
             viewModelScope.launch {
                 try {
-                    if (unified) core.syncUnifiedInbox() else core.syncFolder(folderId)
-                    reload()
+                    if (unified) {
+                        val report = core.syncUnifiedInbox()
+                        reload()
+                        // One sign-in, so the accounts are read again, and one other failure: not a notice each.
+                        val failures = report.failures.filter { it.kind != SyncErrorKind.BUSY }
+                        failures.firstOrNull { it.kind == SyncErrorKind.SIGN_IN_AGAIN }?.let {
+                            _accountFailures.send(
+                                it,
+                            )
+                        }
+                        failures.firstOrNull { it.kind != SyncErrorKind.SIGN_IN_AGAIN }?.let {
+                            _accountFailures.send(
+                                it,
+                            )
+                        }
+                    } else {
+                        core.syncFolder(folderId)
+                        reload()
+                    }
                 } catch (e: SyncFailure.Failed) {
                     _errors.send(e.kind)
                 } finally {

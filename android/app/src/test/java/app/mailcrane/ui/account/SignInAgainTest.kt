@@ -1,13 +1,28 @@
 package app.mailcrane.ui.account
 
 import android.app.Application
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import app.mailcrane.R
+import app.mailcrane.core.AccountDetails
+import app.mailcrane.core.AccountDetailsCore
+import app.mailcrane.core.AccountProtocol
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AddAccountException
+import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.LiveUpdatesEngine
@@ -16,6 +31,8 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.ui.messagelist.errorText
@@ -49,6 +66,16 @@ private class SignInAgainCore(
         accountId: Long,
     ) {
         calls += signInId to accountId
+        refusal?.let { throw it }
+    }
+
+    val passwords = mutableListOf<Pair<Long, String>>()
+
+    override suspend fun updatePassword(
+        accountId: Long,
+        password: String,
+    ) {
+        passwords += accountId to password
         refusal?.let { throw it }
     }
 }
@@ -224,6 +251,153 @@ class SignInAgainTest {
         }
         compose.onAllNodesWithText("Sign in again").assertCountEquals(0)
     }
+
+    @Test
+    fun aCheckedNewPasswordSignsThePasswordAccountInAgain() =
+        runTest {
+            // #766 part 3: Update password; the core checks it, then live updates restart and the inbox syncs.
+            val core = SignInAgainCore()
+            val vm = viewModel(core)
+            val signedIn = mutableListOf<Long>()
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
+            vm.updatePassword(7, "new-s3cret")
+            assertEquals(listOf(7L to "new-s3cret"), core.passwords)
+            assertEquals(listOf(7L), signedIn)
+            assertEquals(null, vm.passwordError.value)
+            assertEquals(listOf("stop 7", "start 7"), live.calls)
+            assertEquals(listOf(10L), inbox.synced)
+        }
+
+    @Test
+    fun aRefusedNewPasswordSaysWhyAsSetupDoesAndKeepsTheOldOne() {
+        val core = SignInAgainCore(refusal = AddAccountException.AuthFailed(MailServer.IMAP))
+        val vm = viewModel(core)
+        vm.updatePassword(7, "wrong")
+        assertEquals(SetupError(SetupFailure.AUTH_FAILED, MailServer.IMAP), vm.passwordError.value)
+        assertEquals(SignInAgainStep.IDLE, vm.step.value)
+        assertTrue("no restart after a refusal", live.calls.isEmpty())
+        vm.dismissPasswordError()
+        assertEquals(null, vm.passwordError.value)
+    }
+
+    @Test
+    fun aPasswordAccountsBannerSaysThePasswordStoppedWorkingAndOffersUpdatePassword() {
+        var taps = 0
+        compose.setContent {
+            MailcraneTheme {
+                SignInAgainContent(
+                    "ann@example.org",
+                    SignInAgainStep.IDLE,
+                    canSignIn = true,
+                    password = true,
+                ) { taps++ }
+            }
+        }
+        compose.onNodeWithText("stopped accepting the password for ann@example.org", substring = true).assertExists()
+        compose.onNodeWithText("Update password").performClick()
+        assertEquals(1, taps)
+    }
+
+    @Test
+    fun aSendingOnlySignOutSaysMailStillArrives() {
+        compose.setContent {
+            MailcraneTheme {
+                SignInAgainContent("ann@example.org", SignInAgainStep.IDLE, canSignIn = true, sendingOnly = true) {}
+            }
+        }
+        compose.onNodeWithText("can’t send from ann@example.org", substring = true).assertExists()
+        compose.onNodeWithText("New mail still arrives", substring = true).assertExists()
+    }
+
+    @Test
+    fun updatePasswordShowsTheAccountsServerAndSavesWhatWasTyped() {
+        val saved = mutableListOf<String>()
+        compose.setContent {
+            MailcraneTheme {
+                UpdatePasswordContent(
+                    username = "ann@example.org",
+                    server = "imap.example.org",
+                    checking = false,
+                    error = "The server didn’t accept it.",
+                    onSave = { saved += it },
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithText("For ann@example.org on imap.example.org").assertExists()
+        compose.onNodeWithText("The server didn’t accept it.").assertExists()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        compose.onNodeWithTag("update-password-field").performTextInput("new-s3cret")
+        compose.onNodeWithText("Save").performClick()
+        assertEquals(listOf("new-s3cret"), saved)
+    }
+
+    @Test
+    fun aBannersStateStaysWithItsAccountWhenTheListIsReordered() {
+        // #895 review: with B's Update password open and its password typed, re-reading the accounts in another
+        // order must not hand that dialog (and the password) to A.
+        val a = AccountSummary(1, "a.user@example.com", "A")
+        val b = AccountSummary(2, "b.user@example.com", "B")
+        var accounts by mutableStateOf(listOf(a, b))
+        compose.setContent {
+            MailcraneTheme {
+                SignInAgainBanners(accounts, onSignedIn = {}) { account ->
+                    var typed by remember { mutableStateOf("") }
+                    Column {
+                        Text("banner ${account.email}: ${typed.ifEmpty { "nothing" }}")
+                        if (account == b) Button(onClick = { typed = "b-secret" }) { Text("type for b") }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("type for b").performClick()
+        compose.onNodeWithText("banner b.user@example.com: b-secret").assertExists()
+        accounts = listOf(b, a)
+        compose.onNodeWithText("banner b.user@example.com: b-secret").assertExists()
+        compose.onNodeWithText("banner a.user@example.com: nothing").assertExists()
+    }
+
+    @Test
+    fun aPasswordWithALineBreakSaysSoAndCantBeSaved() {
+        compose.setContent {
+            MailcraneTheme {
+                UpdatePasswordContent(
+                    "ann@example.org",
+                    null,
+                    checking = false,
+                    error = null,
+                    onSave = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.onNodeWithTag("update-password-field").performTextInput("pass\nword")
+        compose.onNodeWithText("A password can’t contain a line break.").assertExists()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+    }
+
+    @Test
+    fun theDialogsDetailsComeFromTheAccount() =
+        runTest {
+            val details =
+                object : AccountDetailsCore {
+                    override suspend fun accountDetails(accountId: Long): AccountDetails? =
+                        if (accountId == 7L) {
+                            AccountDetails(
+                                protocol = AccountProtocol.IMAP,
+                                signIn = SignInKind.PASSWORD,
+                                username = "ann",
+                                incoming = ServerConfig("imap.example.org", 993u, ConnectionSecurity.TLS),
+                                outgoing = null,
+                            )
+                        } else {
+                            null
+                        }
+                }
+            val vm = SignInAgainViewModel(SignInAgainCore(), inbox, live, details)
+            assertEquals(AccountDetailsLoader("ann", "imap.example.org"), vm.detailsFor(7))
+            assertEquals(AccountDetailsLoader(), vm.detailsFor(8))
+        }
 
     @Test
     fun aSyncThatFindsTheSignInExpiredSaysSo() {

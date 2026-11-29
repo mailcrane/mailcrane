@@ -168,6 +168,26 @@ pub async fn update_password(
         .map_err(|_| AddAccountError::SaveFailed)?
         .ok_or(AddAccountError::SaveFailed)?
         .details;
+    let protocol = store
+        .account_protocol(account)
+        .map_err(|_| AddAccountError::SaveFailed)?
+        .ok_or(AddAccountError::SaveFailed)?;
+    // A JMAP account has no IMAP or SMTP server: its new password is checked
+    // against its saved session URL instead (#766 part 3).
+    if let mailcrane_store::Protocol::Jmap { session_url } = protocol {
+        let config = crate::account::jmap::JmapAccountConfig {
+            email: d.email,
+            display_name: d.display_name,
+            server: session_url,
+            username: d.username,
+        };
+        let jmap_options = crate::account::jmap::JmapSetupOptions {
+            timeout: options.timeout,
+            extra_roots: options.extra_root_certs.clone(),
+        };
+        crate::account::jmap::check_jmap_account(&config, password, &jmap_options).await?;
+        return keep_new_password(store, secrets, account, password);
+    }
     let security = |s: mailcrane_store::Security| match s {
         mailcrane_store::Security::Tls => setup::Security::Tls,
         mailcrane_store::Security::Starttls => setup::Security::StartTls,
@@ -188,6 +208,17 @@ pub async fn update_password(
         username: d.username,
     };
     setup::check_account(&config, password, options).await?;
+    keep_new_password(store, secrets, account, password)
+}
+
+/// Saves the checked password and lets every scope log in again.
+fn keep_new_password(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+    password: &crate::secrets::Secret,
+) -> Result<(), crate::account::setup::AddAccountError> {
+    use crate::account::setup::AddAccountError;
     secrets
         .put(
             &crate::secrets::SecretKey::account_password(account.0),
