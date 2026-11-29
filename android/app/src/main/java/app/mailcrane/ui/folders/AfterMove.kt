@@ -74,11 +74,17 @@ fun messageAtStep(
     delta: Int,
     neighbours: Neighbours?,
 ): Long? {
-    val i = listOfNotNull(shown, opened).firstNotNullOfOrNull { id -> order.indexOf(id).takeIf { it >= 0 } }
+    // After a followed move, the opened id is a stale row: step past it, or K from the copy would land on it,
+    // already open, and do nothing (#1058 review).
+    val steps = if (shown != null && shown != opened && shown in order) order - setOfNotNull(opened) else order
+    val i = listOfNotNull(shown, opened).firstNotNullOfOrNull { id -> steps.indexOf(id).takeIf { it >= 0 } }
+    val remembered = if (delta > 0) neighbours?.next else neighbours?.previous
     return when {
-        i != null -> order.getOrNull(i + delta)
-        opened != null && neighbours != null -> if (delta > 0) neighbours.next else neighbours.previous
-        // Opened from search, or nothing open: the first, as before.
+        i != null -> steps.getOrNull(i + delta)
+        // A remembered neighbour only while the list still holds it: one that left meanwhile (deleted, in Trash)
+        // must never open (#566, #1058 review).
+        opened != null && remembered != null && remembered in order -> remembered
+        // Opened from search, or nothing open, or the neighbour is gone: the first, as before.
         else -> order.firstOrNull()
     }
 }

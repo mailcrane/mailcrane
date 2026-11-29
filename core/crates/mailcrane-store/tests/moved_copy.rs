@@ -238,19 +238,19 @@ fn an_exact_size_beats_unknown_ones() -> R {
 }
 
 #[test]
-fn a_lone_unknown_size_copy_comes_after_the_exact_ones() -> R {
-    // #1025 self-review: a stale exact-size row (the original, when following from its copy) mustn't hide the one
-    // real copy that was indexed without a size; it's tried after the exact ones.
+fn an_unknown_size_copy_is_never_tried_beside_an_exact_one() -> R {
+    // #1058 review: Message-ID, From and Date are sender-written, so a copy of unknown size is tried only when no
+    // copy's size confirms it; otherwise it could open while the real copy is offline.
     let store = Store::open_in_memory()?;
     let account = store.insert_account(&account("alice@example.org"))?;
     let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
     let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
     let work = store.upsert_folder(&folder(account, "Work", None))?;
     let from = store.upsert_message_header(&header(archive, 1, Some(ID), BOB, 100))?;
-    let stale = store.upsert_message_header(&header(inbox, 2, Some(ID), BOB, 100))?;
+    let exact = store.upsert_message_header(&header(inbox, 2, Some(ID), BOB, 100))?;
     let mut unsized_copy = header(work, 3, Some(ID), BOB, 100);
     unsized_copy.size = 0;
-    let real = store.upsert_message_header(&unsized_copy)?;
-    assert_eq!(store.moved_copies(from)?, vec![stale, real]);
+    store.upsert_message_header(&unsized_copy)?;
+    assert_eq!(store.moved_copies(from)?, vec![exact]);
     Ok(())
 }

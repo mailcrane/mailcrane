@@ -86,7 +86,8 @@ class AfterMoveTest {
         // #1025: opened 20, the core followed it to its copy 99 in another folder of this list.
         val unified = listOf(10L, 20L, 99L, 30L)
         assertEquals(30L, messageAtStep(unified, shown = 99, opened = 20, delta = 1, neighbours = of20))
-        assertEquals(20L, messageAtStep(unified, shown = 99, opened = 20, delta = -1, neighbours = of20))
+        // K steps past the stale original (still listed) instead of landing on it, already open (#1058 review).
+        assertEquals(10L, messageAtStep(unified, shown = 99, opened = 20, delta = -1, neighbours = of20))
         // No follow: as before.
         assertEquals(30L, messageAtStep(order, shown = 20, opened = 20, delta = 1, neighbours = of20))
     }
@@ -99,6 +100,8 @@ class AfterMoveTest {
         assertEquals(10L, messageAtStep(now, shown = 99, opened = 20, delta = -1, neighbours = of20))
         // Opened from search (no neighbours): the first, as before.
         assertEquals(10L, messageAtStep(now, shown = 20, opened = 20, delta = 1, neighbours = null))
+        // A remembered neighbour that left the list meanwhile never opens (#566, #1058 review): the first instead.
+        assertEquals(10L, messageAtStep(listOf(10L), shown = 99, opened = 20, delta = 1, neighbours = of20))
     }
 
     @Test

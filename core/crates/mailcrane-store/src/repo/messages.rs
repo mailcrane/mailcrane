@@ -115,7 +115,8 @@ impl Store {
     }
 
     /// Every copy [`Store::moved_copy`] would consider, best first: the
-    /// exact-size ones, then the one of unknown size when it's the only one. The caller
+    /// exact-size ones, or, when there are none, the single candidate of
+    /// unknown size if it's alone. The caller
     /// tries them in turn, since a stored copy can be stale too (#1030 review:
     /// the gone original itself, still stored, can be a candidate when
     /// following from its copy).
@@ -144,18 +145,16 @@ impl Store {
             .filter(|(_, exact)| *exact)
             .map(|(id, _)| MessageId(*id))
             .collect();
-        // The one copy of unknown size, when there's exactly one: after the
-        // exact ones, so a stale exact row can't hide it (#1025 self-review).
-        let unknown: Vec<MessageId> = candidates
-            .iter()
-            .filter(|(_, exact)| !*exact)
-            .map(|(id, _)| MessageId(*id))
-            .collect();
-        let mut copies = exact;
-        if let [only] = unknown.as_slice() {
-            copies.push(*only);
+        if !exact.is_empty() {
+            return Ok(exact);
         }
-        Ok(copies)
+        // With no exact match, the one copy of unknown size, if it's the only
+        // candidate: Message-ID, From and Date are all sender-written, so it's
+        // never tried beside a copy the size confirms (#986; #1058 review).
+        Ok(match candidates.as_slice() {
+            [(id, _)] => vec![MessageId(*id)],
+            _ => Vec::new(),
+        })
     }
 
     /// Sets one message's priority (#264), as a JMAP email's header values give it.
