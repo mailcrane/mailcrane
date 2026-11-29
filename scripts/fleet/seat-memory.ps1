@@ -99,7 +99,8 @@ function Get-RestartRefusal([string] $Seat, [bool] $Confirmed, $Window, [string]
     if ($Seat -eq 'lead') { return "the lead doesn't restart itself: the maintainer restarts the lead's window by hand" }
     if (-not $Confirmed) { return "add -Confirm once mailbot.$Seat has said 'ready to restart' (work pushed, board task current, no heavy job)" }
     if (-not $Window) { return "mailbot.$Seat isn't running as a start-fleet window (no claude process with '-n mailbot.$Seat' under a PowerShell window)" }
-    if ($HeavyHolder -and $HeavyHolder -eq "mailbot.$Seat") { return "mailbot.$Seat holds the heavy-job mutex: wait for its job to end (or heavy.ps1 -Cancel from that seat)" }
+    # heavy.ps1's lock names the seat as DEV_SYNC_SEAT has it ('dev1'); 'mailbot.dev1' is accepted too (#984's review).
+    if ($HeavyHolder -and $HeavyHolder -in @($Seat, "mailbot.$Seat")) { return "mailbot.$Seat holds the heavy-job mutex: wait for its job to end (or heavy.ps1 -Cancel from that seat)" }
     return $null
 }
 
