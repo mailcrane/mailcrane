@@ -1,0 +1,71 @@
+# Records a fleet PR's Roborazzi screenshot goldens in CI (#741), so nobody runs
+# recordRoborazziDebug, the heaviest Gradle job, on the laptop. push-goldens.yml
+# then commits them to the PR's branch.
+#
+# Run it ON THE PR'S BRANCH (the ref matters):
+#   gh workflow run record-goldens.yml --ref <pr-branch>
+#
+# Why on the branch, not on main: a run's caches belong to its ref. A run on main
+# that builds a PR's code could write main's caches (the PR's Gradle reaches the
+# runner's cache token), and main's CI and debug-latest would restore them. On the
+# PR's branch the caches are the branch's own. This job has no secrets and only
+# contents: read, and it refuses to run on main.
+#
+# It records the goldens and uploads them as the `goldens` artifact; nothing is
+# pushed from here.
+name: Record goldens
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: record-goldens-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Same as ndkVersion in android/app/build.gradle.kts.
+  NDK_VERSION: "30.0.16248370"
+
+jobs:
+  record:
+    # Never on main or a tag: the branch's own caches only.
+    if: github.ref != 'refs/heads/main' && startsWith(github.ref, 'refs/heads/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: The branch belongs to an open fleet PR from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -eu
+          n="$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number,isCrossRepository,labels \
+            --jq '[.[] | select(.isCrossRepository == false and ([.labels[].name] | index("fleet") != null))] | length')"
+          [ "$n" = 1 ] || { echo "::error::$BRANCH isn't the branch of exactly one open fleet PR from this repository."; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/android-setup
+        with:
+          cache-key: record-goldens
+
+      - name: Record the goldens
+        working-directory: android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: ./gradlew --no-daemon :app:recordRoborazziDebug
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: goldens
+          path: android/app/src/test/screenshots/*.png
+          retention-days: 3
+          if-no-files-found: error
