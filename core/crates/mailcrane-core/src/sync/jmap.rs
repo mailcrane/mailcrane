@@ -814,9 +814,12 @@ impl<'a> JmapSyncer<'a> {
         format!("jmap:{}", self.account.0)
     }
 
-    /// As IMAP's: after [`super::incremental::HOLD_SYNCS`] syncs holding
+    /// Like IMAP's: after [`super::incremental::HOLD_SYNCS`] syncs holding
     /// something back, or a day, the Email state moves on and the held
-    /// messages are owed a re-read (#708).
+    /// messages are owed a re-read (#708). Unlike IMAP's (#961), the debt
+    /// starts only then: a server that can't calculate changes from the kept
+    /// state answers `cannotCalculateChanges`, and the sync starts over
+    /// (RFC 8620 §5.2), so no reset can lose a held change.
     fn give_up_holding(&self) -> Result<bool, SyncError> {
         let scope = self.held_scope();
         let now = super::incremental::unix_now();

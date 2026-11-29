@@ -1111,7 +1111,32 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
         "{quirk:?}: still queued after replays"
     );
     sync_changes(&store, &mut session, &events, account, folder).await;
+    // Nothing is queued any more, so every held change's debt is paid (#961): none left to fetch
+    // again on every later sync.
+    assert!(
+        store.flags_owed_ready(folder).expect("owed").is_empty(),
+        "{quirk:?}: flags still owed after the queue drained"
+    );
     (store_state(&store, folder), server_state(&imap).await)
+}
+
+/// #961: the property test's minimal failing case, fixed. The server flags uid 4, the user marks it
+/// read here (queued), a message arrives, the server marks uid 4 read too, and its mod-sequences
+/// reset. The server's `\Flagged` must still reach the store, with every strategy.
+#[tokio::test]
+async fn a_flag_held_back_across_a_modseq_reset_is_not_lost() {
+    let steps = [
+        Step::ResetModseq,
+        Step::Remote(Op::Flag(3, 1)),
+        Step::Local(3, 0),
+        Step::Remote(Op::Deliver),
+        Step::Remote(Op::Flag(3, 0)),
+        Step::ResetModseq,
+    ];
+    for (quirk, _) in STRATEGIES {
+        let (store, server) = run_held(quirk, &steps).await;
+        assert_eq!(store, server, "{quirk:?}");
+    }
 }
 
 proptest! {
@@ -1207,6 +1232,50 @@ async fn a_refresh_pays_owed_flags() {
     }
     assert!(crate::actions::undo(&store, id, &events).expect("undo"));
     refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+}
+
+/// #965 review: since every held change is owed (#961), many scattered UIDs
+/// can be owed at once. They're read as one UID set per command, not one
+/// command per run of consecutive UIDs.
+#[tokio::test]
+async fn scattered_owed_uids_are_read_in_one_command() {
+    let imap = fake(9, None, &[]).await;
+    let mailbox = imap.mailbox();
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    let ids: Vec<_> = [2, 5, 8]
+        .into_iter()
+        .map(|uid| message_id(&store, folder, uid))
+        .collect();
+    crate::actions::apply_action(
+        &store,
+        &ids,
+        crate::actions::Action::MarkRead,
+        ACTION_NOW,
+        &events,
+    )
+    .expect("applies");
+    for uid in [2, 5, 8] {
+        mailbox.add_flag(INBOX, uid, "\\Flagged").await;
+    }
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    for id in &ids {
+        assert!(crate::actions::undo(&store, *id, &events).expect("undo"));
+    }
+    let before = imap.received_commands().await.len();
+    sync_changes(&store, &mut session, &events, account, folder).await;
+    // QRESYNC brings the changes with SELECT, so the only UID FETCH reads all
+    // three owed UIDs (2, 5 and 8, no two consecutive): three with one command
+    // per run.
+    let fetches = imap.received_commands().await[before..]
+        .iter()
+        .filter(|c| *c == "UID FETCH")
+        .count();
+    assert_eq!(fetches, 1);
+    assert!(store.flags_owed_ready(folder).expect("owed").is_empty());
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
