@@ -16,7 +16,7 @@ internal fun threadAsSummary(
     newest: MessageSummary?,
 ): MessageSummary =
     MessageSummary(
-        priority = Priority.NORMAL,
+        priority = newest?.priority ?: Priority.NORMAL,
         id = thread.newestMessageId,
         fromName = thread.participants.joinToString(", "),
         fromAddr = newest?.fromAddr.orEmpty(),

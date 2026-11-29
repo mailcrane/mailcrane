@@ -702,7 +702,7 @@ impl<'a> JmapSyncer<'a> {
                 let id =
                     self.store
                         .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
-                self.store.set_priority(id, jmap_priority(e))?;
+                self.set_priority(id, e)?;
                 stored = stored.saturating_add(1);
             }
             self.listener
@@ -816,6 +816,16 @@ impl<'a> JmapSyncer<'a> {
         format!("jmap:{}", self.account.0)
     }
 
+    /// Stores `e`'s priority (#264). A JMAP email never changes, and a new row
+    /// is Normal, so only High and Low need a write (#950 review).
+    fn set_priority(&self, id: MessageId, e: &JmapEmail) -> Result<(), SyncError> {
+        let priority = jmap_priority(e);
+        if priority != mailcrane_store::Priority::Normal {
+            self.store.set_priority(id, priority)?;
+        }
+        Ok(())
+    }
+
     /// Like IMAP's: after [`super::incremental::HOLD_SYNCS`] syncs holding
     /// something back, or a day, the Email state moves on and the held
     /// messages are owed a re-read (#708). Unlike IMAP's (#961), the debt
@@ -927,7 +937,7 @@ impl<'a> JmapSyncer<'a> {
                 &e.id,
                 &e.blob_id,
             )?;
-            self.store.set_priority(upserted.id, jmap_priority(e))?;
+            self.set_priority(upserted.id, e)?;
             if upserted.held_back {
                 held.push(upserted.id);
             }
