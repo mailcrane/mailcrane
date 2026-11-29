@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
@@ -29,6 +30,14 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.messagelist.errorText
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -40,13 +49,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
 
 private const val ID = 42L
 
@@ -123,7 +125,7 @@ private class FakeMessageCore(
         messageId: Long,
         allowRemote: Boolean,
     ): MessageDetail {
-        assertEquals(ID, messageId)
+        assertTrue("$messageId", messageId == ID || messageId == movedTo)
         calls += "get(remote=$allowRemote)"
         val body =
             when {
@@ -149,8 +151,21 @@ private class FakeMessageCore(
 
     override suspend fun fetchBody(messageId: Long) {
         calls += "fetch"
-        fetchFailure?.let { throw SyncFailure.Failed(it) }
+        // Only the message opened fails; its moved copy downloads (#748).
+        if (messageId == ID) fetchFailure?.let { throw SyncFailure.Failed(it) }
         downloaded = true
+    }
+
+    /** Where the opened message moved, for [movedCopy] (#748); null when it's simply gone. */
+    var movedTo: Long? = null
+
+    override suspend fun movedCopy(messageId: Long): Long? {
+        calls += "movedCopy"
+        return movedTo
+    }
+
+    override suspend fun refreshFolder(folderId: Long) {
+        calls += "refresh"
     }
 
     override suspend fun markRead(messageId: Long) {
@@ -299,6 +314,30 @@ class MessageViewModelTest {
         runTest {
             assertFalse(ready(messageViewModel(FakeMessageCore(remoteBlocked = 0u))).showRemoteBanner)
             assertFalse(ready(messageViewModel(FakeMessageCore(plain = true))).showRemoteBanner)
+        }
+
+    @Test
+    fun a_message_moved_on_the_server_opens_where_it_went() =
+        runTest {
+            // #748: a search hit whose message was moved: its folder is refreshed and the copy opens.
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 8
+            val vm = messageViewModel(core)
+            assertTrue(vm.state.value is MessageState.Ready)
+            assertTrue("refresh" in core.calls)
+            assertTrue("movedCopy" in core.calls)
+        }
+
+    @Test
+    fun a_message_gone_without_a_copy_says_so_not_folder_gone() =
+        runTest {
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            val vm = messageViewModel(core)
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
+            assertTrue("refresh" in core.calls)
+            assertEquals(R.string.sync_error_message_gone, errorText(SyncErrorKind.MESSAGE_GONE))
         }
 
     @Test

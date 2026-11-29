@@ -262,6 +262,17 @@ class UniffiMailboxCore(
             listMessages(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
+    override suspend fun movedCopy(messageId: Long): Long? =
+        withContext(io) { app.mailcrane.core.movedCopy(dbPath, messageId) }
+
+    override suspend fun refreshFolder(folderId: Long) {
+        try {
+            syncFolder(folderId)
+        } catch (e: SyncFailure) {
+            // The next sync removes the row instead.
+        }
+    }
+
     override suspend fun syncFolder(folderId: Long) {
         withContext(io) { engine.syncFolder(folderId) }
     }
@@ -289,7 +300,8 @@ class UniffiMailboxCore(
         try {
             applyAction(messageId, MessageAction.MarkRead)
         } catch (_: ActionFailure.NotFound) {
-            throw SyncFailure.Failed(SyncErrorKind.NOT_FOUND)
+            // The message is gone, not its folder (#748).
+            throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         } catch (_: ActionFailure) {
             throw SyncFailure.Failed(SyncErrorKind.STORAGE)
         }

@@ -59,6 +59,15 @@ interface MessageCore {
     /** Brings a snoozed message back now, without marking it unread. @throws SnoozeFailure */
     suspend fun unsnooze(messageId: Long)
 
+    /**
+     * Where a message that's gone moved to in its account (#748): the same Message-ID, From and Date in
+     * another folder, or null. @throws SyncFailure
+     */
+    suspend fun movedCopy(messageId: Long): Long? = null
+
+    /** Refreshes [folderId] from the server, so a gone message's row goes (#748). Failures are ignored. */
+    suspend fun refreshFolder(folderId: Long) {}
+
     /** The message's snooze, or null if it isn't snoozed. @throws SnoozeFailure */
     suspend fun snoozeInfo(messageId: Long): SnoozeInfo?
 

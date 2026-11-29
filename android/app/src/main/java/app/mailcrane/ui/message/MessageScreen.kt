@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.R
+import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.InlinePart
@@ -342,7 +343,12 @@ fun MessageContent(
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(stringResource(errorText(state.kind)))
-                            TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+                            // Moved or deleted: retrying can't bring it back (#748).
+                            if (state.kind == SyncErrorKind.MESSAGE_GONE) {
+                                TextButton(onClick = onBack) { Text(stringResource(R.string.message_gone_back)) }
+                            } else {
+                                TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+                            }
                         }
                     }
                 is MessageState.Ready ->
