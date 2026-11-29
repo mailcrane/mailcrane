@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 # The light check every dev seat runs before each push (#564, docs/fleet.md):
 # ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when
-# Rust changed. No Gradle and no cargo build, so it runs in seconds and needs
-# isn't a heavy job. scripts/fleet/prepush.ps1 is the PowerShell twin.
+# Rust changed, then clippy on the changed crates through heavy.ps1
+# (prepush-clippy.ps1, #908). No Gradle; clippy waits for heavy.ps1's slot
+# for at most two minutes, else it's skipped and CI runs it.
+# scripts/fleet/prepush.ps1 is the PowerShell twin.
 #
 # ktlint is the standalone CLI at the same version as the Gradle plugin's
 # (the ktlint block in android/app/build.gradle.kts). `cargo xtask ci` checks
@@ -76,6 +78,18 @@ if [ -n "$rust" ]; then
     else
         echo "prepush: cargo fmt failed. Run 'cargo fmt --all' in core/." >&2
         failed=1
+    fi
+    # Clippy on the changed crates, through heavy.ps1 (#908); not worth its
+    # minutes when fmt already failed. heavy.ps1 needs PowerShell.
+    if [ "$failed" = 0 ]; then
+        ps=""
+        if command -v powershell.exe >/dev/null 2>&1; then ps=powershell.exe
+        elif command -v pwsh >/dev/null 2>&1; then ps=pwsh; fi
+        if [ -n "$ps" ]; then
+            "$ps" -NoProfile -ExecutionPolicy Bypass -File "$root/scripts/fleet/prepush-clippy.ps1" -Base "$base" || failed=1
+        else
+            echo "prepush: clippy skipped: no PowerShell to run heavy.ps1 with. CI runs it."
+        fi
     fi
 fi
 
