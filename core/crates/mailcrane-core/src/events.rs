@@ -19,6 +19,13 @@ pub enum SyncErrorKind {
     /// §5.2; weekly in Google's Testing mode). Nothing retries it; the user
     /// signs in again for the same account (#663).
     SignInAgain,
+    /// The server doesn't allow logging in this way at all (`LOGINDISABLED`,
+    /// RFC 9051 §7.2.2): a server policy, not the password (#766).
+    LoginDisabled,
+    /// The server knows the account but won't let it in
+    /// (`[AUTHORIZATIONFAILED]`, `[CONTACTADMIN]`, JMAP `403`): the provider
+    /// has to fix it; a new password won't (#766).
+    AccountRefused,
     /// The server sent something unexpected, or refused a command.
     Protocol,
     /// The server took too long.

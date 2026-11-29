@@ -101,9 +101,42 @@ def fragment_problem(files, labels):
     )
 
 
-def qa_gate_problem(labels):
-    """Why the PR is still waiting for QA, or None."""
-    if NEEDS_QA in labels and QA_VERIFIED not in labels and QA_LIGHT not in labels:
+QA_STATUS_CONTEXT = "mailbot-qa/passed"
+
+
+def qa_passed(statuses, fleet_account):
+    """Whether QA passed a commit (#762): its newest mailbot-qa/passed status is success and was set by
+    the fleet's account. `statuses` is `GET /commits/<sha>/statuses` (newest first). Fails closed: with
+    no fleet account to check the creator against, nothing counts, because a same-repository PR's own
+    workflow could post the status as github-actions[bot] (#762 review, rule 93).
+    """
+    if not fleet_account:
+        return False
+    for status in statuses:
+        if status.get("context") != QA_STATUS_CONTEXT:
+            continue
+        return status.get("state") == "success" and (status.get("creator") or {}).get("login") == fleet_account
+    return False
+
+
+def qa_gate_problem(labels, qa_passed=None):
+    """Why the PR is still waiting for QA, or None.
+
+    `qa_passed` is whether QA's `mailbot-qa/passed` commit status is on the PR's current head (#762, rule
+    100). When it's given, it alone says whether QA passed: a label belongs to the PR, not to the commit
+    QA tested, so after an app change it could pass code QA never saw. None keeps the old label check,
+    for callers that don't read the status yet.
+    """
+    if NEEDS_QA not in labels:
+        return None
+    if qa_passed is not None:
+        if qa_passed:
+            return None
+        return (
+            f"Waiting for QA: the PR has '{NEEDS_QA}' and QA hasn't passed this head yet (no "
+            "mailbot-qa/passed status on it; qa-pass.ps1 sets it). The builds may well have passed."
+        )
+    if QA_VERIFIED not in labels and QA_LIGHT not in labels:
         return (
             f"Waiting for QA: the PR has '{NEEDS_QA}' and not yet '{QA_VERIFIED}'. The builds may well "
             "have passed; this check turns green once QA labels the PR."
@@ -161,8 +194,15 @@ def main(argv=None):
         return 0
     if command == "fragment" and len(rest) == 2:
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))
-    elif command == "qa-gate" and len(rest) == 1:
-        problem = qa_gate_problem(set(json.loads(rest[0])))
+    elif command == "qa-passed" and len(rest) == 2:
+        # qa-passed STATUSES_JSON FLEET_ACCOUNT: prints true or false.
+        with open(rest[0], encoding="utf-8") as f:
+            statuses = json.load(f)
+        print("true" if qa_passed(statuses, rest[1]) else "false")
+        return 0
+    elif command == "qa-gate" and len(rest) in (1, 2):
+        passed = None if len(rest) == 1 else rest[1] == "true"
+        problem = qa_gate_problem(set(json.loads(rest[0])), passed)
     elif command == "ci-passed" and len(rest) == 2:
         # ci-passed RUNS_JSON JOBS_DIR: one name per line. JOBS_DIR holds <run id>.json, each a jobs list.
         with open(rest[0], encoding="utf-8") as f:

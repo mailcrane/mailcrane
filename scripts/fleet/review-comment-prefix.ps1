@@ -49,6 +49,14 @@ function Invoke-Gh([string[]] $Arguments) {
     return (@($out) -join "`n")
 }
 
+# Free text goes to gh through a file, never as an argument: Windows PowerShell 5.1 doesn't escape
+# embedded double quotes for native programs, so a body with " was split (#811).
+function New-BodyFile([string] $Text) {
+    $path = [IO.Path]::GetTempFileName()
+    [IO.File]::WriteAllText($path, $Text, (New-Object Text.UTF8Encoding $false))
+    return $path
+}
+
 if (-not $Since -and $ReviewId -le 0) { Exit-Error 'give -Since <start time> or -ReviewId <id>, so only this run is touched' }
 $sinceTime = $null
 if ($Since) {
@@ -77,9 +85,10 @@ foreach ($line in @("$raw" -split "`n" | Where-Object { $_.Trim() })) {
     if ("$($c.body)" -match '^\*\*mailbot\.[\w-]+:\*\*') { continue }
     $body = "$Prefix $($c.body)"
     if ($DryRun) { Write-Output "review-comment-prefix: would prefix comment $($c.id)"; $edited++; continue }
-    if ($null -eq (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/pulls/comments/$($c.id)", '-f', "body=$body"))) {
-        Exit-Error "comment $($c.id) couldn't be edited ($edited done before it)"
-    }
+    $file = New-BodyFile $body
+    $ok = $null -ne (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/pulls/comments/$($c.id)", '-F', "body=@$file"))
+    Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+    if (-not $ok) { Exit-Error "comment $($c.id) couldn't be edited ($edited done before it)" }
     $edited++
 }
 $verb = if ($DryRun) { 'would prefix' } else { 'prefixed' }

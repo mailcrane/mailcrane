@@ -29,7 +29,11 @@ if ($args[0] -eq 'issue' -and $args[1] -eq 'view') {
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'search\(') { $env:FAKE_SEARCH; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { $env:FAKE_LINKED; exit 0 }
-if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $all"; exit 0 }
+if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') {
+    $i = [array]::IndexOf($args, '--body-file')
+    $text = if ($i -ge 0) { [IO.File]::ReadAllText($args[$i + 1]) } else { 'NO BODY FILE' }
+    Add-Content -LiteralPath $log -Value "comment $text"; exit 0
+}
 if ($args[0] -eq 'api' -and $all -match 'PATCH') { Add-Content -LiteralPath $log -Value "close $all"; exit 0 }
 exit 1
 '@
@@ -45,6 +49,15 @@ function Invoke-Close([string[]] $Arguments, [string] $Linked = '[]', [string] $
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
+}
+
+# Runs the script with its arguments written as PowerShell source, through -EncodedCommand:
+# `powershell.exe -File` itself would split an argument holding double quotes (#811).
+function Invoke-Source([string] $ArgsSource) {
+    $cmd = "& '$script' $ArgsSource; exit `$LASTEXITCODE"
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | Out-Null
+    return $LASTEXITCODE
 }
 
 # 1. The issue's own case: #649 while its fix #686 is open is refused, and nothing is written.
@@ -82,6 +95,13 @@ $r = Invoke-Close @('5', '-Done')
 Check ($r.Code -eq 2) '-Done without -Evidence is refused'
 $r = Invoke-Close @('5', '-Done', '-Evidence', 'warm CI measured at 7m09')
 Check ($r.Code -eq 0 -and $r.Calls -match 'done: warm CI' -and $r.Calls -match 'state_reason=completed') '-Done -Evidence closes as completed'
+
+# 7b. Evidence with double quotes and a backtick reaches gh whole, through a file (#811).
+$env:CLOSE_ISSUE_GH = $fake; $env:FAKE_DIR = $dir; $env:FAKE_ISSUE = '{"state":"OPEN","title":"t"}'; $env:FAKE_MISSING = ''
+Remove-Item -Force (Join-Path $dir 'calls.txt') -ErrorAction SilentlyContinue
+$code = Invoke-Source "5 -Done -Evidence 'measured with ``Measure-Command`` on ""the x y run""'"
+$r = [pscustomobject]@{ Code = $code; Calls = (Get-Content (Join-Path $dir 'calls.txt') -Raw) }
+Check ($r.Code -eq 0 -and $r.Calls.Contains('done: measured with `Measure-Command` on "the x y run"')) 'evidence with quotes and a backtick arrives whole (#811)'
 
 # 8. Two reasons at once are refused; an issue already closed is left alone.
 $r = Invoke-Close @('5', '-Done', '-Evidence', 'x', '-NotPlanned', '-Reason', 'y')

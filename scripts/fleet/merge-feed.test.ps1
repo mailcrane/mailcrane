@@ -53,7 +53,7 @@ try {
         @{ number = 108; title = 'Unrelated'; body = 'Depends on #6300.'; comments = @() }
     ) | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $issuesFile -Encoding utf8
 
-    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since $start -Main main -RepoDir $repo -IssuesFile $issuesFile -NoFetch 2>&1) -join "`n"
+    $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since $start -Main main -RepoDir $repo -IssuesFile $issuesFile -NoFetch -FleetAccount fleet-account -LowSignalPercent 50 2>&1) -join "`n"
     $code = $LASTEXITCODE
     $block = { param($pr) ([regex]::Match($out, "(?s)#$pr .*?(?=\n#\d+ |\z)")).Value }
     $b591 = & $block 591; $b630 = & $block 630; $b662 = & $block 662
@@ -72,8 +72,50 @@ try {
     $b742 = & $block 742
     Check ($b742 -notmatch 'affects') 'a file with only its full path as a form matches nothing it is not named in'
 
+    # #793: Files sections and low-signal paths. A merge touching scripts/fleet/heavy.ps1, which 6 of
+    # 10 issues name in their test steps; #201 names it in its fleet-account Files section, #202 has a
+    # Files section that doesn't, and #203's Files section comes from someone else's comment.
+    Write-File 'scripts/fleet/heavy.ps1' "heavy"
+    Commit 'fix(fleet): heavy gate (#779)' | Out-Null
+    $spec = { param($files) "**mailbot.spec:** Spec.`n`n**Goal:** g`n`n**Files:**`n$files`n`n**Test steps:** run scripts/fleet/heavy.ps1 cargo test" }
+    $issues2 = @(
+        @{ number = 201; title = 'Gate change'; body = 'x'; comments = @(@{ author = @{ login = 'fleet-account' }; body = (& $spec '- `scripts/fleet/heavy.ps1`: the gate') }) },
+        @{ number = 202; title = 'Other work'; body = 'x'; comments = @(@{ author = @{ login = 'fleet-account' }; body = (& $spec '- `core/crates/mailcrane-store/src/migrate.rs`') }) },
+        @{ number = 203; title = 'Spoofed'; body = 'x'; comments = @(@{ author = @{ login = 'outsider' }; body = (& $spec '- `scripts/fleet/heavy.ps1`') }) }
+    ) + @(204..210 | ForEach-Object {
+            $b = if ($_ -le 206) { 'Test: scripts/fleet/heavy.ps1 cargo test' } else { 'Nothing about it.' }
+            @{ number = $_; title = "issue $_"; body = $b; comments = @() }
+        })
+    $issuesFile2 = Join-Path ([IO.Path]::GetTempPath()) "merge-feed-test2-$PID.json"
+    $issues2 | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $issuesFile2 -Encoding utf8
+    $since2 = "$(G rev-parse HEAD~1)".Trim()
+    $out2 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since $since2 -Main main -RepoDir $repo -IssuesFile $issuesFile2 -NoFetch -FleetAccount fleet-account 2>&1) -join "`n"
+    Remove-Item -Force $issuesFile2 -ErrorAction SilentlyContinue
+    Check ($out2 -match 'affects: #201 \(path: scripts/fleet/heavy\.ps1\) in Files') "a fleet spec naming the file in its Files section still matches"
+    Check ($out2 -notmatch '#202') 'a Files section that does not name the file wins over test steps that do'
+    Check ($out2 -match 'low signal .*heavy\.ps1: 4 issues') 'heavy.ps1 named in over 20 % of issues collapses to one line (203-206)'
+    Check ($out2 -notmatch 'affects: .*#20[3-6]') "low-signal matches aren't listed one by one"
+
+    # #740's case: the merge queue builds a commit (23:55:41Z) and GitHub merges it later (00:10:31Z).
+    # A time -Since goes by GitHub's mergedAt: #901 merged after 00:00Z is listed, though its commit is
+    # dated before; #900 merged before isn't.
+    Write-File 'early.txt' "early"
+    G add -A | Out-Null
+    $env:GIT_AUTHOR_DATE = '2030-01-01T23:40:00Z'; $env:GIT_COMMITTER_DATE = '2030-01-01T23:40:00Z'
+    G commit -q -m 'merged before (#900)' | Out-Null
+    Write-File 'late.txt' "late"
+    G add -A | Out-Null
+    $env:GIT_AUTHOR_DATE = '2030-01-01T23:55:41Z'; $env:GIT_COMMITTER_DATE = '2030-01-01T23:55:41Z'
+    G commit -q -m 'merged after (#901)' | Out-Null
+    Remove-Item Env:GIT_AUTHOR_DATE, Env:GIT_COMMITTER_DATE
+    $mergedFile = Join-Path ([IO.Path]::GetTempPath()) "merge-feed-merged-$PID.json"
+    @(@{ number = 900; mergedAt = '2030-01-01T23:41:00Z' }, @{ number = 901; mergedAt = '2030-01-02T00:10:31Z' }) | ConvertTo-Json | Set-Content -LiteralPath $mergedFile -Encoding utf8
+    $out3 = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since '2030-01-02T00:00:00Z' -Main main -RepoDir $repo -IssuesFile $issuesFile -MergedFile $mergedFile -NoFetch -FleetAccount fleet-account 2>&1) -join "`n"
+    Remove-Item -Force $mergedFile -ErrorAction SilentlyContinue
+    Check ($out3 -match '#901 merged after' -and $out3 -notmatch '#900') "a -Since time goes by GitHub's mergedAt, not the commit's date"
+
     $before = "$(G rev-parse HEAD) $(G branch --show-current)"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since $start -Main main -RepoDir $repo -IssuesFile $issuesFile -NoFetch | Out-Null
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $feed -Since $start -Main main -RepoDir $repo -IssuesFile $issuesFile -NoFetch -FleetAccount fleet-account | Out-Null
     Check ("$(G rev-parse HEAD) $(G branch --show-current)" -eq $before) 'read-only: nothing moves'
 } catch {
     Write-Output "FAIL setup: $_"

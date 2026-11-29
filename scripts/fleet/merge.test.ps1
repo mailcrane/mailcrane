@@ -37,6 +37,10 @@ exit 1
 # Review's clearance of the head, as GitHub lists commit statuses (newest first; #690).
 $cleared = '[{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]'
 
+# QA's pass on the head (#762), and both statuses together.
+$qaOk = '[{"context":"mailbot-qa/passed","state":"success","description":"verified","created_at":"2026-11-28T20:05:00Z","creator":{"login":"fleet-account"}}]'
+$clearedAndQa = $qaOk.TrimEnd(']') + ',' + $cleared.TrimStart('[')
+
 function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
@@ -105,7 +109,10 @@ try {
     Test-Merge 'CI still running' (New-Pr -Ci '') 2 'ci-ok on the head is'
     Test-Merge 'open thread' (New-Pr) 2 '1 review thread' -Threads '1'
     Test-Merge 'wrong base' (New-Pr -Base 'feature-x') 2 "base is 'feature-x'"
-    Test-Merge 'android/ without QA' (New-Pr -Files @('android/app/src/main/A.kt', 'core/x.rs')) 2 'under android/ and has neither'
+    Test-Merge 'android/ without QA' (New-Pr -Files @('android/app/src/main/A.kt', 'core/x.rs')) 2 "under android/ and QA hasn't passed this head"
+    # #762: a QA label alone, or a QA pass on an older head, doesn't satisfy the gate.
+    Test-Merge 'android/ with only the qa-verified label' (New-Pr -Files @('android/app/src/main/A.kt') -Labels @('fleet', 'qa-verified')) 2 "QA hasn't passed this head"
+    Test-Merge 'android/ with QA failure newest' (New-Pr -Files @('android/app/src/main/A.kt')) 2 "QA hasn't passed this head" -Statuses ('[{"context":"mailbot-qa/passed","state":"failure","created_at":"2026-11-28T20:10:00Z","creator":{"login":"fleet-account"}},' + $qaOk.TrimStart('[').TrimEnd(']') + ',' + $cleared.TrimStart('['))
     Test-Merge 'head moved' (New-Pr) 2 'the head moved' -Extra @('-ReviewedHead', '1234567')
     Test-Merge 'no fleet label' (New-Pr -Labels @()) 2 'no fleet label'
     Test-Merge 'a person''s PR' (New-Pr -Author 'someone-else') 2 'opened by someone-else'
@@ -125,7 +132,7 @@ try {
     }
 
     # android/ with QA, the reviewed head given by its start: queued, and the real queue state is printed.
-    Test-Merge 'queued' (New-Pr -Files @('android/app/src/main/A.kt') -Labels @('fleet', 'qa-verified')) 0 'in the merge queue: queued, position 2' -Extra @('-ReviewedHead', 'abcdef1')
+    Test-Merge 'queued' (New-Pr -Files @('android/app/src/main/A.kt') -Labels @('fleet', 'qa-verified')) 0 'in the merge queue: queued, position 2' -Extra @('-ReviewedHead', 'abcdef1') -Statuses $clearedAndQa
     $call = Get-Content -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue
     if ("$call" -notmatch '--auto --match-head-commit abcdef1234567890abcdef1234567890abcdef12' -or "$call" -match '--squash') {
         Write-Host "FAIL: the merge call was '$call'" -ForegroundColor Red

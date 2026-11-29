@@ -542,6 +542,8 @@ internal fun SetupError.message(): Int {
         SetupFailure.STARTTLS_NOT_OFFERED ->
             pick(R.string.setup_error_starttls_imap, R.string.setup_error_starttls_smtp)
         SetupFailure.AUTH_FAILED -> pick(R.string.setup_error_auth_imap, R.string.setup_error_auth_smtp)
+        SetupFailure.LOGIN_DISABLED -> R.string.setup_error_login_disabled
+        SetupFailure.ACCOUNT_REFUSED -> R.string.setup_error_account_refused
         SetupFailure.TIMEOUT -> pick(R.string.setup_error_timeout_imap, R.string.setup_error_timeout_smtp)
         SetupFailure.SAVE_FAILED -> R.string.setup_error_save_failed
         SetupFailure.ALREADY_ADDED -> R.string.setup_error_already_added

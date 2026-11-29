@@ -251,7 +251,12 @@ Noon?\r\n";
     #[tokio::test]
     async fn failures_are_classified() {
         let cases = [
-            (Fault::RejectLogin, SendError::AuthFailed),
+            // 535: the credentials were rejected, so sign in again to send (#766).
+            (Fault::RejectLogin, SendError::SignInAgain),
+            (
+                Fault::RejectLoginWith("534".into()),
+                SendError::AppPasswordRequired,
+            ),
             (Fault::TempFailure, SendError::Refused { temporary: true }),
             (Fault::PermFailure, SendError::Refused { temporary: false }),
         ];
