@@ -52,8 +52,18 @@ fn open(db_path: &str) -> Result<Store, DraftFailure> {
     Store::open(db_path).map_err(|_| DraftFailure::Storage)
 }
 
+/// The store's form of the compose screen's priority (#949).
+fn ffi_to_store(p: crate::messages::Priority) -> mailcrane_store::Priority {
+    match p {
+        crate::messages::Priority::High => mailcrane_store::Priority::High,
+        crate::messages::Priority::Normal => mailcrane_store::Priority::Normal,
+        crate::messages::Priority::Low => mailcrane_store::Priority::Low,
+    }
+}
+
 fn fields(draft: &ComposeDraft) -> DraftFields {
     DraftFields {
+        priority: ffi_to_store(draft.priority),
         to: draft.to.clone(),
         cc: draft.cc.clone(),
         bcc: draft.bcc.clone(),
@@ -93,7 +103,7 @@ pub fn get_draft(db_path: String, draft_id: i64) -> Result<ComposeDraft, DraftFa
         .ok_or(DraftFailure::NotFound)?;
     let f = draft.fields;
     Ok(ComposeDraft {
-        priority: Default::default(),
+        priority: f.priority.into(),
         account_id: draft.account_id.0,
         to: f.to,
         cc: f.cc,
@@ -185,6 +195,22 @@ mod tests {
             forward_attachments_of: None,
             rich: None,
         }
+    }
+
+    #[test]
+    fn a_saved_draft_keeps_its_priority() {
+        // #949: High is saved with the draft and comes back with it.
+        let (_dir, path, account) = setup();
+        let mut draft = compose(account, "Urgent");
+        draft.priority = crate::messages::Priority::High;
+        let id = save_draft(path.clone(), None, draft.clone()).expect("saved");
+        assert_eq!(get_draft(path.clone(), id).expect("read"), draft);
+        draft.priority = crate::messages::Priority::Low;
+        save_draft(path.clone(), Some(id), draft.clone()).expect("saved again");
+        assert_eq!(
+            get_draft(path, id).expect("read").priority,
+            crate::messages::Priority::Low
+        );
     }
 
     #[test]

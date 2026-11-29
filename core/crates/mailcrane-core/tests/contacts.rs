@@ -151,6 +151,7 @@ fn sending_counts_every_recipient() {
                 envelope_to: vec![],
                 message_id_header: "m@example.org".into(),
                 fields: DraftFields {
+                    priority: Default::default(),
                     to: vec!["Bob <Bob@Example.net>, carol@example.net".into()],
                     cc: vec!["Dee <dee@example.net>".into()],
                     bcc: vec!["bob@example.net".into()],
