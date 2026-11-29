@@ -57,6 +57,13 @@ ignore = [
     # NIST P-256/384/521, and cx448). Reached only with imported NIST or X448
     # secret keys, under the same conditions. Fixed by crypto-bigint 0.6.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 through rPGP; imported NIST/X448 secret keys only, no remote timing oracle; revisit with #677" },
+    # A wrong result from the AVX-512 backend of curve25519-dalek 4.0.0 to 4.1.3
+    # (through rPGP). That backend is chosen at run time only in builds made with
+    # a nightly compiler (its `simd` backend needs nightly features); the
+    # advisory names "compile on stable" as the fix. We build with the pinned
+    # stable toolchain (rust-toolchain.toml), so the serial/fiat backend is used.
+    # No patched 4.1.x exists; 5.x has the fix.
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3 is affected only when built with nightly on an AVX-512 CPU (runtime backend selection); we build with the pinned stable toolchain, so the serial/fiat backend is used; revisit when rPGP moves to a fixed release (#677)" },
 ]
 
 [sources]
