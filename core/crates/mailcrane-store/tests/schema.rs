@@ -36,7 +36,8 @@ fn every_table_and_index_exists() -> R {
             // JMAP push subscriptions (M4-27).
             "jmap_push_subscriptions",
             "jmap_state",
-            "local_colour_noted",
+            "local_colour_notice",
+            "local_colours",
             "message_bodies",
             "messages",
             // FTS5 search (M4-03) and its shadow tables.

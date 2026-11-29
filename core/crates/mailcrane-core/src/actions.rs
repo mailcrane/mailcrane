@@ -280,7 +280,12 @@ fn plan(
                 OpKind::Move => dest != Some(folder_id),
                 OpKind::Expunge => true,
                 // Already as wanted: skipped, as for the star (#262).
-                OpKind::AddKeyword(l) => !crate::flags::header_has(h, l),
+                // On the server already: skipped. A copy kept only here doesn't
+                // count, so the colour reaches a server that takes it later
+                // (#913 review).
+                OpKind::AddKeyword(l) => {
+                    !crate::flags::has_colour_flag(&h.details.keywords_json, l)
+                }
                 OpKind::RemoveKeyword(l) => crate::flags::header_has(h, l),
             }
         })

@@ -398,6 +398,28 @@ impl SyncEngine {
         })
     }
 
+    /// Accounts whose server keeps colour flags on this device only, and
+    /// whose notice the app hasn't shown yet (#262): `ColourFlagsLocalOnly`
+    /// says so as it happens, but a replay in the background has no screen.
+    pub fn pending_colour_notices(&self) -> Result<Vec<i64>, ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        Ok(store
+            .pending_colour_notices()
+            .map_err(|_| ActionFailure::Storage)?
+            .into_iter()
+            .map(|a| a.0)
+            .collect())
+    }
+
+    /// The app showed `account_id`'s "colours are kept on this device"
+    /// notice: it isn't shown again.
+    pub fn colour_notice_shown(&self, account_id: i64) -> Result<(), ActionFailure> {
+        let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
+        store
+            .colour_notice_shown(AccountId(account_id))
+            .map_err(|_| ActionFailure::Storage)
+    }
+
     /// Undoes the newest action on `message_id` if it hasn't reached the
     /// server yet (the snackbar's Undo). Returns false if it's too late.
     pub fn undo_action(&self, message_id: i64) -> Result<bool, ActionFailure> {

@@ -1774,6 +1774,12 @@ async fn handle_uid_command(
             }
             let max = max_uid(mailbox, folder).await;
             for flag in flags {
+                // Without `\*` in PERMANENTFLAGS a new keyword isn't kept
+                // (RFC 9051 §7.1): answered OK and dropped, as such servers
+                // do. Removing one still works.
+                if add && !flag.starts_with('\\') && quirks.contains(&Quirk::NoCustomKeywords) {
+                    continue;
+                }
                 mailbox
                     .store_flag(folder, |uid| in_uid_set(set, uid, max), flag, add)
                     .await;

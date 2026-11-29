@@ -428,23 +428,53 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
         // folder that can't store new keywords (no `\*`, RFC 9051 §7.1) gets
         // nothing sent: the colour stays on this device only (part A2).
         OpKind::AddKeyword(label) | OpKind::RemoveKeyword(label) => {
-            let on = matches!(op.kind, OpKind::AddKeyword(_));
-            if !info.custom_keywords {
-                local_colour(store, op, label, on)?;
-                return Ok(if on {
-                    Outcome::KeptLocal
-                } else {
-                    Outcome::Done { expunged: false }
-                });
+            if let OpKind::RemoveKeyword(_) = op.kind {
+                // Removing an existing keyword works without `\*` too (RFC
+                // 9051 §7.1), so it is always sent (#913 review). The copy
+                // kept here goes first: a local error then can't look like
+                // a refusal of a change the server already made.
+                local_colour(store, op, label, false)?;
+                session
+                    .uid_store_keyword(&uids, label.keyword(), false)
+                    .await?;
+                return Ok(Outcome::Done { expunged: false });
             }
             session
-                .uid_store_keyword(&uids, label.keyword(), on)
+                .uid_store_keyword(&uids, label.keyword(), true)
                 .await?;
-            // A colour kept here only before goes with the server's.
-            if !on {
-                local_colour(store, op, label, false)?;
+            if info.custom_keywords {
+                return Ok(Outcome::Done { expunged: false });
             }
-            Ok(Outcome::Done { expunged: false })
+            // Without `\*` only a keyword PERMANENTFLAGS lists sticks (the
+            // usual case when a server is at its keyword limit). Read the
+            // flags back: where it didn't stick, the colour is kept on this
+            // device only (part A2).
+            let mut stuck = std::collections::HashSet::new();
+            for (low, high) in crate::sync::uid_runs(&uids) {
+                let read = session.uid_fetch_flags(low, high, None).await?;
+                for update in read.updates {
+                    if update
+                        .flags
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(label.keyword()))
+                    {
+                        stuck.insert(update.uid);
+                    }
+                }
+            }
+            let kept: Vec<_> = op
+                .messages
+                .iter()
+                .filter(|m| !stuck.contains(&m.uid))
+                .copied()
+                .collect();
+            if kept.is_empty() {
+                return Ok(Outcome::Done { expunged: false });
+            }
+            store
+                .set_local_colour(op.folder_id, &kept, label, true)
+                .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+            Ok(Outcome::KeptLocal)
         }
     }
 }

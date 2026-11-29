@@ -414,10 +414,64 @@ fn json_list_with(column: &str, add: bool) -> String {
     }
 }
 
+/// Keeps (`on`) or drops `label` on this device only for `m` (#262 part A2),
+/// inside `tx`: in `local_colours` by its Message-ID, so it survives what
+/// replaces the row, and on every row of the message in the account. A row
+/// without a Message-ID keeps it on itself only. Nothing if the row no
+/// longer holds `m` (`SAME_MESSAGE`).
+fn local_colour_in(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+    label: ColourLabel,
+    on: bool,
+) -> Result<(), StoreError> {
+    let row: Option<(Option<String>, i64)> = tx
+        .query_row(
+            &format!(
+                "SELECT message_id_header, (SELECT account_id FROM folders WHERE id = ?2)                  FROM messages {SAME_MESSAGE}"
+            ),
+            params![m.message_id.0, folder.0, m.uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((header, account)) = row else {
+        return Ok(());
+    };
+    match header.filter(|h| !h.is_empty()) {
+        Some(header) => {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_colours (account_id, message_id_header) VALUES (?1, ?2)",
+                params![account, header],
+            )?;
+            tx.execute(
+                &format!(
+                    "UPDATE local_colours SET keywords_json = {}                      WHERE account_id = ?1 AND message_id_header = ?2",
+                    json_list_with("keywords_json", on).replace("?4", "?3")
+                ),
+                params![account, header, label.keyword()],
+            )?;
+            tx.execute(
+                "UPDATE messages SET local_keywords_json = (SELECT keywords_json FROM local_colours                  WHERE account_id = ?1 AND message_id_header = ?2)                  WHERE message_id_header = ?2 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
+                params![account, header],
+            )?;
+        }
+        None => {
+            tx.execute(
+                &format!(
+                    "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
+                    json_list_with("local_keywords_json", on)
+                ),
+                params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// Keeps (`on`) or drops colour flag `label` on this device only for
-    /// `messages` (#262 part A2): where the server can't store it. Rows that
-    /// no longer hold the message are left alone (`SAME_MESSAGE`).
+    /// `messages` (#262 part A2): where the server can't store it.
     pub fn set_local_colour(
         &self,
         folder: FolderId,
@@ -426,28 +480,43 @@ impl Store {
         on: bool,
     ) -> Result<(), StoreError> {
         let tx = self.write_tx()?;
-        let sql = format!(
-            "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
-            json_list_with("local_keywords_json", on)
-        );
         for m in messages {
-            tx.execute(
-                &sql,
-                params![m.message_id.0, folder.0, m.uid, label.keyword()],
-            )?;
+            local_colour_in(&tx, folder, *m, label, on)?;
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Whether `account` is still to be told that its server keeps colour
-    /// flags on this device only; true once, then false (#262 part A2).
+    /// Records that `account` is to be told its server keeps colour flags on
+    /// this device only. True the first time, so the caller announces it;
+    /// it stays pending until the app says it was shown (#913 review).
     pub fn note_local_colour(&self, account: AccountId) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO local_colour_noted (account_id) VALUES (?1)",
+            "INSERT OR IGNORE INTO local_colour_notice (account_id, state) VALUES (?1, 'pending')",
             params![account.0],
         )?;
         Ok(n > 0)
+    }
+
+    /// Accounts whose "kept on this device" notice the app hasn't shown yet,
+    /// for example because the replay ran in the background.
+    pub fn pending_colour_notices(&self) -> Result<Vec<AccountId>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id FROM local_colour_notice WHERE state = 'pending' ORDER BY account_id")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids.into_iter().map(AccountId).collect())
+    }
+
+    /// The app showed `account`'s notice: it isn't shown again.
+    pub fn colour_notice_shown(&self, account: AccountId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE local_colour_notice SET state = 'shown' WHERE account_id = ?1",
+            params![account.0],
+        )?;
+        Ok(())
     }
 }
 
@@ -473,6 +542,10 @@ fn apply_local(
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
+            // Cleared: a copy kept on this device goes too, at once (#913 review).
+            if !add && n > 0 {
+                local_colour_in(tx, folder, m, label, false)?;
+            }
             return Ok(n > 0);
         }
     };
