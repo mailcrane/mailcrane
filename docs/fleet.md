@@ -293,6 +293,13 @@ Within 3 minutes the lead checks that the seat checked in (`dev_sync_status`). I
 
 **Disk space** (#615): each seat's cargo target directory grows by about 20 GB a day, because every source change leaves a new hash directory. The fleet deletes only what can be rebuilt or has a copy elsewhere: cargo or Gradle build output, and CI-built APKs of closed PRs. Never a worktree, a branch, uncommitted work, an open PR's artifacts, screenshots, or anything outside `.worktrees/`, without the maintainer (#474 rule 64). `scripts/fleet/disk-sweep.ps1` shows, in GB, what is stale: the workspace's own cargo build and incremental directories untouched for over 24 hours (6 hours while the drive has under 50 GB free, #761; 2 hours under 40 GB, #795) (the 8 newest of each crate or target always stay), and the APKs of closed PRs in `qa-artifacts`. It also reports what it never deletes: AVDs, system images, the Gradle caches, Temp and `qa-target`. It's a dry run by default. `-Apply -HeavyJobHeld` deletes, only when run through heavy.ps1 (so it holds the mutex) and no cargo, rustc or Java process is running, and only under `.worktrees/`. The lead runs it at the first wake-up of each day and whenever the drive has under 50 GB free, and adds "disk: X GB free, swept Y GB" to the report. `scripts/fleet/disk-sweep.test.ps1` checks its rules on a fixture.
 
+**The disk check runs by itself** (#1067). On 29 Nov the disk fell to 0.6 GB free unnoticed, because the sweep under 50 GB was a step someone had to remember. Now every table run of `pr-sweep.ps1` on this machine runs `scripts/fleet/disk-watch.ps1`:
+- **under 50 GB free:** a `DISK LOW` row, with the GB a sweep would reclaim. It counts as a flag;
+- **under 30 GB:** it also starts `disk-sweep.ps1 -Apply` through `heavy.ps1` by itself. The sweep waits for the heavy-job slot, so it never deletes during a build, and a second one doesn't start while the first is still waiting or running;
+- **under 10 GB:** it also prints `DISK CRITICAL`. The lead then tells the maintainer at once with an urgent `dev_notify_human` and pauses big builds (a script can't call Synapse).
+Also, `heavy.ps1` refuses a heavy job at once (exit 3, "disk: X GB free, run disk-sweep") while the drive has under 10 GB free, as a build would fail half-way; `disk-sweep.ps1` itself always runs.
+`-NoDisk` skips the check. `scripts/fleet/disk-watch.test.ps1` covers it with a fake free-space value, and `test-heavy.ps1` covers heavy's refusal.
+
 ## Known gaps
 
 - **When Synapse is down:** work from GitHub, which is the record anyway. Put results and hand-offs in PR and issue comments, and check your PRs and issues for new comments at every wake-up.

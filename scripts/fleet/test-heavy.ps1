@@ -176,6 +176,25 @@ Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory') "within 1 GB of the 
 Remove-Item Env:\MAILCRANE_HEAVY_FREE_MB_FILE, Env:\MAILCRANE_HEAVY_MEMORY_POLL_SECONDS
 Remove-Item -Force $freeFile, $built, $outLog, $fakeGradlew -ErrorAction SilentlyContinue
 
+# 6b. Under 10 GB free on the disk, a heavy job is refused at once (#1067); the sweep itself is not.
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '5'
+$started = Get-Date
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-anyway') -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -match 'disk: 5\.0 GB free \(under 10 GB\), run disk-sweep' -and $out -notmatch 'ran-anyway' -and ((Get-Date) - $started).TotalSeconds -lt 15) "under 10 GB of disk a heavy job exits 3 at once, saying to run disk-sweep (exit $LASTEXITCODE): $out"
+$sweepDir = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-sweep-$PID"
+New-Item -ItemType Directory -Force $sweepDir | Out-Null
+$fakeSweep = Join-Path $sweepDir 'disk-sweep.ps1'
+"Write-Output ('sweep ran, MAILCRANE_HEAVY=' + `$env:MAILCRANE_HEAVY)" | Set-Content -Encoding utf8 $fakeSweep
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fakeSweep -Apply) -join "`n"
+Check ($LASTEXITCODE -eq 0 -and $out -match 'sweep ran, MAILCRANE_HEAVY=1') "under 10 GB, disk-sweep.ps1 still runs inside the mutex (exit $LASTEXITCODE): $out"
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command "Write-Output 'disk-sweep.ps1 named, built anyway'") -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -notmatch 'built anyway') "under 10 GB, a command that only names disk-sweep.ps1 is still refused (exit $LASTEXITCODE)"
+$env:MAILCRANE_HEAVY_FREE_DISK_GB = '50'
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-fine') -join "`n"
+Check ($LASTEXITCODE -eq 0 -and $out -match 'ran-fine') "with 50 GB of disk a heavy job runs (exit $LASTEXITCODE)"
+Remove-Item Env:\MAILCRANE_HEAVY_FREE_DISK_GB
+Remove-Item -Recurse -Force $sweepDir -ErrorAction SilentlyContinue
+
 # A long holder for the next tests: heavy.ps1 running a 60 s sleep, as seat 'test-seat'.
 function Start-Holder {
     $env:DEV_SYNC_SEAT = 'test-seat'

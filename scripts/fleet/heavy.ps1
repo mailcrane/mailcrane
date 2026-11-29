@@ -43,6 +43,9 @@ Two other ways to call it, instead of a command:
   gone, or that has held the mutex for longer than 3 hours (MAILCRANE_HEAVY_MAX_HOLD_MINUTES). It refuses
   to touch a holder that looks healthy, or a process it can't prove is the recorded one.
 
+- Under 10 GB free on the repository's drive it refuses at once with exit 3, "disk: X GB free, run
+  disk-sweep" (#1067; MAILCRANE_HEAVY_MIN_DISK_GB changes the limit). disk-sweep.ps1 itself is never refused.
+
 Its mutex is the only heavy-job queue: seats no longer take the Synapse lock locks/heavy-job (docs/fleet.md
 rule 11). The command it runs sees MAILCRANE_HEAVY=1, so a script such as disk-sweep.ps1 -Apply can check
 it's inside the mutex (#721).
@@ -291,6 +294,26 @@ $mutexPoll = if ($env:MAILCRANE_HEAVY_POLL_SECONDS) { [double]$env:MAILCRANE_HEA
 # invites TaskStop (how today's orphan started).
 $maxWait = if ($env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS) { [double]$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS } else { 540 }
 $deadline = [DateTime]::UtcNow.AddSeconds($maxWait)
+
+# Disk (#1067): under 10 GB free on the repository's drive, a heavy job is refused at once (exit 3), as
+# a build there would fail half-way with "no space left" (three low-disk incidents by 29 Nov). The sweep
+# itself (disk-sweep.ps1) is never refused: it's what frees the space. MAILCRANE_HEAVY_MIN_DISK_GB changes
+# the limit; tests set MAILCRANE_HEAVY_FREE_DISK_GB to the free space to assume.
+$minDiskGB = if ($env:MAILCRANE_HEAVY_MIN_DISK_GB) { [double]$env:MAILCRANE_HEAVY_MIN_DISK_GB } else { 10 }
+# Only a command that runs disk-sweep.ps1 itself as its -File script is exempt, not one that merely names it.
+$fileAt = -1
+for ($i = 0; $i -lt $Command.Count; $i++) { if ($Command[$i] -ieq '-File') { $fileAt = $i; break } }
+$isSweep = $fileAt -ge 0 -and $fileAt + 1 -lt $Command.Count -and $Command[$fileAt + 1] -match 'disk-sweep\.ps1$'
+if (-not $isSweep) {
+    $diskGB = if ($env:MAILCRANE_HEAVY_FREE_DISK_GB) { [double]$env:MAILCRANE_HEAVY_FREE_DISK_GB } else {
+        $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
+        if ($drive) { $drive.Free / 1GB } else { -1 }
+    }
+    if ($diskGB -ge 0 -and $diskGB -lt $minDiskGB) {
+        Write-Host ("heavy: disk: {0:N1} GB free (under {1} GB), run disk-sweep: heavy.ps1 powershell -NoProfile -File scripts/fleet/disk-sweep.ps1 -Apply" -f $diskGB, $minDiskGB)
+        exit 3
+    }
+}
 
 # Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
