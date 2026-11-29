@@ -838,6 +838,15 @@ fn nothing_can_pull_a_remote_image_out_of_reach() {
             out.html
         );
     }
+    // Read as a browser reads numbers (#1013 review): `0-9999px` is `0` and `-9999px`.
+    for wrapper in [
+        "margin:0 0 0-9999px",
+        "margin-left:-9e3px",
+        "text-indent:0-1em",
+    ] {
+        let out = run(&format!("<div style=\"{wrapper}\">x</div>"), false);
+        assert!(!out.html.contains("style="), "{wrapper}: {}", out.html);
+    }
     // Small negative margins add up over nested boxes, so even -1px goes.
     let nested = format!(
         "{}<img src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">{}",
@@ -859,6 +868,8 @@ fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
         "height:0.01in",
         "max-height:0.1em",
         "width:0%",
+        "width:+0px",
+        "height:0e0px",
     ] {
         let out = run(
             &format!("<img style=\"{style}\" src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">"),
@@ -866,6 +877,12 @@ fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
         );
         assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
     }
+    // A fractional size attribute too (#1013 review).
+    let out = run(
+        "<img src=\"https://t.example.net/p.gif\" width=\"0.5\" height=\"0.5\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 1, "{}", out.html);
     // A normal size isn't.
     let out = run("<img style=\"max-width:100%;width:600px\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">", true);
     assert_eq!(out.trackers_removed, 0, "{}", out.html);

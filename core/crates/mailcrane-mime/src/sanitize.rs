@@ -13,7 +13,18 @@
 //! attribute double-quoted), so the second stage can walk it with a small
 //! scanner to drop tracking pixels, block remote images and rewrite `cid:`
 //! images, which need a look at a whole `<img>` tag at once.
+//!
+//! **Threat model for trackers** (#1003, the lead's decision): the goal is to
+//! catch *tiny* tracking pixels, by size, visibility and known services, and
+//! remove them in both modes. Hiding a *large* remote image is not a goal: once
+//! the user allows remote content, any visible image reports an open just as
+//! well, so moving one out of view gains a tracker nothing. The CSS rules still
+//! drop what clips or pulls content out of reach cheaply (`overflow` only
+//! `visible`, no negative margins or indents), but layout tricks that only move
+//! a large image (`direction:rtl`, floats with huge widths, inherited spacing)
+//! are out of scope.
 
+mod css_number;
 mod policy;
 
 /// Deepest tag nesting that is sanitised as HTML.
@@ -396,37 +407,18 @@ fn filter_style(style: &str, is_img: bool) -> String {
 ///   which is less than a letter or a space is wide, so each still moves the
 ///   line forward and they can't add up to a backwards jump.
 fn pulls_out_of_reach(name: &str, value: &str) -> bool {
-    let negatives = || {
-        value
-            .split_whitespace()
-            .filter_map(|part| part.strip_prefix('-'))
-            .filter(|n| {
-                n.chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit() || c == '.')
-            })
+    let negative = || {
+        css_number::dimensions(value)
+            .into_iter()
+            .filter(|d| d.value < 0.0)
     };
     match name {
-        _ if name.starts_with("margin") => negatives().any(|n| !is_zero(n)),
-        "text-indent" => negatives().any(|n| !is_zero(n)),
-        "letter-spacing" | "word-spacing" => negatives().any(|n| {
-            let in_em = n
-                .strip_suffix("em")
-                .filter(|v| !v.ends_with('r'))
-                .and_then(|v| v.parse::<f32>().ok());
-            !is_zero(n) && !in_em.is_some_and(|e| e <= 0.2)
-        }),
+        _ if name.starts_with("margin") || name == "text-indent" => negative().next().is_some(),
+        "letter-spacing" | "word-spacing" => {
+            negative().any(|d| !(d.unit == "em" && d.value >= -0.2))
+        }
         _ => false,
     }
-}
-
-/// `n` (a length without its sign) is zero: `0`, `0px`, `0.0em`.
-fn is_zero(n: &str) -> bool {
-    let digits: String = n
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    digits.parse::<f32>().is_ok_and(|v| v == 0.0)
 }
 
 /// A value and whether it ended in one `!important` (`! important`, any
@@ -677,15 +669,11 @@ fn percent_decode(s: &str) -> String {
 /// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
 /// phone.
 fn tiny_length(value: &str) -> bool {
-    let v = value.trim().to_ascii_lowercase();
-    let end = v
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(v.len());
-    let (number, unit) = v.split_at(end);
-    let Ok(n) = number.parse::<f32>() else {
+    let Some(d) = css_number::single(value) else {
         return false;
     };
-    let px = match unit.trim() {
+    let n = d.value;
+    let px = match d.unit.as_str() {
         "" | "px" => n,
         "pt" => n * 4.0 / 3.0,
         "pc" => n * 16.0,
@@ -735,7 +723,10 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
     for (name, raw) in attrs {
         let value = unescape(raw);
         match *name {
-            "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
+            // `width="0.5"` too (#1013 review): an attribute's number is pixels.
+            "width" | "height" if tiny(&value) || tiny_length(&value) => {
+                return Some(TrackerKind::Tiny)
+            }
             "style" => {
                 for declaration in value.split(';') {
                     let Some((prop, val)) = declaration.split_once(':') else {
