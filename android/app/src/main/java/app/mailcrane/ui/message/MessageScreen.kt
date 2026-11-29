@@ -559,10 +559,12 @@ private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = MaterialTheme.shapes.medium,
     ) {
-        // Text, then the button at the end; the button takes its own line when both don't fit, so the text wraps
-        // only between words, never squeezed into a narrow column at large text (#995).
+        // Text and button at their natural widths, the button at the end of the line; when both don't fit, the
+        // button takes a line of its own, so neither is squeezed into a narrow column at large text (#995). No
+        // weights: FlowRow would fit a weighted item by its longest word and squeeze it (#1048 self-review).
         FlowRow(
-            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -570,9 +572,7 @@ private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
-            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
-            }
+            TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
         }
     }
 }

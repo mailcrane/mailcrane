@@ -9,6 +9,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import java.text.BreakIterator
 
 /** The smallest touch target allowed, per Material and WCAG 2.2 target size guidance (M6-01). */
 val MIN_TOUCH = 48.dp
@@ -89,19 +90,19 @@ private const val LONG_TOKEN = 18
 private fun mayBreakAnywhere(token: String) = token.length > LONG_TOKEN || token.any { it in "/@.:_" }
 
 /**
- * The words of [layout] broken across lines (#995, #728): every line but the last must end at whitespace, a
- * hyphen or a soft hyphen, unless the word it cuts may break anywhere ([mayBreakAnywhere]: a long address or
- * link). Each found as the cut word with `|` where it breaks.
+ * The words of [layout] broken across lines (#995, #728): every line but the last must end where the Unicode
+ * line-breaking rules allow a break (whitespace, a hyphen or dash, a zero-width space, between ideographs:
+ * [BreakIterator.getLineInstance]) or after a soft hyphen, unless the word it cuts may break anywhere
+ * ([mayBreakAnywhere]: a long address or link). Each found as the cut word with `|` where it breaks.
  */
 internal fun brokenWords(layout: TextLayoutResult): List<String> {
     val text = layout.layoutInput.text.text
+    val breaks = BreakIterator.getLineInstance().apply { setText(text) }
     val found = mutableListOf<String>()
     for (line in 0 until layout.lineCount - 1) {
         val end = layout.getLineEnd(line)
         if (end <= 0 || end >= text.length) continue
-        val before = text[end - 1]
-        val after = text[end]
-        if (before.isWhitespace() || after.isWhitespace() || before == '-' || before == '­') continue
+        if (breaks.isBoundary(end) || text[end - 1] == SOFT_HYPHEN) continue
         var start = end
         while (start > 0 && !text[start - 1].isWhitespace()) start--
         var stop = end
@@ -111,3 +112,5 @@ internal fun brokenWords(layout: TextLayoutResult): List<String> {
     }
     return found
 }
+
+private const val SOFT_HYPHEN = '\u00AD'

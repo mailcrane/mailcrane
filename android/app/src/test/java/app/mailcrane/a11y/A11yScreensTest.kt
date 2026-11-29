@@ -20,11 +20,18 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.settings.ActionDraft
+import app.mailcrane.settings.ActionKind
+import app.mailcrane.settings.ConditionDraft
+import app.mailcrane.settings.ConditionKind
+import app.mailcrane.settings.RuleDraft
+import app.mailcrane.settings.RuleEditor
 import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.SettingsGroupScreen
+import app.mailcrane.ui.account.UpdatePasswordContent
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
@@ -177,6 +184,42 @@ class A11yScreensTest {
                     inlinePart = { null },
                     onOpenLink = {},
                     folders = folders,
+                )
+            }
+        }
+
+    /** #728: the rule editor's condition and Then rows, Remove included, wrap between words. */
+    @Test
+    fun ruleEditor() =
+        checkAtBothScales("rule editor") {
+            run {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
+                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 3)),
+                        ),
+                    folders = folders,
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+
+    /** #1001: the Update password dialog, with its long error, at large text. */
+    @Test
+    fun updatePassword() =
+        checkAtBothScales("update password") {
+            run {
+                UpdatePasswordContent(
+                    username = "ana@example.org",
+                    server = "imap.example.org",
+                    checking = false,
+                    error = "The server refused the password. If your provider uses app passwords, make one there.",
+                    onSave = {},
+                    onDismiss = {},
                 )
             }
         }

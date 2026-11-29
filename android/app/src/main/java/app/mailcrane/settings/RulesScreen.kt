@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -746,7 +747,8 @@ internal fun RuleEditor(
                 ) { onChange(draft.copy(matchAll = false)) }
             }
             draft.conditions.forEachIndexed { i, c ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // As the Then row: Remove takes its own line rather than squeezing the field's label (#728).
+                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                     KindMenu(
                         stringResource(c.kind.label),
                         ConditionKind.entries.map { it to stringResource(it.label) },
@@ -775,7 +777,9 @@ internal fun RuleEditor(
                                     ),
                                 )
                             },
-                            modifier = Modifier.weight(1f),
+                            // An explicit minimum, so Material's 280 dp default doesn't push it onto its own
+                            // line at normal size (#1048 self-review).
+                            modifier = Modifier.weight(1f).widthIn(min = 96.dp),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
