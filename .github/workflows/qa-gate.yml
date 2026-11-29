@@ -12,9 +12,16 @@
 # and CI finishing on a PR, which covers the needs-qa label CI's labeller adds
 # with the workflow token (that raises no event of its own).
 #
+# It also re-runs the failed jobs of the head's CI run when `no-changelog` is
+# added or removed (#840 review): CI's fragment check reads the labels as they
+# are, but CI no longer runs on a label change. Renovate labels its PRs after
+# opening them, so without this they'd stay red (#784). Rule 103: nothing that
+# adds no-changelog waits on CI, so this adds no cycle.
+#
 # It checks out main and runs only main's scripts/pr_checks.py; the PR is read
 # through the API as data and nothing from it runs, so pull_request_target and
-# workflow_run are safe here. The token can only write commit statuses.
+# workflow_run are safe here. The token writes commit statuses and can re-run
+# CI's own failed jobs (actions: write), nothing else: no contents, no labels.
 name: QA gate
 
 on:
@@ -41,6 +48,8 @@ jobs:
       contents: read
       pull-requests: read
       statuses: write
+      # Only to re-run a failed CI run after no-changelog changes (below).
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,3 +89,21 @@ jobs:
           gh api -X POST "repos/$REPO/statuses/$head" -f state="$state" -f context=qa-gate \
             -f description="$description" >/dev/null
           echo "qa-gate: $state"
+
+      - name: Re-run CI's failed jobs after no-changelog changes
+        if: >-
+          github.event_name == 'pull_request_target' &&
+          contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) &&
+          github.event.label.name == 'no-changelog'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          head="$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)"
+          run="$(gh api "repos/$REPO/actions/runs?event=pull_request&head_sha=$head&per_page=20" \
+            --jq '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml")][0] | select(.conclusion == "failure") | .id')"
+          if [ -z "$run" ]; then echo "CI on $head isn't failed: nothing to re-run"; exit 0; fi
+          gh run rerun "$run" --failed --repo "$REPO"
+          echo "re-ran the failed jobs of CI run $run"

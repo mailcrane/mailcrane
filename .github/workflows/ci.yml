@@ -94,6 +94,8 @@ jobs:
       # On a push to main: whether the merge queue's CI already passed on this
       # commit (#752).
       actions: read
+      # The PR's labels as they are now, for the changelog check (#823).
+      pull-requests: read
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
@@ -236,12 +238,19 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Code changes need a changelog fragment, unless the PR is labelled
-      # no-changelog (#606). Names and types are checked above.
+      # no-changelog (#606). Names and types are checked above. The labels are
+      # read now, not from the event: CI doesn't run on a label change (#823),
+      # so qa-gate.yml re-runs a failed run when no-changelog is added, and a
+      # re-run keeps the original event's labels.
       - name: A changelog fragment is there
         if: github.event_name == 'pull_request'
         env:
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$LABELS"
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
+          python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$labels"
 
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
   # security. Plain pull_request, never pull_request_target, and only for
