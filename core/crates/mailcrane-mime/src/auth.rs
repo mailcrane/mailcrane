@@ -526,8 +526,10 @@ pub fn trusted_results_with<'a>(
 /// headers. Fail-closed:
 ///
 /// - the receipt hop is the topmost Received (after at most
-///   [`MAX_LITERAL_HOPS`] leading address-literal hops, Gmail's internal ones,
-///   #398) and its `by` must end in `.google.com`;
+///   [`MAX_LITERAL_HOPS`] leading internal hops: `by <address literal>` with
+///   no `from` clause, Gmail's own, #398). Its `by` must be exactly
+///   `mx.google.com` and its `with` SMTP's family (Gmail writes its own
+///   header only on SMTP receipt, not for an API insert or the POP3 fetcher);
 /// - in the run of Authentication-Results right below that hop, before any
 ///   other Received, there must be **exactly one** with authserv-id
 ///   `mx.google.com` (without case or a trailing dot). None, or two (one is
