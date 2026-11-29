@@ -883,6 +883,14 @@ fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
         true,
     );
     assert_eq!(out.trackers_removed, 1, "{}", out.html);
+    // A larger `min-` wins over a tiny `max-`, and a `%` height can resolve to `auto` (#1013 review).
+    for style in ["max-width:0;min-width:600px", "height:0%", "max-height:0%"] {
+        let out = run(
+            &format!("<img style=\"{style}\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">"),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{style}: {}", out.html);
+    }
     // A normal size isn't.
     let out = run("<img style=\"max-width:100%;width:600px\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">", true);
     assert_eq!(out.trackers_removed, 0, "{}", out.html);

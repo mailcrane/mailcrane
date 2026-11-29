@@ -663,7 +663,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parses `12`, `12px` (and nothing else) as pixels.
 /// A CSS length of at most [`policy::TRACKER_MAX_PX`] pixels, in any unit
 /// (#1003 self-review: `max-width:0`, `width:0em` and `0.1in` shrink an image
 /// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
@@ -691,6 +690,7 @@ fn tiny_length(value: &str) -> bool {
     px <= max
 }
 
+/// Parses `12`, `12px` (and nothing else) as pixels.
 fn parse_px(value: &str) -> Option<u32> {
     let v = value.trim().to_ascii_lowercase();
     let digits = v.strip_suffix("px").unwrap_or(&v).trim();
@@ -735,11 +735,23 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     let prop = prop.trim().to_ascii_lowercase();
                     // A kept `!important` mustn't hide a tracker (#967 self-review).
                     let (val, _) = split_important(val.trim());
-                    // Its own size in any unit, `max-` ones too (#1003 self-review).
+                    // Its own size in any unit, `max-` ones too (#1003 self-review), unless a
+                    // larger `min-` on that axis wins, or a `%` height that resolves to `auto` under an
+                    // auto-height parent (#1013 review).
+                    let axis = prop.trim_start_matches("max-");
+                    let held_open = value.split(';').any(|d| {
+                        d.split_once(':').is_some_and(|(p, v)| {
+                            p.trim().eq_ignore_ascii_case(&format!("min-{axis}"))
+                                && !tiny_length(split_important(v.trim()).0)
+                        })
+                    });
+                    let auto_height = axis == "height" && val.trim_end().ends_with('%');
                     if matches!(
                         prop.as_str(),
                         "width" | "height" | "max-width" | "max-height"
                     ) && tiny_length(val)
+                        && !held_open
+                        && !auto_height
                     {
                         return Some(TrackerKind::Tiny);
                     }
