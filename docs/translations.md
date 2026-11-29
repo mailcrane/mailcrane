@@ -24,7 +24,7 @@ Unfinished languages are fine. Missing strings show in English, and a language a
 
 ## For developers
 
-- User-facing text lives only in `android/app/src/main/res/values/strings.xml` (AGENTS.md §9). Add a `<!-- comment -->` above a string when its place in the app isn't obvious from the name.
+- User-facing text lives only in `android/app/src/main/res/values/strings*.xml` (AGENTS.md §9). New strings go in the area's file, such as `strings_setup.xml` or `strings_settings.xml`: one file per area, not per pull request (#474 rule 109). Existing strings stay in `strings.xml`. Add a `<!-- comment -->` above a string when its place in the app isn't obvious from the name.
 - Use `<plurals>` for anything with a count, never "message(s)", and numbered placeholders (`%1$s`) when a string has more than one.
 - Never build a sentence from pieces in code; word order differs between languages.
 - Mark text that must not be translated (a sample address, a format code) with `translatable="false"`.
@@ -37,7 +37,7 @@ Unfinished languages are fine. Missing strings show in English, and a language a
 
 1. Apply for free hosting for libre projects at <https://hosted.weblate.org/hosting/> (or use another Weblate server, and change the URL in `.weblate`).
 2. Create the project `mailcrane` with the licence **MPL-2.0** and a short note for contributors that links this page.
-3. Add the component `android`. It must match `.weblate` in the repository, which the `wlc` command-line client reads.
+3. Add the component `android`. It must match `.weblate` in the repository, which the `wlc` command-line client reads. Each area file (`strings_setup.xml` and so on) needs its own component with the same settings and that file's name in the two paths below.
 
    | Setting | Value |
    |---|---|

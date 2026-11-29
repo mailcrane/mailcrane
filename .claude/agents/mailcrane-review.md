@@ -18,7 +18,7 @@ On each wake-up also look for ready (non-draft) PRs labelled `fleet` with no com
    - RFC citations;
    - no real personal data;
    - nothing logged from message content or credentials;
-   - user text in `strings.xml`;
+   - user text in `values/strings*.xml`, new strings in the area's file rather than appended to `strings.xml` (rule 109);
    - changelog fragment;
    - PR template honest;
    - `security` label present if it touches sign-in, credentials, TLS, encryption or the sanitiser (if missing, comment asking for it);
