@@ -18,3 +18,9 @@
 # reads their Structure fields and Callback interfaces by name, and the Rust side
 # calls back into them, so nothing in this package may be renamed or removed.
 -keep class app.mailcrane.core.** { *; }
+
+# rustls-platform-verifier's Android half (ADR 0008): the Rust TLS code calls
+# org.rustls.platformverifier.CertificateVerifier and its helpers through JNI by
+# name, so R8 can't see them used. Without this, every TLS connect failed with
+# ClassNotFoundException on the R8 build (QA's smoke test of #801).
+-keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }
