@@ -205,11 +205,11 @@ class DateHeadersUiTest {
         }
         val yesterday = now.minusDays(1).toEpochSecond()
         val threads = listOf(thread(30, yesterday))
-        val many = (1L..4L).map { message(300 + it, now.toEpochSecond()) } + messages
-        val (set, _) = showChanging(MessageListState(messages = many, isLoading = false))
+        // One Today row above Yesterday, so its header is on screen (composed) in the message list.
+        val (set, _) = showChanging(MessageListState(messages = messages, isLoading = false))
         val before = headerY("Yesterday")
         compose.mainClock.autoAdvance = false
-        set(MessageListState(messages = many, isLoading = false, grouped = true, threads = threads))
+        set(MessageListState(messages = messages, isLoading = false, grouped = true, threads = threads))
         // Every "Yesterday" header in each frame: for a frame the leaving one and the arriving one may both be
         // there, or neither (#1036 review).
         val frames =
