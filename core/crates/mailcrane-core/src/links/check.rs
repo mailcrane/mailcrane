@@ -2,6 +2,7 @@
 //! user can always open the link. Nothing here touches the network.
 
 use mailcrane_mime::auth::org_domain;
+use mailcrane_mime::invisible_in_link_text;
 use url::{Host, Url};
 
 /// Longest link examined in full (bytes).
@@ -92,15 +93,69 @@ pub fn check_link(href: &str, text: Option<&str>) -> LinkCheck {
         out.warnings.push(LinkWarning::Http);
     }
     if !too_long {
-        if let Some(text_host) = text.and_then(text_site) {
-            if org_domain(&text_host.ascii) != org_domain(&out.ascii_host) {
-                out.warnings.push(LinkWarning::TextHostMismatch {
-                    text_host: text_host.display,
-                });
-            }
+        let link_site = org_domain(&out.ascii_host);
+        let other = text
+            .into_iter()
+            .flat_map(text_sites)
+            .find(|site| org_domain(&site.ascii) != link_site);
+        if let Some(text_host) = other {
+            out.warnings.push(LinkWarning::TextHostMismatch {
+                text_host: text_host.display,
+            });
         }
     }
     out
+}
+
+/// Characters around a word that aren't part of a host: `(example.com)`,
+/// `example.com,` and the like.
+const WRAPPING: &[char] = &[
+    '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', ',', ';', ':', '!', '?', '.', '\u{AB}',
+    '\u{BB}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+];
+
+/// Every site the link text names (#976): each word that looks like a URL or
+/// a host, not only text that is one whole. Invisible characters are removed
+/// first, and dot lookalikes read as dots. A word that only looks like a host
+/// once its punctuation goes (`paypal!.com`, with the `!` hidden) counts too,
+/// unless it holds an `@` (an address isn't a host).
+fn text_sites(text: &str) -> Vec<TextSite> {
+    if text.len() > MAX_LINK_BYTES {
+        return Vec::new();
+    }
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !invisible_in_link_text(*c))
+        .map(|c| if DOT_LOOKALIKES.contains(&c) { '.' } else { c })
+        .collect();
+    let mut sites = Vec::new();
+    for word in cleaned.split_whitespace() {
+        let word = word.trim_matches(WRAPPING);
+        if let Some(site) = text_site(word) {
+            sites.push(site);
+        } else if !word.contains('@') {
+            if let Some(site) = text_site(&without_punctuation(word)) {
+                sites.push(site);
+            }
+        }
+    }
+    sites
+}
+
+/// `word` with every character in its host part that can't be in a host
+/// removed, and the rest (path, query) as it is.
+fn without_punctuation(word: &str) -> String {
+    let (scheme, rest) = match word.find("://") {
+        Some(i) => word.split_at(i.saturating_add(3)),
+        None => ("", word),
+    };
+    let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (head, tail) = rest.split_at(cut);
+    let head: String = head
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    format!("{scheme}{head}{tail}")
 }
 
 struct TextSite {
@@ -143,6 +198,10 @@ fn canonical_href(href: &str) -> String {
 /// The dots other than `.` that IDNA treats as label separators (UTS #46):
 /// ideographic, fullwidth and halfwidth full stops.
 const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
+
+/// Characters drawn as a full stop that aren't one (#976): one dot leader,
+/// small full stop.
+const DOT_LOOKALIKES: [char; 2] = ['\u{2024}', '\u{FE52}'];
 
 /// The site link text names, if it looks like a URL or a bare domain.
 fn text_site(text: &str) -> Option<TextSite> {
