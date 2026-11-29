@@ -606,7 +606,10 @@ async fn handle_imap_command(
         stream.flush().await.map_err(|error| error.to_string())?;
         return Ok(());
     }
-    let response = match command.as_str() {
+    // A UID command's answer is bytes (FETCH literals hold message bytes as
+    // stored, #902); every other answer is text.
+    let mut uid_reply: Option<Vec<u8>> = None;
+    let text_response = match command.as_str() {
         "CAPABILITY" => {
             // IMAP4rev2 includes MOVE and UID EXPUNGE (RFC 9051 §1), so a server
             // without either speaks only IMAP4rev1; it keeps SPECIAL-USE through
@@ -808,7 +811,9 @@ async fn handle_imap_command(
         }
         "UID" => {
             let folder = state.selected.as_deref().unwrap_or("INBOX");
-            handle_uid_command(parts, mailbox, quirks, folder).await
+            // Bytes: an 8-bit message must go out as stored (#902).
+            uid_reply = Some(handle_uid_command(parts, mailbox, quirks, folder).await);
+            String::new()
         }
         "ENABLE" => {
             // RFC 5161 §3.1: list only the extensions that were enabled.
@@ -938,10 +943,11 @@ async fn handle_imap_command(
         }
         _ => format!("{tag} BAD unknown command\r\n"),
     };
+    let response: Vec<u8> = uid_reply.unwrap_or_else(|| text_response.into_bytes());
     if faults.contains(&Fault::DropMidResponse) {
         if let Some(split) = response.len().checked_div(2) {
             stream
-                .write_all(response.as_bytes().get(..split).unwrap_or_default())
+                .write_all(response.get(..split).unwrap_or_default())
                 .await
                 .map_err(|error| error.to_string())?;
             // Close the connection with the response unfinished.
@@ -980,7 +986,7 @@ async fn handle_imap_command(
         return Ok(());
     }
     stream
-        .write_all(response.as_bytes())
+        .write_all(&response)
         .await
         .map_err(|error| error.to_string())?;
     stream.flush().await.map_err(|error| error.to_string())
@@ -1295,22 +1301,68 @@ fn quoted(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The header lines the client asked for with `HEADER.FIELDS`.
+/// The header block's lines, as the bytes stored (no CRLF), up to the blank
+/// line.
+fn header_lines(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    raw.split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+}
+
+/// A header line's name, upper-cased (names are ASCII, RFC 5322 §2.2).
+fn header_name(line: &[u8]) -> String {
+    let name = line.split(|b| *b == b':').next().unwrap_or_default();
+    String::from_utf8_lossy(name).trim().to_ascii_uppercase()
+}
+
+/// The header lines the client asked for with `HEADER.FIELDS`, as the bytes
+/// stored: an 8-bit header comes back unchanged (#902).
 fn header_fields(raw: &[u8], wanted: &[&str]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw);
     let mut out = Vec::new();
-    for line in text.split("\r\n") {
-        if line.is_empty() {
-            break;
-        }
-        let name = line.split(':').next().unwrap_or("").to_ascii_uppercase();
-        if wanted.contains(&name.as_str()) {
-            out.extend_from_slice(line.as_bytes());
+    for line in header_lines(raw) {
+        if wanted.contains(&header_name(line).as_str()) {
+            out.extend_from_slice(line);
             out.extend_from_slice(b"\r\n");
         }
     }
     out.extend_from_slice(b"\r\n");
     out
+}
+
+/// [`header_value`] as the bytes stored, unfolded and trimmed, with CR, LF
+/// and NUL removed (#902).
+fn header_value_bytes(raw: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut found: Option<Vec<u8>> = None;
+    for line in header_lines(raw) {
+        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            if let Some(value) = found.as_mut() {
+                value.push(b' ');
+                value.extend_from_slice(line.trim_ascii());
+            }
+            continue;
+        }
+        if found.is_some() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|b| *b == b':') {
+            if header_name(line) == name.to_ascii_uppercase() {
+                found = Some(
+                    line.get(colon + 1..)
+                        .unwrap_or_default()
+                        .trim_ascii()
+                        .to_vec(),
+                );
+            }
+        }
+    }
+    found
+        .map(|v| {
+            v.into_iter()
+                .filter(|b| !matches!(b, b'\r' | b'\n' | 0))
+                .collect::<Vec<u8>>()
+        })
+        .map(|v| v.trim_ascii().to_vec())
+        .filter(|v| !v.is_empty())
 }
 
 /// The first `name` header of `raw`, unfolded (RFC 5322 §2.2.3) and
@@ -1344,15 +1396,24 @@ fn header_value(raw: &[u8], name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// RFC 9051 §4.5 nstring: `NIL`, a quoted string, or for 8-bit text a
-/// literal (`{n}` then the bytes), since a quoted string may only hold
-/// 7-bit text without UTF8=ACCEPT (§4.3), as a real server sends it.
-fn nstring(value: Option<&str>) -> String {
+/// RFC 9051 §4.5 nstring: `NIL`, a quoted string, or for 8-bit bytes a
+/// literal (`{n}` then the bytes as stored, #902), since a quoted string may
+/// only hold 7-bit text without UTF8=ACCEPT (§4.3), as a real server sends it.
+fn nstring(value: Option<&[u8]>) -> Vec<u8> {
     match value {
-        None => "NIL".to_string(),
-        Some(v) if !v.is_ascii() => format!("{{{}}}\r\n{v}", v.len()),
-        Some(v) => format!("\"{}\"", quoted(v)),
+        None => b"NIL".to_vec(),
+        Some(v) if !v.is_ascii() => {
+            let mut out = format!("{{{}}}\r\n", v.len()).into_bytes();
+            out.extend_from_slice(v);
+            out
+        }
+        Some(v) => format!("\"{}\"", quoted(&String::from_utf8_lossy(v))).into_bytes(),
     }
+}
+
+/// [`nstring`] for text: lossless, since the input is already UTF-8.
+fn nstring_text(value: Option<&str>) -> String {
+    String::from_utf8_lossy(&nstring(value.map(str::as_bytes))).into_owned()
 }
 
 /// Splits an address list at commas outside quotes, angle brackets and
@@ -1510,9 +1571,9 @@ fn envelope_address(entry: &str) -> Option<String> {
     };
     Some(format!(
         "({} NIL {} {})",
-        nstring(Some(name.as_str()).filter(|n| !n.is_empty())),
-        nstring(Some(or(mailbox, "MISSING_MAILBOX").as_str())),
-        nstring(Some(or(host, "MISSING_DOMAIN").as_str()))
+        nstring_text(Some(name.as_str()).filter(|n| !n.is_empty())),
+        nstring_text(Some(or(mailbox, "MISSING_MAILBOX").as_str())),
+        nstring_text(Some(or(host, "MISSING_DOMAIN").as_str()))
     ))
 }
 
@@ -1538,8 +1599,11 @@ fn envelope_addresses(value: Option<&str>) -> String {
 /// stay encoded). Sender and Reply-To default to From when absent. A
 /// message without a Message-ID gets `<folder.uid@example.org>`, stable and
 /// different in every folder (#416).
-fn envelope(raw: &[u8], folder: &str, uid: u32) -> String {
+fn envelope(raw: &[u8], folder: &str, uid: u32) -> Vec<u8> {
     let field = |name: &str| header_value(raw, name);
+    // Date, Subject and the ids as the bytes stored (#902); addresses are
+    // parsed from text (RFC 5322 addresses are 7-bit without RFC 6532).
+    let bytes = |name: &str| header_value_bytes(raw, name);
     let from = field("From");
     let sender = field("Sender").or_else(|| from.clone());
     let reply_to = field("Reply-To").or_else(|| from.clone());
@@ -1550,19 +1614,27 @@ fn envelope(raw: &[u8], folder: &str, uid: u32) -> String {
             .collect();
         format!("<{folder}.{uid}@example.org>")
     });
-    format!(
-        "({} {} {} {} {} {} {} {} {} {})",
-        nstring(field("Date").as_deref()),
-        nstring(field("Subject").as_deref()),
-        envelope_addresses(from.as_deref()),
-        envelope_addresses(sender.as_deref()),
-        envelope_addresses(reply_to.as_deref()),
-        envelope_addresses(field("To").as_deref()),
-        envelope_addresses(field("Cc").as_deref()),
-        envelope_addresses(field("Bcc").as_deref()),
-        nstring(field("In-Reply-To").as_deref()),
-        nstring(Some(message_id.as_str())),
-    )
+    let mut out = b"(".to_vec();
+    let parts: [Vec<u8>; 10] = [
+        nstring(bytes("Date").as_deref()),
+        nstring(bytes("Subject").as_deref()),
+        envelope_addresses(from.as_deref()).into_bytes(),
+        envelope_addresses(sender.as_deref()).into_bytes(),
+        envelope_addresses(reply_to.as_deref()).into_bytes(),
+        envelope_addresses(field("To").as_deref()).into_bytes(),
+        envelope_addresses(field("Cc").as_deref()).into_bytes(),
+        envelope_addresses(field("Bcc").as_deref()).into_bytes(),
+        nstring(bytes("In-Reply-To").as_deref()),
+        nstring(Some(message_id.as_bytes())),
+    ];
+    for (n, part) in parts.iter().enumerate() {
+        if n > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(part);
+    }
+    out.push(b')');
+    out
 }
 
 fn body_structure(raw: &[u8]) -> String {
@@ -1570,8 +1642,25 @@ fn body_structure(raw: &[u8]) -> String {
     if text.contains("Content-Disposition: attachment") {
         "BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 4 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"a.pdf\") NIL NIL \"BASE64\" 8 NIL (\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL) \"MIXED\")".to_string()
     } else {
+        // The message's own charset and transfer encoding, as a real server
+        // reports them (#902): 8-bit Latin-1 mail is `ISO-8859-1`, `8BIT`.
+        let charset = header_value(raw, "Content-Type")
+            .and_then(|ct| {
+                ct.split(';').find_map(|p| {
+                    let (k, v) = p.split_once('=')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("charset")
+                        .then(|| v.trim().trim_matches('"').to_ascii_uppercase())
+                })
+            })
+            .unwrap_or_else(|| "UTF-8".into());
+        let encoding = header_value(raw, "Content-Transfer-Encoding")
+            .map(|e| e.trim().to_ascii_uppercase())
+            .unwrap_or_else(|| "7BIT".into());
         format!(
-            "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {} 1)",
+            "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"{}\") NIL NIL \"{}\" {} 1)",
+            quoted(&charset),
+            quoted(&encoding),
             raw.len()
         )
     }
@@ -1592,10 +1681,21 @@ async fn handle_uid_command(
     mailbox: &Mailbox,
     quirks: &[Quirk],
     folder: &str,
-) -> String {
+) -> Vec<u8> {
+    handle_uid_text(parts, mailbox, quirks, folder).await
+}
+
+/// [`handle_uid_command`]'s answer: bytes, so a literal's `{n}` always
+/// matches what is sent, 8-bit messages included (#902).
+async fn handle_uid_text(
+    parts: &[&str],
+    mailbox: &Mailbox,
+    quirks: &[Quirk],
+    folder: &str,
+) -> Vec<u8> {
     let tag = parts.first().copied().unwrap_or("*");
     let subcommand = parts.get(2).copied().unwrap_or("").to_ascii_uppercase();
-    match subcommand.as_str() {
+    let text: String = match subcommand.as_str() {
         "FETCH" => {
             let set = parts.get(3).copied().unwrap_or("");
             let items = parts
@@ -1612,7 +1712,7 @@ async fn handle_uid_command(
                 .split_once("CHANGEDSINCE ")
                 .and_then(|(_, rest)| rest.trim_end_matches(')').trim().parse().ok());
             if changed_since.is_some() && !condstore {
-                return format!("{tag} BAD CHANGEDSINCE unsupported\r\n");
+                return format!("{tag} BAD CHANGEDSINCE unsupported\r\n").into_bytes();
             }
             let with_modseq = condstore && (changed_since.is_some() || items.contains("MODSEQ"));
             let mut out: Vec<u8> = Vec::new();
@@ -1623,7 +1723,8 @@ async fn handle_uid_command(
                 if changed_since.is_some_and(|m| message.modseq <= m) {
                     continue;
                 }
-                let mut line = format!("* {} FETCH (UID {}", index + 1, message.uid);
+                let mut line: Vec<u8> =
+                    format!("* {} FETCH (UID {}", index + 1, message.uid).into_bytes();
                 let marks_seen = items.contains("BODY[]") || items.contains("RFC822 ");
                 if marks_seen {
                     mailbox.add_flag(folder, message.uid, "\\Seen").await;
@@ -1633,32 +1734,36 @@ async fn handle_uid_command(
                     if marks_seen && !flags.iter().any(|f| f == "\\Seen") {
                         flags.push("\\Seen".to_string());
                     }
-                    line.push_str(&format!(" FLAGS ({})", flags.join(" ")));
+                    line.extend_from_slice(format!(" FLAGS ({})", flags.join(" ")).as_bytes());
                 }
                 if with_modseq {
-                    line.push_str(&format!(" MODSEQ ({})", message.modseq));
+                    line.extend_from_slice(format!(" MODSEQ ({})", message.modseq).as_bytes());
                 }
                 if items.contains("INTERNALDATE") {
                     // Now, like a message that just arrived, so code that
                     // cares how recent mail is (notifications) can be tested.
-                    line.push_str(&format!(" INTERNALDATE \"{}\"", internal_date_now()));
+                    line.extend_from_slice(
+                        format!(" INTERNALDATE \"{}\"", internal_date_now()).as_bytes(),
+                    );
                 }
                 if items.contains("RFC822.SIZE") {
-                    line.push_str(&format!(" RFC822.SIZE {}", message.raw.len()));
+                    line.extend_from_slice(
+                        format!(" RFC822.SIZE {}", message.raw.len()).as_bytes(),
+                    );
                 }
                 if items.contains("ENVELOPE") {
                     if message.corrupt_envelope {
-                        line.push_str(" ENVELOPE (\"only\" \"two\")");
+                        line.extend_from_slice(b" ENVELOPE (\"only\" \"two\")");
                     } else {
-                        line.push_str(" ENVELOPE ");
-                        line.push_str(&envelope(&message.raw, folder, message.uid));
+                        line.extend_from_slice(b" ENVELOPE ");
+                        line.extend_from_slice(&envelope(&message.raw, folder, message.uid));
                     }
                 }
                 if items.contains("BODYSTRUCTURE") {
-                    line.push(' ');
-                    line.push_str(&body_structure(&message.raw));
+                    line.push(b' ');
+                    line.extend_from_slice(body_structure(&message.raw).as_bytes());
                 }
-                out.extend_from_slice(line.as_bytes());
+                out.extend_from_slice(&line);
                 if items.contains("HEADER.FIELDS") {
                     let fields = header_fields(
                         &message.raw,
@@ -1699,8 +1804,8 @@ async fn handle_uid_command(
                 out.extend_from_slice(b")\r\n");
             }
             out.extend_from_slice(format!("{tag} OK UID FETCH completed\r\n").as_bytes());
-            // The fake's messages are ASCII, so nothing is lost here.
-            String::from_utf8_lossy(&out).into_owned()
+            // Sent as built: every `{n}` counts these very bytes (#902).
+            return out;
         }
         "SEARCH" => {
             let mut messages = mailbox.messages(folder).await;
@@ -1770,7 +1875,7 @@ async fn handle_uid_command(
                 .collect();
             let add = op.starts_with('+');
             if !(add || op.starts_with('-')) || !op.contains("FLAGS") {
-                return format!("{tag} BAD unsupported STORE\r\n");
+                return format!("{tag} BAD unsupported STORE\r\n").into_bytes();
             }
             let max = max_uid(mailbox, folder).await;
             for flag in flags {
@@ -1790,11 +1895,11 @@ async fn handle_uid_command(
             let set = parts.get(3).copied().unwrap_or("");
             let to = parts.get(4).copied().unwrap_or("").trim_matches('"');
             if subcommand == "MOVE" && quirks.contains(&Quirk::NoMove) {
-                return format!("{tag} BAD UID MOVE unsupported\r\n");
+                return format!("{tag} BAD UID MOVE unsupported\r\n").into_bytes();
             }
             if !mailbox.folder_names().await.iter().any(|n| n == to) {
                 // RFC 9051 §6.4.7: the target doesn't exist.
-                return format!("{tag} NO [TRYCREATE] no such folder\r\n");
+                return format!("{tag} NO [TRYCREATE] no such folder\r\n").into_bytes();
             }
             let max = max_uid(mailbox, folder).await;
             let pick = |uid| in_uid_set(set, uid, max);
@@ -1841,7 +1946,7 @@ async fn handle_uid_command(
         }
         "EXPUNGE" => {
             if quirks.contains(&Quirk::NoUidplus) {
-                return format!("{tag} BAD UID EXPUNGE unsupported\r\n");
+                return format!("{tag} BAD UID EXPUNGE unsupported\r\n").into_bytes();
             }
             let set = parts.get(3).copied().unwrap_or("");
             let max = max_uid(mailbox, folder).await;
@@ -1851,7 +1956,8 @@ async fn handle_uid_command(
             format!("{tag} OK UID EXPUNGE completed\r\n")
         }
         _ => format!("{tag} BAD unknown UID command\r\n"),
-    }
+    };
+    text.into_bytes()
 }
 
 /// The current time as an IMAP `date-time` (RFC 9051 §9), always in UTC:
@@ -1914,7 +2020,11 @@ fn login_refusal(tag: &str, faults: &[Fault]) -> Option<String> {
 
 #[cfg(test)]
 mod envelope_tests {
-    use super::envelope;
+
+    /// [`super::envelope`] as text, for these ASCII and lossy-on-purpose inputs.
+    fn envelope(raw: &[u8], folder: &str, uid: u32) -> String {
+        String::from_utf8_lossy(&super::envelope(raw, folder, uid)).into_owned()
+    }
 
     /// #416: the envelope describes the message itself, field by field.
     #[test]
@@ -2067,6 +2177,131 @@ mod envelope_tests {
         assert!(
             env.contains("(({4}\r\nZoë NIL \"zoe\" \"example.org\"))"),
             "{env}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fetch_bytes_tests {
+    //! #902: the fake sends 8-bit messages byte for byte, and every literal's `{n}` matches what
+    //! follows it.
+    use super::{handle_uid_command, split_command};
+    use crate::Mailbox;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    async fn fetch(raw: Vec<u8>, items: &str) -> Vec<u8> {
+        let mailbox = Mailbox::new(&[("INBOX", vec![raw])]);
+        let command = format!("a1 UID FETCH 1:* {items}");
+        let parts = split_command(&command);
+        handle_uid_command(&parts, &mailbox, &[], "INBOX").await
+    }
+
+    /// Walks a response, skipping each `{n}\r\n` literal by its count, and returns the literals.
+    /// Panics when a literal runs past the end, or isn't followed by ` ` or `)` as it must be in
+    /// a FETCH response (RFC 9051 §4.3): a `{n}` shorter than what was sent shows up here.
+    fn literals(response: &[u8]) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < response.len() {
+            if response[i] == b'{' {
+                let digits: Vec<u8> = response[i + 1..]
+                    .iter()
+                    .copied()
+                    .take_while(u8::is_ascii_digit)
+                    .collect();
+                let after = i + 1 + digits.len();
+                if !digits.is_empty() && response[after..].starts_with(b"}\r\n") {
+                    let n: usize = std::str::from_utf8(&digits).unwrap().parse().unwrap();
+                    let start = after + 3;
+                    let end = start + n;
+                    assert!(
+                        end <= response.len(),
+                        "literal {{{n}}} runs past the response"
+                    );
+                    found.push(response[start..end].to_vec());
+                    assert!(
+                        matches!(response.get(end), Some(b' ' | b')')),
+                        "after a {{{n}}} literal: {:?}",
+                        String::from_utf8_lossy(&response[end..response.len().min(end + 20)])
+                    );
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        found
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[tokio::test]
+    async fn an_8bit_message_goes_out_byte_for_byte() {
+        for name in ["iso-8859-1.eml", "windows-1252.eml", "shift-jis.eml"] {
+            let raw = fixture(name);
+            assert!(std::str::from_utf8(&raw).is_err(), "{name} is 8-bit");
+            for items in ["(UID BODY.PEEK[])", "(UID FLAGS BODY[])"] {
+                let response = fetch(raw.clone(), items).await;
+                assert_eq!(
+                    literals(&response),
+                    std::slice::from_ref(&raw),
+                    "{name} {items}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bodystructure_reports_the_message_charset_and_8bit() {
+        for (name, charset) in [
+            ("iso-8859-1.eml", "ISO-8859-1"),
+            ("windows-1252.eml", "WINDOWS-1252"),
+            ("shift-jis.eml", "SHIFT_JIS"),
+        ] {
+            let response = fetch(fixture(name), "(UID BODYSTRUCTURE)").await;
+            let want = format!("(\"CHARSET\" \"{charset}\") NIL NIL \"8BIT\"");
+            assert!(
+                contains(&response, want.as_bytes()),
+                "{name}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn header_fields_and_envelope_keep_8bit_header_bytes() {
+        let raw = b"From: Ann <ann@example.org>\r\nSubject: caf\xe9 au lait\r\n\
+            In-Reply-To: <p@example.org>\r\nList-ID: Caf\xe9 list <cafe.example.org>\r\n\
+            Message-ID: <m@example.org>\r\n\r\nbody\r\n"
+            .to_vec();
+        let response = fetch(
+            raw.clone(),
+            "(UID BODY.PEEK[HEADER.FIELDS (IN-REPLY-TO LIST-ID)])",
+        )
+        .await;
+        let found = literals(&response);
+        assert_eq!(found.len(), 1);
+        assert!(
+            contains(&found[0], b"List-ID: Caf\xe9 list <cafe.example.org>\r\n"),
+            "{:?}",
+            found[0]
+        );
+        assert!(contains(&found[0], b"In-Reply-To: <p@example.org>\r\n"));
+        // ENVELOPE: the subject's bytes as stored, in a literal whose count fits.
+        let response = fetch(raw, "(UID ENVELOPE)").await;
+        assert!(
+            literals(&response).iter().any(|l| l == b"caf\xe9 au lait"),
+            "{}",
+            String::from_utf8_lossy(&response)
         );
     }
 }
