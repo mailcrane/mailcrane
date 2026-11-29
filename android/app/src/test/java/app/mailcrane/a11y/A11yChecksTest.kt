@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,9 +27,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /** [assertAccessible] catches each kind of problem it claims to, so a passing screen means something. */
 @OptIn(ExperimentalLayoutApi::class)
+// Real text measurement, so line breaks are the device's (#1048): legacy graphics lays text out on one line.
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class A11yChecksTest {
@@ -94,10 +96,8 @@ class A11yChecksTest {
         compose.setContent {
             Column {
                 Text("Title", modifier = Modifier.semantics { heading() })
-                Row(Modifier.width(120.dp)) {
-                    Text("Remote images are hidden", fontSize = 32.sp, modifier = Modifier.weight(1f))
-                    Text("Load remote images", fontSize = 32.sp)
-                }
+                // As the banner squeezed beside its button at 2.0: too narrow for "Remote".
+                Text("Remote images are hidden", fontSize = 16.sp, modifier = Modifier.width(36.dp))
             }
         }
         assertTrue(problems().contains("word broken across lines"))

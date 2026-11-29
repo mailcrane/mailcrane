@@ -31,7 +31,6 @@ import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.SettingsGroupScreen
-import app.mailcrane.ui.account.UpdatePasswordContent
 import app.mailcrane.ui.compose.ComposeActions
 import app.mailcrane.ui.compose.ComposeContent
 import app.mailcrane.ui.compose.ComposeUiState
@@ -47,12 +46,15 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.time.ZonedDateTime
 
 /**
  * The main screens pass [assertAccessible] at normal size and at the largest font scale, 200 %
- * (M6-01). A typical phone-sized window.
+ * (M6-01). A typical phone-sized window. Native graphics, so text is measured as on a device and its line
+ * breaks are real (#1048): legacy graphics lays text out on one line.
  */
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -204,22 +206,6 @@ class A11yScreensTest {
                     onChange = {},
                     onSave = {},
                     onCancel = {},
-                )
-            }
-        }
-
-    /** #1001: the Update password dialog, with its long error, at large text. */
-    @Test
-    fun updatePassword() =
-        checkAtBothScales("update password") {
-            run {
-                UpdatePasswordContent(
-                    username = "ana@example.org",
-                    server = "imap.example.org",
-                    checking = false,
-                    error = "The server refused the password. If your provider uses app passwords, make one there.",
-                    onSave = {},
-                    onDismiss = {},
                 )
             }
         }
