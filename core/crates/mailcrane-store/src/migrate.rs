@@ -543,6 +543,34 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_queued_before_0037_still_gives_a_kept_colour_back() -> R {
+        // #1027 review: a v36 database with a colour clear queued on an
+        // account whose server keeps colours on this device. After the
+        // upgrade, the server refusing the clear puts the colour back, as
+        // the app before did.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        let v36 = before("ALTER TABLE pending_op_messages ADD COLUMN kept_here")?;
+        assert_eq!(v36.len(), 36);
+        {
+            let mut conn = Connection::open(&path)?;
+            run(&mut conn, v36)?;
+            conn.execute_batch(
+                "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,                  smtp_host, smtp_port, smtp_security, username) VALUES                  ('A','a@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','a');                  INSERT INTO folders (id, account_id, remote_name, display_name, is_subscribed)                  VALUES (1, 1, 'INBOX', 'Inbox', 1);                  INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size,                  message_id_header) VALUES (10, 1, 7, 'Hello', 1790000000, 1790000000, 10, '<m@example.org>');                  INSERT INTO local_colour_notice (account_id, state) VALUES (1, 'shown');                  INSERT INTO pending_ops (id, account_id, kind, keyword, folder_id, next_attempt_at, created_at)                  VALUES (5, 1, 'keyword_remove', '$label2', 1, 0, 0);                  INSERT INTO pending_op_messages (op_id, message_id, uid) VALUES (5, 10, 7);",
+            )?;
+        }
+        let store = crate::Store::open(&path)?;
+        assert_eq!(store.schema_version()?, i64::try_from(MIGRATIONS.len())?);
+        store.fail_op(crate::OpId(5))?;
+        let kept = store
+            .get_message_header(crate::MessageId(10))?
+            .ok_or("message")?
+            .local_keywords_json;
+        assert!(kept.contains("$label2"), "kept again: {kept}");
+        Ok(())
+    }
+
+    #[test]
     fn v16_with_rows_upgrades_with_every_account_remote() -> R {
         // A database as main had it before #289: schema v16, with an account,
         // a folder and a message.
