@@ -653,3 +653,63 @@ fn a_bulk_flag_includes_waking_messages() -> R {
     assert!(queued.ids[0].is_some());
     Ok(())
 }
+
+/// #655: replay claims an action before sending it. One undone after
+/// `pending_ops` read it is gone (nothing to send); one partly undone is sent
+/// for what is left; and once claimed, Undo and an opposite action leave it
+/// alone, while a failure is deferred with the same attempt count.
+#[test]
+fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let (a, b) = (f.messages[0], f.messages[1]);
+    let op = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[a, b],
+            100,
+        )?
+        .ok_or("queued")?;
+    let read = f.store.pending_ops(f.account)?;
+    // Undo of `a` after replay read the queue, before it claimed the action.
+    assert_eq!(f.store.cancel_queued(a.message_id)?, Some(f.inbox));
+    assert_eq!(f.store.claim_op(op)?, Some(vec![b]), "only b is sent");
+    assert_eq!(
+        f.store.cancel_queued(b.message_id)?,
+        None,
+        "claimed: too late"
+    );
+    // A failure after the claim counts the attempt once.
+    f.store
+        .defer_op(op, read[0].attempts.saturating_add(1), 105, "network")?;
+    assert_eq!(f.store.pending_ops(f.account)?[0].attempts, 1);
+
+    // Wholly undone before the claim: nothing to send.
+    let c = f.messages[2];
+    let flag = f
+        .store
+        .queue_op(f.account, OpKind::Flag, f.inbox, None, &[c], 110)?
+        .ok_or("queued")?;
+    assert_eq!(f.store.cancel_queued(c.message_id)?, Some(f.inbox));
+    assert_eq!(f.store.claim_op(flag)?, None);
+
+    // An opposite action queued after the claim is a new action, not a cancel.
+    let flag = f
+        .store
+        .queue_op(f.account, OpKind::Flag, f.inbox, None, &[c], 120)?
+        .ok_or("queued")?;
+    assert!(f.store.claim_op(flag)?.is_some());
+    f.store
+        .queue_op(f.account, OpKind::Unflag, f.inbox, None, &[c], 121)?;
+    let kinds: Vec<OpKind> = f
+        .store
+        .pending_ops(f.account)?
+        .iter()
+        .map(|o| o.kind)
+        .collect();
+    assert_eq!(kinds, [OpKind::Move, OpKind::Flag, OpKind::Unflag]);
+    Ok(())
+}

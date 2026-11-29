@@ -745,6 +745,31 @@ impl Store {
         Ok(dropped)
     }
 
+    /// Claims `op` just before it is sent (#655): counts the attempt now, in
+    /// its own transaction, so from here on Undo and an opposite action see
+    /// it as tried and leave it alone (`attempts = 0 AND step = 0` is the
+    /// untried test). Returns its messages as they are now, since an Undo
+    /// may have taken some out after [`Store::pending_ops`] read it, or
+    /// `None` when it is gone: undone meanwhile, so nothing is sent.
+    ///
+    /// A failure after the claim is deferred with the attempts read before
+    /// it plus one, which is the claimed value, so it isn't counted twice.
+    /// A crash between the claim and the send leaves it counted as one
+    /// attempt: it is replayed as usual, and Undo says too late for it.
+    pub fn claim_op(&self, op: OpId) -> Result<Option<Vec<OpMessage>>, StoreError> {
+        let tx = self.write_tx()?;
+        let claimed = tx.execute(
+            "UPDATE pending_ops SET attempts = attempts + 1 WHERE id = ?1",
+            params![op.0],
+        )?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        let messages = load_messages(&tx, op)?;
+        tx.commit()?;
+        Ok(Some(messages))
+    }
+
     /// The action failed for now: records the attempt and when to try next.
     /// `error` is a short code such as `network`, never server text.
     pub fn defer_op(

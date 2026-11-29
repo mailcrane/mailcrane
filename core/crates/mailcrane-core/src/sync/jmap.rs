@@ -255,6 +255,15 @@ impl<'a> JmapSyncer<'a> {
                 report.remaining = ops.len().saturating_sub(index);
                 break;
             }
+            // Claimed before it is sent, as on IMAP (#655): undone meanwhile,
+            // nothing to send; otherwise its messages as they are now.
+            let Some(messages) = self.store.claim_op(op.id)? else {
+                continue;
+            };
+            let op = &mailcrane_store::PendingOp {
+                messages,
+                ..op.clone()
+            };
             // Each local row with its JMAP email, so a refusal per email can be
             // undone per message.
             let mut rows: Vec<(String, MessageId)> = Vec::new();

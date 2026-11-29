@@ -220,6 +220,8 @@ struct Config {
     user: Option<(String, String)>,
     redirect_session: bool,
     state: Arc<Mutex<State>>,
+    /// The `HoldOnce` faults that have held a request.
+    held: std::sync::Mutex<Vec<String>>,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -336,6 +338,7 @@ impl FakeJmapBuilder {
             user: self.user,
             redirect_session: self.redirect_session,
             state: state.clone(),
+            held: std::sync::Mutex::new(Vec::new()),
         });
         let _quirks = self.quirks;
         let handle = tokio::spawn(async move {
@@ -990,6 +993,27 @@ fn method_responses(
     vec![one]
 }
 
+/// `Fault::HoldOnce`: the first API request whose body contains its text
+/// waits until the test releases it (#655).
+async fn hold_if_asked(config: &Config, body: &[u8]) {
+    let body = String::from_utf8_lossy(body);
+    for fault in &config.faults {
+        if let Fault::HoldOnce { text, hold } = fault {
+            let first = body.contains(text.as_str())
+                && match config.held.lock() {
+                    Ok(mut held) if !held.contains(text) => {
+                        held.push(text.clone());
+                        true
+                    }
+                    _ => false,
+                };
+            if first {
+                hold.hold().await;
+            }
+        }
+    }
+}
+
 async fn body_bytes(request: Request<hyper::body::Incoming>) -> Vec<u8> {
     request
         .collect()
@@ -1063,6 +1087,7 @@ async fn jmap_response(
         }
         "/api" if is_post => {
             let bytes = body_bytes(request).await;
+            hold_if_asked(&config, &bytes).await;
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(v) => {
                     let using: Vec<&str> = v

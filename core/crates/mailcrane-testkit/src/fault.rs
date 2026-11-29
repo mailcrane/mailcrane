@@ -1,4 +1,47 @@
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::Notify;
+
+/// A pause the test controls (#655): a server that meets the held command
+/// signals [`Hold::reached`], then waits until the test calls
+/// [`Hold::release`] before it carries the command out. For races such as
+/// an Undo landing while the action is being sent.
+#[derive(Debug, Clone, Default)]
+pub struct Hold {
+    reached: Arc<Notify>,
+    released: Arc<Notify>,
+}
+
+impl Hold {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Waits until the server has met the held command.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the server carry the held command out.
+    pub fn release(&self) {
+        self.released.notify_one();
+    }
+
+    pub(crate) async fn hold(&self) {
+        self.reached.notify_one();
+        self.released.notified().await;
+    }
+}
+
+/// The same hold, whichever clone.
+impl PartialEq for Hold {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.reached, &other.reached)
+    }
+}
+
+impl Eq for Hold {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
@@ -12,6 +55,14 @@ pub enum Fault {
     /// text, ignoring case, is answered with bytes that aren't IMAP instead
     /// of its reply, and not carried out. Only once per server.
     MalformedReplyOnce(String),
+    /// IMAP: the first command whose line contains `text`, ignoring case;
+    /// JMAP: the first API request whose body contains `text`. The server
+    /// waits on `hold` (see [`Hold`]), then carries it out as usual. Only
+    /// once per server.
+    HoldOnce {
+        text: String,
+        hold: Hold,
+    },
     /// IMAP: every command whose line contains `text`, ignoring case, is
     /// answered `NO` (a permanent refusal) and not carried out; with a
     /// `folder`, only while that folder is selected.

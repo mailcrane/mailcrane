@@ -1001,6 +1001,10 @@ enum Step {
     Local(usize, usize),
     Undo,
     Replay,
+    /// #655: Undo of the newest action lands while a replay runs, after this
+    /// many yields: before the action is claimed, while it is being sent,
+    /// or after.
+    UndoDuringReplay(u8),
     Sync,
     ResetModseq,
 }
@@ -1018,6 +1022,7 @@ fn step() -> impl proptest::strategy::Strategy<Value = Step> {
         3 => (any::<usize>(), 0..LOCAL_ACTIONS.len()).prop_map(|(i, a)| Step::Local(i, a)),
         1 => Just(Step::Undo),
         2 => Just(Step::Replay),
+        1 => (0u8..24).prop_map(Step::UndoDuringReplay),
         2 => Just(Step::Sync),
         1 => Just(Step::ResetModseq),
     ]
@@ -1063,6 +1068,21 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
                 crate::actions::replay(&store, &mut session, &events, account, ACTION_NOW)
                     .await
                     .expect("replay");
+            }
+            Step::UndoDuringReplay(yields) => {
+                let id = acted.pop();
+                let replaying =
+                    crate::actions::replay(&store, &mut session, &events, account, ACTION_NOW);
+                let undoing = async {
+                    for _ in 0..*yields {
+                        tokio::task::yield_now().await;
+                    }
+                    if let Some(id) = id {
+                        let _ = crate::actions::undo(&store, id, &events);
+                    }
+                };
+                let (replayed, ()) = tokio::join!(replaying, undoing);
+                replayed.expect("replay");
             }
             Step::Sync => {
                 sync_changes(&store, &mut session, &events, account, folder).await;

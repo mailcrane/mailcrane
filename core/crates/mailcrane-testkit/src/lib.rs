@@ -14,7 +14,7 @@ pub mod sieve;
 pub mod smtp;
 mod tls;
 
-pub use fault::{Fault, Quirk};
+pub use fault::{Fault, Hold, Quirk};
 pub use https::{FakeHttps, HttpsRequest};
 pub use imap::{FakeImap, FakeImapBuilder};
 pub use jmap::{FakeEmail, FakeJmap, FakeMailbox, FakePush, FakePushSubscription, JmapSentRequest};
