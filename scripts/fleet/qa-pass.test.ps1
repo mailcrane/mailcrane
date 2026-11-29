@@ -32,6 +32,9 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
     exit 0
 }
+# A comment body comes through --body-file: log its text, as the checks read the calls.
+$i = [array]::IndexOf($args, '--body-file')
+if ($i -ge 0) { $all = $all + ' ' + (Get-Content -Raw -LiteralPath $args[$i + 1]) }
 Add-Content -LiteralPath $log -Value $all
 exit 0
 '@

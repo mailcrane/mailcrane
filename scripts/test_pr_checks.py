@@ -163,3 +163,26 @@ class QaStatusGateTests(unittest.TestCase):
     def test_the_command_takes_the_status(self):
         self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa", "qa-light"]', "false"]), 1)
         self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa"]', "true"]), 0)
+
+
+class QaPassedTests(unittest.TestCase):
+    """#762 review: the status counts only from the fleet's account, and never without one."""
+
+    def status(self, state="success", login="fleet-account", context="mailbot-qa/passed"):
+        return {"context": context, "state": state, "creator": {"login": login}}
+
+    def test_a_success_by_the_fleet_account_counts(self):
+        self.assertTrue(pr_checks.qa_passed([self.status()], "fleet-account"))
+
+    def test_without_a_fleet_account_nothing_counts(self):
+        self.assertFalse(pr_checks.qa_passed([self.status()], ""))
+
+    def test_a_status_by_anyone_else_does_not_count(self):
+        self.assertFalse(pr_checks.qa_passed([self.status(login="github-actions[bot]")], "fleet-account"))
+
+    def test_the_newest_for_the_context_decides(self):
+        statuses = [self.status(state="failure"), self.status()]
+        self.assertFalse(pr_checks.qa_passed(statuses, "fleet-account"))
+
+    def test_other_contexts_are_ignored(self):
+        self.assertFalse(pr_checks.qa_passed([self.status(context="mailbot-review/cleared")], "fleet-account"))

@@ -101,6 +101,24 @@ def fragment_problem(files, labels):
     )
 
 
+QA_STATUS_CONTEXT = "mailbot-qa/passed"
+
+
+def qa_passed(statuses, fleet_account):
+    """Whether QA passed a commit (#762): its newest mailbot-qa/passed status is success and was set by
+    the fleet's account. `statuses` is `GET /commits/<sha>/statuses` (newest first). Fails closed: with
+    no fleet account to check the creator against, nothing counts, because a same-repository PR's own
+    workflow could post the status as github-actions[bot] (#762 review, rule 93).
+    """
+    if not fleet_account:
+        return False
+    for status in statuses:
+        if status.get("context") != QA_STATUS_CONTEXT:
+            continue
+        return status.get("state") == "success" and (status.get("creator") or {}).get("login") == fleet_account
+    return False
+
+
 def qa_gate_problem(labels, qa_passed=None):
     """Why the PR is still waiting for QA, or None.
 
@@ -176,6 +194,12 @@ def main(argv=None):
         return 0
     if command == "fragment" and len(rest) == 2:
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))
+    elif command == "qa-passed" and len(rest) == 2:
+        # qa-passed STATUSES_JSON FLEET_ACCOUNT: prints true or false.
+        with open(rest[0], encoding="utf-8") as f:
+            statuses = json.load(f)
+        print("true" if qa_passed(statuses, rest[1]) else "false")
+        return 0
     elif command == "qa-gate" and len(rest) in (1, 2):
         passed = None if len(rest) == 1 else rest[1] == "true"
         problem = qa_gate_problem(set(json.loads(rest[0])), passed)

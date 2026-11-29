@@ -66,6 +66,18 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
+# A PR comment through a file: Windows PowerShell splits a native argument that holds double quotes,
+# so a comment body never goes on the command line (#811).
+function Add-Comment([string] $Body) {
+    $file = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($file, $Body)
+        return (Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body-file', $file))
+    } finally {
+        Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-Head {
     $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid')
     if (-not $json) { Exit-Error "#$Pr couldn't be read" }
@@ -92,7 +104,7 @@ if ($Revoke) {
     }
     # The label stands for the current head: revoking an older commit leaves it alone.
     if ($target -eq $head) { [void](Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--remove-label', 'qa-verified', '--remove-label', 'qa-light')) }
-    [void](Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: QA pass taken back: $($Reason.Trim())"))
+    [void](Add-Comment "**${seat}:** #$Pr ${short}: QA pass taken back: $($Reason.Trim())")
     Write-Output "qa-pass: #$Pr $short QA pass taken back."
     exit 0
 }
@@ -120,7 +132,7 @@ if ($null -eq (Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', 
     Exit-Error "the status is set on $short, but the $label label couldn't be added"
 }
 $text = "QA $Level at $short" + $(if ("$Note".Trim()) { ": $($Note.Trim())" } else { '' })
-if ($null -eq (Invoke-Gh @('pr', 'comment', "$Pr", '--repo', $Repo, '--body', "**${seat}:** #$Pr ${short}: $text"))) {
+if ($null -eq (Add-Comment "**${seat}:** #$Pr ${short}: $text")) {
     Exit-Error "#$Pr $short has its QA pass (status and label), but the comment couldn't be posted"
 }
 Write-Output "qa-pass: #$Pr $short passed QA ($Level; status on $head, label, comment)."

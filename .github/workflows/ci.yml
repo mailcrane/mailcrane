@@ -380,10 +380,28 @@ jobs:
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           echo "labels: $labels"
           # QA's pass on this exact head: the newest mailbot-qa/passed status is
-          # success, set by the fleet's account when FLEET_ACCOUNT is set.
-          passed="$(gh api "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" \
-            --jq "[.[] | select(.context == \"mailbot-qa/passed\")][0] | (.state == \"success\" and (\"$FLEET\" == \"\" or .creator.login == \"$FLEET\"))" \
-            || echo false)"
+          # success and was set by the fleet's account. Without FLEET_ACCOUNT it
+          # fails closed: a same-repository PR's own workflow could post the
+          # status as github-actions[bot] (#762 review).
+          if [ -z "$FLEET" ]; then
+            echo "::warning::FLEET_ACCOUNT isn't set, so no QA status counts as a pass."
+          fi
+          gh api "repos/$REPO/commits/$HEAD_SHA/statuses?per_page=100" > "$RUNNER_TEMP/statuses.json" \
+            || echo '[]' > "$RUNNER_TEMP/statuses.json"
+          set +e
+          passed="$(python3 scripts/pr_checks.py qa-passed "$RUNNER_TEMP/statuses.json" "$FLEET")"
+          code=$?
+          set -e
+          if [ "$code" = 2 ]; then
+            # Until #762 is on main, main's pr_checks.py has no qa-passed: the same
+            # rule inline, also failing closed without FLEET_ACCOUNT.
+            passed=false
+            if [ -n "$FLEET" ]; then
+              passed="$(jq -r --arg fleet "$FLEET" \
+                '[.[] | select(.context == "mailbot-qa/passed")][0] | (.state == "success" and .creator.login == $fleet)' \
+                "$RUNNER_TEMP/statuses.json" || echo false)"
+            fi
+          fi
           [ "$passed" = true ] || passed=false
           echo "QA passed this head: $passed"
           set +e
