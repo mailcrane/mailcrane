@@ -1550,22 +1550,20 @@ a.store-button:hover {
   color: var(--muted);
 }
 
-.feature-shot-coming,
-.feature-links {
+.feature-shot-coming {
   margin: 10px 0 0;
   color: var(--muted);
   font-size: 0.88rem;
 }
 
-.feature-links a {
-  color: var(--blue);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
+/* Without JavaScript, a linked card is outlined; with it, the dialog shows which card is open (#994). */
 .feature-card:target {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
+}
+
+.has-feature-dialog .feature-card:target {
+  outline: none;
 }
 
 /* An opened card grows on its own; the others in its row keep their height. */
@@ -1634,6 +1632,13 @@ a.store-button:hover {
 
 .feature-thumb .shot-dark {
   display: none;
+}
+
+/* A landscape screenshot (the tablet) keeps its shape on the card. */
+.feature-thumb.is-wide {
+  width: 104px;
+  aspect-ratio: 16 / 10;
+  border-radius: 10px;
 }
 
 @media (prefers-color-scheme: dark) {

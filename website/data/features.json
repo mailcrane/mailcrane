@@ -13,8 +13,8 @@
           "title": "Trackers blocked",
           "text": "Tracking pixels and images from 37 known email-tracking services are removed, even when you load images. Each message says how many were blocked and who sent them.",
           "highlight": true,
-          "shots": [
-            "privacy-security"
+          "screens": [
+            "message-light.png"
           ]
         },
         {

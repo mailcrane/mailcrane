@@ -47,7 +47,7 @@
       <li class="feature-card{% if item.soon or item.tag %} is-soon{% endif %}{% if first %} has-shot{% endif %}" id="{{ slug }}">
         {%- if first %}
         {%- set thumb = first.light | default(value=first.dark) %}
-        <span class="feature-thumb{% if first.light and first.dark %} shot-has-dark{% endif %}" aria-hidden="true">
+        <span class="feature-thumb{% if first.light and first.dark %} shot-has-dark{% endif %}{% if first.width > first.height %} is-wide{% endif %}" aria-hidden="true">
           <img class="shot-light" src="{{ get_url(path='screens/' ~ thumb) }}" alt="" width="{{ first.width }}" height="{{ first.height }}" loading="lazy" decoding="async">
           {%- if first.light and first.dark %}<img class="shot-dark" src="{{ get_url(path='screens/' ~ first.dark) }}" alt="" width="{{ first.width }}" height="{{ first.height }}" loading="lazy" decoding="async">{% endif %}
         </span>

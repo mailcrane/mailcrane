@@ -51,6 +51,8 @@ systemColorScheme.addEventListener("change", (event) => {
 const featureDialog = document.getElementById("feature-dialog");
 const canDialog = featureDialog && typeof featureDialog.showModal === "function";
 let featureOpener = null;
+// Whether the open dialog put the card's hash in the address (then closing takes it out again).
+let featureSetHash = false;
 
 function openFeature(card) {
   const details = card.querySelector("details.feature-more");
@@ -71,16 +73,21 @@ function openFeature(card) {
   const bodySlot = featureDialog.querySelector(".feature-dialog-body");
   bodySlot.replaceChildren(...(body ? [body.cloneNode(true)] : []));
   bodySlot.querySelectorAll("img").forEach((img) => img.removeAttribute("loading"));
+  // A second card opened over the first (a hashchange while open): the first isn't expanded any more.
+  if (featureOpener) featureOpener.setAttribute("aria-expanded", "false");
   featureOpener = card.querySelector("summary");
   if (featureOpener) featureOpener.setAttribute("aria-expanded", "true");
   if (!featureDialog.open) featureDialog.showModal();
   featureDialog.querySelector(".feature-dialog-close").focus();
   if (card.id && window.location.hash !== `#${card.id}`) {
     history.replaceState(null, "", `#${card.id}`);
+    featureSetHash = true;
   }
 }
 
 if (canDialog) {
+  // With the dialog, a linked card isn't also outlined (site.css): the dialog shows which it is.
+  document.documentElement.classList.add("has-feature-dialog");
   document.querySelectorAll(".feature-card").forEach((card) => {
     const summary = card.querySelector("summary.feature-card-box");
     if (!summary) return;
@@ -93,9 +100,15 @@ if (canDialog) {
   });
 
   featureDialog.querySelector(".feature-dialog-close").addEventListener("click", () => featureDialog.close());
-  // A click on the backdrop (the dialog itself, outside its inner box) closes it.
+  // A click on the backdrop (the dialog itself, outside its inner box) closes it, only when the press
+  // started there too: a drag that starts inside (selecting text) and ends outside doesn't.
+  let pressedOnBackdrop = false;
+  featureDialog.addEventListener("pointerdown", (event) => {
+    pressedOnBackdrop = event.target === featureDialog;
+  });
   featureDialog.addEventListener("click", (event) => {
-    if (event.target === featureDialog) featureDialog.close();
+    if (event.target === featureDialog && pressedOnBackdrop) featureDialog.close();
+    pressedOnBackdrop = false;
   });
   // Esc closes a modal dialog natively; either way, focus goes back to the card.
   featureDialog.addEventListener("close", () => {
@@ -104,12 +117,19 @@ if (canDialog) {
       featureOpener.focus();
     }
     featureDialog.querySelector(".feature-dialog-body").replaceChildren();
-    if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
+    // Only a hash the dialog put there: one from a real navigation keeps its history entry.
+    if (featureSetHash && window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
+    featureSetHash = false;
   });
 }
 
 function openLinkedFeature() {
-  const id = decodeURIComponent(window.location.hash.slice(1));
+  let id = "";
+  try {
+    id = decodeURIComponent(window.location.hash.slice(1));
+  } catch (error) {
+    return; // A malformed escape in the hash (#100%) names no card.
+  }
   if (!id) return;
   const card = document.getElementById(id);
   if (card && card.classList.contains("feature-card")) openFeature(card);
