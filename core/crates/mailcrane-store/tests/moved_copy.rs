@@ -182,3 +182,18 @@ fn a_copy_of_another_size_isnt_followed() -> R {
     assert_eq!(store.moved_copy(gone)?, None);
     Ok(())
 }
+
+#[test]
+fn a_row_with_no_size_still_follows() -> R {
+    // #980 self-review: a server that sent no RFC822.SIZE leaves 0, which isn't compared.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let mut original = header(inbox, 1, Some(ID), BOB, 100);
+    original.size = 0;
+    let gone = store.upsert_message_header(&original)?;
+    let copy = store.upsert_message_header(&header(archive, 2, Some(ID), BOB, 100))?;
+    assert_eq!(store.moved_copy(gone)?, Some(copy));
+    Ok(())
+}
