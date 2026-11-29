@@ -187,7 +187,12 @@ jobs:
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
-                .github/workflows/* | .github/actions/*) workflows=true; other=true ;;
+                # Only ci.yml and its actions mean every job (#1031): another workflow file is
+                # fleet work, linted here and checked by zizmor in security.yml.
+                .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
+                .github/workflows/*) fleet_files=true ;;
+                # CI's own helper scripts (pr_checks.py and the like); their tests run in lint.
+                scripts/*.py) fleet_files=true ;;
                 */*) other=true ;;
                 *.md) ;;
                 *) other=true ;;
