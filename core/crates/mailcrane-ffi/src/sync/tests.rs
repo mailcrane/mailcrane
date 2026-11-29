@@ -1297,6 +1297,21 @@ mod following {
         path: std::path::PathBuf,
         work: FolderId,
         archive: FolderId,
+        other: FolderId,
+        // Last, so it drops after the engine has closed the database (#1030 review: Windows can't remove an
+        // open file).
+        _db: TempDb,
+    }
+
+    /// Removes the test database and its journal files when dropped.
+    struct TempDb(std::path::PathBuf);
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
     }
 
     impl Setup {
@@ -1313,7 +1328,8 @@ mod following {
                     .user("alice@example.org", "pw")
                     .folder("INBOX", vec![])
                     .folder("Work", vec![RAW.as_bytes().to_vec()])
-                    .folder("Archive", vec![]);
+                    .folder("Archive", vec![])
+                    .folder("Other", vec![]);
                 for f in faults {
                     b = b.fault(f);
                 }
@@ -1355,6 +1371,7 @@ mod following {
             let archive = store
                 .upsert_folder(&folder("Archive", Some(FolderRole::Archive)))
                 .expect("archive");
+            let other = store.upsert_folder(&folder("Other", None)).expect("other");
             drop(store);
             let platform = Arc::new(Platform::default());
             platform
@@ -1372,9 +1389,11 @@ mod following {
                 runtime,
                 imap,
                 engine,
-                path,
+                path: path.clone(),
                 work,
                 archive,
+                other,
+                _db: TempDb(path),
             }
         }
 
@@ -1410,15 +1429,6 @@ mod following {
 
         fn commands(&self) -> Vec<String> {
             self.runtime.block_on(self.imap.received_commands())
-        }
-    }
-
-    impl Drop for Setup {
-        fn drop(&mut self) {
-            // The temp database and its journal files (#986 self-review).
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
-            }
         }
     }
 
@@ -1467,6 +1477,33 @@ mod following {
             !sent.iter().any(|c| c == "UID SEARCH" || c == "STATUS"),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn following_from_a_copy_skips_the_stale_original() {
+        // #1030 review: the app holds the copy's id (its download failed). The copy then moves on; following from
+        // it, the stale original (still stored, ranked first) is gone too, and the follow tries the next copy.
+        let s = Setup::new("from-copy", vec![]);
+        let original = s.only(s.work);
+        s.move_to_archive();
+        let copy = s.only(s.archive);
+        let mailbox = s.imap.mailbox();
+        s.runtime
+            .block_on(mailbox.move_messages("Archive", |_| true, "Other"));
+        assert_eq!(s.engine.sync_folder(s.other.0), Ok(1));
+        let moved_on = s.only(s.other);
+        assert!(
+            s.stored(original) && s.stored(copy),
+            "Work and Archive haven't synced"
+        );
+        assert_eq!(
+            s.engine.fetch_body_following(copy.0),
+            Ok(FollowedBody {
+                message_id: moved_on.0,
+                failure: None
+            })
+        );
+        assert!(s.has_body(moved_on));
     }
 
     #[test]

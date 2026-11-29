@@ -111,6 +111,15 @@ impl Store {
     /// real. `None` when the row has no `Message-ID`, is no longer stored, or
     /// nothing matches.
     pub fn moved_copy(&self, gone: MessageId) -> Result<Option<MessageId>, StoreError> {
+        Ok(self.moved_copies(gone)?.into_iter().next())
+    }
+
+    /// Every copy [`Store::moved_copy`] would consider, best first: the
+    /// exact-size ones, or else the single one of unknown size. The caller
+    /// tries them in turn, since a stored copy can be stale too (#1030 review:
+    /// the gone original itself, still stored, can be a candidate when
+    /// following from its copy).
+    pub fn moved_copies(&self, gone: MessageId) -> Result<Vec<MessageId>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.size = g.size AND g.size != 0 FROM messages g \
              JOIN folders gf ON gf.id = g.folder_id \
@@ -121,7 +130,8 @@ impl Store {
                AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
                AND coalesce(f.role, '') NOT IN ('trash', 'spam') \
                AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
-             ORDER BY CASE WHEN m.size = g.size AND g.size != 0 THEN 0 ELSE 1 END,                       CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
+             ORDER BY CASE WHEN m.size = g.size AND g.size != 0 THEN 0 ELSE 1 END, \
+                      CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
                       CASE f.role WHEN 'inbox' THEN 0 WHEN 'archive' THEN 1 ELSE 2 END, \
                       m.id \
              LIMIT 64",
@@ -129,12 +139,17 @@ impl Store {
         let candidates: Vec<(i64, bool)> = stmt
             .query_map(params![gone.0], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        if let Some((id, _)) = candidates.iter().find(|(_, exact)| *exact) {
-            return Ok(Some(MessageId(*id)));
+        let exact: Vec<MessageId> = candidates
+            .iter()
+            .filter(|(_, exact)| *exact)
+            .map(|(id, _)| MessageId(*id))
+            .collect();
+        if !exact.is_empty() {
+            return Ok(exact);
         }
         Ok(match candidates.as_slice() {
-            [(id, _)] => Some(MessageId(*id)),
-            _ => None,
+            [(id, _)] => vec![MessageId(*id)],
+            _ => Vec::new(),
         })
     }
 

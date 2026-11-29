@@ -132,6 +132,9 @@ pub enum CoreEvent {
     },
 }
 
+/// How many stored copies [`SyncEngine::fetch_body_following`] tries.
+const MAX_FOLLOW_TRIES: usize = 5;
+
 /// What [`SyncEngine::fetch_body_following`] opened (#986).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FollowedBody {
@@ -352,8 +355,9 @@ impl SyncEngine {
     /// self-review: one missing fetch, such as a JMAP replica's 404, isn't
     /// proof enough to delete it).
     ///
-    /// With no copy, or a copy that's gone too, `MessageGone` comes back at
-    /// once. When the copy's download fails another way (offline, sign-in),
+    /// Stored copies are tried best first ([`Store::moved_copies`]), up to
+    /// five; one that's gone too gives way to the next (#1030 review). With
+    /// none left, `MessageGone` comes back. When the copy's download fails another way (offline, sign-in),
     /// the copy's id comes back with that failure, so Retry loads the copy
     /// (#986).
     pub fn fetch_body_following(&self, message_id: i64) -> Result<FollowedBody, SyncFailure> {
@@ -371,26 +375,30 @@ impl SyncEngine {
             Err(other) => return Err(other),
         };
         let store = self.open_store()?;
-        let copy = store
-            .moved_copy(MessageId(message_id))
+        let copies = store
+            .moved_copies(MessageId(message_id))
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
         drop(store);
-        let Some(copy) = copy else {
-            return Err(gone);
-        };
-        match self.fetch_body(copy.0) {
-            Ok(()) => Ok(shown(copy.0)),
-            // The copy is stale too.
-            Err(SyncFailure::Failed {
-                kind: SyncErrorKind::MessageGone,
-            }) => Err(gone),
-            // Offline, sign-in and the rest: the copy, with the real error,
-            // so Retry loads the copy (#980 self-review, #986).
-            Err(SyncFailure::Failed { kind }) => Ok(FollowedBody {
-                message_id: copy.0,
-                failure: Some(kind),
-            }),
+        // The best copy first; one gone too (a stale row, such as the original
+        // when following from its copy, #1030 review) gives way to the next.
+        // At most a few round trips.
+        for copy in copies.into_iter().take(MAX_FOLLOW_TRIES) {
+            match self.fetch_body(copy.0) {
+                Ok(()) => return Ok(shown(copy.0)),
+                Err(SyncFailure::Failed {
+                    kind: SyncErrorKind::MessageGone,
+                }) => continue,
+                // Offline, sign-in and the rest: this copy, with the real
+                // error, so Retry loads it (#980 self-review, #986).
+                Err(SyncFailure::Failed { kind }) => {
+                    return Ok(FollowedBody {
+                        message_id: copy.0,
+                        failure: Some(kind),
+                    })
+                }
+            }
         }
+        Err(gone)
     }
 
     /// Downloads the message body once and keeps it for offline reading.
