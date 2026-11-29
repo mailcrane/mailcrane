@@ -18,3 +18,13 @@ panic = "deny"
 unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# Release builds of the core (the Android library, through cargo-ndk --release):
+# whole-program LTO in one codegen unit, symbols stripped (#769). Measured for
+# arm64: 12.47 MB stripped by default, 10.89 MB with this, at the same opt-level
+# (3; "s" would give 9.07 MB, a speed trade not taken without benchmarks). One
+# codegen unit also keeps release builds deterministic for F-Droid.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
