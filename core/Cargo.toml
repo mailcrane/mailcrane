@@ -18,3 +18,14 @@ panic = "deny"
 unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# Release builds of the core (the Android library, through cargo-ndk --release):
+# whole-program LTO in one codegen unit (#769). Measured for arm64 after stripping,
+# as the APK packaging step strips it: 12.47 MB by default, 10.89 MB with this, at
+# the same opt-level (3; "s" would give 9.07 MB, a speed trade left to #791's
+# benchmarks). No `strip` here: uniffi-bindgen reads its metadata from the
+# library's symbols, and the packaging step strips them afterwards anyway. One
+# codegen unit also keeps release builds deterministic for F-Droid.
+[profile.release]
+lto = "fat"
+codegen-units = 1
