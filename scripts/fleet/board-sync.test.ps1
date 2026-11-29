@@ -227,6 +227,22 @@ try {
     Write-Data $true
     Write-Items 'FLEET' $fleetStart
 
+    # #1038 review: an event run (BOARD_SYNC_ITEM) handles only its item and the issues its PR closes.
+    $env:BOARD_SYNC_ITEM = '1'
+    $out = Invoke-Sync
+    Remove-Item Env:BOARD_SYNC_ITEM
+    $nums = @($w | ForEach-Object { if ($_ -match 'c=(?:PR|I)(\d+)') { $Matches[1] } elseif ($_ -match 'ITEM(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+    Check ((($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $out -match 'an event run for #1: only #1, #101') "an event run writes only its PR and the issue it closes (got $($nums -join ','))"
+
+    # A field the new board has no option for: the old board's item isn't deleted, so nothing is lost.
+    $noDocs = (Board 'FLEET' 2 'Mailcrane fleet')
+    $noDocs.fields.nodes[1].options = @($noDocs.fields.nodes[1].options | Where-Object { $_.name -ne 'docs' })
+    @{ data = @{ repository = $repo; organization = @{ appBoard = (Board 'APP' 1 'Mailcrane'); fleetBoards = @{ nodes = @($noDocs) } } } } |
+        ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $dir 'data.json')
+    $out = Invoke-Sync
+    Check (($w -contains 'add p=FLEET c=I105') -and -not ($w -contains 'delete p=APP i=APP-ITEM105') -and $out -match '#105 stays on the app board too') "a move whose Seat can't be set keeps the old item (writes for 105: $(@($w | Where-Object { $_ -match '105' }) -join ' | '))"
+    Write-Data $true
+
     # Without Projects write (#753), the first refused write warns once and the run passes.
     $env:FAKE_FAIL_WRITES = '1'
     $out = Invoke-Sync

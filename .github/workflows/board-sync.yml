@@ -87,4 +87,6 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          # An event run handles only its issue or PR (rule 128); a scheduled or hand run, the whole boards.
+          BOARD_SYNC_ITEM: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
         run: scripts/fleet/board-sync.ps1

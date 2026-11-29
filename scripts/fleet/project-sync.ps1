@@ -86,7 +86,9 @@ if ($target -eq 'auto') {
     $checklist = & $gh api "repos/$Repo/issues/$AlphaChecklistIssue" --jq .body 2>$null
     $alpha = Get-AlphaNumbers "$($checklist -join "`n")"
     $closes = @([regex]::Matches("$($issue.body)", '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
-    $alphaPath = $alpha.ContainsKey($Item) -or ($null -ne $files -and @($closes | Where-Object { $alpha.ContainsKey($_) }).Count -gt 0)
+    # A PR closing an alpha item: by whether it's a PR, not by its file list (a PR with 100 or more files has
+    # none here), as board-sync decides.
+    $alphaPath = $alpha.ContainsKey($Item) -or ($issue -and $issue.pull_request -and @($closes | Where-Object { $alpha.ContainsKey($_) }).Count -gt 0)
     $target = Get-ItemBoard $labels $files "$($issue.body)" $alphaPath
 }
 if ($target -eq 'fleet') {

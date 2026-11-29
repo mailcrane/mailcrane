@@ -41,11 +41,15 @@ $GhWriteTimes = [System.Collections.Generic.List[datetime]]::new()
 $GhClock = { [datetime]::UtcNow }
 $GhSleep = { param([int] $Milliseconds) if ($Milliseconds -gt 0) { Start-Sleep -Milliseconds $Milliseconds } }
 
-# Whether gh's error says GitHub rate-limited the call: a 429, or a 403 about a rate limit (a plain 403 is
-# a permission refusal and isn't).
+# Whether gh's error says GitHub rate-limited the call: a 429; a 403 about a rate limit (a plain 403 is a
+# permission refusal and isn't); or a GraphQL refusal, which comes with no HTTP status at all ("was
+# submitted too quickly", the content-creation limit project item writes hit; "API rate limit exceeded";
+# RATE_LIMITED).
 function Test-GhRateLimited([int] $Http, [string] $ErrText) {
     if ($Http -eq 429) { return $true }
-    return $Http -eq 403 -and $ErrText -match '(?i)rate limit'
+    if ($Http -eq 403) { return $ErrText -match '(?i)rate limit' }
+    if ($Http -eq 0) { return $ErrText -match '(?i)rate limit|submitted too quickly|RATE_LIMITED' }
+    return $false
 }
 
 # How long to wait before the one retry: the Retry-After gh printed, else the default.
@@ -80,8 +84,9 @@ function Invoke-GhCall([string] $Gh, [string[]] $Arguments, [switch] $Write) {
     $ErrorActionPreference = 'Continue'
     $wait = if ($env:FLEET_GH_RETRY_SECONDS) { [int]$env:FLEET_GH_RETRY_SECONDS } else { 10 }
     $what = (@($Arguments) | Select-Object -First 2) -join ' '
-    if ($Write) { Wait-GhWrite }
     for ($try = 1; $try -le 2; $try++) {
+        # Every write attempt, a retry included, is paced and counted (rule 128).
+        if ($Write) { Wait-GhWrite }
         $errFile = [IO.Path]::GetTempFileName()
         try {
             $out = & $Gh @Arguments 2>$errFile

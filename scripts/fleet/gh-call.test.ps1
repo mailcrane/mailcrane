@@ -27,6 +27,7 @@ Set-Content -LiteralPath $count -Value ($n + 1)
 $plan = @($env:FAKE_PLAN -split ',')
 $answer = if ($n -lt $plan.Count) { $plan[$n] } else { 'ok' }
 if ($answer -eq 'ok') { 'the data'; exit 0 }
+if ($answer -eq 'gql') { [Console]::Error.WriteLine('GraphQL: was submitted too quickly (addProjectV2ItemById)'); exit 1 }
 if ($answer -eq 'rl403') { [Console]::Error.WriteLine('HTTP 403: You have exceeded a secondary rate limit. Retry-After: 0 (https://api.github.com/graphql)'); exit 1 }
 [Console]::Error.WriteLine("HTTP ${answer}: Something (https://api.github.com/graphql)")
 exit 1
@@ -74,6 +75,10 @@ try {
     Check ($r.Exit -eq 3 -and $r.Out -match 'gh-call: rate-limited') "a 429 twice stops the script with exit 3 (exit $($r.Exit))"
     $r = Invoke-Plan '403'
     Check ($r.Calls -eq 1 -and $r.Out -match 'RESULT:null' -and $r.Out -notmatch 'rate-limited') "a plain 403 (no permission) isn't retried (calls $($r.Calls))"
+    $r = Invoke-Plan 'gql,ok'
+    Check ($r.Calls -eq 2 -and $r.Out -match 'RESULT:the data' -and $r.Out -match 'rate-limited \(exit 1\)') "a GraphQL 'submitted too quickly' (no HTTP status) is a rate limit: wait, then one retry (calls $($r.Calls)): $($r.Out)"
+    $r = Invoke-Plan 'gql,gql'
+    Check ($r.Exit -eq 3) "a GraphQL rate limit twice stops the script with exit 3 (exit $($r.Exit))"
 
     # Write pacing, with a fake clock: sleeps move it on.
     $script:fakeNow = [datetime]'2026-11-29T17:00:00Z'
@@ -89,6 +94,15 @@ try {
     Wait-GhWrite
     Check ($script:slept -eq 60000) "the 61st write in a minute waits until the first is a minute old (slept $($script:slept) ms)"
     $GhWriteGapMs = 1000
+
+    # A write retried after a 5xx is paced and counted again (each attempt is a write).
+    $GhWriteTimes.Clear(); $script:slept = 0
+    $flaky = Join-Path $dir 'flaky.ps1'
+    Set-Content -LiteralPath $flaky -Encoding utf8 -Value "if (-not (Test-Path '$dir\flaky.txt')) { Set-Content '$dir\flaky.txt' x; Write-Error 'HTTP 502: Bad Gateway'; exit 1 }; 'done'; exit 0"
+    # exit 0 at the end: an in-process script that ends without exit leaves the last exit code (1) behind.
+    $env:FLEET_GH_RETRY_SECONDS = '0'
+    $flakyOut = Invoke-GhCall $flaky @('project', 'item-edit') -Write
+    Check ($flakyOut -eq 'done' -and $GhWriteTimes.Count -eq 2 -and $script:slept -eq 1000) "a retried write counts twice and waits its 1 s (writes $($GhWriteTimes.Count), slept $($script:slept) ms, got [$flakyOut])"
 
     # The run cap: the 301st write stops the script with exit 3 (in a child: it exits).
     $capChild = Join-Path $dir 'cap.ps1'
