@@ -7,7 +7,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -109,7 +109,11 @@ class TapThroughFlingTest {
         }
     }
 
-    /** Advances frame by frame until the rows move under a pixel a frame: the list looks stopped. */
+    /**
+     * Advances frame by frame until the rows move under half a pixel a frame: the list looks stopped. Half a
+     * pixel, not one: at the tests' density (1.0) FLING_STOP_SPEED is about 0.67 px a frame, and a tap above it
+     * may still only stop the fling, as it should.
+     */
     private fun untilItLooksStopped() {
         var before = rows()
         repeat(600) {
@@ -119,7 +123,7 @@ class TapThroughFlingTest {
                 after.keys
                     .intersect(before.keys)
                     .maxOfOrNull { abs(after.getValue(it) - before.getValue(it)) } ?: 0f
-            if (moved < 1f) return
+            if (moved < 0.5f) return
             before = after
         }
         error("still moving after 600 frames")
@@ -160,7 +164,8 @@ class TapThroughFlingTest {
     @Test
     fun inTheDrawerATapWithNoScrollOpensOnce() {
         showDrawer()
-        compose.onNodeWithText("Folder 3").performClick()
+        // A folder row says its name for TalkBack; its visible text is silent.
+        compose.onNodeWithContentDescription("Folder 3").performClick()
         assertEquals(listOf(3L), opened)
     }
 
