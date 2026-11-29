@@ -816,4 +816,29 @@ class MessageViewModelTest {
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
             assertTrue("still open", vm.state.value is MessageState.Ready)
         }
+
+    @Test
+    fun aLinkTappedBeforeTheSettingsAreReadFollowsTheStoredOnes() =
+        runTest {
+            // #696: cleaning and confirmation are both off, and the tap comes before DataStore's first value.
+            // Before, the defaults (both on) applied: the link was cleaned and held for confirmation.
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = false, confirmLinks = false))
+            val vm = messageViewModel(settings = settings, cleaner = MarkingCleaner)
+            val link = "https://example.com/?utm_source=x"
+            vm.onLinkTapped(link)
+            settings.open()
+            assertNull(vm.linkPreview.value)
+            assertEquals(MessageEffect.OpenLink(link), vm.effects.first())
+        }
+
+    @Test
+    fun aLinkTappedBeforeTheSettingsAreReadIsCleanedAndHeldWhenThoseAreStored() =
+        runTest {
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = true, confirmLinks = true))
+            val vm = messageViewModel(settings = settings, cleaner = MarkingCleaner)
+            vm.onLinkTapped("https://example.com/?utm_source=x")
+            assertNull("nothing decided before the settings are read", vm.linkPreview.value)
+            settings.open()
+            assertEquals("cleaned:https://example.com/?utm_source=x", vm.linkPreview.value?.url)
+        }
 }
