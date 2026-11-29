@@ -1,6 +1,7 @@
 package app.mailcrane.settings
 
 import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -34,16 +35,20 @@ import app.mailcrane.R
 import app.mailcrane.core.MailcraneCore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/** What the search screen shows: the query and its results. */
+/** What the search screen shows: the query, its results, and whether the accounts have been read. */
 data class SettingsSearchState(
     val query: String = "",
     val results: List<SettingsSearchResult> = emptyList(),
+    /** False until the accounts are read: "No settings match" waits for them (#816 review). */
+    val loaded: Boolean = false,
 )
 
 /** Settings search (#772 part 1): finds any setting in [settingsRegistry] and says where it lives. */
@@ -52,22 +57,43 @@ class SettingsSearchViewModel
     @Inject
     constructor(
         private val core: MailcraneCore,
+        private val settings: AppSettings,
         @ApplicationContext private val context: Context,
     ) : ViewModel() {
         private val _state = MutableStateFlow(SettingsSearchState())
         val state: StateFlow<SettingsSearchState> = _state.asStateFlow()
 
         private var accounts: List<SearchAccount> = emptyList()
+        private var shown = SettingsShown(sdk = Build.VERSION.SDK_INT)
+        private var loaded = false
 
         init {
             viewModelScope.launch {
-                accounts = core.listAccounts().map { SearchAccount(it.id, it.displayName.ifBlank { it.email }) }
+                val listed =
+                    try {
+                        core.listAccounts()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Never crash over the account names (#816 review): search the app settings alone.
+                        emptyList()
+                    }
+                accounts = searchAccountNames(listed.map { Triple(it.id, it.displayName, it.email) })
+                shown =
+                    SettingsShown(
+                        sdk = Build.VERSION.SDK_INT,
+                        appLockOn = settings.appLockEnabled.first(),
+                        notificationsOn = settings.notificationsEnabled.first(),
+                        accountCount = listed.size,
+                    )
+                loaded = true
                 onQuery(_state.value.query)
             }
         }
 
         fun onQuery(query: String) {
-            _state.value = SettingsSearchState(query, searchSettings(query, accounts, context::getString))
+            _state.value =
+                SettingsSearchState(query, searchSettings(query, accounts, context::getString, shown), loaded)
         }
     }
 
@@ -117,7 +143,7 @@ internal fun SettingsSearchContent(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (state.query.isNotBlank() && state.results.isEmpty()) {
+            if (state.loaded && state.query.isNotBlank() && state.results.isEmpty()) {
                 Text(
                     stringResource(R.string.search_settings_none),
                     style = MaterialTheme.typography.bodyLarge,

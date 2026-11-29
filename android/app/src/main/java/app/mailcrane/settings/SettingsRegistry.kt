@@ -30,9 +30,21 @@ enum class SettingsScreenId(
 /** Whether a setting applies to the whole app or to each account separately. */
 enum class SettingScope { App, Account }
 
+/** What decides whether Settings shows a setting right now (#816 review). */
+data class SettingsShown(
+    /** `Build.VERSION.SDK_INT`. */
+    val sdk: Int = Int.MAX_VALUE,
+    val appLockOn: Boolean = true,
+    val notificationsOn: Boolean = true,
+    val accountCount: Int = 1,
+)
+
 /** One setting, as search finds it (#772 part 1). */
 data class SettingEntry(
-    /** Its storage key (the DataStore key for an app setting), stable across releases. */
+    /**
+     * A stable id that parts 2 and 3 navigate by. It is the storage key where the setting has one (the DataStore
+     * key, or `file.key` for SharedPreferences); `about`, `rules` and `sign_in` aren't stored. Don't rename one.
+     */
     val key: String,
     @StringRes val title: Int,
     @StringRes val summary: Int? = null,
@@ -40,6 +52,8 @@ data class SettingEntry(
     val synonyms: List<Int> = emptyList(),
     val screen: SettingsScreenId,
     val scope: SettingScope = SettingScope.App,
+    /** Whether Settings shows it now: search leaves out what the screen hides. */
+    val available: (SettingsShown) -> Boolean = { true },
 )
 
 /**
@@ -73,6 +87,7 @@ val settingsRegistry: List<SettingEntry> =
             R.string.settings_start_view,
             synonyms = listOf(R.string.search_syn_open_app),
             screen = SettingsScreenId.InboxAndReading,
+            available = { it.accountCount > 0 },
         ),
         // Writing.
         SettingEntry(
@@ -108,6 +123,14 @@ val settingsRegistry: List<SettingEntry> =
             R.string.settings_always_on_summary,
             listOf(R.string.search_syn_battery, R.string.search_syn_push),
             SettingsScreenId.Notifications,
+            available = { it.notificationsOn },
+        ),
+        SettingEntry(
+            "unifiedpush.enabled",
+            R.string.push_title,
+            R.string.push_summary,
+            listOf(R.string.search_syn_push),
+            SettingsScreenId.Notifications,
         ),
         // Appearance.
         SettingEntry(
@@ -122,6 +145,8 @@ val settingsRegistry: List<SettingEntry> =
             R.string.settings_dynamic_color_summary,
             listOf(R.string.search_syn_colours),
             SettingsScreenId.Appearance,
+            // Shown from Android 12 (Material You).
+            available = { it.sdk >= 31 },
         ),
         SettingEntry(
             "dark_message_bodies",
@@ -175,12 +200,14 @@ val settingsRegistry: List<SettingEntry> =
             R.string.app_lock_after,
             synonyms = listOf(R.string.search_syn_pin),
             screen = SettingsScreenId.PrivacyAndSecurity,
+            available = { it.appLockOn },
         ),
         SettingEntry(
             "app_lock_allow_screenshots",
             R.string.app_lock_screenshots,
             R.string.app_lock_screenshots_summary,
             screen = SettingsScreenId.PrivacyAndSecurity,
+            available = { it.appLockOn },
         ),
         // Advanced.
         SettingEntry(
@@ -271,38 +298,69 @@ data class SearchAccount(
     val name: String,
 )
 
-/** Lower case, without accents, so "Thème" and "theme" match. */
+/**
+ * Lower case, without accents, punctuation turned into spaces and runs of spaces collapsed, so "Thème" matches
+ * "theme" and "sign-off" matches "sign off" (#816 review).
+ */
 internal fun searchKey(text: String): String =
     Normalizer
         .normalize(text, Normalizer.Form.NFD)
         .replace(Regex("\\p{Mn}+"), "")
         .lowercase()
+        .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
         .trim()
 
 /**
- * The settings matching [query] (title, summary or a synonym; case and accents ignored), each with its
- * breadcrumb. An account setting is listed once per account in [accounts], named after it. A blank query
- * matches nothing.
+ * Whether every word of [query] appears in [haystack] (all of an entry's texts), each word either as is or
+ * across a hyphen or space ("wifi" finds "Wi-Fi") (#816 review).
+ */
+private fun matches(
+    query: String,
+    haystack: String,
+): Boolean {
+    val words = searchKey(query).split(' ').filter { it.isNotEmpty() }
+    if (words.isEmpty()) return false
+    val spaced = searchKey(haystack)
+    val compact = spaced.replace(" ", "")
+    return words.all { spaced.contains(it) || compact.contains(it) }
+}
+
+/**
+ * The settings matching [query] (every word in its title, summary or synonyms; case, accents and punctuation
+ * ignored) that Settings shows now ([shown]), each with where it lives: the screen, or for an account setting
+ * the account, listed once per account. A blank query matches nothing.
  */
 fun searchSettings(
     query: String,
     accounts: List<SearchAccount>,
     text: (Int) -> String,
+    shown: SettingsShown = SettingsShown(),
     entries: List<SettingEntry> = settingsRegistry,
 ): List<SettingsSearchResult> {
-    val q = searchKey(query)
-    if (q.isEmpty()) return emptyList()
-    val separator = text(R.string.search_breadcrumb_separator)
+    if (searchKey(query).isEmpty()) return emptyList()
     return entries
+        .filter { it.available(shown) }
         .filter { entry ->
-            (listOfNotNull(entry.title, entry.summary) + entry.synonyms).any { searchKey(text(it)).contains(q) }
+            val haystack = (listOfNotNull(entry.title, entry.summary) + entry.synonyms).joinToString(" ") { text(it) }
+            matches(query, haystack)
         }.flatMap { entry ->
             val title = text(entry.title)
             when (entry.scope) {
-                SettingScope.App ->
-                    listOf(SettingsSearchResult(entry, title, "${text(entry.screen.title)}$separator$title"))
-                SettingScope.Account ->
-                    accounts.map { SettingsSearchResult(entry, title, "${it.name}$separator$title", it.id) }
+                // The place only, not the setting again (#816 review).
+                SettingScope.App -> listOf(SettingsSearchResult(entry, title, text(entry.screen.title)))
+                SettingScope.Account -> accounts.map { SettingsSearchResult(entry, title, it.name, it.id) }
             }
         }
+}
+
+/**
+ * Names for [accounts] in breadcrumbs: the display name, or the address when it has none or another account
+ * has the same name (#816 review).
+ */
+fun searchAccountNames(accounts: List<Triple<Long, String, String>>): List<SearchAccount> {
+    val counts = accounts.groupingBy { it.second.trim() }.eachCount()
+    return accounts.map { (id, name, email) ->
+        val n = name.trim()
+        SearchAccount(id, if (n.isEmpty() || (counts[n] ?: 0) > 1) email else n)
+    }
 }
