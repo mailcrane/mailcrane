@@ -2,7 +2,7 @@
 //! page of a folder's message list, newest first; `get_message` returns one
 //! message ready to show, and `get_inline_part` the `cid:` images in it.
 
-use mailcrane_core::phishing;
+use mailcrane_core::{phishing, trusted_images};
 use mailcrane_mime::{parse_message, sanitize_html, SanitizeOptions, TrackerHit, TrackerKind};
 use mailcrane_store::{
     BodyState, FolderId, MessageHeader, MessageId, Store, StoreError, ACCOUNT_COLOR_COUNT,
@@ -390,6 +390,14 @@ pub struct MessageDetail {
     /// kept on this device where the server couldn't store them.
     #[uniffi(default = [])]
     pub colour_flags: Vec<crate::actions::ColourFlag>,
+    /// Load the remote images without asking (#555): the From is
+    /// authenticated and the user trusts it, or its exact domain.
+    #[uniffi(default = false)]
+    pub images_allowed: bool,
+    /// The authenticated From, to offer "Always for <address>" and "Always for
+    /// <domain>"; `None` offers only the one-off load (#555).
+    #[uniffi(default = None)]
+    pub image_trust_offer: Option<crate::trusted_images::ImageTrustOffer>,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -638,6 +646,8 @@ pub fn get_message(
             d.keywords_json.clone(),
             header.local_keywords_json.clone(),
         ]),
+        images_allowed: false,
+        image_trust_offer: None,
     };
     let Some(raw) = raw else {
         return Ok(detail);
@@ -663,6 +673,27 @@ pub fn get_message(
                 .map_err(|_| storage())?;
             detail.sender_check =
                 Some(phishing::sender_check(&parsed, provider_id.as_deref()).into());
+            // Trusted image senders (#555): only for an authenticated From.
+            let offer = trusted_images::image_trust_offer(&parsed, provider_id.as_deref());
+            if offer.is_some() {
+                let account = store
+                    .get_folder(d.folder_id)
+                    .map_err(|_| storage())?
+                    .map(|f| f.details.account_id);
+                if let Some(account) = account {
+                    detail.images_allowed = trusted_images::images_allowed(
+                        &store,
+                        account,
+                        &parsed,
+                        provider_id.as_deref(),
+                    )
+                    .map_err(|_| storage())?;
+                }
+            }
+            detail.image_trust_offer = offer.map(|o| crate::trusted_images::ImageTrustOffer {
+                address: o.address,
+                domain: o.domain,
+            });
             detail.to = parsed.to.into_iter().map(address).collect();
             detail.cc = parsed.cc.into_iter().map(address).collect();
             match parsed.text_html {
@@ -1062,6 +1093,79 @@ mod tests {
         assert!(html.contains("src=\"https://example.com/a.png\""));
         assert!(html.contains("img-src mailcrane-cid: data: https:;"));
         assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn trusting_an_authenticated_sender_loads_its_images_without_asking() {
+        // #555: `images_allowed` flips after `trust_image_sender`, and only for the
+        // authenticated fixture; the failing one keeps asking and offers nothing.
+        use crate::trusted_images::{
+            trust_image_sender, untrust_image_sender, ImageTrustOffer, TrustKind,
+        };
+        let (_dir, path, folder) = setup();
+        let fixture = |name: &str| {
+            std::fs::read(format!(
+                "{}/../../../tests/fixtures/mime/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture")
+        };
+        let pass = with_body(&path, folder, 1, &fixture("trusted-images-pass.eml"));
+        let fail = with_body(&path, folder, 2, &fixture("trusted-images-fail.eml"));
+        let account = Store::open(&path)
+            .expect("store")
+            .list_accounts()
+            .expect("accounts")[0]
+            .id
+            .0;
+        let detail = get_message(path.clone(), pass, false).expect("message");
+        assert!(!detail.images_allowed);
+        assert_eq!(
+            detail.image_trust_offer,
+            Some(ImageTrustOffer {
+                address: "ana@example.net".into(),
+                domain: "example.net".into()
+            })
+        );
+        trust_image_sender(
+            path.clone(),
+            account,
+            TrustKind::Domain,
+            "example.net".into(),
+        )
+        .expect("trusted");
+        assert!(
+            get_message(path.clone(), pass, false)
+                .expect("message")
+                .images_allowed
+        );
+        let failing = get_message(path.clone(), fail, false).expect("message");
+        assert!(!failing.images_allowed);
+        assert_eq!(failing.image_trust_offer, None);
+        untrust_image_sender(
+            path.clone(),
+            account,
+            TrustKind::Domain,
+            "example.net".into(),
+        )
+        .expect("untrusted");
+        assert!(
+            !get_message(path.clone(), pass, false)
+                .expect("message")
+                .images_allowed,
+            "asks again"
+        );
+        assert_eq!(
+            trust_image_sender(
+                path,
+                account,
+                TrustKind::Address,
+                "a
+b@example.net"
+                    .into()
+            ),
+            Err(crate::trusted_images::TrustedImagesFailure::Invalid)
+        );
     }
 
     #[test]

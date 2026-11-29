@@ -253,6 +253,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE drafts DROP COLUMN rich_json;
              ALTER TABLE drafts DROP COLUMN forward_of;
              ALTER TABLE outbox DROP COLUMN rich_json;
+             DROP TABLE trusted_image_senders;
              PRAGMA user_version = 15;",
         )
         .expect("back to v15 with partial rows");

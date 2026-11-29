@@ -41,6 +41,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0033_message_priority.sql"),
     include_str!("../migrations/0034_draft_priority.sql"),
     include_str!("../migrations/0035_draft_attachments.sql"),
+    include_str!("../migrations/0036_trusted_image_senders.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
