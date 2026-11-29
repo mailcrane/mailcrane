@@ -60,6 +60,24 @@ function Stop-Retro([string] $Message) {
     exit 1
 }
 
+$clearPattern = '(?i)no findings|no blockers|nothing (that )?blocks|\bcleared\b'
+# A review comment asking for a change after a clearance (#598): any review comment that isn't a
+# clearance, or a clearance that offers a nit ("1 optional nit") or asks outright ("please", "must ...
+# before merging"). A clearance's own words ("no blocking findings", "fix verified", "Nit, not
+# blocking") are not a request. Only the fleet account's comments count (rule 96).
+$offerPattern = '(?i)\b(\d+|one|an?) (optional |small |fail-safe )?nits?\b(?! *,? *not blocking)'
+# ... or that asks outright: "please fold in", "must be corrected before merging; then it's cleared".
+$requestPattern = '(?i)\b(please|must|needs? to be|before merg\w*|then it.s cleared)\b'
+function Test-ReviewAsk([string] $Body, [string] $Login, [string] $Fleet) {
+    if ($Fleet -and $Login -ne $Fleet) { return $false }
+    if ($Body -notmatch '^\s*\*\*mailbot\.review:\*\*') { return $false }
+    $isClear = $Body -match $clearPattern -and $Body -notmatch '(?i)not a clearance'
+    return ((-not $isClear) -or $Body -match $offerPattern -or $Body -match $requestPattern)
+}
+
+# Tests call Test-ReviewAsk directly (scripts/fleet/retro.test.ps1).
+if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
+
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Retro "'gh' is not on PATH." }
 
 $started = Get-Date
@@ -100,7 +118,7 @@ query($q: String!, $after: String) {
     nodes {
       ... on PullRequest {
         number headRefName
-        comments(last: 60) { nodes { createdAt body } }
+        comments(last: 60) { nodes { createdAt body author { login } } }
         reviewThreads(first: 60) {
           nodes {
             isResolved
@@ -339,9 +357,7 @@ $ciRounds = @($fleetRuns | Where-Object { $_.name -eq 'CI' -and $_.event -eq 'pu
 
 # --- Reviews: clearance, open threads, fix rounds, queue ejections ----------
 
-$clearPattern = '(?i)no findings|no blockers|nothing (that )?blocks|\bcleared\b'
-# A review comment asking for a change after a clearance: a finding, a nit, a fix, a re-check (#598).
-$askPattern = '(?i)\b(\d+ (blocking )?findings?|finding|nits?|fix(es)?|please|blocking|re-?check|round 2)\b'
+$fleetLogin = "$(& gh api user --jq .login 2>$null)".Trim()
 $delayed = @()
 $fixRounds = @()
 $ejections = @()
@@ -376,8 +392,7 @@ foreach ($pr in $prs) {
         # follows a review comment asking for a change (a finding, a nit, a fix), at or after that
         # clearance (a clearance often asks for a nit), was requested by review: it's reported apart, not as friction (#598).
         $asks = @($pr.comments.nodes | Where-Object {
-                $_.body -match '^\s*\*\*mailbot\.review:\*\*' -and $_.body -match $askPattern -and
-                (ConvertTo-Utc $_.createdAt) -ge $clears[0]
+                (Test-ReviewAsk "$($_.body)" "$($_.author.login)" $fleetLogin) -and (ConvertTo-Utc $_.createdAt) -ge $clears[0]
             } | ForEach-Object { ConvertTo-Utc $_.createdAt } | Sort-Object)
         $unasked = @(); $asked = @()
         foreach ($c in @($pr.commits.nodes)) {
