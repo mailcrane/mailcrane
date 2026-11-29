@@ -6,6 +6,8 @@ import app.mailcrane.core.MailServer
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.ManualAccountConfig
 import app.mailcrane.core.RemoveAccountFailure
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.StartView
@@ -39,7 +41,13 @@ private class FakeAccounts(
         password: String,
     ): Long = 0
 
-    override suspend fun listAccounts(): List<AccountSummary> = accounts.toList()
+    /** When set, reading the accounts fails, as an unreadable database would (#792). */
+    var listFailure: SyncFailure? = null
+
+    override suspend fun listAccounts(): List<AccountSummary> {
+        listFailure?.let { throw it }
+        return accounts.toList()
+    }
 
     override suspend fun removeAccount(accountId: Long) {
         if (failRemove) throw RemoveAccountFailure.Storage()
@@ -82,6 +90,21 @@ class AccountsViewModelTest {
             val empty = AccountsViewModel(FakeAccounts(mutableListOf()), FakeAppSettings())
             assertEquals(emptyList<AccountSummary>(), empty.state.value.accounts)
             assertEquals(null, empty.state.value.currentId)
+        }
+
+    @Test
+    fun aFailedAccountReadAtStartNeverLooksLikeNoAccounts() =
+        runTest {
+            // #792: the first-run screen (accounts empty) must not show for a read that failed.
+            val core = FakeAccounts(mutableListOf(acct(1)))
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            val vm = AccountsViewModel(core, FakeAppSettings())
+            assertTrue(vm.state.value.loadFailed)
+            assertEquals("unknown, not empty", null, vm.state.value.accounts)
+            core.listFailure = null
+            vm.retryStart()
+            assertFalse(vm.state.value.loadFailed)
+            assertEquals(1L, vm.state.value.currentId)
         }
 
     @Test

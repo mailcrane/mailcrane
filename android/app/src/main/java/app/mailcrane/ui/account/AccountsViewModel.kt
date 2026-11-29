@@ -6,6 +6,7 @@ import app.mailcrane.StartLog
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.RemoveAccountFailure
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.StartView
@@ -21,6 +22,11 @@ import javax.inject.Inject
 data class AccountsState(
     /** Null until the saved accounts are read. */
     val accounts: List<AccountSummary>? = null,
+    /**
+     * The saved accounts couldn't be read at start (#792). The app shows that, with Try again, never the
+     * first-run screen, which would look like every account was gone.
+     */
+    val loadFailed: Boolean = false,
     /** The account shown; null when there are none. */
     val currentId: Long? = null,
     /** Removing an account failed. */
@@ -89,8 +95,24 @@ class AccountsViewModel
         val state: StateFlow<AccountsState> = _state.asStateFlow()
 
         init {
-            viewModelScope.launch {
-                val accounts = core.listAccounts()
+            viewModelScope.launch { start() }
+        }
+
+        /** The start screen's Try again after the accounts couldn't be read (#792). */
+        fun retryStart() {
+            _state.update { it.copy(loadFailed = false) }
+            viewModelScope.launch { start() }
+        }
+
+        private suspend fun start() {
+            run {
+                val accounts =
+                    try {
+                        core.listAccounts()
+                    } catch (_: SyncFailure) {
+                        _state.update { it.copy(loadFailed = true) }
+                        return
+                    }
                 val view = settings.startView.first()
                 val choice =
                     startChoice(
@@ -122,7 +144,13 @@ class AccountsViewModel
             startInUnified: Boolean? = null,
             startFolderId: Long? = null,
         ) {
-            val accounts = listed ?: core.listAccounts()
+            // A failed re-read keeps the accounts shown (#792); the next change reads again.
+            val accounts =
+                listed ?: try {
+                    core.listAccounts()
+                } catch (_: SyncFailure) {
+                    return
+                }
             val current =
                 accounts.firstOrNull { it.id == preferred }?.id
                     ?: accounts.firstOrNull { it.id == _state.value.currentId }?.id

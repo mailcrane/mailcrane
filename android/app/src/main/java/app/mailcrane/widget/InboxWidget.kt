@@ -31,7 +31,7 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import app.mailcrane.MainActivity
 import app.mailcrane.R
-import app.mailcrane.core.SyncFailure
+import app.mailcrane.core.LastGood
 import app.mailcrane.core.WidgetMessage
 import app.mailcrane.core.WidgetSnapshot
 import app.mailcrane.core.databasePath
@@ -88,13 +88,12 @@ class InboxWidget : GlanceAppWidget() {
         val settings = EntryPointAccessors.fromApplication(context, WidgetEntryPoint::class.java).settings()
         // With the app lock on, the widget never shows senders or subjects (M5-03).
         val hide = settings.hideContentOutsideApp.first() || settings.appLockEnabled.first()
+        // A failed read keeps the snapshot read before (#792): no room for an error in a widget, and an empty
+        // one would look like no unread mail. Empty only if nothing was read yet in this process.
         val snapshot =
             withContext(Dispatchers.IO) {
-                try {
-                    widgetSnapshot(databasePath(context), MAX_MESSAGES.toUInt())
-                } catch (_: SyncFailure) {
-                    WidgetSnapshot(0u, emptyList())
-                }
+                lastSnapshot.read { widgetSnapshot(databasePath(context), MAX_MESSAGES.toUInt()) }
+                    ?: WidgetSnapshot(0u, emptyList())
             }
         val content = widgetContent(snapshot, hide)
         provideContent { GlanceTheme { WidgetBody(context, content) } }
@@ -102,6 +101,7 @@ class InboxWidget : GlanceAppWidget() {
 
     companion object {
         private const val MAX_MESSAGES = 5
+        private val lastSnapshot = LastGood<WidgetSnapshot?>(null)
         private val SMALL = DpSize(110.dp, 110.dp)
         private val LARGE = DpSize(250.dp, 180.dp)
     }

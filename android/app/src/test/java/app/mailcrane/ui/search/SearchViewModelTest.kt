@@ -35,6 +35,9 @@ private class FakeSearch : MailboxCore {
     var local = mapOf<String, List<MessageSummary>>()
     var afterServer = mapOf<String, List<MessageSummary>>()
     var serverFailure: SyncErrorKind? = null
+
+    /** When set, searching this device's mail fails (#792). */
+    var localFailure: SyncErrorKind? = null
     var serverAsked = 0
     var serverDone = false
 
@@ -43,7 +46,10 @@ private class FakeSearch : MailboxCore {
         folderId: Long?,
         query: String,
         limit: Int,
-    ): List<MessageSummary> = (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty()
+    ): List<MessageSummary> {
+        localFailure?.let { throw SyncFailure.Failed(it) }
+        return (if (serverDone) afterServer[query] else null) ?: local[query].orEmpty()
+    }
 
     override suspend fun searchServer(
         folderId: Long,
@@ -157,6 +163,30 @@ class SearchViewModelTest {
                 ?.map { it.id },
         )
         assertEquals(0, core.serverAsked)
+    }
+
+    @Test
+    fun aFailedSearchIsSaidAndKeepsTheResultsFoundBefore() {
+        // #792: never "no results" for a search that failed.
+        val core = FakeSearch().apply { local = mapOf("lun" to listOf(summary(1))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lun")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.failed)
+        core.localFailure = SyncErrorKind.BUSY
+        vm.retry()
+        scheduler.runCurrent()
+        assertTrue("said", vm.state.value.failed)
+        assertEquals(
+            listOf(1L),
+            vm.state.value.results
+                ?.map { it.id },
+        )
+        core.localFailure = null
+        vm.retry()
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.failed)
     }
 
     @Test

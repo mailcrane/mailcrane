@@ -152,6 +152,24 @@ fun WelcomeState(
     )
 }
 
+/**
+ * The saved accounts couldn't be read at start (#792): said, with Try again, instead of the first-run screen,
+ * which would look like every account was gone.
+ */
+@Composable
+fun StartReadFailedState(
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    EmptyState(
+        illustration = R.drawable.illustration_no_results,
+        title = stringResource(R.string.start_read_failed_title),
+        body = stringResource(R.string.start_read_failed_body),
+        modifier = modifier,
+        action = { Button(onClick = onRetry) { Text(stringResource(R.string.start_read_failed_retry)) } },
+    )
+}
+
 // The illustrations are drawn on a 240 × 200 canvas (design/build.py).
 private val ILLUSTRATION_MAX_WIDTH = 240.dp
 private const val ILLUSTRATION_ASPECT_RATIO = 240f / 200f

@@ -47,6 +47,12 @@ class OutboxSender
                 // Before anything sends: a message left "sending" by a stopped app is checked against the
                 // Sent folder. Doing this while another sender is busy could resend its message.
                 val accounts = accounts()
+                if (accounts == null) {
+                    // Unreadable now (#792): not "nothing to send". The worker tries again.
+                    ready.complete(Unit)
+                    OutboxWorker.schedule(context)
+                    return@launch
+                }
                 val engine = SyncEngine(dbPath, NoEvents)
                 for (account in accounts) {
                     try {
@@ -68,7 +74,7 @@ class OutboxSender
 
         /** Sends every account's outbox now. */
         fun kickAll() {
-            scope.launch { accounts().forEach(::kick) }
+            scope.launch { accounts()?.forEach(::kick) ?: OutboxWorker.schedule(context) }
         }
 
         /**
@@ -113,11 +119,12 @@ class OutboxSender
         /** Makes sure the outbox is sent at [sendAt] (Unix seconds), even if the app isn't running then. */
         fun sendAt(sendAt: Long) = OutboxWorker.scheduleAt(context, sendAt)
 
-        private fun accounts(): List<Long> =
+        /** The accounts with queued mail; null when they can't be read, never an empty "nothing queued" (#792). */
+        private fun accounts(): List<Long>? =
             try {
                 outboxAccounts(dbPath)
             } catch (_: OutboxFailure) {
-                emptyList()
+                null
             }
 
         private object NoEvents : CoreEventListener {

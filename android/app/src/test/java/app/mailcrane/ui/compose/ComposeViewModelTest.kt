@@ -41,7 +41,7 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class ComposeViewModelTest {
     /** Splits at commas like the core does (without quotes); an entry is valid if it has one `@`. */
-    private class FakeCore(
+    internal class FakeCore(
         var accounts: List<AccountSummary> = listOf(AccountSummary(1, "ann@example.org", "Ann")),
     ) : ComposeCore {
         var onEnqueue: () -> Unit = {}
@@ -126,7 +126,15 @@ class ComposeViewModelTest {
             drafts.remove(draftId)
         }
 
-        override suspend fun listDrafts(accountId: Long): List<DraftSummary> = emptyList()
+        var drafts: List<DraftSummary> = emptyList()
+
+        /** When set, reading the drafts fails, as an unreadable database would (#792). */
+        var draftsFailure: DraftFailure? = null
+
+        override suspend fun listDrafts(accountId: Long): List<DraftSummary> {
+            draftsFailure?.let { throw it }
+            return drafts
+        }
 
         val delayed = mutableListOf<Pair<ComposeDraft, Int>>()
 

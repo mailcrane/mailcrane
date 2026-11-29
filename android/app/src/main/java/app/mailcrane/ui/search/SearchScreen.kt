@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -100,6 +101,11 @@ data class SearchState(
     val searchingServer: Boolean = false,
     /** The filters the query uses, shown as chips (M4-21). */
     val filters: SearchFilters = NO_FILTERS,
+    /**
+     * The last search of this device's mail failed (#792): said with Try again, never shown as "no results".
+     * The results found before stay.
+     */
+    val failed: Boolean = false,
 )
 
 /** Search: local results as you type, then the server's when you press search. */
@@ -215,9 +221,15 @@ class SearchViewModel
             viewModelScope.launch { settings.clearRecentSearches() }
         }
 
+        /** Try again after a failed search (#792). */
+        fun retry() {
+            val query = _state.value.query.trim()
+            viewModelScope.launch { searchLocal(query) }
+        }
+
         private suspend fun searchLocal(query: String) {
             if (query.isBlank()) {
-                _state.update { it.copy(results = null) }
+                _state.update { it.copy(results = null, failed = false) }
                 return
             }
             val found =
@@ -228,10 +240,12 @@ class SearchViewModel
                         core.searchMessages(accountId, null, query, LIMIT)
                     }
                 } catch (_: SyncFailure) {
-                    emptyList()
+                    // Said, and the results found before stay (#792).
+                    _state.update { if (it.query.trim() == query.trim()) it.copy(failed = true) else it }
+                    return
                 }
             // Only if the query hasn't changed meanwhile.
-            _state.update { if (it.query.trim() == query.trim()) it.copy(results = found) else it }
+            _state.update { if (it.query.trim() == query.trim()) it.copy(results = found, failed = false) else it }
         }
 
         companion object {
@@ -269,6 +283,7 @@ fun SearchScreen(
         onClearRecent = viewModel::clearRecent,
         onOpenMessage = onOpenMessage,
         onBack = onBack,
+        onRetry = viewModel::retry,
         chips =
             SearchChipActions(
                 accounts = accounts,
@@ -309,6 +324,8 @@ fun SearchContent(
     onClearRecent: () -> Unit,
     onOpenMessage: (Long) -> Unit,
     onBack: () -> Unit,
+    /** Try again after a failed search (#792). */
+    onRetry: () -> Unit = {},
     chips: SearchChipActions = SearchChipActions(),
     /** A fresh opening: the old query starts selected, so typing replaces it (#397). */
     selectQuery: Boolean = false,
@@ -391,9 +408,13 @@ fun SearchContent(
             val results = state.results
             when {
                 state.query.isBlank() -> RecentSearches(recent, onRecent, onClearRecent)
+                state.failed && results.isNullOrEmpty() -> SearchFailed(onRetry)
                 results == null -> Unit
                 results.isEmpty() && !state.searchingServer -> Box(Modifier.fillMaxSize()) { NoResultsState() }
-                else -> Results(results, onOpenMessage)
+                else -> {
+                    if (state.failed) SearchFailed(onRetry)
+                    Results(results, onOpenMessage)
+                }
             }
         }
     }
@@ -624,5 +645,17 @@ private fun DateRangeDialog(
             },
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+/** "Search didn't work" with Try again (#792): never "no results" for a search that failed. */
+@Composable
+private fun SearchFailed(onRetry: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(stringResource(R.string.search_failed))
+        TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
     }
 }
