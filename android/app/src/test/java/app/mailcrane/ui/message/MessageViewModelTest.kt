@@ -816,4 +816,58 @@ class MessageViewModelTest {
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
             assertTrue("still open", vm.state.value is MessageState.Ready)
         }
+
+    @Test
+    fun aLinkTappedBeforeTheSettingsAreReadFollowsTheStoredOnes() =
+        runTest {
+            // #696: cleaning and confirmation are both off, and the tap comes before DataStore's first value.
+            // Before, the defaults (both on) applied: the link was cleaned and held for confirmation.
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = false, confirmLinks = false))
+            val vm = messageViewModel(settings = settings, cleaner = MarkingCleaner)
+            val link = "https://example.com/?utm_source=x"
+            vm.onLinkTapped(link)
+            settings.open()
+            assertNull(vm.linkPreview.value)
+            assertEquals(MessageEffect.OpenLink(link), vm.effects.first())
+        }
+
+    @Test
+    fun aLinkTappedBeforeTheSettingsAreReadIsCleanedAndHeldWhenThoseAreStored() =
+        runTest {
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = true, confirmLinks = true))
+            val vm = messageViewModel(settings = settings, cleaner = MarkingCleaner)
+            vm.onLinkTapped("https://example.com/?utm_source=x")
+            assertNull("nothing decided before the settings are read", vm.linkPreview.value)
+            settings.open()
+            assertEquals("cleaned:https://example.com/?utm_source=x", vm.linkPreview.value?.url)
+        }
+
+    @Test
+    fun aLinkTappedThenLeftBeforeTheSettingsAreReadNeverOpensLater() =
+        runTest {
+            // #933 review: tap during the cold-start read, then leave; the decision must not land later.
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = false, confirmLinks = true))
+            val vm = messageViewModel(settings = settings)
+            vm.onLinkTapped("https://example.com/a")
+            vm.onHidden()
+            settings.open()
+            assertNull("no preview without a tap", vm.linkPreview.value)
+            vm.onLinkTapped("mailto:a@example.org")
+            // The only effect is this mailto: the dropped link sent nothing.
+            assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
+
+    @Test
+    fun onlyTheLatestOfSeveralWaitingTapsIsDecided() =
+        runTest {
+            val settings = GatedAppSettings(FakeAppSettings(cleanLinks = false, confirmLinks = true))
+            val vm = messageViewModel(settings = settings)
+            vm.onLinkTapped("https://example.com/first")
+            vm.onLinkTapped("https://example.com/second")
+            settings.open()
+            assertEquals("https://example.com/second", vm.linkPreview.value?.url)
+            vm.dismissLinkPreview()
+            vm.onLinkTapped("mailto:a@example.org")
+            assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
 }

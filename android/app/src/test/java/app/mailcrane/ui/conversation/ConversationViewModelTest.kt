@@ -14,6 +14,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoOffer
@@ -303,4 +304,15 @@ class ConversationViewModelTest {
             assertNull(vm.undo.value.offer)
             assertEquals(0, vm.undo.value.inFlight)
         }
+
+    @Test
+    fun noSwipeBeforeTheSwipeSettingsAreRead() {
+        // #696, as in the list: a conversation's swipes wait for the stored settings.
+        val settings = GatedAppSettings()
+        kotlinx.coroutines.runBlocking { settings.stored.setSwipeRight(SwipeAction.DELETE) }
+        val vm = ConversationViewModel(FakeThreadCore(), settings, THREAD, TestUndoClock())
+        assertNull(vm.swipes.value)
+        settings.open()
+        assertEquals(SwipeAction.DELETE to SwipeAction.ARCHIVE, vm.swipes.value)
+    }
 }

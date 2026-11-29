@@ -20,6 +20,7 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.core.UnifiedSyncReport
 import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
 import kotlinx.coroutines.CompletableDeferred
@@ -1127,4 +1128,16 @@ class MessageListViewModelTest {
             assertEquals(listOf(4L), selection.threadIds)
             assertEquals(0, vm.state.value.confirmDeleteForGood)
         }
+
+    @Test
+    fun noSwipeBeforeTheSwipeSettingsAreRead() {
+        // #696: until DataStore's first value there are no swipes, never the defaults (READ_UNREAD, ARCHIVE): a swipe
+        // left right after a cold start archived even with Mark read stored.
+        val settings = GatedAppSettings()
+        kotlinx.coroutines.runBlocking { settings.stored.setSwipeLeft(SwipeAction.READ_UNREAD) }
+        val vm = MessageListViewModel(FakeMailbox(stored = 1), settings, FOLDER, TestUndoClock())
+        assertNull(vm.swipes.value)
+        settings.open()
+        assertEquals(SwipeAction.READ_UNREAD to SwipeAction.READ_UNREAD, vm.swipes.value)
+    }
 }

@@ -178,11 +178,6 @@ class MessageViewModel
         private val _state = MutableStateFlow<MessageState>(MessageState.Loading)
         val state: StateFlow<MessageState> = _state.asStateFlow()
 
-        // Until the setting is read, links are cleaned: the safe choice, and the default.
-        private val cleanLinks = settings.cleanLinks.stateIn(viewModelScope, SharingStarted.Eagerly, true)
-
-        private val confirmLinks = settings.confirmLinks.stateIn(viewModelScope, SharingStarted.Eagerly, true)
-
         /**
          * "Mark as read" (M4-15). The screen runs the delay for [MarkReadMode.AFTER_DELAY]. Null until the setting
          * is read, so nothing follows the default instead of the user's choice on a cold start (#654); opening
@@ -205,6 +200,9 @@ class MessageViewModel
         private var markedRead = false
         private var shown = false
         private var loading: Job? = null
+
+        /** A link tap waiting for the link settings to be read (#696). */
+        private var linkTap: Job? = null
 
         /**
          * The screen shows this message (again). The view model outlives the screen (it is kept per message
@@ -505,8 +503,12 @@ class MessageViewModel
             }
         }
 
-        /** The link to open for a tapped [url]: without tracking parameters when the setting is on. */
-        fun linkToOpen(url: String): String = if (cleanLinks.value) linkCleaner.clean(url) else url
+        /**
+         * The link to open for a tapped [url]: without tracking parameters when the setting is on. The
+         * setting is read here, not from a state with a default, so a tap right after a cold start
+         * follows what the user chose (#696).
+         */
+        suspend fun linkToOpen(url: String): String = if (settings.cleanLinks.first()) linkCleaner.clean(url) else url
 
         /**
          * The user tapped [url]. `mailto:` opens at once. A web link opens at once too, unless the
@@ -515,17 +517,37 @@ class MessageViewModel
          * link that hides its real host (IP address, user info, mixed script).
          */
         fun onLinkTapped(url: String) {
+            val body = (_state.value as? MessageState.Ready)?.message?.body
+            // The settings are read at the tap, never a default (#696). One tap at a time: a newer tap
+            // replaces one still waiting for them (mailto too, so taps never come out of order), and
+            // [onHidden] drops it, so a link can't open by itself later, after the user has left.
+            linkTap?.cancel()
+            linkTap =
+                viewModelScope.launch {
+                    decideLink(url, body)
+                }
+        }
+
+        /** The screen no longer shows this message: a tap still waiting for the settings is dropped. */
+        fun onHidden() {
+            linkTap?.cancel()
+            linkTap = null
+        }
+
+        private suspend fun decideLink(
+            url: String,
+            body: MessageBody?,
+        ) {
             val scheme = url.substringBefore(':', "").lowercase()
             if (scheme != "http" && scheme != "https") {
                 if (scheme == "mailto") _effects.trySend(MessageEffect.OpenLink(url))
                 return
             }
-            val body = (_state.value as? MessageState.Ready)?.message?.body
             val target = linkToOpen(url)
             val check = linkChecker.check(url, target, (body as? MessageBody.Html)?.links.orEmpty())
             val stop =
                 when (body) {
-                    is MessageBody.Html -> confirmLinks.value || check.warnings.isNotEmpty()
+                    is MessageBody.Html -> settings.confirmLinks.first() || check.warnings.isNotEmpty()
                     else -> check.warnings.any { it.hidesHost() }
                 }
             if (stop) {

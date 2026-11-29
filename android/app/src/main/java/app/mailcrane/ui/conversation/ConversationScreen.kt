@@ -49,8 +49,6 @@ import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.DEFAULT_SWIPE_LEFT
-import app.mailcrane.settings.DEFAULT_SWIPE_RIGHT
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.dismissShownUndo
@@ -130,10 +128,14 @@ class ConversationViewModel
             }
         }
 
-        /** The swipe settings (right, left): a conversation's messages swipe as list rows do (#552). */
-        val swipes: StateFlow<Pair<SwipeAction, SwipeAction>> =
+        /**
+         * The swipe settings (right, left): a conversation's messages swipe as list rows do (#552). `null` until
+         * they're read, and no swipe is allowed until then, so a swipe right after a cold start never runs the
+         * default action instead of the stored one (#696).
+         */
+        val swipes: StateFlow<Pair<SwipeAction, SwipeAction>?> =
             combine(settings.swipeRight, settings.swipeLeft) { r, l -> r to l }
-                .stateIn(viewModelScope, SharingStarted.Eagerly, DEFAULT_SWIPE_RIGHT to DEFAULT_SWIPE_LEFT)
+                .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         private val _undo = MutableStateFlow(SwipeUndo())
 
@@ -408,7 +410,13 @@ fun ConversationScreen(
         onRetry = viewModel::retryLoad,
         onBack = onBack,
         onOpenMessage = onOpenMessage,
-        swipe = SwipeHandlers(right = swipes.first, left = swipes.second, onSwipe = viewModel::swipe),
+        // No swipe until the settings are read (#696).
+        swipe =
+            SwipeHandlers(
+                right = swipes?.first ?: SwipeAction.NONE,
+                left = swipes?.second ?: SwipeAction.NONE,
+                onSwipe = viewModel::swipe,
+            ),
         snackbar = snackbar,
     )
 }

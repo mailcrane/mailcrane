@@ -18,8 +18,6 @@ import app.mailcrane.core.ThreadSummary
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
-import app.mailcrane.settings.DEFAULT_SWIPE_LEFT
-import app.mailcrane.settings.DEFAULT_SWIPE_RIGHT
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.folders.takesMoves
@@ -143,10 +141,13 @@ class MessageListViewModel
         // snackbar the list left mid-way (opening a message) is shown again on return (#680).
         private val _actionsUndone = MutableStateFlow<List<Int>>(emptyList())
 
-        /** The swipe settings (right, left). */
-        val swipes: StateFlow<Pair<SwipeAction, SwipeAction>> =
+        /**
+         * The swipe settings (right, left); `null` until they're read, and the screen allows no swipe until
+         * then, so a swipe right after a cold start never runs the default action instead of the stored one (#696).
+         */
+        val swipes: StateFlow<Pair<SwipeAction, SwipeAction>?> =
             combine(settings.swipeRight, settings.swipeLeft) { r, l -> r to l }
-                .stateIn(viewModelScope, SharingStarted.Eagerly, DEFAULT_SWIPE_RIGHT to DEFAULT_SWIPE_LEFT)
+                .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         // Only the newest: it replaces an older offer still showing, whose action then goes ahead. A queue
         // showed each offer only once the one before had gone, past the core's hold for it (#656).
