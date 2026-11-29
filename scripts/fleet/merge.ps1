@@ -16,7 +16,7 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    "Depends on #N" in its body isn't merged or closed yet (#647); or its
    body has no "Self-review: done (<n> findings, <m> fixed)" line (#981,
    rule 117; docs-only PRs, every file under docs/, website/ or
-   .claude/agents/, and Renovate's are exempt);
+   .claude/agents/ or a top-level *.md, and Renovate's are exempt);
 3. it is a draft, its CI hasn't passed on its head (`ci-ok` into main,
    `build` into website), it has a merge conflict, or a review thread is
    unresolved;
