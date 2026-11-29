@@ -696,6 +696,9 @@ pub fn get_message(
             });
             detail.to = parsed.to.into_iter().map(address).collect();
             detail.cc = parsed.cc.into_iter().map(address).collect();
+            // A trusted, authenticated sender's images load without the tap (#555), through the
+            // same sanitiser and CSP as the one-off load: `https:` only, trackers still removed.
+            let allow_remote = allow_remote || detail.images_allowed;
             match parsed.text_html {
                 Some(html) => {
                     let opts = SanitizeOptions {
@@ -1127,6 +1130,23 @@ mod tests {
                 domain: "example.net".into()
             })
         );
+        let body = |id| match get_message(path.clone(), id, false).expect("message").body {
+            MessageBody::Html {
+                html,
+                remote_blocked,
+                trackers_removed,
+                ..
+            } => {
+                // #555 path 4: the 1×1 pixel is removed and counted, trusted or not.
+                assert_eq!(trackers_removed, u32::from(id == pass), "{id}");
+                assert!(!html.contains("open.gif"), "{html}");
+                (html, remote_blocked)
+            }
+            other => panic!("{other:?}"),
+        };
+        let (html, blocked) = body(pass);
+        assert_eq!(blocked, 1, "asks first");
+        assert!(!html.contains("src=\"https://images.example.net/a.png\""));
         trust_image_sender(
             path.clone(),
             account,
@@ -1139,6 +1159,15 @@ mod tests {
                 .expect("message")
                 .images_allowed
         );
+        // The core loads them itself: sanitiser and CSP, without the app passing allow_remote.
+        let (html, blocked) = body(pass);
+        assert_eq!(blocked, 0);
+        assert!(
+            html.contains("src=\"https://images.example.net/a.png\""),
+            "{html}"
+        );
+        assert!(html.contains("img-src mailcrane-cid: data: https:;"));
+        assert_eq!(body(fail).1, 1, "the failing check still asks");
         let failing = get_message(path.clone(), fail, false).expect("message");
         assert!(!failing.images_allowed);
         assert_eq!(failing.image_trust_offer, None);
