@@ -147,6 +147,18 @@ fn mailto_targets_reach_compose_valid() {
     let target = o.mailto.expect("mailto");
     assert_eq!(target.address, "unsub@xn--bcher-kva.example");
     assert!(mailcrane_mime::check_addr_spec(&target.address).is_ok());
+    // An ideographic full stop at the end is a root dot once mapped (UTS-46), and is dropped.
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:unsub@example.net\u{3002}>",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(
+        o.mailto.map(|m| m.address).as_deref(),
+        Some("unsub@example.net")
+    );
     let o = options_from_raw(&raw(
         None,
         "news@example.net",

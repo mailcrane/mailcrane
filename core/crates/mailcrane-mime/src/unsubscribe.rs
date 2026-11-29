@@ -156,8 +156,10 @@ fn normalize_address(address: &str, to_ascii: &impl Fn(&str) -> Option<String>) 
     if domain.contains('%') {
         return None;
     }
-    // One trailing dot (the root), not several.
-    let domain = to_ascii(domain.strip_suffix('.').unwrap_or(domain))?;
+    // One trailing dot (the root), not several, taken off after the conversion:
+    // IDNA maps other dots (`。`) to `.` (#1061 review).
+    let domain = to_ascii(domain)?;
+    let domain = domain.strip_suffix('.').unwrap_or(&domain);
     let address = format!("{local}@{}", domain.to_ascii_lowercase());
     crate::address::check_addr_spec(&address).ok()?;
     Some(address)
