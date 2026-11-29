@@ -36,6 +36,7 @@ jobs:
     environment: agent
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # zizmor: ignore[artipacked] claude-code-action pushes the agent's branch with the checkout's credentials; no artifact is uploaded.
         with:
           fetch-depth: 1
 
