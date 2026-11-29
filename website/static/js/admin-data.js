@@ -6,7 +6,9 @@
 //   Titles come from anyone's issue or PR, so they're treated as text only.
 // - Links are built only from validated issue and PR numbers.
 // - Charts are inline SVG built with DOM calls; no chart library.
-// - The live sections below (reports, downloads, CI runs) are still admin.js.
+// - The lead's reports come from here too (#660): the newest in /admin-data.json,
+//   every one in /admin-reports.json, fetched only for "Load older".
+// - The live sections (downloads, PRs, CI runs, release, issues) are admin.js.
 "use strict";
 
 const AdminData = (() => {
@@ -16,6 +18,9 @@ const AdminData = (() => {
   const DEAD_MINUTES = 60;
   const RULES_SHOWN = 10;
   const NEEDS_SHOWN = 5;
+  const REPORTS_ISSUE = 561;
+  // Days of older reports added per "Load older" click (#660).
+  const OLDER_DAYS = 3;
 
   function el(doc, tag, className, content) {
     const element = doc.createElement(tag);
@@ -94,6 +99,202 @@ const AdminData = (() => {
       svg.append(svgEl(doc, "rect", { x: (i * (bar + gap)).toFixed(1), y: height - h, width: bar.toFixed(1), height: h, rx: 1 }));
     });
     return svg;
+  }
+
+  // ---------- Reports: a small Markdown subset, DOM nodes only ----------
+  // Moved from admin.js (#562, #695) unchanged, apart from taking the document
+  // as `doc`: paragraphs, lists, headings, pipe tables with trend markers,
+  // bold, code and links, built with DOM nodes, so no HTML from a comment
+  // ever reaches the page.
+  function markdownFor(doc) {
+    const node = (tag, className, content) => el(doc, tag, className, content);
+
+    // A link in a report: http(s) URLs only, opened without a referrer or a
+    // handle back to this page. Anything else stays text.
+    function reportLink(href, content) {
+      if (typeof href !== "string" || !/^https?:\/\/[^\s]+$/.test(href)) return doc.createTextNode(content);
+      const a = node("a", null, content);
+      a.href = href;
+      a.rel = "noopener noreferrer";
+      return a;
+    }
+
+    // **bold**, `code`, [text](https://…), bare https:// URLs and #123.
+    const INLINE = /(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(https?:\/\/[^\s<>()]+)|(#(\d+)\b)/g;
+
+    // Trend markers in a table row (#695). `better` is the row's direction:
+    // "lower" (times, failures, waits: the default) or "higher". A marker
+    // pointing the better way is green, the other way red; ➖ is flat. The
+    // colour is never the only signal: a hidden word says better or worse.
+    const TREND = /[▲▼➖]/g;
+
+    function trend(text, better) {
+      const fragment = doc.createDocumentFragment();
+      let last = 0;
+      for (const m of text.matchAll(TREND)) {
+        if (m.index > last) fragment.append(text.slice(last, m.index));
+        let tone = "flat";
+        if (m[0] !== "➖") tone = (m[0] === "▼") === (better !== "higher") ? "good" : "bad";
+        // ➖ is an emoji on most systems and ignores the colour, so a flat
+        // marker shows as a plain dash.
+        const span = node("span", `admin-trend admin-trend-${tone}`, tone === "flat" ? "–" : m[0]);
+        span.append(node("span", "admin-sr", { good: " better", bad: " worse", flat: " no change" }[tone]));
+        fragment.append(span);
+        last = m.index + m[0].length;
+      }
+      fragment.append(text.slice(last));
+      return fragment;
+    }
+
+    // `better` is set only inside a table row; elsewhere markers stay text.
+    function inline(line, better) {
+      const fragment = doc.createDocumentFragment();
+      const plain = (text) => fragment.append(better ? trend(text, better) : text);
+      let last = 0;
+      for (const m of line.matchAll(INLINE)) {
+        if (m.index > last) plain(line.slice(last, m.index));
+        if (m[1]) {
+          const strong = node("strong");
+          strong.append(inline(m[2], better));
+          fragment.append(strong);
+        } else if (m[3]) fragment.append(node("code", null, m[4]));
+        else if (m[5]) fragment.append(reportLink(m[7], m[6]));
+        else if (m[8]) fragment.append(reportLink(m[8], m[8]));
+        else fragment.append(reportLink(`${REPO}/issues/${m[10]}`, m[9]));
+        last = m.index + m[0].length;
+      }
+      plain(line.slice(last));
+      return fragment;
+    }
+
+    // A pipe-table row's cells. A pipe inside `code` or written as \| is text.
+    function cells(line) {
+      const out = [];
+      let cell = "";
+      let inCode = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const c = line[i];
+        if (c === "\\" && line[i + 1] === "|") {
+          cell += "|";
+          i += 1;
+        } else if (c === "`") {
+          inCode = !inCode;
+          cell += c;
+        } else if (c === "|" && !inCode) {
+          out.push(cell.trim());
+          cell = "";
+        } else cell += c;
+      }
+      out.push(cell.trim());
+      // The outer pipes leave an empty first and last cell.
+      if (line.startsWith("|")) out.shift();
+      if (line.endsWith("|") && !line.endsWith("\\|") && out.length > 0) out.pop();
+      return out;
+    }
+
+    const ALIGN_ROW = /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$/;
+
+    // A GitHub-style table: header row, alignment row, body rows. A row says
+    // which way is better with a "↓better" or "↑better" cell.
+    function table(lines) {
+      const head = cells(lines[0]);
+      const aligns = cells(lines[1]).map((a) => {
+        if (a.startsWith(":") && a.endsWith(":")) return "center";
+        if (a.endsWith(":")) return "right";
+        return "left";
+      });
+      const width = head.length;
+      const cell = (tag, text, i, better) => {
+        const c = node(tag, `admin-align-${aligns[i] || "left"}`);
+        if (tag === "th") c.scope = "col";
+        c.append(inline(text, better));
+        return c;
+      };
+      const t = node("table", "admin-table");
+      const thead = node("thead");
+      const tr = node("tr");
+      head.forEach((text, i) => tr.append(cell("th", text, i)));
+      thead.append(tr);
+      const tbody = node("tbody");
+      lines.slice(2).forEach((line) => {
+        const row = cells(line).slice(0, width);
+        while (row.length < width) row.push("");
+        const said = row.find((text) => /[↓↑]\s*better/i.test(text));
+        const better = said && said.includes("↑") ? "higher" : "lower";
+        const r = node("tr");
+        row.forEach((text, i) => r.append(cell("td", text, i, better)));
+        tbody.append(r);
+      });
+      t.append(thead, tbody);
+      // Wide tables scroll inside their own box, never the page; the box takes
+      // keyboard focus so it can be scrolled without a mouse.
+      const wrap = node("div", "admin-table-wrap");
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", "Table, scrolls sideways");
+      wrap.append(t);
+      return wrap;
+    }
+
+    // Paragraphs (lines joined until a blank line), "- " or "* " lists,
+    // headings (# to ### as h3, #### and deeper as h4: the card's title is the
+    // h2) and pipe tables. Nothing else is interpreted.
+    function markdown(body) {
+      const fragment = doc.createDocumentFragment();
+      let paragraph = [];
+      let items = null;
+      const flush = () => {
+        if (paragraph.length === 0) return;
+        const p = node("p");
+        paragraph.forEach((line, i) => {
+          if (i > 0) p.append(" ");
+          p.append(inline(line));
+        });
+        fragment.append(p);
+        paragraph = [];
+      };
+      const lines = body
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((raw) => raw.trim());
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const item = line.match(/^[-*]\s+(.*)$/);
+        const heading = line.match(/^(#{1,6})\s+(.*)$/);
+        if (line.startsWith("|") && ALIGN_ROW.test(lines[i + 1] || "") && lines[i + 1].includes("-")) {
+          flush();
+          items = null;
+          let end = i + 2;
+          while (end < lines.length && lines[end].startsWith("|")) end += 1;
+          fragment.append(table(lines.slice(i, end)));
+          i = end - 1;
+        } else if (heading) {
+          flush();
+          items = null;
+          const h = node(heading[1].length >= 4 ? "h4" : "h3", "admin-report-heading");
+          h.append(inline(heading[2]));
+          fragment.append(h);
+        } else if (item) {
+          flush();
+          if (!items) {
+            items = node("ul");
+            fragment.append(items);
+          }
+          const li = node("li");
+          li.append(inline(item[1]));
+          items.append(li);
+        } else if (line === "") {
+          flush();
+          items = null;
+        } else {
+          items = null;
+          paragraph.push(line);
+        }
+      }
+      flush();
+      return fragment;
+    }
+    return markdown;
   }
 
   // ---------- Sections ----------
@@ -250,11 +451,109 @@ const AdminData = (() => {
     target.replaceChildren(latest, toggle, all);
   }
 
-  function render(doc, data, now) {
+  // ---------- Reports (#660): grouped by day, newest open, older on request ----------
+
+  const reportDay = (report) => {
+    const t = Date.parse(report && report.date);
+    return Number.isNaN(t) ? "Undated" : new Date(t).toISOString().slice(0, 10);
+  };
+
+  function reportCard(doc, markdown, report, open) {
+    const details = el(doc, "details", "admin-report-card");
+    details.open = open;
+    const summary = el(doc, "summary", "admin-report-head");
+    const t = Date.parse(report.date);
+    summary.append(el(doc, "strong", null, Number.isNaN(t) ? "Report" : `${new Date(t).toISOString().slice(11, 16)} UTC`));
+    const body = el(doc, "div", "admin-report-body");
+    body.append(markdown(typeof report.body === "string" ? report.body : ""));
+    // Only a validated comment id becomes a link.
+    if (Number.isInteger(report.id) && report.id > 0) {
+      const source = el(doc, "p", "admin-meta");
+      const a = el(doc, "a", null, "Open on GitHub");
+      a.href = `${REPO}/issues/${REPORTS_ISSUE}#issuecomment-${report.id}`;
+      a.rel = "noopener noreferrer";
+      source.append(a);
+      body.append(source);
+    }
+    details.append(summary, body);
+    const li = el(doc, "li", "admin-report");
+    li.append(details);
+    return li;
+  }
+
+  function renderReports(doc, data, fetcher) {
+    const target = doc.getElementById("admin-reports");
+    if (!target) return;
+    const first = Array.isArray(data.reports) ? data.reports : null;
+    if (!first) {
+      target.replaceChildren(el(doc, "p", "admin-empty", "Not available in this build."));
+      return;
+    }
+    if (first.length === 0) {
+      target.replaceChildren(el(doc, "p", "admin-empty", "No reports yet."));
+      return;
+    }
+    const markdown = markdownFor(doc);
+    const days = el(doc, "div", "admin-report-days");
+    const lists = new Map();
+    const shownIds = new Set();
+    let opened = false;
+    let oldest = null;
+    const add = (report) => {
+      const day = reportDay(report);
+      if (!lists.has(day)) {
+        const ul = el(doc, "ul", "admin-list");
+        lists.set(day, ul);
+        days.append(el(doc, "h3", "admin-subhead", day === "Undated" ? day : `${day} (UTC)`), ul);
+      }
+      lists.get(day).append(reportCard(doc, markdown, report, !opened));
+      opened = true;
+      if (Number.isInteger(report.id)) shownIds.add(report.id);
+      if (typeof report.date === "string" && (oldest === null || report.date < oldest)) oldest = report.date;
+    };
+    first.forEach(add);
+    const status = el(doc, "p", "admin-meta");
+    const more = el(doc, "button", "button button-small button-outline", "Load older reports");
+    more.type = "button";
+    let archive = null;
+    more.addEventListener("click", async () => {
+      more.disabled = true;
+      try {
+        if (archive === null) {
+          const response = await fetcher("/admin-reports.json", { cache: "no-store" });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const file = await response.json();
+          archive = file && Array.isArray(file.reports) ? file.reports : [];
+        }
+        const older = archive.filter(
+          (r) => r && !shownIds.has(r.id) && typeof r.date === "string" && (oldest === null || r.date < oldest),
+        );
+        const next = [];
+        const seen = new Set();
+        for (const report of older) {
+          const day = reportDay(report);
+          if (!seen.has(day) && seen.size === OLDER_DAYS) break;
+          seen.add(day);
+          next.push(report);
+        }
+        next.forEach(add);
+        const left = older.length - next.length;
+        status.textContent = left > 0 ? `${left} older report(s) left.` : "No older reports.";
+        more.hidden = left === 0;
+      } catch (error) {
+        status.textContent = `Older reports couldn't be loaded (${error.message}).`;
+      }
+      more.disabled = false;
+    });
+    target.replaceChildren(days, more, status);
+  }
+
+  function render(doc, data, now, fetcher) {
     renderNeeds(doc, data, now);
     renderCards(doc, data, now);
     renderThroughput(doc, data);
     renderRules(doc, data);
+    renderReports(doc, data, fetcher || (() => Promise.reject(new Error("no fetch"))));
   }
 
   function renderError(doc, message) {
@@ -268,7 +567,7 @@ const AdminData = (() => {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       if (!data || typeof data !== "object") throw new Error("not an object");
-      render(doc, data, Date.now());
+      render(doc, data, Date.now(), fetcher);
     } catch (error) {
       renderError(doc, `The admin data couldn't be loaded (${error.message}).`);
     }

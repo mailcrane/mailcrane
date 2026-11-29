@@ -1,33 +1,70 @@
 {
-  "_comment": "The allow-list for static/admin-data.json (#689), a public file. update_admin.py refuses to publish any field not listed here. Only data already public on GitHub may be added. Never add a field from Synapse, Claude Docs or seat memory, an email address, review text, or another issue or PR body. Fields marked text are scanned for emails, tokens and Synapse ids.",
+  "_comment": "The allow-list for static/admin-data.json (#689) and, through defs.reports_file, static/admin-reports.json (#660), a public file. update_admin.py refuses to publish any field not listed here. Only data already public on GitHub may be added. Never add a field from Synapse, Claude Docs or seat memory, an email address, review text, or another issue or PR body. Fields marked text are scanned for emails, tokens and Synapse ids.",
   "type": "object",
   "fields": {
-    "schema": {"type": "int"},
-    "needs_human": {"nullable": true, "type": "list", "max": 25, "items": {"$ref": "need"}},
-    "needs_lead": {"nullable": true, "type": "list", "max": 25, "items": {"$ref": "need"}},
+    "schema": {
+      "type": "int"
+    },
+    "needs_human": {
+      "nullable": true,
+      "type": "list",
+      "max": 25,
+      "items": {
+        "$ref": "need"
+      }
+    },
+    "needs_lead": {
+      "nullable": true,
+      "type": "list",
+      "max": 25,
+      "items": {
+        "$ref": "need"
+      }
+    },
     "merged": {
       "nullable": true,
       "type": "object",
       "fields": {
-        "today": {"type": "int"},
-        "hours_today": {"type": "list", "max": 24, "items": {"type": "int"}},
+        "today": {
+          "type": "int"
+        },
+        "hours_today": {
+          "type": "list",
+          "max": 24,
+          "items": {
+            "type": "int"
+          }
+        },
         "days": {
           "type": "list",
           "max": 7,
           "items": {
             "type": "object",
             "fields": {
-              "date": {"type": "string", "pattern": "\\d{4}-\\d{2}-\\d{2}"},
-              "count": {"type": "int"}
+              "date": {
+                "type": "string",
+                "pattern": "\\d{4}-\\d{2}-\\d{2}"
+              },
+              "count": {
+                "type": "int"
+              }
             }
           }
         },
         "open_to_merge_minutes": {
           "type": "object",
           "fields": {
-            "median": {"type": "number", "nullable": true},
-            "p90": {"type": "number", "nullable": true},
-            "count": {"type": "int"}
+            "median": {
+              "type": "number",
+              "nullable": true
+            },
+            "p90": {
+              "type": "number",
+              "nullable": true
+            },
+            "count": {
+              "type": "int"
+            }
           }
         }
       }
@@ -36,17 +73,40 @@
       "nullable": true,
       "type": "object",
       "fields": {
-        "runs": {"type": "int"},
-        "failure_rate": {"type": "number", "nullable": true},
-        "median_minutes": {"type": "number", "nullable": true},
+        "runs": {
+          "type": "int"
+        },
+        "failure_rate": {
+          "type": "number",
+          "nullable": true
+        },
+        "median_minutes": {
+          "type": "number",
+          "nullable": true
+        },
         "main_latest": {
           "nullable": true,
           "type": "object",
           "fields": {
-            "sha": {"type": "string", "pattern": "[0-9a-f]{0,40}"},
-            "conclusion": {"type": "string", "nullable": true, "max": 20},
-            "at": {"$ref": "time", "nullable": true},
-            "first_failed_step": {"type": "string", "nullable": true, "max": 200, "text": true}
+            "sha": {
+              "type": "string",
+              "pattern": "[0-9a-f]{0,40}"
+            },
+            "conclusion": {
+              "type": "string",
+              "nullable": true,
+              "max": 20
+            },
+            "at": {
+              "$ref": "time",
+              "nullable": true
+            },
+            "first_failed_step": {
+              "type": "string",
+              "nullable": true,
+              "max": 200,
+              "text": true
+            }
           }
         }
       }
@@ -58,9 +118,18 @@
       "items": {
         "type": "object",
         "fields": {
-          "number": {"type": "int"},
-          "title": {"type": "string", "max": 200, "text": true},
-          "date": {"$ref": "time", "nullable": true}
+          "number": {
+            "type": "int"
+          },
+          "title": {
+            "type": "string",
+            "max": 200,
+            "text": true
+          },
+          "date": {
+            "$ref": "time",
+            "nullable": true
+          }
         }
       }
     },
@@ -69,30 +138,109 @@
       "type": "list",
       "max": 40,
       "items": {
-        "type": "object",
-        "fields": {
-          "date": {"$ref": "time", "nullable": true},
-          "body": {"type": "string", "max": 20000, "text": true}
-        }
+        "$ref": "report"
       }
     },
-    "dropped": {"type": "int"},
-    "errors": {"type": "list", "max": 20, "items": {"type": "string", "max": 200, "text": true}},
-    "generated_at": {"$ref": "time"},
-    "website_sha": {"type": "string", "nullable": true, "pattern": "[0-9a-f]{40}"},
-    "main_inputs": {"type": "string", "nullable": true, "pattern": "[0-9a-f]{64}"},
-    "input_hash": {"type": "string", "pattern": "[0-9a-f]{64}"}
+    "dropped": {
+      "type": "int"
+    },
+    "errors": {
+      "type": "list",
+      "max": 20,
+      "items": {
+        "type": "string",
+        "max": 200,
+        "text": true
+      }
+    },
+    "generated_at": {
+      "$ref": "time"
+    },
+    "website_sha": {
+      "type": "string",
+      "nullable": true,
+      "pattern": "[0-9a-f]{40}"
+    },
+    "main_inputs": {
+      "type": "string",
+      "nullable": true,
+      "pattern": "[0-9a-f]{64}"
+    },
+    "input_hash": {
+      "type": "string",
+      "pattern": "[0-9a-f]{64}"
+    }
   },
   "defs": {
-    "time": {"type": "string", "pattern": "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z"},
+    "time": {
+      "type": "string",
+      "pattern": "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z"
+    },
     "need": {
       "type": "object",
       "fields": {
-        "number": {"type": "int"},
-        "title": {"type": "string", "max": 300, "text": true},
-        "kind": {"type": "string", "enum": ["pr", "issue"]},
-        "label": {"type": "string", "enum": ["needs-human", "needs-decision", "needs-lead"]},
-        "since": {"$ref": "time", "nullable": true}
+        "number": {
+          "type": "int"
+        },
+        "title": {
+          "type": "string",
+          "max": 300,
+          "text": true
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pr",
+            "issue"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "enum": [
+            "needs-human",
+            "needs-decision",
+            "needs-lead"
+          ]
+        },
+        "since": {
+          "$ref": "time",
+          "nullable": true
+        }
+      }
+    },
+    "report": {
+      "type": "object",
+      "fields": {
+        "id": {
+          "type": "int"
+        },
+        "date": {
+          "$ref": "time",
+          "nullable": true
+        },
+        "body": {
+          "type": "string",
+          "max": 20000,
+          "text": true
+        }
+      }
+    },
+    "reports_file": {
+      "type": "object",
+      "fields": {
+        "schema": {
+          "type": "int"
+        },
+        "generated_at": {
+          "$ref": "time"
+        },
+        "reports": {
+          "type": "list",
+          "max": 5000,
+          "items": {
+            "$ref": "report"
+          }
+        }
       }
     }
   }

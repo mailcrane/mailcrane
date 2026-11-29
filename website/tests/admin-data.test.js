@@ -38,7 +38,8 @@ class Element {
     return this.attributes[name];
   }
   append(...nodes) {
-    nodes.forEach((n) => this.children.push(n));
+    // Strings become text nodes, as in the DOM.
+    nodes.forEach((n) => this.children.push(typeof n === "string" ? new Text(n) : n));
   }
   replaceChildren(...nodes) {
     this._text = "";
@@ -59,12 +60,21 @@ class Element {
   }
 }
 
+class Text extends Element {
+  constructor(text) {
+    super("#text");
+    this._text = String(text);
+  }
+}
+
 function makeDocument(ids) {
   const roots = Object.fromEntries(ids.map((id) => [id, new Element("div")]));
   return {
     roots,
     createElement: (tag) => new Element(tag),
     createElementNS: (ns, tag) => new Element(tag, ns),
+    createTextNode: (text) => new Text(text),
+    createDocumentFragment: () => new Element("#fragment"),
     getElementById: (id) => roots[id] || null,
   };
 }
@@ -116,13 +126,16 @@ function fixture() {
   };
 }
 
-const IDS = ["admin-needs", "admin-cards", "admin-throughput", "admin-rules"];
+const IDS = ["admin-needs", "admin-cards", "admin-throughput", "admin-rules", "admin-reports"];
 
-function rendered(data, now = NOW) {
+function rendered(data, now = NOW, fetcher) {
   const doc = makeDocument(IDS);
-  AdminData.render(doc, data, now);
+  AdminData.render(doc, data, now, fetcher);
   return doc;
 }
+
+const report = (id, date, body) => ({ id, date, body: body || `**mailbot.lead: report ${id}**
+All fine.` });
 
 test("a hostile title is shown as text, never as an element", () => {
   const doc = rendered(fixture());
@@ -244,4 +257,104 @@ test("a failed load shows an error instead of throwing", async () => {
   assert.ok(doc.roots["admin-cards"].textContent.includes("HTTP 404"));
   await AdminData.load(doc, async () => ({ ok: true, json: async () => null }));
   assert.ok(doc.roots["admin-cards"].textContent.includes("couldn't be loaded"));
+});
+
+// ---------- Reports (#660) ----------
+
+const REPORT_BODY = [
+  "**mailbot.lead: report, 2026-11-29 06:00 UTC (hourly)**",
+  "",
+  "### Headline",
+  "7 merges, see #874 and [the board](https://github.com/mailcrane/mailcrane/projects) or [bad](javascript:alert(1)).",
+  "",
+  "| Metric | Better | Before | After |",
+  "|---|---|---|---|",
+  "| Disk free | ↑better | 50 GB | 63 GB ▲ |",
+  "",
+  "- one `code` item",
+  "- " + XSS,
+].join("\n");
+
+test("reports: grouped by day, the newest open, Markdown as DOM nodes only", () => {
+  const data = fixture();
+  data.reports = [
+    report(3, "2026-11-29T06:00:00Z", REPORT_BODY),
+    report(2, "2026-11-29T05:00:00Z"),
+    report(1, "2026-11-28T23:00:00Z"),
+  ];
+  const root = rendered(data).roots["admin-reports"];
+  const headings = root.findAll((e) => e.tagName === "h3" && e.className === "admin-subhead").map((h) => h.textContent);
+  assert.deepStrictEqual(headings, ["2026-11-29 (UTC)", "2026-11-28 (UTC)"]);
+  const cards = root.findAll((e) => e.tagName === "details");
+  assert.deepStrictEqual(cards.map((c) => c.open), [true, false, false]);
+  assert.ok(cards[0].textContent.startsWith("06:00 UTC"));
+  // The table, the trend marker, the list and the heading are built; no HTML from the body.
+  assert.strictEqual(cards[0].findAll((e) => e.tagName === "table").length, 1);
+  assert.strictEqual(cards[0].findAll((e) => e.className.startsWith("admin-trend admin-trend-good")).length, 1);
+  assert.strictEqual(cards[0].findAll((e) => e.tagName === "h3" && e.className === "admin-report-heading").length, 1);
+  assert.ok(cards[0].textContent.includes(XSS));
+  assert.strictEqual(root.findAll((e) => e.tagName === "img").length, 0);
+  // Links: http(s) and #123 only; javascript: stays text; the source link uses the comment id.
+  const hrefs = cards[0].findAll((e) => e.tagName === "a").map((a) => a.href);
+  assert.deepStrictEqual(hrefs, [
+    "https://github.com/mailcrane/mailcrane/issues/874",
+    "https://github.com/mailcrane/mailcrane/projects",
+    "https://github.com/mailcrane/mailcrane/issues/561#issuecomment-3",
+  ]);
+  assert.ok(cards[0].textContent.includes("bad"));
+});
+
+test("reports: a report without a valid id gets no source link", () => {
+  const data = fixture();
+  data.reports = [{ id: "x", date: "2026-11-29T06:00:00Z", body: "**mailbot.lead: report** ok" }];
+  const root = rendered(data).roots["admin-reports"];
+  assert.strictEqual(root.findAll((e) => e.tagName === "a").length, 0);
+});
+
+test("reports: Load older adds three more days at a time from admin-reports.json", async () => {
+  const data = fixture();
+  data.reports = [report(10, "2026-11-29T06:00:00Z")];
+  const archive = [
+    report(10, "2026-11-29T06:00:00Z"),
+    report(9, "2026-11-28T12:00:00Z"),
+    report(8, "2026-11-28T11:00:00Z"),
+    report(7, "2026-11-27T12:00:00Z"),
+    report(6, "2026-11-26T12:00:00Z"),
+    report(5, "2026-11-25T12:00:00Z"),
+  ];
+  const asked = [];
+  const fetcher = async (url) => {
+    asked.push(url);
+    return { ok: true, json: async () => ({ schema: 1, generated_at: "2026-11-29T06:00:00Z", reports: archive }) };
+  };
+  const root = rendered(data, NOW, fetcher).roots["admin-reports"];
+  const [, more, status] = root.children;
+  await more.listeners.click[0]();
+  let ids = root.findAll((e) => e.tagName === "details").map((d) => d.textContent.match(/report (\d+)/)[1]);
+  assert.deepStrictEqual(ids, ["10", "9", "8", "7", "6"]); // 28th, 27th and 26th: three days
+  assert.strictEqual(status.textContent, "1 older report(s) left.");
+  await more.listeners.click[0]();
+  ids = root.findAll((e) => e.tagName === "details").map((d) => d.textContent.match(/report (\d+)/)[1]);
+  assert.deepStrictEqual(ids, ["10", "9", "8", "7", "6", "5"]);
+  assert.strictEqual(status.textContent, "No older reports.");
+  assert.strictEqual(more.hidden, true);
+  assert.deepStrictEqual(asked, ["/admin-reports.json"]); // fetched once
+});
+
+test("reports: a failed archive load says so", async () => {
+  const data = fixture();
+  data.reports = [report(1, "2026-11-29T06:00:00Z")];
+  const root = rendered(data, NOW, async () => ({ ok: false, status: 404 })).roots["admin-reports"];
+  const [, more, status] = root.children;
+  await more.listeners.click[0]();
+  assert.ok(status.textContent.includes("HTTP 404"));
+  assert.strictEqual(more.disabled, false);
+});
+
+test("reports: none, or not in this build", () => {
+  const data = fixture();
+  data.reports = [];
+  assert.ok(rendered(data).roots["admin-reports"].textContent.includes("No reports yet."));
+  data.reports = null;
+  assert.ok(rendered(data).roots["admin-reports"].textContent.includes("Not available"));
 });
