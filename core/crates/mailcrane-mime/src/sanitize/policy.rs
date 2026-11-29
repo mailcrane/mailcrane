@@ -94,7 +94,13 @@ pub(super) const GENERIC_ATTRIBUTES: &[&str] = &["style", "title", "dir", "lang"
 /// Attributes allowed on one tag.
 pub(super) const TAG_ATTRIBUTES: &[(&str, &[&str])] = &[
     ("a", &["href"]),
-    ("img", &["src", "alt", "width", "height"]),
+    // align, border, hspace, vspace: old-style image layout (#958, the lead's decision).
+    (
+        "img",
+        &[
+            "src", "alt", "width", "height", "align", "border", "hspace", "vspace",
+        ],
+    ),
     ("font", &["color", "face", "size"]),
     ("p", &["align"]),
     ("div", &["align"]),
@@ -122,6 +128,8 @@ pub(super) const TAG_ATTRIBUTES: &[(&str, &[&str])] = &[
         "td",
         &[
             "align", "valign", "bgcolor", "width", "height", "colspan", "rowspan",
+            // Keeps a price or date on one line (#958).
+            "nowrap",
         ],
     ),
     (
@@ -210,6 +218,48 @@ pub(super) const CSS_PROPERTIES: &[&str] = &[
     "list-style-type",
     "table-layout",
 ];
+
+/// Layout properties kept only with one of their listed keyword values
+/// (#958, the lead's decision): enough for real email layouts (columns that
+/// float, preheaders hidden with `display:none`, cells that clip or wrap),
+/// and nothing that positions content over other content. `position` stays
+/// out.
+pub(super) const KEYWORD_CSS_PROPERTIES: &[(&str, &[&str])] = &[
+    (
+        "display",
+        &[
+            "none",
+            "block",
+            "inline",
+            "inline-block",
+            "table",
+            "table-row",
+            "table-cell",
+            "list-item",
+        ],
+    ),
+    ("float", &["left", "right", "none"]),
+    ("clear", &["left", "right", "both", "none"]),
+    ("box-sizing", &["content-box", "border-box"]),
+    ("overflow", &["visible", "hidden", "clip", "auto", "scroll"]),
+    (
+        "overflow-x",
+        &["visible", "hidden", "clip", "auto", "scroll"],
+    ),
+    (
+        "overflow-y",
+        &["visible", "hidden", "clip", "auto", "scroll"],
+    ),
+    (
+        "word-break",
+        &["normal", "break-all", "keep-all", "break-word"],
+    ),
+    ("overflow-wrap", &["normal", "break-word", "anywhere"]),
+];
+
+/// `background` (the shorthand) is kept only when its value is a single
+/// colour (#958): never an image, gradient or position.
+pub(super) const COLOUR_ONLY_CSS_PROPERTIES: &[&str] = &["background"];
 
 /// CSS functions allowed in values. `url(` and `expression(` are not.
 pub(super) const CSS_FUNCTIONS: &[&str] = &["rgb", "rgba", "hsl", "hsla"];

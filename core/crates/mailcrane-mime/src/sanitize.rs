@@ -371,12 +371,43 @@ fn filter_style(style: &str, is_img: bool) -> String {
             continue;
         }
         let allowed = policy::CSS_PROPERTIES.contains(&name.as_str())
+            || keyword_allowed(&name, value)
+            || (policy::COLOUR_ONLY_CSS_PROPERTIES.contains(&name.as_str()) && is_colour(value))
             || (is_img && hides_image(&name, value));
         if allowed && css_value_is_safe(value) {
             out.push(format!("{name}:{value}"));
         }
     }
     out.join(";")
+}
+
+/// A layout property from [`policy::KEYWORD_CSS_PROPERTIES`] with one of its
+/// keyword values (`!important` allowed) (#958).
+fn keyword_allowed(name: &str, value: &str) -> bool {
+    let v = squash(value);
+    let v = v.strip_suffix("!important").unwrap_or(&v);
+    policy::KEYWORD_CSS_PROPERTIES
+        .iter()
+        .find(|(property, _)| *property == name)
+        .is_some_and(|(_, keywords)| keywords.contains(&v))
+}
+
+/// One colour: `#` and 3, 4, 6 or 8 hex digits, a colour name, or an
+/// allow-listed colour function with only numbers inside (#958).
+fn is_colour(value: &str) -> bool {
+    let v = squash(value);
+    let v = v.strip_suffix("!important").unwrap_or(&v);
+    if let Some(hex) = v.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some((function, rest)) = v.split_once('(') {
+        return policy::CSS_FUNCTIONS.contains(&function)
+            && rest.strip_suffix(')').is_some_and(|args| {
+                args.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%' | '/' | '-'))
+            });
+    }
+    !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphabetic())
 }
 
 fn hides_image(name: &str, value: &str) -> bool {

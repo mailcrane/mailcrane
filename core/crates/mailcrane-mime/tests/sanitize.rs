@@ -564,3 +564,119 @@ fn sanitize_link_collection_is_capped_and_changes_nothing() {
     );
     assert_eq!(odd.links.len(), 2);
 }
+
+// #958 (the lead's decision): layout properties for real email layouts, each kept only with safe values.
+
+fn style_kept(style: &str) -> String {
+    let out = run(&format!("<div style=\"{style}\">x</div>"), false);
+    out.html
+}
+
+#[test]
+fn layout_keywords_are_kept() {
+    for (style, kept) in [
+        ("display:block", "display:block"),
+        ("display:none", "display:none"),
+        ("display:inline-block", "display:inline-block"),
+        ("float:left", "float:left"),
+        ("clear:both", "clear:both"),
+        ("box-sizing:border-box", "box-sizing:border-box"),
+        ("overflow:hidden", "overflow:hidden"),
+        ("overflow-x:auto", "overflow-x:auto"),
+        ("overflow-y:scroll", "overflow-y:scroll"),
+        ("word-break:break-all", "word-break:break-all"),
+        ("overflow-wrap:anywhere", "overflow-wrap:anywhere"),
+    ] {
+        let out = style_kept(style);
+        assert!(out.contains(kept), "{style} was dropped: {out}");
+    }
+}
+
+#[test]
+fn layout_properties_with_other_values_are_dropped() {
+    for style in [
+        "display:-webkit-box",
+        "display:flex",
+        "display:contents",
+        "float:center",
+        "float:expression(alert(1))",
+        "clear:everything",
+        "box-sizing:padding-box",
+        "overflow:overlay",
+        "word-break:auto-phrase",
+        "overflow-wrap:url(x)",
+        // Still dropped entirely: it could put content over other content.
+        "position:absolute",
+        "position:fixed",
+    ] {
+        let out = style_kept(style);
+        assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}
+
+#[test]
+fn background_keeps_a_colour_and_nothing_else() {
+    for (style, kept) in [
+        ("background:#fff", "background:#fff"),
+        ("background:#1a73e8", "background:#1a73e8"),
+        ("background:red", "background:red"),
+        (
+            "background:rgb(26, 115, 232)",
+            "background:rgb(26, 115, 232)",
+        ),
+    ] {
+        let out = style_kept(style);
+        assert!(out.contains(kept), "{style} was dropped: {out}");
+    }
+    for style in [
+        "background:url(https://example.org/x.png)",
+        "background:red url(https://example.org/x.png)",
+        "background:linear-gradient(red, blue)",
+        "background:#fff no-repeat",
+        "background:image-set(x)",
+        "background:#ggg",
+        "background:var(--x)",
+    ] {
+        let out = style_kept(style);
+        assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}
+
+#[test]
+fn layout_attributes_are_kept_only_where_allowed() {
+    let out = run(
+        "<table><tr><td nowrap>€ 19,90</td></tr></table>\
+         <img src=\"cid:a@example.org\" align=\"left\" border=\"0\" hspace=\"8\" vspace=\"4\" width=\"40\" height=\"40\">",
+        false,
+    );
+    assert!(out.html.contains("nowrap"), "{}", out.html);
+    for attr in [
+        "align=\"left\"",
+        "border=\"0\"",
+        "hspace=\"8\"",
+        "vspace=\"4\"",
+    ] {
+        assert!(out.html.contains(attr), "img {attr} dropped: {}", out.html);
+    }
+    // Not on other tags.
+    let out = run(
+        "<div nowrap hspace=\"8\" vspace=\"4\" border=\"1\">x</div>",
+        false,
+    );
+    for attr in ["nowrap", "hspace", "vspace", "border"] {
+        assert!(!out.html.contains(attr), "div kept {attr}: {}", out.html);
+    }
+}
+
+#[test]
+fn style_blocks_class_and_the_messages_viewport_still_go() {
+    // #958: these stay dropped; scoped CSS would be its own design.
+    let out = run(
+        "<meta name=\"viewport\" content=\"width=600\"><style>@media (max-width:600px){.c{display:block}}</style>\
+         <div class=\"c\">x</div>",
+        false,
+    );
+    assert!(!out.html.contains("viewport"), "{}", out.html);
+    assert!(!out.html.contains("@media"), "{}", out.html);
+    assert!(!out.html.contains("class"), "{}", out.html);
+}
