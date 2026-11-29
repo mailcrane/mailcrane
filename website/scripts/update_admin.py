@@ -361,6 +361,8 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
     since = iso(now - timedelta(hours=EXIT_HOURS))
     waits: list[float] = []
     to_merge: list[float] = []
+    # Counts only, for the build log: which step found nothing, if the result is empty.
+    seen = {"prs": 0, "with_status": 0, "cleared_any": 0, "cleared_fleet": 0, "green": 0, "queued": 0}
     after = None
     for _ in range(10):
         data = query(LEAD_WAIT_QUERY, {"q": f"repo:{REPOSITORY} is:pr is:merged merged:>={since}", "after": after})
@@ -374,6 +376,11 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
             commits = ((pr.get("commits") or {}).get("nodes") or [{}])
             commit = (commits[-1] or {}).get("commit") or {}
             contexts = ((commit.get("status") or {}).get("contexts")) or []
+            seen["prs"] += 1
+            seen["with_status"] += bool(contexts)
+            seen["cleared_any"] += any(
+                isinstance(c, dict) and c.get("context") == REVIEW_STATUS and c.get("state") == "SUCCESS" for c in contexts
+            )
             cleared = [
                 parse_time(c.get("createdAt"))
                 for c in contexts
@@ -383,6 +390,7 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
                 and ((c.get("creator") or {}).get("login") == fleet)
             ]
             cleared = [t for t in cleared if t]
+            seen["cleared_fleet"] += bool(cleared)
             if not cleared or merged_at is None:
                 continue
             cleared_at = max(cleared)
@@ -401,6 +409,8 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
                 if isinstance(e, dict)
             ]
             queued = [t for t in queued if t]
+            seen["green"] += bool(green)
+            seen["queued"] += bool(queued)
             if not green or not queued:
                 continue
             ready = max(cleared_at, max(green))
@@ -411,6 +421,7 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
         if not page.get("hasNextPage"):
             break
         after = page.get("endCursor")
+    print("admin-data: exit inputs " + ", ".join(f"{k} {v}" for k, v in seen.items()), file=sys.stderr)
     return {
         "hours": EXIT_HOURS,
         "lead_wait_p90": percentile(waits, 0.9),
