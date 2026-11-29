@@ -1,0 +1,1 @@
+The website's feature cards show real screenshots in light and dark, open as a panel with larger screenshots, and list the features merged on 29 November; the iCloud guide has its first real-phone test (#994).

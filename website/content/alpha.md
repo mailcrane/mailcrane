@@ -34,7 +34,7 @@ Gmail accounts use **Sign in with Google**. Your password goes to Google in your
 
 ## Other email providers
 
-Accounts that use IMAP and SMTP with a password work normally: your own mail server, Fastmail, iCloud, Yahoo and many more. Mailcrane looks up your provider's settings from your address, or you can enter them yourself. See the [provider guides](@/docs/providers/_index.md).
+Accounts that use IMAP and SMTP with a password work normally: your own mail server, Fastmail, iCloud, Yahoo and many more. Mailcrane looks up your provider's settings from your address, or you can enter them yourself. See the [provider guides](@/docs/providers/_index.md). **iCloud Mail** has been tested on a real phone: see its [guide](@/docs/providers/icloud.md).
 
 Many providers want an **app password** rather than your normal one when two-step sign-in is on: iCloud, Yahoo and Fastmail do. Make one in your provider's account settings and use it in Mailcrane. If setup says "This provider won't take this password from Mailcrane", that's what it needs: create an app password, or sign in to your account once in a web browser, then try again.
 

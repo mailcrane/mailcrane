@@ -45,14 +45,74 @@ systemColorScheme.addEventListener("change", (event) => {
   }
 });
 
-// /features/ (#688): a link to a feature card (/features/#trackers-blocked)
-// opens that card. Without JavaScript the card is still there, closed.
+// /features/ (#994): each card opens its details in one dialog. Without JavaScript, or without
+// <dialog> support, the cards open in place (each is a <details>), as before. A link to a card
+// (/features/#trackers-blocked) opens it.
+const featureDialog = document.getElementById("feature-dialog");
+const canDialog = featureDialog && typeof featureDialog.showModal === "function";
+let featureOpener = null;
+
+function openFeature(card) {
+  const details = card.querySelector("details.feature-more");
+  if (!canDialog) {
+    if (details) details.open = true;
+    return;
+  }
+  const title = card.querySelector("h3");
+  const status = title ? title.querySelector(".stage-tag") : null;
+  const text = card.querySelector(":scope > p");
+  const body = card.querySelector("[data-feature-body]");
+  // Text only from the page's own card, copied as text or as a copy of its own markup.
+  const titleText = title ? Array.from(title.childNodes).filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join("").trim() : "";
+  featureDialog.querySelector(".feature-dialog-title").textContent = titleText;
+  const statusSlot = featureDialog.querySelector(".feature-dialog-status");
+  statusSlot.replaceChildren(...(status ? [status.cloneNode(true)] : []));
+  featureDialog.querySelector(".feature-dialog-text").textContent = text ? text.textContent : "";
+  const bodySlot = featureDialog.querySelector(".feature-dialog-body");
+  bodySlot.replaceChildren(...(body ? [body.cloneNode(true)] : []));
+  bodySlot.querySelectorAll("img").forEach((img) => img.removeAttribute("loading"));
+  featureOpener = card.querySelector("summary");
+  if (featureOpener) featureOpener.setAttribute("aria-expanded", "true");
+  if (!featureDialog.open) featureDialog.showModal();
+  featureDialog.querySelector(".feature-dialog-close").focus();
+  if (card.id && window.location.hash !== `#${card.id}`) {
+    history.replaceState(null, "", `#${card.id}`);
+  }
+}
+
+if (canDialog) {
+  document.querySelectorAll(".feature-card").forEach((card) => {
+    const summary = card.querySelector("summary.feature-card-box");
+    if (!summary) return;
+    summary.setAttribute("aria-haspopup", "dialog");
+    summary.setAttribute("aria-expanded", "false");
+    summary.addEventListener("click", (event) => {
+      event.preventDefault();
+      openFeature(card);
+    });
+  });
+
+  featureDialog.querySelector(".feature-dialog-close").addEventListener("click", () => featureDialog.close());
+  // A click on the backdrop (the dialog itself, outside its inner box) closes it.
+  featureDialog.addEventListener("click", (event) => {
+    if (event.target === featureDialog) featureDialog.close();
+  });
+  // Esc closes a modal dialog natively; either way, focus goes back to the card.
+  featureDialog.addEventListener("close", () => {
+    if (featureOpener) {
+      featureOpener.setAttribute("aria-expanded", "false");
+      featureOpener.focus();
+    }
+    featureDialog.querySelector(".feature-dialog-body").replaceChildren();
+    if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
+  });
+}
+
 function openLinkedFeature() {
   const id = decodeURIComponent(window.location.hash.slice(1));
   if (!id) return;
   const card = document.getElementById(id);
-  const details = card && card.classList.contains("feature-card") ? card.querySelector("details") : null;
-  if (details) details.open = true;
+  if (card && card.classList.contains("feature-card")) openFeature(card);
 }
 
 openLinkedFeature();
