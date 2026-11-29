@@ -1,0 +1,56 @@
+# Closes the issues a merged PR fixes (#897), as a backstop to GitHub's own
+# closing. GitHub closes linked issues as the actor that merged; PRs that
+# auto-queue puts in the merge queue are merged as the roadmap app, whose token
+# has no Issues permission, so their issues stayed open (17 closed by hand on
+# 29 Nov). PRs into website never close issues by themselves either.
+#
+# On each push to main or website it runs scripts/fleet/close-merged.ps1 from
+# the pushed commit: for every merged PR containing a pushed commit, each issue
+# named "Closes/Fixes/Resolves #n" goes through close-issue.ps1, which re-reads
+# GitHub and closes only when a merged PR proves it ("Part of #n" never
+# closes). Nothing here comes from a PR branch: a push to main or website is
+# code that already passed review and the merge guards.
+#
+# Token: the built-in one, with issues write (to comment and close) and read
+# on the rest. The fleet's account (whose PR bodies close-issue.ps1 trusts,
+# rule 96) comes from the repository variable FLEET_ACCOUNT, since this token
+# has no user.
+name: Close merged
+
+on:
+  push:
+    branches: [main, website]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: close-merged
+  cancel-in-progress: false
+
+jobs:
+  close:
+    if: github.repository == 'mailcrane/mailcrane' && vars.FLEET_ACCOUNT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: scripts/fleet
+          persist-credentials: false
+
+      - name: Close the issues the merged PRs fix
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHAS: ${{ join(github.event.commits.*.id, ' ') }}
+          AFTER: ${{ github.event.after }}
+          CLOSE_ISSUE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          DEV_SYNC_SEAT: auto-close
+        run: scripts/fleet/close-merged.ps1 -Repo $env:REPO -Sha "$env:SHAS $env:AFTER"

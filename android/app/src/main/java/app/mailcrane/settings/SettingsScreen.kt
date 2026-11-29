@@ -552,24 +552,3 @@ fun swipeLabel(action: SwipeAction): Int =
         SwipeAction.FLAG -> R.string.swipe_flag
         SwipeAction.MOVE -> R.string.swipe_move
     }
-
-/** The row that opens the rules of [account] (#500): "Rules for <account>", or "Rules" if unknown. */
-@Composable
-internal fun RulesRow(
-    account: String?,
-    onOpen: () -> Unit,
-) {
-    ListItem(
-        headlineContent = {
-            Text(
-                if (account != null) {
-                    stringResource(R.string.rules_settings_row_for, account)
-                } else {
-                    stringResource(R.string.rules_settings_row)
-                },
-            )
-        },
-        supportingContent = { Text(stringResource(R.string.rules_settings_summary)) },
-        modifier = Modifier.clickable(onClick = onOpen),
-    )
-}

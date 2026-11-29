@@ -155,6 +155,24 @@ if ($bad.Count -gt 0) {
     }
     Exit-Refused $why
 }
+# No other check failed on the head either (#890): a green ci-ok once let #850 through with zizmor and
+# fast-fail red. Per check (workflow and name), only its newest run counts, so a job re-run green clears
+# its earlier failure. Not counted: qa-gate (pending until QA, #823) and Auto-queue's queue job (#871).
+$failing = @('FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
+$runs = @($info.statusCheckRollup | Where-Object { $_.name -and $_.name -ne $ciName -and $_.name -ne 'qa-gate' -and
+        -not ($_.name -eq 'queue' -and $_.workflowName -eq 'Auto-queue') })
+foreach ($group in ($runs | Group-Object { "$($_.workflowName)/$($_.name)" })) {
+    # By start time, as DateTime (pwsh parses the timestamps, Windows PowerShell leaves strings).
+    $newest = @($group.Group | Sort-Object { if ($_.startedAt) { [datetime]$_.startedAt } else { [datetime]::MinValue } }) |
+        Select-Object -Last 1
+    if ("$($newest.conclusion)" -in $failing) {
+        $label = if ($newest.workflowName) { "$($newest.workflowName) / $($newest.name)" } else { "$($newest.name)" }
+        $why = "the check $label on the head is $("$($newest.conclusion)".ToLowerInvariant()), though $ciName passed."
+        $first = Get-FirstFailedStep $newest
+        if ($first) { $why += " First failed step: $first." }
+        Exit-Refused $why
+    }
+}
 if ($info.mergeable -eq 'CONFLICTING') { Exit-Refused 'it has a merge conflict.' }
 $threadQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { reviewThreads(first: 100) { nodes { isResolved } } } } }'
 $threads = Invoke-Gh @('api', 'graphql', '-f', "query=$threadQuery", '-f', "o=$owner", '-f', "n=$name", '-F', "p=$Pr",
@@ -192,8 +210,15 @@ if ($DryRun) {
 
 # Queue it on exactly this head (into website: merge it, squashed; that branch has no queue).
 $how = if ($website) { @('--squash') } else { @('--auto') }
-$merged = Invoke-Gh (@('pr', 'merge', "$Pr", '--repo', $Repo) + $how + @('--match-head-commit', $head))
-if ($null -eq $merged) { Exit-Error "gh pr merge failed for #$Pr (see gh's message by running it by hand)." }
+# With gh's own message on failure (#871): "run it by hand" hid why a run went red.
+[string[]] $mergeArgs = @('pr', 'merge', "$Pr", '--repo', $Repo) + $how + @('--match-head-commit', $head)
+$mergeOut = & $gh @mergeArgs 2>&1
+if ($LASTEXITCODE -ne 0) {
+    $why = (@($mergeOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ') -replace '\p{Cc}', ''
+    if ($why.Length -gt 300) { $why = $why.Substring(0, 300) + '...' }
+    if (-not $why) { $why = 'gh printed nothing.' }
+    Exit-Error "gh pr merge failed for #${Pr}: $why"
+}
 
 # What GitHub says now (rule 46).
 $stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'

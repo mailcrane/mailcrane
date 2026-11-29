@@ -13,6 +13,8 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
+#   fast-fail     cancels the rest of the run once a build job has failed
+#                 (#842), so the failed job keeps its failure conclusion
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
 #   ci-ok         passes only if every job above passed or was rightly skipped
 #
@@ -323,13 +325,10 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      # Only to cancel the run when this job fails (the last step).
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The token stays out of .git/config: this job's token can cancel
-          # runs (actions: write), and build code shouldn't reach it.
+          # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -351,16 +350,6 @@ jobs:
 
       - run: cargo xtask ci --strict --only design,fmt,lint,deny
 
-      - name: Cancel the rest of the run
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
-        # Cancelling the run marks this job cancelled too, so first leave an
-        # annotation naming it: it survives the cancel and shows on the PR (#681).
-        run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   test:
     needs: changes
@@ -369,12 +358,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The token stays out of .git/config: this job's token can cancel
-          # runs (actions: write), and build code shouldn't reach it.
+          # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -389,16 +376,6 @@ jobs:
 
       - run: cargo xtask ci --strict --only test
 
-      - name: Cancel the rest of the run
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
-        # Cancelling the run marks this job cancelled too, so first leave an
-        # annotation naming it: it survives the cancel and shows on the PR (#681).
-        run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-lint:
     needs: changes
@@ -407,12 +384,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The token stays out of .git/config: this job's token can cancel
-          # runs (actions: write), and build code shouldn't reach it.
+          # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
       - uses: ./.github/actions/android-setup
@@ -423,16 +398,6 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
-      - name: Cancel the rest of the run
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
-        # Cancelling the run marks this job cancelled too, so first leave an
-        # annotation naming it: it survives the cancel and shows on the PR (#681).
-        run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-test:
     needs: changes
@@ -441,12 +406,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The token stays out of .git/config: this job's token can cancel
-          # runs (actions: write), and build code shouldn't reach it.
+          # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
       - uses: ./.github/actions/android-setup
@@ -466,16 +429,6 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Cancel the rest of the run
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
-        # Cancelling the run marks this job cancelled too, so first leave an
-        # annotation naming it: it survives the cancel and shows on the PR (#681).
-        run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   android-apk:
     needs: changes
@@ -484,12 +437,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The token stays out of .git/config: this job's token can cancel
-          # runs (actions: write), and build code shouldn't reach it.
+          # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
       - uses: ./.github/actions/android-setup
@@ -509,16 +460,6 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Cancel the rest of the run
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
-        # Cancelling the run marks this job cancelled too, so first leave an
-        # annotation naming it: it survives the cancel and shows on the PR (#681).
-        run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   windows:
     needs: changes
@@ -527,12 +468,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The token stays out of .git/config: this job's token can cancel
-          # runs (actions: write), and build code shouldn't reach it.
+          # The token stays out of .git/config: build code shouldn't reach it.
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -549,17 +488,6 @@ jobs:
 
       - run: cargo xtask ci --strict --only fmt,lint,test
 
-      - name: Cancel the rest of the run
-        if: failure()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
-        # Cancelling the run marks this job cancelled too, so first leave an
-        # annotation naming it: it survives the cancel and shows on the PR (#681).
-        run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
 
   # The fleet's scripts are Windows PowerShell; their own tests (fakes, short
   # sleeps, no real build, a test-only mutex) keep them honest (#649, #729).
@@ -572,7 +500,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -597,15 +524,48 @@ jobs:
           }
           Write-Host "$($tests.Count) fleet test scripts passed"
 
-      - name: Cancel the rest of the run
-        if: failure()
-        shell: bash
+  # Fast fail (#842): once a build job has finished with a failure, cancel the
+  # rest of the run to save time (within about a minute: it polls once a
+  # minute). It runs beside the builds and cancels only
+  # after the failed job completed, so that job shows "failure", not
+  # "cancelled" (when it cancelled the run itself, the failed job read as
+  # cancelled and a real failure looked like a concurrency cancel, #816). Only
+  # this job holds actions: write; no build code runs here. It isn't in ci-ok's
+  # needs: ci-ok judges the builds themselves.
+  fast-fail:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the run when a build job fails
         env:
           GH_TOKEN: ${{ github.token }}
-          JOB: ${{ github.job }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
         run: |
-          echo "::error title=Failed: $JOB::$JOB failed; the rest of the run was cancelled to save time"
-          gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}" || true
+          set +e
+          builds='["lint","test","android-lint","android-test","android-apk","windows","fleet"]'
+          while :; do
+            if jobs="$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq .jobs)"; then
+              failed="$(jq -r --argjson b "$builds" \
+                '[.[] | select(.name as $n | $b | index($n)) | select(.conclusion == "failure") | .name][0] // empty' <<< "$jobs")"
+              if [ -n "$failed" ]; then
+                echo "::error title=Failed: $failed::$failed failed; the rest of the run was cancelled to save time"
+                gh run cancel "$RUN" --repo "$REPO"
+                exit 0
+              fi
+              left="$(jq --argjson b "$builds" \
+                '[.[] | select(.name as $n | $b | index($n)) | select(.status != "completed")] | length' <<< "$jobs")"
+              if [ "$left" = 0 ]; then echo "every build job finished; none failed"; exit 0; fi
+            fi
+            # About one call a minute: GITHUB_TOKEN has 1,000 calls an hour per
+            # repository, shared with the labeller, qa-gate and board-sync (#850
+            # review). The jitter keeps concurrent runs from polling together.
+            sleep $((50 + RANDOM % 21))
+          done
 
   ci-ok:
     if: always()
@@ -669,9 +629,9 @@ jobs:
           check "$NEED_WINDOWS" "$WINDOWS"
           check "$NEED_FLEET" "$FLEET"
 
-      # A failed job cancels the rest of the run (fast fail), and that marks the
-      # failed job itself cancelled as well, so the results above can all say
-      # "cancelled". This names the step that really failed (#681). Read-only.
+      # A failed job makes fast-fail cancel the rest of the run (#842), so the
+      # other results above say "cancelled". This names the step that really
+      # failed (#681). Read-only.
       - name: Name the first failed step
         if: failure()
         env:

@@ -29,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -37,7 +38,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +61,8 @@ import app.mailcrane.notify.MailNotifier
 import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.account.SignInAgainBanner
+import app.mailcrane.ui.account.SignInAgainViewModel
+import app.mailcrane.ui.account.UpdatePasswordDialog
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -261,11 +263,31 @@ private fun AccountPageScope.AccountRows(
             read
         }
     val context = LocalContext.current
+    var updatingPassword by rememberSaveable { mutableStateOf(false) }
+    if (updatingPassword) {
+        val signIn = hiltViewModel<SignInAgainViewModel>(key = "sign-in-again-${account.id}")
+        val changed by rememberUpdatedState(onChanged)
+        LaunchedEffect(signIn) {
+            signIn.signedIn.collect {
+                updatingPassword = false
+                changed()
+            }
+        }
+        UpdatePasswordDialog(
+            account = account,
+            viewModel = signIn,
+            onDismiss = {
+                updatingPassword = false
+                signIn.dismissPasswordError()
+            },
+        )
+    }
     AccountRowsContent(
         account = account,
         state = state,
         onNotifications = { openNotificationSettings(context, account) },
         onOpen = { open(it) },
+        onUpdatePassword = { updatingPassword = true },
         signInAgain = { SignInAgainBanner(account, onSignedIn = onChanged) },
         signature = { SignatureSection(account.id) },
         sentCopies = { SaveSentSection(account.id) },
@@ -290,10 +312,12 @@ internal fun AccountRowsContent(
     sentCopies: @Composable () -> Unit,
     colour: @Composable () -> Unit,
     advanced: @Composable () -> Unit,
+    /** Opens Update password for a password account (#766). */
+    onUpdatePassword: () -> Unit = {},
 ) {
     StatusLine(account, state.details?.protocol)
     Highlightable(listOf("sign_in")) {
-        SignInRow(account, state.details?.signIn, state.detailsFailed, signInAgain)
+        SignInRow(account, state.details?.signIn, state.detailsFailed, signInAgain, onUpdatePassword)
     }
     Highlightable(listOf("signature")) { signature() }
     OpeningRow(
@@ -351,8 +375,8 @@ private fun StatusLine(
 }
 
 /**
- * How the account signs in. An OAuth account whose sign-in expired shows #740's Sign in again flow; a
- * password account shows Update password, disabled until #766 lets it change here.
+ * How the account signs in. An account a server signed out shows the Sign in again banner (#740, #766), whose
+ * action fits the account; a password account that's signed in can still change its password here.
  */
 @Composable
 private fun SignInRow(
@@ -360,8 +384,8 @@ private fun SignInRow(
     kind: SignInKind?,
     failed: Boolean,
     signInAgain: @Composable () -> Unit,
+    onUpdatePassword: () -> Unit,
 ) {
-    // needs_sign_in is only ever set for an OAuth account.
     if (account.needsSignIn) {
         SectionTitle(R.string.account_page_sign_in_header)
         signInAgain()
@@ -375,14 +399,9 @@ private fun SignInRow(
         SignInKind.PASSWORD -> {
             ListItem(headlineContent = { Text(stringResource(R.string.account_page_sign_in_password)) })
             ListItem(
-                headlineContent = {
-                    Text(
-                        stringResource(R.string.account_page_update_password),
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = DISABLED_ALPHA),
-                    )
-                },
-                supportingContent = { Text(stringResource(R.string.account_page_update_password_later)) },
-                modifier = Modifier.semantics { disabled() }.testTag("account-update-password"),
+                headlineContent = { Text(stringResource(R.string.account_page_update_password)) },
+                supportingContent = { Text(stringResource(R.string.account_page_update_password_summary)) },
+                modifier = Modifier.clickable(onClick = onUpdatePassword).testTag("account-update-password"),
             )
         }
         null -> ListItem(headlineContent = { Text(stringResource(R.string.account_page_details_failed)) })
@@ -417,8 +436,6 @@ private fun OpeningRow(
     )
 }
 
-private const val DISABLED_ALPHA = 0.38f
-
 /**
  * This account's notification channel in the phone's settings (#775), created first if the account hasn't
  * had a notification yet, so its sound, vibration and display controls are always there (#859 review).
@@ -432,6 +449,8 @@ internal fun openNotificationSettings(
         Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            // Works from any context, not only an Activity's (#776: the test's application context threw).
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {

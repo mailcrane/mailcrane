@@ -23,7 +23,8 @@ seat name from DEV_SYNC_SEAT, then sets the issue's state and state_reason.
 Exit codes: 0 closed (or already closed), 2 refused (the reason is printed), 1 an error.
 
 The `gh` it runs can be swapped for a fake through $env:CLOSE_ISSUE_GH (a script path), which is how
-close-issue.test.ps1 checks each case.
+close-issue.test.ps1 checks each case. $env:CLOSE_ISSUE_FLEET_ACCOUNT names the fleet's account where gh
+isn't signed in as a user (a workflow token, #897).
 
 .EXAMPLE
 scripts/fleet/close-issue.ps1 649
@@ -121,7 +122,8 @@ if ($Duplicate -gt 0) {
     # Rule 96 (#730): which issue a PR fixes comes from its body, which its author can edit after the
     # merge. Trust it only from the fleet account's PRs, or from a body nobody edited after the merge,
     # so the closing line was there when a maintainer merged it.
-    $fleet = "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim()
+    # CLOSE_ISSUE_FLEET_ACCOUNT where gh runs as a workflow token that has no user (close-merged.yml, #897).
+    $fleet = if ($env:CLOSE_ISSUE_FLEET_ACCOUNT) { $env:CLOSE_ISSUE_FLEET_ACCOUNT.Trim() } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
     # Without it, which PRs are the fleet's can't be told (#830): refuse rather than guess.
     if (-not $fleet) { Exit-Error "can't tell the fleet's account (gh api user failed): sign gh in, then run it again." }
     $trusted = {

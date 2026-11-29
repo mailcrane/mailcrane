@@ -1,0 +1,37 @@
+# Starts the website build every 30 minutes and on each push to main (#853), so
+# /admin's data (#689: admin-data.json, generated in the website build) stays
+# fresh. Scheduled workflows run only from the default branch, so this lives
+# on main; the build itself is website.yml on the website branch.
+#
+# It checks out nothing and runs no repository code. It takes no input from the
+# triggering event: the one command below is a fixed literal. Its token can
+# only start workflows (actions: write).
+#
+# Rule 103: website.yml waits on nothing here, and nothing waits on this
+# workflow, so it adds no cycle.
+name: Admin data
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: admin-data
+  cancel-in-progress: true
+
+jobs:
+  dispatch:
+    if: github.repository == 'mailcrane/mailcrane'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the website build for /admin's data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run website.yml --repo mailcrane/mailcrane --ref website -f data_only=true

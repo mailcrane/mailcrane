@@ -1,0 +1,81 @@
+<#
+.SYNOPSIS
+Tests close-merged.ps1 (#897) against a fake `gh` that answers it and the close-issue.ps1 it runs.
+
+.DESCRIPTION
+A merged PR's "Closes #50" and "Fixes: #51" close those issues through close-issue.ps1; its "Part of
+#60" and another repository's "Resolves other/repo#52" close nothing; an unmerged PR closes nothing;
+a PR seen in two commits is handled once; a dry run changes nothing; an unreadable commit fails the run.
+
+.EXAMPLE
+scripts/fleet/close-merged.test.ps1
+Prints "ok" and exits 0, or the failed checks and exits 1.
+#>
+$script = Join-Path $PSScriptRoot 'close-merged.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "close-merged-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ }
+}
+
+$fake = Join-Path $dir 'gh.ps1'
+Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
+$all = $args -join ' '
+$d = $env:FAKE_DIR
+$log = Join-Path $d 'calls.txt'
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/pulls$') {
+    $f = Join-Path $d "pulls-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
+    exit 1
+}
+if ($args[0] -eq 'issue' -and $args[1] -eq 'view') { '{"state":"OPEN","title":"t"}'; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'search\(') { '{"data":{"search":{"nodes":[]}}}'; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
+    '{"data":{"repository":{"issue":{"closedByPullRequestsReferences":{"nodes":[{"number":10,"mergedAt":"2026-11-29T09:00:00Z","baseRefName":"main","lastEditedAt":null,"author":{"login":"fleet-account"}}]}}}}}'
+    exit 0
+}
+if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $($args[2])"; exit 0 }
+if ($args[0] -eq 'api' -and $all -match 'PATCH') { Add-Content -LiteralPath $log -Value "close $all"; exit 0 }
+exit 1
+'@
+
+function Write-Pulls([string] $Sha, [object[]] $Prs) {
+    ConvertTo-Json -InputObject @($Prs) -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir "pulls-$Sha.json")
+}
+$merged = @{ number = 10; merged_at = '2026-11-29T09:00:00Z'
+    body = "Closes #50`nPart of #60`nFixes: #51`nResolves other/repo#52`nSee #61, and closes #50 again" }
+Write-Pulls 'aaaaaaa' @($merged)
+Write-Pulls 'ccccccc' @($merged)
+Write-Pulls 'bbbbbbb' @(@{ number = 11; merged_at = $null; body = 'Closes #53' })
+
+$env:CLOSE_MERGED_GH = $fake
+$env:CLOSE_ISSUE_GH = $fake
+$env:CLOSE_ISSUE_FLEET_ACCOUNT = 'fleet-account'
+$env:FAKE_DIR = $dir
+$calls = Join-Path $dir 'calls.txt'
+try {
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'aaaaaaa bbbbbbb,ccccccc') -join "`n"
+    $code = $LASTEXITCODE
+    $lines = if (Test-Path $calls) { @(Get-Content $calls) } else { @() }
+    $closed = @($lines | Where-Object { $_ -match 'issues/(\d+)' } | ForEach-Object { [regex]::Match($_, 'issues/(\d+)').Groups[1].Value })
+    Check ($code -eq 0) "exit 0 (got $code):`n$out"
+    Check (($closed -join ',') -eq '50,51') "only #50 and #51 close, once each (got '$($closed -join ',')'):`n$out"
+    Check (@($lines -match '^comment (50|51)$').Count -eq 2) 'each closed issue gets close-issue.ps1''s comment'
+    Check ($out -match '#10 \| close-issue: #50 closed as completed') "close-issue.ps1 did the closing:`n$out"
+    Check (-not ($out -match '#11 ')) 'an unmerged PR closes nothing'
+
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha aaaaaaa -DryRun) -join "`n"
+    Check (-not (Test-Path $calls) -and $out -match '#50 would close') "a dry run changes nothing:`n$out"
+
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha ddddddd) -join "`n"
+    Check ($LASTEXITCODE -eq 1 -and $out -match "can't read the PRs of ddddddd") "an unreadable commit fails the run:`n$out"
+} finally {
+    Remove-Item Env:\CLOSE_MERGED_GH, Env:\CLOSE_ISSUE_GH, Env:\CLOSE_ISSUE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
+}
+if ($failed -gt 0) { exit 1 }
+Write-Host 'ok'
+exit 0

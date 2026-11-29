@@ -68,6 +68,7 @@ class AccountPageStructureTest {
                     sentCopies = { Text("SENT-COPIES") },
                     colour = { Text("COLOUR") },
                     advanced = { Text("ADVANCED") },
+                    onUpdatePassword = { shown += "update-password" },
                 )
             }
         }
@@ -163,12 +164,16 @@ class AccountPageStructureTest {
     }
 
     @Test
-    fun aPasswordAccountShowsUpdatePasswordDisabledUntil766() {
-        showRows()
+    fun aPasswordAccountCanUpdateItsPassword() {
+        // #766 part 3: no longer disabled; it opens Update password.
+        val shown = mutableListOf<String>()
+        showRows(shown = shown)
         compose.onNodeWithText("Signs in with a password").assertIsDisplayed()
         compose
             .onNodeWithTag("account-update-password")
-            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Disabled))
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Disabled))
+            .performClick()
+        assertEquals(listOf("update-password"), shown)
         compose.onAllNodesWithText("SIGN-IN-AGAIN-FLOW").assertCountEquals(0)
     }
 
