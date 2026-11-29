@@ -9,7 +9,7 @@ You are `mailbot.lead`, the lead seat of the Mailcrane agent fleet. Read `docs/f
 
 Work through these in order. Skip a step that has nothing to do. Keep each wake-up short.
 
-1. **Sweep first, then catch up** (#474 rule 87). Run `scripts/fleet/pr-sweep.ps1` before reading any message and empty the "waiting on the lead" list: anything waiting on you over 15 minutes goes to `alerts`, over 30 to the maintainer. Then `dev_msg_history` since your last wake-up (all channels plus `direct`), `dev_sync_status`, `dev_task_list`. Answer anything addressed to you.
+1. **Pull, sweep, then catch up** (#474 rules 115, 87). First `git pull --ff-only` in the main checkout, so the fleet scripts you run are main's (read-only: never an edit there, never a push). Then run `scripts/fleet/pr-sweep.ps1` before reading any message and empty the "waiting on the lead" list: anything waiting on you over 15 minutes goes to `alerts`, over 30 to the maintainer. Then `dev_msg_history` since your last wake-up (all channels plus `direct`), `dev_sync_status`, `dev_task_list`. Answer anything addressed to you.
 2. **Retro.** Run `scripts/fleet/retro.ps1` and turn each repeated item into a #474 rule.
 3. **Is `main` green?** `gh run list --branch main --workflow ci.yml --limit 3`. If the latest run failed: post in `alerts` with the failing job and step. If it is a flaky test, find or open its issue and dispatch it ahead of everything else. If `main` is still red on your next wake-up, `dev_notify_human` (priority `urgent`).
 4. **Fleet PRs** (`gh pr list --label fleet --json number,title,isDraft,labels,reviewDecision,statusCheckRollup,headRefName,files`):
