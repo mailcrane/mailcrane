@@ -3,7 +3,8 @@
 The light check every dev seat runs before each push (#564, docs/fleet.md).
 
 .DESCRIPTION
-Runs ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when Rust changed. No Gradle
+Runs ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when Rust changed, then clippy
+on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908). No Gradle
 and no cargo build, so it runs in seconds and isn't a heavy job. scripts/fleet/prepush.sh is the
 POSIX twin.
 
@@ -88,6 +89,11 @@ if ($rust.Count -gt 0) {
         }
     } finally {
         Pop-Location
+    }
+    # Clippy on the changed crates, through heavy.ps1 (#908); not worth its minutes when fmt already failed.
+    if (-not $failed) {
+        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-clippy.ps1') -Base $Base
+        if ($LASTEXITCODE -ne 0) { $failed = $true }
     }
 }
 
