@@ -54,7 +54,10 @@ param(
     # -MaxWrites a run: the workflow runs every 30 minutes, so 150 keeps it under 300 an hour. A big move
     # (the first run after #1015) spreads over runs by itself: each run carries on from the boards' state.
     [int] $WritePauseMs = 1100,
-    [int] $MaxWrites = 150
+    [int] $MaxWrites = 150,
+    # With -DryRun and no fleet board yet: plan as if an empty one existed, to see the first move
+    # before board-setup.ps1 creates it.
+    [switch] $PlanFleet
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 
@@ -321,8 +324,13 @@ if (-not $fleetBoard) { Write-Output "board-sync: no '$FleetBoardTitle' project 
 
 $meta = @{ app = $appBoard; fleet = $fleetBoard }
 $boards = @{ app = $null; fleet = $null }
+if (-not $fleetBoard -and $PlanFleet) {
+    if (-not $DryRun) { Write-Output 'board-sync: -PlanFleet works only with -DryRun.'; exit 1 }
+    $boards.fleet = @()
+    Write-Output "board-sync: planning as if an empty '$FleetBoardTitle' board existed (-PlanFleet)."
+}
 foreach ($b in @('app', 'fleet')) {
-    if (-not $meta[$b]) { continue }
+    if (-not $meta[$b]) { continue }   # -PlanFleet's empty board stays empty
     $items = Get-BoardItems $meta[$b].id
     if ($null -eq $items) { Write-Output "::warning::board-sync: can't read the $b board's items: nothing synced."; exit 0 }
     $boards[$b] = $items
