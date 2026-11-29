@@ -51,6 +51,7 @@ gh() {
   for a in "$@"; do [ "$prev" = "--json" ] && field="$a"; prev="$a"; done
   case "$field" in
     isDraft) cat "$FAKE/draft" ;;
+    author) cat "$FAKE/author" ;;
     headRefOid) cat "$FAKE/head" ;;
     labels) cat "$FAKE/labels" ;;
     files) cat "$FAKE/files" ;;
@@ -63,17 +64,22 @@ gh() {
 
 # One case: returns whether the step marked the PR ready, and its output.
 function Invoke-AutoReady([string] $Labels = 'fleet', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '',
-    [string] $Draft = 'true', [string] $Head = 'abc123') {
+    [string] $Draft = 'true', [string] $Head = 'abc123', [string] $Author = 'fleet-account') {
     Remove-Item -Force "$dir\calls" -ErrorAction SilentlyContinue
     $utf8 = New-Object Text.UTF8Encoding $false
     [IO.File]::WriteAllText("$dir\draft", "$Draft`n", $utf8)
+    [IO.File]::WriteAllText("$dir\author", "$Author`n", $utf8)
     [IO.File]::WriteAllText("$dir\head", "$Head`n", $utf8)
     [IO.File]::WriteAllText("$dir\labels", "$Labels`n", $utf8)
     [IO.File]::WriteAllText("$dir\files", (($Files -join "`n") + "`n"), $utf8)
     [IO.File]::WriteAllText("$dir\body", ($Body -replace "`r", ''), $utf8)
     $env:FAKE = $unix; $env:PR = '7'; $env:TESTED = 'abc123'; $env:REPO = 'o/n'; $env:GH_TOKEN = 'unused'
+    # Continue: under Stop, Windows PowerShell turns the step's stderr into a terminating error, and the
+    # test would crash instead of reporting a FAIL.
+    $ErrorActionPreference = 'Continue'
     $out = & $bash "$unix/step.sh" 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
     [pscustomobject]@{ Ready = (Test-Path "$dir\calls"); Out = ($out -join "`n"); Code = $code }
 }
 
@@ -92,6 +98,14 @@ $r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'scripts/fleet
 Check (-not $r.Ready) "docs plus a script needs the line ($($r.Out))"
 $r = Invoke-AutoReady -Body 'Closes #1' -Files @(1..100 | ForEach-Object { "docs/p$_.md" })
 Check (-not $r.Ready) "100 files may be cut short: not counted as docs-only ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @('README.md', 'CONTRIBUTING.md', 'docs/changelog.d/1.internal.md')
+Check ($r.Ready) "top-level .md files count as docs ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @('core/README.md', 'docs/a.md')
+Check (-not $r.Ready) "a .md file under core/ isn't top-level docs ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Bump a dependency' -Author 'app/renovate'
+Check ($r.Ready) "Renovate's PRs are exempt, as in merge.ps1 ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`n<!-- for example`nSelf-review: done (4 findings, 4 fixed)`n-->"
+Check (-not $r.Ready) "a line inside an HTML comment doesn't count ($($r.Out))"
 $r = Invoke-AutoReady -Labels 'fleet wip' -Body $line
 Check (-not $r.Ready -and $r.Out -match 'Labelled wip') "wip keeps it a draft even with the line ($($r.Out))"
 $r = Invoke-AutoReady -Labels 'docs' -Body $line

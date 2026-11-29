@@ -119,7 +119,7 @@ The lead merges a PR labelled `fleet` through the merge queue, always with `scri
 - the real diff matches what the PR says it changes (`git diff --stat origin/main...<sha>`): a stale branch can silently revert merged work;
 - its base is `main`. A stacked PR waits for its parent to merge; then its owner retargets it (`gh pr edit --base main`) and the lead checks the diff again;
 - no unresolved conversations and no merge conflict;
-- its body has the `Self-review: done (<n> findings, <m> fixed)` line, with numbers (#981, #474 rule 117): auto-ready keeps a draft without it, and merge.ps1 refuses it. #962 merged while its self-review was still running. Docs-only PRs (every file under `docs/`, `website/` or `.claude/agents/`) and Renovate's are exempt.
+- its body has the `Self-review: done (<n> findings, <m> fixed)` line, with numbers, outside HTML comments (#981, #474 rule 117): auto-ready keeps a draft without it, and merge.ps1 refuses it. #962 merged while its self-review was still running. The dev fills the line in before pushing the fixes, because a body edit starts no CI run, and updates it after any later code push. Docs-only PRs (every file under `docs/`, `website/` or `.claude/agents/`, or a top-level `*.md`) and Renovate's are exempt.
 
 The queue runs `ci-ok` on the PR combined with the latest `main` and then merges it, so a PR doesn't have to be up to date with `main`. A failed queue run removes the PR from the queue, and the lead wakes its owner. The lead's merge scripts report the queue state they actually see afterwards, never a fixed "queued" line.
 

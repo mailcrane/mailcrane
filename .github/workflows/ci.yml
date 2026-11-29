@@ -722,18 +722,23 @@ jobs:
           case " $labels " in *" fleet "*) ;; *) echo "No fleet label: left as it is."; exit 0 ;; esac
           case " $labels " in *" wip "*) echo "Labelled wip: stays a draft."; exit 0 ;; esac
           # The self-review is recorded first (#981, rule 117): #962 went ready, and merged, while its
-          # self-review was still running. Docs-only PRs are exempt. gh lists at most 100 files, so a
-          # list that long may be cut short and doesn't count as docs-only. The body is only matched,
-          # never run or printed. grep reads all its input (no -q), so pipefail never sees a SIGPIPE.
+          # self-review was still running. Exempt: docs-only PRs (docs/, website/, .claude/agents/ and
+          # top-level *.md files) and Renovate's. gh lists at most 100 files, so a list that long may be
+          # cut short and doesn't count as docs-only. The body is only matched, never run or printed,
+          # and HTML comments in it (the template's) are dropped first. grep reads all its input (no
+          # -q), so pipefail never sees a SIGPIPE. A body edit starts no CI run, so the dev role fills
+          # the line in before the push that carries the fixes.
+          author=$(gh pr view "$PR" --repo "$REPO" --json author --jq .author.login)
           files=$(gh pr view "$PR" --repo "$REPO" --json files --jq '.files[].path')
           count=$(printf '%s\n' "$files" | grep -c . || true)
-          docs_only=false
+          exempt=false
+          if [ "$author" = app/renovate ]; then exempt=true; fi
           if [ "$count" -gt 0 ] && [ "$count" -lt 100 ] &&
-            ! printf '%s\n' "$files" | grep -E -v '^(docs/|website/|\.claude/agents/)' > /dev/null; then
-            docs_only=true
+            ! printf '%s\n' "$files" | grep -E -v '^(docs/|website/|\.claude/agents/|[^/]+\.md$)' > /dev/null; then
+            exempt=true
           fi
-          if [ "$docs_only" != true ]; then
-            body=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body)
+          if [ "$exempt" != true ]; then
+            body=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body | perl -0pe 's/<!--.*?-->//gs')
             if ! printf '%s\n' "$body" | grep -E '^[[:space:]]*Self-review:[[:space:]]*done[[:space:]]*\([0-9]+ findings?, [0-9]+ fixed\)' > /dev/null; then
               echo "No 'Self-review: done (<n> findings, <m> fixed)' line: stays a draft (#981)."
               exit 0

@@ -139,11 +139,12 @@ $deps = Get-OpenDependencies $Repo "$($info.body)"
 if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not merged or closed yet." }
 
 # The self-review is recorded (#981, rule 117): #962 was queued and merged while its self-review was still
-# running. Exempt: docs-only PRs and Renovate's. gh lists at most 100 files, so a list that long may be
-# cut short and doesn't count as docs-only.
+# running. Exempt: docs-only PRs (docs/, website/, .claude/agents/ and top-level *.md files) and
+# Renovate's. gh lists at most 100 files, so a list that long may be cut short and doesn't count as
+# docs-only. HTML comments in the body (the template's) are dropped before matching.
 $docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
-    @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' }).Count -eq 0
-if (-not $renovate -and -not $docsOnly -and "$($info.body)" -notmatch '(?m)^\s*Self-review:\s*done\s*\(\d+ findings?, \d+ fixed\)') {
+    @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
+if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch '(?m)^\s*Self-review:\s*done\s*\(\d+ findings?, \d+ fixed\)') {
     Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line: run /code-review on the whole diff, push the fixes, then fill it in (#981)."
 }
 
