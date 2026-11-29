@@ -5,11 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -63,6 +63,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,7 +74,10 @@ import kotlinx.coroutines.launch
 enum class AccountSubPage { RULES, SERVER }
 
 /** Lets the page's sections open its Rules and Server settings pages (#775). */
-fun interface AccountPageScope {
+interface AccountPageScope {
+    /** Whether Rules was opened on this visit: its own view model then has the current rules. */
+    val rulesOpened: Boolean
+
     fun open(page: AccountSubPage)
 }
 
@@ -94,7 +98,20 @@ internal fun AccountSettingsPage(
 ) {
     var confirmRemove by rememberSaveable { mutableStateOf(false) }
     var subPage by rememberSaveable { mutableStateOf<AccountSubPage?>(null) }
-    val scope = remember { AccountPageScope { subPage = it } }
+    var rulesOpened by rememberSaveable { mutableStateOf(false) }
+    val scope =
+        remember {
+            object : AccountPageScope {
+                override val rulesOpened: Boolean get() = rulesOpened
+
+                override fun open(page: AccountSubPage) {
+                    if (page == AccountSubPage.RULES) rulesOpened = true
+                    subPage = page
+                }
+            }
+        }
+    // Outside the sub-pages, so coming back from Rules or Server settings keeps the place (#859 review).
+    val pageScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
     // Its own view models, new each time the page opens (#500), so the page always starts from the
     // account's saved settings. Account ids are never reused (ADR 0013), so a later account can't
     // inherit another's signature, colour or authentication server name either. Around the Rules and
@@ -146,7 +163,7 @@ internal fun AccountSettingsPage(
                 Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(pageScroll)
                     .testTag("account-settings-${account.id}"),
             ) {
                 scope.sections(account.id)
@@ -217,14 +234,27 @@ private fun AccountPageScope.AccountRows(
     onChanged: () -> Unit,
 ) {
     val viewModel = accountPageViewModel(account.id)
-    val state by viewModel.state.collectAsStateWithLifecycle()
-    // Read again each time the page shows, so the count is right after a trip to Rules.
+    val read by viewModel.state.collectAsStateWithLifecycle()
     LaunchedEffect(viewModel) { viewModel.refresh() }
+    // Once Rules was opened, its view model (the same one, in this page's store) holds the rules as they
+    // are, including a save still finishing after Back (#859 review).
+    val state =
+        if (rulesOpened) {
+            val rules =
+                hiltViewModel<RulesViewModel, RulesViewModel.Factory>(
+                    key = "rules-${account.id}",
+                    creationCallback = { factory -> factory.create(account.id) },
+                )
+            val listed by rules.state.collectAsStateWithLifecycle()
+            if (listed.loading) read else read.copy(ruleCount = listed.rules.size)
+        } else {
+            read
+        }
     val context = LocalContext.current
     AccountRowsContent(
         account = account,
         state = state,
-        onNotifications = { openNotificationSettings(context, account.id) },
+        onNotifications = { openNotificationSettings(context, account) },
         onOpen = { open(it) },
         signInAgain = { SignInAgainBanner(account, onSignedIn = onChanged) },
         signature = { SignatureSection(account.id) },
@@ -252,7 +282,7 @@ internal fun AccountRowsContent(
     advanced: @Composable () -> Unit,
 ) {
     StatusLine(account, state.details?.protocol)
-    SignInRow(account, state.details?.signIn, signInAgain)
+    SignInRow(account, state.details?.signIn, state.detailsFailed, signInAgain)
     signature()
     OpeningRow(
         title = R.string.account_page_notifications_header,
@@ -300,7 +330,7 @@ private fun StatusLine(
             null -> null
         }
     Text(
-        listOfNotNull(kind, status).joinToString(" · "),
+        if (kind == null) status else stringResource(R.string.account_page_status, kind, status),
         style = MaterialTheme.typography.bodyMedium,
         color =
             if (account.needsSignIn) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -316,14 +346,18 @@ private fun StatusLine(
 private fun SignInRow(
     account: AccountSummary,
     kind: SignInKind?,
+    failed: Boolean,
     signInAgain: @Composable () -> Unit,
 ) {
-    SectionTitle(R.string.account_page_sign_in_header)
     // needs_sign_in is only ever set for an OAuth account.
     if (account.needsSignIn) {
+        SectionTitle(R.string.account_page_sign_in_header)
         signInAgain()
         return
     }
+    // Nothing to say yet while loading: no heading over nothing (#859 review).
+    if (kind == null && !failed) return
+    SectionTitle(R.string.account_page_sign_in_header)
     when (kind) {
         SignInKind.OAUTH -> ListItem(headlineContent = { Text(stringResource(R.string.account_page_sign_in_google)) })
         SignInKind.PASSWORD -> {
@@ -339,7 +373,7 @@ private fun SignInRow(
                 modifier = Modifier.semantics { disabled() }.testTag("account-update-password"),
             )
         }
-        null -> Unit
+        null -> ListItem(headlineContent = { Text(stringResource(R.string.account_page_details_failed)) })
     }
 }
 
@@ -374,21 +408,18 @@ private fun OpeningRow(
 private const val DISABLED_ALPHA = 0.38f
 
 /**
- * This account's notification channel in the phone's settings (#775). The channel exists once the account
- * has had a notification; before that, the app's notification settings open instead.
+ * This account's notification channel in the phone's settings (#775), created first if the account hasn't
+ * had a notification yet, so its sound, vibration and display controls are always there (#859 review).
  */
 internal fun openNotificationSettings(
     context: Context,
-    accountId: Long,
+    account: AccountSummary,
 ) {
-    val manager = context.getSystemService(android.app.NotificationManager::class.java)
-    val channel = MailNotifier.channelId(accountId)
+    val channel = MailNotifier.ensureChannel(context, account.id, account.email)
     val intent =
-        if (manager?.getNotificationChannel(channel) != null) {
-            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, channel)
-        } else {
-            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-        }.putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
     try {
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
@@ -421,31 +452,35 @@ class AccountPageViewModel
         private val _state = MutableStateFlow(AccountPageState())
         val state: StateFlow<AccountPageState> = _state.asStateFlow()
 
-        /** Reads the details and the rule count again; the page calls it each time it shows. */
+        private var reading: Job? = null
+
+        /** Reads the details and the rule count again; the page calls it each time it shows. The newest wins. */
         fun refresh() {
-            viewModelScope.launch {
-                val details =
-                    try {
-                        core.accountDetails(accountId)
-                    } catch (_: SyncFailure) {
-                        null
+            reading?.cancel()
+            reading =
+                viewModelScope.launch {
+                    val details =
+                        try {
+                            core.accountDetails(accountId)
+                        } catch (_: SyncFailure) {
+                            null
+                        }
+                    // The same rules the Rules page lists: this account's and the ones for every account.
+                    val count =
+                        try {
+                            rules.listRules().count { it.rule.accountId == null || it.rule.accountId == accountId }
+                        } catch (_: RulesFailure) {
+                            null
+                        }
+                    _state.update {
+                        // A failed read keeps what was shown (#792).
+                        it.copy(
+                            details = details ?: it.details,
+                            detailsFailed = details == null && it.details == null,
+                            ruleCount = count ?: it.ruleCount,
+                        )
                     }
-                // The same rules the Rules page lists: this account's and the ones for every account.
-                val count =
-                    try {
-                        rules.listRules().count { it.rule.accountId == null || it.rule.accountId == accountId }
-                    } catch (_: RulesFailure) {
-                        null
-                    }
-                _state.update {
-                    // A failed read keeps what was shown (#792).
-                    it.copy(
-                        details = details ?: it.details,
-                        detailsFailed = details == null && it.details == null,
-                        ruleCount = count ?: it.ruleCount,
-                    )
                 }
-            }
         }
     }
 

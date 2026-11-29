@@ -863,6 +863,7 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="search_syn_password">password</string>
     <string name="search_syn_log_in">sign in, log in, login</string>
     <!-- Account page (#772 part 3) -->
+    <string name="account_page_status">%1$s · %2$s</string>
     <string name="account_page_status_signed_in">Signed in</string>
     <string name="account_page_status_sign_in_again">Sign in again</string>
     <string name="account_page_protocol_imap">IMAP</string>
@@ -873,7 +874,6 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="account_page_update_password">Update password</string>
     <string name="account_page_update_password_later">Changing the password here isn’t available yet.</string>
     <string name="account_page_notifications_header">Notifications</string>
-    <string name="account_page_notifications">Notifications for this account</string>
     <string name="account_page_notifications_summary">Sound, vibration and how they show, in your phone’s settings</string>
     <string name="account_page_rules_header">Rules</string>
     <plurals name="account_page_rules_count">
@@ -894,4 +894,5 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="account_page_security_tls">SSL/TLS</string>
     <string name="account_page_security_starttls">STARTTLS</string>
     <string name="account_page_server_failed">Couldn’t read this account’s server settings.</string>
+    <string name="account_page_details_failed">Couldn’t read how this account signs in.</string>
 </resources>

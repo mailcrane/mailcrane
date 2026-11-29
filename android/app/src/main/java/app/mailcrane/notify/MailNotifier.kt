@@ -179,23 +179,7 @@ class MailNotifier
         private fun ensureChannel(
             account: Long,
             email: String,
-        ): String {
-            val id = channelId(account)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val system = context.getSystemService(NotificationManager::class.java)
-                system?.createNotificationChannelGroup(
-                    NotificationChannelGroup(GROUP_CHANNELS, context.getString(R.string.notify_channel_group)),
-                )
-                val channel =
-                    NotificationChannel(id, email, NotificationManager.IMPORTANCE_DEFAULT).apply {
-                        description = context.getString(R.string.notify_channel_description)
-                        group = GROUP_CHANNELS
-                        lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
-                    }
-                system?.createNotificationChannel(channel)
-            }
-            return id
-        }
+        ): String = ensureChannel(context, account, email)
 
         @Suppress("MissingPermission") // allowed() is checked before every post
         private fun notify(
@@ -216,6 +200,29 @@ class MailNotifier
 
             /** The notification channel of [account]'s new mail; the account's settings page opens it (#775). */
             fun channelId(account: Long): String = "mail-$account"
+
+            /** Creates [account]'s new-mail channel if needed and returns its id; the account page uses it too (#775). */
+            fun ensureChannel(
+                context: Context,
+                account: Long,
+                email: String,
+            ): String {
+                val id = channelId(account)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val system = context.getSystemService(NotificationManager::class.java)
+                    system?.createNotificationChannelGroup(
+                        NotificationChannelGroup(GROUP_CHANNELS, context.getString(R.string.notify_channel_group)),
+                    )
+                    val channel =
+                        NotificationChannel(id, email, NotificationManager.IMPORTANCE_DEFAULT).apply {
+                            description = context.getString(R.string.notify_channel_description)
+                            group = GROUP_CHANNELS
+                            lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+                        }
+                    system?.createNotificationChannel(channel)
+                }
+                return id
+            }
 
             // Message notifications use the message id; summaries live below zero.
             fun notificationId(messageId: Long): Int = (messageId and 0x3fffffff).toInt()

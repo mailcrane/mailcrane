@@ -108,16 +108,14 @@ fn url_host_port(url: &str) -> (String, u32) {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     // An IPv6 literal keeps its brackets; the port follows the last colon after them.
-    let split = match host_port.rfind(']') {
-        Some(end) => host_port[end..].find(':').map(|i| end + i),
-        None => host_port.rfind(':'),
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => (host, Some(port)),
+        _ => (host_port, None),
     };
-    match split {
-        Some(i) => match host_port[i + 1..].parse::<u32>() {
-            Ok(port) => (host_port[..i].to_string(), port),
-            Err(_) => (host_port.to_string(), 443),
-        },
-        None => (host_port.to_string(), 443),
+    match port.map(str::parse::<u32>) {
+        Some(Ok(port)) => (host.to_string(), port),
+        Some(Err(_)) => (host_port.to_string(), 443),
+        None => (host.to_string(), 443),
     }
 }
 
