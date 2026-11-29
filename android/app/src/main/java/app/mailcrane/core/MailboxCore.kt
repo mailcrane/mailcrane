@@ -609,12 +609,15 @@ class UniffiMailboxCore(
 
     // Live updates: blocking calls, made off the main thread by LiveUpdatesObserver. Failures
     // also arrive as SyncError events.
-    override fun accountIds(): List<Long> =
-        try {
-            engine.accountIds()
-        } catch (e: SyncFailure) {
-            emptyList()
+    // A failed read keeps the accounts read before (#792): an empty list silently stopped live updates for
+    // every account. Logged by kind only.
+    private val liveAccounts =
+        LastGood(emptyList<Long>()) { e ->
+            val kind = (e as? SyncFailure.Failed)?.kind ?: e::class.simpleName
+            android.util.Log.w(CoreLog.TAG, "account ids unreadable: $kind")
         }
+
+    override fun accountIds(): List<Long> = liveAccounts.read { engine.accountIds() }
 
     override fun start(accountId: Long): Boolean =
         try {

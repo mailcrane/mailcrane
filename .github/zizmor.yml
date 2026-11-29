@@ -1,0 +1,9 @@
+# zizmor configuration (#837). Read by zizmor-action in security.yml.
+rules:
+  # GitHub's `uses: $/...` self-repository syntax (July 2026) is newer than our
+  # local-action uses, and whether it works for a called workflow
+  # (nightly.yml's `uses: ./.github/workflows/release.yml`) isn't confirmed.
+  # `./` loads the same files from the checked-out commit in every place we use
+  # it. Adopting `$/` is #846, proven on a throwaway branch first (rule 97).
+  self-repository:
+    disable: true

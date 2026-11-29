@@ -28,6 +28,10 @@ fn errors_map_one_to_one() {
         ActionFailure::NoArchiveFolder
     );
     assert_eq!(
+        ActionFailure::from(ActionError::AlreadyArchived),
+        ActionFailure::AlreadyArchived
+    );
+    assert_eq!(
         ActionFailure::from(ActionError::UnknownMessage),
         ActionFailure::NotFound
     );

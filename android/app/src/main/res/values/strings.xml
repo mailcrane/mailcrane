@@ -71,6 +71,16 @@
     <!-- Message list (M1-10) -->
     <string name="message_list_loading">Checking for mail…</string>
     <string name="message_list_retry">Try again</string>
+    <string name="search_failed">Search didn’t work. Try again.</string>
+    <!-- Start screen when the saved accounts couldn't be read (#792): never the first-run screen. -->
+    <string name="start_read_failed_title">Couldn’t open your mail</string>
+    <string name="start_read_failed_body">Mailcrane couldn’t read its data on this device. Nothing was removed. Try again in a moment.</string>
+    <string name="start_read_failed_retry">Try again</string>
+    <string name="store_disk_full_title">Your phone is almost out of storage</string>
+    <string name="store_disk_full_body">Mailcrane needs a little space to update its data. Free up some space, then tap Try again. Nothing was removed.</string>
+    <string name="store_updating">Updating your data…</string>
+    <string name="store_newer_title">This data is from a newer Mailcrane</string>
+    <string name="store_newer_body">Mailcrane’s data on this device was saved by a newer version of the app. Install the newer version to open it.</string>
     <!-- Date headers in the message list (M4-19). -->
     <string name="message_list_header_today">Today</string>
     <string name="message_list_header_yesterday">Yesterday</string>
@@ -575,6 +585,7 @@
     <string name="compose_error_draft_unavailable">The draft couldn’t be opened.</string>
     <string name="local_drafts_title">Drafts on this device</string>
     <string name="local_drafts_empty">No drafts saved on this device.</string>
+    <string name="local_drafts_load_failed">Couldn’t read the drafts saved on this device. They haven’t been removed.</string>
     <string name="local_drafts_on_server">Saved to your Drafts folder</string>
     <string name="local_drafts_not_uploaded">Only on this device for now</string>
     <string name="local_drafts_conflict">Changed on another device: kept as a copy</string>
@@ -696,6 +707,9 @@
     <string name="swipe_flag">Flag or unflag</string>
     <string name="swipe_move">Move to…</string>
     <string name="conversation_already_archived">This message is already archived.</string>
+    <string name="bulk_already_archived">Already archived.</string>
+    <string name="delete_wait_for_other">Answer the question about the other delete first.</string>
+    <string name="conversation_load_failed">Couldn’t read this conversation.</string>
     <string name="swipe_archived">Archived</string>
     <string name="swipe_deleted">Deleted</string>
     <string name="swipe_undo_too_late">Too late to undo: the change already reached the server</string>
@@ -821,4 +835,91 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="sign_in_again_failed">Couldn’t sign in again. Make sure you choose the same account, then try again.</string>
     <!-- Under an account in the account list when it must sign in again (#663). -->
     <string name="account_needs_sign_in">Sign in again</string>
+    <!-- Settings search (#772 part 1) -->
+    <string name="settings_screen_inbox_reading">Inbox and reading</string>
+    <string name="settings_screen_writing">Writing</string>
+    <string name="settings_screen_swipe_actions">Swipe actions</string>
+    <string name="settings_screen_privacy_security">Privacy and security</string>
+    <string name="settings_screen_encryption">Encryption</string>
+    <string name="settings_screen_account">Account</string>
+    <string name="search_sign_in">Sign-in and password</string>
+    <string name="search_settings_hint">Search settings</string>
+    <string name="search_settings_none">No settings match</string>
+    <!-- Breadcrumb separator in a search result, for example "Appearance › Theme". -->
+    <string name="search_breadcrumb_separator">" › "</string>
+    <!-- What TalkBack reads for a search result: %1$s is the setting, %2$s where it lives. -->
+    <string name="search_result_description">%1$s, in %2$s</string>
+    <!-- Words people search for a setting by (comma-separated words inside one string are fine). -->
+    <string name="search_syn_threads">threads, conversations</string>
+    <string name="search_syn_unread">unread, read</string>
+    <string name="search_syn_next_message">next message, after archive</string>
+    <string name="search_syn_open_app">open the app, start</string>
+    <string name="search_syn_delay">delay, cancel send</string>
+    <string name="search_syn_gesture">gesture, swipe</string>
+    <string name="search_syn_alerts">alerts, new mail</string>
+    <string name="search_syn_battery">battery</string>
+    <string name="search_syn_push">push, background sync</string>
+    <string name="search_syn_dark">dark mode</string>
+    <string name="search_syn_night">night</string>
+    <string name="search_syn_colours">colours, colors</string>
+    <string name="search_syn_compact">compact, comfortable</string>
+    <string name="search_syn_avatars">avatars, pictures</string>
+    <string name="search_syn_tracking">tracking</string>
+    <string name="search_syn_pin">PIN, lock</string>
+    <string name="search_syn_fingerprint">fingerprint, biometric</string>
+    <string name="search_syn_wifi">Wi-Fi, mobile data</string>
+    <string name="search_syn_data">download, attachments</string>
+    <string name="search_syn_version">version</string>
+    <string name="search_syn_licence">licence, license, open source</string>
+    <string name="search_syn_sign_off">sign-off</string>
+    <string name="search_syn_sent">sent folder, copy</string>
+    <string name="search_syn_filters">filters</string>
+    <string name="search_syn_password">password</string>
+    <string name="search_syn_log_in">sign in, log in, login</string>
+    <!-- Account page (#772 part 3) -->
+    <string name="account_page_status">%1$s · %2$s</string>
+    <string name="account_page_status_signed_in">Signed in</string>
+    <string name="account_page_status_sign_in_again">Sign in again</string>
+    <string name="account_page_protocol_imap">IMAP</string>
+    <string name="account_page_protocol_jmap">JMAP</string>
+    <string name="account_page_sign_in_header">Sign-in</string>
+    <string name="account_page_sign_in_google">Signs in with Google</string>
+    <string name="account_page_sign_in_password">Signs in with a password</string>
+    <string name="account_page_update_password">Update password</string>
+    <string name="account_page_update_password_later">Changing the password here isn’t available yet.</string>
+    <string name="account_page_notifications_header">Notifications</string>
+    <string name="account_page_notifications_summary">Sound, vibration and how they show, in your phone’s settings</string>
+    <string name="account_page_rules_header">Rules</string>
+    <plurals name="account_page_rules_count">
+        <item quantity="one">%1$d rule</item>
+        <item quantity="other">%1$d rules</item>
+    </plurals>
+    <string name="account_page_rules_unknown">See this account’s rules</string>
+    <string name="account_page_server_header">Server settings</string>
+    <string name="account_page_server_summary">The servers this account connects to</string>
+    <string name="account_page_server_read_only">These are the settings the account was added with. They can’t be changed here.</string>
+    <string name="account_page_server_incoming_imap">Incoming mail (IMAP)</string>
+    <string name="account_page_server_incoming_jmap">Mail server (JMAP)</string>
+    <string name="account_page_server_outgoing">Outgoing mail (SMTP)</string>
+    <string name="account_page_server_host">Server</string>
+    <string name="account_page_server_port">Port</string>
+    <string name="account_page_server_security">Security</string>
+    <string name="account_page_server_username">Username</string>
+    <string name="account_page_security_tls">SSL/TLS</string>
+    <string name="account_page_security_starttls">STARTTLS</string>
+    <string name="account_page_server_failed">Couldn’t read this account’s server settings.</string>
+    <string name="account_page_details_failed">Couldn’t read how this account signs in.</string>
+    <!-- Settings groups (#772 part 2) -->
+    <string name="settings_accounts_count">Accounts (%1$d)</string>
+    <string name="settings_status_grouped">Grouped by conversation</string>
+    <string name="settings_status_not_grouped">One row per message</string>
+    <string name="settings_status_undo_send">Undo send: %1$s</string>
+    <string name="settings_status_swipe">Right: %1$s · Left: %2$s</string>
+    <string name="settings_status_on">On</string>
+    <string name="settings_status_off">Off</string>
+    <string name="settings_status_pair">%1$s · %2$s</string>
+    <string name="settings_status_app_lock_on">App lock on</string>
+    <string name="settings_status_app_lock_off">App lock off</string>
+    <string name="settings_status_blocked">Off in your phone’s settings</string>
+    <string name="settings_privacy_header">Privacy</string>
 </resources>

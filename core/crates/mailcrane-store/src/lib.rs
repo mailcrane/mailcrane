@@ -22,6 +22,7 @@ pub use repo::{
 pub use repo::{JmapRow, JmapUpserted, Protocol};
 pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};
 pub use repo::{ServerRules, ServerRulesState};
+pub use repo::{SignInMethod, SignInNeeded, SignInScope};
 
 use rusqlite::Connection;
 use std::path::Path;

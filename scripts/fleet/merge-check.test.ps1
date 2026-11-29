@@ -128,6 +128,25 @@ try {
     $before = "$(G rev-parse HEAD) $(G branch --show-current)"
     Run $twice $reviewed | Out-Null
     Check ("$(G rev-parse HEAD) $(G branch --show-current)" -eq $before) 'merge-check moves nothing'
+
+    # 12. -Pr mode (#835): the head comes from `gh pr view` (a fake) and the PR ref is fetched from
+    # origin. A bare origin holds main and refs/pull/7/head = the clean merge.
+    $origin = Join-Path ([IO.Path]::GetTempPath()) "merge-check-origin-$PID.git"
+    & git init -q --bare $origin 2>$null
+    G remote add origin $origin | Out-Null
+    G push -q origin main | Out-Null
+    G push -q origin "${clean}:refs/pull/7/head" | Out-Null
+    $fakeGh = Join-Path ([IO.Path]::GetTempPath()) "merge-check-gh-$PID.ps1"
+    Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value ('if ($args[0] -eq "pr" -and $args[1] -eq "view") { ''{"headRefOid":"' + $clean + '"}''; exit 0 }; exit 1')
+    $env:MERGE_CHECK_GH = $fakeGh
+    $prOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Pr 7 -ReviewedHead $reviewed -Main origin/main -RepoDir $repo 2>&1) -join "`n"
+    $prCode = $LASTEXITCODE
+    $prJsonOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Pr 7 -ReviewedHead $reviewed -Main origin/main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
+    Remove-Item Env:MERGE_CHECK_GH
+    Remove-Item -Force $fakeGh -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $origin -ErrorAction SilentlyContinue
+    Check ($prCode -eq 0 -and $prOut -match 'rule 23: UNEDITED') '-Pr mode reads the head from gh and says UNEDITED (#835)'
+    Check ($prJsonOut.clearable -eq $true -and $prJsonOut.head -eq $clean) '-Pr with -Json works too (no clash with the -Json switch)'
 } catch {
     Write-Output "FAIL setup: $_"
     $failed++

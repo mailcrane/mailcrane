@@ -255,6 +255,15 @@ impl<'a> JmapSyncer<'a> {
                 report.remaining = ops.len().saturating_sub(index);
                 break;
             }
+            // Claimed before it is sent, as on IMAP (#655): undone meanwhile,
+            // nothing to send; otherwise its messages as they are now.
+            let Some(messages) = self.store.claim_op(op.id, op.attempts)? else {
+                continue;
+            };
+            let op = &mailcrane_store::PendingOp {
+                messages,
+                ..op.clone()
+            };
             // Each local row with its JMAP email, so a refusal per email can be
             // undone per message.
             let mut rows: Vec<(String, MessageId)> = Vec::new();
@@ -367,13 +376,20 @@ impl<'a> JmapSyncer<'a> {
             // would be #448 again). Only the server's state isn't applied
             // to it, so the later op's local result survives until its own
             // replay settles it (lead's decision on #451).
+            // The queue as it is now, not as `pending_ops` read it: a later op
+            // undone meanwhile no longer counts, and one queued since does
+            // (#875 review).
+            let later: Vec<MessageId> = self
+                .store
+                .pending_ops(self.account)?
+                .into_iter()
+                .filter(|o| o.id.0 > op.id.0)
+                .flat_map(|o| o.messages.into_iter().map(|m| m.message_id))
+                .collect();
             let later_op = |email: &String| {
-                rows.iter().filter(|(e, _)| e == email).any(|(_, m)| {
-                    ops.get(index.saturating_add(1)..)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|o| o.messages.iter().any(|om| om.message_id == *m))
-                })
+                rows.iter()
+                    .filter(|(e, _)| e == email)
+                    .any(|(_, m)| later.contains(m))
             };
             let result = match result {
                 Ok((mut refused, unanswered)) if !unanswered.is_empty() => {
@@ -442,7 +458,7 @@ impl<'a> JmapSyncer<'a> {
                             }
                         }
                         // A re-read, not a step of the Email state: a hold here changes nothing saved.
-                        let mut held = false;
+                        let mut held = Vec::new();
                         for e in emails.iter().filter(|e| !later.contains(&&e.id)) {
                             self.place(e, &mut changed, &mut held)?;
                         }
@@ -524,6 +540,13 @@ impl<'a> JmapSyncer<'a> {
                     });
                 }
             }
+        }
+        // Stopped early: what is queued now, not the snapshot's count, which
+        // still holds ops undone meanwhile; the app schedules the next try on it
+        // (#875 review).
+        if report.remaining > 0 {
+            report.remaining =
+                usize::try_from(self.store.count_pending_ops(self.account)?).unwrap_or(usize::MAX);
         }
         Ok(report)
     }
@@ -668,8 +691,10 @@ impl<'a> JmapSyncer<'a> {
         let mut touched = 0usize;
         // Once a server change is held back for a queued action, the Email state stays where it was
         // before it, so the next sync asks for that change again (#659 review, as IMAP keeps its
-        // HIGHESTMODSEQ). Later pages are still applied; re-applying them then is harmless.
-        let mut held = false;
+        // HIGHESTMODSEQ). Later pages are still applied; re-applying them then is harmless. Held for
+        // too long, the held messages are owed a re-read instead and the state moves on (#708).
+        let mut held: Vec<MessageId> = Vec::new();
+        let mut gave_up: Option<bool> = None;
         for _ in 0..MAX_CHANGE_PAGES {
             let changes = match mailcrane_jmap::email_changes(
                 &self.session,
@@ -718,7 +743,19 @@ impl<'a> JmapSyncer<'a> {
                     touched = touched.saturating_add(self.place(e, &mut changed, &mut held)?);
                 }
             }
-            if held {
+            let give_up = if held.is_empty() {
+                false
+            } else if let Some(decided) = gave_up {
+                decided
+            } else {
+                let decided = self.give_up_holding()?;
+                gave_up = Some(decided);
+                decided
+            };
+            if give_up {
+                self.store.owe_flags(&held)?;
+            }
+            if !held.is_empty() && !give_up {
                 tracing::info!(
                     account = self.account.0,
                     "server changes held back for queued actions; Email state kept"
@@ -736,7 +773,71 @@ impl<'a> JmapSyncer<'a> {
             }
             since = changes.new_state;
         }
+        if held.is_empty() {
+            self.store.clear_held_syncs(&self.held_scope())?;
+        }
+        // Best effort: what isn't read now stays owed for the next sync (#708).
+        match self.pay_owed_flags().await {
+            Ok(n) => touched = touched.saturating_add(n),
+            Err(e) => {
+                tracing::debug!(account = self.account.0, error = %e, "owed flags not read yet")
+            }
+        }
         Ok(touched)
+    }
+
+    fn held_scope(&self) -> String {
+        format!("jmap:{}", self.account.0)
+    }
+
+    /// As IMAP's: after [`super::incremental::HOLD_SYNCS`] syncs holding
+    /// something back, or a day, the Email state moves on and the held
+    /// messages are owed a re-read (#708).
+    fn give_up_holding(&self) -> Result<bool, SyncError> {
+        let scope = self.held_scope();
+        let now = super::incremental::unix_now();
+        let (count, since) = self.store.note_held_sync(&scope, now)?;
+        if count <= super::incremental::HOLD_SYNCS
+            && now.saturating_sub(since) < super::incremental::HOLD_SECS
+        {
+            return Ok(false);
+        }
+        self.store.clear_held_syncs(&scope)?;
+        tracing::info!(
+            account = self.account.0,
+            syncs = count,
+            "held-back changes owed; the Email state moves on"
+        );
+        Ok(true)
+    }
+
+    /// `Email/get` of the owed emails nothing is queued on any more: stores
+    /// the server's keywords and mailboxes, and forgets the debt (#708).
+    async fn pay_owed_flags(&mut self) -> Result<usize, SyncError> {
+        let ready = self.store.flags_owed_ready_jmap(self.account)?;
+        if ready.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = ready.iter().map(|(_, id)| id.clone()).collect();
+        let emails = self.get_in_batches(&ids).await?;
+        let mut changed: BTreeSet<FolderId> = BTreeSet::new();
+        let mut held = Vec::new();
+        let mut n = 0usize;
+        for e in &emails {
+            n = n.saturating_add(self.place(e, &mut changed, &mut held)?);
+        }
+        // Gone from the server: the next change removes the row; nothing is owed.
+        let paid: Vec<MessageId> = ready
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !held.contains(id))
+            .collect();
+        self.store.flags_paid(&paid)?;
+        for folder in changed {
+            self.listener
+                .on_event(CoreEvent::MessagesChanged { folder_id: folder });
+        }
+        Ok(n)
     }
 
     /// How many ids one `Email/get` asks for: [`GET_BATCH`], or fewer when
@@ -762,12 +863,13 @@ impl<'a> JmapSyncer<'a> {
 
     /// Stores the email in each synced folder it's now in, and removes it
     /// from the folders it left.
-    /// Sets `held` when a flag change was left out for a queued action.
+    /// Adds to `held` the rows whose flag change was left out for a queued
+    /// action.
     fn place(
         &self,
         e: &JmapEmail,
         changed: &mut BTreeSet<FolderId>,
-        held: &mut bool,
+        held: &mut Vec<MessageId>,
     ) -> Result<usize, SyncError> {
         let mut n = 0usize;
         let mut wanted = Vec::new();
@@ -796,7 +898,9 @@ impl<'a> JmapSyncer<'a> {
                 &e.id,
                 &e.blob_id,
             )?;
-            *held |= upserted.held_back;
+            if upserted.held_back {
+                held.push(upserted.id);
+            }
             changed.insert(folder);
             n = n.saturating_add(1);
         }
@@ -806,6 +910,8 @@ impl<'a> JmapSyncer<'a> {
     /// Forgets every folder's emails and the Email state, so each folder
     /// fills again on its next sync.
     fn start_over(&self) -> Result<(), SyncError> {
+        // Everything is read again: nothing is held back any more (#841 review).
+        self.store.clear_held_syncs(&self.held_scope())?;
         for (folder, _) in self.store.jmap_mailboxes(self.account)? {
             let dropped = self.store.forget_folder(folder)?;
             self.listener

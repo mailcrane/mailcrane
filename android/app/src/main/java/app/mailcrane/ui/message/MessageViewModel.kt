@@ -114,6 +114,9 @@ enum class ActionRefusal {
     /** The account has no Archive folder. */
     NO_ARCHIVE_FOLDER,
 
+    /** The message is already in Archive, or Gmail's All Mail (#579). */
+    ALREADY_ARCHIVED,
+
     /** The message has no Message-ID, so it can't be snoozed. */
     CANNOT_SNOOZE,
 
@@ -491,6 +494,7 @@ class MessageViewModel
                     val reason =
                         when (e) {
                             is ActionFailure.NoArchiveFolder -> ActionRefusal.NO_ARCHIVE_FOLDER
+                            is ActionFailure.AlreadyArchived -> ActionRefusal.ALREADY_ARCHIVED
                             is ActionFailure.Waking -> ActionRefusal.LEAVING_WHILE_WAKING
                             else -> ActionRefusal.FAILED
                         }

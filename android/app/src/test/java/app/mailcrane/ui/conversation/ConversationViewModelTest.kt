@@ -10,6 +10,8 @@ import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.SearchFlag
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
@@ -58,13 +60,23 @@ internal class FakeThreadCore : MailboxCore {
             FolderSummary(13, "Outbox", null, 0u, 0u, canTakeMoves = false),
         )
 
-    override suspend fun listThreadMessages(threadId: Long) = if (threadId == THREAD) thread else emptyList()
+    /** When set, reading the conversation fails as a busy database would. */
+    var readFailure: SyncFailure? = null
+
+    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> {
+        readFailure?.let { throw it }
+        return if (threadId == THREAD) thread else emptyList()
+    }
+
+    /** When set, a swipe's core call waits for it, as a slow one would (#815). */
+    var swipeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
     override suspend fun swipeAction(
         messageId: Long,
         action: MessageAction,
         undoable: Boolean,
     ) {
+        swipeGate?.await()
         actionFailure?.let { throw it }
         swiped += Triple(messageId, action, undoable)
         if (deleteRemoves && action == MessageAction.Delete) {
@@ -203,16 +215,20 @@ class ConversationViewModelTest {
             assertNull("the dialog closes", vm.moveTargets.value)
         }
 
-    /** Criterion 2: archive moves a message that isn't archived, and only then says "Archived". */
+    /**
+     * Criterion 2: archive moves a message that isn't archived, and only then says "Archived". An archived
+     * one is the core's to refuse (#579): its answer is said, with no "Archived" and no Undo.
+     */
     @Test
     fun archiveMovesAnInboxMessageAndLeavesAnArchivedOneAlone() =
         runTest {
             val core = FakeThreadCore()
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            core.actionFailure = ActionFailure.AlreadyArchived()
             vm.swipe(threadMessage(1, folder = ARCHIVE), SwipeAction.ARCHIVE)
             assertEquals(R.string.conversation_already_archived, vm.notices.first())
-            assertTrue("the core isn't asked", core.swiped.isEmpty())
             assertNull("no \"Archived\"", vm.undo.value.offer)
+            core.actionFailure = null
 
             vm.swipe(threadMessage(2), SwipeAction.ARCHIVE)
             assertEquals(listOf(Triple(2L, MessageAction.Archive, true)), core.swiped)
@@ -231,6 +247,38 @@ class ConversationViewModelTest {
             vm.swipe(threadMessage(2), SwipeAction.MOVE)
             val (_, offered) = vm.moveTargets.value!!
             assertTrue(offered.any { it.id == 14L })
+        }
+
+    /** #798 review: a failed first read is said, with Try again, instead of loading forever. */
+    @Test
+    fun aFailedFirstReadIsSaidAndTryAgainLoads() =
+        runTest {
+            val core = FakeThreadCore().apply { readFailure = SyncFailure.Failed(SyncErrorKind.STORAGE) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals("not empty: nothing was read", null, vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            core.readFailure = null
+            vm.retryLoad()
+            assertTrue("loaded", !vm.messages.value.isNullOrEmpty())
+            assertTrue(!vm.loadFailed.value)
+        }
+
+    /** #781: a failed read keeps what is shown and says so; it never empties (and so closes) the conversation. */
+    @Test
+    fun aFailedReadNeverEmptiesTheConversation() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val shown = vm.messages.value
+            assertTrue("loaded", !shown.isNullOrEmpty())
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            core.events.tryEmit(CoreEvent.MessagesChanged(1))
+            assertEquals("still shown", shown, vm.messages.value)
+            assertEquals(R.string.sync_error_busy, vm.notices.first())
+            core.readFailure = null
+            core.thread = listOf(threadMessage(1))
+            core.events.tryEmit(CoreEvent.MessagesChanged(1))
+            assertEquals("the recovery read ran", listOf(threadMessage(1)), vm.messages.value)
         }
 
     /** #572 review, on the monotonic clock (#656): an Undo left over past its window has no time left. */

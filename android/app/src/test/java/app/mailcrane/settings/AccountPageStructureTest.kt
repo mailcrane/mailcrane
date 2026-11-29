@@ -1,0 +1,171 @@
+package app.mailcrane.settings
+
+import android.app.Application
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import app.mailcrane.core.AccountProtocol
+import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.ConnectionSecurity
+import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SignInKind
+import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/** Each account's page as an entity screen (#775): its status line, its rows in order, and its read-only servers. */
+@RunWith(RobolectricTestRunner::class)
+// A plain Application: the real one loads the native core, which these tests don't need.
+@Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
+class AccountPageStructureTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val account = AccountSummary(7, "ann@example.com", "Ann")
+
+    private fun showRows(
+        account: AccountSummary = this.account,
+        state: AccountPageState = AccountPageState(details = IMAP_DETAILS, ruleCount = 2),
+        opened: MutableList<AccountSubPage> = mutableListOf(),
+        shown: MutableList<String> = mutableListOf(),
+    ) = compose.setContent {
+        MailcraneTheme {
+            // Scrolling, as on the page: the rows are taller than the test screen.
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                AccountRowsContent(
+                    account = account,
+                    state = state,
+                    onNotifications = { shown += "notifications" },
+                    onOpen = { opened += it },
+                    signInAgain = { Text("SIGN-IN-AGAIN-FLOW") },
+                    signature = { Text("SIGNATURE") },
+                    sentCopies = { Text("SENT-COPIES") },
+                    colour = { Text("COLOUR") },
+                    advanced = { Text("ADVANCED") },
+                )
+            }
+        }
+    }
+
+    /** The y position of the node with [text], to check the order. */
+    private fun top(text: String): Float {
+        val node = compose.onNodeWithText(text).fetchSemanticsNode()
+        return node.positionInRoot.y
+    }
+
+    @Test
+    fun theRowsComeInTheOrderOf772() {
+        showRows()
+        val order =
+            listOf(
+                "IMAP · Signed in",
+                "Sign-in",
+                "SIGNATURE",
+                "Notifications",
+                "SENT-COPIES",
+                "COLOUR",
+                "Rules",
+                "Server settings",
+                "ADVANCED",
+            )
+        val tops = order.map(::top)
+        assertEquals(order, order.sortedBy { tops[order.indexOf(it)] })
+    }
+
+    @Test
+    fun theRulesRowCountsAndOpensThisAccountsRules() {
+        val opened = mutableListOf<AccountSubPage>()
+        showRows(opened = opened)
+        compose
+            .onNodeWithText("2 rules")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        compose.onNodeWithTag("account-server").performScrollTo().performClick()
+        assertEquals(listOf(AccountSubPage.RULES, AccountSubPage.SERVER), opened)
+    }
+
+    @Test
+    fun anExpiredSignInSaysSoAndOffersTheSignInAgainFlow() {
+        showRows(account = account.copy(needsSignIn = true), state = AccountPageState(details = OAUTH_DETAILS))
+        compose.onNodeWithText("IMAP · Sign in again").assertIsDisplayed()
+        compose.onNodeWithText("SIGN-IN-AGAIN-FLOW").assertIsDisplayed()
+    }
+
+    @Test
+    fun aPasswordAccountShowsUpdatePasswordDisabledUntil766() {
+        showRows()
+        compose.onNodeWithText("Signs in with a password").assertIsDisplayed()
+        compose
+            .onNodeWithTag("account-update-password")
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Disabled))
+        compose.onAllNodesWithText("SIGN-IN-AGAIN-FLOW").assertCountEquals(0)
+    }
+
+    @Test
+    fun anOauthAccountSaysHowItSignsIn() {
+        showRows(state = AccountPageState(details = OAUTH_DETAILS))
+        compose.onNodeWithText("Signs in with Google").assertIsDisplayed()
+        compose.onAllNodesWithText("Update password").assertCountEquals(0)
+    }
+
+    @Test
+    fun theServerViewShowsEachServerAndNothingEditable() {
+        compose.setContent {
+            MailcraneTheme { ServerSettingsView(details = IMAP_DETAILS, failed = false, onBack = {}) }
+        }
+        compose.onNodeWithText("Incoming mail (IMAP)").assertIsDisplayed()
+        compose.onNodeWithText("imap.example.com").assertIsDisplayed()
+        compose.onNodeWithText("993").assertIsDisplayed()
+        compose.onNodeWithText("SSL/TLS").assertIsDisplayed()
+        compose.onNodeWithText("Outgoing mail (SMTP)").performScrollTo()
+        compose.onNodeWithText("smtp.example.com").performScrollTo()
+        compose.onNodeWithText("587").performScrollTo()
+        compose.onNodeWithText("STARTTLS").performScrollTo()
+        compose.onAllNodesWithText("ann@example.com").assertCountEquals(2)
+        // Read-only (D6): no field to type in.
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+    }
+
+    @Test
+    fun aJmapAccountShowsOneServer() {
+        val jmap =
+            OAUTH_DETAILS.copy(
+                protocol = AccountProtocol.JMAP,
+                incoming = ServerConfig("jmap.example.com", 443u, ConnectionSecurity.TLS),
+                outgoing = null,
+            )
+        compose.setContent { MailcraneTheme { ServerSettingsView(details = jmap, failed = false, onBack = {}) } }
+        compose.onNodeWithText("Mail server (JMAP)").assertIsDisplayed()
+        compose.onAllNodesWithText("Outgoing mail (SMTP)").assertCountEquals(0)
+    }
+
+    @Test
+    fun unreadableServerSettingsAreSaid() {
+        compose.setContent { MailcraneTheme { ServerSettingsView(details = null, failed = true, onBack = {}) } }
+        compose.onNode(hasText("Couldn’t read this account’s server settings.")).assertIsDisplayed()
+    }
+
+    private companion object {
+        val OAUTH_DETAILS = IMAP_DETAILS.copy(signIn = SignInKind.OAUTH)
+    }
+}

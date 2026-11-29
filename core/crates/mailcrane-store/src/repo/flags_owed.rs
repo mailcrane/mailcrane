@@ -1,0 +1,107 @@
+//! Flag changes held back for a queued action long enough that the sync
+//! cursor moved on, and the re-read they are owed (#708). See
+//! `migrations/0028_flags_owed.sql`.
+
+use super::{narrow, HAS_QUEUED_OP};
+use crate::{AccountId, FolderId, MessageId, Store, StoreError};
+use rusqlite::params;
+
+impl Store {
+    /// One more sync of `scope` (`folder:<id>` or `jmap:<id>`) held something
+    /// back. Returns how many in a row, and since when (Unix seconds).
+    pub fn note_held_sync(&self, scope: &str, now: i64) -> Result<(u32, i64), StoreError> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO held_syncs (scope, count, since) VALUES (?1, 1, ?2) \
+             ON CONFLICT(scope) DO UPDATE SET count = count + 1",
+            params![scope, now],
+        )?;
+        let (count, since): (i64, i64) = tx.query_row(
+            "SELECT count, since FROM held_syncs WHERE scope = ?1",
+            params![scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok((narrow(count, "count")?, since))
+    }
+
+    /// Nothing is held back in `scope` (any more): the count starts again.
+    pub fn clear_held_syncs(&self, scope: &str) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM held_syncs WHERE scope = ?1", params![scope])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The cursor moves past these messages' held-back changes: each is
+    /// owed a re-read of its flags once nothing is queued on it.
+    pub fn owe_flags(&self, ids: &[MessageId]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        {
+            let mut insert =
+                tx.prepare("INSERT OR IGNORE INTO flags_owed (message_id) VALUES (?1)")?;
+            for id in ids {
+                insert.execute(params![id.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The owed messages of `folder` that no queued action holds any more,
+    /// with their UIDs: ready to have their flags read again.
+    pub fn flags_owed_ready(&self, folder: FolderId) -> Result<Vec<(MessageId, u32)>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT messages.id, messages.uid FROM flags_owed \
+             JOIN messages ON messages.id = flags_owed.message_id \
+             WHERE messages.folder_id = ?1 AND NOT {HAS_QUEUED_OP} ORDER BY messages.uid"
+        ))?;
+        let rows = stmt.query_map(params![folder.0], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, uid) = row?;
+            out.push((MessageId(id), narrow(uid, "uid")?));
+        }
+        Ok(out)
+    }
+
+    /// [`Store::flags_owed_ready`] for a JMAP account: the owed messages with
+    /// their email ids.
+    pub fn flags_owed_ready_jmap(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<(MessageId, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT messages.id, jmap_emails.email_id FROM flags_owed \
+             JOIN messages ON messages.id = flags_owed.message_id \
+             JOIN jmap_emails ON jmap_emails.message_id = messages.id \
+             JOIN folders ON folders.id = messages.folder_id \
+             WHERE folders.account_id = ?1 AND NOT {HAS_QUEUED_OP} ORDER BY messages.id"
+        ))?;
+        let rows = stmt.query_map(params![account.0], |r| {
+            Ok((MessageId(r.get(0)?), r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// These messages' flags were read again: nothing is owed any more.
+    pub fn flags_paid(&self, ids: &[MessageId]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        {
+            let mut delete = tx.prepare("DELETE FROM flags_owed WHERE message_id = ?1")?;
+            for id in ids {
+                delete.execute(params![id.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
