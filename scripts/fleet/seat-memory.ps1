@@ -11,6 +11,10 @@ touched. Memory is the process's working set. Free memory is the system's availa
 Each run saves the seats' numbers in .worktrees/seat-memory.json, so the next run can say how fast each
 seat grows (MB an hour).
 
+Every seat in -Expected that isn't running is printed as MISSING, with when it was last seen (its last
+entry in the state file, which a missing seat keeps), never quietly left out (#951, rule 119). A missing
+seat doesn't change the exit code.
+
 The functions are shared with start-fleet.ps1 -Restart (dot-source with $env:MAILCRANE_SEAT_MEMORY_LIB=1).
 For the tests, -ProcessFile is a JSON list shaped like Win32_Process (ProcessId, ParentProcessId, Name,
 CommandLine, WorkingSetSize), -FreeMB the free memory to assume, -StateFile the state file and -Now the
@@ -28,7 +32,9 @@ param(
     [string] $ProcessFile,
     [double] $FreeMB = -1,
     [string] $StateFile,
-    [string] $Now
+    [string] $Now,
+    # The seats that should be running (#951): each one that isn't is printed as MISSING.
+    [string[]] $Expected = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach')
 )
 
 # The processes to look at: Win32_Process, or a test file.
@@ -49,6 +55,22 @@ function Get-SeatProcesses($Processes) {
             mb = [math]::Round([double]$p.WorkingSetSize / 1MB, 0)
         }
     }
+}
+
+# The expected seats with no running process (#951), in -Expected's order.
+function Get-MissingSeats($Processes, [string[]] $Expected) {
+    $running = @(Get-SeatProcesses $Processes | ForEach-Object { $_.seat })
+    return , @($Expected | Where-Object { $_ -and $running -notcontains $_ })
+}
+
+# When a seat was last seen running, from seat-memory's state file, as UTC, or $null.
+function Get-SeatLastSeen([string] $StateFile, [string] $Seat) {
+    if (-not $StateFile -or -not (Test-Path -LiteralPath $StateFile)) { return $null }
+    try {
+        $entry = (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).$Seat
+        if ($entry -and $entry.time) { return ([datetime]$entry.time).ToUniversalTime() }
+    } catch { }
+    return $null
 }
 
 # Whether a PowerShell command line is the window start-fleet.ps1 opened for $Seat: `-NoExit
@@ -102,7 +124,10 @@ if (Test-Path -LiteralPath $StateFile) {
     try { (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $previous[$_.Name] = $_.Value } } catch { }
 }
 
-$seats = @(Get-SeatProcesses (Get-FleetProcessList $ProcessFile) | Sort-Object mb -Descending)
+# -Expected 'a,b' from powershell.exe -File arrives as one string (#811's lesson): split it.
+$Expected = @($Expected | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$processList = Get-FleetProcessList $ProcessFile
+$seats = @(Get-SeatProcesses $processList | Sort-Object mb -Descending)
 $free = if ($FreeMB -ge 0) { $FreeMB } else { [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB, 0) }
 
 $flagged = 0
@@ -124,6 +149,13 @@ foreach ($s in $seats) {
     $state["$($s.seat)"] = [ordered]@{ mb = $s.mb; time = $time.ToString('o') }
 }
 if ($seats.Count -eq 0) { Write-Output '  no fleet seats running' }
+foreach ($m in (Get-MissingSeats $processList $Expected)) {
+    $seen = Get-SeatLastSeen $StateFile $m
+    $when = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory before' }
+    Write-Output ('  mailbot.{0,-8} MISSING ({1})' -f $m, $when)
+    # Keep its last entry, so "last seen" survives the next runs.
+    if ($previous.ContainsKey($m)) { $state[$m] = $previous[$m] }
+}
 try { $state | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding utf8 } catch { Write-Output "seat-memory: couldn't save $StateFile" }
 if ($flagged -gt 0) { exit 1 }
 exit 0

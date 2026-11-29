@@ -46,6 +46,15 @@ table (default): the tables above, for people. json: one JSON object on stdout a
 `generatedAt`, `repo`, `prs` (the PR rows), `issues`, `decisions`, `seats` and `boardGaps`, for the
 website's /admin board (#689), so its stage and flag rules are this script's and nowhere else.
 
+.PARAMETER ExpectedSeats
+The seats that should be running (#951, rule 119): any without a running process (seat-memory.ps1's
+`-n mailbot.<seat>` match) is printed in SEATS OFFLINE, with when seat-memory last saw it. Not -Seats:
+that name is the idle table's list, and PowerShell names ignore case (#835). The check runs only for a
+table sweep on this machine (never with -NoBoard or in GitHub Actions), or with -ProcessFile.
+
+.PARAMETER ProcessFile
+For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -SeatStateFile its state).
+
 .PARAMETER NoBus
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
@@ -64,7 +73,10 @@ param(
     [ValidateSet('table', 'json')] [string] $Out = 'table',
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
-    [switch] $NoBus
+    [switch] $NoBus,
+    [string[]] $ExpectedSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach'),
+    [string] $ProcessFile,
+    [string] $SeatStateFile
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
@@ -365,6 +377,15 @@ function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
     return @{ Busy = $busy; LastPush = $lastPush; Unattributed = $unattributed }
 }
 
+# seat-memory.ps1's state file, from git's common directory (forward slashes, as git prints it): the main
+# checkout's .worktrees\seat-memory.json, or '' when there's no repository (#951).
+function Get-SeatStateFile([string] $CommonDir) {
+    if (-not "$CommonDir".Trim()) { return '' }
+    $parent = Split-Path ("$CommonDir".Trim() -replace '/', '\') -Parent
+    if (-not $parent) { return '' }
+    return (Join-Path $parent '.worktrees\seat-memory.json')
+}
+
 # Why a seat counts as idle, for its row: no task, no recent push (with the last one), nothing waiting.
 function Get-IdleEvidence([string] $Seat, $Signals) {
     $push = $Signals.LastPush[$Seat]
@@ -588,6 +609,25 @@ $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 $stale = @($decisions | Where-Object { $_.Flag })
 
+# Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
+# a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
+# variables ($Now, $ProcessFile) to its defaults.
+$offline = @()
+if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
+    $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)" }
+    $offline = @(& {
+            # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
+            param($SeatLib, $SeatProcs, $WantSeats, $SeatState)
+            $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+            try { . $SeatLib } finally { Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB -ErrorAction SilentlyContinue }
+            foreach ($m in (Get-MissingSeats (Get-FleetProcessList $SeatProcs) $WantSeats)) {
+                $seen = Get-SeatLastSeen $SeatState $m
+                [pscustomobject]@{ Seat = $m; LastSeen = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory' } }
+            }
+        } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile)
+}
+
 if ($Out -eq 'json') {
     [ordered]@{
         generatedAt = $Now.ToUniversalTime().ToString('o')
@@ -597,6 +637,7 @@ if ($Out -eq 'json') {
         decisions   = @($decisions)
         seats       = @($seatRows)
         boardGaps   = @($gaps)
+        seatsOffline = @($offline)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
 }
@@ -604,6 +645,10 @@ if ($Out -eq 'json') {
 $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
+}
+if ($offline.Count -gt 0) {
+    # Before idle seats: a seat that isn't running can't take anything (rule 119).
+    Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; ')"
 }
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
@@ -632,6 +677,6 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
     $busOut | ForEach-Object { Write-Output $_ }
     $busDown = $busCode -ne 0
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s)."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $offline.Count -gt 0) { exit 1 }
 exit 0

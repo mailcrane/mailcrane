@@ -46,6 +46,17 @@ function Run([string] $Now) {
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n") }
 }
 
+# #951 (rule 119): every expected seat that isn't running is MISSING, with when it was last seen.
+$missState = Join-Path $dir 'miss-state.json'
+'{"spec":{"mb":300,"time":"2026-11-29T11:00:00Z"}}' | Set-Content -LiteralPath $missState -Encoding utf8
+$noSpec = Join-Path $dir 'nospec.json'
+@($procs | Where-Object { "$($_.CommandLine)" -notmatch 'mailbot\.spec' }) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $noSpec -Encoding utf8
+$m = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $noSpec -FreeMB 3500 -StateFile $missState -Now '2026-11-29T12:00:00Z' -Expected 'dev1,docs,qa,review,spec' 2>&1) -join "`n"
+Check ($m -match 'mailbot\.spec\s+MISSING \(last seen 11:00 UTC 2026-11-29\)') "a missing expected seat is named, with when it was last seen:`n$m"
+Check ((Get-Content -Raw $missState | ConvertFrom-Json).spec.time -match '^2026-11-29T11:00') 'a missing seat keeps its last-seen entry'
+$m = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -ProcessFile $procFile -FreeMB 3500 -StateFile $missState -Now '2026-11-29T12:05:00Z' -Expected 'dev1,docs,qa,review,spec' 2>&1) -join "`n"
+Check ($m -notmatch 'MISSING') "with every expected seat running, nothing is MISSING:`n$m"
+
 # 1. The report: every seat by command line, biggest first; the hand-opened claude (pid 301) never listed.
 $r = Run '2026-11-28T22:00:00Z'
 Check ($r.Out -match 'mailbot\.dev1\s+900 MB' -and $r.Out -match 'mailbot\.docs\s+400 MB' -and $r.Out -match 'mailbot\.qa\s+300 MB') 'lists every seat with its memory'
