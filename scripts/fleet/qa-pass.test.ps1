@@ -41,6 +41,13 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
     exit 0
 }
+# FAKE_FLAKY: the first add-label and the first comment fail (a transient error); FAKE_BROKEN: they always fail.
+$writeKind = if ("$all" -match 'add-label') { 'label' } elseif ($args[0] -eq 'pr' -and $args[1] -eq 'comment') { 'comment' } else { '' }
+if ($writeKind -and $env:FAKE_BROKEN) { exit 1 }
+if ($writeKind -and $env:FAKE_FLAKY) {
+    $mark = Join-Path $env:FAKE_DIR "flaky-$writeKind.txt"
+    if (-not (Test-Path $mark)) { Set-Content -LiteralPath $mark -Value 1; exit 1 }
+}
 # A comment body comes through --body-file: log its text, as the checks read the calls.
 $i = [array]::IndexOf($args, '--body-file')
 if ($i -ge 0) { $all = $all + ' ' + (Get-Content -Raw -LiteralPath $args[$i + 1]) }
@@ -58,7 +65,8 @@ function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $H
     $env:FAKE_HEAD = $Head
     $env:FAKE_HEAD2 = $Head2
     $env:FAKE_STATE = $State
-    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt') -ErrorAction SilentlyContinue
+    $env:FLEET_RETRY_SECONDS = '0'
+    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt'), (Join-Path $dir 'flaky-label.txt'), (Join-Path $dir 'flaky-comment.txt') -ErrorAction SilentlyContinue
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
@@ -75,6 +83,12 @@ Check ($r.Calls -match 'recorded with -Force before review cleared this head') '
 $env:MERGE_FLEET_ACCOUNT = 'fleet-bot'
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified')
 Check ($r.Code -eq 0) 'a cleared head passes (the fleet account from the environment too)'
+
+# A transient failure of the label or the verdict is retried once (as clear.ps1).
+$env:FAKE_FLAKY = '1'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified')
+Remove-Item Env:FAKE_FLAKY
+Check ($r.Code -eq 0 -and $r.Calls -match 'add-label qa-verified' -and $r.Calls -match 'QA verified at aaaaaaa') "a failed label and verdict are tried again and succeed (got $($r.Code))"
 
 # 1. The tested head: status on its full SHA with the level, then the label, then the comment.
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified')

@@ -32,6 +32,13 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
     exit 0
 }
+# FAKE_FLAKY: the first add-label and the first comment fail (a transient error); FAKE_BROKEN: they always fail.
+$writeKind = if ("$all" -match 'add-label') { 'label' } elseif ($args[0] -eq 'pr' -and $args[1] -eq 'comment') { 'comment' } else { '' }
+if ($writeKind -and $env:FAKE_BROKEN) { exit 1 }
+if ($writeKind -and $env:FAKE_FLAKY) {
+    $mark = Join-Path $env:FAKE_DIR "flaky-$writeKind.txt"
+    if (-not (Test-Path $mark)) { Set-Content -LiteralPath $mark -Value 1; exit 1 }
+}
 $i = [array]::IndexOf($args, '--body-file')
 if ($i -ge 0) { $all = $all + ' BODY: ' + [IO.File]::ReadAllText($args[$i + 1]) }
 Add-Content -LiteralPath $log -Value $all
@@ -44,7 +51,8 @@ function Invoke-Clear([string[]] $Arguments, [string] $Head = $old, [string] $He
     $env:FAKE_HEAD = $Head
     $env:FAKE_HEAD2 = $Head2
     $env:FAKE_STATE = $State
-    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt') -ErrorAction SilentlyContinue
+    $env:FLEET_RETRY_SECONDS = '0'
+    Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt'), (Join-Path $dir 'flaky-label.txt'), (Join-Path $dir 'flaky-comment.txt') -ErrorAction SilentlyContinue
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
@@ -83,6 +91,16 @@ $r = Invoke-Clear @('-Pr', '7', '-Sha', 'HEAD')
 Check ($r.Code -eq 2 -and -not $r.Calls) "'HEAD' is not a SHA"
 $r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa') -State 'MERGED'
 Check ($r.Code -eq 2 -and -not $r.Calls) 'a merged PR is refused'
+
+# A transient failure of the label or the comment is retried once (review, 29 Nov 13:17).
+$env:FAKE_FLAKY = '1'
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Remove-Item Env:FAKE_FLAKY
+Check ($r.Code -eq 0 -and $r.Calls -match 'add-label review-cleared' -and $r.Calls -match 'no findings, cleared') "a failed label and comment are tried again and succeed (got $($r.Code)): $($r.Out)"
+$env:FAKE_BROKEN = '1'
+$r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa')
+Remove-Item Env:FAKE_BROKEN
+Check ($r.Code -eq 1 -and $r.Out -match "label couldn't be added" -and $r.Calls -match 'state=success') "a label that keeps failing is still an error, after the status (got $($r.Code))"
 
 # 5. -Note replaces the comment text.
 $r = Invoke-Clear @('-Pr', '7', '-Sha', $old, '-Note', 'light pass; deferral #700 exists')
