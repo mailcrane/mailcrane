@@ -49,6 +49,9 @@ import kotlinx.coroutines.withContext
 const val EXTRA_MESSAGE_ID = "app.mailcrane.extra.MESSAGE_ID"
 const val EXTRA_ACCOUNT_ID = "app.mailcrane.extra.ACCOUNT_ID"
 
+/** With [EXTRA_ACCOUNT_ID] and no message: open that account's inbox (a notification group's summary, #926). */
+const val EXTRA_OPEN_INBOX = "app.mailcrane.extra.OPEN_INBOX"
+
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 interface WidgetEntryPoint {

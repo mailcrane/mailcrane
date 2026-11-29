@@ -51,6 +51,7 @@ import app.mailcrane.ui.theme.ThemeViewModel
 import app.mailcrane.ui.theme.applySystemBarStyle
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
+import app.mailcrane.widget.EXTRA_OPEN_INBOX
 import app.mailcrane.work.SnoozeWaker
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
@@ -73,9 +74,11 @@ class MainActivity : FragmentActivity() {
     private fun readOpenRequest(intent: Intent?) {
         val message = intent?.getLongExtra(EXTRA_MESSAGE_ID, 0L) ?: 0L
         val account = intent?.getLongExtra(EXTRA_ACCOUNT_ID, 0L) ?: 0L
-        if (message > 0 && account > 0) openRequest = account to message
+        val inbox = intent?.getBooleanExtra(EXTRA_OPEN_INBOX, false) == true
+        // A message, or (message 0) the account's inbox from a notification group's summary (#926).
+        if (account > 0 && (message > 0 || inbox)) openRequest = account to message.coerceAtLeast(0L)
         // Debug builds: where an open request goes (#926), ids only.
-        if (message > 0) NavLog.event("open request read: account $account message $message")
+        if (message > 0 || inbox) NavLog.event("open request read: account $account message $message inbox $inbox")
     }
 
     override fun onNewIntent(intent: Intent) {

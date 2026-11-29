@@ -134,11 +134,17 @@ fun MailboxScreen(
             // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). Kept
             // while the request is pending, so a start folder or a branch change can't send it elsewhere; the
             // request is cleared only once the message is on screen (in `detail`), never before.
+            // Message 0: just the inbox (a notification group's summary), shown at once, so the request ends here.
             LaunchedEffect(openMessageId, selected.id) {
                 if (openMessageId != null) {
                     openRequestFolder(selected, state.folders)?.let(viewModel::select)
                     openedFrom = OpenedFrom.LIST
-                    openMessage = openMessageId
+                    if (openMessageId > 0) {
+                        openMessage = openMessageId
+                    } else {
+                        openMessage = null
+                        onMessageOpened()
+                    }
                 }
             }
             val saved = rememberSaveableStateHolder()
