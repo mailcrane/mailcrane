@@ -198,9 +198,25 @@ class AccountsViewModel
             viewModelScope.launch { reload(preferred = _state.value.currentId) }
         }
 
-        /** A new account was saved: show it. */
+        /**
+         * A new account was saved: show it. A failed re-read is tried once more, then the start-failure state
+         * shows (Try again), never the welcome screen or the old accounts as if nothing was saved (#838).
+         */
         fun added(id: Long) {
-            viewModelScope.launch { reload(preferred = id) }
+            viewModelScope.launch {
+                val accounts =
+                    try {
+                        core.listAccounts()
+                    } catch (_: SyncFailure) {
+                        try {
+                            core.listAccounts()
+                        } catch (_: SyncFailure) {
+                            _state.update { it.copy(accounts = null, currentId = null, loadFailed = true) }
+                            return@launch
+                        }
+                    }
+                reload(preferred = id, listed = accounts)
+            }
         }
 
         /** Removes account [id] (the screen has asked first) and shows another one, if any. */

@@ -41,6 +41,10 @@ class OutboxSender
         private val wakeups = ConcurrentHashMap<Long, Channel<Unit>>()
         private val copies by lazy { SyncEngine(dbPath, NoEvents) }
 
+        // Accounts whose interrupted sends were checked in this process. When start-up couldn't read the
+        // accounts, each send loop checks its own first (#838): it's then the only sender of that account.
+        private val recovered: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
         /** Call once from the Application: recovers interrupted sends, then starts sending. */
         fun start() {
             scope.launch {
@@ -48,7 +52,8 @@ class OutboxSender
                 // Sent folder. Doing this while another sender is busy could resend its message.
                 val accounts = accounts()
                 if (accounts == null) {
-                    // Unreadable now (#792): not "nothing to send". The worker tries again.
+                    // Unreadable now (#792): not "nothing to send". The worker tries again, and each account's
+                    // send loop recovers its interrupted sends before sending (#838).
                     ready.complete(Unit)
                     OutboxWorker.schedule(context)
                     return@launch
@@ -60,6 +65,7 @@ class OutboxSender
                     } catch (_: SyncFailure) {
                         // Offline: those messages stay "sending" until the next start.
                     }
+                    recovered += account
                 }
                 ready.complete(Unit)
                 accounts.forEach(::kick)
@@ -90,6 +96,13 @@ class OutboxSender
             loops[accountId] =
                 scope.launch {
                     ready.await()
+                    if (recovered.add(accountId)) {
+                        try {
+                            copies.recoverOutbox(accountId)
+                        } catch (_: SyncFailure) {
+                            // Offline: those messages stay "sending" until the next start.
+                        }
+                    }
                     while (true) {
                         val status =
                             try {

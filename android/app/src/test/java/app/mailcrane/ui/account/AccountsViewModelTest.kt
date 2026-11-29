@@ -44,8 +44,15 @@ private class FakeAccounts(
     /** When set, reading the accounts fails, as an unreadable database would (#792). */
     var listFailure: SyncFailure? = null
 
+    /** The next this many reads fail (#838). */
+    var failingReads = 0
+
     override suspend fun listAccounts(): List<AccountSummary> {
         listFailure?.let { throw it }
+        if (failingReads > 0) {
+            failingReads--
+            throw SyncFailure.Failed(SyncErrorKind.BUSY)
+        }
         return accounts.toList()
     }
 
@@ -122,6 +129,28 @@ class AccountsViewModelTest {
                     ?.map { it.id },
             )
             assertEquals(2L, vm.state.value.currentId)
+        }
+
+    @Test
+    fun aFailedReadAfterAddingIsTriedOnceMoreThenSaid() =
+        runTest {
+            // #838: never "nothing was saved". One failure: the retry shows the new account.
+            val core = FakeAccounts(mutableListOf(acct(1)))
+            val vm = AccountsViewModel(core, FakeAppSettings())
+            core.accounts += acct(2)
+            core.failingReads = 1
+            vm.added(2)
+            assertEquals(2L, vm.state.value.currentId)
+            // Two failures: the start-failure state, with Try again.
+            core.accounts += acct(3)
+            core.failingReads = 2
+            vm.added(3)
+            assertTrue(vm.state.value.loadFailed)
+            assertEquals(null, vm.state.value.accounts)
+            vm.retryStart()
+            assertFalse(vm.state.value.loadFailed)
+            val after = vm.state.value.accounts
+            assertEquals(3, after?.size)
         }
 
     @Test
