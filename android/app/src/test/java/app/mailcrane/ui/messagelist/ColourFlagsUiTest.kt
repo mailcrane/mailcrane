@@ -9,6 +9,7 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -32,6 +33,7 @@ class ColourFlagsUiTest {
 
     private val message =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = 1,
             fromName = "Ana",
             fromAddr = "ana@example.org",
