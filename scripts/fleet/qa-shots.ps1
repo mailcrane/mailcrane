@@ -18,17 +18,27 @@ screenshot never blocks a merge.
 - Where: `pr-<n>/<short sha>/<file>` (or `issue-<n>/<file>`) through the contents API, so the
   qa-screenshots repository is never cloned. A file already there isn't uploaded again.
 - The comment: one per head, each image with a caption from its file name ("settings-dark-2.0x.png"
-  becomes "Settings, dark, 2.0×") and the commit they show. A head that already has a qa-shots comment by
+  becomes "Settings, dark, 2.0Ã—") and the commit they show. A head that already has a qa-shots comment by
   the fleet's account is skipped.
 - -Backfill: for each open PR, and each PR merged in the last 7 days, whose screenshots are still in
   qa-artifacts and that has no qa-shots comment yet, it posts one comment from its newest folder with
   images (the short SHA in the folder's name is the commit they show).
 
+**What QA reviews is exactly what goes up** (#936). The public repository is permanent, so a run is in
+two steps, with the same selection code both times:
+1. `-DryRun` lists every image it would upload and writes them to qa-artifacts/qa-shots-manifest.txt, one
+   path per line (relative to qa-artifacts). QA looks at each image and deletes the line of any that
+   mustn't be public (keyboard open, a real address, anything not synthetic).
+2. The run without -DryRun uploads only images whose paths are still in that manifest; anything else is
+   skipped with a line saying so, and a PR or issue with nothing left is skipped whole. Without a manifest
+   it refuses. After the run the manifest is deleted, so the next upload needs a new dry run and review.
+Images in any `withheld/` folder are never listed or uploaded, whatever the manifest says.
+
 QA's own rules still apply before running it: emulator only, synthetic data (example.org and the
 fixtures), no screenshot taken with the keyboard open.
 
-Exit code: 0 (posted, skipped, or failed with a warning), 2 refused (bad arguments, or a folder outside
-qa-artifacts).
+Exit code: 0 (posted, skipped, or failed with a warning), 2 refused (bad arguments, a folder outside
+qa-artifacts, or no reviewed manifest).
 
 For the tests: QA_SHOTS_GH swaps gh for a fake script, QA_SHOTS_ROOT moves qa-artifacts.
 #>
@@ -65,6 +75,30 @@ $root = if ($env:QA_SHOTS_ROOT) { $env:QA_SHOTS_ROOT } else {
 }
 if (-not (Test-Path -LiteralPath $root -PathType Container)) { Exit-Refused "there's no qa-artifacts folder at $root." }
 $root = (Resolve-Path -LiteralPath $root).Path.TrimEnd('\', '/')
+$manifestPath = Join-Path $root 'qa-shots-manifest.txt'
+$script:planned = @()
+$script:manifest = $null
+
+# A file's path relative to qa-artifacts, with forward slashes: how the manifest names it.
+function Get-RelPath([string] $Full) { $Full.Substring($root.Length + 1).Replace('\', '/') }
+# Anything under a folder named withheld is QA's "never upload" pile (#936).
+function Test-Withheld([string] $Rel) { @($Rel -split '/') -contains 'withheld' }
+
+# The reviewed manifest, as a set of relative paths; refuses when there isn't one (#936).
+function Read-Manifest {
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        Exit-Refused "there's no reviewed manifest ($manifestPath). Run with -DryRun first, look at every image it lists, delete the line of any that mustn't be public, then run again."
+    }
+    $set = @{}
+    foreach ($line in (Get-Content -LiteralPath $manifestPath -Encoding UTF8)) {
+        $rel = "$line".Trim().Replace('\', '/')
+        if (-not $rel -or $rel.StartsWith('#')) { continue }
+        # Only plain relative paths inside qa-artifacts, and never withheld/.
+        if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '^[A-Za-z]:' -or (Test-Withheld $rel)) { continue }
+        $set[$rel.ToLowerInvariant()] = $true
+    }
+    return $set
+}
 
 # The folder, resolved, and only when it's inside qa-artifacts and no link points out of it.
 function Resolve-ShotsDir([string] $Path) {
@@ -80,7 +114,8 @@ function Resolve-ShotsDir([string] $Path) {
 
 function Get-Images([string] $Folder) {
     @(Get-ChildItem -LiteralPath $Folder -File -Force |
-            Where-Object { $_.Extension -in '.png', '.webp' -and -not $_.LinkType } | Sort-Object Name)
+            Where-Object { $_.Extension -in '.png', '.webp' -and -not $_.LinkType -and -not (Test-Withheld (Get-RelPath $_.FullName)) } |
+            Sort-Object Name)
 }
 
 # The newest folder for a PR that holds images: `<n>`, `<n>-<sha>`, `<n>-<sha>-ci`...
@@ -90,7 +125,7 @@ function Find-PrDir([int] $Number) {
         Sort-Object LastWriteTime | Select-Object -Last 1
 }
 
-# "settings-dark-2.0x.png" -> "Settings, dark, 2.0×".
+# "settings-dark-2.0x.png" -> "Settings, dark, 2.0Ã—".
 function Get-Caption([string] $FileName) {
     $words = @([IO.Path]::GetFileNameWithoutExtension($FileName) -split '[-_ ]+' | Where-Object { $_ } |
             ForEach-Object { if ($_ -match '^\d+(\.\d+)?x$') { $_.Substring(0, $_.Length - 1) + [char]0x00D7 } else { $_ } })
@@ -128,6 +163,23 @@ function Publish-Shots([string] $Kind, [int] $Number, [string] $Folder, [string]
         $images = @($images | Select-Object -First $maxFiles)
     }
     if ($images.Count -eq 0) { Write-Output "qa-shots: #$Number has no .png or .webp in $Folder; nothing posted."; return }
+
+    if ($DryRun) {
+        # These, and only these, go in the manifest QA reviews.
+        $script:planned += @($images | ForEach-Object { Get-RelPath $_.FullName })
+    } else {
+        $kept = @()
+        foreach ($img in $images) {
+            $rel = Get-RelPath $img.FullName
+            if ($script:manifest.ContainsKey($rel.ToLowerInvariant())) { $kept += $img }
+            else { Write-Output "qa-shots: skipped $($rel): not in the reviewed manifest" }
+        }
+        $images = $kept
+        if ($images.Count -eq 0) {
+            Write-Output "qa-shots: #$Number skipped: none of its images are in the reviewed manifest (the dry run didn't list them, or QA removed them)."
+            return
+        }
+    }
 
     $headMarker = if ($short) { "$marker $Kind-$Number $short -->" } else { "$marker $Kind-$Number -->" }
     $existing = Get-ShotsComments $Number
@@ -173,8 +225,24 @@ function Publish-Shots([string] $Kind, [int] $Number, [string] $Folder, [string]
     Write-Output "qa-shots: #$Number shows $($images.Count) screenshot(s) $what."
 }
 
+# After a dry run: write what QA must review. After a live run: delete the manifest, so the next upload
+# needs a new dry run and review (#936).
+function Complete-Run {
+    if ($DryRun) {
+        $lines = @('# qa-shots manifest (#936): the images the run without -DryRun would upload.',
+            '# Look at each one; delete the line of any that mustn''t be public. Paths are relative to qa-artifacts.') +
+            @($script:planned | Sort-Object -Unique)
+        [IO.File]::WriteAllText($manifestPath, ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+        Write-Output "qa-shots: wrote $(@($script:planned | Sort-Object -Unique).Count) path(s) to $manifestPath. Review every image listed, delete the lines of any that mustn't be public, then run again without -DryRun."
+    } elseif (Test-Path -LiteralPath $manifestPath) {
+        Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+        Write-Output "qa-shots: the manifest is used up and deleted; the next upload needs a new -DryRun and review."
+    }
+}
+
 if ($Backfill) {
     if ($Pr -or $Issue -or $Dir) { Exit-Refused '-Backfill takes no -Pr, -Issue or -Dir.' }
+    if (-not $DryRun) { $script:manifest = Read-Manifest }
     $since = [datetime]::UtcNow.AddDays(-7)
     $numbers = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -match '^(\d+)(-|$)' } |
             ForEach-Object { [int]($_.Name -replace '^(\d+).*$', '$1') } | Sort-Object -Unique)
@@ -193,6 +261,7 @@ if ($Backfill) {
         $note = if ($sha) { " From QA's folder ``$($folder.Name)``." } else { " From QA's folder ``$($folder.Name)``; the commit isn't recorded." }
         Publish-Shots 'pr' $n $folder.FullName $sha $note
     }
+    Complete-Run
     exit 0
 }
 
@@ -204,6 +273,7 @@ if (-not $folder) {
     Write-Output "qa-shots: no folder with images for #$Pr in $root; nothing posted."
     exit 0
 }
+if (-not $DryRun) { $script:manifest = Read-Manifest }
 if ($Pr -gt 0) {
     if (-not $Head) {
         $Head = "$(Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'headRefOid', '--jq', '.headRefOid'))".Trim()
@@ -214,4 +284,5 @@ if ($Pr -gt 0) {
 } else {
     Publish-Shots 'issue' $Issue $folder '' ''
 }
+Complete-Run
 exit 0
