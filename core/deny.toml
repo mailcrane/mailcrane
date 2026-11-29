@@ -44,7 +44,20 @@ deny = [
 
 [advisories]
 yanked = "deny"
-ignore = []
+# Both come in through rPGP (pgp 0.21.1, ADR 0010) and can't be upgraded until
+# it moves. The lead accepted them on #525, with the maintainer's permission.
+# Revisit with #677, before 1.0 (#67).
+ignore = [
+    # The Marvin attack: a timing side channel in RSA private-key decryption
+    # (rsa 0.9). Reached only with an imported RSA secret key, once per message
+    # opened on the phone, which gives the sender no timing to measure. Our own
+    # keys are Ed25519/Cv25519. Fixed by rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 through rPGP; imported RSA secret keys only, no remote timing oracle; revisit with #677" },
+    # Timing variability in crypto-bigint 0.5 (through elliptic-curve 0.13 for
+    # NIST P-256/384/521, and cx448). Reached only with imported NIST or X448
+    # secret keys, under the same conditions. Fixed by crypto-bigint 0.6.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 through rPGP; imported NIST/X448 secret keys only, no remote timing oracle; revisit with #677" },
+]
 
 [sources]
 unknown-registry = "deny"

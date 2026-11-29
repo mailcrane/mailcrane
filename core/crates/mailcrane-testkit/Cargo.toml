@@ -11,7 +11,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+# MemoryKeyWrap's AES-256-GCM (#525): the same crate rPGP already pulls in, no second AEAD.
+aes-gcm = "0.10.3"
 base64 = "0.23"
+getrandom = "0.4.3"
+zeroize = "1.9.2"
 mailcrane-core = { path = "../mailcrane-core" }
 mailcrane-mime = { path = "../mailcrane-mime" }
 http-body-util = "0.1.5"

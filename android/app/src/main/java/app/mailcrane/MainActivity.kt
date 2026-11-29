@@ -35,6 +35,7 @@ import app.mailcrane.security.LockUi
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
 import app.mailcrane.ui.MailHome
+import app.mailcrane.ui.StoreGate
 import app.mailcrane.ui.account.AccountsViewModel
 import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
@@ -136,7 +137,8 @@ class MainActivity : FragmentActivity() {
                     when (lock) {
                         LockUi.LOADING -> Surface(color = MaterialTheme.colorScheme.surface) {}
                         LockUi.LOCKED -> LockScreen(appLock)
-                        LockUi.UNLOCKED -> AppContent()
+                        // The store opens first, so a failed upgrade is said, not shown as no mail (#682).
+                        LockUi.UNLOCKED -> StoreGate { AppContent() }
                     }
                 }
             }

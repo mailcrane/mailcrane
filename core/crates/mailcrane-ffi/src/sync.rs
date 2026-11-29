@@ -47,6 +47,9 @@ pub enum SyncErrorKind {
     Storage,
     /// The folder or message does not exist (any more).
     NotFound,
+    /// The server refused to hand over this message's content (#814). Shown
+    /// on that message.
+    DownloadRefused,
     /// The folder's `UIDVALIDITY` changed; sync the folder again. For an
     /// action that failed: its folder was refreshed from the server, so the
     /// change was dropped.
@@ -74,6 +77,7 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::Timeout => Self::Timeout,
             events::SyncErrorKind::Storage => Self::Storage,
             events::SyncErrorKind::NotFound => Self::NotFound,
+            events::SyncErrorKind::DownloadRefused => Self::DownloadRefused,
             events::SyncErrorKind::FolderReset => Self::FolderReset,
             events::SyncErrorKind::FolderResetUnfinished => Self::FolderResetUnfinished,
             events::SyncErrorKind::Busy => Self::Busy,
@@ -844,10 +848,11 @@ impl SyncEngine {
                 }
             }
             session.logout().await;
-            // New headers join their conversations (M4-02). A failure here
-            // only leaves them unthreaded until the next sync.
+            // New headers join their conversations (M4-02), announced once
+            // threaded (#745). A failure only leaves them unthreaded until the
+            // next sync.
             if result.is_ok() {
-                let _ = mailcrane_core::threading::assign_new(&store, Some(account));
+                mailcrane_core::threading::assign_new_and_announce(&store, account, &listener);
             }
             result.map_err(SyncFailure::from)
         })

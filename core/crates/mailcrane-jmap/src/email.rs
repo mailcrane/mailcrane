@@ -407,7 +407,8 @@ pub async fn download_blob(
     match r.status {
         200..=299 => Ok(r.body),
         401 => Err(JmapError::Unauthorized),
-        403 => Err(JmapError::Forbidden),
+        // This blob, not the account (RFC 8620 §6.2, #814).
+        403 => Err(JmapError::BlobForbidden),
         other => Err(JmapError::Http(other)),
     }
 }

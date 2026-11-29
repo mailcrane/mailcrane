@@ -122,6 +122,11 @@ pub enum AddAccountError {
     /// The server refused the username or password.
     #[error("the {server:?} server refused the login")]
     AuthFailed { server: Protocol },
+    /// The server wants an app password instead of the account's own
+    /// (SMTP `534`, RFC 4954 §6): created in the provider's security
+    /// settings (#814).
+    #[error("the {server:?} server needs an app password")]
+    AppPasswordRequired { server: Protocol },
     /// The server doesn't allow logging in this way at all (`LOGINDISABLED`,
     /// RFC 9051 §7.2.2): a server policy, not a wrong password (#766).
     #[error("the {server:?} server doesn't allow login")]
@@ -372,9 +377,9 @@ fn map_smtp(err: mailcrane_smtp::SmtpError) -> AddAccountError {
         E::TlsFailure => AddAccountError::TlsFailure { server },
         E::StartTlsNotOffered => AddAccountError::StartTlsNotOffered { server },
         // At setup the password is being typed: both read as "not accepted".
-        E::AuthFailed | E::CredentialsRejected | E::AppPasswordRequired => {
-            AddAccountError::AuthFailed { server }
-        }
+        E::AuthFailed | E::CredentialsRejected => AddAccountError::AuthFailed { server },
+        // "Use an app password", not "wrong password" (#814).
+        E::AppPasswordRequired => AddAccountError::AppPasswordRequired { server },
         E::Timeout => AddAccountError::Timeout { server },
         E::CannotConnect
         | E::InvalidInput

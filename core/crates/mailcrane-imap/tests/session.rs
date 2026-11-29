@@ -586,3 +586,26 @@ async fn xoauth2_needs_the_server_to_offer_it() {
     // No usable mechanism isn't a rejection of the credentials (#802 review).
     assert!(matches!(err, Some(ImapError::AuthRejected)), "{err:?}");
 }
+
+#[tokio::test]
+async fn a_refused_fetch_is_that_command_not_the_login() {
+    // #814 (rule 72): a NO to one command after login is CommandFailed, never an
+    // account-level auth state (#802 classifies RFC 5530 codes at login only).
+    let imap = fake(
+        &[Fault::RefuseCommand {
+            folder: None,
+            text: "FETCH".into(),
+        }],
+        &[],
+    )
+    .await;
+    let mut session = connect(&config(&imap, ImapSecurity::ImplicitTls), PASSWORD)
+        .await
+        .expect("login works");
+    session.select("INBOX").await.expect("select");
+    let err = session
+        .uid_fetch_flags(1, 10, None)
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, ImapError::CommandFailed), "{err:?}");
+}

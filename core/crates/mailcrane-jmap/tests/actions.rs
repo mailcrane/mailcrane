@@ -183,3 +183,40 @@ async fn a_bad_envelope_is_refused_before_anything_is_uploaded() {
     );
     assert_eq!(server.requests().await.len(), before, "nothing sent");
 }
+
+/// A message for the fake server's identity, to the usual recipient.
+fn plain_outgoing() -> Outgoing {
+    Outgoing {
+        raw: b"Subject: x\r\n\r\nx\r\n".to_vec(),
+        identity_id: "id-1".into(),
+        mail_from: "alice@example.org".into(),
+        rcpt_to: ids(&["bob@example.net"]),
+        drafts_mailbox_id: "mb-drafts".into(),
+        sent_mailbox_id: Some("mb-sent".into()),
+    }
+}
+
+#[tokio::test]
+async fn an_upload_refused_while_the_account_works_is_that_message() {
+    // #814, #886 review: the API still answers, so the 403 was this upload's.
+    let (server, cfg, auth, session) = setup().await;
+    server.refuse_uploads();
+    assert_eq!(
+        send_message(&session, &auth, &cfg, &plain_outgoing()).await,
+        Err(JmapError::BlobForbidden)
+    );
+    assert!(server.submissions().is_empty());
+}
+
+#[tokio::test]
+async fn an_upload_refused_with_the_account_is_the_account() {
+    // #886 review: RFC 8620 gives /upload's 403 no per-blob meaning; when the API refuses
+    // the account too, it's reported as the account, not as one message.
+    let (server, cfg, auth, session) = setup().await;
+    server.refuse_uploads();
+    server.refuse_api();
+    assert_eq!(
+        send_message(&session, &auth, &cfg, &plain_outgoing()).await,
+        Err(JmapError::Forbidden)
+    );
+}

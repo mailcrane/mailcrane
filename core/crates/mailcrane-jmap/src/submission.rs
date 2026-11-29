@@ -134,7 +134,8 @@ pub async fn upload(
     match r.status {
         200..=299 => {}
         401 => return Err(JmapError::Unauthorized),
-        403 => return Err(JmapError::Forbidden),
+        // This upload, not the account (RFC 8620 §6.1, #814).
+        403 => return Err(JmapError::BlobForbidden),
         413 => return Err(JmapError::TooLarge),
         other => return Err(JmapError::Http(other)),
     }
@@ -262,7 +263,19 @@ pub async fn send_message(
 ) -> Result<Sent, JmapError> {
     // Check everything before uploading anything.
     send_calls(&session.mail_account_id, "check", out)?;
-    let blob_id = upload(session, auth, config, out.raw.clone(), "message/rfc822").await?;
+    let blob_id = match upload(session, auth, config, out.raw.clone(), "message/rfc822").await {
+        Ok(blob_id) => blob_id,
+        // RFC 8620 gives a 403 on /upload no per-blob meaning: ask the API
+        // whether the account still works before calling it this message's
+        // refusal (#886 review). A refused account is reported as such.
+        Err(JmapError::BlobForbidden) => {
+            return Err(match get_identities(session, auth, config).await {
+                Ok(_) => JmapError::BlobForbidden,
+                Err(e) => e,
+            })
+        }
+        Err(e) => return Err(e),
+    };
     let calls = send_calls(&session.mail_account_id, &blob_id, out)?;
     let responses = call_using(session, auth, config, &using(), &calls).await?;
     let email_id = created_id(&find(responses.clone(), "Email/import", "i0")?, "draft")?;

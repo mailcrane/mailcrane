@@ -44,6 +44,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
@@ -82,8 +83,11 @@ import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -121,6 +125,8 @@ fun MessageListScreen(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Each time the list comes back on screen, it catches up on what it missed (#745).
+    LaunchedEffect(viewModel) { viewModel.onShown() }
     val shown by rememberUpdatedState(onShownMessages)
     LaunchedEffect(state.messages) { shown(state.messages.map { it.id }) }
     val snackbar = remember { SnackbarHostState() }
@@ -623,6 +629,7 @@ private fun ThreadItem(
             left = swipe.left,
             a11yLabel = { threadSwipeA11yLabel(it, thread) },
             onSwipe = { swipe.onSwipeThread(thread, it) },
+            keepAway = { state.deleteForGoodThread == thread.threadId },
         ) {
             ThreadRow(
                 thread = thread,
@@ -737,6 +744,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.TIMEOUT -> R.string.sync_error_timeout
         SyncErrorKind.STORAGE -> R.string.sync_error_storage
         SyncErrorKind.NOT_FOUND -> R.string.sync_error_not_found
+        SyncErrorKind.DOWNLOAD_REFUSED -> R.string.sync_error_download_refused
         SyncErrorKind.FOLDER_RESET, SyncErrorKind.FOLDER_RESET_UNFINISHED -> R.string.sync_error_folder_reset
         SyncErrorKind.BUSY -> R.string.sync_error_busy
     }
@@ -788,6 +796,8 @@ internal fun SwipeableRow(
     onSwipe: (SwipeAction) -> Unit,
     /** Whether an action takes the row out of its list, so it stays swiped away until the list drops it. */
     removesRow: (SwipeAction) -> Boolean = ::swipeRemovesRow,
+    /** While true, a row swiped away stays away past [SWIPE_REMOVE_TIMEOUT_MS]: a question about it is open (#579). */
+    keepAway: () -> Boolean = { false },
     /**
      * For Settings' sample row (#553): when set, a swipe reports its direction (`true` for start to end)
      * instead of running [onSwipe], the row always springs straight back, and TalkBack gets one action per
@@ -835,6 +845,7 @@ internal fun SwipeableRow(
     val currentLeft by rememberUpdatedState(left)
     val currentOnSwipe by rememberUpdatedState(onSwipe)
     val currentRemovesRow by rememberUpdatedState(removesRow)
+    val currentKeepAway by rememberUpdatedState(keepAway)
     val currentOnSwipeToward by rememberUpdatedState(onSwipeToward)
     val onDismiss: (SwipeToDismissBoxValue) -> Unit =
         remember(state, scope) {
@@ -844,7 +855,14 @@ internal fun SwipeableRow(
                 val toward = currentOnSwipeToward
                 if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
-                    if (toward == null && currentRemovesRow(action)) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                    if (toward == null && currentRemovesRow(action)) {
+                        // Back as soon as an open question about it is answered with Cancel (#882 review),
+                        // else after the timeout, and never while a question is still open.
+                        withTimeoutOrNull(SWIPE_REMOVE_TIMEOUT_MS) {
+                            snapshotFlow { currentKeepAway() }.dropWhile { !it }.first { !it }
+                        }
+                        snapshotFlow { currentKeepAway() }.first { !it }
+                    }
                     state.reset()
                 }
             }

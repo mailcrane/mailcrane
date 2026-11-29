@@ -82,6 +82,12 @@ object CoreModule {
 
     @Provides
     @Singleton
+    fun provideStoreCheckCore(
+        @ApplicationContext context: Context,
+    ): StoreCheckCore = UniffiStoreCheckCore(dbPath = dbPath(context))
+
+    @Provides
+    @Singleton
     fun provideRulesCore(
         @ApplicationContext context: Context,
     ): RulesCore = UniffiRulesCore(dbPath = dbPath(context))

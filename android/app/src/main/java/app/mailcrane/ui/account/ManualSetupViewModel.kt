@@ -33,6 +33,9 @@ enum class SetupFailure {
     STARTTLS_NOT_OFFERED,
     AUTH_FAILED,
 
+    /** The server wants an app password, not the account's own (SMTP 534, #814). */
+    APP_PASSWORD_REQUIRED,
+
     /** The server doesn't allow logging in this way (LOGINDISABLED): not a wrong password (#766). */
     LOGIN_DISABLED,
 
@@ -414,6 +417,7 @@ internal fun Throwable.toSetupError(): SetupError =
         is AddAccountException.TlsFailure -> SetupError(SetupFailure.TLS_FAILURE, server)
         is AddAccountException.StartTlsNotOffered -> SetupError(SetupFailure.STARTTLS_NOT_OFFERED, server)
         is AddAccountException.AuthFailed -> SetupError(SetupFailure.AUTH_FAILED, server)
+        is AddAccountException.AppPasswordRequired -> SetupError(SetupFailure.APP_PASSWORD_REQUIRED, server)
         is AddAccountException.LoginDisabled -> SetupError(SetupFailure.LOGIN_DISABLED, server)
         is AddAccountException.AccountRefused -> SetupError(SetupFailure.ACCOUNT_REFUSED, server)
         is AddAccountException.Timeout -> SetupError(SetupFailure.TIMEOUT, server)

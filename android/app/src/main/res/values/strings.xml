@@ -76,6 +76,11 @@
     <string name="start_read_failed_title">Couldn’t open your mail</string>
     <string name="start_read_failed_body">Mailcrane couldn’t read its data on this device. Nothing was removed. Try again in a moment.</string>
     <string name="start_read_failed_retry">Try again</string>
+    <string name="store_disk_full_title">Your phone is almost out of storage</string>
+    <string name="store_disk_full_body">Mailcrane needs a little space to update its data. Free up some space, then tap Try again. Nothing was removed.</string>
+    <string name="store_updating">Updating your data…</string>
+    <string name="store_newer_title">This data is from a newer Mailcrane</string>
+    <string name="store_newer_body">Mailcrane’s data on this device was saved by a newer version of the app. Install the newer version to open it.</string>
     <!-- Date headers in the message list (M4-19). -->
     <string name="message_list_header_today">Today</string>
     <string name="message_list_header_yesterday">Yesterday</string>
@@ -702,6 +707,8 @@
     <string name="swipe_flag">Flag or unflag</string>
     <string name="swipe_move">Move to…</string>
     <string name="conversation_already_archived">This message is already archived.</string>
+    <string name="bulk_already_archived">Already archived.</string>
+    <string name="delete_wait_for_other">Answer the question about the other delete first.</string>
     <string name="conversation_load_failed">Couldn’t read this conversation.</string>
     <string name="swipe_archived">Archived</string>
     <string name="swipe_deleted">Deleted</string>
@@ -925,4 +932,7 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="update_password_checking">Checking the new password with your mail server…</string>
     <string name="update_password_save">Save</string>
     <string name="sync_error_for_account">%1$s: %2$s</string>
+    <!-- Per-object refusals and the app-password hint (#814) -->
+    <string name="setup_error_app_password">This provider won’t take this password from Mailcrane. Create an app password in your account’s security settings and enter it here, or first sign in to your account in a web browser, then try again.</string>
+    <string name="sync_error_download_refused">The mail server won’t let this message be downloaded.</string>
 </resources>

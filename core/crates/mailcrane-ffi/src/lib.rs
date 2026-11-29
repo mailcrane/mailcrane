@@ -32,6 +32,7 @@ pub mod search;
 pub mod secrets;
 pub mod settings;
 pub mod snooze;
+pub mod store_check;
 pub mod sync;
 pub mod threads;
 pub mod unsubscribe;
