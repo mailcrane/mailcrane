@@ -715,3 +715,68 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
     assert_eq!(kinds, [OpKind::Move, OpKind::Flag, OpKind::Unflag]);
     Ok(())
 }
+
+/// A wake past step 0 for the message with this header, back to `original`
+/// (`None`: its folder is gone).
+fn waking_to(
+    f: &Fixture,
+    header: &str,
+    original: Option<FolderId>,
+) -> Result<SnoozeId, Box<dyn std::error::Error>> {
+    let id = f
+        .store
+        .snooze_message(&NewSnooze {
+            account_id: f.account,
+            message_id_header: header.into(),
+            original_folder_id: original,
+            hide_message: None,
+            wake_at: 1_795_600_000,
+        })?
+        .ok_or("waking")?;
+    f.store.finish_snooze(id, true)?;
+    assert_eq!(f.store.take_due_snoozes(1_796_000_000)?.len(), 1);
+    f.store.set_snooze_step(id, 1, Some(42))?;
+    Ok(id)
+}
+
+/// #610: a wake going back to Archive locks the Archive copy, not a copy of
+/// the same message in the Inbox (which had its role): that one a bulk archive
+/// of the Inbox may move.
+#[test]
+fn a_wake_to_another_folder_leaves_the_inbox_copy_alone() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    let mut inbox = folder(f.account, "INBOX");
+    inbox.role = Some(mailcrane_store::FolderRole::Inbox);
+    f.store.upsert_folder(&inbox)?;
+    let in_archive = f.store.upsert_message_header(&header(f.archive, 2))?;
+    waking_to(&f, "<2@example.org>", Some(f.archive))?;
+    assert!(
+        f.store.is_waking_copy(in_archive, f.account)?,
+        "the wake's destination"
+    );
+    assert!(
+        !f.store
+            .is_waking_copy(f.messages[1].message_id, f.account)?,
+        "the Inbox copy isn't the wake's"
+    );
+    let queued = f.store.queue_ops(&[archive_all(&f)], 1_800_000_000)?;
+    assert!(
+        queued.skipped_waking.is_empty(),
+        "nothing in the Inbox is skipped"
+    );
+    Ok(())
+}
+
+/// #610: with its original folder gone and an INBOX without a role, the wake
+/// goes to INBOX by name, so the copy there is the locked one.
+#[test]
+fn a_wake_whose_folder_is_gone_locks_the_inbox_found_by_name() -> R {
+    let f = fixture(Store::open_in_memory()?)?;
+    waking_to(&f, "<2@example.org>", None)?;
+    assert!(f
+        .store
+        .is_waking_copy(f.messages[1].message_id, f.account)?);
+    let queued = f.store.queue_ops(&[archive_all(&f)], 1_800_000_000)?;
+    assert_eq!(queued.skipped_waking, [f.messages[1].message_id]);
+    Ok(())
+}
