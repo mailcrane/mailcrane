@@ -211,6 +211,80 @@ try {
     Remove-Item -Recurse -Force -LiteralPath $noUserDir -ErrorAction SilentlyContinue
 }
 
+# #852: on the fixture (-Json), the JSON rows are the text table's rows.
+$fixtureFile = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-fixture-$PID.json"
+$data | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $fixtureFile -Encoding utf8
+Remove-Item Env:\PR_SWEEP_LIB -ErrorAction SilentlyContinue
+try {
+    $textOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fixtureFile -Now '2026-11-28T12:00:00Z') -join "`n"
+    $fixtureJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fixtureFile -Now '2026-11-28T12:00:00Z' -Out json) -join "`n"
+    $fx = $null
+    try { $fx = $fixtureJson | ConvertFrom-Json } catch { }
+    Check ($null -ne $fx -and @($fx.prs).Count -gt 0) "the fixture gives JSON rows: $fixtureJson"
+    foreach ($r in @($fx.prs)) {
+        $line = @($textOut -split "`n" | Where-Object { $_ -match "^\s*$($r.PR)\s" }) | Select-Object -First 1
+        Check ([bool]$line) "PR $($r.PR) is in both outputs"
+        if ($line -and $r.Flags) { Check ($line -match [regex]::Escape(($r.Flags -split '; ')[0])) "PR $($r.PR)'s first flag is the same in both" }
+    }
+} finally {
+    Remove-Item -Force -LiteralPath $fixtureFile -ErrorAction SilentlyContinue
+}
+
+# #852: a missing fleet account still exits 2, with its message, in JSON format too.
+$noUserDir2 = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-nouser2-$PID"
+New-Item -ItemType Directory -Force $noUserDir2 | Out-Null
+$fakeGh2 = Join-Path $noUserDir2 'gh.ps1'
+Set-Content -LiteralPath $fakeGh2 -Encoding utf8 -Value @'
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') { '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'; exit 0 }
+exit 1
+'@
+$env:PR_SWEEP_GH = $fakeGh2
+$savedAccount2 = $env:MERGE_FLEET_ACCOUNT
+Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue
+try {
+    $o2 = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Out json -NoBoard) -join "`n"
+    Check ($LASTEXITCODE -eq 2 -and $o2 -match "can't tell the fleet's account") "-Out json without a fleet account exits 2 (got $LASTEXITCODE): $o2"
+} finally {
+    Remove-Item Env:\PR_SWEEP_GH -ErrorAction SilentlyContinue
+    if ($savedAccount2) { $env:MERGE_FLEET_ACCOUNT = $savedAccount2 }
+    Remove-Item -Recurse -Force -LiteralPath $noUserDir2 -ErrorAction SilentlyContinue
+}
+
+# #689: -Out json -NoBoard prints one JSON object, sends no projectV2 query, and exits 0.
+$jsonDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-json-$PID"
+New-Item -ItemType Directory -Force $jsonDir | Out-Null
+$fakeGh = Join-Path $jsonDir 'gh.ps1'
+Set-Content -LiteralPath $fakeGh -Encoding utf8 -Value @'
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
+    $i = [array]::IndexOf($args, '-F')
+    $q = Get-Content -Raw -LiteralPath ($args[$i + 1] -replace '^query=@', '')
+    Set-Content -LiteralPath (Join-Path $env:FAKE_DIR 'query.txt') -Value $q
+    '{"data":{"repository":{"pullRequests":{"nodes":[]},"mergedPrs":{"nodes":[]},"closedIssues":{"nodes":[]},"readyIssues":{"nodes":[]},"leadIssues":{"nodes":[]},"leadPrs":{"nodes":[]}}}}'
+    exit 0
+}
+exit 1
+'@
+$env:PR_SWEEP_GH = $fakeGh
+$env:FAKE_DIR = $jsonDir
+$savedAccount = $env:MERGE_FLEET_ACCOUNT
+$env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+Remove-Item Env:\PR_SWEEP_LIB -ErrorAction SilentlyContinue
+try {
+    $jsonOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Out json -NoBoard) -join "`n"
+    $jsonCode = $LASTEXITCODE
+    $parsed = $null
+    try { $parsed = $jsonOut | ConvertFrom-Json } catch { }
+    Check ($jsonCode -eq 0) "-Out json exits 0 (got $jsonCode)"
+    Check ($null -ne $parsed -and $parsed.repo -eq 'mailcrane/mailcrane' -and $null -ne $parsed.generatedAt) "-Out json prints only one JSON object: $jsonOut"
+    Check ($null -ne $parsed -and @($parsed.seats).Count -eq 0 -and @($parsed.prs).Count -eq 0) '-NoBoard: no seats (not every seat idle)'
+    $sent = Get-Content -Raw -LiteralPath (Join-Path $jsonDir 'query.txt')
+    Check ($sent -notmatch 'projectV2' -and $sent -match 'pullRequests') '-NoBoard leaves the project board out of the query'
+} finally {
+    Remove-Item Env:\PR_SWEEP_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
+    if ($savedAccount) { $env:MERGE_FLEET_ACCOUNT = $savedAccount } else { Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force -LiteralPath $jsonDir -ErrorAction SilentlyContinue
+}
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0
