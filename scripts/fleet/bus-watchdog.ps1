@@ -81,12 +81,14 @@ function Get-Health {
 # apart, nothing to reuse (AGENTS.md §4).
 function Protect-CommandLine([string] $Text) {
     $sha = [Security.Cryptography.SHA256]::Create()
-    $pattern = '(?i)((?:key|token|secret|password|passwd|pat)[\w-]*\s*[=:\s]\s*)("[^"]*"|\S+)'
-    return [regex]::Replace("$Text", $pattern, {
-            param($m)
-            $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($m.Groups[2].Value))
-            $m.Groups[1].Value + 'sha256:' + (($bytes[0..3] | ForEach-Object { $_.ToString('x2') }) -join '')
-        })
+    $hash = { param($v) 'sha256:' + (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($v))[0..3] | ForEach-Object { $_.ToString('x2') }) -join '') }
+    # A value after a word that names a credential (--token x, PASSWORD=x, Bearer x).
+    $named = '(?i)((?:key|token|secret|password|passwd|pat|bearer)[\w-]*\s*[=:\s]\s*)("[^"]*"|\S+)'
+    $out = [regex]::Replace("$Text", $named, { param($m) $m.Groups[1].Value + (& $hash $m.Groups[2].Value) })
+    # Bare token shapes with no such word before them: the same list as the /admin data's TOKEN (#858).
+    $shapes = '\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}' +
+        '|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})'
+    return [regex]::Replace($out, $shapes, { param($m) & $hash $m.Value })
 }
 
 if ($PSBoundParameters.ContainsKey('ProtectOnly')) {

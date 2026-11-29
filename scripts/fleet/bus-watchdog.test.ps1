@@ -79,6 +79,10 @@ try {
 
     $p = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -ProtectOnly 'node client.js --key-env SYNAPSE_KEY --token abc123 PASSWORD=hunter2 --project mailcrane') -join ''
     Check ($p -notmatch 'abc123' -and $p -notmatch 'hunter2' -and $p -match '--token sha256:[0-9a-f]{8}' -and $p -match 'PASSWORD=sha256:[0-9a-f]{8}' -and $p -match '--project mailcrane') "credentials are hashed, the rest kept (got '$p')"
+    # Bare token shapes with no credential word before them (#914 review), and Bearer.
+    $bare = 'run ghp_ABCDEFGHIJKLMNOPQRSTUV0123 github_pat_11ABCDEFGHIJKLMNOPQRST_xyz sk-ant-api03-ABCDEFGHIJKLMNOPQRSTU Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 --project mailcrane'
+    $p = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -ProtectOnly $bare) -join ''
+    Check ($p -notmatch 'ghp_ABC|github_pat_11|sk-ant-api03|eyJhbGci' -and ([regex]::Matches($p, 'sha256:[0-9a-f]{8}')).Count -eq 4 -and $p -match '--project mailcrane') "bare token shapes and Bearer are hashed (got '$p')"
 } finally {
     Remove-Item Env:\FAKE_DIR, Env:\SYNAPSE_HOME, Env:\MAILCRANE_BUS_DIR, Env:\MAILCRANE_BUS_HEALTH_SCRIPT, Env:\MAILCRANE_BUS_START_SCRIPT,
         Env:\MAILCRANE_BUS_RECHECK_SECONDS, Env:\MAILCRANE_BUS_WAIT_SECONDS -ErrorAction SilentlyContinue
