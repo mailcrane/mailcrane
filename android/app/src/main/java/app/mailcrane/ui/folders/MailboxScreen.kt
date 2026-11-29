@@ -134,15 +134,29 @@ fun MailboxScreen(
             // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). Kept
             // while the request is pending, so a start folder or a branch change can't send it elsewhere; the
             // request is cleared only once the message is on screen (in `detail`), never before.
-            // Message 0: just the inbox (a notification group's summary), shown at once, so the request ends here.
-            LaunchedEffect(openMessageId, selected.id) {
-                if (openMessageId != null) {
-                    openRequestFolder(selected, state.folders)?.let(viewModel::select)
-                    openedFrom = OpenedFrom.LIST
-                    if (openMessageId > 0) {
-                        openMessage = openMessageId
-                    } else {
-                        openMessage = null
+            // Message 0: just the inbox (a notification group's summary). Each step is [openRequestStep]; the inbox
+            // is chosen once per request, so the user can still change folder while it is pending (#934 review).
+            var routedFor by rememberSaveable { mutableStateOf<Long?>(null) }
+            LaunchedEffect(openMessageId, selected.id, state.folders.isEmpty()) {
+                val requested = openMessageId
+                if (requested == null) {
+                    routedFor = null
+                    return@LaunchedEffect
+                }
+                val routed = routedFor == requested
+                when (val step = openRequestStep(requested, routed, selected, state.folders, openMessage)) {
+                    OpenStep.Wait -> Unit
+                    is OpenStep.SelectFolder -> {
+                        routedFor = requested
+                        viewModel.select(step.folderId)
+                    }
+                    OpenStep.Open -> {
+                        routedFor = requested
+                        openedFrom = OpenedFrom.LIST
+                        openMessage = requested
+                    }
+                    OpenStep.Done -> {
+                        if (requested <= 0) openMessage = null
                         onMessageOpened()
                     }
                 }
@@ -250,7 +264,7 @@ fun MailboxScreen(
                     // On screen now: the open request is done (#926).
                     val requested by rememberUpdatedState(openMessageId)
                     val opened by rememberUpdatedState(onMessageOpened)
-                    LaunchedEffect(messageId) { if (messageId == requested) opened() }
+                    LaunchedEffect(messageId, requested) { if (messageId == requested) opened() }
                     MessageScreen(
                         messageId = messageId,
                         onBack = { openMessage = null },
@@ -524,6 +538,42 @@ private fun Message(
             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
         }
     }
+}
+
+/** What an open request from outside does next (#926, #934 review). */
+internal sealed interface OpenStep {
+    /** The folders aren't loaded yet: the inbox can't be found, so nothing opens in the wrong folder. */
+    data object Wait : OpenStep
+
+    /** Select this folder first; the message opens once it is shown. */
+    data class SelectFolder(
+        val folderId: Long,
+    ) : OpenStep
+
+    /** Open the requested message here. */
+    data object Open : OpenStep
+
+    /** Nothing more to do: the message is already open, or the request was for the inbox only. */
+    data object Done : OpenStep
+}
+
+/**
+ * The next step for open request [requested] (a message, or 0 for the inbox), with [routed] true once its folder
+ * was chosen, in [selected] among [folders] with [openMessage] open.
+ */
+internal fun openRequestStep(
+    requested: Long,
+    routed: Boolean,
+    selected: FolderSummary,
+    folders: List<FolderSummary>,
+    openMessage: Long?,
+): OpenStep {
+    if (!routed) {
+        val inboxShown = selected.id == UNIFIED_FOLDER_ID || selected.role == FolderRole.INBOX
+        if (!inboxShown && folders.isEmpty()) return OpenStep.Wait
+        openRequestFolder(selected, folders)?.let { return OpenStep.SelectFolder(it) }
+    }
+    return if (requested <= 0 || openMessage == requested) OpenStep.Done else OpenStep.Open
 }
 
 /**

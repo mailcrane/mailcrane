@@ -36,4 +36,32 @@ class OpenRequestTest {
     fun withoutAnInboxNothingIsSelectedAndTheMessageStillOpens() {
         assertNull(openRequestFolder(archive, listOf(archive, work)))
     }
+
+    // #934 review: the steps the mailbox takes for a request.
+
+    @Test
+    fun fromArchiveTheInboxIsChosenFirstAndTheMessageOpensOnlyThere() {
+        assertEquals(OpenStep.SelectFolder(1), openRequestStep(42, routed = false, archive, folders, null))
+        assertEquals(OpenStep.Open, openRequestStep(42, routed = true, inbox, folders, null))
+    }
+
+    @Test
+    fun onAColdStartItWaitsForTheFoldersRatherThanOpeningInTheWrongOne() {
+        assertEquals(OpenStep.Wait, openRequestStep(42, routed = false, archive, emptyList(), null))
+        // The inbox shown already: nothing to wait for.
+        assertEquals(OpenStep.Open, openRequestStep(42, routed = false, inbox, emptyList(), null))
+    }
+
+    @Test
+    fun onceRoutedAFolderChangeIsTheUsersAndIsNotUndone() {
+        assertEquals(OpenStep.Open, openRequestStep(42, routed = true, work, folders, null))
+    }
+
+    @Test
+    fun aMessageAlreadyOpenOrAnInboxOnlyRequestIsDone() {
+        assertEquals(OpenStep.Done, openRequestStep(42, routed = true, inbox, folders, 42))
+        assertEquals(OpenStep.Done, openRequestStep(42, routed = false, inbox, folders, 42))
+        assertEquals(OpenStep.SelectFolder(1), openRequestStep(0, routed = false, archive, folders, null))
+        assertEquals(OpenStep.Done, openRequestStep(0, routed = true, inbox, folders, null))
+    }
 }

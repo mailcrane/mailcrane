@@ -28,7 +28,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import app.mailcrane.NavLog
 import app.mailcrane.contacts.LocalContactPhotos
 import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
@@ -83,9 +82,12 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // The intent the Activity holds is this one now (#926).
+        // The intent the Activity holds is this one now (#926). One without a request ends an older one still
+        // waiting (#934 review), so it can't fire later by itself.
         setIntent(intent)
+        val before = openRequest
         readOpenRequest(intent)
+        if (openRequest === before) openRequest = null
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -105,7 +107,9 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         StartLog.activityRecreated = savedInstanceState != null
         if (savedInstanceState == null) {
-            readOpenRequest(intent)
+            // Reopened from Recents, the task's first intent comes back, extras and all: not a new request
+            // (#934 review).
+            if (intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) readOpenRequest(intent)
         } else {
             savedInstanceState.getLongArray(STATE_OPEN_REQUEST)?.takeIf { it.size == 2 }?.let {
                 openRequest = it[0] to it[1]
