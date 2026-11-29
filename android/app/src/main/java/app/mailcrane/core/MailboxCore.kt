@@ -268,7 +268,7 @@ class UniffiMailboxCore(
             listMessages(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
-    override suspend fun fetchBodyFollowing(messageId: Long): Long =
+    override suspend fun fetchBodyFollowing(messageId: Long): FollowedBody =
         withContext(io) { engine.fetchBodyFollowing(messageId) }
 
     override suspend fun syncFolder(folderId: Long) {
