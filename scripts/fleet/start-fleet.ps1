@@ -143,8 +143,9 @@ function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "'
 # window gets that session's CLAUDE_CODE_CHILD_SESSION marker, and a claude started with it is a child
 # session, which saves no transcript, so there's nothing to resume after a crash (every seat the lead
 # started from 28 Nov 18:48 on). It also drops the parent's session id and messaging socket and token.
-# CLAUDE_CODE_USE_POWERSHELL_TOOL is a setting, not a session marker, so it stays.
-$InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(?!USE_POWERSHELL_TOOL$)\w+)$'
+# Only these session markers go: settings set on purpose (CLAUDE_CODE_USE_POWERSHELL_TOOL,
+# CLAUDE_CODE_GIT_BASH_PATH, a provider's variables) stay, whoever started the window.
+$InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(AGENT|ENTRYPOINT|EXECPATH|CHILD_\w+|MESSAGING_\w+|SESSION_\w+))$'
 function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '') {
     $argText = ($ClaudeArgs | ForEach-Object { ConvertTo-Quoted $_ }) -join ' '
     return @"

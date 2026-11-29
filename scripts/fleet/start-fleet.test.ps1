@@ -89,14 +89,14 @@ $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'`n`$env:PATH = '$bin;' + `$env:PATH`n" + $command))
 # #1009: the window inherits a parent Claude session's variables (start-fleet run from the lead's shell).
-$inherited = [ordered]@{ CLAUDE_CODE_CHILD_SESSION = 'parent'; CLAUDECODE = '1'; CLAUDE_CODE_SESSION_ID = 'x'; CLAUDE_CODE_MESSAGING_TOKEN = 't'; CLAUDE_PID = '1'; CLAUDE_CODE_USE_POWERSHELL_TOOL = '1' }
+$inherited = [ordered]@{ CLAUDE_CODE_CHILD_SESSION = 'parent'; CLAUDECODE = '1'; CLAUDE_CODE_SESSION_ID = 'x'; CLAUDE_CODE_MESSAGING_TOKEN = 't'; CLAUDE_PID = '1'; CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'; CLAUDE_CODE_GIT_BASH_PATH = 'C:\Git\bin\bash.exe' }
 $saved = @{}
 foreach ($k in $inherited.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $inherited[$k]) }
 try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded | Out-Null }
 finally { foreach ($k in $inherited.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
 $claudeEnv = if (Test-Path $envFile) { "$(Get-Content -Raw $envFile)".Trim() -split ',' } else { @('<none recorded>') }
 Check (@($claudeEnv | Where-Object { $_ -in 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_PID' }).Count -eq 0) "a parent Claude session's variables don't reach the seat's claude (got $($claudeEnv -join ','))"
-Check ($claudeEnv -contains 'CLAUDE_CODE_USE_POWERSHELL_TOOL') "the PowerShell tool setting does reach it (got $($claudeEnv -join ','))"
+Check ($claudeEnv -contains 'CLAUDE_CODE_USE_POWERSHELL_TOOL' -and $claudeEnv -contains 'CLAUDE_CODE_GIT_BASH_PATH') "settings set on purpose (the PowerShell tool, Git Bash's path) do reach it (got $($claudeEnv -join ','))"
 $got = if (Test-Path $argsFile) { @(Get-Content -Raw $argsFile | ConvertFrom-Json) | ForEach-Object { $_ } } else { @() }
 $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
