@@ -313,6 +313,23 @@ mod account {
         }
 
         #[tokio::test]
+        async fn smtp_asking_for_an_app_password_says_so_and_nothing_saved() {
+            // #814: SMTP 534 (RFC 4954 §6) names app passwords at setup, not "wrong password".
+            let servers = servers(&[], &[Fault::RejectLoginWith("534".into())]).await;
+            let store = Store::open_in_memory().expect("store");
+            let secrets = MemorySecretStore::new();
+            let config = config_for(&servers, Security::Tls, Security::StartTls);
+            let got = add(&store, &secrets, &config, PASSWORD, &options_for(&servers)).await;
+            assert_eq!(
+                got,
+                Err(AddAccountError::AppPasswordRequired {
+                    server: Protocol::Smtp
+                })
+            );
+            assert_nothing_saved(&store, &secrets);
+        }
+
+        #[tokio::test]
         async fn wrong_port_is_cannot_connect_and_nothing_saved() {
             // IMAP pointed at the SMTP server's port: something answers, but not IMAP.
             let servers = servers(&[], &[]).await;

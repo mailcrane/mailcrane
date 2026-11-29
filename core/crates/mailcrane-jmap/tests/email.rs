@@ -107,3 +107,20 @@ async fn the_raw_message_downloads() {
         .expect_err("missing");
     assert_eq!(missing, JmapError::Http(404));
 }
+
+#[tokio::test]
+async fn a_refused_blob_is_that_blob_not_the_account() {
+    // #814: a 403 on one download is BlobForbidden; the session and API still work.
+    let (server, cfg, auth, session) = setup().await;
+    let (_, emails) = get_emails(&session, &auth, &cfg, &["m1".to_owned()])
+        .await
+        .expect("get");
+    server.refuse_download(&emails[0].blob_id);
+    let refused = download_blob(&session, &auth, &cfg, &emails[0].blob_id)
+        .await
+        .expect_err("refused");
+    assert_eq!(refused, JmapError::BlobForbidden);
+    get_emails(&session, &auth, &cfg, &["m1".to_owned()])
+        .await
+        .expect("the account still works");
+}

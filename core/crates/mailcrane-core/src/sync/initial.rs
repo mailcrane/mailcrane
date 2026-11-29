@@ -126,6 +126,8 @@ impl SyncError {
                     J::Unauthorized => SyncErrorKind::SignInAgain,
                     // HTTP 403: known, but not allowed in.
                     J::Forbidden => SyncErrorKind::AccountRefused,
+                    // One blob refused: that message, not the account (#814).
+                    J::BlobForbidden => SyncErrorKind::DownloadRefused,
                     J::Timeout => SyncErrorKind::Timeout,
                     _ => SyncErrorKind::Protocol,
                 }

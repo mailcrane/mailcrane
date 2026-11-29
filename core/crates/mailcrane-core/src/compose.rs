@@ -610,6 +610,8 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
         J::Network | J::InvalidUrl | J::NotJmap => SendError::CannotConnect,
         J::Tls => SendError::TlsFailure,
         J::Unauthorized | J::Forbidden => SendError::AuthFailed,
+        // The server refused this message's upload, not the account (#814).
+        J::BlobForbidden => SendError::Refused { temporary: false },
         J::Timeout => SendError::Timeout,
         J::Http(code) if code >= 500 => SendError::Refused { temporary: true },
         _ => SendError::Refused { temporary: false },

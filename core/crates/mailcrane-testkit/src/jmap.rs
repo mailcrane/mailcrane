@@ -123,6 +123,12 @@ struct State {
     log: Vec<(u64, Change, String)>,
     /// Emails whose updates and destroys are refused with `forbidden`.
     refused: BTreeSet<String>,
+    /// Blobs whose download answers HTTP 403 (#814).
+    refused_blobs: BTreeSet<String>,
+    /// Whether uploads answer HTTP 403 (#814).
+    refuse_uploads: bool,
+    /// Whether API requests answer HTTP 403, as for a refused account (#886).
+    refuse_api: bool,
     /// Emails left out of `Email/set` replies (in neither the done nor the
     /// not-done map, against RFC 8620 §5.3), with whether the change is
     /// still carried out (#448).
@@ -482,6 +488,23 @@ impl FakeJmap {
     /// as a server with a shorter limit would answer (RFC 8620 §7.2).
     pub fn cap_push_expiry(&self, utc_date: &str) {
         lock(&self.state).push_expiry_cap = Some(utc_date.to_owned());
+    }
+
+    /// From now on, downloading blob `blob_id` answers HTTP 403, as a server
+    /// refusing that one file would (RFC 8620 §6.2, #814).
+    pub fn refuse_download(&self, blob_id: &str) {
+        lock(&self.state).refused_blobs.insert(blob_id.to_owned());
+    }
+
+    /// From now on, every upload answers HTTP 403 (RFC 8620 §6.1, #814).
+    pub fn refuse_uploads(&self) {
+        lock(&self.state).refuse_uploads = true;
+    }
+
+    /// From now on, every API request answers HTTP 403, as a server refusing
+    /// the whole account would (#886).
+    pub fn refuse_api(&self) {
+        lock(&self.state).refuse_api = true;
     }
 
     /// From now on, changes to email `id` are refused with `forbidden`
@@ -1054,6 +1077,9 @@ async fn jmap_response(
         p if p.starts_with("/download/A1/") => {
             let blob = p.trim_start_matches("/download/A1/").split('/').next();
             let state = lock(&config.state);
+            if blob.is_some_and(|b| state.refused_blobs.contains(b)) {
+                return Ok(reply(StatusCode::FORBIDDEN, String::new(), None));
+            }
             let raw = state
                 .emails
                 .iter()
@@ -1066,6 +1092,9 @@ async fn jmap_response(
             }
         }
         // RFC 8620 §6.1: the body is the blob; the answer names it.
+        "/upload/A1/" if is_post && lock(&config.state).refuse_uploads => {
+            reply(StatusCode::FORBIDDEN, String::new(), None)
+        }
         "/upload/A1/" if is_post => {
             let content_type = request
                 .headers()
@@ -1084,6 +1113,9 @@ async fn jmap_response(
                     .to_string(),
                 None,
             )
+        }
+        "/api" if is_post && lock(&config.state).refuse_api => {
+            reply(StatusCode::FORBIDDEN, String::new(), None)
         }
         "/api" if is_post => {
             let bytes = body_bytes(request).await;

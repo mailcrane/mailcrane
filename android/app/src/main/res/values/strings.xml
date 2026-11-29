@@ -922,4 +922,7 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="settings_status_app_lock_off">App lock off</string>
     <string name="settings_status_blocked">Off in your phone’s settings</string>
     <string name="settings_privacy_header">Privacy</string>
+    <!-- Per-object refusals and the app-password hint (#814) -->
+    <string name="setup_error_app_password">This provider won’t take this password from Mailcrane. Create an app password in your account’s security settings and enter it here, or first sign in to your account in a web browser, then try again.</string>
+    <string name="sync_error_download_refused">The mail server won’t let this message be downloaded.</string>
 </resources>

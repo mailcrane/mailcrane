@@ -94,6 +94,10 @@ pub enum AddAccountError {
     AuthFailed { server: MailServer },
     #[error("the server timed out")]
     Timeout { server: MailServer },
+    /// The server wants an app password for Mailcrane, not the account's
+    /// own password (SMTP `534`, #814).
+    #[error("the server needs an app password")]
+    AppPasswordRequired { server: MailServer },
     /// The server doesn't allow logging in this way (`LOGINDISABLED`): a
     /// server policy, not a wrong password (#766).
     #[error("the server doesn't allow login")]
@@ -203,6 +207,9 @@ impl From<core::AddAccountError> for AddAccountError {
                 server: server.into(),
             },
             E::AuthFailed { server } => Self::AuthFailed {
+                server: server.into(),
+            },
+            E::AppPasswordRequired { server } => Self::AppPasswordRequired {
                 server: server.into(),
             },
             E::LoginDisabled { server } => Self::LoginDisabled {
