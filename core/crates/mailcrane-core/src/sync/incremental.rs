@@ -155,11 +155,12 @@ impl FolderSyncer<'_> {
         Ok(applied.changed)
     }
 
-    /// Whether to move the cursor past held-back changes anyway: after
-    /// [`HOLD_SYNCS`] syncs in a row holding something back, or once the first
-    /// of them is [`HOLD_SECS`] old (#708). Then the held messages are owed a
-    /// re-read (`flags_owed`) and the count starts again. Without anything
-    /// held, the count is cleared.
+    /// Records held-back changes and decides whether to move the cursor past
+    /// them anyway. Every held message is owed a re-read of its flags
+    /// (`flags_owed`) as soon as it is held back (#961). The cursor moves on
+    /// after [`HOLD_SYNCS`] syncs in a row holding something back, or once the
+    /// first of them is [`HOLD_SECS`] old (#708); then the count starts again.
+    /// Without anything held, the count is cleared.
     fn give_up_holding(
         &self,
         folder: FolderId,
@@ -171,16 +172,16 @@ impl FolderSyncer<'_> {
             return Ok(false);
         }
         // Owed a re-read at once, not only once holding is given up (#961): keeping the old
-        // modseq asks for the change again only while the server's mod-sequences stay above it.
-        // A reset that lands on the stored value makes the next sync see "nothing changed", and
-        // the held change was lost. The debt is paid once nothing is queued on the message.
+        // modseq asks for the change again (CHANGEDSINCE, RFC 7162 §3.1.4; QRESYNC, §3.2.5) only
+        // while the server's mod-sequences stay above it. A reset that lands on the stored value
+        // makes the next sync see "nothing changed" (§3.1.2.1), and the held change was lost.
+        // The debt is paid once nothing is queued on the message.
         self.store.owe_flags(&applied.held_ids)?;
         let now = unix_now();
         let (count, since) = self.store.note_held_sync(&scope, now)?;
         if count <= HOLD_SYNCS && now.saturating_sub(since) < HOLD_SECS {
             return Ok(false);
         }
-        self.store.owe_flags(&applied.held_ids)?;
         self.store.clear_held_syncs(&scope)?;
         tracing::info!(
             folder = folder.0,
@@ -313,7 +314,8 @@ impl FolderSyncer<'_> {
         let new = self.fetch_new(folder, cached.high, &answer.info).await?;
         // Re-ask for the same changes next time if any response was lost, or
         // a change was held back for a queued action (#632), unless it has
-        // been held too long and is owed a re-read instead (#708).
+        // been held too long (#708). Either way a held message is also owed a
+        // re-read, which survives a mod-sequence reset (#961).
         let gave_up = self.give_up_holding(folder, &applied)?;
         let held = applied.held_back > 0 && !gave_up;
         let keep = if answer.changed.skipped.is_empty() && !held {

@@ -33,8 +33,9 @@ impl Store {
         Ok(())
     }
 
-    /// The cursor moves past these messages' held-back changes: each is
-    /// owed a re-read of its flags once nothing is queued on it.
+    /// These messages had a change held back for a queued action: each is
+    /// owed a re-read of its flags once nothing is queued on it. Recorded as
+    /// soon as a change is held back (#961), and again harmlessly while it is.
     pub fn owe_flags(&self, ids: &[MessageId]) -> Result<(), StoreError> {
         if ids.is_empty() {
             return Ok(());

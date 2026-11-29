@@ -1111,6 +1111,12 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
         "{quirk:?}: still queued after replays"
     );
     sync_changes(&store, &mut session, &events, account, folder).await;
+    // Nothing is queued any more, so every held change's debt is paid (#961): none left to fetch
+    // again on every later sync.
+    assert!(
+        store.flags_owed_ready(folder).expect("owed").is_empty(),
+        "{quirk:?}: flags still owed after the queue drained"
+    );
     (store_state(&store, folder), server_state(&imap).await)
 }
 
