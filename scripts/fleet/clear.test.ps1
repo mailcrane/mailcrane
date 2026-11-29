@@ -32,6 +32,8 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
     exit 0
 }
+$i = [array]::IndexOf($args, '--body-file')
+if ($i -ge 0) { $all = $all + ' BODY: ' + [IO.File]::ReadAllText($args[$i + 1]) }
 Add-Content -LiteralPath $log -Value $all
 exit 0
 '@
@@ -46,6 +48,15 @@ function Invoke-Clear([string[]] $Arguments, [string] $Head = $old, [string] $He
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script @Arguments 2>&1
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
+}
+
+# Runs the script with its arguments written as PowerShell source, through -EncodedCommand:
+# `powershell.exe -File` itself would split an argument holding double quotes (#811).
+function Invoke-Source([string] $ArgsSource) {
+    $cmd = "& '$script' $ArgsSource; exit `$LASTEXITCODE"
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | Out-Null
+    return $LASTEXITCODE
 }
 
 # 1. The reviewed head: status on its full SHA, then the label, then the comment.
@@ -76,6 +87,13 @@ Check ($r.Code -eq 2 -and -not $r.Calls) 'a merged PR is refused'
 # 5. -Note replaces the comment text.
 $r = Invoke-Clear @('-Pr', '7', '-Sha', $old, '-Note', 'light pass; deferral #700 exists')
 Check ($r.Code -eq 0 -and $r.Calls -match '#7 aaaaaaa: light pass; deferral #700 exists') '-Note goes into the comment'
+
+# 5b. A -Note with double quotes and a backtick reaches gh whole, through a file (#811).
+$env:CLEAR_GH = $fake; $env:FAKE_DIR = $dir; $env:FAKE_HEAD = $old; $env:FAKE_HEAD2 = ''; $env:FAKE_STATE = 'OPEN'
+Remove-Item -Force (Join-Path $dir 'calls.txt'), (Join-Path $dir 'views.txt') -ErrorAction SilentlyContinue
+$code = Invoke-Source "-Pr 7 -Sha $old -Note 'light pass; ``x`` says ""ok""'"
+$r = [pscustomobject]@{ Code = $code; Calls = (Get-Content (Join-Path $dir 'calls.txt') -Raw) }
+Check ($r.Code -eq 0 -and $r.Calls.Contains('#7 aaaaaaa: light pass; `x` says "ok"')) 'a note with quotes and a backtick arrives whole (#811)'
 
 # 6. -Revoke: failure on the SHA, label off, reason in the comment; an older SHA needs the full SHA.
 $r = Invoke-Clear @('-Pr', '7', '-Sha', 'aaaaaaa', '-Revoke')
