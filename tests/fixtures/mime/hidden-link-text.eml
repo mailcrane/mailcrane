@@ -1,0 +1,16 @@
+From: Notices <notices@example.net>
+To: test@example.org
+Subject: Synthetic: link text that hides a different host (#976)
+Date: Sun, 29 Nov 2026 12:00:00 +0000
+Message-ID: <hidden-link-text@example.net>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Every link below goes to example.net while its visible text reads example.com, hidden a different way.</p>
+<p><a href="https://example.net/1">example.com<span style="font-size:0"> .</span></a></p>
+<p><a href="https://example.net/2">exam&#8203;ple.com</a></p>
+<p><a href="https://example.net/3">&#8238;moc.elpmaxe</a></p>
+<p><a href="https://example.net/4">example<span style="color:#ffffff">!</span>.com</a></p>
+<p><a href="https://example.net/5">Sign in at example<span style="letter-spacing:-999px">!</span>.com today</a></p>
+</body></html>

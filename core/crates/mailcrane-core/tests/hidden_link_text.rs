@@ -78,6 +78,8 @@ const ROUTES: &[(&str, &str)] = &[
     ("negative right margin", "<span style=\"margin-right:-0.3em\">paypal</span> .com"),
     ("hair space", "paypal&#8202;.com"),
     ("one dot leader", "paypal&#8228;com"),
+    ("a Lisu tone mark drawn as a dot", "paypal&#42232;com"),
+    ("a Syriac full stop", "paypal&#1793;com"),
     ("pushed far down", "paypal<span style=\"vertical-align:-9999px\">!</span>.com"),
     ("an inline div", "paypal<div style=\"display:inline\">.com</div>"),
     ("a floated div", "paypal<div style=\"float:left\">.com</div>"),
@@ -196,7 +198,46 @@ fn file_and_code_names_in_a_sentence_arent_sites() {
         let html = format!("<a href=\"{href}\">{text}</a>");
         assert_eq!(warned_site(&html), None, "{text}");
     }
+    // A country code in a sentence counts (#990 review), and so does a longer common ending.
+    for text in ["Log in at swedbank.lt now", "Visit paypal.support today"] {
+        let html = format!("<a href=\"{EVIL}\">{text}</a>");
+        assert!(warned_site(&html).is_some(), "{text}");
+    }
     // A single word still counts as before, whatever its ending.
     let html = format!("<a href=\"{EVIL}\">README.md</a>");
     assert_eq!(warned_site(&html).as_deref(), Some("readme.md"));
+}
+
+#[test]
+fn the_hidden_link_text_fixture_warns_on_every_link() {
+    // AGENTS.md section 7: a fixture for the MIME change. Each link goes to example.net, and its visible text
+    // reads example.com, hidden a different way.
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/hidden-link-text.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read_to_string(path)
+        .expect("fixture")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    let parsed = mailcrane_mime::parse_message(raw.as_bytes()).expect("parses");
+    let html = parsed.text_html.expect("has HTML");
+    let out = sanitize_html(
+        &html,
+        &SanitizeOptions {
+            allow_remote_content: false,
+            cid_url: cid,
+        },
+    );
+    assert_eq!(out.links.len(), 5);
+    for link in out.links {
+        let warned = check_link(&link.href, Some(&link.text))
+            .warnings
+            .into_iter()
+            .find_map(|w| match w {
+                LinkWarning::TextHostMismatch { text_host } => Some(text_host),
+                _ => None,
+            });
+        assert_eq!(warned.as_deref(), Some("example.com"), "{link:?}");
+    }
 }

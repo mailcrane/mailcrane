@@ -114,19 +114,24 @@ const WRAPPING: &[char] = &[
     '\u{BB}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
 ];
 
-/// Top-level domains a word in a sentence must end in to count as a site
-/// (#990 self-review): the common generic ones and country codes that don't
-/// double as file or language extensions (`.md`, `.rs`, `.py`, `.sh`, `.js`
-/// are left out), so `README.md` or `Node.js` in prose isn't a site. Text
-/// that is one word, a URL or a `www.` host counts whatever its domain.
+/// Two-letter endings that are file or code extensions in prose far more
+/// often than sites (`README.md`, `main.rs`, `setup.py`, `run.sh`, `Node.js`):
+/// in a sentence, a word ending in one isn't counted (#990 self-review).
+const CODE_EXTENSIONS: &[&str] = &[
+    "md", "rs", "py", "sh", "js", "ts", "cs", "rb", "go", "kt", "so", "gz", "db",
+];
+
+/// Longer top-level domains a word in a sentence may end in to count as a
+/// site (#990 self-review), besides every two-letter country code not in
+/// [`CODE_EXTENSIONS`]: the common generic ones. So `Click here.Thanks` isn't
+/// a site. Text that is one word, a URL or a `www.` host counts whatever its
+/// domain.
 const PROSE_TLDS: &[&str] = &[
-    "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "io", "co", "app", "dev", "ai",
-    "me", "tv", "xyz", "online", "site", "shop", "store", "top", "club", "live", "news", "blog",
-    "cloud", "tech", "email", "bank", "pro", "mobi", "eu", "uk", "us", "ca", "au", "nz", "ie",
-    "de", "fr", "nl", "be", "ch", "at", "it", "es", "pt", "dk", "se", "no", "fi", "is", "pl", "cz",
-    "sk", "hu", "ro", "bg", "gr", "tr", "ru", "ua", "by", "kz", "cn", "jp", "kr", "tw", "hk", "sg",
-    "my", "id", "th", "vn", "ph", "in", "pk", "mx", "br", "ar", "cl", "pe", "za", "ng", "ke", "eg",
-    "il", "ae", "sa",
+    "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "app", "dev", "xyz", "online",
+    "site", "shop", "store", "top", "club", "live", "news", "blog", "cloud", "tech", "email",
+    "bank", "pro", "mobi", "asia", "page", "link", "click", "help", "support", "services",
+    "website", "space", "world", "today", "company", "digital", "media", "agency", "group",
+    "global", "finance", "money", "pay", "secure", "login", "account",
 ];
 
 /// Every site the link text names (#976). Each part of the text (what the
@@ -181,7 +186,10 @@ fn text_sites(text: &str) -> Vec<TextSite> {
                 continue;
             };
             let tld = site.ascii.rsplit('.').next().unwrap_or_default();
-            if marked || tld.starts_with("xn--") || PROSE_TLDS.contains(&tld) {
+            // Every two-letter country code but the ones that double as file or code extensions (#990 review:
+            // `swedbank.lt`), the common longer ones, and internationalised ones.
+            let country = tld.len() == 2 && !CODE_EXTENSIONS.contains(&tld);
+            if marked || country || tld.starts_with("xn--") || PROSE_TLDS.contains(&tld) {
                 sites.push(site);
             }
         }
@@ -246,9 +254,23 @@ fn canonical_href(href: &str) -> String {
 /// ideographic, fullwidth and halfwidth full stops.
 const IDNA_DOTS: [char; 3] = ['\u{3002}', '\u{FF0E}', '\u{FF61}'];
 
-/// Characters drawn as a full stop that aren't one (#976): one dot leader,
-/// small full stop.
-const DOT_LOOKALIKES: [char; 2] = ['\u{2024}', '\u{FE52}'];
+/// Characters drawn as a full stop that aren't one (#976, and #990 review):
+/// the ones Unicode's `confusables.txt` maps to `.`. One dot leader, small
+/// full stop, Syriac supralinear and sublinear full stops, Vai full stop,
+/// Kharoshthi punctuation dot, Arabic-Indic and extended Arabic-Indic zero,
+/// Lisu tone mark, and the word separator middle dot.
+const DOT_LOOKALIKES: [char; 10] = [
+    '\u{2024}',
+    '\u{FE52}',
+    '\u{0701}',
+    '\u{0702}',
+    '\u{A60E}',
+    '\u{10A50}',
+    '\u{0660}',
+    '\u{06F0}',
+    '\u{A4F8}',
+    '\u{2E31}',
+];
 
 /// The site link text names, if it looks like a URL or a bare domain.
 fn text_site(text: &str) -> Option<TextSite> {
