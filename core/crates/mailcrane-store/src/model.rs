@@ -310,6 +310,9 @@ pub struct MessageHeader {
     pub details: NewMessageHeader,
     /// Body cache state.
     pub body_state: BodyState,
+    /// Colour flags kept on this device only, as a JSON array of keywords:
+    /// set where the server couldn't store them (#262). Sync never writes it.
+    pub local_keywords_json: String,
 }
 
 /// The message a row must still hold for a delayed write keyed by its id to

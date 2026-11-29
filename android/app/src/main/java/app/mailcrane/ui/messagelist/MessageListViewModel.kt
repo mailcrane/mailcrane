@@ -903,6 +903,7 @@ private fun CoreEvent.isAbout(folderId: Long): Boolean =
         is CoreEvent.FolderChanged -> folderId == UNIFIED_FOLDER_ID || this.folderId == folderId
         is CoreEvent.SyncError -> false
         is CoreEvent.ActionFailed -> false
+        is CoreEvent.ColourFlagsLocalOnly -> false
     }
 
 /**

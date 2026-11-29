@@ -238,6 +238,8 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE snoozes DROP COLUMN target_uidnext;
              ALTER TABLE snoozes DROP COLUMN rollback_since;
              ALTER TABLE snoozes DROP COLUMN copy_uid;
+             DROP TABLE local_colour_noted;
+             ALTER TABLE messages DROP COLUMN local_keywords_json;
              DROP TABLE flags_owed;
              DROP TABLE sign_in_needed;
              DROP TABLE held_syncs;

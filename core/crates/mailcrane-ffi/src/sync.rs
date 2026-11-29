@@ -120,6 +120,12 @@ pub enum CoreEvent {
         /// Why, without server text.
         reason: SyncErrorKind,
     },
+    /// The account's server can't store colour flags, so they're kept on
+    /// this device only (#262). Sent once per account: say so once.
+    ColourFlagsLocalOnly {
+        /// Row id of the account.
+        account_id: i64,
+    },
 }
 
 /// A new message to notify about (M4-05). Holds only what a notification

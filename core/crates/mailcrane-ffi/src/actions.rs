@@ -520,6 +520,9 @@ impl From<events::CoreEvent> for CoreEvent {
                 message_ids: message_ids.into_iter().map(|m| m.0).collect(),
                 reason: SyncErrorKind::from(reason),
             },
+            events::CoreEvent::ColourFlagsLocalOnly { account_id } => Self::ColourFlagsLocalOnly {
+                account_id: account_id.0,
+            },
         }
     }
 }

@@ -394,16 +394,60 @@ const SAME_MESSAGE: &str = "WHERE id = ?1 AND folder_id = ?2 AND uid = ?3";
 /// `keywords_json` with keyword `?4` added (`add`) or removed, compared
 /// without case; every other keyword is kept as it is (#262). Unreadable
 /// JSON counts as no keywords, never an error.
-fn keywords_with(add: bool) -> &'static str {
+fn keywords_with(add: bool) -> String {
+    json_list_with("keywords_json", add)
+}
+
+/// [`keywords_with`] for any JSON keyword column.
+fn json_list_with(column: &str, add: bool) -> String {
+    let list = format!("CASE WHEN json_valid({column}) THEN {column} ELSE '[]' END");
     if add {
-        "CASE WHEN EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
-         THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
-         THEN keywords_json \
-         ELSE json_insert(CASE WHEN json_valid(keywords_json) THEN keywords_json ELSE '[]' END, \
-         '$[#]', ?4) END"
+        format!(
+            "CASE WHEN EXISTS (SELECT 1 FROM json_each({list}) WHERE lower(value) = lower(?4)) \
+             THEN {column} ELSE json_insert({list}, '$[#]', ?4) END"
+        )
     } else {
-        "coalesce((SELECT json_group_array(value) FROM json_each(CASE WHEN json_valid(keywords_json) \
-         THEN keywords_json ELSE '[]' END) WHERE lower(value) <> lower(?4)), '[]')"
+        format!(
+            "coalesce((SELECT json_group_array(value) FROM json_each({list}) \
+             WHERE lower(value) <> lower(?4)), '[]')"
+        )
+    }
+}
+
+impl Store {
+    /// Keeps (`on`) or drops colour flag `label` on this device only for
+    /// `messages` (#262 part A2): where the server can't store it. Rows that
+    /// no longer hold the message are left alone (`SAME_MESSAGE`).
+    pub fn set_local_colour(
+        &self,
+        folder: FolderId,
+        messages: &[OpMessage],
+        label: ColourLabel,
+        on: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        let sql = format!(
+            "UPDATE messages SET local_keywords_json = {} {SAME_MESSAGE}",
+            json_list_with("local_keywords_json", on)
+        );
+        for m in messages {
+            tx.execute(
+                &sql,
+                params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether `account` is still to be told that its server keeps colour
+    /// flags on this device only; true once, then false (#262 part A2).
+    pub fn note_local_colour(&self, account: AccountId) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO local_colour_noted (account_id) VALUES (?1)",
+            params![account.0],
+        )?;
+        Ok(n > 0)
     }
 }
 

@@ -1545,3 +1545,78 @@ async fn a_colour_flag_can_be_undone_before_it_is_sent() {
     assert_eq!(colour_flags(&header.details.keywords_json), []);
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
+
+/// #262 part A2: a server that can't store new keywords (no `\*` in
+/// PERMANENTFLAGS) gets nothing sent; the colour is kept on this device only,
+/// survives a sync, is said once per account, and can be cleared again.
+#[tokio::test]
+async fn a_colour_flag_the_server_cant_store_is_kept_here_and_said_once() {
+    use crate::flags::{header_has, ColourLabel};
+    let imap = fake(&[Quirk::NoCustomKeywords], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let set = |label, on| Action::ColourFlag { label, on };
+    act(&s, 1, set(ColourLabel::Work, true), &events);
+    act(&s, 2, set(ColourLabel::Personal, true), &events);
+    let report = replay_now(&imap, &s, &events, NOW + 3600).await;
+    assert_eq!(report.done, 2);
+    assert!(
+        !imap
+            .received_commands()
+            .await
+            .iter()
+            .any(|c| c == "UID STORE"),
+        "nothing sent"
+    );
+    assert!(!server_flags(&imap, "INBOX", 1)
+        .await
+        .iter()
+        .any(|f| f == "$label2"));
+    let notices = events
+        .all()
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::ColourFlagsLocalOnly { .. }))
+        .count();
+    assert_eq!(notices, 1, "said once per account");
+
+    // A sync rewrites the server's keywords; the local colour stays.
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(s.inbox).await.expect("sync");
+    }
+    session.logout().await;
+    let header = |uid| {
+        s.store
+            .get_message_header(s.message(uid))
+            .expect("read")
+            .expect("exists")
+    };
+    assert!(
+        header_has(&header(1), ColourLabel::Work),
+        "kept after a sync"
+    );
+    assert!(header_has(&header(2), ColourLabel::Personal));
+
+    // Cleared: gone here too, and still nothing sent.
+    act(&s, 1, set(ColourLabel::Work, false), &events);
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    assert!(!header_has(&header(1), ColourLabel::Work));
+    assert!(!imap
+        .received_commands()
+        .await
+        .iter()
+        .any(|c| c == "UID STORE"));
+    let notices = events
+        .all()
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::ColourFlagsLocalOnly { .. }))
+        .count();
+    assert_eq!(notices, 1, "still once");
+}

@@ -111,6 +111,13 @@ pub enum CoreEvent {
         /// Why, as far as can be told without server text.
         reason: SyncErrorKind,
     },
+    /// The account's server can't store colour flags (no `\*` in
+    /// `PERMANENTFLAGS`, RFC 9051 §7.1), so they're kept on this device only
+    /// (#262). Sent once per account, the first time.
+    ColourFlagsLocalOnly {
+        /// The account.
+        account_id: AccountId,
+    },
 }
 
 /// Receives events. The apps register one; it may be called from any thread
