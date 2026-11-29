@@ -821,4 +821,45 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="sign_in_again_failed">Couldn’t sign in again. Make sure you choose the same account, then try again.</string>
     <!-- Under an account in the account list when it must sign in again (#663). -->
     <string name="account_needs_sign_in">Sign in again</string>
+    <!-- Settings search (#772 part 1) -->
+    <string name="settings_screen_inbox_reading">Inbox and reading</string>
+    <string name="settings_screen_writing">Writing</string>
+    <string name="settings_screen_swipe_actions">Swipe actions</string>
+    <string name="settings_screen_privacy_security">Privacy and security</string>
+    <string name="settings_screen_encryption">Encryption</string>
+    <string name="settings_screen_account">Account</string>
+    <string name="search_sign_in">Sign-in and password</string>
+    <string name="search_settings_hint">Search settings</string>
+    <string name="search_settings_none">No settings match</string>
+    <!-- Breadcrumb separator in a search result, for example "Appearance › Theme". -->
+    <string name="search_breadcrumb_separator">" › "</string>
+    <!-- What TalkBack reads for a search result: %1$s is the setting, %2$s where it lives. -->
+    <string name="search_result_description">%1$s, in %2$s</string>
+    <!-- Words people search for a setting by (comma-separated words inside one string are fine). -->
+    <string name="search_syn_threads">threads, conversations</string>
+    <string name="search_syn_unread">unread, read</string>
+    <string name="search_syn_next_message">next message, after archive</string>
+    <string name="search_syn_open_app">open the app, start</string>
+    <string name="search_syn_delay">delay, cancel send</string>
+    <string name="search_syn_gesture">gesture, swipe</string>
+    <string name="search_syn_alerts">alerts, new mail</string>
+    <string name="search_syn_battery">battery</string>
+    <string name="search_syn_push">push, background sync</string>
+    <string name="search_syn_dark">dark mode</string>
+    <string name="search_syn_night">night</string>
+    <string name="search_syn_colours">colours, colors</string>
+    <string name="search_syn_compact">compact, comfortable</string>
+    <string name="search_syn_avatars">avatars, pictures</string>
+    <string name="search_syn_tracking">tracking</string>
+    <string name="search_syn_pin">PIN, lock</string>
+    <string name="search_syn_fingerprint">fingerprint, biometric</string>
+    <string name="search_syn_wifi">Wi-Fi, mobile data</string>
+    <string name="search_syn_data">download, attachments</string>
+    <string name="search_syn_version">version</string>
+    <string name="search_syn_licence">licence, license, open source</string>
+    <string name="search_syn_sign_off">sign-off</string>
+    <string name="search_syn_sent">sent folder, copy</string>
+    <string name="search_syn_filters">filters</string>
+    <string name="search_syn_password">password</string>
+    <string name="search_syn_log_in">sign in, log in, login</string>
 </resources>
