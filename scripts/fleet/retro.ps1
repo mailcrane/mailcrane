@@ -60,6 +60,24 @@ function Stop-Retro([string] $Message) {
     exit 1
 }
 
+$clearPattern = '(?i)no findings|no blockers|nothing (that )?blocks|\bcleared\b'
+# A review comment asking for a change after a clearance (#598): any review comment that isn't a
+# clearance, or a clearance that offers a nit ("1 optional nit") or asks outright ("please", "must ...
+# before merging"). A clearance's own words ("no blocking findings", "fix verified", "Nit, not
+# blocking") are not a request. Only the fleet account's comments count (rule 96).
+$offerPattern = '(?i)\b(\d+|one|an?) (optional |small |fail-safe )?nits?\b(?! *,? *not blocking)'
+# ... or that asks outright: "please fold in", "must be corrected before merging; then it's cleared".
+$requestPattern = '(?i)\b(please|must|needs? to be|before merg\w*|then it.s cleared)\b'
+function Test-ReviewAsk([string] $Body, [string] $Login, [string] $Fleet) {
+    if ($Fleet -and $Login -ne $Fleet) { return $false }
+    if ($Body -notmatch '^\s*\*\*mailbot\.review:\*\*') { return $false }
+    $isClear = $Body -match $clearPattern -and $Body -notmatch '(?i)not a clearance'
+    return ((-not $isClear) -or $Body -match $offerPattern -or $Body -match $requestPattern)
+}
+
+# Tests call Test-ReviewAsk directly (scripts/fleet/retro.test.ps1).
+if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
+
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Retro "'gh' is not on PATH." }
 
 $started = Get-Date
@@ -100,7 +118,7 @@ query($q: String!, $after: String) {
     nodes {
       ... on PullRequest {
         number headRefName
-        comments(last: 60) { nodes { createdAt body } }
+        comments(last: 60) { nodes { createdAt body author { login } } }
         reviewThreads(first: 60) {
           nodes {
             isResolved
@@ -339,7 +357,7 @@ $ciRounds = @($fleetRuns | Where-Object { $_.name -eq 'CI' -and $_.event -eq 'pu
 
 # --- Reviews: clearance, open threads, fix rounds, queue ejections ----------
 
-$clearPattern = '(?i)no findings|no blockers|nothing (that )?blocks|\bcleared\b'
+$fleetLogin = "$(& gh api user --jq .login 2>$null)".Trim()
 $delayed = @()
 $fixRounds = @()
 $ejections = @()
@@ -370,12 +388,21 @@ foreach ($pr in $prs) {
                 }
             }
         }
-        # Commits (not merges of main) after the first clearance, inside the window.
-        $after = @($pr.commits.nodes | Where-Object {
-                $d = ConvertTo-Utc $_.commit.committedDate
-                $_.commit.parents.totalCount -lt 2 -and $d -gt $clears[0] -and $d -ge $fromUtc
-            } | ForEach-Object { $_.commit.abbreviatedOid })
-        if ($after.Count -gt 0) { $fixRounds += [pscustomobject]@{ pr = $pr.number; commits = $after } }
+        # Commits (not merges of main) after the first clearance, inside the window. A commit that
+        # follows a review comment asking for a change (a finding, a nit, a fix), at or after that
+        # clearance (a clearance often asks for a nit), was requested by review: it's reported apart, not as friction (#598).
+        $asks = @($pr.comments.nodes | Where-Object {
+                (Test-ReviewAsk "$($_.body)" "$($_.author.login)" $fleetLogin) -and (ConvertTo-Utc $_.createdAt) -ge $clears[0]
+            } | ForEach-Object { ConvertTo-Utc $_.createdAt } | Sort-Object)
+        $unasked = @(); $asked = @()
+        foreach ($c in @($pr.commits.nodes)) {
+            $d = ConvertTo-Utc $c.commit.committedDate
+            if ($c.commit.parents.totalCount -ge 2 -or $d -le $clears[0] -or $d -lt $fromUtc) { continue }
+            if (@($asks | Where-Object { $_ -lt $d }).Count -gt 0) { $asked += $c.commit.abbreviatedOid } else { $unasked += $c.commit.abbreviatedOid }
+        }
+        if ($unasked.Count -gt 0 -or $asked.Count -gt 0) {
+            $fixRounds += [pscustomobject]@{ pr = $pr.number; commits = $unasked; asked = $asked }
+        }
     }
     foreach ($e in $pr.timelineItems.nodes) {
         if (-not $e.createdAt -or $e.reason -match '(?i)^merged$') { continue }
@@ -426,7 +453,8 @@ foreach ($c in ($byCause.Keys | Sort-Object { -$byCause[$_].Count }, { $_ })) {
     }
 }
 if ($delayed.Count -ge 2) { $repeated.Add("- **Merges delayed by open threads**: $($delayed.Count) ($(Format-Prs ($delayed | ForEach-Object { $_.pr })))") }
-if ($fixRounds.Count -ge 2) { $repeated.Add("- **Pushes after the review cleared**: $($fixRounds.Count) PRs ($(Format-Prs ($fixRounds | ForEach-Object { $_.pr })))") }
+$unaskedRounds = @($fixRounds | Where-Object { $_.commits.Count -gt 0 })
+if ($unaskedRounds.Count -ge 2) { $repeated.Add("- **Pushes after the review cleared, not asked for by review**: $($unaskedRounds.Count) PRs ($(Format-Prs ($unaskedRounds | ForEach-Object { $_.pr })))") }
 if ($ciRounds.Count -ge 2) { $repeated.Add("- **More than 2 CI rounds**: $($ciRounds.Count) PRs ($(Format-Prs ($ciRounds | ForEach-Object { $_.pr })))") }
 if ($unlabelled.Count -ge 2) { $repeated.Add("- **Claims without agent-ready**: $($unlabelled.Count) ($(Format-Prs ($unlabelled | ForEach-Object { $_.issue })))") }
 foreach ($g in ($ejections | Group-Object reason | Where-Object { $_.Count -ge 2 })) {
@@ -434,7 +462,9 @@ foreach ($g in ($ejections | Group-Object reason | Where-Object { $_.Count -ge 2
 }
 
 $lines = New-Object System.Collections.Generic.List[string]
-$lines.Add("# Pipeline retro, $($fromUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm')) to $(Format-Local $nowUtc)")
+# The end shows its date too when the window crosses midnight (#598: a 24-h window read "15:25 to 15:25").
+$endText = if ($fromUtc.ToLocalTime().Date -eq $nowUtc.ToLocalTime().Date) { Format-Local $nowUtc } else { $nowUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
+$lines.Add("# Pipeline retro, $($fromUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm')) to $endText")
 $lines.Add('')
 $lines.Add("$($prs.Count) fleet PRs active, $($fleetRuns.Count) workflow runs on them, $($failedJobs.Count) failed jobs.")
 $lines.Add('')
@@ -462,8 +492,15 @@ $lines.Add('')
 
 $lines.Add('## Pushes after the review cleared')
 $lines.Add('')
+$lines.Add('"Not asked for" is friction; "asked for by review" followed a review comment asking for a change after the clearance (#598).')
+$lines.Add('')
 if ($fixRounds.Count -eq 0) { $lines.Add('None.') }
-foreach ($r in $fixRounds) { $lines.Add("- #$($r.pr): $($r.commits.Count) commit(s) ($($r.commits -join ', '))") }
+foreach ($r in $fixRounds) {
+    $parts = @()
+    if ($r.commits.Count -gt 0) { $parts += "$($r.commits.Count) not asked for ($($r.commits -join ', '))" }
+    if ($r.asked.Count -gt 0) { $parts += "$($r.asked.Count) asked for by review ($($r.asked -join ', '))" }
+    $lines.Add("- #$($r.pr): $($parts -join '; ')")
+}
 $lines.Add('')
 
 $lines.Add('## CI rounds per PR above 2')

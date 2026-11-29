@@ -24,6 +24,14 @@ Starts the spec writer, the docs seat and the coach alongside a running fleet.
 .EXAMPLE
 scripts/fleet/start-fleet.ps1 -Seats spec -DryRun
 Checks everything and prints what it would start, without creating worktrees or opening windows.
+
+.EXAMPLE
+scripts/fleet/start-fleet.ps1 -Restart dev1 -Confirm
+Closes mailbot.dev1's window and opens it again with the same settings (#723), for the "Restarting a
+seat" routine in docs/fleet.md. It refuses without -Confirm, for the lead, for a seat that isn't running
+as a start-fleet window, and while that seat holds the heavy-job mutex. Add -DryRun to see what it would
+close. Only that seat's window is closed: it's found by its claude command line (-n mailbot.<seat>),
+never by process name.
 #>
 # No positional binding: under 'powershell -File', '-Seats lead, dev1' would
 # otherwise bind the stray 'dev1' to -PermissionMode.
@@ -33,7 +41,10 @@ param(
     [string] $PermissionMode = 'auto',
     [string] $Model = '',
     # Check and print the plan only: no fetch, no worktrees, no windows.
-    [switch] $DryRun
+    [switch] $DryRun,
+    # Restart one running seat (#723): close its window and open it again. Needs -Confirm.
+    [string] $Restart,
+    [switch] $Confirm
 )
 
 $ErrorActionPreference = 'Stop'
@@ -185,6 +196,24 @@ $hookState = if (-not (Test-Path $hookPath)) {
     'foreign'
 }
 
+# --- Restart one seat (#723) ---------------------------------------------------
+
+$restartWindow = $null
+if ($Restart) {
+    if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
+    $Seats = @($Restart)
+    $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+    . (Join-Path $PSScriptRoot 'seat-memory.ps1')
+    Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+    $restartWindow = Find-SeatWindow (Get-FleetProcessList '') $Restart
+    $why = Get-RestartRefusal $Restart ($Confirm.IsPresent -or $DryRun.IsPresent) $restartWindow (Get-HeavyHolder)
+    if ($why) { Stop-Fleet "won't restart mailbot.${Restart}: $why." }
+    if ($DryRun) {
+        Write-Host "  would close mailbot.$Restart's window (PowerShell pid $($restartWindow.window), claude pid $($restartWindow.claude)) and start it again"
+        if (-not $Confirm) { Write-Host '  (a real restart also needs -Confirm)' }
+    }
+}
+
 if ($DryRun) {
     switch ($hookState) {
         'install' { Write-Host "  would install the prepush check as the git pre-push hook ($hookPath)" }
@@ -241,6 +270,16 @@ function Initialize-Worktree([string] $Seat) {
 }
 
 # --- Launch ------------------------------------------------------------------
+
+if ($restartWindow) {
+    # The window and everything in it (the claude process, its shells): taskkill /T, so no child is left
+    # holding anything. The seat has said it's at a safe point, and it doesn't hold the heavy-job mutex.
+    & taskkill.exe /PID $restartWindow.window /T /F 2>&1 | Out-Null
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (Get-Process -Id $restartWindow.claude -ErrorAction SilentlyContinue) { Stop-Fleet "mailbot.$Restart's claude process (pid $($restartWindow.claude)) didn't stop; nothing was started." }
+    Write-Host "  closed mailbot.$Restart's window"
+}
 
 $loop = '/loop Follow your role instructions and docs/fleet.md: do one wake-up now, then pace yourself with ScheduleWakeup.'
 
