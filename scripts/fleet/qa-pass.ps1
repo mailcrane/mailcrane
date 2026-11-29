@@ -8,7 +8,10 @@ that commit.
 A label belongs to the PR, not to the commit QA tested: on #679 `qa-light` stayed on while app code changed,
 and the android/ gate passed on code QA never saw (rule 100). So the gate reads this status on the current
 head (review-clearance.ps1's Get-QaPass), and this script:
-1. reads the PR and refuses unless it's open and its current head starts with -Sha (at least 7 hex);
+1. reads the PR and refuses unless it's open and its current head starts with -Sha (at least 7 hex),
+   and unless review has cleared that head (the fleet account's `mailbot-review/cleared`, rule 113):
+   a pass on a head review hasn't cleared is usually thrown away by the next push (#928). -Force records
+   it anyway, with a warning and a note in the verdict, for when the lead asks;
 2. sets `mailbot-qa/passed` to success on that full SHA, with the level (verified or light) as its
    description;
 3. reads the head again: if it moved meanwhile, it takes the QA labels off, says so and exits 2. The status
@@ -27,6 +30,7 @@ qa-pass.test.ps1 checks each case.
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Level verified
 scripts/fleet/qa-pass.ps1 -Pr 650 -Sha a3da672 -Level light -Note "no device check needed: flows only"
 scripts/fleet/qa-pass.ps1 -Pr 679 -Sha a75f98b -Revoke -Reason "tested the wrong APK"
+scripts/fleet/qa-pass.ps1 -Pr 857 -Sha d0530bc -Level light -Force -Note "the lead asked before review"
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -39,6 +43,8 @@ param(
     [string] $Note,
     [switch] $Revoke,
     [string] $Reason,
+    # Record the pass although review hasn't cleared the head (rule 113): only when the lead asks.
+    [switch] $Force,
     [string] $Repo = 'mailcrane/mailcrane'
 )
 
@@ -115,6 +121,19 @@ if (-not $head.StartsWith($Sha)) {
 }
 $short = $head.Substring(0, 7)
 
+# Rule 113 (#928): QA passes only a head review has cleared. The clearance is the fleet account's
+# mailbot-review/cleared status on this exact commit, read the same way merge.ps1 and auto-queue do.
+. (Join-Path $PSScriptRoot 'review-clearance.ps1')
+$account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
+$forced = $false
+if (-not (Get-ReviewClearance $Repo $head $account)) {
+    if (-not $Force) {
+        Exit-Refused "review hasn't cleared $short yet (no mailbot-review/cleared from $(if ($account) { $account } else { 'the fleet account' }) on it). QA checks cleared heads only (rule 113): a later push would throw this pass away. -Force records it anyway, when the lead asks."
+    }
+    $forced = $true
+    Write-Output "qa-pass: warning: #$Pr $short isn't cleared by review; recording the pass because of -Force (rule 113)."
+}
+
 # The status goes on the tested commit by its full SHA, never on whatever the head is by then.
 if ($null -eq (Invoke-Gh @('api', "repos/$Repo/statuses/$head", '-f', 'state=success', '-f', "context=$context",
             '-f', "description=$Level"))) {
@@ -131,7 +150,8 @@ if ($now -ne $head) {
 if ($null -eq (Invoke-Gh @('pr', 'edit', "$Pr", '--repo', $Repo, '--add-label', $label))) {
     Exit-Error "the status is set on $short, but the $label label couldn't be added"
 }
-$text = "QA $Level at $short" + $(if ("$Note".Trim()) { ": $($Note.Trim())" } else { '' })
+$text = "QA $Level at $short" + $(if ("$Note".Trim()) { ": $($Note.Trim())" } else { '' }) +
+    $(if ($forced) { " (recorded with -Force before review cleared this head, rule 113)" } else { '' })
 if ($null -eq (Add-Comment "**${seat}:** #$Pr ${short}: $text")) {
     Exit-Error "#$Pr $short has its QA pass (status and label), but the comment couldn't be posted"
 }
