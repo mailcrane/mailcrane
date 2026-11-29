@@ -54,7 +54,7 @@ fn open(db_path: &str) -> Result<Store, DraftFailure> {
 
 /// Every compose field, as the store keeps it (#949, #975).
 fn fields(draft: ComposeDraft) -> DraftFields {
-    drafts::fields_of_compose(&draft.into())
+    drafts::fields_of_compose(draft.into())
 }
 
 /// Saves `draft`: a new draft when `draft_id` is `None`, otherwise a new

@@ -21,7 +21,7 @@ use mailcrane_store::{
 };
 
 mod fields;
-pub(crate) use fields::attachments_in;
+pub(crate) use fields::{attachments_in, text_fields_of_compose};
 pub use fields::{compose_of_fields, fields_of_compose};
 
 use crate::actions::backoff_secs;
@@ -156,11 +156,11 @@ pub fn open_draft(store: &Store, message: MessageId, now: i64) -> Result<DraftId
 /// server copy is removed through the action queue, so that works offline
 /// too.
 pub fn delete_draft(store: &Store, id: DraftId, now: i64) -> Result<(), DraftError> {
-    let draft = store.get_draft(id)?.ok_or(DraftError::NotFound)?;
+    let account = store.draft_account(id)?.ok_or(DraftError::NotFound)?;
     if let Some(copy) = store.delete_draft(id)? {
         let local = store.message_at(copy.folder, copy.uid)?;
         store.queue_op(
-            draft.account_id,
+            account,
             OpKind::Expunge,
             copy.folder,
             None,
@@ -222,18 +222,12 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         references: f.references.clone(),
         message_id: Some(draft.message_id_header.clone()),
         is_draft: true,
-        // The server copy carries everything the local draft has (#975), so
-        // another device opens the same message. A forward's original
-        // attachments join when it's sent.
-        attachments: f
-            .attachments
-            .iter()
-            .map(|a| mailcrane_mime::OutgoingAttachment {
-                filename: a.filename.clone(),
-                mime_type: a.mime_type.clone(),
-                bytes: a.bytes.clone(),
-            })
-            .collect(),
+        // The text and its formatting, but not the files (#989 review): a copy
+        // with them could pass a server's APPEND limit and then never sync, and
+        // every autosave would upload them again. They stay in the local draft
+        // (and a forward's originals join when it's sent), so another device
+        // opening this copy gets the text and formatting only.
+        attachments: Vec::new(),
         rich: f.rich_json.as_deref().and_then(fields::rich_from_json),
     })
     // Too large or unbuildable: no retry will help.

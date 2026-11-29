@@ -376,10 +376,11 @@ fn a_draft_opened_from_the_server_keeps_its_priority() {
     assert_eq!(plain.priority, mailcrane_store::Priority::Normal);
 }
 
-/// #975: the server copy carries the attachments and formatting, so another device opening it
-/// gets the attachments back byte for byte (and the text; HTML formatting opens as plain text).
+/// #975, #989 review: this device's server copy carries the text and formatting but not the files
+/// (they stay in the local draft, so no oversized APPEND and no re-upload per autosave). A copy
+/// another client wrote with files opens here with them, byte for byte.
 #[tokio::test]
-async fn the_server_copy_carries_the_attachments_and_another_device_opens_them() {
+async fn the_server_copy_has_no_files_and_another_clients_copy_opens_with_them() {
     use mailcrane_mime::richtext::{Block, RichDoc, Span};
     let imap = fake(&[], true).await;
     let store = Store::open_in_memory().expect("store");
@@ -416,6 +417,56 @@ async fn the_server_copy_carries_the_attachments_and_another_device_opens_them()
         live[0].1.contains("<b>Bold words</b>"),
         "the HTML part is in the copy"
     );
+    assert!(!live[0].1.contains("photo.bin"), "no files in the copy");
+    let local = store
+        .list_drafts(account)
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("draft");
+    assert_eq!(
+        store
+            .get_draft(local.id)
+            .expect("read")
+            .expect("kept")
+            .fields
+            .attachments,
+        saved.attachments,
+        "the local draft keeps them"
+    );
+    // Another client's draft with files.
+    let foreign = mailcrane_mime::build_message(&mailcrane_mime::OutgoingMessage {
+        from: Address {
+            name: None,
+            email: "alice@example.org".into(),
+        },
+        to: vec![],
+        cc: vec![],
+        bcc: vec![],
+        subject: "From elsewhere".into(),
+        body_text: "Elsewhere".into(),
+        encoding: TransferEncoding::QuotedPrintable,
+        in_reply_to: None,
+        references: vec![],
+        message_id: Some("elsewhere@example.org".into()),
+        is_draft: true,
+        attachments: saved
+            .attachments
+            .iter()
+            .map(|a| mailcrane_mime::OutgoingAttachment {
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                bytes: a.bytes.clone(),
+            })
+            .collect(),
+        rich: None,
+        priority: mailcrane_mime::Priority::Normal,
+    })
+    .expect("built");
+    imap.mailbox()
+        .append("Drafts", foreign, vec!["\\Draft".into()])
+        .await
+        .expect("appended");
 
     // Another device: a fresh store syncs the Drafts folder and opens the copy.
     let other = Store::open_in_memory().expect("store");
@@ -434,15 +485,56 @@ async fn the_server_copy_carries_the_attachments_and_another_device_opens_them()
             SyncConfig::default(),
         );
         syncer.sync_folder(drafts_id).await.expect("sync");
-        let message = other.list_messages(drafts_id, 10, 0).expect("list")[0].id;
-        syncer.fetch_body(message).await.expect("body");
+        for message in other.list_messages(drafts_id, 10, 0).expect("list") {
+            syncer.fetch_body(message.id).await.expect("body");
+        }
     }
     session.logout().await;
-    let message = other.list_messages(drafts_id, 10, 0).expect("list")[0].id;
-    let id = open_draft(&other, message, NOW).expect("opened");
-    let opened = other.get_draft(id).expect("read").expect("kept").fields;
-    assert_eq!(opened.attachments, saved.attachments, "byte for byte");
-    assert_eq!(opened.body.trim_end(), "Bold words");
+    let messages = other.list_messages(drafts_id, 10, 0).expect("list");
+    assert_eq!(messages.len(), 2);
+    let open = |subject: &str| {
+        let message = messages
+            .iter()
+            .find(|m| m.details.subject == subject)
+            .expect("listed");
+        let id = open_draft(&other, message.id, NOW).expect("opened");
+        other.get_draft(id).expect("read").expect("kept").fields
+    };
+    let ours = open("Plans");
+    assert_eq!(ours.body.trim_end(), "Bold words");
+    assert!(ours.attachments.is_empty());
+    let theirs = open("From elsewhere");
+    assert_eq!(theirs.attachments, saved.attachments, "byte for byte");
+}
+
+/// #989 review: a saved forward whose original is gone (deleted, or moved away) is sent without
+/// the original's files, not refused for ever.
+#[test]
+fn a_forward_whose_original_is_gone_still_sends() {
+    let store = Store::open_in_memory().expect("store");
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice".into(),
+            email: "alice@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "alice@example.org".into(),
+        })
+        .expect("account");
+    let draft = compose_of_fields(
+        account,
+        DraftFields {
+            to: vec!["bob@example.net".into()],
+            forward_of: Some(MessageId(424_242)),
+            ..fields("Fwd")
+        },
+    );
+    let built = crate::compose::build_for_sending(&store, &draft).expect("sent without them");
+    assert!(String::from_utf8_lossy(&built.raw).contains("Fwd"));
 }
 
 #[test]
@@ -487,11 +579,12 @@ fn a_draft_holds_at_most_what_a_message_may_carry_and_its_files_go_with_it() {
     save_draft(&store, account, Some(id), &over, NOW).expect("text saved");
     let kept = store.get_draft(id).expect("read").expect("kept").fields;
     assert_eq!(kept.body, "typed after");
-    assert_eq!(kept.attachments, fits.attachments);
+    // Only files of this version, as many as fit from the first: never the earlier version's.
+    assert_eq!(kept.attachments, vec![file(half)]);
     let new_id = save_draft(&store, account, None, &over, NOW).expect("text saved");
     let new = store.get_draft(new_id).expect("read").expect("kept").fields;
     assert_eq!(new.body, "typed after");
-    assert!(new.attachments.is_empty());
+    assert_eq!(new.attachments, vec![file(half)]);
     // A list never holds the files.
     assert!(store
         .list_drafts(account)

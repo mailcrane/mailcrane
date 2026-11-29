@@ -129,14 +129,19 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     })
 }
 
-/// Whether `attachments` fit in a draft: [`MAX_DRAFT_ATTACHMENT_BYTES`] together. A save never
-/// fails for this (#989 review): the text is what can't be lost, so a draft over the limit is
-/// saved without them (the compose screen already says they're too large to send).
-fn attachments_fit(attachments: &[DraftAttachment]) -> bool {
+/// How many of `attachments`, from the first, fit in a draft: [`MAX_DRAFT_ATTACHMENT_BYTES`]
+/// together. A save never fails for this (#989 review): the text is what can't be lost. Only
+/// files the user picked in this version are kept, never an earlier version's (the compose screen
+/// already says files that large are too large to send).
+fn fitting(attachments: &[DraftAttachment]) -> usize {
+    let mut total = 0usize;
     attachments
         .iter()
-        .fold(0usize, |sum, a| sum.saturating_add(a.bytes.len()))
-        <= MAX_DRAFT_ATTACHMENT_BYTES
+        .take_while(|a| {
+            total = total.saturating_add(a.bytes.len());
+            total <= MAX_DRAFT_ATTACHMENT_BYTES
+        })
+        .count()
 }
 
 fn write_attachments(
@@ -217,9 +222,7 @@ impl Store {
             ],
         )?;
         let id = DraftId(tx.last_insert_rowid());
-        if attachments_fit(&fields.attachments) {
-            write_attachments(&tx, id, &fields.attachments)?;
-        }
+        write_attachments(&tx, id, &fields.attachments[..fitting(&fields.attachments)])?;
         tx.commit()?;
         Ok(id)
     }
@@ -253,14 +256,13 @@ impl Store {
                 fields.forward_of.map(|m| m.0)
             ],
         )?;
-        // The new version's attachments replace the old ones; over the limit, the last ones that
-        // fit are kept with the new text.
-        if n > 0 && attachments_fit(&fields.attachments) {
+        // The new version's attachments replace the old ones, as many as fit.
+        if n > 0 {
             tx.execute(
                 "DELETE FROM draft_attachments WHERE draft_id = ?1",
                 params![id.0],
             )?;
-            write_attachments(&tx, id, &fields.attachments)?;
+            write_attachments(&tx, id, &fields.attachments[..fitting(&fields.attachments)])?;
         }
         tx.commit()?;
         Ok(n > 0)
@@ -286,13 +288,29 @@ impl Store {
         Ok(id)
     }
 
+    /// The draft with its attachments, read together: never one version's text with another's
+    /// files (#989 review).
     pub fn get_draft(&self, id: DraftId) -> Result<Option<Draft>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let draft = self
+            .draft_row(id)?
+            .map(|d| self.with_attachments(d))
+            .transpose()?;
+        tx.commit()?;
+        Ok(draft)
+    }
+
+    /// The account a draft belongs to, if it exists (without reading its files).
+    pub fn draft_account(&self, id: DraftId) -> Result<Option<AccountId>, StoreError> {
+        Ok(self.draft_row(id)?.map(|d| d.account_id))
+    }
+
+    /// The draft's row, **without its attachments**: for what needs only the row.
+    fn draft_row(&self, id: DraftId) -> Result<Option<Draft>, StoreError> {
         let sql = format!("SELECT {COLS} FROM drafts WHERE id = ?1");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![id.0])?;
-        let draft = rows.next()?.map(from_row).transpose()?;
-        drop(rows);
-        draft.map(|d| self.with_attachments(d)).transpose()
+        rows.next()?.map(from_row).transpose()
     }
 
     /// `draft` with its attachments read.
@@ -312,7 +330,8 @@ impl Store {
         Ok(draft)
     }
 
-    /// The draft with this Message-ID (without angle brackets), if any.
+    /// The draft with this Message-ID (without angle brackets), if any, **without its
+    /// attachments** (finding it needs only the row; [`Self::get_draft`] reads them).
     pub fn find_draft(&self, message_id_header: &str) -> Result<Option<Draft>, StoreError> {
         let id: Option<i64> = self
             .conn
@@ -323,7 +342,7 @@ impl Store {
             )
             .optional()?;
         match id {
-            Some(id) => self.get_draft(DraftId(id)),
+            Some(id) => self.draft_row(DraftId(id)),
             None => Ok(None),
         }
     }
@@ -393,7 +412,7 @@ impl Store {
     /// Deletes the draft. Returns where its server copy was, so the caller
     /// can delete that too.
     pub fn delete_draft(&self, id: DraftId) -> Result<Option<ServerCopy>, StoreError> {
-        let copy = self.get_draft(id)?.and_then(|d| {
+        let copy = self.draft_row(id)?.and_then(|d| {
             Some(ServerCopy {
                 folder: d.server_folder_id?,
                 uid: d.server_uid?,

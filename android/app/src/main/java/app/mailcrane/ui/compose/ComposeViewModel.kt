@@ -481,7 +481,10 @@ class ComposeViewModel
                     if (adding) {
                         if (signature == null) return@update it
                         val signed = core.applySignature(it.body, signature, DraftKind.NEW)
-                        return@update it.withOutsideBody(signed).copy(signature = signature)
+                        // The styles follow the text (#989 review): a reopened draft's formatting stays put.
+                        return@update it
+                            .withOutsideBody(signed)
+                            .copy(signature = signature, bodyStyles = restyle(it.body, signed, it.bodyStyles))
                     }
                     // Only above a reply's quote or a forward: a forwarded mail of the user's can hold the same block.
                     // A reopened draft's kind isn't known, so the core takes the topmost copy there.
@@ -496,7 +499,12 @@ class ComposeViewModel
                         core.swapSignature(it.body, it.signature, signature, it.prefilledFor?.quoteHeader, kind)
                     // An edited signature stays, and keeps being the one to match.
                     val kept = swapped == it.body && it.signature != null && it.signature != signature
-                    val changed = if (swapped != it.body) it.withOutsideBody(swapped) else it
+                    val changed =
+                        if (swapped != it.body) {
+                            it.withOutsideBody(swapped).copy(bodyStyles = restyle(it.body, swapped, it.bodyStyles))
+                        } else {
+                            it
+                        }
                     changed.copy(signature = if (kept) it.signature else signature)
                 }
             }

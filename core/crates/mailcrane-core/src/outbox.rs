@@ -110,11 +110,7 @@ pub fn enqueue(
                 message_id_header: built.message_id,
                 // Every compose field but the attachments, which are in
                 // `raw` with a forward's original ones (#975).
-                fields: DraftFields {
-                    attachments: Vec::new(),
-                    forward_of: None,
-                    ..crate::drafts::fields_of_compose(draft)
-                },
+                fields: crate::drafts::text_fields_of_compose(draft),
                 not_before,
                 scheduled: false,
             },

@@ -10,8 +10,27 @@ use serde_json::{json, Value};
 
 use crate::compose::ComposeDraft;
 
-/// The stored fields of `draft`.
-pub fn fields_of_compose(draft: &ComposeDraft) -> DraftFields {
+/// The stored fields of `draft`, every one.
+pub fn fields_of_compose(draft: ComposeDraft) -> DraftFields {
+    let attachments = draft
+        .attachments
+        .iter()
+        .map(|a| DraftAttachment {
+            filename: a.filename.clone(),
+            mime_type: a.mime_type.clone(),
+            bytes: a.bytes.clone(),
+        })
+        .collect();
+    DraftFields {
+        attachments,
+        forward_of: draft.forward_attachments_of,
+        ..text_fields_of_compose(&draft)
+    }
+}
+
+/// The stored fields of `draft` but its files and a forward's original (no copies of the
+/// bytes): for the outbox, whose built message holds them (#989 review).
+pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
     DraftFields {
         to: draft.to.clone(),
         cc: draft.cc.clone(),
@@ -22,16 +41,8 @@ pub fn fields_of_compose(draft: &ComposeDraft) -> DraftFields {
         references: draft.references.clone(),
         priority: crate::convert_priority(draft.priority),
         rich_json: draft.rich.as_ref().map(rich_to_json),
-        forward_of: draft.forward_attachments_of,
-        attachments: draft
-            .attachments
-            .iter()
-            .map(|a| DraftAttachment {
-                filename: a.filename.clone(),
-                mime_type: a.mime_type.clone(),
-                bytes: a.bytes.clone(),
-            })
-            .collect(),
+        forward_of: None,
+        attachments: Vec::new(),
     }
 }
 
