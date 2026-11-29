@@ -230,6 +230,9 @@ class MessageViewModel
          * already covers; each later one reads the message again, as on a first open.
          */
         fun onShown() {
+            // Shown (again): the view model is kept per message, so a message left and come back to, after an
+            // Undo, can be archived or deleted again (#1040 review).
+            leaving = false
             if (!shown) {
                 shown = true
                 return
@@ -385,11 +388,11 @@ class MessageViewModel
             val id = messageId
             viewModelScope.launch {
                 try {
-                    val folder = (_state.value as? MessageState.Ready)?.message?.folderId
+                    // Asked of the core every time: it reads each message's own folder, so this doesn't need the
+                    // screen's state (#1040 review).
+                    val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
                     val forGood =
-                        action == MessageAction.Delete &&
-                            folder != null &&
-                            core.countDeletedForGood(oneMessage(id, folder)) > 0
+                        action == MessageAction.Delete && core.countDeletedForGood(oneMessage(id, folder)) > 0
                     val offeredAt = clock.now()
                     if (forGood) {
                         core.applyAction(id, action)
@@ -582,6 +585,10 @@ class MessageViewModel
             close: MessageEffect?,
             onRefused: () -> Unit = {},
         ) {
+            // Nothing else that closes the message while an Archive, Delete or Move is on its way: the list's
+            // Undo takes back the newest action, which would then be the wrong one (#1040 review).
+            if (close != null && leaving) return
+            if (close == MessageEffect.Left) leaving = true
             viewModelScope.launch {
                 try {
                     if (action is MessageAction.ColourFlag) {
@@ -591,6 +598,7 @@ class MessageViewModel
                     }
                     if (close != null) _effects.send(close)
                 } catch (e: ActionFailure) {
+                    if (close == MessageEffect.Left) leaving = false
                     onRefused()
                     refused(e)
                 }

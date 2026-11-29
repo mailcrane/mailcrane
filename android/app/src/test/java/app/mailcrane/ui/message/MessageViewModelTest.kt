@@ -768,6 +768,36 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun aMessageShownAgainAfterLeavingCanBeArchivedAgain() =
+        runTest {
+            // #1040 review: the view model is kept per message; after Archive, Undo and opening it again, Archive
+            // works again.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.onShown()
+            vm.archive(ACCOUNT)
+            assertEquals(MessageEffect.Left, vm.effects.first())
+            vm.onShown()
+            vm.archive(ACCOUNT)
+            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(listOf(MessageAction.Archive to true, MessageAction.Archive to true), core.swiped)
+        }
+
+    @Test
+    fun aMoveOrMarkUnreadWhileADeleteIsOnItsWayIsIgnored() =
+        runTest {
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            vm.moveTo(9)
+            vm.markUnread()
+            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+            val other = core.actions.filter { it is MessageAction.Move || it == MessageAction.MarkUnread }
+            assertTrue("no move or mark unread: $other", other.isEmpty())
+        }
+
+    @Test
     fun anUndoWindowAlreadySpentIsNotHandedOver() =
         runTest {
             // The clock moves past the window while the core works: nothing to undo by then.
