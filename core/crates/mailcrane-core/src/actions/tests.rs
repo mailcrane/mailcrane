@@ -1545,3 +1545,119 @@ async fn a_colour_flag_can_be_undone_before_it_is_sent() {
     assert_eq!(colour_flags(&header.details.keywords_json), []);
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
+
+/// #262 part A2: a server that can't store new keywords (no `\*`, and it
+/// drops them) keeps the colour on this device only; the notice is pending
+/// until the app shows it; clearing hides it at once and still sends
+/// `-FLAGS`; and a kept colour survives an archive, by its Message-ID.
+#[tokio::test]
+async fn a_colour_flag_the_server_cant_store_is_kept_here_and_follows_the_message() {
+    use crate::flags::{header_has, ColourLabel};
+    let with_id = |n: usize| {
+        format!(
+            "From: bob@example.org\r\nMessage-ID: <m{n}@example.org>\r\nSubject: Message {n}\r\n\r\nBody {n}\r\n"
+        )
+        .into_bytes()
+    };
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![with_id(1), with_id(2)])
+        .folder("Archive", vec![])
+        .special_use("Archive", "\\Archive")
+        .quirk(Quirk::NoCustomKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let set = |label, on| Action::ColourFlag { label, on };
+    let header = |folder: FolderId, uid: u32| {
+        s.store
+            .list_messages(folder, 100, 0)
+            .expect("list")
+            .into_iter()
+            .find(|m| m.details.uid == uid)
+            .expect("message")
+    };
+    let notices = || {
+        events
+            .all()
+            .iter()
+            .filter(|e| matches!(e, CoreEvent::ColourFlagsLocalOnly { .. }))
+            .count()
+    };
+
+    act(&s, 1, set(ColourLabel::Work, true), &events);
+    act(&s, 2, set(ColourLabel::Personal, true), &events);
+    assert_eq!(replay_now(&imap, &s, &events, NOW + 3600).await.done, 2);
+    assert!(!server_flags(&imap, "INBOX", 1)
+        .await
+        .iter()
+        .any(|f| f == "$label2"));
+    assert_eq!(notices(), 1, "announced once per account");
+    assert_eq!(
+        s.store.pending_colour_notices().expect("pending"),
+        [s.account]
+    );
+    s.store.colour_notice_shown(s.account).expect("shown");
+    assert!(s
+        .store
+        .pending_colour_notices()
+        .expect("pending")
+        .is_empty());
+
+    // A sync rewrites the server's keywords; the kept colours stay.
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        header_has(&header(s.inbox, 1), ColourLabel::Work),
+        "kept after a sync"
+    );
+
+    // Cleared: gone here at once, before any replay; -FLAGS is still sent.
+    act(&s, 2, set(ColourLabel::Personal, false), &events);
+    assert!(
+        !header_has(&header(s.inbox, 2), ColourLabel::Personal),
+        "hidden at once"
+    );
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    assert!(!header_has(&header(s.inbox, 2), ColourLabel::Personal));
+    assert!(imap
+        .received_commands()
+        .await
+        .iter()
+        .any(|c| c == "UID STORE"));
+
+    // Archived: the destination's row, which comes from sync, gets the colour back.
+    act(&s, 1, Action::Archive, &events);
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let archive = s.folder("Archive");
+    sync_one(&imap, &s, &events, archive).await;
+    let moved = s
+        .store
+        .list_messages(archive, 10, 0)
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("archived");
+    assert!(
+        header_has(&moved, ColourLabel::Work),
+        "kept through the archive"
+    );
+    assert_eq!(notices(), 1, "still once");
+}
+
+/// Syncs `folder` from `imap` once, on a session of its own.
+async fn sync_one(imap: &FakeImap, s: &Setup, events: &Events, folder: FolderId) {
+    let mut session = connect(imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(folder).await.expect("sync");
+    }
+    session.logout().await;
+}

@@ -36,6 +36,8 @@ fn every_table_and_index_exists() -> R {
             // JMAP push subscriptions (M4-27).
             "jmap_push_subscriptions",
             "jmap_state",
+            "local_colour_notice",
+            "local_colours",
             "message_bodies",
             "messages",
             // FTS5 search (M4-03) and its shadow tables.
@@ -106,7 +108,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 31);
+    assert_eq!(store.schema_version()?, 32);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -117,7 +119,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 31);
+    assert_eq!(store.schema_version()?, 32);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

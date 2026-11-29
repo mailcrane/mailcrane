@@ -37,6 +37,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0029_sign_in_needed.sql"),
     include_str!("../migrations/0030_pgp_keys.sql"),
     include_str!("../migrations/0031_colour_flag_ops.sql"),
+    include_str!("../migrations/0032_local_colour_flags.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -360,7 +361,10 @@ mod tests {
     /// A table's CREATE statement without AUTOINCREMENT and the quotes a
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
-        let mut out = sql.replace(" AUTOINCREMENT", "");
+        // Columns later migrations add on purpose: 0032's (#262 part A2).
+        let mut out = sql
+            .replace(" AUTOINCREMENT", "")
+            .replace(", local_keywords_json TEXT NOT NULL DEFAULT '[]'", "");
         for name in [
             "messages",
             "folders",

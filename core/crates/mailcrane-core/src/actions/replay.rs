@@ -40,6 +40,9 @@ enum Outcome {
     /// The server renumbered the folder (RFC 9051 §2.3.1.1): nothing was
     /// applied, and the folder must be reset with these values.
     Renumbered { uidvalidity: u32, uidnext: u32 },
+    /// A colour flag the folder can't store: kept on this device only
+    /// (#262 part A2), and said once per account.
+    KeptLocal,
 }
 
 /// Replays the account's queued actions on `session`, oldest first, until
@@ -81,6 +84,15 @@ pub async fn replay(
             Ok(Outcome::Done { expunged }) => {
                 store.complete_op(op.id, expunged)?;
                 report.done = report.done.saturating_add(1);
+            }
+            Ok(Outcome::KeptLocal) => {
+                store.complete_op(op.id, false)?;
+                report.done = report.done.saturating_add(1);
+                if store.note_local_colour(account)? {
+                    listener.on_event(CoreEvent::ColourFlagsLocalOnly {
+                        account_id: account,
+                    });
+                }
             }
             Ok(Outcome::Renumbered {
                 uidvalidity,
@@ -412,20 +424,70 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
         OpKind::Expunge => delete_for_good(store, session, op, &uids).await,
         // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262; RFC 9051 §6.4.6 STORE,
         // §2.3.2 keywords): only the five fixed atoms, so no keyword text from
-        // outside reaches the command.
-        OpKind::AddKeyword(label) => {
+        // outside reaches the command. A
+        // folder that can't store new keywords (no `\*`, RFC 9051 §7.1) gets
+        // nothing sent: the colour stays on this device only (part A2).
+        OpKind::AddKeyword(label) | OpKind::RemoveKeyword(label) => {
+            if let OpKind::RemoveKeyword(_) = op.kind {
+                // Removing an existing keyword works without `\*` too (RFC
+                // 9051 §7.1), so it is always sent (#913 review). The copy
+                // kept here goes first: a local error then can't look like
+                // a refusal of a change the server already made.
+                local_colour(store, op, label, false)?;
+                session
+                    .uid_store_keyword(&uids, label.keyword(), false)
+                    .await?;
+                return Ok(Outcome::Done { expunged: false });
+            }
             session
                 .uid_store_keyword(&uids, label.keyword(), true)
                 .await?;
-            Ok(Outcome::Done { expunged: false })
-        }
-        OpKind::RemoveKeyword(label) => {
-            session
-                .uid_store_keyword(&uids, label.keyword(), false)
-                .await?;
-            Ok(Outcome::Done { expunged: false })
+            if info.custom_keywords {
+                return Ok(Outcome::Done { expunged: false });
+            }
+            // Without `\*` only a keyword PERMANENTFLAGS lists sticks (the
+            // usual case when a server is at its keyword limit). Read the
+            // flags back: where it didn't stick, the colour is kept on this
+            // device only (part A2).
+            let mut stuck = std::collections::HashSet::new();
+            for (low, high) in crate::sync::uid_runs(&uids) {
+                let read = session.uid_fetch_flags(low, high, None).await?;
+                for update in read.updates {
+                    if update
+                        .flags
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(label.keyword()))
+                    {
+                        stuck.insert(update.uid);
+                    }
+                }
+            }
+            let kept: Vec<_> = op
+                .messages
+                .iter()
+                .filter(|m| !stuck.contains(&m.uid))
+                .copied()
+                .collect();
+            if kept.is_empty() {
+                return Ok(Outcome::Done { expunged: false });
+            }
+            store
+                .set_local_colour(op.folder_id, &kept, label, true)
+                .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
+            Ok(Outcome::KeptLocal)
         }
     }
+}
+
+fn local_colour(
+    store: &Store,
+    op: &PendingOp,
+    label: crate::flags::ColourLabel,
+    on: bool,
+) -> Result<(), ChangeError> {
+    store
+        .set_local_colour(op.folder_id, &op.messages, label, on)
+        .map_err(|e| ChangeError::Imap(ImapError::Store(e)))
 }
 
 /// `STORE +FLAGS (\Deleted)`, then `UID EXPUNGE` of just these UIDs when the

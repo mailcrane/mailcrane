@@ -8,7 +8,8 @@ use rusqlite::{params, OptionalExtension, Row};
 pub(super) const COLS: &str =
     "id, folder_id, uid, message_id_header, in_reply_to, references_json, \
     thread_id, subject, from_name, from_addr, to_json, cc_json, date, internal_date, size, \
-    seen, flagged, answered, draft, deleted, keywords_json, has_attachments, snippet, body_state";
+    seen, flagged, answered, draft, deleted, keywords_json, has_attachments, snippet, body_state, \
+    local_keywords_json";
 
 /// `COLS` with an `m.` prefix, for queries that join `folders f`.
 pub(super) fn prefixed_cols() -> String {
@@ -87,6 +88,7 @@ pub(super) fn from_row(r: &Row<'_>) -> Result<MessageHeader, StoreError> {
             snippet: r.get(22)?,
         },
         body_state,
+        local_keywords_json: r.get(24)?,
     })
 }
 
@@ -309,7 +311,8 @@ impl Store {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let header = from_row(r)?;
-            out.push((header, crate::AccountId(r.get(24)?)));
+            // The column after COLS, counted so a new header column can't shift it.
+            out.push((header, crate::AccountId(r.get(COLS.split(',').count())?)));
         }
         Ok(out)
     }

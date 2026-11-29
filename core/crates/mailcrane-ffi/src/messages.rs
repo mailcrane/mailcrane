@@ -122,9 +122,10 @@ impl From<MessageHeader> for MessageSummary {
             account_id: 0,
             account_color: 0,
             folder_id: d.folder_id.0,
-            colour_flags: crate::actions::ColourFlag::union_of(std::slice::from_ref(
-                &d.keywords_json,
-            )),
+            colour_flags: crate::actions::ColourFlag::union_of(&[
+                d.keywords_json.clone(),
+                m.local_keywords_json.clone(),
+            ]),
         }
     }
 }

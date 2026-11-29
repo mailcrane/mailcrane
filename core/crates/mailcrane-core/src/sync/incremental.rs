@@ -544,7 +544,7 @@ pub(super) fn unix_now() -> i64 {
 }
 
 /// `uids` as runs of consecutive UIDs, `(low, high)`, sorted.
-fn uid_runs(uids: &[u32]) -> Vec<(u32, u32)> {
+pub(crate) fn uid_runs(uids: &[u32]) -> Vec<(u32, u32)> {
     let mut sorted = uids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();

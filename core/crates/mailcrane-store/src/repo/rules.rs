@@ -377,7 +377,7 @@ impl Store {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let header = from_row(r)?;
-            let list_id: Option<String> = r.get(24)?;
+            let list_id: Option<String> = r.get(list_id_at())?;
             out.push((header, list_id));
         }
         Ok(out)
@@ -439,11 +439,17 @@ impl Store {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let header = from_row(r)?;
-            let list_id: Option<String> = r.get(24)?;
+            let list_id: Option<String> = r.get(list_id_at())?;
             out.push((header, list_id));
         }
         Ok(out)
     }
+}
+
+/// The column after `COLS` in these queries (`m.list_id`): counted, not
+/// written down, so a new header column can't shift it (#262 part A2).
+fn list_id_at() -> usize {
+    COLS.split(',').count()
 }
 
 fn prefixed_cols() -> String {

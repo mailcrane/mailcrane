@@ -152,6 +152,7 @@ mod tests {
                 snippet: String::new(),
             },
             body_state: BodyState::None,
+            local_keywords_json: "[]".into(),
         }
     }
 

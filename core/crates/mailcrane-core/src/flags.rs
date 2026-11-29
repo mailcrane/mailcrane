@@ -113,6 +113,13 @@ fn skip_value(bytes: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
+/// Whether the message has `label`: on the server, or kept on this device
+/// only where the server couldn't store it (#262 part A2).
+pub fn header_has(header: &mailcrane_store::MessageHeader, label: ColourLabel) -> bool {
+    has_colour_flag(&header.details.keywords_json, label)
+        || has_colour_flag(&header.local_keywords_json, label)
+}
+
 /// Whether `keywords_json` holds `label`'s keyword.
 pub fn has_colour_flag(keywords_json: &str, label: ColourLabel) -> bool {
     colour_flags(keywords_json).contains(&label)
