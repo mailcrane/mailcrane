@@ -83,6 +83,7 @@ async fn setup(imap: &FakeImap, store: &Store) -> AccountId {
 
 fn fields(body: &str) -> DraftFields {
     DraftFields {
+        priority: Default::default(),
         to: vec!["Bob <bob@example.net>".into(), "half-typ".into()],
         cc: vec![],
         bcc: vec!["carol@example.com".into()],
@@ -361,4 +362,15 @@ async fn bad_requests_change_nothing() {
         Err(DraftError::NotFound)
     ));
     assert!(store.list_drafts(account).expect("list").is_empty());
+}
+
+#[test]
+fn a_draft_opened_from_the_server_keeps_its_priority() {
+    // #949: the draft's own headers say its priority, and it's built back with them.
+    let raw = b"From: ann@example.org\r\nTo: bob@example.net\r\nSubject: Urgent\r\n\
+        X-Priority: 1 (Highest)\r\nImportance: high\r\n\r\nNow.\r\n";
+    let f = fields_of(raw);
+    assert_eq!(f.priority, mailcrane_store::Priority::High);
+    let plain = fields_of(b"From: ann@example.org\r\nSubject: Later\r\n\r\nLater.\r\n");
+    assert_eq!(plain.priority, mailcrane_store::Priority::Normal);
 }

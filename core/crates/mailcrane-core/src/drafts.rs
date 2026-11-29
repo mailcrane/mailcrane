@@ -88,6 +88,7 @@ pub fn save_draft(
 fn fields_of(raw: &[u8]) -> DraftFields {
     let parsed = parse_message(raw).unwrap_or_default();
     DraftFields {
+        priority: crate::convert_priority(parsed.priority),
         to: parsed.to.iter().map(format_entry).collect(),
         cc: parsed.cc.iter().map(format_entry).collect(),
         bcc: parsed.bcc.iter().map(format_entry).collect(),
@@ -195,7 +196,7 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         .details;
     let f = &draft.fields;
     build_message(&OutgoingMessage {
-        priority: Default::default(),
+        priority: crate::mime_priority(f.priority),
         from: Address {
             name: Some(account.display_name.trim().to_owned()).filter(|n| !n.is_empty()),
             email: account.email,
