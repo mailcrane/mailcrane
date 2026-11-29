@@ -28,27 +28,25 @@ Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-i
 
 ## The project board
 
-The [Mailcrane project](https://github.com/orgs/mailcrane/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538). It lives in the `mailcrane` organisation since the repository moved there (#624). The old board under the maintainer's account (`users/level-98/projects/1`) is retired, and the maintainer may delete it.
+Two org projects mirror GitHub and the Synapse board; they're never the source of truth (#538). [`docs/board.md`](board.md) explains them for the maintainer, with the click-by-click steps for their views:
+- **[Mailcrane](https://github.com/orgs/mailcrane/projects/1)**, the app board: the app, user docs and the website.
+- **Mailcrane fleet**, the fleet board (#1015): CI and workflows, fleet scripts, the roles and this file.
+
+`scripts/fleet/board-route.ps1` decides which board an item belongs on:
+- `area:ci` always means the fleet board;
+- otherwise a PR goes by its changed files, and an issue by its labels.
+
+The fleet board is found by its title, never by number. `scripts/fleet/board-setup.ps1` created it with the app board's Status and Seat options, and it's safe to run again.
 
 | Field | Values |
 |---|---|
 | Status | Backlog → Ready (`agent-ready`) → In progress → In review → QA → Done |
 | Seat | dev1, dev2, dev3, review, qa, spec, docs, coach, lead, windows, human |
-| Group | text: the grouped dispatch, such as `G6` |
-| Phase | M3 … M8, post-1.0 (a select; the repository milestone shows in the built-in Milestone field) |
-| Priority | P1 … P4 |
+| Group | text: the grouped dispatch, such as `G6` (app board only) |
+| Phase | M3 … M8, post-1.0 (app board only) |
+| Priority | P1 … P4 (app board only) |
 
-Views: **Board** (columns by Status), **By seat** (a table grouped by Seat) and **Needs Alex** (open items labelled `needs-human` or `needs-decision`).
-
-The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. GitHub lets them be switched on only in the web UI, once, by the maintainer (an organisation owner):
-
-1. Open the [project](https://github.com/orgs/mailcrane/projects/1), then **⋯** (top right) → **Workflows**.
-2. **Auto-add to project:** choose the repository `mailcrane/mailcrane`, set the filter to `is:issue,pr is:open`, save, and switch it on.
-3. **Item closed:** set Status to **Done**, save, and switch it on.
-4. **Pull request merged:** set Status to **Done**, save, and switch it on.
-5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
-
-**Status and Seat are automatic** (#753): `.github/workflows/board-sync.yml` runs `scripts/fleet/board-sync.ps1` on PR and issue events and every 30 minutes. A fleet PR's Status follows its state (draft: In progress; ready: In review; `needs-qa` without a QA label: QA), and its Seat comes from the body's `Owner: mailbot.<seat>` line, which every fleet PR carries (the template has it) and which counts only on the fleet account's own PRs. An issue follows the open fleet PR that closes it; otherwise `agent-ready` makes it Ready. A Status set by hand on an issue is left alone. The workflow uses the roadmap app's token, which needs Projects (read and write) on the organisation.
+**Status, Seat, Done and the board are automatic** (#753, #1015): `.github/workflows/board-sync.yml` runs `scripts/fleet/board-sync.ps1` on PR and issue events and every 30 minutes. It reads both boards in full, puts each item on its board and removes it from the other, sets Done when an issue closes or a PR is merged or closed (no project workflow is relied on: 137 finished items had stayed in Ready or In review by 29 Nov), and moves an open item marked Done back to Ready or Backlog. A fleet PR's Status follows its state (draft: In progress; ready: In review; `needs-qa` without a QA label: QA), and its Seat comes from the body's `Owner: mailbot.<seat>` line, which every fleet PR carries (the template has it) and which counts only on the fleet account's own PRs. An issue follows the open fleet PR that closes it; otherwise `agent-ready` makes it Ready. A Status set by hand on an issue is left alone. The workflow uses the roadmap app's token, which needs Projects (read and write) on the organisation.
 
 The lead sets Group, Phase and Priority, and corrects anything by hand, with:
 
@@ -57,7 +55,7 @@ scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3
 scripts/fleet/project-sync.ps1 -Item 522 -Status QA -Group G6 -Phase M4
 ```
 
-It adds the issue or PR if it isn't there yet, sets only the fields given (`-Group -` clears the group), and uses the maintainer's `gh` sign-in, which needs the `project` scope. Seats don't edit the board by hand.
+It picks the item's board the same way board-sync does (`-Board app` or `-Board fleet` overrides). It adds the issue or PR if it isn't there yet and sets only the fields given (`-Group -` clears the group). On the fleet board it skips Group, Phase and Priority. It uses the maintainer's `gh` sign-in, which needs the `project` scope. Seats don't edit the boards by hand. pr-sweep reads both boards for its seat and board-gap rows.
 
 ## The flow
 

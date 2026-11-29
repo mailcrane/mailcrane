@@ -275,6 +275,23 @@ $repCode = $LASTEXITCODE
 Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
 Check ($repCode -eq 0 -and "$(@($repOut)[0])".StartsWith('**mailbot.lead: report') -and ($repOut -join "`n") -match 'Merged since 14:37 \(2\)') "pr-sweep.ps1 -Report runs whole from a fixture (exit $repCode, first line '$(@($repOut)[0])')"
 
+# #1015: the fleet board's items join the app board's, every page; no fleet board, nothing added.
+$twoBoards = @{ data = @{ organization = @{
+            fleetBoards = @{ nodes = @(@{ number = 1; title = 'Mailcrane'; closed = $false }, @{ number = 7; title = 'Mailcrane fleet'; closed = $false }) }
+            projectV2 = @{ items = @{ pageInfo = @{ hasNextPage = $false }; nodes = @((Board-Item 100 'dev1' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$fleetPages = @{
+    '' = (@{ pageInfo = @{ hasNextPage = $true; endCursor = 'f1' }; nodes = @((Board-Item 960 'docs' 'In review')) } | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+    'f1' = (@{ pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = @((Board-Item 961 'dev3' 'In progress')) } | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+}
+$fleetAsked = [System.Collections.Generic.List[string]]::new()
+Add-FleetBoardItems $twoBoards { param($Number, $After) $fleetAsked.Add("$Number/$After"); $fleetPages["$After"] }
+Check ((@($twoBoards.data.organization.projectV2.items.nodes) | ForEach-Object { $_.content.number }) -join ',' -eq '100,960,961') 'the fleet board''s items, every page, join the app board''s'
+Check (($fleetAsked -join ',') -eq '7/,7/f1') "the fleet board is found by title and paged by cursor (got '$($fleetAsked -join ',')')"
+$oneBoard = @{ data = @{ organization = @{ fleetBoards = @{ nodes = @(@{ number = 1; title = 'Mailcrane'; closed = $false }) }
+            projectV2 = @{ items = @{ nodes = @((Board-Item 100 'dev1' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+Add-FleetBoardItems $oneBoard { param($Number, $After) throw 'not called' }
+Check (@($oneBoard.data.organization.projectV2.items.nodes).Count -eq 1) 'no fleet board: nothing added'
+
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {
     $vals = @()
