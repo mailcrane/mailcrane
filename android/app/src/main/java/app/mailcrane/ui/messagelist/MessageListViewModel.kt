@@ -703,6 +703,15 @@ class MessageListViewModel
             _actionsUndone.update { it - notice }
         }
 
+        private val _colourNotice = MutableStateFlow(false)
+
+        /**
+         * Whether to say colours are kept on this phone (#262). Declared before `init`, which reads it at once with an immediate
+         * dispatcher. State, not a one-off notice: only the list on
+         * screen shows it, and it is marked shown ([colourNoticeShown]) once its snackbar has appeared.
+         */
+        val colourNotice: StateFlow<Boolean> = _colourNotice.asStateFlow()
+
         /** How many of the newest messages the list holds; grows as you scroll. */
         private var window = PAGE_SIZE
         private val reading = Mutex()
@@ -732,14 +741,6 @@ class MessageListViewModel
             }
             viewModelScope.launch { checkColourNotices() }
         }
-
-        private val _colourNotice = MutableStateFlow(false)
-
-        /**
-         * Whether to say colours are kept on this phone (#262). State, not a one-off notice: only the list on
-         * screen shows it, and it is marked shown ([colourNoticeShown]) once its snackbar has appeared.
-         */
-        val colourNotice: StateFlow<Boolean> = _colourNotice.asStateFlow()
 
         private suspend fun checkColourNotices() {
             val pending =
