@@ -157,6 +157,12 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $out = & $hostExe @mergeArgs
     $code = $LASTEXITCODE
     $out | ForEach-Object { Write-Output "auto-queue: #$n | $_" }
+    if ($code -eq $GhRateLimitedExit) {
+        # GitHub's rate limit stopped merge.ps1 (#1019, rule 128): no more calls this run, so the limit can
+        # clear; the next run picks up where this one stopped.
+        Write-Output "::warning title=auto-queue: rate-limited::GitHub's rate limit stopped merge.ps1 on #${n}: no more PRs this run (rule 128)."
+        break
+    }
     if ($code -eq 1 -or $code -eq 2) {
         # merge.ps1's own reason line: "merge: #<n> refused: ..." or "merge: error: ...".
         $reason = @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^merge: (#\d+ refused|error): ' }) | Select-Object -Last 1
