@@ -141,19 +141,6 @@ class SearchViewModel
         private val _state = MutableStateFlow(SearchState())
         val state: StateFlow<SearchState> = _state.asStateFlow()
 
-        init {
-            // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
-            // "moved or deleted") leaves them within moments, without searching again. A sync's burst of events
-            // gives one search, half a second after the last.
-            viewModelScope.launch {
-                core.events.filter { it is CoreEvent.MessagesChanged }.collectLatest {
-                    delay(RESULTS_REFRESH_MS)
-                    val query = _state.value.query.trim()
-                    if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
-                }
-            }
-        }
-
         /** The last search opening seen ([claimOpening]); the view model outlives the screen. */
         private var seenOpening = -1
 
@@ -174,6 +161,19 @@ class SearchViewModel
 
         /** Searching from the Unified Inbox searches every account (M4-21). */
         private val everyAccount = folderId == UNIFIED_FOLDER_ID
+
+        init {
+            // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
+            // "moved or deleted") leaves them within moments, without searching again. A sync's burst of events
+            // gives one search, half a second after the last.
+            viewModelScope.launch {
+                core.events.filter { it is CoreEvent.MessagesChanged }.collectLatest {
+                    delay(RESULTS_REFRESH_MS)
+                    val query = _state.value.query.trim()
+                    if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
+                }
+            }
+        }
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
