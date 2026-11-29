@@ -856,8 +856,12 @@ async fn a_held_back_flag_change_is_applied_once_the_queued_action_is_gone() {
                     .highest_modseq(INBOX)
                     .await
                     .and_then(|m| i64::try_from(m).ok());
+                // None only from a compare (NOMODSEQ, or a server without CONDSTORE, which
+                // reports no HIGHESTMODSEQ; #1052 review): a cursor dropped to NULL otherwise
+                // would force a full compare on every sync.
                 assert!(
-                    saved == server || saved.is_none(),
+                    saved == server
+                        || ((nomodseq || quirk == Some(Quirk::NoCondstore)) && saved.is_none()),
                     "the modseq follows the server, {quirk:?} {nomodseq} round {round}: {saved:?} vs {server:?}"
                 );
                 assert!(
@@ -1244,10 +1248,10 @@ async fn a_skipped_message_expunged_before_its_debt_is_paid_leaves_no_debt() {
     }
 }
 
-/// #971: a response without a UID could be any message, so nothing can be owed: no modseq is
-/// stored, and the next sync compares everything.
+/// #971: a response without a UID could be any message, so nothing can be owed: QRESYNC and
+/// CONDSTORE keep the old modseq and ask for the same changes again (#1052 review).
 #[tokio::test]
-async fn a_skip_without_a_uid_stores_no_modseq_and_the_next_sync_compares() {
+async fn a_skip_without_a_uid_keeps_the_old_modseq_and_asks_again() {
     for (quirk, strategy) in &STRATEGIES[..2] {
         let imap = fake(5, *quirk, &[]).await;
         let mailbox = imap.mailbox();
@@ -1257,11 +1261,17 @@ async fn a_skip_without_a_uid_stores_no_modseq_and_the_next_sync_compares() {
         synced(&store, &mut session, &events, account, folder).await;
         mailbox.add_flag(INBOX, 2, "\\Flagged").await;
         mailbox.unreadable_flags_once(2, false).await;
+        let before = stored_modseq(&store, folder);
         let report = sync_changes(&store, &mut session, &events, account, folder).await;
         assert_eq!(report.strategy, *strategy);
-        assert_eq!(stored_modseq(&store, folder), None, "{strategy:?}");
+        // #1052 review: the old modseq is kept, not dropped to none: dropping it could leave the
+        // folder comparing forever (never applying VANISHED) if the response stays unreadable.
+        assert_eq!(stored_modseq(&store, folder), before, "{strategy:?}");
         let report = sync_changes(&store, &mut session, &events, account, folder).await;
-        assert_eq!(report.strategy, Strategy::Compare, "{strategy:?}");
+        assert_eq!(
+            report.strategy, *strategy,
+            "{strategy:?}: asked for again, no compare"
+        );
         assert_eq!(
             store_state(&store, folder),
             server_state(&imap).await,
@@ -1293,10 +1303,11 @@ proptest! {
     }
 }
 
-/// #708: a change held back for longer than the limit stops holding the
-/// cursor (CONDSTORE and QRESYNC move their modseq on), and once the action
-/// is gone the owed re-read brings the server's flags, with no further
-/// change on the server to report it.
+/// #708, #971: a change held back for a queued action is owed at once and the
+/// cursor moves on (IMAP no longer waits; the loop of [`super::HOLD_SYNCS`]
+/// syncs is kept to show many syncs change nothing), and once the action is
+/// gone the owed re-read brings the server's flags, with no further change on
+/// the server to report it.
 #[tokio::test]
 async fn a_change_held_past_the_limit_is_owed_and_paid_once_the_action_is_gone() {
     for (quirk, strategy) in STRATEGIES {

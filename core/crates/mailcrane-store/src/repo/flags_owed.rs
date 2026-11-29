@@ -1,6 +1,7 @@
-//! Flag changes held back for a queued action, and the re-read they are owed
-//! (#708). IMAP owes it as soon as a change is held back (#961); JMAP once its
-//! state moves on. See `migrations/0028_flags_owed.sql`.
+//! Flag changes a sync couldn't take, and the re-read they are owed (#708): a
+//! change held back for a queued action, or (IMAP) a FETCH response that
+//! couldn't be read (#971). IMAP owes it at once (#961, #971); JMAP once its
+//! state moves on. `held_syncs` counts only JMAP's waiting now (`jmap:<id>`). See `migrations/0028_flags_owed.sql`.
 
 use super::{narrow, HAS_QUEUED_OP};
 use crate::{AccountId, FolderId, MessageId, Store, StoreError};
@@ -33,8 +34,9 @@ impl Store {
         Ok(())
     }
 
-    /// These messages had a change held back for a queued action: each is
-    /// owed a re-read of its flags once nothing is queued on it. Recorded as
+    /// These messages had a change a sync couldn't take (held back for a
+    /// queued action, or an unreadable response, #971): each is owed a
+    /// re-read of its flags once nothing is queued on it. Recorded as
     /// soon as a change is held back (#961), and again harmlessly while it is.
     pub fn owe_flags(&self, ids: &[MessageId]) -> Result<(), StoreError> {
         if ids.is_empty() {

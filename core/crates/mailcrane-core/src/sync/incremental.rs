@@ -14,8 +14,10 @@
 //!
 //! Each then fetches headers for UIDs above the highest stored one,
 //! oldest first, so a failure leaves no gap. `HIGHESTMODSEQ` is saved only
-//! after every change up to it is stored (RFC 7162 §3.1.2.1): a failure
-//! part way means the next sync asks for the same changes again. A
+//! after every change up to it is stored, or owed a re-read (`flags_owed`:
+//! a change held back for a queued action, or an unreadable response; #971),
+//! RFC 7162 §3.1.2.1: a failure part way means the next sync asks for the
+//! same changes again. A
 //! `NOMODSEQ` answer (§3.1.2.2) or a `HIGHESTMODSEQ` lower than the stored
 //! one (the server lost its mod-sequences) falls back to strategy 3 for
 //! that folder.
@@ -158,6 +160,18 @@ impl FolderSyncer<'_> {
             .map(|(id, _)| *id)
             .collect();
         self.store.flags_paid(&paid)?;
+        // A message whose response can never be read stays owed and is asked
+        // for again each sync (#1052 review): say so, by UID only (AGENTS.md §4.4).
+        for (_, uid) in ready
+            .iter()
+            .filter(|(id, uid)| !read.contains(uid) && !applied.held_ids.contains(id))
+        {
+            tracing::warn!(
+                folder = folder.0,
+                uid,
+                "owed flags still unreadable; asked for again next sync"
+            );
+        }
         Ok(applied.changed)
     }
 
@@ -176,9 +190,6 @@ impl FolderSyncer<'_> {
         skipped: &[Option<u32>],
         high: u32,
     ) -> Result<bool, SyncError> {
-        // IMAP no longer counts held syncs (#971); drop a row an older version left.
-        self.store
-            .clear_held_syncs(&format!("folder:{}", folder.0))?;
         let mut owed = applied.held_ids.clone();
         for uid in skipped.iter().flatten().filter(|uid| **uid <= high) {
             if let Some(id) = self.store.message_at(folder, *uid)? {
@@ -264,9 +275,6 @@ impl FolderSyncer<'_> {
         info: &SelectInfo,
     ) -> Result<SyncReport, SyncError> {
         let new = self.fill_newest(folder, info).await?;
-        // A folder filled again holds nothing back yet (#841 review).
-        self.store
-            .clear_held_syncs(&format!("folder:{}", folder.0))?;
         Ok(SyncReport {
             strategy: Strategy::Initial,
             new,
@@ -310,11 +318,17 @@ impl FolderSyncer<'_> {
         let rows = to_rows(&answer.changed, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
-        let new = self.fetch_new(folder, cached.high, &answer.info).await?;
-        // What this sync couldn't take is owed instead (#971), so the cursor
-        // moves on, unless a response without a UID leaves nothing to owe.
+        // What this sync couldn't take is owed at once (#971), before anything
+        // else can fail (#1052 review), so the cursor moves on. A response
+        // without a UID leaves nothing to owe: the old modseq is kept, so the
+        // same changes are asked for again, and VANISHED still applies.
         let unknown = self.owe_untaken(folder, &applied, &answer.changed.skipped, cached.high)?;
-        self.save_state(folder, &answer.info, (!unknown).then_some(highest))?;
+        let new = self.fetch_new(folder, cached.high, &answer.info).await?;
+        self.save_state(
+            folder,
+            &answer.info,
+            Some(if unknown { modseq } else { highest }),
+        )?;
         Ok(SyncReport {
             strategy: Strategy::Qresync,
             new,
@@ -355,10 +369,10 @@ impl FolderSyncer<'_> {
         let rows = to_rows(&fetched, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
-        let new = self.fetch_new(folder, cached.high, info).await?;
-        // As qresync: what couldn't be taken is owed, and the cursor moves on.
+        // As qresync: owed first, and the old modseq kept on a UID-less skip.
         let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
-        self.save_state(folder, info, (!unknown).then_some(highest))?;
+        let new = self.fetch_new(folder, cached.high, info).await?;
+        self.save_state(folder, info, Some(if unknown { modseq } else { highest }))?;
         Ok(SyncReport {
             strategy: Strategy::Condstore,
             new,
@@ -396,12 +410,13 @@ impl FolderSyncer<'_> {
         let rows = to_rows(&fetched, cached.high);
         let applied = self.apply(folder, &expunged, &rows)?;
         let changed = applied.changed;
-        let new = self.fetch_new(folder, cached.high, info).await?;
         // The flags were read after SELECT reported this HIGHESTMODSEQ, so
         // every change up to it is stored, or owed (#971): a held-back change
-        // or an unreadable response for a stored UID. A response without a
-        // UID leaves nothing to owe: store none, and compare again next time.
+        // or an unreadable response for a stored UID, owed before anything
+        // else can fail (#1052 review). A response without a UID leaves nothing
+        // to owe: store none, and compare again next time.
         let unknown = self.owe_untaken(folder, &applied, &fetched.skipped, cached.high)?;
+        let new = self.fetch_new(folder, cached.high, info).await?;
         let highest = if unknown { None } else { info.highestmodseq };
         self.save_state(folder, info, highest)?;
         Ok(SyncReport {

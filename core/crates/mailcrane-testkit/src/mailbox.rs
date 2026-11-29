@@ -277,7 +277,17 @@ impl Mailbox {
         let mut used = Vec::new();
         for (i, (uid, keep_uid)) in inner.unreadable.iter().enumerate() {
             let needle = format!("FETCH (UID {uid} FLAGS (");
-            if let Some(at) = text.find(&needle) {
+            // Only a flags reply (a flag fetch or a QRESYNC change), never one carrying
+            // headers or a body, and never a line already broken (#1052 review).
+            let found = text.match_indices(&needle).map(|(at, _)| at).find(|&at| {
+                let line_end = text[at..].find('\n').map_or(text.len(), |n| at + n);
+                let line = &text[at..line_end];
+                !line.contains("FLAGS ((")
+                    && !["BODY", "ENVELOPE", "RFC822", "INTERNALDATE"]
+                        .iter()
+                        .any(|item| line.contains(item))
+            });
+            if let Some(at) = found {
                 let broken = if *keep_uid {
                     format!("FETCH (UID {uid} FLAGS ((")
                 } else {
