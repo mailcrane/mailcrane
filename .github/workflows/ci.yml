@@ -590,7 +590,8 @@ jobs:
           persist-credentials: false
 
   # Fast fail (#842): once a build job has finished with a failure, cancel the
-  # rest of the run to save time. It runs beside the builds and cancels only
+  # rest of the run to save time (within about a minute: it polls once a
+  # minute). It runs beside the builds and cancels only
   # after the failed job completed, so that job shows "failure", not
   # "cancelled" (when it cancelled the run itself, the failed job read as
   # cancelled and a real failure looked like a concurrency cancel, #816). Only
@@ -625,7 +626,10 @@ jobs:
                 '[.[] | select(.name as $n | $b | index($n)) | select(.status != "completed")] | length' <<< "$jobs")"
               if [ "$left" = 0 ]; then echo "every build job finished; none failed"; exit 0; fi
             fi
-            sleep 15
+            # About one call a minute: GITHUB_TOKEN has 1,000 calls an hour per
+            # repository, shared with the labeller, qa-gate and board-sync (#850
+            # review). The jitter keeps concurrent runs from polling together.
+            sleep $((50 + RANDOM % 21))
           done
 
       - name: Fleet script tests
