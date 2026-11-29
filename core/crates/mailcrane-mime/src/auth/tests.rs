@@ -665,6 +665,12 @@ fn gmail_results_fails_closed() {
         "from a by mx.evil.example with ESMTP; Thu",
         "from a by google.com.evil.example with ESMTP; Thu",
         "from a by evilgoogle.com with ESMTP; Thu",
+        // #1086 review: Gmail writes no header for an API insert or the POP3 fetcher, and
+        // only mx.google.com itself is the SMTP receipt.
+        "from 123 named unknown by gmailapi.google.com with HTTPREST; Thu",
+        "from pop.example.org by mx.google.com with POP3 id 7; Thu",
+        "from a by smtp.google.com with ESMTPS; Thu",
+        "from a by mx.google.com; Thu",
     ] {
         let trace = [rcv(GMAIL_INTERNAL), rcv(by), ar(GMAIL_PASS)];
         assert_eq!(gmail_results(&trace), None, "{by}");
@@ -721,4 +727,43 @@ fn only_gmails_own_internal_hops_are_skipped() {
     // Gmail's own internal hop is still skipped.
     let real = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
     assert_eq!(gmail_results(&real), Some(GMAIL_PASS));
+}
+
+/// #1086 review (the same root cause in the setting's path): with the authserv-id setting
+/// `mx.google.com`, a copied-in message topped by another provider's literal hop (with a `from`
+/// clause) can't put a forged Gmail entry hop and header first.
+#[test]
+fn the_setting_path_skips_only_internal_hops_too() {
+    let trace = [
+        rcv("from relay.example.org by 192.0.2.5 with ESMTP id 9; Thu, 26 Nov 2026 14:31:00 -0800"),
+        rcv(GMAIL_ENTRY),
+        ar("mx.google.com; dkim=pass header.d=bank.example; dmarc=pass header.from=bank.example"),
+    ];
+    assert_eq!(trusted_results_with(&trace, Some("mx.google.com")), None);
+    let real = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
+    assert_eq!(
+        trusted_results_with(&real, Some("mx.google.com")),
+        Some(GMAIL_PASS)
+    );
+}
+
+#[test]
+fn smtp_family_protocols_are_recognised() {
+    for yes in [
+        "by a with ESMTPS id 1",
+        "by a with smtp;",
+        "by a (c) with ESMTPSA id 2",
+        "by a with LMTP",
+    ] {
+        assert!(received_over_smtp(yes), "{yes}");
+    }
+    for no in [
+        "by a with HTTPREST",
+        "by a with POP3",
+        "by a",
+        "by a with",
+        "by a (with ESMTP) id 1",
+    ] {
+        assert!(!received_over_smtp(no), "{no}");
+    }
 }

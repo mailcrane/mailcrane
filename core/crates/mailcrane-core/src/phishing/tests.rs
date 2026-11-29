@@ -369,3 +369,23 @@ fn a_google_account_gets_gmails_verdict_without_the_setting() {
         assert_eq!(check.verdict, None, "{name}");
     }
 }
+
+/// #1086 review: for a Gmail account, the default rule still applies when Gmail's own rule finds
+/// nothing, so a message it verified before keeps its chip.
+#[test]
+fn a_google_account_falls_back_to_the_default_rule() {
+    let raw = b"Authentication-Results: mx.google.com; dkim=pass header.d=example.net; dmarc=pass header.from=example.net\r\n\
+        Received: from mail.example.net (mail.example.net [192.0.2.10]) by mx.google.com with ESMTPS id 1; Thu, 26 Nov 2026 14:29:59 -0800\r\n\
+        From: Ana <ana@example.net>\r\nTo: bob@example.com\r\nSubject: Hi\r\n\r\nHello\r\n";
+    let parsed = parse_message(raw).expect("parses");
+    assert_eq!(
+        sender_check(&parsed, None).verdict,
+        Some(AuthVerdict::Verified),
+        "as before"
+    );
+    assert_eq!(
+        sender_check_for(&parsed, None, true).verdict,
+        Some(AuthVerdict::Verified),
+        "still, for a Google account"
+    );
+}

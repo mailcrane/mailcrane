@@ -459,7 +459,11 @@ pub fn trusted_results_with<'a>(
         TraceHeader::Received(r) => Some(r),
         TraceHeader::AuthenticationResults(_) => None,
     }) {
-        if leading_literal < MAX_LITERAL_HOPS && by_is_ip_literal(r) {
+        // Only an internal hop's shape (`by <literal>`, no `from` clause, as Gmail
+        // writes them) is skipped (#1086 review): another provider's literal hop
+        // (`from x by 192.0.2.5`) ends the walk, so a copied-in message can't put a
+        // forged entry hop and header first.
+        if leading_literal < MAX_LITERAL_HOPS && by_is_ip_literal(r) && !has_from(r) {
             leading_literal = leading_literal.saturating_add(1);
             continue;
         }
@@ -551,7 +555,11 @@ pub fn gmail_results(trace: &[TraceHeader]) -> Option<&str> {
     let (at, receipt) = hop?;
     let by = received_by(receipt)?;
     let by = by.trim_end_matches('.').to_ascii_lowercase();
-    if !by.ends_with(".google.com") {
+    // Exactly Gmail's SMTP receipt (#1086 review): Gmail writes its own
+    // Authentication-Results only there. An API insert (`by gmailapi.google.com
+    // with HTTPREST`) or the POP3 fetcher (`with POP3`) writes none, so the
+    // message's own first header would be taken for Gmail's.
+    if by != "mx.google.com" || !received_over_smtp(receipt) {
         return None;
     }
     let mut ours = trace
@@ -570,6 +578,36 @@ pub fn gmail_results(trace: &[TraceHeader]) -> Option<&str> {
         });
     let first = ours.next()?;
     ours.next().is_none().then_some(first)
+}
+
+/// Whether a Received header value's `with` protocol is SMTP's family
+/// (RFC 5321 §4.4, RFC 3848: `SMTP`, `ESMTP`, `ESMTPS`, `ESMTPA`, `ESMTPSA`,
+/// and `LMTP` with its suffixes).
+fn received_over_smtp(received: &str) -> bool {
+    let text = strip_comments(received);
+    let mut words = text.split_whitespace();
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("with") {
+            let proto = words
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(';')
+                .to_ascii_uppercase();
+            return matches!(
+                proto.as_str(),
+                "SMTP"
+                    | "ESMTP"
+                    | "ESMTPS"
+                    | "ESMTPA"
+                    | "ESMTPSA"
+                    | "LMTP"
+                    | "LMTPS"
+                    | "LMTPA"
+                    | "LMTPSA"
+            );
+        }
+    }
+    false
 }
 
 /// Whether a Received header value has a `from` clause (RFC 5321 §4.4).

@@ -48,8 +48,9 @@ pub struct SenderCheck {
 /// The provider's trusted Authentication-Results header among `trace`, if
 /// any. The account's authserv-id setting (M5-08) takes priority when set
 /// ([`trusted_results_with`]). Otherwise a Gmail account (`gmail`, #441)
-/// trusts only Gmail's own header by order ([`gmail_results`]: exactly one
-/// right below its receipt hop), and any other account gets the default rule.
+/// trusts Gmail's own header by order ([`gmail_results`]: exactly one right
+/// below its SMTP receipt hop), and falls back to the default rule; any
+/// other account gets the default rule.
 pub fn trusted_header<'a>(
     trace: &'a [TraceHeader],
     provider_authserv_id: Option<&str>,
@@ -57,7 +58,9 @@ pub fn trusted_header<'a>(
 ) -> Option<&'a str> {
     match provider_authserv_id {
         Some(id) => trusted_results_with(trace, Some(id)),
-        None if gmail => gmail_results(trace),
+        // The default rule still applies when Gmail's own rule finds nothing
+        // (#1086 review), so a message it verified before keeps its chip.
+        None if gmail => gmail_results(trace).or_else(|| trusted_results_with(trace, None)),
         None => trusted_results_with(trace, None),
     }
 }

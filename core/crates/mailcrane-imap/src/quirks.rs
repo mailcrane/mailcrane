@@ -16,14 +16,6 @@ pub enum ServerQuirk {
     /// LIST attributes, such as `\Important` for "[Gmail]/Important", mean
     /// what Gmail says they mean (#390).
     GmailLabels,
-    /// Gmail: its own `Authentication-Results: mx.google.com`, the one right
-    /// below its receipt hop, can be trusted without the authserv-id setting,
-    /// by header order (#441; `mailcrane_mime::auth::gmail_results`).
-    /// Informational: the sender check is gated by the stored account
-    /// (`Store::is_gmail_for_message`: signed in with Google, or on Gmail's
-    /// IMAP host), never by this quirk, since any server can advertise
-    /// `X-GM-EXT-1`.
-    GmailAuthResults,
 }
 
 /// Microsoft's IMAP hosts. Outlook.com and Microsoft 365 save messages sent
@@ -42,7 +34,6 @@ pub fn detect(capabilities: &[String], host: &str) -> Vec<ServerQuirk> {
     }
     if gmail {
         quirks.push(ServerQuirk::GmailLabels);
-        quirks.push(ServerQuirk::GmailAuthResults);
     }
     quirks
 }
@@ -151,11 +142,7 @@ mod tests {
     fn gmail_and_microsoft_save_sent_mail_themselves() {
         assert_eq!(
             detect(&caps(&["IMAP4rev1", "X-GM-EXT-1"]), "imap.example.org"),
-            [
-                ServerQuirk::AutoSavesSent,
-                ServerQuirk::GmailLabels,
-                ServerQuirk::GmailAuthResults
-            ]
+            [ServerQuirk::AutoSavesSent, ServerQuirk::GmailLabels]
         );
         for host in [
             "outlook.office365.com",
