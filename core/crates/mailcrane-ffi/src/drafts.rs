@@ -93,6 +93,7 @@ pub fn get_draft(db_path: String, draft_id: i64) -> Result<ComposeDraft, DraftFa
         .ok_or(DraftFailure::NotFound)?;
     let f = draft.fields;
     Ok(ComposeDraft {
+        priority: Default::default(),
         account_id: draft.account_id.0,
         to: f.to,
         cc: f.cc,
@@ -171,6 +172,7 @@ mod tests {
 
     fn compose(account_id: i64, body: &str) -> ComposeDraft {
         ComposeDraft {
+            priority: Default::default(),
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
             cc: vec![],

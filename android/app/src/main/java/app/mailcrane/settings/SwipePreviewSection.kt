@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.SwipeableRow
@@ -147,6 +148,7 @@ private fun sampleMessage(
     subject: String,
     now: ZonedDateTime,
 ) = MessageSummary(
+    priority = Priority.NORMAL,
     id = -1,
     fromName = sender,
     fromAddr = "sample@example.com",

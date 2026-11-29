@@ -699,8 +699,10 @@ impl<'a> JmapSyncer<'a> {
                 self.store.set_jmap_state(self.account, EMAIL, &state)?;
             }
             for e in &emails {
-                self.store
-                    .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
+                let id =
+                    self.store
+                        .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
+                self.set_priority(id, e)?;
                 stored = stored.saturating_add(1);
             }
             self.listener
@@ -814,6 +816,16 @@ impl<'a> JmapSyncer<'a> {
         format!("jmap:{}", self.account.0)
     }
 
+    /// Stores `e`'s priority (#264). A JMAP email never changes, and a new row
+    /// is Normal, so only High and Low need a write (#950 review).
+    fn set_priority(&self, id: MessageId, e: &JmapEmail) -> Result<(), SyncError> {
+        let priority = jmap_priority(e);
+        if priority != mailcrane_store::Priority::Normal {
+            self.store.set_priority(id, priority)?;
+        }
+        Ok(())
+    }
+
     /// Like IMAP's: after [`super::incremental::HOLD_SYNCS`] syncs holding
     /// something back, or a day, the Email state moves on and the held
     /// messages are owed a re-read (#708). Unlike IMAP's (#961), the debt
@@ -925,6 +937,7 @@ impl<'a> JmapSyncer<'a> {
                 &e.id,
                 &e.blob_id,
             )?;
+            self.set_priority(upserted.id, e)?;
             if upserted.held_back {
                 held.push(upserted.id);
             }
@@ -1001,6 +1014,16 @@ impl<'a> JmapSyncer<'a> {
         });
         Ok(())
     }
+}
+
+/// The sender's priority from a JMAP email's header values (#264).
+fn jmap_priority(e: &JmapEmail) -> mailcrane_store::Priority {
+    let [x, importance, priority] = &e.priority_headers;
+    crate::convert_priority(mailcrane_mime::priority_of(
+        x.as_deref(),
+        importance.as_deref(),
+        priority.as_deref(),
+    ))
 }
 
 /// Whether a failed call is worth trying again later.

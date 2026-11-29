@@ -32,7 +32,18 @@ pub use build::{
     OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::safe_filename;
-pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, UnsanitisedHtml};
+pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
+
+/// The priority given by `X-Priority`, `Importance` and `Priority` header
+/// values (#264): for clients that get the header values on their own, as
+/// JMAP's `header:…:asText` does.
+pub fn priority_of(
+    x_priority: Option<&str>,
+    importance: Option<&str>,
+    priority: Option<&str>,
+) -> Priority {
+    headers::priority(x_priority, importance, priority)
+}
 pub use sanitize::{
     sanitize_html, LinkText, SanitizeOptions, SanitizedHtml, MAX_LINKS, MAX_LINK_TEXT_CHARS,
 };
@@ -193,6 +204,11 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         list_unsubscribe: raw_header("List-Unsubscribe"),
         list_unsubscribe_post: raw_header("List-Unsubscribe-Post"),
         list_id: raw_header("List-Id").and_then(|v| list_id_of(&v)),
+        priority: headers::priority(
+            raw_header("X-Priority").as_deref(),
+            raw_header("Importance").as_deref(),
+            raw_header("Priority").as_deref(),
+        ),
         trace: hdrs
             .iter()
             .filter_map(|h| {

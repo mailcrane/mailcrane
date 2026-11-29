@@ -13,7 +13,10 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    the `dependencies` label (#609);
 2. review hasn't cleared the head: no `mailbot-review/cleared` commit
    status set to success on it by the fleet's account (#690); or a
-   "Depends on #N" in its body isn't merged or closed yet (#647);
+   "Depends on #N" in its body isn't merged or closed yet (#647); or its
+   body has no "Self-review: done (<n> findings, <m> fixed)" line (#981,
+   rule 117; docs-only PRs, every file under docs/, website/ or
+   .claude/agents/ or a top-level *.md, and Renovate's are exempt);
 3. it is a draft, its CI hasn't passed on its head (`ci-ok` into main,
    `build` into website), it has a merge conflict, or a review thread is
    unresolved;
@@ -134,6 +137,16 @@ if (-not $clearedAt) {
 # Every "Depends on #N" in the body is done (#647): merged PRs and closed issues.
 $deps = Get-OpenDependencies $Repo "$($info.body)"
 if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not merged or closed yet." }
+
+# The self-review is recorded (#981, rule 117): #962 was queued and merged while its self-review was still
+# running. Exempt: docs-only PRs (docs/, website/, .claude/agents/ and top-level *.md files) and
+# Renovate's. gh lists at most 100 files, so a list that long may be cut short and doesn't count as
+# docs-only. HTML comments in the body (the template's) are dropped before matching.
+$docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
+    @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
+if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch '(?m)^\s*Self-review:\s*done\s*\(\d+ findings?, \d+ fixed\)') {
+    Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line: run /code-review on the whole diff, push the fixes, then fill it in (#981)."
+}
 
 # 3. Ready, green, mergeable, every thread resolved.
 if ($info.isDraft) { Exit-Refused 'it is a draft.' }

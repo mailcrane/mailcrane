@@ -13,6 +13,7 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.ThreadSummary
@@ -60,6 +61,7 @@ private fun threadCounts(vm: MessageListViewModel): List<UInt> =
 
 private fun summary(id: Long) =
     MessageSummary(
+        priority = Priority.NORMAL,
         id = id,
         fromName = "Ana",
         fromAddr = "ana@example.org",

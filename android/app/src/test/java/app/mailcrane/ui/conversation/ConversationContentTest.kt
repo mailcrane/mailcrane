@@ -10,6 +10,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.messagelist.SwipeHandlers
@@ -36,7 +37,18 @@ class ConversationContentTest {
         id: Long,
         from: String,
         subject: String,
-    ) = MessageSummary(id, from, "$from@example.net".lowercase(), subject, "Text $id", 1_000 + id, true, false, false)
+    ) = MessageSummary(
+        id,
+        from,
+        "$from@example.net".lowercase(),
+        subject,
+        "Text $id",
+        1_000 + id,
+        true,
+        false,
+        false,
+        priority = Priority.NORMAL,
+    )
 
     @Test
     fun messagesShowInOrderAndOpen() {

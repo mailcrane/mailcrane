@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -46,6 +47,7 @@ class DensityUiTest {
         id: Long,
         accountId: Long = 0,
     ) = MessageSummary(
+        priority = Priority.NORMAL,
         id = id,
         fromName = "Ana López",
         fromAddr = "ana$id@example.org",

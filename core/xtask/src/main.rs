@@ -6,6 +6,7 @@
 
 mod apk;
 mod devmail;
+mod init_order;
 mod ispdb;
 mod licences;
 mod prepush;
@@ -421,6 +422,13 @@ fn lint(ctx: &Ctx) -> Result<Outcome, Error> {
             "strings: {n} translation(s) keep their placeholders"
         )),
         Err(problem) => return Ok(Outcome::Failed(format!("strings: {problem}"))),
+    }
+    // Kotlin properties are declared above `init` (rule 122, #970).
+    match init_order::check_dir(&ctx.root.join("android/app/src")) {
+        Ok(n) => say(format_args!(
+            "init order: {n} Kotlin file(s) checked, no property below an `init`"
+        )),
+        Err(problem) => return Ok(Outcome::Failed(format!("init order: {problem}"))),
     }
     let args = [
         "clippy",

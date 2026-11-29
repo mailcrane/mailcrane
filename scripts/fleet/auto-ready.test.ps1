@@ -1,0 +1,122 @@
+<#
+.SYNOPSIS
+Tests ci.yml's auto-ready step (#639, #981): it marks a green fleet draft ready only with the PR's
+self-review line, unless every file is docs, and never with wip.
+
+.DESCRIPTION
+Runs the step's own script, cut out of .github/workflows/ci.yml, under Git's bash (not WSL's, which can
+come first on PATH) with a fake gh: a bash function that answers each `gh pr view --json <field>` from
+the case's values and records `gh pr ready`. Nothing reaches GitHub.
+#>
+$ErrorActionPreference = 'Stop'
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if ($Ok) { return }
+    Write-Host "FAIL: $What" -ForegroundColor Red
+    $script:failed++
+}
+
+# Git's bash: up from git.exe (Git\cmd, Git\bin or Git\mingw64\bin) to the folder holding bin\bash.exe.
+$gitExe = (Get-Command git -ErrorAction Stop).Source
+$bash = $null
+$up = Split-Path $gitExe -Parent
+for ($i = 0; $i -lt 4 -and $up -and -not $bash; $i++) {
+    $bash = @((Join-Path $up 'bin\bash.exe'), (Join-Path $up 'usr\bin\bash.exe')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $up = Split-Path $up -Parent
+}
+if (-not $bash) { Write-Host "FAIL: no Git bash next to $gitExe" -ForegroundColor Red; exit 1 }
+
+# The step's script: the block under "Mark a green fleet draft ready"'s `run: |`, dedented.
+$yaml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\ci.yml')) -replace "`r", ''
+$lines = $yaml -split "`n"
+$start = [Array]::FindIndex($lines, [Predicate[string]] { param($l) $l -match '^\s+- name: Mark a green fleet draft ready\s*$' })
+Check ($start -ge 0) 'the auto-ready step is in ci.yml'
+$run = [Array]::FindIndex($lines, $start, [Predicate[string]] { param($l) $l -match '^\s+run: \|\s*$' })
+$indent = ($lines[$run + 1] -replace '^(\s*).*$', '$1').Length
+$body = foreach ($l in $lines[($run + 1)..($lines.Count - 1)]) {
+    if ($l.Trim() -and ($l -replace '^(\s*).*$', '$1').Length -lt $indent) { break }
+    if ($l.Length -ge $indent) { $l.Substring($indent) } else { '' }
+}
+$stepScript = $body -join "`n"
+Check ($stepScript -match 'gh pr ready') 'the step script was cut out whole'
+
+$dir = Join-Path ([IO.Path]::GetTempPath()) "auto-ready-test-$PID"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$unix = $dir -replace '\\', '/'
+# The fake gh: answers from files in the case's directory, records `pr ready`.
+$prelude = @'
+gh() {
+  if [ "$1 $2" = "pr ready" ]; then echo ready >> "$FAKE/calls"; return 0; fi
+  field=""; prev=""
+  for a in "$@"; do [ "$prev" = "--json" ] && field="$a"; prev="$a"; done
+  case "$field" in
+    isDraft) cat "$FAKE/draft" ;;
+    author) cat "$FAKE/author" ;;
+    headRefOid) cat "$FAKE/head" ;;
+    labels) cat "$FAKE/labels" ;;
+    files) cat "$FAKE/files" ;;
+    body) cat "$FAKE/body" ;;
+    *) echo "fake gh: unexpected $*" >&2; return 1 ;;
+  esac
+}
+'@
+[IO.File]::WriteAllText("$dir\step.sh", ($prelude + "`n" + $stepScript + "`n"))
+
+# One case: returns whether the step marked the PR ready, and its output.
+function Invoke-AutoReady([string] $Labels = 'fleet', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '',
+    [string] $Draft = 'true', [string] $Head = 'abc123', [string] $Author = 'fleet-account') {
+    Remove-Item -Force "$dir\calls" -ErrorAction SilentlyContinue
+    $utf8 = New-Object Text.UTF8Encoding $false
+    [IO.File]::WriteAllText("$dir\draft", "$Draft`n", $utf8)
+    [IO.File]::WriteAllText("$dir\author", "$Author`n", $utf8)
+    [IO.File]::WriteAllText("$dir\head", "$Head`n", $utf8)
+    [IO.File]::WriteAllText("$dir\labels", "$Labels`n", $utf8)
+    [IO.File]::WriteAllText("$dir\files", (($Files -join "`n") + "`n"), $utf8)
+    [IO.File]::WriteAllText("$dir\body", ($Body -replace "`r", ''), $utf8)
+    $env:FAKE = $unix; $env:PR = '7'; $env:TESTED = 'abc123'; $env:REPO = 'o/n'; $env:GH_TOKEN = 'unused'
+    # Continue: under Stop, Windows PowerShell turns the step's stderr into a terminating error, and the
+    # test would crash instead of reporting a FAIL.
+    $ErrorActionPreference = 'Continue'
+    $out = & $bash "$unix/step.sh" 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    [pscustomobject]@{ Ready = (Test-Path "$dir\calls"); Out = ($out -join "`n"); Code = $code }
+}
+
+$line = 'Self-review: done (3 findings, 3 fixed)'
+$r = Invoke-AutoReady -Body "Closes #1`nOwner: mailbot.dev1"
+Check (-not $r.Ready -and $r.Code -eq 0 -and $r.Out -match 'stays a draft \(#981\)') "no self-review line keeps it a draft (ready=$($r.Ready), exit $($r.Code): $($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`nOwner: mailbot.dev1`n$line"
+Check ($r.Ready -and $r.Code -eq 0) "with the self-review line it goes ready (ready=$($r.Ready), exit $($r.Code): $($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`r`n  Self-review: done (1 finding, 0 fixed)`r`n"
+Check ($r.Ready) "an indented line, one finding, CRLF body: ready ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Self-review: done (<n> findings, <m> fixed)'
+Check (-not $r.Ready) "the template's placeholder isn't a self-review ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'website/content/docs/faq.md', '.claude/agents/mailcrane-dev.md', 'docs/changelog.d/1.internal.md')
+Check ($r.Ready) "a docs-only PR goes ready without the line ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')
+Check (-not $r.Ready) "docs plus a script needs the line ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @(1..100 | ForEach-Object { "docs/p$_.md" })
+Check (-not $r.Ready) "100 files may be cut short: not counted as docs-only ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @('README.md', 'CONTRIBUTING.md', 'docs/changelog.d/1.internal.md')
+Check ($r.Ready) "top-level .md files count as docs ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Closes #1' -Files @('core/README.md', 'docs/a.md')
+Check (-not $r.Ready) "a .md file under core/ isn't top-level docs ($($r.Out))"
+$r = Invoke-AutoReady -Body 'Bump a dependency' -Author 'app/renovate'
+Check ($r.Ready) "Renovate's PRs are exempt, as in merge.ps1 ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`n<!-- for example`nSelf-review: done (4 findings, 4 fixed)`n-->"
+Check (-not $r.Ready) "a line inside an HTML comment doesn't count ($($r.Out))"
+$r = Invoke-AutoReady -Labels 'fleet wip' -Body $line
+Check (-not $r.Ready -and $r.Out -match 'Labelled wip') "wip keeps it a draft even with the line ($($r.Out))"
+$r = Invoke-AutoReady -Labels 'docs' -Body $line
+Check (-not $r.Ready) "no fleet label: left alone ($($r.Out))"
+$r = Invoke-AutoReady -Head 'def456' -Body $line
+Check (-not $r.Ready) "pushed to since the run: left to its own CI ($($r.Out))"
+$r = Invoke-AutoReady -Draft 'false' -Body $line
+Check (-not $r.Ready) "not a draft: nothing to do ($($r.Out))"
+
+Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+foreach ($v in 'FAKE', 'PR', 'TESTED', 'REPO', 'GH_TOKEN') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
+Write-Host 'all checks passed'
+exit 0

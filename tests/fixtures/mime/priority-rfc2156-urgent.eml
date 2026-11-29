@@ -1,0 +1,9 @@
+From: Ann Example <ann@example.org>
+To: Bob <bob@example.com>
+Subject: RFC 2156 urgent
+Date: Mon, 02 Mar 2026 10:00:00 +0000
+Message-ID: <prio-urgent@example.org>
+Priority: urgent
+Content-Type: text/plain; charset=utf-8
+
+Priority test.

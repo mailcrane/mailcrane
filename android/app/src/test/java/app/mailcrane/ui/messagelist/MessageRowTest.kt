@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -52,6 +53,7 @@ class MessageRowTest {
 
     private val lunch =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = 1,
             fromName = "Ana",
             fromAddr = "ana@example.org",

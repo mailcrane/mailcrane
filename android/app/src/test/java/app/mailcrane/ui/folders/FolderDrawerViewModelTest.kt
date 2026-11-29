@@ -5,6 +5,7 @@ import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
@@ -356,6 +357,7 @@ class FolderDrawerViewModelTest {
 
 private fun summaryOf(id: Long) =
     MessageSummary(
+        priority = Priority.NORMAL,
         id = id,
         fromName = "Ann",
         fromAddr = "ann@example.org",

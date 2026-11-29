@@ -67,7 +67,7 @@ const ID: &str = "<release@example.org>";
 const BOB: &str = "bob@example.org";
 
 #[test]
-fn a_moved_message_is_found_in_archive_and_trash_comes_last() -> R {
+fn a_moved_message_is_found_in_archive_and_never_in_trash() -> R {
     let store = Store::open_in_memory()?;
     let account = store.insert_account(&account("alice@example.org"))?;
     let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
@@ -77,8 +77,9 @@ fn a_moved_message_is_found_in_archive_and_trash_comes_last() -> R {
     // The row the search hit points at, now gone from the server's Inbox.
     let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
     let in_trash = store.upsert_message_header(&header(trash, 5, Some(ID), BOB, 100))?;
-    // Only in Trash: Trash is still better than nothing.
-    assert_eq!(store.moved_copy(gone)?, Some(in_trash));
+    // Only in Trash: not followed there (#962 self-review); it's shown as gone.
+    let _ = in_trash;
+    assert_eq!(store.moved_copy(gone)?, None);
     // In Work and Archive too (Gmail labels): Archive before another folder, deterministically.
     store.upsert_message_header(&header(work, 9, Some(ID), BOB, 100))?;
     let in_archive = store.upsert_message_header(&header(archive, 3, Some(ID), BOB, 100))?;
@@ -163,5 +164,36 @@ fn a_copy_deleted_here_or_another_in_the_same_folder_isnt_preferred() -> R {
         Some(in_archive),
         "elsewhere before the same folder"
     );
+    Ok(())
+}
+
+#[test]
+fn a_copy_of_another_size_isnt_followed() -> R {
+    // #962 self-review: Message-ID, From and Date can be copied by anyone who saw the message; the size is the
+    // server's.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
+    let mut spoof = header(archive, 2, Some(ID), BOB, 100);
+    spoof.size = 999;
+    store.upsert_message_header(&spoof)?;
+    assert_eq!(store.moved_copy(gone)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_row_with_no_size_still_follows() -> R {
+    // #980 self-review: a server that sent no RFC822.SIZE leaves 0, which isn't compared.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let mut original = header(inbox, 1, Some(ID), BOB, 100);
+    original.size = 0;
+    let gone = store.upsert_message_header(&original)?;
+    let copy = store.upsert_message_header(&header(archive, 2, Some(ID), BOB, 100))?;
+    assert_eq!(store.moved_copy(gone)?, Some(copy));
     Ok(())
 }

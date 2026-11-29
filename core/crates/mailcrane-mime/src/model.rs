@@ -67,6 +67,20 @@ pub struct AttachmentInfo {
     pub disposition: Disposition,
 }
 
+/// How urgent the sender marked a message (#264): `X-Priority` (1-2 high,
+/// 3 normal, 4-5 low; a de facto header), `Importance` and `Priority`
+/// (RFC 2156 §5.3: high/normal/low and urgent/normal/non-urgent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Urgent.
+    High,
+    /// No priority given, or normal.
+    #[default]
+    Normal,
+    /// Not urgent.
+    Low,
+}
+
 /// A message in the simple form the rest of the app uses.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedMessage {
@@ -99,6 +113,9 @@ pub struct ParsedMessage {
     /// The id part of List-Id (RFC 2919), lower-case: `list.example.org`
     /// from `Name <list.example.org>`.
     pub list_id: Option<String>,
+    /// The sender's priority, from `X-Priority`, `Importance` or `Priority`
+    /// (#264); [`Priority::Normal`] when none says otherwise.
+    pub priority: Priority,
     /// The Received and Authentication-Results headers, cleaned, in their
     /// original order, topmost first (at most [`crate::limits::MAX_TRACE_HEADERS`]).
     /// Their order decides which results can be trusted: see

@@ -16,6 +16,7 @@ import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageCore
 import app.mailcrane.core.MessageDetail
+import app.mailcrane.core.Priority
 import app.mailcrane.core.SenderCheck
 import app.mailcrane.core.SenderTrustChanges
 import app.mailcrane.core.SnoozeFailure
@@ -76,6 +77,7 @@ private fun detail(
     isSeen: Boolean = false,
     isFlagged: Boolean = false,
 ) = MessageDetail(
+    priority = Priority.NORMAL,
     id = ID,
     folderId = 7,
     from = MessageAddress("Ana", "ana@example.org"),
@@ -126,6 +128,7 @@ private class FakeMessageCore(
         allowRemote: Boolean,
     ): MessageDetail {
         assertTrue("$messageId", messageId == ID || messageId == movedTo)
+        gets += messageId
         calls += "get(remote=$allowRemote)"
         val body =
             when {
@@ -161,6 +164,9 @@ private class FakeMessageCore(
 
     /** How often the view model asked the core to fetch with a move followed. */
     var followed = 0
+
+    /** Every id [getMessage] was asked for. */
+    val gets = mutableListOf<Long>()
 
     override suspend fun fetchBodyFollowing(messageId: Long): Long {
         followed++
@@ -329,6 +335,8 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             assertTrue(vm.state.value is MessageState.Ready)
             assertEquals(1, core.followed)
+            // The copy is what's shown, not the gone original (#962 self-review).
+            assertEquals(8L, core.gets.last())
         }
 
     @Test

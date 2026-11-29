@@ -6,6 +6,7 @@ import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
+import app.mailcrane.core.Priority
 import app.mailcrane.core.SearchFilters
 import app.mailcrane.core.SearchFlag
 import app.mailcrane.core.SyncErrorKind
@@ -28,7 +29,18 @@ import org.junit.Before
 import org.junit.Test
 
 private fun summary(id: Long) =
-    MessageSummary(id, "Ana", "ana@example.org", "Subject $id", "", 1_000, false, false, false)
+    MessageSummary(
+        id,
+        "Ana",
+        "ana@example.org",
+        "Subject $id",
+        "",
+        1_000,
+        false,
+        false,
+        false,
+        priority = Priority.NORMAL,
+    )
 
 private class FakeSearch : MailboxCore {
     override val events = MutableSharedFlow<CoreEvent>()

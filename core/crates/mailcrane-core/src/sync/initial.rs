@@ -461,22 +461,32 @@ impl<'a> FolderSyncer<'a> {
                 continue;
             }
             self.store.upsert_message_headers(&rows)?;
-            // List-Id, for rules (M4-09).
-            let list_ids: Vec<(u32, Option<String>)> = fetched
-                .messages
-                .iter()
-                .filter_map(|d| {
-                    let uid = d.uid?;
-                    let list_id = d
-                        .header_fields
-                        .as_deref()
-                        .and_then(|h| mailcrane_mime::parse_message(h).ok())
-                        .and_then(|p| p.list_id);
-                    list_id.map(|l| (uid, Some(l)))
-                })
-                .collect();
+            // List-Id, for rules (M4-09), and the sender's priority (#264), from the header
+            // lines fetched with the list: each block parsed once.
+            let mut list_ids: Vec<(u32, Option<String>)> = Vec::new();
+            let mut priorities: Vec<(u32, mailcrane_store::Priority)> = Vec::new();
+            for d in &fetched.messages {
+                let Some(uid) = d.uid else { continue };
+                let Some(parsed) = d
+                    .header_fields
+                    .as_deref()
+                    .and_then(|h| mailcrane_mime::parse_message(h).ok())
+                else {
+                    continue;
+                };
+                if let Some(l) = parsed.list_id {
+                    list_ids.push((uid, Some(l)));
+                }
+                match crate::convert_priority(parsed.priority) {
+                    mailcrane_store::Priority::Normal => {}
+                    p => priorities.push((uid, p)),
+                }
+            }
             if !list_ids.is_empty() {
                 self.store.set_list_ids(folder, &list_ids)?;
+            }
+            if !priorities.is_empty() {
+                self.store.set_priorities(folder, &priorities)?;
             }
             total = total.saturating_add(rows.len());
             self.listener

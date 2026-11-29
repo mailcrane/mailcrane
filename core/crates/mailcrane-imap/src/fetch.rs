@@ -46,7 +46,8 @@ pub struct FetchedHeaders {
 
 /// The items fetched for each message in the message list.
 const HEADER_ITEMS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE \
-    BODY.PEEK[HEADER.FIELDS (REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)])";
+    BODY.PEEK[HEADER.FIELDS (REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID \
+    X-PRIORITY IMPORTANCE PRIORITY)])";
 
 fn code_number<T: std::str::FromStr>(done: &[Untagged], wanted: &str) -> Option<T> {
     done.iter().find_map(|u| match u {
@@ -661,6 +662,21 @@ mod tests {
     fn prefetch_items_ask_for_one_octet_over_the_limit() {
         let wanted = format!("BODY.PEEK[]<0.{}>", PREFETCH_MAX_OCTETS + 1);
         assert!(PREFETCH_ITEMS.contains(&wanted));
+    }
+
+    #[test]
+    fn the_list_fetch_items_are_separated_by_single_spaces() {
+        // RFC 9051 §9: list items are separated by one SP; a strict server
+        // answers BAD to anything else (#950 review).
+        assert_eq!(
+            HEADER_ITEMS,
+            concat!(
+                "(UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE ",
+                "BODY.PEEK[HEADER.FIELDS (REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE ",
+                "LIST-UNSUBSCRIBE-POST LIST-ID X-PRIORITY IMPORTANCE PRIORITY)])"
+            )
+        );
+        assert!(!HEADER_ITEMS.contains("  "), "{HEADER_ITEMS}");
     }
 
     #[test]
