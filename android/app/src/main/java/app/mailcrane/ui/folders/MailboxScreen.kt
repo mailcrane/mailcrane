@@ -309,6 +309,7 @@ fun MailboxScreen(
                         },
                         onShownMessages = { threadOrder = it },
                         onUndoHandOff = { handedUndo = it },
+                        closing = { openThread == null },
                     )
                     return
                 }
@@ -413,6 +414,7 @@ fun MailboxScreen(
                             },
                             onShownMessages = { threadOrder = it },
                             onUndoHandOff = { handedUndo = it },
+                            closing = { openThread == null },
                         )
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {

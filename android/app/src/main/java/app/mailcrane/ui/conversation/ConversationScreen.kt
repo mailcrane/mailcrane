@@ -268,6 +268,12 @@ fun ConversationScreen(
     onShownMessages: (List<Long>) -> Unit = {},
     /** Takes an Undo still on offer when the conversation closes, so the list shows it (#571). */
     onUndoHandOff: (UndoOffer) -> Unit = {},
+    /**
+     * Whether leaving now closes the conversation (Back, another folder or account), rather than a message
+     * opening over it in single pane (#800). Only a close hands the Undo to the list; under a message the offer
+     * stays here and shows again, for the time left, when the conversation comes back.
+     */
+    closing: () -> Boolean = { true },
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
             key = "thread-$threadId",
@@ -307,14 +313,18 @@ fun ConversationScreen(
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
-    // Leaving by Back or by opening a message: an Undo still on offer goes to the list (#572 review).
+    // Closing (Back, another folder): an Undo still on offer goes to the list (#572 review). A message opened
+    // over it keeps the offer here, shown again for the time left on return (#800).
     val handOff by rememberUpdatedState(onUndoHandOff)
+    val isClosing by rememberUpdatedState(closing)
     DisposableEffect(viewModel) {
         onDispose {
             val left = viewModel.undo.value
             left.offer?.let { offer ->
-                if (viewModel.undoTimeLeft(offer) > 0) handOff(offer)
-                viewModel.offerDone(offer)
+                if (isClosing()) {
+                    if (viewModel.undoTimeLeft(offer) > 0) handOff(offer)
+                    viewModel.offerDone(offer)
+                }
             }
         }
     }
