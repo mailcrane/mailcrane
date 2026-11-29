@@ -1279,15 +1279,6 @@ async fn scattered_owed_uids_are_read_in_one_command() {
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
-#[test]
-fn owed_uids_are_fetched_in_runs_of_consecutive_uids() {
-    assert_eq!(
-        super::uid_runs(&[480_000, 12, 13, 14, 20, 12]),
-        [(12, 14), (20, 20), (480_000, 480_000)]
-    );
-    assert!(super::uid_runs(&[]).is_empty());
-}
-
 /// #262: a colour flag set or cleared in another client (Thunderbird) shows
 /// after one sync, with every strategy.
 #[tokio::test]

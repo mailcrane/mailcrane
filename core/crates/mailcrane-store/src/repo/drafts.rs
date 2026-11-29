@@ -19,6 +19,8 @@ pub struct DraftFields {
     pub body: String,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    /// The priority chosen in compose (#949).
+    pub priority: crate::Priority,
 }
 
 /// A stored draft.
@@ -62,7 +64,7 @@ fn split_lines(text: &str) -> Vec<String> {
 
 const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, in_reply_to, \
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
-    next_attempt_at, version, updated_at, is_conflict";
+    next_attempt_at, version, updated_at, is_conflict, priority";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -79,6 +81,7 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             body: r.get(6)?,
             in_reply_to: r.get(7)?,
             references: references.split_whitespace().map(str::to_owned).collect(),
+            priority: crate::Priority::parse(&r.get::<_, String>(18)?),
         },
         message_id_header: r.get(9)?,
         server_folder_id: folder.map(FolderId),
@@ -128,8 +131,8 @@ impl Store {
     ) -> Result<DraftId, StoreError> {
         self.conn.execute(
             "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
-             in_reply_to, references_list, message_id_header, next_attempt_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+             in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
+             priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
             params![
                 account.0,
                 join_lines(&fields.to),
@@ -140,7 +143,8 @@ impl Store {
                 fields.in_reply_to,
                 fields.references.join(" "),
                 message_id_header,
-                now
+                now,
+                fields.priority.as_str()
             ],
         )?;
         Ok(DraftId(self.conn.last_insert_rowid()))
@@ -157,7 +161,8 @@ impl Store {
         let n = self.conn.execute(
             "UPDATE drafts SET to_list = ?2, cc_list = ?3, bcc_list = ?4, subject = ?5, \
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
-             next_attempt_at = ?9, version = version + 1, updated_at = ?9 WHERE id = ?1",
+             next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10 \
+             WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -167,7 +172,8 @@ impl Store {
                 fields.body,
                 fields.in_reply_to,
                 fields.references.join(" "),
-                now
+                now,
+                fields.priority.as_str()
             ],
         )?;
         Ok(n > 0)

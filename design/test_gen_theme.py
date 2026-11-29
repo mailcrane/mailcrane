@@ -78,10 +78,23 @@ class ThemeGeneratorTests(unittest.TestCase):
                 self.assertGreaterEqual(ratio, 3.0, f"{theme} Outline/{background}")
 
     def test_scheme_sets_outline_variant_and_highest_container(self):
-        source = gen_theme.android_source(gen_theme.mapped_colours(self.data))
+        source = gen_theme.android_source(gen_theme.mapped_colours(self.data), self.data)
         self.assertIn("outlineVariant = Color(0xFFD5DBEA)", source)
         self.assertIn("surfaceContainerHighest = Color(0xFFE8ECF5)", source)
         self.assertIn("surfaceContainerHighest = Color(0xFF252D47)", source)
+
+    def test_colour_flags_have_five_labels_at_three_to_one_in_both_themes(self):
+        # #262: each label's dot shows against the page and its containers.
+        mapped = gen_theme.mapped_colours(self.data)
+        for theme in ("light", "dark"):
+            labels = self.data[theme]["labels"]
+            self.assertEqual(len(labels), 5, theme)
+            for label in labels:
+                for background in gen_theme.NON_TEXT_BACKGROUNDS:
+                    ratio = gen_theme.contrast_ratio(label, mapped[theme][background])
+                    self.assertGreaterEqual(ratio, 3.0, f"{theme} {label}/{background}")
+        source = gen_theme.android_source(mapped, self.data)
+        self.assertIn("labels = listOf(Color(0xFFC62828)", source)
 
     def test_generated_output_is_stable(self):
         outputs = gen_theme.expected_outputs(self.data)

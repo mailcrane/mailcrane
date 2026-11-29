@@ -517,3 +517,20 @@ async fn a_rejected_login_keeps_the_message_queued_and_stops_trying_to_send() {
     assert_eq!(m.last_error.as_deref(), Some("sign_in_again"));
     assert!(s.smtp.sent().await.is_empty());
 }
+
+#[tokio::test]
+async fn undo_keeps_the_chosen_priority() {
+    // #949: a message sent as High, undone, comes back as High, and its queued copy is marked.
+    let s = setup(&[]).await;
+    let mut d = draft(&s, "Urgent");
+    d.priority = mailcrane_mime::Priority::High;
+    let id = enqueue(&s.store, &d, NOW + 10, NOW).expect("queued");
+    let queued = s.store.get_outbox(id).expect("read").expect("queued");
+    let raw = String::from_utf8_lossy(&queued.raw).into_owned();
+    assert!(raw.contains("\r\nX-Priority: 1 (Highest)\r\n"), "{raw}");
+    let back = cancel_pending(&s.store, id)
+        .expect("read")
+        .expect("still undoable");
+    assert_eq!(back.priority, mailcrane_mime::Priority::High);
+    assert_eq!(back, d, "exactly as it was");
+}

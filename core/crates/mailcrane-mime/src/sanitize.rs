@@ -14,7 +14,9 @@
 //! scanner to drop tracking pixels, block remote images and rewrite `cid:`
 //! images, which need a look at a whole `<img>` tag at once.
 
+mod colour;
 mod policy;
+mod visible;
 
 /// Deepest tag nesting that is sanitised as HTML.
 const MAX_NESTING: usize = 1024;
@@ -70,15 +72,24 @@ pub struct SanitizedHtml {
 
 /// Most links collected from one message.
 pub const MAX_LINKS: usize = 500;
-/// Most characters kept of a link's visible text.
+/// Most characters kept of each part of a link's text.
 pub const MAX_LINK_TEXT_CHARS: usize = 200;
+
+/// Separates the parts of [`LinkText::text`] (#976): U+2063 INVISIBLE
+/// SEPARATOR. Every invisible character is removed from both parts, so the
+/// sender can't put one in.
+pub const LINK_TEXT_PARTS: char = '\u{2063}';
 
 /// A link in sanitised HTML and the text the reader sees for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkText {
     /// The `href`, as the web view will report it when tapped.
     pub href: String,
-    /// The visible text, tags removed, whitespace collapsed, at most
+    /// For the link check: the text the reader sees (tags and hidden text
+    /// removed, in drawn order, a space at each line break) and, when it's
+    /// different, [`LINK_TEXT_PARTS`] and the full text as written (every
+    /// character, logical order, as before #976). Invisible characters are
+    /// removed and whitespace collapsed in both; each part is at most
     /// [`MAX_LINK_TEXT_CHARS`] characters. May be empty.
     pub text: String,
 }
@@ -162,22 +173,122 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
     }
 }
 
-/// Collects `<a href>` and the visible text up to the matching `</a>` from
-/// sanitised HTML (every tag is well formed there). Links don't nest in
-/// the output, but if one opens before the last closes, the first ends.
+/// Characters a reader can't see in link text, so they're removed from it
+/// (#976): Unicode format characters (soft hyphen, zero-width spaces and
+/// joiners, bidi controls, word joiner, BOM, tags), other invisible fillers,
+/// and the very narrow spaces (six-per-em, punctuation, thin, hair, narrow
+/// no-break, medium mathematical). Removing one can only join the text either
+/// side of it, which never hides a host from the check.
+pub fn invisible_in_link_text(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x34F
+            | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x8E2
+            | 0x115F
+            | 0x1160
+            | 0x17B4
+            | 0x17B5
+            | 0x180B..=0x180F
+            | 0x2006
+            | 0x2008..=0x200F
+            | 0x202A..=0x202F
+            | 0x205F..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// `text` in the order it's drawn where a right-to-left override (U+202E)
+/// reverses a run up to its pop (U+202C) or the end (#976):
+/// `\u{202E}moc.lapyap` is drawn as `paypal.com`. A line break (`\n`, which
+/// the collector puts at each block and `<br>`) ends the run too, as it
+/// ends the paragraph. Overrides don't nest here; a second override just
+/// continues the run. The two controls are dropped. If this gets an order
+/// wrong, the full text (logical order) is still checked.
+fn drawn_order(text: &str) -> Cow<'_, str> {
+    const RLO: char = '\u{202E}';
+    const PDF: char = '\u{202C}';
+    if !text.contains(RLO) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut run: Vec<char> = Vec::new();
+    let mut reversing = false;
+    for c in text.chars() {
+        match c {
+            RLO => reversing = true,
+            PDF | '\n' if reversing => {
+                out.extend(run.drain(..).rev());
+                reversing = false;
+                if c == '\n' {
+                    out.push(c);
+                }
+            }
+            c if reversing => run.push(c),
+            c => out.push(c),
+        }
+    }
+    out.extend(run.drain(..).rev());
+    Cow::Owned(out)
+}
+
+/// Collects `<a href>` and the text a reader sees for it up to the matching
+/// `</a>`, from sanitised HTML (every tag is well formed there). Links don't
+/// nest in the output, but if one opens before the last closes, the first
+/// ends. [`LinkText::text`] holds the text the reader sees (#976,
+/// [`visible`]; a block or line break separates the words either side) and,
+/// when different, the full text, so a wrong guess about what's visible
+/// can't drop a host from the check.
 fn collect_links(html: &str) -> Vec<LinkText> {
+    /// The open link.
+    struct Open {
+        href: String,
+        /// What the reader sees, invisible characters already removed
+        /// (except the override pair), `\n` at line breaks, spaces collapsed.
+        seen: String,
+        /// Every character, invisible ones removed, the same line breaks,
+        /// spaces collapsed.
+        full: String,
+    }
+    // Only the first part of long text is needed.
+    const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
+    let collapse = |s: &str| -> String {
+        let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
+        let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        words.chars().take(MAX_LINK_TEXT_CHARS).collect()
+    };
     let mut links = Vec::new();
     let mut pos = 0;
-    // The open link: its href and the raw text collected so far.
-    let mut open: Option<(String, String)> = None;
-    let finish = |links: &mut Vec<LinkText>, open: &mut Option<(String, String)>| {
-        if let Some((href, raw)) = open.take() {
-            let text = unescape(&raw)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let text = text.chars().take(MAX_LINK_TEXT_CHARS).collect();
-            links.push(LinkText { href, text });
+    let mut seen = visible::Visibility::default();
+    let mut open: Option<Open> = None;
+    let finish = |links: &mut Vec<LinkText>, open: &mut Option<Open>| {
+        if let Some(link) = open.take() {
+            let visible = collapse(&drawn_order(&link.seen));
+            let full = collapse(&link.full);
+            let text = if full == visible {
+                visible
+            } else {
+                format!("{visible}{LINK_TEXT_PARTS}{full}")
+            };
+            links.push(LinkText {
+                href: link.href,
+                text,
+            });
         }
     };
     while links.len() < MAX_LINKS {
@@ -185,22 +296,38 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             break;
         };
         let lt = pos.saturating_add(rel);
-        if let Some((_, raw)) = open.as_mut() {
-            // Only the first part of long text is needed.
-            if raw.len() < MAX_LINK_TEXT_CHARS.saturating_mul(8) {
-                raw.push_str(html.get(pos..lt).unwrap_or_default());
+        if let Some(link) = open.as_mut() {
+            let chunk = unescape(html.get(pos..lt).unwrap_or_default());
+            if link.seen.len() < BUDGET {
+                seen.push_visible(&chunk, &mut link.seen);
+            }
+            if link.full.len() < BUDGET {
+                for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
+                    if c.is_whitespace() {
+                        visible::push_space(&mut link.full);
+                    } else {
+                        link.full.push(c);
+                    }
+                }
             }
         }
         let Some(tag) = parse_tag(html, lt) else {
             // Closing tags aren't parsed as tags (no letter after `<`): skip
-            // to the `>`, and end the link at `</a>`.
+            // to the `>`, close the element, and end the link at `</a>`.
             let rest = html.get(lt..).unwrap_or_default();
-            if rest.starts_with("</") {
-                if rest
-                    .get(..4)
-                    .is_some_and(|r| r.eq_ignore_ascii_case("</a>"))
-                {
+            if let Some(after) = rest.strip_prefix("</") {
+                let name: String = after
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect();
+                if name.eq_ignore_ascii_case("a") {
                     finish(&mut links, &mut open);
+                }
+                if seen.close(&name) {
+                    if let Some(link) = open.as_mut() {
+                        visible::push_break(&mut link.seen);
+                        visible::push_break(&mut link.full);
+                    }
                 }
                 let close = rest.find('>').map_or(rest.len(), |i| i.saturating_add(1));
                 pos = lt.saturating_add(close);
@@ -210,11 +337,29 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             continue;
         };
         pos = tag.end;
-        if tag.name.eq_ignore_ascii_case("a") {
+        let is_link = tag.name.eq_ignore_ascii_case("a");
+        if is_link {
             finish(&mut links, &mut open);
-            let href = tag.attrs.iter().find(|(n, _)| *n == "href");
-            if let Some((_, raw)) = href {
-                open = Some((unescape(raw), String::new()));
+        }
+        let attrs: Vec<(&str, String)> = tag.attrs.iter().map(|(n, v)| (*n, unescape(v))).collect();
+        let opened = seen.open(tag.name, &attrs);
+        if let Some(link) = open.as_mut() {
+            if opened.pulls_left {
+                // It's drawn over the space before it; a line break stays (#990 review).
+                link.seen.truncate(link.seen.trim_end_matches(' ').len());
+            }
+            if opened.breaks {
+                visible::push_break(&mut link.seen);
+                visible::push_break(&mut link.full);
+            }
+        }
+        if is_link {
+            if let Some((_, href)) = attrs.iter().find(|(n, _)| *n == "href") {
+                open = Some(Open {
+                    href: href.clone(),
+                    seen: String::new(),
+                    full: String::new(),
+                });
             }
         }
     }
@@ -879,6 +1024,40 @@ mod tests {
             let lower = first.html.to_ascii_lowercase();
             prop_assert!(!lower.contains("<script"));
             prop_assert!(!lower.contains("<iframe"));
+        }
+
+        /// #976: link text never panics on arbitrary inline styles and never
+        /// passes the length cap, and has no invisible characters left.
+        #[test]
+        fn link_text_never_panics_or_overflows(
+            styles in prop::collection::vec(
+                prop_oneof![
+                    "[a-z-]{1,16}:[ -~]{0,24}",
+                    Just("font:0/0 a".to_owned()),
+                    Just("margin:-1em 0 -3px".to_owned()),
+                    Just("color:hsla(1turn,0%,0%,0)".to_owned()),
+                    Just("font-size:-1e39px".to_owned()),
+                ],
+                0..6,
+            ),
+            text in ".{0,400}",
+        ) {
+            let mut html = String::from("<a href=\"https://example.org/\">");
+            for (i, style) in styles.iter().enumerate() {
+                let tag = ["span", "div", "font", "td", "b"].get(i % 5).copied().unwrap_or("span");
+                html.push_str(&format!("<{tag} style=\"{}\">", escape(style)));
+            }
+            html.push_str(&escape(&text));
+            html.push_str("</a>");
+            let out = run(&html, false);
+            for link in &out.links {
+                let parts: Vec<&str> = link.text.split(LINK_TEXT_PARTS).collect();
+                prop_assert!(parts.len() <= 2);
+                for part in parts {
+                    prop_assert!(part.chars().count() <= MAX_LINK_TEXT_CHARS);
+                    prop_assert!(!part.chars().any(invisible_in_link_text));
+                }
+            }
         }
     }
 }

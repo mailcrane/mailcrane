@@ -82,6 +82,12 @@ interface MailboxCore {
     /** Undo for [bulkAction]: puts back the messages whose action hasn't reached the server. @throws ActionFailure */
     suspend fun undoBulk(messageIds: List<Long>): BulkUndo = BulkUndo(0u, 0u)
 
+    /** Accounts whose "colours are kept on this phone" notice isn't shown yet (#262). @throws ActionFailure */
+    suspend fun pendingColourNotices(): List<Long> = emptyList()
+
+    /** That account's notice was shown. @throws ActionFailure */
+    suspend fun colourNoticeShown(accountId: Long) {}
+
     /** How many messages in [selection] a Delete would delete for good (asked before deleting). @throws ActionFailure */
     suspend fun countDeletedForGood(selection: BulkSelection): Int = 0
 
@@ -369,6 +375,10 @@ class UniffiMailboxCore(
 
     override suspend fun undoBulk(messageIds: List<Long>): BulkUndo =
         withContext(io) { engine.undoBulkAction(messageIds) }
+
+    override suspend fun pendingColourNotices(): List<Long> = withContext(io) { engine.pendingColourNotices() }
+
+    override suspend fun colourNoticeShown(accountId: Long) = withContext(io) { engine.colourNoticeShown(accountId) }
 
     override suspend fun countDeletedForGood(selection: BulkSelection): Int =
         withContext(io) { engine.countDeletedForGood(selection) }.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()

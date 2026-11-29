@@ -28,6 +28,8 @@ data class SelectionHandlers(
     val onClear: () -> Unit = {},
     val onAction: (BulkAction) -> Unit = {},
     val onMove: () -> Unit = {},
+    /** Opens the colour flags sheet for the selection (#262). */
+    val onColourFlags: () -> Unit = {},
     /** A long-press that may become a drag to select (#554). */
     val onDragStart: (RowTarget) -> Unit = {},
     /** The drag to select is over this row. */
@@ -85,6 +87,7 @@ internal fun SelectionTopBar(
             BarAction(R.drawable.ic_mc_archive, R.string.message_archive) { handlers.onAction(BulkAction.ARCHIVE) }
             BarAction(R.drawable.ic_mc_trash, R.string.message_delete) { handlers.onAction(BulkAction.DELETE) }
             BarAction(R.drawable.ic_mc_folder, R.string.message_move, handlers.onMove)
+            BarAction(R.drawable.ic_mc_label, R.string.colour_flags_action, handlers.onColourFlags)
         },
     )
 }
@@ -127,4 +130,5 @@ internal fun bulkUndoLabel(kind: BulkUndoKind): Int =
         BulkUndoKind.DELETED -> R.plurals.bulk_deleted
         BulkUndoKind.DELETED_FOR_GOOD -> R.plurals.bulk_deleted_for_good
         BulkUndoKind.MOVED -> R.plurals.bulk_moved
+        BulkUndoKind.COLOURED -> R.plurals.bulk_coloured
     }

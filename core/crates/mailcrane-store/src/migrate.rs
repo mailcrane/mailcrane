@@ -39,6 +39,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0031_colour_flag_ops.sql"),
     include_str!("../migrations/0032_local_colour_flags.sql"),
     include_str!("../migrations/0033_message_priority.sql"),
+    include_str!("../migrations/0034_draft_priority.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference

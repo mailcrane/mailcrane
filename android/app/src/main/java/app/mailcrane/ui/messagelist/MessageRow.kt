@@ -44,7 +44,9 @@ import androidx.compose.ui.unit.sp
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.settings.MailboxDensity
+import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.SenderAvatar
+import app.mailcrane.ui.components.colourFlagNames
 import app.mailcrane.ui.theme.LocalMailboxDensity
 import java.time.DateTimeException
 import java.time.Instant
@@ -245,6 +247,8 @@ fun MessageRow(
                         tint = colors.primary,
                     )
                 }
+                // Colour flags (#262): named in the row's description, not by the dots.
+                ColourFlagDots(message.colourFlags, Modifier.padding(start = 6.dp))
                 if (count != null) {
                     // TalkBack reads it from the row's description, so it has none of its own.
                     Text(
@@ -306,6 +310,10 @@ internal fun rowDescription(
         if (selected) add(resources.getString(R.string.message_a11y_selected))
         if (!message.isSeen) add(resources.getString(R.string.message_a11y_unread))
         if (message.isFlagged) add(resources.getString(R.string.message_a11y_flagged))
+        if (message.colourFlags.isNotEmpty()) {
+            val names = colourFlagNames(message.colourFlags, resources)
+            add(resources.getString(R.string.message_a11y_colour_flags, names))
+        }
         add(resources.getString(R.string.message_a11y_from, sender))
         add(resources.getString(R.string.message_a11y_subject, subject))
         if (date.isNotEmpty()) add(resources.getString(R.string.message_a11y_date, date))
