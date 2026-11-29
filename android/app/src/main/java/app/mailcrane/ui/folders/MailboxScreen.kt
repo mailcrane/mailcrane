@@ -309,7 +309,7 @@ fun MailboxScreen(
                         },
                         onShownMessages = { threadOrder = it },
                         onUndoHandOff = { handedUndo = it },
-                        closing = { openThread == null },
+                        closing = { openThread == null || openMessage == null },
                     )
                     return
                 }
@@ -368,6 +368,9 @@ fun MailboxScreen(
                             openMessage = null
                             openThread = null
                         } else {
+                            // A close for the open conversation: its Undo goes to the list (#805 review).
+                            openMessage = null
+                            openThread = null
                             onSwitchAccount(id)
                         }
                     },
@@ -414,7 +417,7 @@ fun MailboxScreen(
                             },
                             onShownMessages = { threadOrder = it },
                             onUndoHandOff = { handedUndo = it },
-                            closing = { openThread == null },
+                            closing = { openThread == null || openMessage == null },
                         )
                     else ->
                         saved.SaveableStateProvider("folder-${selected.id}") {

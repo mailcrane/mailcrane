@@ -4,7 +4,9 @@ import android.app.Application
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
@@ -127,5 +129,6 @@ class ConversationUndoHandOffTest {
         shown = true
         compose.waitForIdle()
         assertNull("still not handed", handed)
+        compose.onNodeWithText("Undo").assertIsDisplayed()
     }
 }

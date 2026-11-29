@@ -269,8 +269,9 @@ fun ConversationScreen(
     /** Takes an Undo still on offer when the conversation closes, so the list shows it (#571). */
     onUndoHandOff: (UndoOffer) -> Unit = {},
     /**
-     * Whether leaving now closes the conversation (Back, another folder or account), rather than a message
-     * opening over it in single pane (#800). Only a close hands the Undo to the list; under a message the offer
+     * Whether leaving now closes the conversation (Back, another folder or account, the whole mailbox screen
+     * going), rather than a message opening over it in single pane (#800). The caller says "covered" only while
+     * a message is open over it. Only a close hands the Undo to the list; under a message the offer
      * stays here and shows again, for the time left, when the conversation comes back.
      */
     closing: () -> Boolean = { true },
