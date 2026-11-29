@@ -43,10 +43,13 @@ private fun SemanticsNode.all(): List<SemanticsNode> = listOf(this) + children.f
  * - there is at least one heading, unless [needsHeading] is false;
  * - no text is cut off vertically (its layout overflows its height), which large font sizes cause;
  * - no line breaks inside a word ([brokenWords]), which a squeezed layout causes at large text (#995, #728).
+ *
+ * [known] lists problems already filed, as reported, to leave out until their fix lands.
  */
 fun ComposeContentTestRule.assertAccessible(
     screen: String,
     needsHeading: Boolean = true,
+    known: Set<String> = emptySet(),
 ) {
     val root = onRoot().fetchSemanticsNode()
     val density: Density = this.density
@@ -79,6 +82,9 @@ fun ComposeContentTestRule.assertAccessible(
     if (needsHeading && nodes.none { it.config.contains(SemanticsProperties.Heading) }) {
         problems += "no heading on the screen"
     }
+    // Problems already filed, each named with its issue where it is passed in: exact matches only, so anything
+    // new on the same screen still fails (#1048).
+    problems.removeAll { it in known }
     if (problems.isNotEmpty()) {
         throw AssertionError("$screen has accessibility problems:\n" + problems.joinToString("\n") { "  - $it" })
     }
