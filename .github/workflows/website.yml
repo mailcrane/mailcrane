@@ -29,6 +29,9 @@ permissions:
   issues: read
   # /admin's data (#689): CI runs and their jobs, read only.
   actions: read
+  # The exit criteria (#689): each merged PR's review status and ci-ok check, read only.
+  statuses: read
+  checks: read
 
 concurrency:
   group: website-${{ github.ref }}
