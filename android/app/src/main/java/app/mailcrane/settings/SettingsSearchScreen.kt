@@ -19,7 +19,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -107,6 +111,15 @@ fun SettingsSearchScreen(
     onBack: () -> Unit,
     viewModel: SettingsSearchViewModel = hiltViewModel(),
 ) {
+    // Each opening starts empty: the view model outlives the screen, and typing would add to the last query
+    // (#873 QA). Saveable, so a rotation keeps what's being typed.
+    var started by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!started) {
+            viewModel.onQuery("")
+            started = true
+        }
+    }
     val state by viewModel.state.collectAsStateWithLifecycle()
     SettingsSearchContent(state, viewModel::onQuery, onOpen, onBack)
 }
