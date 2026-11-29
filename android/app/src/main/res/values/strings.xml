@@ -702,7 +702,8 @@
     <string name="swipe_flag">Flag or unflag</string>
     <string name="swipe_move">Move to…</string>
     <string name="conversation_already_archived">This message is already archived.</string>
-    <string name="bulk_already_archived">These messages are already archived.</string>
+    <string name="bulk_already_archived">Already archived.</string>
+    <string name="delete_wait_for_other">Answer the question about the other delete first.</string>
     <string name="conversation_load_failed">Couldn’t read this conversation.</string>
     <string name="swipe_archived">Archived</string>
     <string name="swipe_deleted">Deleted</string>

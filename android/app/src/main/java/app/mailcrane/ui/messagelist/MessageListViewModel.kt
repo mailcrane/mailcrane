@@ -27,6 +27,7 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -223,7 +224,14 @@ class MessageListViewModel
             }
             try {
                 val threads = core.listThreads(folderId, 0, window.coerceAtMost(READ_CHUNK * 2))
-                _state.update { it.copy(threads = threads) }
+                _state.update { s ->
+                    s.copy(
+                        threads = threads,
+                        // A conversation deleted for good holds its swiped row away until the list drops it
+                        // (#882 review).
+                        deleteForGoodThread = s.deleteForGoodThread?.takeIf { id -> threads.any { it.threadId == id } },
+                    )
+                }
             } catch (e: SyncFailure.Failed) {
                 _errors.send(e.kind)
             }
@@ -432,7 +440,11 @@ class MessageListViewModel
             selection: BulkSelection,
             fromSelection: Boolean,
         ) {
-            if (deleteAsked) return
+            if (deleteAsked) {
+                // A swiped delete is still being counted: say so rather than doing nothing (#882 review).
+                if (fromSelection) viewModelScope.launch { _notices.send(R.string.delete_wait_for_other) }
+                return
+            }
             deleteAsked = true
             if (!fromSelection) _state.update { it.copy(deleteForGoodThread = selection.threadIds.firstOrNull()) }
             viewModelScope.launch {
@@ -468,9 +480,21 @@ class MessageListViewModel
         /** "Delete for good" in the dialog: deletes with no Undo, since a permanent delete can't promise one. */
         fun confirmDeleteForGood() {
             val swiped = pendingDelete
-            deleteDone()
+            val row = _state.value.deleteForGoodThread
+            deleteAsked = false
+            pendingDelete = null
+            // The swiped row stays away until the list drops the conversation (#882 review): it springs back
+            // only if nothing was deleted, or the list still has it once the usual wait is over.
+            _state.update { it.copy(confirmDeleteForGood = 0) }
             if (swiped != null) {
-                runBulkOn(swiped, MessageAction.Delete, undo = null)
+                runBulkOn(swiped, MessageAction.Delete, undo = null) { changed ->
+                    viewModelScope.launch {
+                        if (changed) delay(SWIPE_REMOVE_TIMEOUT_MS)
+                        _state.update { s ->
+                            if (s.deleteForGoodThread == row) s.copy(deleteForGoodThread = null) else s
+                        }
+                    }
+                }
             } else {
                 runBulk(MessageAction.Delete, undo = null)
             }
@@ -503,8 +527,11 @@ class MessageListViewModel
             selection: BulkSelection,
             action: MessageAction,
             undo: BulkUndoKind?,
+            /** Runs once the core answered: true when it changed something. */
+            onSettled: (Boolean) -> Unit = {},
         ) {
             viewModelScope.launch {
+                var changed = false
                 try {
                     // Before the call: the core's hold starts inside it, so the Undo window must not
                     // start later than the hold does (#679 review).
@@ -518,6 +545,7 @@ class MessageListViewModel
                     }
                     // Messages a wake is moving right now were left out (#544): say so, never silently.
                     if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
+                    changed = applied.messageIds.isNotEmpty()
                 } catch (e: ActionFailure.NoArchiveFolder) {
                     _notices.send(R.string.action_no_archive_folder)
                 } catch (e: ActionFailure.AlreadyArchived) {
@@ -530,6 +558,7 @@ class MessageListViewModel
                 } catch (e: ActionFailure) {
                     _notices.send(R.string.action_not_applied)
                 }
+                onSettled(changed)
             }
         }
 

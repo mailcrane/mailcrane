@@ -59,9 +59,9 @@ pub enum ActionError {
     /// The account has no Archive folder, so there is nowhere to archive to.
     #[error("the account has no Archive folder")]
     NoArchiveFolder,
-    /// Archive of messages already in Archive, or in Gmail's All Mail: there
-    /// is nothing to do, and the app says so (#579; decided here, not in the
-    /// app, per AGENTS.md §9).
+    /// Archive of messages that are all already in the Archive folder:
+    /// there is nothing to do, and the app says so (#579; decided here, not
+    /// in the app, per AGENTS.md §9). A selection with others archives them.
     #[error("already archived")]
     AlreadyArchived,
     /// The messages are in different folders. Act on one folder at a time.
@@ -172,6 +172,9 @@ fn apply_action_due(
     let plan = plan(store, folder_id, &headers, action)?;
     let account = plan.account;
     if plan.messages.is_empty() {
+        if action == Action::Archive && in_archive(store, folder_id)? {
+            return Err(ActionError::AlreadyArchived);
+        }
         return Ok(Some(Applied {
             account,
             queued: false,
@@ -228,12 +231,6 @@ fn plan(
         Action::Flag => (OpKind::Flag, None),
         Action::Unflag => (OpKind::Unflag, None),
         Action::Archive => {
-            if matches!(
-                folder.details.role,
-                Some(FolderRole::Archive | FolderRole::All)
-            ) {
-                return Err(ActionError::AlreadyArchived);
-            }
             // Gmail has no Archive folder: archiving removes the Inbox label,
             // which a move to All Mail (`\All`, RFC 6154) does (M3-02).
             let archive = match role_folder(FolderRole::Archive)? {
@@ -368,6 +365,17 @@ fn apply_bulk_action_due(
     ops.retain(|op| !op.messages.is_empty());
     let mut applied = BulkApplied::default();
     if ops.is_empty() {
+        // Already archived only when every message is: a selection mixing
+        // Inbox and Archive archives the rest (#882 review).
+        if action == Action::Archive && !groups.is_empty() {
+            let mut all_archived = true;
+            for (folder, _) in &groups {
+                all_archived &= in_archive(store, *folder)?;
+            }
+            if all_archived {
+                return Err(ActionError::AlreadyArchived);
+            }
+        }
         return Ok(applied);
     }
     // A delete for good is offered no Undo, so it isn't held (#644 review).
@@ -412,6 +420,16 @@ fn apply_bulk_action_due(
 
 /// The messages grouped by folder, in the order the folders first appear;
 /// a message listed twice counts once.
+/// Whether `folder` is the account's Archive (#579). Not Gmail's All Mail:
+/// every message is in it, so being there doesn't make one archived; one
+/// still labelled Inbox isn't (#882 review). Archiving from All Mail stays
+/// the silent nothing-to-do it was.
+fn in_archive(store: &Store, folder: FolderId) -> Result<bool, ActionError> {
+    Ok(store
+        .get_folder(folder)?
+        .is_some_and(|f| f.details.role == Some(FolderRole::Archive)))
+}
+
 fn group_by_folder(
     store: &Store,
     messages: &[MessageId],

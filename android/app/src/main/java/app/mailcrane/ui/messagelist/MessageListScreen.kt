@@ -83,9 +83,11 @@ import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -838,7 +840,11 @@ internal fun SwipeableRow(
                 if (toward != null) toward(startToEnd) else currentOnSwipe(action)
                 scope.launch {
                     if (toward == null && currentRemovesRow(action)) {
-                        delay(SWIPE_REMOVE_TIMEOUT_MS)
+                        // Back as soon as an open question about it is answered with Cancel (#882 review),
+                        // else after the timeout, and never while a question is still open.
+                        withTimeoutOrNull(SWIPE_REMOVE_TIMEOUT_MS) {
+                            snapshotFlow { currentKeepAway() }.dropWhile { !it }.first { !it }
+                        }
                         snapshotFlow { currentKeepAway() }.first { !it }
                     }
                     state.reset()
