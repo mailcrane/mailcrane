@@ -772,6 +772,17 @@
         <item quantity="one">Loaded %d test message into the Fixtures account.</item>
         <item quantity="other">Loaded %d test messages into the Fixtures account.</item>
     </plurals>
+    <string name="settings_forget_bodies">Forget downloaded bodies</string>
+    <string name="settings_forget_bodies_summary">Drops every downloaded message body of your real accounts, so the next open downloads it again. For testing. The Fixtures account keeps its own.</string>
+    <string name="settings_forget_bodies_confirm_title">Forget downloaded bodies?</string>
+    <string name="settings_forget_bodies_confirm_text">Every message you open next is downloaded again. Messages you can\'t reach until you\'re back online won\'t open offline.</string>
+    <string name="settings_forget_bodies_confirm">Forget</string>
+    <string name="settings_forget_bodies_cancel">Cancel</string>
+    <string name="settings_forget_bodies_failed">Couldn\'t forget the downloaded bodies.</string>
+    <plurals name="settings_forget_bodies_done">
+        <item quantity="one">Forgot %d downloaded message body.</item>
+        <item quantity="other">Forgot %d downloaded message bodies.</item>
+    </plurals>
     <string name="settings_advanced_header">Advanced</string>
     <string name="settings_background_download">Download messages in the background</string>
     <string name="settings_background_download_summary">Recent messages in your inbox are downloaded after each check, so they open at once, even offline. Never on Battery Saver or when storage is low. Pictures from the web are not downloaded.</string>
