@@ -35,6 +35,7 @@ pub mod snooze;
 pub mod store_check;
 pub mod sync;
 pub mod threads;
+pub mod trusted_images;
 pub mod unsubscribe;
 pub mod widget;
 mod worker;
