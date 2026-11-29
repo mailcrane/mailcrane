@@ -376,7 +376,10 @@ class ComposeViewModel
                     references = draft.references,
                     forwardAttachmentsOf = draft.forwardAttachmentsOf,
                     priority = draft.priority,
-                    plainTextOnly = true,
+                    // A saved draft, or one back from Undo send, keeps its files and formatting (#975).
+                    attachments = draft.attachments,
+                    bodyStyles = draft.rich?.let { rich -> stylesFromRichDoc(draft.bodyText, rich) }.orEmpty(),
+                    plainTextOnly = draft.rich == null,
                 )
             }
         }

@@ -19,6 +19,9 @@ import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.RecipientProblem
 import app.mailcrane.core.ReplyFailure
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.RichBlock
+import app.mailcrane.core.RichDoc
+import app.mailcrane.core.RichSpan
 import app.mailcrane.core.SendFailure
 import app.mailcrane.core.SendResult
 import app.mailcrane.settings.FakeAppSettings
@@ -453,6 +456,66 @@ class ComposeViewModelTest {
         vm.onBodyChange("Body, and more")
         vm.requestClose()
         assertEquals(Priority.HIGH, core.drafts.getValue(50).priority)
+    }
+
+    @Test
+    fun aDraftsAttachmentsAndFormattingComeBackAndAreSavedAgain() {
+        // #975: a draft back from Undo send (or saved earlier) opens with its files and formatting, and the next
+        // save keeps both.
+        val core = FakeCore()
+        val photo = ComposeAttachment("photo.jpg", "image/jpeg", ByteArray(300) { it.toByte() })
+        val rich =
+            RichDoc(
+                listOf(
+                    RichBlock.Paragraph(
+                        listOf(RichSpan("Hi ", false, false, null), RichSpan("there", true, false, null)),
+                    ),
+                    RichBlock.BulletList(listOf(listOf(RichSpan("one", false, true, null)))),
+                ),
+            )
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Photo",
+                "Hi there\n\u2022 one",
+                attachments = listOf(photo),
+                rich = rich,
+                priority = Priority.NORMAL,
+            )
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        assertEquals(listOf(photo), vm.state.value.attachments)
+        assertFalse(vm.state.value.plainTextOnly)
+        assertEquals(rich, vm.state.value.richDoc())
+        vm.onBodyChange("Hi there\n\u2022 one")
+        vm.requestClose()
+        val saved = core.drafts.getValue(50)
+        assertEquals(listOf(photo), saved.attachments)
+        assertEquals(rich, saved.rich)
+    }
+
+    @Test
+    fun stylesFromRichDocIsTheInverseOfToRichDoc() {
+        val text = "Plain and bold\n\n\u2022 item\n1. first\nchanged line"
+        val styles =
+            text.indices.map { i ->
+                when {
+                    i in 10..13 -> CharStyle(bold = true)
+                    text
+                        .substring(
+                            0,
+                            i,
+                        ).endsWith("\u2022 ") ||
+                        i in 18..21 -> CharStyle(italic = true, link = "https://x.example")
+                    else -> PLAIN_STYLE
+                }
+            }
+        val doc = toRichDoc(text, styles)
+        assertEquals(doc, toRichDoc(text, stylesFromRichDoc(text, doc)))
+        // A line whose text no longer matches its block stays plain rather than taking the wrong styles.
+        assertEquals(PLAIN_STYLE, stylesFromRichDoc("Other text", doc).first())
     }
 
     @Test

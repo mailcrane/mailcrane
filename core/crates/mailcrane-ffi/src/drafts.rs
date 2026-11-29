@@ -52,26 +52,9 @@ fn open(db_path: &str) -> Result<Store, DraftFailure> {
     Store::open(db_path).map_err(|_| DraftFailure::Storage)
 }
 
-/// The store's form of the compose screen's priority (#949).
-fn ffi_to_store(p: crate::messages::Priority) -> mailcrane_store::Priority {
-    match p {
-        crate::messages::Priority::High => mailcrane_store::Priority::High,
-        crate::messages::Priority::Normal => mailcrane_store::Priority::Normal,
-        crate::messages::Priority::Low => mailcrane_store::Priority::Low,
-    }
-}
-
-fn fields(draft: &ComposeDraft) -> DraftFields {
-    DraftFields {
-        priority: ffi_to_store(draft.priority),
-        to: draft.to.clone(),
-        cc: draft.cc.clone(),
-        bcc: draft.bcc.clone(),
-        subject: draft.subject.clone(),
-        body: draft.body_text.clone(),
-        in_reply_to: draft.in_reply_to.clone(),
-        references: draft.references.clone(),
-    }
+/// Every compose field, as the store keeps it (#949, #975).
+fn fields(draft: ComposeDraft) -> DraftFields {
+    drafts::fields_of_compose(&draft.into())
 }
 
 /// Saves `draft`: a new draft when `draft_id` is `None`, otherwise a new
@@ -84,11 +67,12 @@ pub fn save_draft(
     draft: ComposeDraft,
 ) -> Result<i64, DraftFailure> {
     let store = open(&db_path)?;
+    let account = AccountId(draft.account_id);
     let id = drafts::save_draft(
         &store,
-        AccountId(draft.account_id),
+        account,
         draft_id.map(DraftId),
-        &fields(&draft),
+        &fields(draft),
         now(),
     )?;
     Ok(id.0)
@@ -101,21 +85,9 @@ pub fn get_draft(db_path: String, draft_id: i64) -> Result<ComposeDraft, DraftFa
         .get_draft(DraftId(draft_id))
         .map_err(|_| DraftFailure::Storage)?
         .ok_or(DraftFailure::NotFound)?;
-    let f = draft.fields;
-    Ok(ComposeDraft {
-        priority: f.priority.into(),
-        account_id: draft.account_id.0,
-        to: f.to,
-        cc: f.cc,
-        bcc: f.bcc,
-        subject: f.subject,
-        body_text: f.body,
-        in_reply_to: f.in_reply_to,
-        references: f.references,
-        attachments: Vec::new(),
-        forward_attachments_of: None,
-        rich: None,
-    })
+    // Every compose field comes back (#975): attachments, formatting, a
+    // forward's original and the priority.
+    Ok(drafts::compose_of_fields(draft.account_id, draft.fields).into())
 }
 
 /// Opens a message from the Drafts folder for editing. Returns the draft's
@@ -211,6 +183,109 @@ mod tests {
             get_draft(path, id).expect("read").priority,
             crate::messages::Priority::Low
         );
+    }
+
+    /// #975: every compose field, byte for byte. Two attachments (one with every byte value),
+    /// formatting, a forward's original and the priority.
+    fn full(account_id: i64) -> ComposeDraft {
+        use crate::compose::{ComposeAttachment, RichBlock, RichDoc, RichSpan};
+        let span = |text: &str, bold: bool, link: Option<&str>| RichSpan {
+            text: text.into(),
+            bold,
+            italic: !bold,
+            link: link.map(Into::into),
+        };
+        ComposeDraft {
+            attachments: vec![
+                ComposeAttachment {
+                    filename: "photo.bin".into(),
+                    mime_type: "application/octet-stream".into(),
+                    bytes: (0..=255u8).cycle().take(70_000).collect(),
+                },
+                ComposeAttachment {
+                    filename: "notes ü.txt".into(),
+                    mime_type: "text/plain".into(),
+                    bytes: b"line one
+line two
+"
+                    .to_vec(),
+                },
+            ],
+            rich: Some(RichDoc {
+                blocks: vec![
+                    RichBlock::Paragraph {
+                        spans: vec![
+                            span("Bold", true, None),
+                            span(" and a link", false, Some("https://example.org/x")),
+                        ],
+                    },
+                    RichBlock::BulletList {
+                        items: vec![
+                            vec![span("one", true, None)],
+                            vec![span("two", false, None)],
+                        ],
+                    },
+                    RichBlock::NumberedList {
+                        items: vec![vec![span("first", false, None)]],
+                    },
+                ],
+            }),
+            priority: crate::messages::Priority::High,
+            ..compose(
+                account_id,
+                "Bold and a link
+
+- one
+- two
+
+1. first",
+            )
+        }
+    }
+
+    #[test]
+    fn a_saved_draft_keeps_every_compose_field() {
+        let (_dir, path, account) = setup();
+        let draft = ComposeDraft {
+            forward_attachments_of: Some(42),
+            ..full(account)
+        };
+        let id = save_draft(path.clone(), None, draft.clone()).expect("saved");
+        assert_eq!(get_draft(path.clone(), id).expect("read"), draft);
+        // A new version replaces the attachments, never adds to them.
+        let fewer = ComposeDraft {
+            attachments: draft.attachments[1..].to_vec(),
+            rich: None,
+            forward_attachments_of: None,
+            ..draft.clone()
+        };
+        assert_eq!(save_draft(path.clone(), Some(id), fewer.clone()), Ok(id));
+        assert_eq!(get_draft(path, id).expect("read"), fewer);
+    }
+
+    #[test]
+    fn undo_send_keeps_every_compose_field() {
+        let (_dir, path, account) = setup();
+        let draft = full(account);
+        let outbox =
+            crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 30).expect("queued");
+        let back = crate::outbox::cancel_pending(path.clone(), outbox)
+            .expect("cancel")
+            .expect("in time");
+        assert_eq!(back, draft, "Undo brings the draft back as it was");
+        // The app saves what Undo gave back, and compose reopens it.
+        let id = save_draft(path.clone(), None, back).expect("saved");
+        assert_eq!(get_draft(path, id).expect("read"), draft);
+    }
+
+    #[test]
+    fn editing_an_outbox_message_keeps_every_compose_field() {
+        let (_dir, path, account) = setup();
+        let draft = full(account);
+        let outbox =
+            crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 3_600).expect("queued");
+        let id = crate::outbox::edit_outbox(path.clone(), outbox).expect("edit");
+        assert_eq!(get_draft(path, id).expect("read"), draft);
     }
 
     #[test]

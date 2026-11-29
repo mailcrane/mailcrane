@@ -9,7 +9,29 @@ use rusqlite::{params, OptionalExtension, Row};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DraftId(pub i64);
 
-/// What the user typed, as the compose screen holds it.
+/// The most a draft's attachments may hold together: as much as one message
+/// may carry (mailcrane-mime's `MAX_ATTACHMENT_BYTES`, checked by a core test).
+pub const MAX_DRAFT_ATTACHMENT_BYTES: usize = 35 * 1024 * 1024;
+
+/// A file attached to a draft (#975).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for DraftAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // File contents and names are user data; keep them out of logs.
+        f.debug_struct("DraftAttachment")
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the user typed, as the compose screen holds it: every compose field
+/// (#975), so a saved draft, Undo send and Edit bring back the same message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DraftFields {
     pub to: Vec<String>,
@@ -21,6 +43,14 @@ pub struct DraftFields {
     pub references: Vec<String>,
     /// The priority chosen in compose (#949).
     pub priority: crate::Priority,
+    /// The formatting (M2-09), as mailcrane-core writes it; `None` for plain
+    /// text. `body` holds the plain version either way.
+    pub rich_json: Option<String>,
+    /// For a forward: the original message, whose attachments go along.
+    pub forward_of: Option<crate::MessageId>,
+    /// The files attached, in order. In the outbox they're inside the built
+    /// message (`raw`) instead, and this is empty.
+    pub attachments: Vec<DraftAttachment>,
 }
 
 /// A stored draft.
@@ -64,7 +94,7 @@ fn split_lines(text: &str) -> Vec<String> {
 
 const COLS: &str = "id, account_id, to_list, cc_list, bcc_list, subject, body, in_reply_to, \
     references_list, message_id_header, server_folder_id, server_uid, dirty, attempts, \
-    next_attempt_at, version, updated_at, is_conflict, priority";
+    next_attempt_at, version, updated_at, is_conflict, priority, rich_json, forward_of";
 
 fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
     let folder: Option<i64> = r.get(10)?;
@@ -82,6 +112,10 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
             in_reply_to: r.get(7)?,
             references: references.split_whitespace().map(str::to_owned).collect(),
             priority: crate::Priority::parse(&r.get::<_, String>(18)?),
+            rich_json: r.get(19)?,
+            forward_of: r.get::<_, Option<i64>>(20)?.map(crate::MessageId),
+            // Read by `with_attachments`.
+            attachments: Vec::new(),
         },
         message_id_header: r.get(9)?,
         server_folder_id: folder.map(FolderId),
@@ -93,6 +127,40 @@ fn from_row(r: &Row<'_>) -> Result<Draft, StoreError> {
         updated_at: r.get(16)?,
         is_conflict: r.get::<_, i64>(17)? != 0,
     })
+}
+
+/// Refuses attachments over [`MAX_DRAFT_ATTACHMENT_BYTES`] together.
+fn check_attachments(attachments: &[DraftAttachment]) -> Result<(), StoreError> {
+    let total = attachments
+        .iter()
+        .fold(0usize, |sum, a| sum.saturating_add(a.bytes.len()));
+    if total > MAX_DRAFT_ATTACHMENT_BYTES {
+        return Err(StoreError::Invalid {
+            field: "draft_attachments",
+        });
+    }
+    Ok(())
+}
+
+fn write_attachments(
+    tx: &rusqlite::Transaction<'_>,
+    id: DraftId,
+    attachments: &[DraftAttachment],
+) -> Result<(), StoreError> {
+    for (position, a) in attachments.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO draft_attachments (draft_id, position, filename, mime_type, bytes) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                id.0,
+                i64::try_from(position).unwrap_or(i64::MAX),
+                a.filename,
+                a.mime_type,
+                a.bytes
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// Where an uploaded copy of a draft is on the server.
@@ -129,10 +197,13 @@ impl Store {
         message_id_header: &str,
         now: i64,
     ) -> Result<DraftId, StoreError> {
-        self.conn.execute(
+        check_attachments(&fields.attachments)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
              in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
-             priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+             priority, rich_json, forward_of) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
             params![
                 account.0,
                 join_lines(&fields.to),
@@ -144,10 +215,15 @@ impl Store {
                 fields.references.join(" "),
                 message_id_header,
                 now,
-                fields.priority.as_str()
+                fields.priority.as_str(),
+                fields.rich_json,
+                fields.forward_of.map(|m| m.0)
             ],
         )?;
-        Ok(DraftId(self.conn.last_insert_rowid()))
+        let id = DraftId(tx.last_insert_rowid());
+        write_attachments(&tx, id, &fields.attachments)?;
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Saves new content for a draft and marks it for upload (now, without
@@ -158,11 +234,13 @@ impl Store {
         fields: &DraftFields,
         now: i64,
     ) -> Result<bool, StoreError> {
-        let n = self.conn.execute(
+        check_attachments(&fields.attachments)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute(
             "UPDATE drafts SET to_list = ?2, cc_list = ?3, bcc_list = ?4, subject = ?5, \
              body = ?6, in_reply_to = ?7, references_list = ?8, dirty = 1, attempts = 0, \
-             next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10 \
-             WHERE id = ?1",
+             next_attempt_at = ?9, version = version + 1, updated_at = ?9, priority = ?10, \
+             rich_json = ?11, forward_of = ?12 WHERE id = ?1",
             params![
                 id.0,
                 join_lines(&fields.to),
@@ -173,9 +251,20 @@ impl Store {
                 fields.in_reply_to,
                 fields.references.join(" "),
                 now,
-                fields.priority.as_str()
+                fields.priority.as_str(),
+                fields.rich_json,
+                fields.forward_of.map(|m| m.0)
             ],
         )?;
+        if n > 0 {
+            // The new version's attachments replace the old ones.
+            tx.execute(
+                "DELETE FROM draft_attachments WHERE draft_id = ?1",
+                params![id.0],
+            )?;
+            write_attachments(&tx, id, &fields.attachments)?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -203,7 +292,26 @@ impl Store {
         let sql = format!("SELECT {COLS} FROM drafts WHERE id = ?1");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![id.0])?;
-        rows.next()?.map(from_row).transpose()
+        let draft = rows.next()?.map(from_row).transpose()?;
+        drop(rows);
+        draft.map(|d| self.with_attachments(d)).transpose()
+    }
+
+    /// `draft` with its attachments read.
+    fn with_attachments(&self, mut draft: Draft) -> Result<Draft, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT filename, mime_type, bytes FROM draft_attachments WHERE draft_id = ?1 \
+             ORDER BY position",
+        )?;
+        let rows = stmt.query_map(params![draft.id.0], |r| {
+            Ok(DraftAttachment {
+                filename: r.get(0)?,
+                mime_type: r.get(1)?,
+                bytes: r.get(2)?,
+            })
+        })?;
+        draft.fields.attachments = rows.collect::<Result<_, _>>()?;
+        Ok(draft)
     }
 
     /// The draft with this Message-ID (without angle brackets), if any.
@@ -229,11 +337,15 @@ impl Store {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(params![account.0])?;
-        let mut out = Vec::new();
+        let mut drafts = Vec::new();
         while let Some(r) = rows.next()? {
-            out.push(from_row(r)?);
+            drafts.push(from_row(r)?);
         }
-        Ok(out)
+        drop(rows);
+        drafts
+            .into_iter()
+            .map(|d| self.with_attachments(d))
+            .collect()
     }
 
     /// UIDs in `folder` that belong to drafts other than `except`.

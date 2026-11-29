@@ -108,15 +108,12 @@ pub fn enqueue(
                 envelope_from: built.envelope.from,
                 envelope_to: built.envelope.to,
                 message_id_header: built.message_id,
+                // Every compose field but the attachments, which are in
+                // `raw` with a forward's original ones (#975).
                 fields: DraftFields {
-                    priority: crate::convert_priority(draft.priority),
-                    to: draft.to.clone(),
-                    cc: draft.cc.clone(),
-                    bcc: draft.bcc.clone(),
-                    subject: draft.subject.clone(),
-                    body: draft.body_text.clone(),
-                    in_reply_to: draft.in_reply_to.clone(),
-                    references: draft.references.clone(),
+                    attachments: Vec::new(),
+                    forward_of: None,
+                    ..crate::drafts::fields_of_compose(draft)
                 },
                 not_before,
                 scheduled: false,
@@ -364,29 +361,18 @@ pub async fn recover_interrupted(
 /// hasn't started sending, and returns the draft exactly as it was
 /// (recipients, subject, body, thread headers). `None` if it's too late.
 pub fn cancel_pending(store: &Store, id: OutboxId) -> Result<Option<ComposeDraft>, StoreError> {
-    Ok(store.take_queued_outbox(id)?.map(|m| ComposeDraft {
-        priority: crate::mime_priority(m.fields.priority),
-        account_id: m.account_id,
-        to: m.fields.to,
-        cc: m.fields.cc,
-        bcc: m.fields.bcc,
-        subject: m.fields.subject,
-        body_text: m.fields.body,
-        in_reply_to: m.fields.in_reply_to,
-        references: m.fields.references,
-        // The built message has them; take them back out.
-        attachments: mailcrane_mime::attachments_of(&m.raw)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| mailcrane_mime::OutgoingAttachment {
-                filename: a.filename.unwrap_or_default(),
-                mime_type: a.mime_type,
-                bytes: a.bytes,
-            })
-            .collect(),
-        forward_attachments_of: None,
-        rich: None,
-    }))
+    Ok(store
+        .take_queued_outbox(id)?
+        .map(|m| crate::drafts::compose_of_fields(m.account_id, fields_with_attachments(m))))
+}
+
+/// An outbox message's fields with its attachments, taken back out of the
+/// built message (#975). A forward's original attachments are among them.
+fn fields_with_attachments(m: mailcrane_store::OutboxMessage) -> DraftFields {
+    DraftFields {
+        attachments: crate::drafts::attachments_in(&m.raw),
+        ..m.fields
+    }
 }
 
 /// Why an outbox call on one message failed.
@@ -421,8 +407,10 @@ pub fn delete(store: &Store, id: OutboxId) -> Result<OutboxMessage, OutboxError>
 pub fn edit(store: &Store, id: OutboxId, now: i64) -> Result<DraftId, OutboxError> {
     let message = store.take_outbox(id)?.ok_or(OutboxError::NotFound)?;
     // A fresh Message-ID: the new version is a new message.
-    let draft_id = crate::drafts::save_draft(store, message.account_id, None, &message.fields, now)
-        .map_err(|e| match e {
+    let account = message.account_id;
+    let fields = fields_with_attachments(message);
+    let draft_id =
+        crate::drafts::save_draft(store, account, None, &fields, now).map_err(|e| match e {
             crate::drafts::DraftError::Store(s) => OutboxError::Store(s),
             _ => OutboxError::NotFound,
         })?;

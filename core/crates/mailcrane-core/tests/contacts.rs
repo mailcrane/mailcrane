@@ -159,6 +159,7 @@ fn sending_counts_every_recipient() {
                     body: "x".into(),
                     in_reply_to: None,
                     references: vec![],
+                    ..Default::default()
                 },
                 not_before: 0,
                 scheduled: false,

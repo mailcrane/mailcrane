@@ -259,6 +259,41 @@ impl From<RichDoc> for mailcrane_mime::richtext::RichDoc {
     }
 }
 
+fn ffi_spans(spans: Vec<mailcrane_mime::richtext::Span>) -> Vec<RichSpan> {
+    spans
+        .into_iter()
+        .map(|s| RichSpan {
+            text: s.text,
+            bold: s.bold,
+            italic: s.italic,
+            link: s.link,
+        })
+        .collect()
+}
+
+impl From<mailcrane_mime::richtext::RichDoc> for RichDoc {
+    fn from(d: mailcrane_mime::richtext::RichDoc) -> Self {
+        use mailcrane_mime::richtext::Block;
+        Self {
+            blocks: d
+                .blocks
+                .into_iter()
+                .map(|b| match b {
+                    Block::Paragraph(spans) => RichBlock::Paragraph {
+                        spans: ffi_spans(spans),
+                    },
+                    Block::BulletList(items) => RichBlock::BulletList {
+                        items: items.into_iter().map(ffi_spans).collect(),
+                    },
+                    Block::NumberedList(items) => RichBlock::NumberedList {
+                        items: items.into_iter().map(ffi_spans).collect(),
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The plain-text version of a rich body: lists as `- ` and `1. `, links as
 /// `text <url>`. The same text is sent as the plain part.
 #[uniffi::export]
@@ -332,7 +367,8 @@ impl From<core::ComposeDraft> for ComposeDraft {
                 })
                 .collect(),
             forward_attachments_of: d.forward_attachments_of.map(|m| m.0),
-            rich: None,
+            // Undo send and a saved draft keep the formatting (#975).
+            rich: d.rich.map(Into::into),
             priority: d.priority.into(),
         }
     }

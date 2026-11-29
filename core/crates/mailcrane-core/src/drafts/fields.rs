@@ -1,0 +1,193 @@
+//! Every compose field to the stored draft and back (#975), so a saved draft, Undo send and an
+//! outbox Edit bring back the message as it was: attachments byte for byte, the formatting, a
+//! forward's original and the priority. The formatting is kept as JSON this module writes and
+//! reads; anything it can't read comes back as plain text (the plain version is always kept).
+
+use mailcrane_mime::richtext::{Block, RichDoc, Span};
+use mailcrane_mime::OutgoingAttachment;
+use mailcrane_store::{AccountId, DraftAttachment, DraftFields};
+use serde_json::{json, Value};
+
+use crate::compose::ComposeDraft;
+
+/// The stored fields of `draft`.
+pub fn fields_of_compose(draft: &ComposeDraft) -> DraftFields {
+    DraftFields {
+        to: draft.to.clone(),
+        cc: draft.cc.clone(),
+        bcc: draft.bcc.clone(),
+        subject: draft.subject.clone(),
+        body: draft.body_text.clone(),
+        in_reply_to: draft.in_reply_to.clone(),
+        references: draft.references.clone(),
+        priority: crate::convert_priority(draft.priority),
+        rich_json: draft.rich.as_ref().map(rich_to_json),
+        forward_of: draft.forward_attachments_of,
+        attachments: draft
+            .attachments
+            .iter()
+            .map(|a| DraftAttachment {
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                bytes: a.bytes.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// The compose draft for stored `fields` of `account`.
+pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraft {
+    ComposeDraft {
+        account_id: account,
+        priority: crate::mime_priority(fields.priority),
+        rich: fields.rich_json.as_deref().and_then(rich_from_json),
+        forward_attachments_of: fields.forward_of,
+        attachments: fields
+            .attachments
+            .into_iter()
+            .map(|a| OutgoingAttachment {
+                filename: a.filename,
+                mime_type: a.mime_type,
+                bytes: a.bytes,
+            })
+            .collect(),
+        to: fields.to,
+        cc: fields.cc,
+        bcc: fields.bcc,
+        subject: fields.subject,
+        body_text: fields.body,
+        in_reply_to: fields.in_reply_to,
+        references: fields.references,
+    }
+}
+
+/// The attachments inside a built message (an outbox row's `raw`, or a server copy), as a draft
+/// keeps them.
+pub(crate) fn attachments_in(raw: &[u8]) -> Vec<DraftAttachment> {
+    mailcrane_mime::attachments_of(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| DraftAttachment {
+            filename: a.filename.unwrap_or_default(),
+            mime_type: a.mime_type,
+            bytes: a.bytes,
+        })
+        .collect()
+}
+
+fn spans_json(spans: &[Span]) -> Value {
+    Value::Array(
+        spans
+            .iter()
+            .map(|s| json!({"text": s.text, "bold": s.bold, "italic": s.italic, "link": s.link}))
+            .collect(),
+    )
+}
+
+fn items_json(items: &[Vec<Span>]) -> Value {
+    Value::Array(items.iter().map(|i| spans_json(i)).collect())
+}
+
+/// `doc` as the JSON kept in `drafts.rich_json` and `outbox.rich_json`.
+pub(crate) fn rich_to_json(doc: &RichDoc) -> String {
+    let blocks: Vec<Value> = doc
+        .blocks
+        .iter()
+        .map(|b| match b {
+            Block::Paragraph(spans) => json!({"paragraph": spans_json(spans)}),
+            Block::BulletList(items) => json!({"bullets": items_json(items)}),
+            Block::NumberedList(items) => json!({"numbered": items_json(items)}),
+        })
+        .collect();
+    json!({ "blocks": blocks }).to_string()
+}
+
+fn spans_from(v: &Value) -> Option<Vec<Span>> {
+    v.as_array()?
+        .iter()
+        .map(|s| {
+            Some(Span {
+                text: s.get("text")?.as_str()?.to_owned(),
+                bold: s.get("bold")?.as_bool()?,
+                italic: s.get("italic")?.as_bool()?,
+                link: match s.get("link")? {
+                    Value::Null => None,
+                    l => Some(l.as_str()?.to_owned()),
+                },
+            })
+        })
+        .collect()
+}
+
+fn items_from(v: &Value) -> Option<Vec<Vec<Span>>> {
+    v.as_array()?.iter().map(spans_from).collect()
+}
+
+/// The document in `json`, or `None` if it isn't one [`rich_to_json`] wrote.
+pub(crate) fn rich_from_json(json: &str) -> Option<RichDoc> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let blocks = value
+        .get("blocks")?
+        .as_array()?
+        .iter()
+        .map(|b| {
+            if let Some(spans) = b.get("paragraph") {
+                Some(Block::Paragraph(spans_from(spans)?))
+            } else if let Some(items) = b.get("bullets") {
+                Some(Block::BulletList(items_from(items)?))
+            } else {
+                Some(Block::NumberedList(items_from(b.get("numbered")?)?))
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(RichDoc { blocks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rich_text_round_trips_and_garbage_is_plain() {
+        let span = |text: &str, bold, link: Option<&str>| Span {
+            text: text.into(),
+            bold,
+            italic: !bold,
+            link: link.map(Into::into),
+        };
+        let doc = RichDoc {
+            blocks: vec![
+                Block::Paragraph(vec![span(
+                    "a \"quoted\"\n line",
+                    true,
+                    Some("https://x.example"),
+                )]),
+                Block::BulletList(vec![vec![span("one", false, None)], vec![]]),
+                Block::NumberedList(vec![vec![span("ü", true, None)]]),
+                Block::Paragraph(vec![]),
+            ],
+        };
+        assert_eq!(rich_from_json(&rich_to_json(&doc)), Some(doc));
+        assert_eq!(
+            rich_from_json(&rich_to_json(&RichDoc::default())),
+            Some(RichDoc::default())
+        );
+        for bad in [
+            "",
+            "null",
+            "{}",
+            r#"{"blocks":[{"paragraph":[{"text":1}]}]}"#,
+            r#"{"blocks":[{}]}"#,
+        ] {
+            assert_eq!(rich_from_json(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_draft_may_hold_what_a_message_may_carry() {
+        assert_eq!(
+            mailcrane_store::MAX_DRAFT_ATTACHMENT_BYTES,
+            mailcrane_mime::MAX_ATTACHMENT_BYTES
+        );
+    }
+}

@@ -20,6 +20,10 @@ use mailcrane_store::{
     ServerCopy, Store, StoreError,
 };
 
+mod fields;
+pub(crate) use fields::attachments_in;
+pub use fields::{compose_of_fields, fields_of_compose};
+
 use crate::actions::backoff_secs;
 use crate::compose::reply::format_entry;
 use crate::sync::SyncError;
@@ -84,7 +88,9 @@ pub fn save_draft(
     }
 }
 
-/// The compose fields of a parsed message, for a draft from the server.
+/// The compose fields of a parsed message, for a draft from the server: its
+/// attachments too (#975). A server copy has only HTML for its formatting,
+/// which isn't read back, so it opens as plain text.
 fn fields_of(raw: &[u8]) -> DraftFields {
     let parsed = parse_message(raw).unwrap_or_default();
     DraftFields {
@@ -96,6 +102,9 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         body: parsed.text_plain.unwrap_or_default(),
         in_reply_to: parsed.in_reply_to.first().cloned(),
         references: parsed.references,
+        rich_json: None,
+        forward_of: None,
+        attachments: attachments_in(raw),
     }
 }
 
@@ -213,8 +222,19 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         references: f.references.clone(),
         message_id: Some(draft.message_id_header.clone()),
         is_draft: true,
-        attachments: Vec::new(),
-        rich: None,
+        // The server copy carries everything the local draft has (#975), so
+        // another device opens the same message. A forward's original
+        // attachments join when it's sent.
+        attachments: f
+            .attachments
+            .iter()
+            .map(|a| mailcrane_mime::OutgoingAttachment {
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                bytes: a.bytes.clone(),
+            })
+            .collect(),
+        rich: f.rich_json.as_deref().and_then(fields::rich_from_json),
     })
     // Too large or unbuildable: no retry will help.
     .map_err(|_| ChangeError::Refused { transient: false })
