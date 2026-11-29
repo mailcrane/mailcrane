@@ -66,6 +66,14 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
+# Free text goes to gh through a file, never as an argument: Windows PowerShell 5.1 doesn't escape
+# embedded double quotes for native programs, so a body with " was split (#811).
+function New-BodyFile([string] $Text) {
+    $path = [IO.Path]::GetTempFileName()
+    [IO.File]::WriteAllText($path, $Text, (New-Object Text.UTF8Encoding $false))
+    return $path
+}
+
 $modes = @(@(($Duplicate -gt 0), $NotPlanned.IsPresent, $Done.IsPresent) | Where-Object { $_ }).Count
 if ($modes -gt 1) { Exit-Refused 'give at most one of -Duplicate, -NotPlanned and -Done' }
 if ($NotPlanned -and -not $Reason.Trim()) { Exit-Refused '-NotPlanned needs -Reason "why"' }
@@ -143,7 +151,10 @@ if ($DryRun) {
     Write-Output "close-issue: #$Issue would close as $stateReason with the comment: $body"
     exit 0
 }
-if ($null -eq (Invoke-Gh @('issue', 'comment', "$Issue", '--repo', $Repo, '--body', $body))) {
+$file = New-BodyFile $body
+$posted = $null -ne (Invoke-Gh @('issue', 'comment', "$Issue", '--repo', $Repo, '--body-file', $file))
+Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+if (-not $posted) {
     Exit-Error "the closing comment couldn't be posted, so #$Issue stays open"
 }
 if ($null -eq (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/issues/$Issue", '-f', 'state=closed', '-f', "state_reason=$stateReason"))) {

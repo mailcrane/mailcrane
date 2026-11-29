@@ -23,7 +23,8 @@ $comments = @(
     @{ id = 3; body = '**mailbot.review:** already signed.'; created_at = '2026-11-28T23:00:07Z'; pull_request_review_id = 900; login = 'fleet-account' },
     @{ id = 4; body = 'A person asking a question.'; created_at = '2026-11-28T23:00:08Z'; pull_request_review_id = 901; login = 'someone-else' },
     @{ id = 5; body = 'From an earlier run.'; created_at = '2026-11-28T21:00:00Z'; pull_request_review_id = 800; login = 'fleet-account' },
-    @{ id = 6; body = '**mailbot.dev1:** fixed in abc1234.'; created_at = '2026-11-28T23:00:09Z'; pull_request_review_id = 902; login = 'fleet-account' }
+    @{ id = 6; body = '**mailbot.dev1:** fixed in abc1234.'; created_at = '2026-11-28T23:00:09Z'; pull_request_review_id = 902; login = 'fleet-account' },
+    @{ id = 7; body = 'Use `Get-Item "C: b"` here; it says "fine".'; created_at = '2026-11-28T23:00:10Z'; pull_request_review_id = 900; login = 'fleet-account' }
 )
 $commentsFile = Join-Path $dir 'comments.txt'
 ($comments | ForEach-Object { $_ | ConvertTo-Json -Compress }) -join "`n" | Set-Content -LiteralPath $commentsFile -Encoding utf8
@@ -38,7 +39,8 @@ if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq '--paginate') { Get-Content -LiteralPath $file; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq '-X' -and $args[2] -eq 'PATCH') {
     $id = [int](($args[3] -split '/')[-1])
-    $body = ($args | Where-Object { $_ -like 'body=*' } | Select-Object -First 1).Substring(5)
+    $ref = ($args | Where-Object { $_ -like 'body=@*' } | Select-Object -First 1).Substring(6)
+    $body = [IO.File]::ReadAllText($ref)
     Add-Content -LiteralPath (Join-Path $env:FAKE_DIR 'calls.txt') -Value "PATCH $id $body"
     $lines = Get-Content -LiteralPath $file | ForEach-Object {
         $c = $_ | ConvertFrom-Json
@@ -66,15 +68,16 @@ Check ($r.Code -eq 1 -and -not $r.Calls) 'without -Since or -ReviewId it refuses
 
 # 2. -DryRun lists, edits nothing.
 $r = Invoke-Prefix @('-Pr', '7', '-Since', '2026-11-28T23:00:00Z', '-DryRun')
-Check ($r.Code -eq 0 -and -not $r.Calls -and $r.Out -match 'would prefix 2') '-DryRun edits nothing and counts 2'
+Check ($r.Code -eq 0 -and -not $r.Calls -and $r.Out -match 'would prefix 3') '-DryRun edits nothing and counts 3'
 
 # 3. This run by time: comments 1 and 2 get the prefix; 3, 4 and 5 are untouched.
 $r = Invoke-Prefix @('-Pr', '7', '-Since', '2026-11-28T23:00:00Z')
-Check ($r.Code -eq 0 -and $r.Calls -match 'PATCH 1 \*\*mailbot\.review:\*\* Off by one' -and $r.Calls -match 'PATCH 2 \*\*mailbot\.review:\*\* This test') "this run's two unprefixed comments are prefixed"
+Check ($r.Code -eq 0 -and $r.Calls -match 'PATCH 1 \*\*mailbot\.review:\*\* Off by one' -and $r.Calls -match 'PATCH 2 \*\*mailbot\.review:\*\* This test') "this run's unprefixed comments are prefixed"
 Check ($r.Calls -notmatch 'PATCH 3') 'an already prefixed comment is untouched'
 Check ($r.Calls -notmatch 'PATCH 4') "a person's comment is never edited"
 Check ($r.Calls -notmatch 'PATCH 5') "an earlier run's comment is untouched"
 Check ($r.Calls -notmatch 'PATCH 6') "a dev seat's reply posted as the fleet account in the window keeps its own prefix"
+Check ($r.Calls -match [regex]::Escape('PATCH 7 **mailbot.review:** Use `Get-Item "C: b"` here; it says "fine".')) 'a body with double quotes and backticks arrives whole (#811)'
 
 # 4. Idempotent: a second run changes nothing.
 $r = Invoke-Prefix @('-Pr', '7', '-Since', '2026-11-28T23:00:00Z')
