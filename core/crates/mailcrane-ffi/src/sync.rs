@@ -132,6 +132,17 @@ pub enum CoreEvent {
     },
 }
 
+/// What [`SyncEngine::fetch_body_following`] opened (#986).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FollowedBody {
+    /// The message to show: the one opened, or the copy it moved to.
+    pub message_id: i64,
+    /// Set when the copy was found but its body didn't download (offline,
+    /// sign-in, a refusal): the app shows this, and Retry loads
+    /// `message_id`, the copy, not the gone original.
+    pub failure: Option<SyncErrorKind>,
+}
+
 /// A new message to notify about (M4-05). Holds only what a notification
 /// shows; the app decides whether to show sender and subject at all.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -335,12 +346,23 @@ impl SyncEngine {
     /// account, Message-ID, From, Date and size, never in Trash or Spam), that
     /// copy's body is fetched and its id returned, for the app to show. The
     /// copy is looked up before anything can refresh the folder (#962 review:
-    /// a refresh deletes the stale row the lookup reads). With no copy, or a
-    /// copy that's gone too, `MessageGone` comes back at once; any other error
-    /// from the copy's download (offline, sign-in) comes back as itself.
-    pub fn fetch_body_following(&self, message_id: i64) -> Result<i64, SyncFailure> {
+    /// a refresh deletes the stale row the lookup reads). Nothing is changed
+    /// locally and no folder is synced: the stale row goes on its folder's
+    /// next sync, which is what confirms the message is gone (#986
+    /// self-review: one missing fetch, such as a JMAP replica's 404, isn't
+    /// proof enough to delete it).
+    ///
+    /// With no copy, or a copy that's gone too, `MessageGone` comes back at
+    /// once. When the copy's download fails another way (offline, sign-in),
+    /// the copy's id comes back with that failure, so Retry loads the copy
+    /// (#986).
+    pub fn fetch_body_following(&self, message_id: i64) -> Result<FollowedBody, SyncFailure> {
+        let shown = |message_id: i64| FollowedBody {
+            message_id,
+            failure: None,
+        };
         let gone = match self.fetch_body(message_id) {
-            Ok(()) => return Ok(message_id),
+            Ok(()) => return Ok(shown(message_id)),
             Err(SyncFailure::Failed {
                 kind: SyncErrorKind::MessageGone,
             }) => SyncFailure::Failed {
@@ -353,19 +375,21 @@ impl SyncEngine {
             .moved_copy(MessageId(message_id))
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
         drop(store);
-        // Opening never waits for a folder sync (#962 self-review): the stale
-        // row goes on the folder's next sync.
         let Some(copy) = copy else {
             return Err(gone);
         };
         match self.fetch_body(copy.0) {
-            Ok(()) => Ok(copy.0),
+            Ok(()) => Ok(shown(copy.0)),
             // The copy is stale too.
             Err(SyncFailure::Failed {
                 kind: SyncErrorKind::MessageGone,
             }) => Err(gone),
-            // Offline, sign-in and the rest: the real error, so Retry means something (#980 self-review).
-            Err(other) => Err(other),
+            // Offline, sign-in and the rest: the copy, with the real error,
+            // so Retry loads the copy (#980 self-review, #986).
+            Err(SyncFailure::Failed { kind }) => Ok(FollowedBody {
+                message_id: copy.0,
+                failure: Some(kind),
+            }),
         }
     }
 

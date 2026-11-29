@@ -1280,3 +1280,246 @@ fn new_mail_never_takes_the_id_of_a_message_moved_away_in_the_same_refresh() {
     let store = Store::open(&path).expect("store");
     assert!(store.get_body(arrived.id).expect("body").is_none());
 }
+
+/// #986: `fetch_body_following` end to end against the fake IMAP server.
+mod following {
+    use super::*;
+    use mailcrane_store::{FolderRole, MessageId};
+    use mailcrane_testkit::fault::Fault;
+
+    const RAW: &str = "Message-ID: <moved@example.org>\r\nFrom: Bob <bob@example.org>\r\n\
+        Date: Mon, 1 Jan 2024 10:00:00 +0000\r\nSubject: Moved\r\n\r\nThe body\r\n";
+
+    struct Setup {
+        runtime: tokio::runtime::Runtime,
+        imap: FakeImap,
+        engine: Arc<SyncEngine>,
+        path: std::path::PathBuf,
+        work: FolderId,
+        archive: FolderId,
+    }
+
+    impl Setup {
+        /// Work holds the message; Archive is empty. Work is synced, headers only: it isn't the
+        /// inbox, so nothing prefetches its bodies.
+        fn new(name: &str, faults: Vec<Fault>) -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let imap = runtime.block_on(async {
+                let mut b = FakeImap::builder()
+                    .user("alice@example.org", "pw")
+                    .folder("INBOX", vec![])
+                    .folder("Work", vec![RAW.as_bytes().to_vec()])
+                    .folder("Archive", vec![]);
+                for f in faults {
+                    b = b.fault(f);
+                }
+                b.start().await.expect("fake imap")
+            });
+            let path = std::env::temp_dir().join(format!(
+                "mailcrane-ffi-follow-{name}-{}.db",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let store = Store::open(&path).expect("store");
+            let account = store
+                .insert_account(&NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: "localhost".into(),
+                    imap_port: imap.addr().port(),
+                    imap_security: Security::Tls,
+                    smtp_host: "localhost".into(),
+                    smtp_port: 587,
+                    smtp_security: Security::Starttls,
+                    username: "alice@example.org".into(),
+                })
+                .expect("account");
+            let folder = |name: &str, role: Option<FolderRole>| NewFolder {
+                account_id: account,
+                remote_name: name.into(),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            };
+            let work = store.upsert_folder(&folder("Work", None)).expect("work");
+            let archive = store
+                .upsert_folder(&folder("Archive", Some(FolderRole::Archive)))
+                .expect("archive");
+            drop(store);
+            let platform = Arc::new(Platform::default());
+            platform
+                .put(
+                    SecretKey::account_password(account.0).as_str().to_owned(),
+                    b"pw".to_vec(),
+                )
+                .expect("password");
+            install_secret_store(platform);
+            let collect = Arc::new(Collect::default());
+            let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
+            *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
+            assert_eq!(engine.sync_folder(work.0), Ok(1));
+            Self {
+                runtime,
+                imap,
+                engine,
+                path,
+                work,
+                archive,
+            }
+        }
+
+        fn only(&self, folder: FolderId) -> MessageId {
+            let store = Store::open(&self.path).expect("store");
+            let mut page = store.list_messages(folder, 10, 0).expect("page");
+            assert_eq!(page.len(), 1, "one message in {folder:?}");
+            page.pop().expect("a message").id
+        }
+
+        fn stored(&self, id: MessageId) -> bool {
+            let store = Store::open(&self.path).expect("store");
+            store.get_message_header(id).expect("read").is_some()
+        }
+
+        fn has_body(&self, id: MessageId) -> bool {
+            let store = Store::open(&self.path).expect("store");
+            store.get_body(id).expect("body").is_some()
+        }
+
+        /// Moves the message from Work to Archive on the server, and syncs Archive.
+        fn move_to_archive(&self) {
+            let mailbox = self.imap.mailbox();
+            self.runtime
+                .block_on(mailbox.move_messages("Work", |_| true, "Archive"));
+            assert_eq!(self.engine.sync_folder(self.archive.0), Ok(1));
+        }
+
+        fn expunge(&self, folder: &str) {
+            let mailbox = self.imap.mailbox();
+            self.runtime.block_on(mailbox.expunge(folder, 1));
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.runtime.block_on(self.imap.received_commands())
+        }
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            // The temp database and its journal files (#986 self-review).
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+            }
+        }
+    }
+
+    const GONE: SyncFailure = SyncFailure::Failed {
+        kind: SyncErrorKind::MessageGone,
+    };
+
+    #[test]
+    fn the_message_itself_opens_with_no_lookup() {
+        let s = Setup::new("itself", vec![]);
+        let id = s.only(s.work);
+        assert_eq!(
+            s.engine.fetch_body_following(id.0),
+            Ok(FollowedBody {
+                message_id: id.0,
+                failure: None
+            })
+        );
+        assert!(s.has_body(id));
+    }
+
+    #[test]
+    fn a_moved_message_opens_its_copy_without_a_sync() {
+        let s = Setup::new("moved", vec![]);
+        let original = s.only(s.work);
+        s.move_to_archive();
+        let copy = s.only(s.archive);
+        let before = s.commands().len();
+        assert_eq!(
+            s.engine.fetch_body_following(original.0),
+            Ok(FollowedBody {
+                message_id: copy.0,
+                failure: None
+            })
+        );
+        assert!(s.has_body(copy));
+        assert!(
+            s.stored(original),
+            "nothing local changes; its folder's next sync removes it"
+        );
+        // Two body fetches (the original's, then the copy's), and nothing a folder sync sends.
+        let sent = s.commands().split_off(before);
+        let fetches = sent.iter().filter(|c| c.as_str() == "UID FETCH").count();
+        assert_eq!(fetches, 2, "{sent:?}");
+        assert!(
+            !sent.iter().any(|c| c == "UID SEARCH" || c == "STATUS"),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_copy_gone_too_is_gone() {
+        let s = Setup::new("gone-too", vec![]);
+        let original = s.only(s.work);
+        s.move_to_archive();
+        let copy = s.only(s.archive);
+        s.expunge("Archive");
+        assert_eq!(s.engine.fetch_body_following(original.0), Err(GONE));
+        assert!(s.stored(original));
+        assert!(
+            s.stored(copy),
+            "the copy's own folder sync decides about it"
+        );
+    }
+
+    #[test]
+    fn with_no_copy_its_gone_and_nothing_changes() {
+        let s = Setup::new("no-copy", vec![]);
+        let original = s.only(s.work);
+        s.expunge("Work");
+        assert_eq!(s.engine.fetch_body_following(original.0), Err(GONE));
+        assert!(
+            s.stored(original),
+            "a failed open leaves the mailbox unchanged (AGENTS.md section 3)"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_fails_another_way_comes_back_with_its_id() {
+        // The copy's body download is refused, as offline or sign-in would fail it: the copy's
+        // id comes back with the failure, so Retry loads the copy.
+        let s = Setup::new(
+            "copy-fails",
+            vec![Fault::RefuseCommand {
+                folder: Some("Archive".into()),
+                text: "UID BODY.PEEK[])".into(),
+            }],
+        );
+        let original = s.only(s.work);
+        s.move_to_archive();
+        let copy = s.only(s.archive);
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.message_id, copy.0);
+        assert!(
+            got.failure.is_some_and(|k| k != SyncErrorKind::MessageGone),
+            "{got:?}"
+        );
+        assert!(!s.has_body(copy));
+        assert!(
+            s.stored(original),
+            "a failed open leaves the mailbox unchanged"
+        );
+    }
+}

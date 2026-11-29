@@ -98,34 +98,44 @@ impl Store {
     /// row with the same `Message-ID`, From address, Date and size (the first
     /// three are sender-written, so they alone could be copied by anyone who
     /// saw the message; the size is the server's, and a size of 0 means the
-    /// server sent none, so it isn't compared), not hidden (deleted or
-    /// moved here, still queued), and **never in Trash or Spam**: a message
-    /// moved there is shown as gone, not opened from there, where Delete would
-    /// remove it for good (#962 self-review). Another copy in the same folder
-    /// last; then Inbox, then Archive, then the rest, oldest row first. `None`
-    /// when the row has no `Message-ID`, is no longer stored, or nothing
-    /// matches.
+    /// server sent none), not hidden (deleted or moved here, still queued),
+    /// and **never in Trash or Spam**: a message moved there is shown as gone,
+    /// not opened from there, where Delete would remove it for good (#962
+    /// self-review). Another copy in the same folder last; then Inbox, then
+    /// Archive, then the rest, oldest row first.
+    ///
+    /// A copy whose size equals the gone row's (both known) is taken first.
+    /// One where either size is unknown is taken only when it's the **only**
+    /// candidate (#986): with the size check off, Message-ID, From and Date
+    /// are all sender-written, so among several there's no telling which is
+    /// real. `None` when the row has no `Message-ID`, is no longer stored, or
+    /// nothing matches.
     pub fn moved_copy(&self, gone: MessageId) -> Result<Option<MessageId>, StoreError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT m.id FROM messages g \
-                 JOIN folders gf ON gf.id = g.folder_id \
-                 JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
-                 JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
-                 WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
-                   AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
-                   AND coalesce(f.role, '') NOT IN ('trash', 'spam') \
-                   AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
-                 ORDER BY CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
-                          CASE f.role WHEN 'inbox' THEN 0 WHEN 'archive' THEN 1 ELSE 2 END, \
-                          m.id \
-                 LIMIT 1",
-                params![gone.0],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .map(MessageId))
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.size = g.size AND g.size != 0 FROM messages g \
+             JOIN folders gf ON gf.id = g.folder_id \
+             JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
+             JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
+             WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
+               AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date \
+               AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
+               AND coalesce(f.role, '') NOT IN ('trash', 'spam') \
+               AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
+             ORDER BY CASE WHEN m.size = g.size AND g.size != 0 THEN 0 ELSE 1 END,                       CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
+                      CASE f.role WHEN 'inbox' THEN 0 WHEN 'archive' THEN 1 ELSE 2 END, \
+                      m.id \
+             LIMIT 64",
+        )?;
+        let candidates: Vec<(i64, bool)> = stmt
+            .query_map(params![gone.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if let Some((id, _)) = candidates.iter().find(|(_, exact)| *exact) {
+            return Ok(Some(MessageId(*id)));
+        }
+        Ok(match candidates.as_slice() {
+            [(id, _)] => Some(MessageId(*id)),
+            _ => None,
+        })
     }
 
     /// Sets one message's priority (#264), as a JMAP email's header values give it.
