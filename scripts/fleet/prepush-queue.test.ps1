@@ -61,7 +61,10 @@ try {
         $sh = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'prepush.sh')) -replace "`r", ''
         $start = $sh.IndexOf('if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then')
         $end = $sh.IndexOf("`nfi`n", $start) + 4
-        Check ($start -ge 0 -and $end -gt $start) "prepush.sh has the queued-run check"
+        $found = $start -ge 0 -and $end -gt $start
+        Check $found "prepush.sh has the queued-run check"
+    }
+    if ($bash -and $found) {
         $check = $sh.Substring($start, $end - $start)
         $unix = $dir -replace '\\', '/'
         [IO.File]::WriteAllText("$dir\shgh", "#!/bin/bash`ncase `"`$FAKE_STATUS`" in fail) exit 1 ;; esac`ncase `" `$* `" in *' --workflow ci.yml '*) ;; *) echo 'completed https://example.invalid/qa-gate'; exit 0 ;; esac`necho `"`$FAKE_STATUS $url`"`n", (New-Object Text.UTF8Encoding $false))
@@ -70,15 +73,35 @@ try {
             $env:FAKE_STATUS = $case[0]
             if ($case[1]) { $env:MAILCRANE_PREPUSH_FORCE = $case[1] } else { Remove-Item Env:MAILCRANE_PREPUSH_FORCE -ErrorAction SilentlyContinue }
             $env:PREPUSH_GH = "$unix/shgh"
+            $savedPref = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            $out = (& $bash -c "chmod +x '$unix/shgh'; sh '$unix/check.sh'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $out = (& $bash -c "chmod +x '$unix/shgh'; sh '$unix/check.sh' < /dev/null" 2>&1 | ForEach-Object { "$_" }) -join "`n"
             $code = $LASTEXITCODE
-            $ErrorActionPreference = 'Stop'
+            $ErrorActionPreference = $savedPref
             $want = $case[2]
             $ok = if ($want -eq 1) { $code -eq 1 -and $out -match 'refused \(rule 130\)' -and $out -match [regex]::Escape($url) } else { $code -eq 0 -and $out -match 'PASSED' }
             Check $ok "prepush.sh: $($case[0])$(if ($case[1]) { ' with MAILCRANE_PREPUSH_FORCE=1' }) -> $(if ($want) { 'refused' } else { 'passes' }) (exit $code): $out"
         }
-    } else {
+        # As the git hook: the refs on stdin decide. A tag or a deletion checks nothing; a pushed branch
+        # is checked by its own name, not the checked-out one (some-branch, whose run is queued).
+        $env:FAKE_STATUS = 'queued'
+        Remove-Item Env:MAILCRANE_PREPUSH_FORCE -ErrorAction SilentlyContinue
+        $zero = '0' * 40
+        $sha = 'a' * 40
+        foreach ($case in @(
+                @("refs/tags/v1 $sha refs/tags/v1 $zero", 0, 'a tag push checks nothing'),
+                @("(delete) $zero refs/heads/old $sha", 0, 'a branch deletion checks nothing'),
+                @("refs/heads/x $sha refs/heads/other $zero", 1, 'a pushed branch is checked by its own name'))) {
+            [IO.File]::WriteAllText("$dir\refs.txt", $case[0] + "`n", (New-Object Text.UTF8Encoding $false))
+            $savedPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $out = (& $bash -c "sh '$unix/check.sh' < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $savedPref
+            $ok = if ($case[1] -eq 1) { $code -eq 1 -and $out -match "refused \(rule 130\): other's" } else { $code -eq 0 -and $out -match 'PASSED' }
+            Check $ok "prepush.sh as the hook: $($case[2]) (exit $code): $out"
+        }
+    } elseif (-not $bash) {
         Write-Host 'prepush.sh check not run: no Git bash here.'
     }
 } finally {

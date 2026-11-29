@@ -18,20 +18,38 @@
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
 set -eu
 
-# Rule 130 (#1051): one read of the branch's newest CI run. A run that can't be
-# read (no gh, no network, a detached HEAD) never blocks the push.
+# Rule 130 (#1051): one read of each pushed branch's newest CI run. As the git
+# pre-push hook, the branches are the refs git is pushing (on stdin): a tag or
+# a branch deletion checks nothing. Run by hand, it's the checked-out branch.
+# A run that can't be read (no gh, no network, a detached HEAD) never blocks.
 if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
     gh_cmd=${PREPUSH_GH:-gh}
-    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    if [ -n "$branch" ] && [ "$branch" != HEAD ] && command -v "$gh_cmd" >/dev/null 2>&1; then
-        last=$("$gh_cmd" run list --repo mailcrane/mailcrane --workflow ci.yml --branch "$branch" --limit 1             --json status,url --jq '.[0] | "\(.status) \(.url)"' 2>/dev/null || true)
-        case "${last%% *}" in
-            queued | pending | waiting | requested)
-                echo "prepush: refused (rule 130): $branch's last CI run is still ${last%% *}: ${last#* }"
-                echo "  Pushing now would cancel it and queue a new one. Push once it has started, or, for a fix review asked for, use MAILCRANE_PREPUSH_FORCE=1."
-                exit 1
-                ;;
-        esac
+    branches=""
+    had_refs=0
+    if [ ! -t 0 ]; then
+        while read -r _lref lsha rref _rsha; do
+            [ -n "${rref:-}" ] || continue
+            had_refs=1
+            case "$lsha" in *[!0]*) ;; *) continue ;; esac
+            case "$rref" in refs/heads/*) branches="$branches ${rref#refs/heads/}" ;; esac
+        done
+    fi
+    if [ "$had_refs" = 0 ]; then
+        current=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+        [ -n "$current" ] && [ "$current" != HEAD ] && branches=$current
+    fi
+    if [ -n "$branches" ] && command -v "$gh_cmd" >/dev/null 2>&1; then
+        for branch in $branches; do
+            last=$("$gh_cmd" run list --repo mailcrane/mailcrane --workflow ci.yml --branch "$branch" --limit 1 \
+                --json status,url --jq '.[0] | "\(.status) \(.url)"' 2>/dev/null || true)
+            case "${last%% *}" in
+                queued | pending | waiting | requested)
+                    echo "prepush: refused (rule 130): $branch's last CI run is still ${last%% *}: ${last#* }"
+                    echo "  Pushing now would cancel it and queue a new one. Push once it has started, or, for a fix review asked for, push with MAILCRANE_PREPUSH_FORCE=1 git push."
+                    exit 1
+                    ;;
+            esac
+        done
     fi
 else
     echo "prepush: the queued-run check is skipped (MAILCRANE_PREPUSH_FORCE=1)."
