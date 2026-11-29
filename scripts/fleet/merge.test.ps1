@@ -44,7 +44,8 @@ $clearedAndQa = $qaOk.TrimEnd(']') + ',' + $cleared.TrimStart('[')
 function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
-        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = '')
+        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = '',
+        [object[]] $Others = @())
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
         headRefOid = 'abcdef1234567890abcdef1234567890abcdef12'
@@ -53,7 +54,7 @@ function New-Pr {
         files = @($Files | ForEach-Object { @{ path = $_ } })
         statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' },
             @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
-            @{ name = $Checks; conclusion = 'SUCCESS' })
+            @{ name = $Checks; conclusion = 'SUCCESS' }) + $Others
         mergeable = $Mergeable; body = $Body
     } | ConvertTo-Json -Depth 5 -Compress
 }
@@ -107,6 +108,22 @@ try {
     Test-Merge 'red CI names the first failed step' (New-Pr -Ci 'CANCELLED') 2 'is cancelled, not success\. First failed step: test > Run the core tests\.'
     $env:FAKE_JOBS = ''
     Test-Merge 'CI still running' (New-Pr -Ci '') 2 'ci-ok on the head is'
+    # #890: any other failed check refuses, even with ci-ok green (#850: zizmor red, ci-ok green).
+    $zizmorRed = @{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'FAILURE'; startedAt = '2026-11-29T09:00:00Z'
+        detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/2' }
+    Test-Merge 'another check failed' (New-Pr -Others @($zizmorRed)) 2 'the check Security / zizmor on the head is failure, though ci-ok passed\.'
+    Test-Merge 'a check timed out' (New-Pr -Others @(@{ name = 'fast-fail'; workflowName = 'CI'; conclusion = 'TIMED_OUT' })) 2 'CI / fast-fail on the head is timed_out'
+    # Re-run green later: only the newest run of a check counts.
+    $zizmorGreen = @{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T09:30:00Z' }
+    Test-Merge 'a failure re-run green' (New-Pr -Others @($zizmorGreen, $zizmorRed)) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'green, then a newer failure' (New-Pr -Others @(@{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T08:00:00Z' }, $zizmorRed)) 2 'Security / zizmor on the head is failure'
+    # Not counted: qa-gate (pending until QA, #823), Auto-queue's queue job (#871), cancelled and skipped runs.
+    Test-Merge 'qa-gate, queue, cancelled and skipped' (New-Pr -Others @(
+            @{ name = 'qa-gate'; workflowName = 'QA gate'; conclusion = 'FAILURE' },
+            @{ name = 'queue'; workflowName = 'Auto-queue'; conclusion = 'FAILURE' },
+            @{ name = 'lint'; workflowName = 'CI'; conclusion = 'CANCELLED' },
+            @{ name = 'codeql'; workflowName = 'Security'; conclusion = 'SKIPPED' })) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'a job named queue elsewhere still counts' (New-Pr -Others @(@{ name = 'queue'; workflowName = 'Other'; conclusion = 'FAILURE' })) 2 'Other / queue on the head is failure'
     Test-Merge 'open thread' (New-Pr) 2 '1 review thread' -Threads '1'
     Test-Merge 'wrong base' (New-Pr -Base 'feature-x') 2 "base is 'feature-x'"
     Test-Merge 'android/ without QA' (New-Pr -Files @('android/app/src/main/A.kt', 'core/x.rs')) 2 "under android/ and QA hasn't passed this head"
