@@ -19,8 +19,11 @@ Flags: CONFLICT, CI-FAIL (with the step), NO-CI (the head has had no CI for over
 QUEUE-EJECTED, IDLE (over 60 minutes with no activity, while waiting on someone), and READY-TO-QUEUE
 (cleared at the head, green, QA done or not needed, not queued).
 
-Two more tables (#738): IDLE SEATS, the seats with no board item In progress or In review (QA: in
-QA), each with the oldest agent-ready issue in its lane (the $Lanes table) that's free, unblocked and
+Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing them at work (rule 114,
+#929): no board item In progress or In review (QA: in QA), no push to one of their PRs in the last 20
+minutes, and no open PR waiting on them. A PR's seat is its board item's Seat field. Each idle row says
+why (the last push, if any), and SEATS AT WORK prints each busy seat's evidence. Each idle seat comes
+with the oldest agent-ready issue in its lane (the $Lanes table) that's free, unblocked and
 touches no open fleet PR's files; and DECISIONS, every item labelled needs-lead with its age and the
 seat that asked, flagged DECISION-STALE over 15 minutes with the alert line to post (rule 98).
 
@@ -80,6 +83,7 @@ query($o: String!, $n: String!) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
         number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt
+        author { login } editor { login }
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path } }
         mergeQueueEntry { state position }
@@ -276,6 +280,8 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
             Base = "$($pr.baseRefName)"
             Draft = [bool]$pr.isDraft
             Cleared = $cleared
+            # Not in the table; for the idle-seat signals (#929).
+            PushedAt = $pushedAt
         }
     }
     return , $rows
@@ -305,22 +311,83 @@ function Get-BoardField($Item, [string] $Name) {
     return $null
 }
 
-# Idle seats and, for each idle dev or docs seat, the next item it could take (#738). From the board's
-# Seat and Status fields (project write) and issue labels (triage); never comment text (rule 96).
-function Get-SeatRows($Data) {
-    $repo = $Data.data.repository
+# What shows each seat at work (rule 114, #929): from GitHub and the board only, never from check-in text
+# or comments (rule 96). A seat is busy when it has a board item In progress or In review (QA: in QA), a
+# push to one of its open PRs in the last $PushWindow minutes, or an open PR waiting on it (a held `wip`
+# PR doesn't count). A PR's seat is its board item's Seat field or, failing that, the `Owner: mailbot.<seat>`
+# line in a body the fleet account wrote and last edited. Activity on a PR with neither is listed as
+# 'unattributed', so an idle call that may be wrong is visible. Returns @{ Busy = seat -> reasons;
+# LastPush = seat -> @{ Pr; At }; Unattributed = PR numbers }.
+$PushWindow = 20
+$OwnerLine = '(?im)^\s*Owner:\s*mailbot\.(dev\d+|docs|qa)\b'
+function Get-PrSeat($Pr, [hashtable] $BoardSeat, [string] $Fleet) {
+    $n = [int]$Pr.number
+    if ($BoardSeat.ContainsKey($n)) { return $BoardSeat[$n] }
+    if (-not "$Fleet".Trim() -or "$($Pr.author.login)" -ne $Fleet) { return $null }
+    if ($Pr.editor -and "$($Pr.editor.login)" -and "$($Pr.editor.login)" -ne $Fleet) { return $null }
+    if ("$($Pr.body)" -match $OwnerLine) { return $Matches[1] }
+    return $null
+}
+function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
     $items = @($Data.data.organization.projectV2.items.nodes | Where-Object { $_.content.state -eq 'OPEN' })
     $busy = @{}
-    $seatOfIssue = @{}
-    $onBoard = @{}
+    $lastPush = @{}
+    $seatOf = @{}
+    $unattributed = @()
+    $add = { param($s, $why) if (-not $busy.ContainsKey($s)) { $busy[$s] = @() }; $busy[$s] += $why }
     foreach ($it in $items) {
         $seat = Get-BoardField $it 'Seat'
         $status = Get-BoardField $it 'Status'
-        if ($seat) { $seatOfIssue[[int]$it.content.number] = $seat }
-        if ($status -in 'In progress', 'In review', 'QA') { $onBoard[[int]$it.content.number] = $status }
         if (-not $seat) { continue }
+        $seatOf[[int]$it.content.number] = $seat
         $working = if ($seat -eq 'qa') { $status -eq 'QA' } else { $status -in 'In progress', 'In review' }
-        if ($working) { $busy[$seat] = $true }
+        if ($working) { & $add $seat "#$($it.content.number) $status" }
+    }
+    $prSeat = @{}
+    foreach ($pr in @($Data.data.repository.pullRequests.nodes)) {
+        $s = Get-PrSeat $pr $seatOf $Fleet
+        if ($s) { $prSeat[[int]$pr.number] = $s }
+    }
+    foreach ($r in @($PrRows)) {
+        if ($r.Waiting -eq 'QA') { & $add 'qa' "#$($r.PR) waits for QA" }
+        $seat = if ($prSeat.ContainsKey([int]$r.PR)) { $prSeat[[int]$r.PR] } else { $seatOf[[int]$r.PR] }
+        if (-not $seat) {
+            if ($r.PushedAt -and ($At - ([datetime]$r.PushedAt).ToUniversalTime()).TotalMinutes -le $PushWindow) { $unattributed += [int]$r.PR }
+            continue
+        }
+        if ($r.PushedAt) {
+            $when = ([datetime]$r.PushedAt).ToUniversalTime()
+            if (-not $lastPush.ContainsKey($seat) -or $when -gt $lastPush[$seat].At) { $lastPush[$seat] = @{ Pr = $r.PR; At = $when } }
+            if (($At - $when).TotalMinutes -le $PushWindow) { & $add $seat "#$($r.PR) pushed $($when.ToString('HH:mm'))" }
+        }
+        if ("$($r.Waiting)" -like 'owner*' -and $r.Waiting -ne 'owner (wip)') { & $add $seat "#$($r.PR) waits on it ($($r.Waiting))" }
+    }
+    return @{ Busy = $busy; LastPush = $lastPush; Unattributed = $unattributed }
+}
+
+# Why a seat counts as idle, for its row: no task, no recent push (with the last one), nothing waiting.
+function Get-IdleEvidence([string] $Seat, $Signals) {
+    $push = $Signals.LastPush[$Seat]
+    $last = if ($push) { "last push #$($push.Pr) at $($push.At.ToString('HH:mm'))" } else { 'no open PR on the board' }
+    if ($Seat -eq 'qa') { return "no PR in QA or waiting for QA" }
+    $why = "no task in progress, no push in $PushWindow min ($last), nothing waiting on it"
+    # Recent pushes nobody's seat claims: this seat may be behind one (no board Seat, no Owner line).
+    if (@($Signals.Unattributed).Count -gt 0) { $why += "; unattributed recent push: #$(@($Signals.Unattributed) -join ', #')" }
+    return $why
+}
+
+# Idle seats and, for each idle dev or docs seat, the next item it could take (#738). From the board's
+# Seat and Status fields (project write), the PR rows and issue labels (triage); never comment text
+# (rule 96).
+function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $Fleet = '') {
+    $repo = $Data.data.repository
+    $items = @($Data.data.organization.projectV2.items.nodes | Where-Object { $_.content.state -eq 'OPEN' })
+    $signals = Get-SeatSignals $Data $PrRows ([datetime]$At) $Fleet
+    $busy = $signals.Busy
+    $onBoard = @{}
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if ($status -in 'In progress', 'In review', 'QA') { $onBoard[[int]$it.content.number] = $status }
     }
     # Open fleet PRs' files: path -> PR numbers.
     $byFile = @{}
@@ -339,8 +406,9 @@ function Get-SeatRows($Data) {
     $taken = @{}
     $rows = @()
     foreach ($seat in $Seats) {
-        if ($busy[$seat]) { continue }
-        if ($seat -eq 'qa') { $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = 'idle (no PR in QA)' }; continue }
+        if ($busy.ContainsKey($seat)) { continue }
+        $evidence = Get-IdleEvidence $seat $signals
+        if ($seat -eq 'qa') { $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = 'idle'; Evidence = $evidence }; continue }
         $next = $null
         $skipped = @()
         foreach ($c in $candidates) {
@@ -363,11 +431,11 @@ function Get-SeatRows($Data) {
             $why = "oldest free item in lane '$(($Lanes | Where-Object { & $_.Match $next } | Select-Object -First 1).Rule)'"
             if ($skipped.Count -gt 0) { $why += "; skipped $($skipped -join ', ')" }
             $title = if ($next.Title.Length -gt 60) { $next.Title.Substring(0, 59) + '...' } else { $next.Title }
-            $rows += [pscustomobject]@{ Seat = $seat; Next = "#$($next.Number) $title"; Why = $why }
+            $rows += [pscustomobject]@{ Seat = $seat; Next = "#$($next.Number) $title"; Why = $why; Evidence = $evidence }
         } else {
             $why = 'nothing free in its lane'
             if ($skipped.Count -gt 0) { $why += "; skipped $($skipped -join ', ')" }
-            $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = $why }
+            $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = $why; Evidence = $evidence }
         }
     }
     return , $rows
@@ -512,7 +580,10 @@ $stateOf = if ($Json) {
     }
 }
 $issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
-$seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data }
+$fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
+$seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data $rows $Now.ToUniversalTime() $fleetLogin }
+$signals = if ($NoBoard) { @{ Busy = @{}; Unattributed = @() } } else { Get-SeatSignals $data $rows $Now.ToUniversalTime() $fleetLogin }
+$atWork = $signals.Busy
 $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 $stale = @($decisions | Where-Object { $_.Flag })
@@ -536,7 +607,13 @@ if ($issues.Count -gt 0) {
 }
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
-    $seatRows | Format-Table -AutoSize -Wrap Seat, Next, Why | Out-String -Width 220 | Write-Output
+    $seatRows | Format-Table -AutoSize -Wrap Seat, Evidence, Next, Why | Out-String -Width 220 | Write-Output
+}
+if ($atWork.Count -gt 0 -or @($signals.Unattributed).Count -gt 0) {
+    # Each busy seat's newest evidence (rule 114), so a wrong idle call can be checked at a glance.
+    $line = @($Seats | Where-Object { $atWork.ContainsKey($_) } | ForEach-Object { "${_}: $(@($atWork[$_]) -join ', ')" }) -join '; '
+    if (@($signals.Unattributed).Count -gt 0) { $line += "; unattributed (no board Seat or Owner line): #$(@($signals.Unattributed) -join ', #')" }
+    Write-Output "SEATS AT WORK: $line"
 }
 if ($gaps.Count -gt 0) {
     Write-Output 'BOARD-GAP (fill these so IDLE SEATS is right):'
