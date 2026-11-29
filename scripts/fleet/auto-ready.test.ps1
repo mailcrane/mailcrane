@@ -123,6 +123,11 @@ $r = Invoke-AutoReady -Body "No issue: a docs note.`n$line"
 Check ($r.Ready) "No issue with a reason goes ready ($($r.Out))"
 $r = Invoke-AutoReady -Body "No issue:`n`n$line"
 Check (-not $r.Ready) "No issue with no reason on its line keeps it a draft ($($r.Out))"
+# Review round 1: an empty "remaining:" isn't what's left (merge.ps1 refuses it too), and ~~~ code is code.
+$r = Invoke-AutoReady -Body "Part of #5, remaining:`n$line"
+Check (-not $r.Ready) "an empty remaining keeps it a draft ($($r.Out))"
+$r = Invoke-AutoReady -Body "~~~`nCloses #1`n~~~`n$line"
+Check (-not $r.Ready) "a Closes inside a ~~~ block doesn't count ($($r.Out))"
 $r = Invoke-AutoReady -Labels 'docs' -Body $line
 Check (-not $r.Ready) "no fleet label: left alone ($($r.Out))"
 $r = Invoke-AutoReady -Head 'def456' -Body $line

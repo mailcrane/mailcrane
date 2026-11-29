@@ -782,8 +782,8 @@ jobs:
           # "No issue: <reason>". HTML comments and fenced code are dropped first; Renovate's are exempt.
           if [ "$author" != app/renovate ]; then
             refs=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body |
-              perl -0pe 's/<!--.*?-->//gs; s/^\s*```.*?^\s*```[^\n]*//gms')
-            if ! printf '%s\n' "$refs" | grep -Ei "\b(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+|^[[:blank:]]*no issue[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bpart of[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+.*(\bremaining[[:blank:]]*:|\bitems?[[:blank:]]+[0-9])" > /dev/null; then
+              perl -0pe 's/<!--.*?-->//gs; s/^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*//gms')
+            if ! printf '%s\n' "$refs" | grep -Ei "\b(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+|^[[:blank:]]*no issue[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bpart of[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+.*(\bremaining[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bitems?[[:blank:]]+[0-9])" > /dev/null; then
               echo "The body names no issue (Closes #n, Part of #n with what's left, or No issue: <reason>): stays a draft (#1075)."
               exit 0
             fi

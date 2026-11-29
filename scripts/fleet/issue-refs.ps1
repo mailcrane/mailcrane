@@ -12,10 +12,12 @@ Dot-source it. A fleet PR's body must have one of these, outside HTML comments a
 CI's auto-ready step mirrors Test-IssueRefs in bash (it checks nothing out); change both together.
 #>
 
-# $Body without HTML comments (the template's) and fenced code blocks, where examples live.
+# HTML comments (the template's) and fenced code blocks (``` or ~~~), where examples live.
+$script:BodyNoisePattern = '(?s)<!--.*?-->|(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[^\r\n]*'
+
+# $Body without its comments and code blocks.
 function Remove-BodyNoise([string] $Body) {
-    $b = [regex]::Replace("$Body", '(?s)<!--.*?-->', '')
-    return [regex]::Replace($b, '(?ms)^\s*```.*?^\s*```[^\r\n]*', '')
+    return [regex]::Replace("$Body", $script:BodyNoisePattern, '')
 }
 
 # The pattern for an issue in this repository: "#n" or "owner/name#n".
@@ -23,10 +25,10 @@ function Get-IssueRefPattern([string] $Repo) {
     return "(?:$([regex]::Escape($Repo)))?#(\d+)\b"
 }
 
-# Every item number in "item 3", "items 2 and 4", "items 1-3".
+# Every item number in "item 3", "items 2 and 4", "items 1, 2, and 4", "item 3 and item 5", "items 1-3".
 function Get-ItemNumbers([string] $Text) {
     $out = @()
-    if ($Text -notmatch '(?i)\bitems?\s+(\d+(?:\s*(?:,|and|&|-|–)\s*\d+)*)') { return , $out }
+    if ($Text -notmatch '(?i)\bitems?\s+(\d+(?:\s*(?:,\s*(?:and|&)?|and|&|-|–)\s*(?:items?\s+)?\d+)*)') { return , $out }
     foreach ($part in [regex]::Matches($Matches[1], '(\d+)\s*[-–]\s*(\d+)|(\d+)')) {
         if ($part.Groups[1].Success) {
             $from = [int]$part.Groups[1].Value; $to = [int]$part.Groups[2].Value

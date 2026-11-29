@@ -15,9 +15,10 @@ links set by hand in the sidebar close nothing. close-issue.ps1 decides the rest
 close anything a person couldn't with close-issue.ps1.
 
 For "Part of #n" (#1075, parsed by issue-refs.ps1), only in a PR the fleet's account opened (rule 96):
-the text after "remaining:" on that line is posted on the issue once (mentions defused), so what's left
-is on record, and "item N" before it (or "items 2 and 4", "items 1-3") ticks those checklist boxes in
-the issue's body, counted over its `- [ ]` lines outside code blocks.
+"item N" before "remaining:" (or "items 2 and 4", "items 1-3") ticks those checklist boxes in the
+issue's body, counted over its `- [ ]` lines outside comments and code, and one comment per issue says
+what's left (the text after "remaining:", mentions defused) and what was ticked. Once per PR and issue:
+a run that finds that comment does nothing.
 
 A refusal is printed and isn't an error. Exit code: 0, or 1 when GitHub couldn't be read or
 close-issue.ps1 hit an error (#871: one item's refusal doesn't fail the run).
@@ -45,29 +46,31 @@ function Invoke-Gh([string[]] $Arguments) {
     return ($out -join "`n")
 }
 
-# The issues a PR body closes, in order, each once. Only this repository's issues.
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
+
+# The issues a PR body closes, in order, each once. Only this repository's issues, and read as the gate
+# reads them (issue-refs.ps1): outside HTML comments and code blocks, the keyword and issue on one line.
 function Get-ClosedIssues([string] $Body) {
-    $repoRef = [regex]::Escape($Repo)
-    $pattern = "(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:$repoRef)?#(\d+)\b"
+    $pattern = "(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t]*:?[ \t]+$(Get-IssueRefPattern $Repo)"
     $seen = @()
-    foreach ($m in [regex]::Matches("$Body", $pattern)) {
+    foreach ($m in [regex]::Matches((Remove-BodyNoise $Body), $pattern)) {
         $n = [int]$m.Groups[1].Value
         if ($seen -notcontains $n) { $seen += $n }
     }
     return , $seen
 }
 
-. (Join-Path $PSScriptRoot 'issue-refs.ps1')
-
-# $Body with checklist items $Items ticked, counted 1-based over the body's `- [ ]` lines outside fenced
-# code blocks (the whole body, not only a follow-up list).
+# $Body with checklist items $Items ticked, counted 1-based over the body's `- [ ]` lines as a reader sees
+# them: lines inside HTML comments or code blocks don't count (the whole body, not only a follow-up list).
 function Set-Ticked([string] $Body, [int[]] $Items) {
+    $hidden = [regex]::Matches($Body, $script:BodyNoisePattern)
     $lines = $Body -split "`n"
     $k = 0
-    $inCode = $false
+    $at = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '^\s*```') { $inCode = -not $inCode; continue }
-        if ($inCode) { continue }
+        $start = $at
+        $at += $lines[$i].Length + 1
+        if (@($hidden | Where-Object { $start -ge $_.Index -and $start -lt $_.Index + $_.Length }).Count -gt 0) { continue }
         if ($lines[$i] -match '^(\s*[-*]\s+)\[( |x|X)\](.*)$') {
             $k++
             if ($Items -contains $k) { $lines[$i] = "$($Matches[1])[x]$($Matches[3])" }
@@ -76,44 +79,60 @@ function Set-Ticked([string] $Body, [int[]] $Items) {
     return ($lines -join "`n")
 }
 
-# Posts what's left and ticks the items for a merged fleet PR's "Part of #n" lines (#1075). Errors add to
-# $script:errors; what it does is printed.
+# For a merged fleet PR's "Part of #n" lines (#1075): per issue, ticks the items named and posts one
+# comment saying what's left and what was ticked. That comment is the record: a later run that finds it
+# (the same merged PR can come up in more than one push) does nothing, so a box a person unticked stays
+# unticked and nothing is posted twice. Ticking rewrites the issue's body as read a moment before; an
+# edit landing in between is lost (accepted: the window is one API call). Errors add to $script:errors.
 function Update-PartOf($Pr) {
     $fleet = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
     if (-not $fleet -or "$($Pr.user.login)" -ne $fleet) { return }
+    $byIssue = [ordered]@{}
     foreach ($ref in (Get-PartRefs "$($Pr.body)" $Repo)) {
-        $n = $ref.Issue
-        if ($ref.Remaining) {
-            $left = $ref.Remaining
+        # A string key: an [ordered] dictionary reads an int key as a position.
+        $key = "$($ref.Issue)"
+        if (-not $byIssue.Contains($key)) { $byIssue[$key] = @{ Left = @(); Items = @() } }
+        if ($ref.Remaining) { $byIssue[$key].Left += $ref.Remaining }
+        $byIssue[$key].Items += $ref.Items
+    }
+    $tag = "close-merged: #$($Pr.number) |"
+    foreach ($n in $byIssue.Keys) {
+        $left = ($byIssue[$n].Left -join '; ')
+        $items = @($byIssue[$n].Items | Select-Object -Unique)
+        if (-not $left -and $items.Count -eq 0) { continue }
+        $marker = "**auto-close:** #$($Pr.number) merged, part of this issue."
+        # Every page of comments, the marker counted with jq. A failed read is an error, not "not yet".
+        $found = Invoke-Gh @('api', '--paginate', "repos/$Repo/issues/$n/comments", '--jq', ".[] | select(.body | startswith(`"$marker`")) | .id")
+        if ($null -eq $found) { Write-Output "$tag can't read #$n's comments."; $script:errors++; continue }
+        if ("$found".Trim()) { Write-Output "$tag done on #$n already"; continue }
+        $note = $marker
+        if ($left) {
             if ($left.Length -gt 500) { $left = $left.Substring(0, 500) + '...' }
             # Mentions are defused, so the workflow notifies nobody (a zero-width space after each @).
-            $left = $left.Replace('@', "@$([char]0x200B)")
-            $marker = "**auto-close:** #$($Pr.number) merged, part of this issue."
-            # Once per PR and issue: the same merged PR can come up in more than one push.
-            $seen = Invoke-Gh @('api', "repos/$Repo/issues/$n/comments?per_page=100", '--jq', '[.[].body]')
-            if ($seen -and "$seen".Contains($marker)) {
-                Write-Output "close-merged: #$($Pr.number) | what's left is on #$n already"
-            } elseif ($DryRun) {
-                Write-Output "close-merged: #$($Pr.number) | would post what's left on #$n"
-            } elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', "$marker Remaining: $left"))) {
-                Write-Output "close-merged: #$($Pr.number) | can't post what's left on #$n."; $script:errors++
-            } else {
-                Write-Output "close-merged: #$($Pr.number) | posted what's left on #$n"
-            }
+            $note += " Remaining: $($left.Replace('@', "@$([char]0x200B)"))"
         }
-        if ($ref.Items.Count -gt 0) {
+        if ($items.Count -gt 0) {
             $raw = Invoke-Gh @('api', "repos/$Repo/issues/$n")
-            if ($null -eq $raw) { Write-Output "close-merged: #$($Pr.number) | can't read #$n to tick items."; $script:errors++; continue }
+            if ($null -eq $raw) { Write-Output "$tag can't read #$n to tick items."; $script:errors++; continue }
             $body = "$(($raw | ConvertFrom-Json).body)"
-            $ticked = Set-Ticked $body $ref.Items
-            if ($ticked -eq $body) { Write-Output "close-merged: #$($Pr.number) | #$n's items $($ref.Items -join ', ') are ticked already or missing"; continue }
-            if ($DryRun) {
-                Write-Output "close-merged: #$($Pr.number) | would tick #$n's items $($ref.Items -join ', ')"
+            $ticked = Set-Ticked $body $items
+            if ($ticked -eq $body) {
+                Write-Output "$tag #$n's items $($items -join ', ') are ticked already or missing"
+            } elseif ($DryRun) {
+                Write-Output "$tag would tick #$n's items $($items -join ', ')"
             } elseif ($null -eq (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/issues/$n", '-f', "body=$ticked"))) {
-                Write-Output "close-merged: #$($Pr.number) | can't tick #$n's items."; $script:errors++
+                Write-Output "$tag can't tick #$n's items."; $script:errors++; continue
             } else {
-                Write-Output "close-merged: #$($Pr.number) | ticked #$n's items $($ref.Items -join ', ')"
+                Write-Output "$tag ticked #$n's items $($items -join ', ')"
             }
+            $note += " Items: $($items -join ', ')."
+        }
+        if ($DryRun) {
+            Write-Output "$tag would post on #$n"
+        } elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', $note))) {
+            Write-Output "$tag can't post on #$n."; $script:errors++
+        } else {
+            Write-Output "$tag posted on #$n"
         }
     }
 }
