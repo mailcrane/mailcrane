@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.datastore.preferences.core.Preferences
 import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.push.UnifiedPushState
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -50,7 +51,7 @@ class SettingsRegistryTest {
         }
         assertEquals("keys are unique", registered.size, settingsRegistry.size)
         // The push switch is kept in its own SharedPreferences file (#816 review).
-        val push = app.mailcrane.push.UnifiedPushState::class.java
+        val push = UnifiedPushState::class.java
 
         fun const(name: String) = push.getDeclaredField(name).apply { isAccessible = true }.get(null) as String
         assertTrue("push switch", "${const("FILE")}.${const("KEY_ENABLED")}" in registered)
