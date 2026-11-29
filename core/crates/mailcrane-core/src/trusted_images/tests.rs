@@ -184,3 +184,47 @@ fn the_list_round_trips_and_ignores_repeats() {
         "wasn't trusted"
     );
 }
+
+/// #978 review: each half of the rule on its own, and DMARC only for exactly the From domain.
+#[test]
+fn dkim_alone_or_dmarc_alone_for_exactly_the_from_domain() {
+    let (store, account) = store();
+    trust(&store, account, TrustKind::Domain, "example.net", NOW).expect("trusted");
+    let message = |results: &str| {
+        let raw = format!(
+            "Authentication-Results: mx1.example.org; {results}\r\n\
+             Received: from out.example.net by mx2.example.org with ESMTPS; \
+             Wed, 25 Nov 2026 08:00:00 +0000\r\n\
+             From: Ana <ana@example.net>\r\nTo: bob@example.org\r\nSubject: x\r\n\r\nx\r\n"
+        );
+        mailcrane_mime::parse_message(raw.as_bytes()).expect("parses")
+    };
+    for (results, want) in [
+        ("dkim=pass header.d=example.net; dmarc=none", true),
+        ("dkim=none; dmarc=pass header.from=example.net", true),
+        // DMARC passed, but for another domain than the From's.
+        (
+            "dkim=fail header.d=example.net; dmarc=pass header.from=other.example",
+            false,
+        ),
+        ("dkim=none; dmarc=pass header.from=mail.example.net", false),
+        // A subdomain's signature first doesn't hide the domain's own.
+        (
+            "dkim=pass header.d=mail.example.net; dkim=pass header.d=example.net; dmarc=none",
+            true,
+        ),
+        ("dkim=pass header.d=mail.example.net; dmarc=none", false),
+        (
+            "spf=pass smtp.mailfrom=example.net; dkim=none; dmarc=none",
+            false,
+        ),
+    ] {
+        let m = message(results);
+        assert_eq!(
+            images_allowed(&store, account, &m, None).expect("read"),
+            want,
+            "{results}"
+        );
+        assert_eq!(image_trust_offer(&m, None).is_some(), want, "{results}");
+    }
+}

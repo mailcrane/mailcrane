@@ -13,7 +13,7 @@
 //! domains as A-labels, and CR, LF, NUL or more than [`MAX_VALUE_LEN`]
 //! characters refused. Nothing about the list is logged.
 
-use mailcrane_mime::auth::{summarize, trusted_results_with, AuthResult};
+use mailcrane_mime::auth::{dkim_pass_domains, summarize, trusted_results_with, AuthResult};
 use mailcrane_mime::ParsedMessage;
 use mailcrane_store::{AccountId, Store, StoreError, TrustKind, TrustedImageSender};
 
@@ -98,7 +98,12 @@ pub fn image_trust_offer(
             .is_some_and(|d| d == domain)
     };
     let dmarc = auth.dmarc == AuthResult::Pass && same(&auth.dmarc_domain);
-    let dkim = auth.dkim == AuthResult::Pass && same(&auth.dkim_domain);
+    // Any DKIM pass for exactly the From domain, not only the first aligned one: a subdomain's
+    // signature listed first mustn't hide the domain's own (#978 review).
+    let dkim = dkim_pass_domains(header)
+        .iter()
+        .filter_map(|d| normalize_domain(d))
+        .any(|d| d == domain);
     (dmarc || dkim).then_some(TrustOffer { address, domain })
 }
 
