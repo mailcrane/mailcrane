@@ -246,7 +246,7 @@ class ConversationViewModelTest {
     fun aFailedReadNeverEmptiesTheConversation() =
         runTest {
             val core = FakeThreadCore()
-            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD)
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
             val shown = vm.messages.value
             assertTrue("loaded", !shown.isNullOrEmpty())
             core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
