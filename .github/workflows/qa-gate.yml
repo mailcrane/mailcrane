@@ -9,8 +9,11 @@
 # auto-queue check QA's pass on the head themselves.
 #
 # Triggers: label changes (QA's qa-pass.ps1 adds a label, which raises one),
-# and CI finishing on a PR, which covers the needs-qa label CI's labeller adds
-# with the workflow token (that raises no event of its own).
+# opening a PR, and a dispatch from CI's labeller for each new head of a PR that
+# has needs-qa (#1045). The labeller adds needs-qa with the workflow token, which
+# raises no label event, but a workflow_dispatch from that token does run. This
+# used to run on every CI completion (about 64 runs an hour, most for PRs that
+# don't need QA); now it runs only for PRs it concerns.
 #
 # It also re-runs the failed jobs of the head's CI run when `no-changelog` is
 # added or removed (#840 review): CI's fragment check reads the labels as they
@@ -27,21 +30,27 @@ name: QA gate
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] main's scripts only; nothing from the PR is checked out or run
     types: [opened, reopened, labeled, unlabeled]
-  workflow_run: # zizmor: ignore[dangerous-triggers] main's scripts only; the PR is read through the API as data
-    workflows: [CI]
-    types: [completed]
+  # From CI's label job (#1045). The input is checked (digits only, an open fleet PR) before anything
+  # is written, and passed through env, never into a script.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: qa-gate-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
+  # One group per PR for label events and dispatches alike, so two can't both post (#1045).
+  group: qa-gate-${{ github.event.pull_request.number || inputs.pr }}
   cancel-in-progress: true
 
 jobs:
   qa-gate:
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
-      (github.event_name == 'pull_request_target' || github.event.workflow_run.event == 'pull_request')
+      (github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -61,15 +70,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           FLEET: ${{ vars.FLEET_ACCOUNT }}
-          PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
         run: |
           set -eu
-          [ -n "$PR" ] || { echo "no pull request for this run"; exit 0; }
-          # The PR's head now, not the event's: a later push moves it.
+          # A dispatched pr is checked before use: digits only (#1045).
+          case "$PR" in
+            "" | *[!0-9]*) echo "::error title=qa-gate::pr must be a pull request number (digits only)"; exit 1 ;;
+          esac
+          # The PR's head now, from the API: under a dispatch GITHUB_SHA is main's tip, not the PR's.
           pr="$(gh api "repos/$REPO/pulls/$PR")"
           if [ "$(printf '%s' "$pr" | jq -r .state)" != open ]; then echo "#$PR isn't open"; exit 0; fi
           head="$(printf '%s' "$pr" | jq -r .head.sha)"
           labels="$(printf '%s' "$pr" | jq -c '[.labels[].name]')"
+          # A dispatch writes only on a fleet PR (anyone with actions: write could dispatch any number).
+          if [ "$EVENT" = workflow_dispatch ] && ! printf '%s' "$labels" | jq -e 'index("fleet")' >/dev/null; then
+            echo "#$PR isn't a fleet PR: nothing to set"; exit 0
+          fi
           echo "#$PR head $head labels: $labels"
           # QA's pass on this exact head, set by the fleet's account. Without
           # FLEET_ACCOUNT nothing counts (#762 review).
@@ -86,9 +103,13 @@ jobs:
             state=pending
             description="Waiting for QA on this commit (qa-pass.ps1 records it)"
           fi
+          # The head again, just before posting: if a push moved it meanwhile, its own CI run dispatches
+          # this again, so nothing is written on a head that's no longer the PR's.
+          now="$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)"
+          if [ "$now" != "$head" ]; then echo "#$PR moved from $head to $now: left for its next run"; exit 0; fi
           gh api -X POST "repos/$REPO/statuses/$head" -f state="$state" -f context=qa-gate \
             -f description="$description" >/dev/null
-          echo "qa-gate: $state"
+          echo "qa-gate: $state on $head"
 
       - name: Re-run CI's failed jobs after no-changelog changes
         if: >-

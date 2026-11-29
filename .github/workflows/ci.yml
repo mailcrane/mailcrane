@@ -270,6 +270,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      # Only to start the QA gate for a PR with needs-qa (#1045); no build code runs in this job.
+      actions: write
     steps:
       # main's rules, not the PR's (see the top of this file).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -278,6 +280,7 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - name: Label by path
+        id: label
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -324,6 +327,13 @@ jobs:
           fi
           want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" | paste -sd, -)"
           echo "labels: ${want:-none}"
+          # The QA gate concerns this head when the PR has needs-qa, wanted now or already there (a
+          # push that changes the app removed QA's label above, so its gate goes back to pending).
+          # Written before any label edit, so the next step still starts the gate if an edit fails.
+          qa=false
+          if printf '%s' "$want" | grep -q 'needs-qa'; then qa=true; fi
+          if gh_retry api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx 'needs-qa'; then qa=true; fi
+          echo "qa=$qa" >> "$GITHUB_OUTPUT"
           [ -z "$want" ] && exit 0
           # qa-light never stays beside needs-qa: it would let the change past qa-gate.
           if printf '%s' "$want" | grep -q 'needs-qa'; then
@@ -331,6 +341,22 @@ jobs:
           else
             gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want"
           fi
+      # Starts the QA gate on this head for a PR that needs QA (#1045), instead of the gate running
+      # after every CI run. always(): even when a label edit above failed after needs-qa was decided.
+      - name: Start the QA gate
+        if: always() && steps.label.outputs.qa == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          for try in 1 2; do
+            if gh workflow run qa-gate.yml --repo "$REPO" -f pr="$PR"; then echo "QA gate started for #$PR"; exit 0; fi
+            echo "::warning title=QA gate::couldn't start it for #$PR (try $try)"
+            [ "$try" = 1 ] && sleep 10
+          done
+          exit 1
 
   lint:
     needs: changes
