@@ -352,17 +352,28 @@ mod account {
             fn exit(&self, _: &tracing::span::Id) {}
         }
 
+        /// The capture, installed as this test binary's global subscriber on first use.
+        fn global_capture() -> LogCapture {
+            static CAPTURE: std::sync::OnceLock<LogCapture> = std::sync::OnceLock::new();
+            CAPTURE
+                .get_or_init(|| {
+                    let capture = LogCapture::default();
+                    tracing::subscriber::set_global_default(capture.clone())
+                        .expect("no other global subscriber in this test binary");
+                    capture
+                })
+                .clone()
+        }
+
         const ALERT: &str = "Application-specific password required";
 
         #[tokio::test]
         async fn an_imap_alert_comes_beside_the_refusal_and_never_reaches_a_log() {
             // #885: Gmail's `NO [ALERT] …` has no RFC 5530 code, so the outcome stays the
             // generic credentials failure; the server's words come beside it, cleaned.
-            let capture = LogCapture::default();
-            let _guard = tracing::subscriber::set_default(capture.clone());
-            // Call sites another test reached first, with no subscriber, cache "off":
-            // re-ask them, or the capture would miss events and prove nothing.
-            tracing::callsite::rebuild_interest_cache();
+            // The binary's global subscriber, installed once: a per-thread one misses
+            // events when tests run on parallel threads (seen on Windows CI).
+            let capture = global_capture();
             let servers = servers(&[Fault::RejectLoginWithAlert(ALERT.into())], &[]).await;
             let config = config_for(&servers, Security::Tls, Security::StartTls);
             let refusal = check_account_reporting(&config, &pw(PASSWORD), &options_for(&servers))

@@ -15,6 +15,8 @@ interface MailcraneCore {
      * password in secure storage. Returns the new account's id.
      *
      * @throws AddAccountException when anything fails; nothing is saved in that case.
+     * @throws SetupRefusedException instead when the IMAP server also sent its own words (`[ALERT]`, #885):
+     *   it wraps the [AddAccountException] as `error`, with the sanitised `serverMessage` beside it.
      */
     suspend fun addAccountManual(
         config: ManualAccountConfig,
