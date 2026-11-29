@@ -95,6 +95,7 @@ query($q: String!, $after: String) {
         mergedAt
         body
         labels(first: 30) { nodes { name } }
+        files(first: 100) { nodes { path } }
         timelineItems(first: 20, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT]) {
           nodes { ... on AddedToMergeQueueEvent { createdAt } }
         }
@@ -375,8 +376,9 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
     """The exit-criteria timings for merged PRs: one definition shared with the coach's reports (#689).
 
     - ready: the latest of, on the merged head, the fleet's REVIEW_STATUS, ci-ok passing and, for a PR
-      CI labelled needs-qa or area:android, the fleet's QA_STATUS. An Android PR waiting on QA isn't
-      waiting on the lead.
+      changing android/ (from its diff, its labels or QA's own status), the fleet's QA_STATUS. An
+      Android PR waiting on QA isn't waiting on the lead; one merged without that status (QA by label,
+      before #820) isn't counted.
     - lead wait: from ready to the first merge-queue entry after it; p90 target < 5 min. A PR whose own
       "Depends on #N" names a PR merged after its ready time is left out: it was waiting on N.
     - cleared to merged: from REVIEW_STATUS to the merge; p90 target <= 30 min (it includes the queue).
@@ -413,7 +415,13 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
                 "merged_at": merged_at,
                 "cleared": fleet_status_times(contexts, REVIEW_STATUS, fleet),
                 "qa": fleet_status_times(contexts, QA_STATUS, fleet),
-                "android": bool(labels & {"needs-qa", "area:android"}),
+                # QA is required for an android/ change. Decided from the diff, the label or QA's own
+                # status: PRs opened before CI's labeller (#620) have no needs-qa label (#789).
+                "android": bool(labels & {"needs-qa", "area:android"})
+                or any(
+                    isinstance(f, dict) and str(f.get("path", "")).startswith("android/")
+                    for f in ((pr.get("files") or {}).get("nodes") or [])
+                ),
                 "green": [
                     t for t in (
                         parse_time(c.get("completedAt"))
@@ -448,7 +456,7 @@ def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
             continue
         seen["green"] += 1
         ready = max(cleared_at, max(pr["green"]))
-        if pr["android"]:
+        if pr["android"] or pr["qa"]:
             seen["android"] += 1
             if not pr["qa"]:
                 continue  # merged without QA's status: not something the lead waited on

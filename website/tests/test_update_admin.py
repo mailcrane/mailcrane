@@ -360,7 +360,8 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=(), labels=(), qa=None, body=""):
+def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=(), labels=(), qa=None, body="",
+            files=("website/x.md",)):
     statuses = []
     if cleared:
         statuses.append({"context": "mailbot-review/cleared", "state": "SUCCESS", "createdAt": cleared,
@@ -376,6 +377,7 @@ def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=(
         "mergedAt": merged,
         "body": body,
         "labels": {"nodes": [{"name": name} for name in labels]},
+        "files": {"nodes": [{"path": path} for path in files]},
         "timelineItems": {"nodes": [{"createdAt": t} for t in queued]},
         "commits": {"nodes": [{"commit": {"status": {"contexts": statuses},
                                           "statusCheckRollup": {"contexts": {"nodes": checks}}}}]},
@@ -397,6 +399,14 @@ class LeadWaitTest(unittest.TestCase):
             # Android merged with no QA status: not a lead wait.
             pr_node(8, "2026-11-29T11:10:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:01:00Z",
                     queued=["2026-11-29T10:30:00Z"], labels=["area:android"]),
+            # #789's case: an android/ diff with no label (before the labeller), QA passed at 10:50 and
+            # queued 10:51 -> 1 min from QA's pass, not 50 from green.
+            pr_node(11, "2026-11-29T11:20:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:01:00Z",
+                    queued=["2026-11-29T10:51:00Z"], qa="2026-11-29T10:50:00Z",
+                    files=["android/gradle.properties"]),
+            # An android/ diff, no label and no QA status (QA by label, before #820): not counted.
+            pr_node(12, "2026-11-29T11:20:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:01:00Z",
+                    queued=["2026-11-29T11:00:00Z"], files=["android/app/build.gradle.kts", "docs/x.md"]),
         ]}},
         {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
             # A website PR: no queue, so only cleared to merged (10 min).
@@ -435,15 +445,16 @@ class LeadWaitTest(unittest.TestCase):
         # The last 24 h would start at 28 Nov 12:00; the window never starts before #700 (21:29).
         self.assertIn("merged:>=2026-11-28T21:29:00Z", calls[0]["q"])
         self.assertEqual(exit_["since"], "2026-11-28T21:29:00Z")
-        # Counted: #1 (2), #7 (1, from QA's pass), #4 (30, first entry after ready), #5 (10), #10 (2).
-        self.assertEqual(exit_["lead_wait_count"], 5)
+        # Counted: #1 (2), #7 (1, from QA's pass), #11 (1, android from its diff), #4 (30, first entry
+        # after ready), #5 (10), #10 (2).
+        self.assertEqual(exit_["lead_wait_count"], 6)
         self.assertEqual(exit_["lead_wait_median"], 2.0)
         self.assertEqual(exit_["lead_wait_p90"], 30.0)
         self.assertEqual(exit_["lead_wait_worst"], [{"number": 4, "minutes": 30.0}, {"number": 5, "minutes": 10.0},
                                                     {"number": 1, "minutes": 2.0}])
-        # Cleared to merged: #1 30, #7 70, #8 70, #3 10, #4 60, #5 40, #9 55, #10 30.
-        self.assertEqual(exit_["cleared_to_merged_count"], 8)
-        self.assertEqual(exit_["cleared_to_merged_p90"], 70.0)
+        # Cleared to merged: #1 30, #7 70, #8 70, #11 80, #12 80, #3 10, #4 60, #5 40, #9 55, #10 30.
+        self.assertEqual(exit_["cleared_to_merged_count"], 10)
+        self.assertEqual(exit_["cleared_to_merged_p90"], 80.0)
 
     def test_the_window_is_24_hours_once_past_the_floor(self) -> None:
         query, calls = self.fake()
@@ -457,7 +468,7 @@ class LeadWaitTest(unittest.TestCase):
     def test_exit_in_the_data_fits_the_schema(self) -> None:
         query, _ = self.fake()
         data = admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA, None, None, query)
-        self.assertEqual(data["exit"]["lead_wait_count"], 5)
+        self.assertEqual(data["exit"]["lead_wait_count"], 6)
         self.assertEqual(admin.check(data, admin.load_schema()), [])
         # Without a query function (or a fleet account) the section is null, not an error.
         self.assertIsNone(admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA)["exit"])
