@@ -4,79 +4,65 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.ui.components.AccountDot
 
+/** Up to this many accounts show as rows on the top level; more collapse into one "Accounts (N)" row (#774). */
+const val ACCOUNT_ROWS_MAX = 4
+
 /**
- * The saved accounts, with Add and Remove (M4-01). Removing asks first. Tapping a row opens that
- * account's own settings page ([onOpen], #396). The address shows under the name only when it differs.
+ * The saved accounts at the top of Settings (M4-01, #774), with Add. Tapping a row opens that account's own page
+ * ([onOpen], #396), where it can be removed. With more than [ACCOUNT_ROWS_MAX], one "Accounts (N)" row opens the
+ * whole list ([onShowAll]). The address shows under the name only when it differs.
  */
 @Composable
 internal fun AccountsSection(
     accounts: List<AccountSummary>,
     onAdd: () -> Unit,
-    onRemove: (Long) -> Unit,
     onOpen: (Long) -> Unit = {},
+    onShowAll: () -> Unit = {},
 ) {
-    val openLabel = stringResource(R.string.accounts_open_settings)
-    var removing by rememberSaveable { mutableStateOf<Long?>(null) }
     Column(Modifier.fillMaxWidth().testTag("accounts-section")) {
-        Text(
-            text = stringResource(R.string.accounts_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
-        accounts.forEach { account ->
+        SectionHeading(R.string.accounts_title)
+        if (accounts.size > ACCOUNT_ROWS_MAX) {
             ListItem(
-                leadingContent = { AccountDot(account.color.toInt()) },
-                headlineContent = { Text(accountName(account)) },
-                supportingContent = if (showsAddressApart(account)) ({ Text(account.email) }) else null,
-                trailingContent = {
-                    TextButton(onClick = { removing = account.id }) { Text(stringResource(R.string.accounts_remove)) }
-                },
-                modifier =
-                    Modifier
-                        .clickable(onClickLabel = openLabel) { onOpen(account.id) }
-                        .testTag("account-row-${account.id}"),
+                headlineContent = { Text(stringResource(R.string.settings_accounts_count, accounts.size)) },
+                modifier = Modifier.clickable(onClick = onShowAll).testTag("accounts-all"),
             )
+        } else {
+            AccountRows(accounts, onOpen)
         }
         TextButton(onClick = onAdd, modifier = Modifier.padding(horizontal = 8.dp)) {
             Text(stringResource(R.string.accounts_add))
         }
     }
-    val target = accounts.firstOrNull { it.id == removing }
-    if (target != null) {
-        AlertDialog(
-            onDismissRequest = { removing = null },
-            title = { Text(stringResource(R.string.accounts_remove_title, target.email)) },
-            text = { Text(stringResource(R.string.accounts_remove_text)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    removing = null
-                    onRemove(target.id)
-                }) { Text(stringResource(R.string.accounts_remove)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { removing = null }) { Text(stringResource(R.string.accounts_cancel)) }
-            },
+}
+
+/** One row per account, each opening its page. */
+@Composable
+internal fun AccountRows(
+    accounts: List<AccountSummary>,
+    onOpen: (Long) -> Unit,
+) {
+    val openLabel = stringResource(R.string.accounts_open_settings)
+    accounts.forEach { account ->
+        ListItem(
+            leadingContent = { AccountDot(account.color.toInt()) },
+            headlineContent = { Text(accountName(account)) },
+            supportingContent = if (showsAddressApart(account)) ({ Text(account.email) }) else null,
+            modifier =
+                Modifier
+                    .clickable(onClickLabel = openLabel) { onOpen(account.id) }
+                    .testTag("account-row-${account.id}"),
         )
     }
 }

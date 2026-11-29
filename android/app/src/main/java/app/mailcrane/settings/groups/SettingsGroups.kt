@@ -1,0 +1,170 @@
+package app.mailcrane.settings.groups
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import app.mailcrane.R
+import app.mailcrane.settings.AppearanceSettings
+import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
+import app.mailcrane.settings.SettingsScreenId
+import app.mailcrane.settings.SwipeSettings
+import kotlinx.coroutines.delay
+
+/**
+ * The registry key ([app.mailcrane.settings.settingsRegistry]) Search opened this group for, so that row is shown
+ * and highlighted for a second. `SettingsGroupsTest` checks every app-wide key is on its registry screen, and only
+ * there.
+ */
+internal val LocalSettingsHighlight = staticCompositionLocalOf<String?> { null }
+
+/** How long a row Search opened stays highlighted. */
+private const val HIGHLIGHT_MILLIS = 1_000L
+
+/**
+ * Wraps the rows for [keys]: when Search opened this screen for one of them, it scrolls into view and is
+ * highlighted for a second (#774). Rows inside a shared section (Reading, App lock) are highlighted as that section.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun Highlightable(
+    keys: List<String>,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val target = LocalSettingsHighlight.current
+    val opened = target != null && target in keys
+    val requester = remember { BringIntoViewRequester() }
+    var lit by remember(opened) { mutableStateOf(opened) }
+    LaunchedEffect(opened) {
+        if (opened) {
+            requester.bringIntoView()
+            delay(HIGHLIGHT_MILLIS)
+            lit = false
+        }
+    }
+    val tint by animateColorAsState(
+        if (lit) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
+        label = "settings-highlight",
+    )
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(requester)
+            .drawWithContent {
+                drawContent()
+                drawRect(tint)
+            }.then(if (opened) Modifier.testTag("settings-highlight") else Modifier),
+    ) {
+        Column(Modifier.fillMaxWidth(), content = content)
+    }
+}
+
+/** A group's screen: its title, Back, and its rows scrolling under them. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun GroupScaffold(
+    title: Int,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(title)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_mc_back),
+                            contentDescription = stringResource(R.string.settings_back),
+                        )
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()),
+            content = content,
+        )
+    }
+}
+
+/** The app-wide settings the group screens show and change. */
+data class GroupSettings(
+    val appearance: AppearanceSettings = AppearanceSettings(),
+    val swipe: SwipeSettings = SwipeSettings(),
+    val undoSendSeconds: Int = DEFAULT_UNDO_SEND_SECONDS,
+    val onUndoSendChange: (Int) -> Unit = {},
+    val cleanLinks: Boolean = true,
+    val onCleanLinksChange: (Boolean) -> Unit = {},
+    val confirmLinks: Boolean = true,
+    val onConfirmLinksChange: (Boolean) -> Unit = {},
+    val hideOutside: Boolean = false,
+    val onHideOutsideChange: (Boolean) -> Unit = {},
+)
+
+/**
+ * The sections that read their own settings (through Hilt): the screen passes the real ones, tests stand-ins.
+ * [startView] is null when there's no account to start on.
+ */
+data class GroupSections(
+    val reading: @Composable () -> Unit = {},
+    val startView: (@Composable () -> Unit)? = null,
+    val notifications: @Composable () -> Unit = {},
+    val push: @Composable () -> Unit = {},
+    val appLock: @Composable () -> Unit = {},
+    val advanced: @Composable () -> Unit = {},
+    val debugTools: @Composable () -> Unit = {},
+)
+
+/** The screen of group [screen]; Top, About and Account aren't groups and show nothing here. */
+@Composable
+fun SettingsGroupScreen(
+    screen: SettingsScreenId,
+    settings: GroupSettings,
+    sections: GroupSections,
+    onBack: () -> Unit,
+) {
+    when (screen) {
+        SettingsScreenId.InboxAndReading -> InboxAndReadingScreen(settings.appearance, sections, onBack)
+        SettingsScreenId.Writing -> WritingScreen(settings.undoSendSeconds, settings.onUndoSendChange, onBack)
+        SettingsScreenId.SwipeActions -> SwipeActionsScreen(settings.swipe, onBack)
+        SettingsScreenId.Notifications -> NotificationsScreen(sections, onBack)
+        SettingsScreenId.Appearance -> AppearanceScreen(settings.appearance, onBack)
+        SettingsScreenId.PrivacyAndSecurity -> PrivacyAndSecurityScreen(settings, sections, onBack)
+        SettingsScreenId.Advanced -> AdvancedScreen(sections, onBack)
+        SettingsScreenId.Encryption,
+        SettingsScreenId.Top,
+        SettingsScreenId.About,
+        SettingsScreenId.Account,
+        -> Unit
+    }
+}

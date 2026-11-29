@@ -155,7 +155,7 @@ class A11yScreensTest {
     @Test
     fun settings() =
         checkAtBothScales("settings") {
-            run { SettingsContent(cleanLinks = true, onCleanLinksChange = {}, onBack = {}) }
+            run { SettingsContent(onBack = {}) }
         }
 
     @Test

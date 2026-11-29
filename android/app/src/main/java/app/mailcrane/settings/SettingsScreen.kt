@@ -9,32 +9,30 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -46,7 +44,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
-import app.mailcrane.ui.theme.dynamicColorAvailable
+import app.mailcrane.settings.groups.AllAccountsScreen
+import app.mailcrane.settings.groups.DENSITY_CHOICES
+import app.mailcrane.settings.groups.GroupSections
+import app.mailcrane.settings.groups.GroupSettings
+import app.mailcrane.settings.groups.LocalSettingsHighlight
+import app.mailcrane.settings.groups.SettingsGroupScreen
+import app.mailcrane.settings.groups.THEME_CHOICES
+import app.mailcrane.settings.groups.undoSendLabel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -151,9 +156,10 @@ class SettingsViewModel
     }
 
 /**
- * The app's settings. Per-account options (signature, Sent copy, colour, Advanced) live on each
- * account's own page, opened from its row under Accounts (#396). Rules still opens the rules of
- * the mailbox open behind Settings, and names that account ([rulesAccount], #500).
+ * The app's settings (#772): a short list of groups, each opening its own screen, under the accounts. Per-account
+ * options live on each account's own page, opened from its row (#396). Search in the top bar opens a setting's
+ * group with its row highlighted (#774). Rules still opens the rules of the mailbox open behind Settings, and names
+ * that account ([rulesAccount], #500), until it moves to the account page (#775).
  */
 @Composable
 fun SettingsScreen(
@@ -169,13 +175,34 @@ fun SettingsScreen(
 ) {
     // Made before the pages below replace the list, so Back from them lands where the user was.
     val listScroll = rememberScrollState()
-    var showAbout by rememberSaveable { mutableStateOf(false) }
-    if (showAbout) {
-        BackHandler { showAbout = false }
-        AboutScreen(onBack = { showAbout = false })
+    var screen by rememberSaveable { mutableStateOf(SettingsScreenId.Top) }
+    var highlight by rememberSaveable { mutableStateOf<String?>(null) }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var allAccounts by rememberSaveable { mutableStateOf(false) }
+    var openAccount by rememberSaveable { mutableStateOf<Long?>(null) }
+    if (searching) {
+        BackHandler { searching = false }
+        SettingsSearchScreen(
+            onOpen = { target, key, accountId ->
+                searching = false
+                when (target) {
+                    SettingsScreenId.Account -> openAccount = accountId
+                    SettingsScreenId.Top -> Unit
+                    else -> {
+                        screen = target
+                        highlight = key
+                    }
+                }
+            },
+            onBack = { searching = false },
+        )
         return
     }
-    var openAccount by rememberSaveable { mutableStateOf<Long?>(null) }
+    if (screen == SettingsScreenId.About) {
+        BackHandler { screen = SettingsScreenId.Top }
+        AboutScreen(onBack = { screen = SettingsScreenId.Top })
+        return
+    }
     val account = accounts.firstOrNull { it.id == openAccount }
     if (account != null) {
         BackHandler { openAccount = null }
@@ -185,6 +212,11 @@ fun SettingsScreen(
             onRemove = onRemoveAccount,
             onChanged = onAccountsChanged,
         )
+        return
+    }
+    if (allAccounts && onAddAccount != null) {
+        BackHandler { allAccounts = false }
+        AllAccountsScreen(accounts, onAddAccount, onOpen = { openAccount = it }, onBack = { allAccounts = false })
         return
     }
     val cleanLinks by viewModel.cleanLinks.collectAsStateWithLifecycle()
@@ -208,90 +240,151 @@ fun SettingsScreen(
     val hideOutside by viewModel.hideContentOutsideApp.collectAsStateWithLifecycle()
     val swipeRight by viewModel.swipeRight.collectAsStateWithLifecycle()
     val swipeLeft by viewModel.swipeLeft.collectAsStateWithLifecycle()
+    if (screen != SettingsScreenId.Top) {
+        val back = {
+            screen = SettingsScreenId.Top
+            highlight = null
+        }
+        BackHandler(onBack = back)
+        val settings =
+            GroupSettings(
+                appearance =
+                    AppearanceSettings(
+                        mode = themeMode,
+                        dynamicColor = dynamicColor,
+                        darkMessageBodies = darkBodies,
+                        groupByConversation = grouped,
+                        onGroupByConversationChange = viewModel::setGroupByConversation,
+                        density = density,
+                        onDensityChange = viewModel::setMailboxDensity,
+                        // Shown as on only while the permission still allows it.
+                        contactPhotos = photosSetting && contactsAllowed,
+                        onContactPhotosChange = { on ->
+                            when {
+                                !on -> viewModel.setContactPhotos(false)
+                                contactsAllowed -> viewModel.setContactPhotos(true)
+                                else -> askContacts.launch(Manifest.permission.READ_CONTACTS)
+                            }
+                        },
+                        onModeChange = viewModel::setThemeMode,
+                        onDynamicColorChange = viewModel::setDynamicColor,
+                        onDarkMessageBodiesChange = viewModel::setDarkMessageBodies,
+                    ),
+                swipe =
+                    SwipeSettings(
+                        right = swipeRight,
+                        left = swipeLeft,
+                        onRightChange = viewModel::setSwipeRight,
+                        onLeftChange = viewModel::setSwipeLeft,
+                    ),
+                undoSendSeconds = undoSend,
+                onUndoSendChange = viewModel::setUndoSendSeconds,
+                cleanLinks = cleanLinks,
+                onCleanLinksChange = viewModel::setCleanLinks,
+                confirmLinks = confirmLinks,
+                onConfirmLinksChange = viewModel::setConfirmLinks,
+                hideOutside = hideOutside,
+                onHideOutsideChange = viewModel::setHideContentOutsideApp,
+            )
+        val sections =
+            GroupSections(
+                reading = { ReadingSection() },
+                startView = if (accounts.isNotEmpty()) ({ StartViewSection(accounts) }) else null,
+                notifications = { NotificationsSection() },
+                push = { PushSection() },
+                appLock = { AppLockSection() },
+                advanced = { AdvancedSection() },
+                debugTools = { DebugToolsSection(onAccountsChanged) },
+            )
+        CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
+            SettingsGroupScreen(screen, settings, sections, onBack = back)
+        }
+        return
+    }
+    val notificationsOn by hiltViewModel<NotificationSettingsViewModel>().enabled.collectAsStateWithLifecycle()
+    val appLockOn by hiltViewModel<AppLockSettingsViewModel>().enabled.collectAsStateWithLifecycle()
+    val backgroundDownload by hiltViewModel<AdvancedSettingsViewModel>()
+        .backgroundDownload
+        .collectAsStateWithLifecycle()
     SettingsContent(
-        scroll = listScroll,
-        cleanLinks = cleanLinks,
-        onCleanLinksChange = viewModel::setCleanLinks,
-        confirmLinks = confirmLinks,
-        onConfirmLinksChange = viewModel::setConfirmLinks,
         onBack = onBack,
-        undoSendSeconds = undoSend,
-        onUndoSendChange = viewModel::setUndoSendSeconds,
-        appearance =
-            AppearanceSettings(
-                mode = themeMode,
-                dynamicColor = dynamicColor,
-                darkMessageBodies = darkBodies,
-                groupByConversation = grouped,
-                onGroupByConversationChange = viewModel::setGroupByConversation,
+        status =
+            SettingsStatus(
+                grouped = grouped,
+                undoSendSeconds = undoSend,
+                swipeRight = swipeRight,
+                swipeLeft = swipeLeft,
+                notificationsOn = notificationsOn,
+                theme = themeMode,
                 density = density,
-                onDensityChange = viewModel::setMailboxDensity,
-                // Shown as on only while the permission still allows it.
-                contactPhotos = photosSetting && contactsAllowed,
-                onContactPhotosChange = { on ->
-                    when {
-                        !on -> viewModel.setContactPhotos(false)
-                        contactsAllowed -> viewModel.setContactPhotos(true)
-                        else -> askContacts.launch(Manifest.permission.READ_CONTACTS)
-                    }
-                },
-                onModeChange = viewModel::setThemeMode,
-                onDynamicColorChange = viewModel::setDynamicColor,
-                onDarkMessageBodiesChange = viewModel::setDarkMessageBodies,
+                appLockOn = appLockOn,
+                backgroundDownload = backgroundDownload,
             ),
-        swipe =
-            SwipeSettings(
-                right = swipeRight,
-                left = swipeLeft,
-                onRightChange = viewModel::setSwipeRight,
-                onLeftChange = viewModel::setSwipeLeft,
-            ),
+        onOpenGroup = { screen = it },
+        onSearch = { searching = true },
+        onAbout = { screen = SettingsScreenId.About },
+        scroll = listScroll,
+        extraRows = {
+            onOpenRules?.let { open ->
+                // Its own heading, so it doesn't read as one of the groups above it (#394). Moves to the
+                // account page in #775.
+                SectionHeading(R.string.settings_rules_header)
+                RulesRow(account = rulesAccount, onOpen = open)
+            }
+        },
     ) {
         if (onAddAccount != null) {
-            AccountsSection(accounts, onAddAccount, onRemoveAccount, onOpen = { openAccount = it })
+            AccountsSection(
+                accounts,
+                onAdd = onAddAccount,
+                onOpen = { openAccount = it },
+                onShowAll = { allAccounts = true },
+            )
         }
-        ReadingSection()
-        if (accounts.isNotEmpty()) StartViewSection(accounts)
-        NotificationsSection()
-        PushSection()
-        AppLockSection()
-        SwitchRow(
-            title = R.string.settings_hide_outside,
-            summary = R.string.settings_hide_outside_summary,
-            checked = hideOutside,
-            onChange = viewModel::setHideContentOutsideApp,
-        )
-        DebugToolsSection(onAccountsChanged)
-        onOpenRules?.let { open ->
-            // Its own heading, so it doesn't read as one of the security settings above it (#394).
-            SectionHeading(R.string.settings_rules_header)
-            RulesRow(account = rulesAccount, onOpen = open)
-        }
-        AdvancedSection()
-        // Its own heading, so TalkBack doesn't read it as part of Advanced (#394, #492 review).
-        SectionHeading(R.string.settings_about_header)
-        ListItem(
-            headlineContent = { Text(stringResource(R.string.about_title)) },
-            supportingContent = { Text(stringResource(R.string.about_settings_summary)) },
-            modifier = Modifier.clickable { showAbout = true },
-        )
     }
 }
 
+/** The values the top level shows under each group's name (#774). */
+data class SettingsStatus(
+    val grouped: Boolean = true,
+    val undoSendSeconds: Int = DEFAULT_UNDO_SEND_SECONDS,
+    val swipeRight: SwipeAction = DEFAULT_SWIPE_RIGHT,
+    val swipeLeft: SwipeAction = DEFAULT_SWIPE_LEFT,
+    val notificationsOn: Boolean = true,
+    val theme: ThemeMode = ThemeMode.SYSTEM,
+    val density: MailboxDensity = MailboxDensity.COMFORTABLE,
+    val appLockOn: Boolean = false,
+    val backgroundDownload: BackgroundDownloadSetting = BackgroundDownloadSetting.WIFI_ONLY,
+)
+
+/**
+ * The groups on the top level, in #772's order. Encryption joins them behind the crypto flag, which doesn't exist
+ * yet.
+ */
+val SETTINGS_GROUPS =
+    listOf(
+        SettingsScreenId.InboxAndReading,
+        SettingsScreenId.Writing,
+        SettingsScreenId.SwipeActions,
+        SettingsScreenId.Notifications,
+        SettingsScreenId.Appearance,
+        SettingsScreenId.PrivacyAndSecurity,
+        SettingsScreenId.Advanced,
+    )
+
+/** The top level of Settings: the accounts, then one row per group with its current value, then About. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsContent(
-    cleanLinks: Boolean,
-    onCleanLinksChange: (Boolean) -> Unit,
     onBack: () -> Unit,
-    confirmLinks: Boolean = true,
-    onConfirmLinksChange: (Boolean) -> Unit = {},
-    undoSendSeconds: Int = DEFAULT_UNDO_SEND_SECONDS,
-    onUndoSendChange: (Int) -> Unit = {},
-    appearance: AppearanceSettings = AppearanceSettings(),
-    swipe: SwipeSettings = SwipeSettings(),
-    /** The list's scroll position, kept by the caller so it survives an account page or About (#492 review). */
+    status: SettingsStatus = SettingsStatus(),
+    onOpenGroup: (SettingsScreenId) -> Unit = {},
+    onSearch: () -> Unit = {},
+    onAbout: () -> Unit = {},
+    /** The list's scroll position, kept by the caller so it survives a group, an account page or About. */
     scroll: ScrollState = rememberScrollState(),
+    /** Rows shown after the groups (Rules, until #775 moves it). */
+    extraRows: @Composable () -> Unit = {},
     // Last, so callers can pass it as a trailing lambda.
     accountSection: @Composable () -> Unit = {},
 ) {
@@ -307,77 +400,73 @@ fun SettingsContent(
                         )
                     }
                 },
+                actions = {
+                    IconButton(onClick = onSearch) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_mc_search),
+                            contentDescription = stringResource(R.string.search_settings_hint),
+                        )
+                    }
+                },
             )
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
-            // Every group has a heading, this first one too (#394).
-            SectionHeading(R.string.settings_links_header)
-            // The whole row is one switch for TalkBack and touch; the Switch itself stays silent.
-            ListItem(
-                supportingContent = { Text(stringResource(R.string.settings_clean_links_summary)) },
-                trailingContent = { Switch(checked = cleanLinks, onCheckedChange = null) },
-                modifier =
-                    Modifier.toggleable(value = cleanLinks, role = Role.Switch, onValueChange = onCleanLinksChange),
-            ) {
-                Text(stringResource(R.string.settings_clean_links))
-            }
-            ListItem(
-                supportingContent = { Text(stringResource(R.string.settings_confirm_links_summary)) },
-                trailingContent = { Switch(checked = confirmLinks, onCheckedChange = null) },
-                modifier =
-                    Modifier.toggleable(
-                        value = confirmLinks,
-                        role = Role.Switch,
-                        onValueChange = onConfirmLinksChange,
-                    ),
-            ) {
-                Text(stringResource(R.string.settings_confirm_links))
-            }
-            AppearanceSection(appearance)
-            UndoSendSection(undoSendSeconds, onUndoSendChange)
-            SwipePreviewSection(swipe)
-            SwipeSection(R.string.settings_swipe_right, swipe.right, swipe.onRightChange)
-            SwipeSection(R.string.settings_swipe_left, swipe.left, swipe.onLeftChange)
             accountSection()
+            HorizontalDivider(Modifier.padding(top = 8.dp))
+            for (group in SETTINGS_GROUPS) {
+                ListItem(
+                    headlineContent = { Text(stringResource(group.title)) },
+                    supportingContent = { Text(groupStatus(group, status)) },
+                    modifier = Modifier.clickable { onOpenGroup(group) }.testTag("group-${group.name}"),
+                )
+            }
+            extraRows()
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.about_title)) },
+                supportingContent = { Text(stringResource(R.string.about_settings_summary)) },
+                modifier = Modifier.clickable(onClick = onAbout).testTag("group-About"),
+            )
         }
     }
 }
 
-/** "Undo send": how long a sent message waits, so it can be taken back. */
+/** A group's one-line status, for example "Follow the system · Comfortable". */
 @Composable
-private fun UndoSendSection(
-    seconds: Int,
-    onChange: (Int) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        Text(
-            text = stringResource(R.string.settings_undo_send_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
-        for (choice in UNDO_SEND_CHOICES) {
-            ListItem(
-                leadingContent = { RadioButton(selected = seconds == choice, onClick = null) },
-                modifier =
-                    Modifier.selectable(
-                        selected = seconds == choice,
-                        role = Role.RadioButton,
-                        onClick = { onChange(choice) },
-                    ),
-            ) {
-                Text(
-                    if (choice == 0) {
-                        stringResource(R.string.settings_undo_send_off)
-                    } else {
-                        pluralStringResource(R.plurals.settings_undo_send_seconds, choice, choice)
-                    },
-                )
-            }
-        }
+internal fun groupStatus(
+    group: SettingsScreenId,
+    s: SettingsStatus,
+): String =
+    when (group) {
+        SettingsScreenId.InboxAndReading ->
+            stringResource(if (s.grouped) R.string.settings_status_grouped else R.string.settings_status_not_grouped)
+        SettingsScreenId.Writing -> stringResource(R.string.settings_status_undo_send, undoSendLabel(s.undoSendSeconds))
+        SettingsScreenId.SwipeActions ->
+            stringResource(
+                R.string.settings_status_swipe,
+                stringResource(swipeLabel(s.swipeRight)),
+                stringResource(swipeLabel(s.swipeLeft)),
+            )
+        SettingsScreenId.Notifications ->
+            stringResource(if (s.notificationsOn) R.string.settings_status_on else R.string.settings_status_off)
+        SettingsScreenId.Appearance ->
+            stringResource(
+                R.string.settings_status_pair,
+                stringResource(THEME_CHOICES.first { it.first == s.theme }.second),
+                stringResource(DENSITY_CHOICES.first { it.first == s.density }.second),
+            )
+        SettingsScreenId.PrivacyAndSecurity ->
+            stringResource(
+                if (s.appLockOn) R.string.settings_status_app_lock_on else R.string.settings_status_app_lock_off,
+            )
+        SettingsScreenId.Advanced -> stringResource(backgroundDownloadLabel(s.backgroundDownload))
+        SettingsScreenId.Encryption,
+        SettingsScreenId.Top,
+        SettingsScreenId.About,
+        SettingsScreenId.Account,
+        -> ""
     }
-}
 
 /** The appearance settings and what changing them does. */
 data class AppearanceSettings(
@@ -397,7 +486,7 @@ data class AppearanceSettings(
 
 /** A settings section's heading: the same look and TalkBack heading as every other group's. */
 @Composable
-private fun SectionHeading(text: Int) {
+internal fun SectionHeading(text: Int) {
     Text(
         text = stringResource(text),
         style = MaterialTheme.typography.titleSmall,
@@ -406,101 +495,9 @@ private fun SectionHeading(text: Int) {
     )
 }
 
-@Composable
-private fun AppearanceSection(a: AppearanceSettings) {
-    SectionHeading(R.string.settings_appearance_header)
-    // The three theme choices are one labelled group (#394), like Mailbox density below.
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        Text(
-            text = stringResource(R.string.settings_theme_label),
-            style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp).semantics { heading() },
-        )
-        for ((mode, label) in THEME_CHOICES) {
-            ListItem(
-                leadingContent = { RadioButton(selected = a.mode == mode, onClick = null) },
-                modifier =
-                    Modifier.selectable(
-                        selected = a.mode == mode,
-                        role = Role.RadioButton,
-                        onClick = { a.onModeChange(mode) },
-                    ),
-            ) {
-                Text(stringResource(label))
-            }
-        }
-    }
-    // Hidden where the system has no wallpaper colours (before Android 12).
-    if (dynamicColorAvailable) {
-        SwitchRow(
-            title = R.string.settings_dynamic_color,
-            summary = R.string.settings_dynamic_color_summary,
-            checked = a.dynamicColor,
-            onChange = a.onDynamicColorChange,
-        )
-    }
-    SwitchRow(
-        title = R.string.settings_dark_bodies,
-        summary = R.string.settings_dark_bodies_summary,
-        checked = a.darkMessageBodies,
-        onChange = a.onDarkMessageBodiesChange,
-    )
-    SwitchRow(
-        title = R.string.settings_group_threads,
-        summary = R.string.settings_group_threads_summary,
-        checked = a.groupByConversation,
-        onChange = a.onGroupByConversationChange,
-    )
-    // Mailbox density (M4-24).
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        Text(
-            text = stringResource(R.string.settings_density),
-            style = MaterialTheme.typography.titleSmall,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp).semantics { heading() },
-        )
-        for ((choice, label, summary) in DENSITY_CHOICES) {
-            ListItem(
-                leadingContent = { RadioButton(selected = a.density == choice, onClick = null) },
-                supportingContent = { Text(stringResource(summary)) },
-                modifier =
-                    Modifier.selectable(
-                        selected = a.density == choice,
-                        role = Role.RadioButton,
-                        onClick = { a.onDensityChange(choice) },
-                    ),
-            ) {
-                Text(stringResource(label))
-            }
-        }
-    }
-    SwitchRow(
-        title = R.string.settings_contact_photos,
-        summary = R.string.settings_contact_photos_summary,
-        checked = a.contactPhotos,
-        onChange = a.onContactPhotosChange,
-    )
-}
-
-private val DENSITY_CHOICES =
-    listOf(
-        Triple(
-            MailboxDensity.COMFORTABLE,
-            R.string.settings_density_comfortable,
-            R.string.settings_density_comfortable_summary,
-        ),
-        Triple(MailboxDensity.COMPACT, R.string.settings_density_compact, R.string.settings_density_compact_summary),
-    )
-
-private val THEME_CHOICES =
-    listOf(
-        ThemeMode.SYSTEM to R.string.settings_theme_system,
-        ThemeMode.LIGHT to R.string.settings_theme_light,
-        ThemeMode.DARK to R.string.settings_theme_dark,
-    )
-
 /** One switch as a whole row, for touch and TalkBack; the Switch itself stays silent. */
 @Composable
-private fun SwitchRow(
+internal fun SwitchRow(
     title: Int,
     summary: Int,
     checked: Boolean,
@@ -522,35 +519,6 @@ data class SwipeSettings(
     val onRightChange: (SwipeAction) -> Unit = {},
     val onLeftChange: (SwipeAction) -> Unit = {},
 )
-
-@Composable
-private fun SwipeSection(
-    title: Int,
-    current: SwipeAction,
-    onChange: (SwipeAction) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        Text(
-            text = stringResource(title),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
-        for (action in SwipeAction.entries) {
-            ListItem(
-                leadingContent = { RadioButton(selected = current == action, onClick = null) },
-                modifier =
-                    Modifier.selectable(
-                        selected = current == action,
-                        role = Role.RadioButton,
-                        onClick = { onChange(action) },
-                    ),
-            ) {
-                Text(stringResource(swipeLabel(action)))
-            }
-        }
-    }
-}
 
 /** The name of a swipe choice. */
 fun swipeLabel(action: SwipeAction): Int =

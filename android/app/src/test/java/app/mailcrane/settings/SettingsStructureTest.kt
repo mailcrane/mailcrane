@@ -8,12 +8,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -25,6 +28,9 @@ import app.mailcrane.core.AccountSignature
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.SaveSentSetting
 import app.mailcrane.core.SenderTrustChanges
+import app.mailcrane.settings.groups.GroupSections
+import app.mailcrane.settings.groups.GroupSettings
+import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.ui.folders.ManageFoldersContent
 import app.mailcrane.ui.folders.ManageFoldersState
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -37,7 +43,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
-/** Settings headings (#394) and each account's own settings page (#396). */
+/** Settings headings (#394), the group list (#774) and each account's own settings page (#396). */
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
 @Config(sdk = [35], application = Application::class, qualifiers = "en-rGB")
@@ -49,20 +55,20 @@ class SettingsStructureTest {
     private val accountA = AccountSummary(1, "a.user@example.com", "Ann")
     private val accountB = AccountSummary(2, "b.user@example.com", "Ben")
 
-    private fun showSettings() =
+    private fun showGroup(screen: SettingsScreenId) =
         compose.setContent {
-            MailcraneTheme { SettingsContent(cleanLinks = true, onCleanLinksChange = {}, onBack = {}) }
+            MailcraneTheme { SettingsGroupScreen(screen, GroupSettings(), GroupSections(), onBack = {}) }
         }
 
     @Test
     fun theLinkSwitchesHaveAHeading() {
-        showSettings()
+        showGroup(SettingsScreenId.PrivacyAndSecurity)
         compose.onNode(hasText("Links") and heading).assertIsDisplayed()
     }
 
     @Test
     fun theThemeChoicesAreOneLabelledGroup() {
-        showSettings()
+        showGroup(SettingsScreenId.Appearance)
         compose.onNode(hasText("Theme") and heading).performScrollTo().assertIsDisplayed()
         val group =
             SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup) and
@@ -74,11 +80,78 @@ class SettingsStructureTest {
     }
 
     @Test
+    fun theTopLevelListsTheGroupsInOrderWithTheirValues() {
+        compose.setContent {
+            MailcraneTheme {
+                SettingsContent(
+                    onBack = {},
+                    status = SettingsStatus(theme = ThemeMode.DARK, density = MailboxDensity.COMPACT, appLockOn = true),
+                )
+            }
+        }
+        val names =
+            listOf(
+                "Inbox and reading",
+                "Writing",
+                "Swipe actions",
+                "Notifications",
+                "Appearance",
+                "Privacy and security",
+                "Advanced",
+            )
+        assertEquals(SETTINGS_GROUPS.size, names.size)
+        SETTINGS_GROUPS.zip(names).forEach { (group, name) ->
+            compose.onNodeWithTag("group-${group.name}").performScrollTo().assert(hasText(name, substring = true))
+        }
+        compose.onNodeWithTag("group-Appearance").assert(hasText("Dark · Compact", substring = true))
+        compose.onNodeWithTag("group-PrivacyAndSecurity").assert(hasText("App lock on", substring = true))
+        compose.onNodeWithTag("group-About").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun aGroupRowOpensItsGroupAndSearchOpensSearch() {
+        val opened = mutableListOf<SettingsScreenId>()
+        var searched = false
+        compose.setContent {
+            MailcraneTheme {
+                SettingsContent(onBack = {}, onOpenGroup = { opened += it }, onSearch = { searched = true })
+            }
+        }
+        compose.onNodeWithTag("group-Writing").performClick()
+        compose.onNodeWithContentDescription("Search settings").performClick()
+        assertEquals(listOf(SettingsScreenId.Writing), opened)
+        assertTrue(searched)
+    }
+
+    @Test
+    fun upToFourAccountsAreRowsAndFiveCollapseIntoOneRow() {
+        var accounts by mutableStateOf((1L..4L).map { AccountSummary(it, "u$it@example.com", "User $it") })
+        var showAll = 0
+        compose.setContent {
+            MailcraneTheme { AccountsSection(accounts, onAdd = {}, onShowAll = { showAll++ }) }
+        }
+        compose.onNodeWithTag("account-row-4").assertIsDisplayed()
+        compose.onAllNodes(hasText("Accounts (", substring = true)).assertCountEquals(0)
+
+        accounts = (1L..5L).map { AccountSummary(it, "u$it@example.com", "User $it") }
+        compose.onNodeWithText("Accounts (5)").performClick()
+        compose.onAllNodesWithTag("account-row-1").assertCountEquals(0)
+        assertEquals(1, showAll)
+    }
+
+    @Test
+    fun theAccountListHasNoRemoveButton() {
+        compose.setContent { MailcraneTheme { AccountsSection(listOf(accountA, accountB), onAdd = {}) } }
+        // Removing is on the account's own page (#774).
+        compose.onAllNodes(hasText("Remove")).assertCountEquals(0)
+    }
+
+    @Test
     fun tappingAnAccountRowOpensThatAccount() {
         val opened = mutableListOf<Long>()
         compose.setContent {
             MailcraneTheme {
-                AccountsSection(listOf(accountA, accountB), onAdd = {}, onRemove = {}, onOpen = {
+                AccountsSection(listOf(accountA, accountB), onAdd = {}, onOpen = {
                     opened +=
                         it
                 })
@@ -92,7 +165,7 @@ class SettingsStructureTest {
     fun anAccountWithoutANameShowsItsAddressOnce() {
         val unnamed = AccountSummary(3, "c.user@example.com", "")
         compose.setContent {
-            MailcraneTheme { AccountsSection(listOf(unnamed, accountA), onAdd = {}, onRemove = {}) }
+            MailcraneTheme { AccountsSection(listOf(unnamed, accountA), onAdd = {}) }
         }
         // Unmerged: the clickable row merges its texts into one node (#492 review).
         compose.onAllNodes(hasText("c.user@example.com"), useUnmergedTree = true).assertCountEquals(1)
