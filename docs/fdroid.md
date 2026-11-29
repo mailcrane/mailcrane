@@ -59,7 +59,7 @@ Repo: https://github.com/mailcrane/mailcrane.git
 
 Builds:
   - versionName: 0.1.0
-    versionCode: 1
+    versionCode: 10099
     commit: v0.1.0
     subdir: android/app
     sudo:
@@ -79,7 +79,7 @@ Builds:
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
 CurrentVersion: 0.1.0
-CurrentVersionCode: 1
+CurrentVersionCode: 10099
 ```
 
 The store listing (title, descriptions, icon, per-version changelogs) is read from `fastlane/metadata/android/en-US/` in this repository; fdroiddata doesn't need a copy.
@@ -87,7 +87,7 @@ The store listing (title, descriptions, icon, per-version changelogs) is read fr
 ## Store listing files
 
 - `fastlane/metadata/android/en-US/title.txt`, `short_description.txt` (80 characters at most), `full_description.txt` (4000 at most), `images/icon.png` (512 px, from `design/app-icon/android/playstore-icon-512.png`).
-- `changelogs/<versionCode>.txt` (500 characters at most): for each release, `python scripts/release_notes.py <version> --fastlane <versionCode>` writes it from the changelog fragments, with internal ones left out, before `--apply` removes them. The first release's notes were written by hand.
+- `changelogs/<versionCode>.txt` (500 characters at most): for each release, `python scripts/release_notes.py <version> --fastlane <versionCode>` writes it from the changelog fragments, with internal ones left out, before `--apply` removes them. The first release's notes were written by hand. The versionCode follows `docs/releasing.md` (`v0.1.0` → `10099`, `v1.0.0-alpha.1` → `1000001`; #1017), and the file must carry the code of the release it describes.
 - `images/phoneScreenshots/`: still to add, from a phone or the emulator with test data only. A maintainer task.
 
 ## Maintainer steps
