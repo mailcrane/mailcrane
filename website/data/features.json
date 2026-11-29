@@ -50,6 +50,11 @@
         {
           "title": "No analytics, no ads",
           "text": "No tracking, no ads and no Mailcrane servers. Your mail goes only between your phone and your mail server, and passwords stay in Android's secure storage."
+        },
+        {
+          "title": "End-to-end encryption",
+          "text": "OpenPGP is being built: reading and sending encrypted and signed mail, and Autocrypt. Secret keys are stored wrapped by a key in Android's Keystore. Recipients aren't encrypted (they can't be, in any OpenPGP app), and neither is the subject yet. S/MIME comes after. It isn't in the alpha.",
+          "soon": true
         }
       ]
     },
