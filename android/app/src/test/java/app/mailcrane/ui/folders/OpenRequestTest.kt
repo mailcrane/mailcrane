@@ -46,10 +46,10 @@ class OpenRequestTest {
     }
 
     @Test
-    fun onAColdStartItWaitsForTheFoldersRatherThanOpeningInTheWrongOne() {
-        assertEquals(OpenStep.Wait, openRequestStep(42, routed = false, archive, emptyList(), null))
-        // The inbox shown already: nothing to wait for.
-        assertEquals(OpenStep.Open, openRequestStep(42, routed = false, inbox, emptyList(), null))
+    fun withTheInboxShownTheMessageOpensAtOnce() {
+        assertEquals(OpenStep.Open, openRequestStep(42, routed = false, inbox, folders, null))
+        val allInboxes = folder(UNIFIED_FOLDER_ID, null)
+        assertEquals(OpenStep.Open, openRequestStep(42, routed = false, allInboxes, emptyList(), null))
     }
 
     @Test

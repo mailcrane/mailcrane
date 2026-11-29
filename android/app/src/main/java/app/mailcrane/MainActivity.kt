@@ -111,10 +111,15 @@ class MainActivity : FragmentActivity() {
             // (#934 review).
             if (intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) readOpenRequest(intent)
         } else {
-            savedInstanceState.getLongArray(STATE_OPEN_REQUEST)?.takeIf { it.size == 2 }?.let {
-                openRequest = it[0] to it[1]
-                NavLog.event("open request restored after recreation: message ${it[1]}")
-            }
+            // Checked as a new one is; and not brought back when reopened from Recents (#934 review).
+            val fromHistory = intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+            savedInstanceState
+                .getLongArray(STATE_OPEN_REQUEST)
+                ?.takeIf { !fromHistory && it.size == 2 && it[0] > 0 && it[1] >= 0 }
+                ?.let {
+                    openRequest = it[0] to it[1]
+                    NavLog.event("open request restored after recreation: message ${it[1]}")
+                }
         }
         // With the app lock on, no screenshots and a blank app-switcher preview (M5-03), unless the
         // user allowed screenshots.
