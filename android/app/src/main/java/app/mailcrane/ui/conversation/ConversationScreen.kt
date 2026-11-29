@@ -120,14 +120,6 @@ class ConversationViewModel
         // Before init: a failing first read sends a notice (#781).
         private val _notices = Channel<Int>(Channel.BUFFERED)
 
-        init {
-            viewModelScope.launch { load() }
-            viewModelScope.launch {
-                // The newest read wins: an older one finishing later can't overwrite it (#798 review).
-                core.events.collect { if (it is CoreEvent.MessagesChanged) reload() }
-            }
-        }
-
         /**
          * The swipe settings (right, left): a conversation's messages swipe as list rows do (#552). `null` until
          * they're read, and no swipe is allowed until then, so a swipe right after a cold start never runs the
@@ -146,11 +138,32 @@ class ConversationViewModel
          */
         val undo: StateFlow<SwipeUndo> = _undo.asStateFlow()
 
-        /** What is left of [offer]'s Undo window now, on the monotonic clock; 0 when it has passed (#656). */
-        fun undoTimeLeft(offer: UndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
-
         // Set when the screen really closed (#815): what completes after that goes to the list.
         private var closed = false
+
+        /** One-off messages from swipes and failed reads, as string resources. */
+        val notices: Flow<Int> = _notices.receiveAsFlow()
+
+        private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
+
+        /** While a Move swipe's dialog is open: the message, and the folders of its account to offer. */
+        val moveTargets: StateFlow<Pair<Long, List<FolderSummary>>?> = _moveTargets.asStateFlow()
+
+        // The account of the message the Move dialog is for (#839).
+        private var movingAccount = 0L
+
+        private var loading: Job? = null
+
+        init {
+            viewModelScope.launch { load() }
+            viewModelScope.launch {
+                // The newest read wins: an older one finishing later can't overwrite it (#798 review).
+                core.events.collect { if (it is CoreEvent.MessagesChanged) reload() }
+            }
+        }
+
+        /** What is left of [offer]'s Undo window now, on the monotonic clock; 0 when it has passed (#656). */
+        fun undoTimeLeft(offer: UndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
 
         /** The screen is (again) on show: swipes completing now offer Undo here. */
         fun shown() {
@@ -173,14 +186,6 @@ class ConversationViewModel
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
-
-        /** One-off messages from swipes and failed reads, as string resources. */
-        val notices: Flow<Int> = _notices.receiveAsFlow()
-
-        private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
-
-        /** While a Move swipe's dialog is open: the message, and the folders of its account to offer. */
-        val moveTargets: StateFlow<Pair<Long, List<FolderSummary>>?> = _moveTargets.asStateFlow()
 
         /**
          * Runs [action] on [message] through the core, as a swipe in the list does. Move asks for a folder.
@@ -226,9 +231,6 @@ class ConversationViewModel
                 undoable = true,
                 swipe = SwipeAction.ARCHIVE,
             )
-
-        // The account of the message the Move dialog is for (#839).
-        private var movingAccount = 0L
 
         /** The Move swipe, once a folder is picked. */
         fun move(folderId: Long) {
@@ -316,8 +318,6 @@ class ConversationViewModel
 
         /** Try again after a failed first read (#798 review). */
         fun retryLoad() = reload()
-
-        private var loading: Job? = null
 
         private fun reload() {
             loading?.cancel()

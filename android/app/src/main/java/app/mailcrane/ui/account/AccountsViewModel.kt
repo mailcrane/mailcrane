@@ -95,14 +95,14 @@ class AccountsViewModel
         private val _state = MutableStateFlow(AccountsState())
         val state: StateFlow<AccountsState> = _state.asStateFlow()
 
-        init {
-            viewModelScope.launch { start() }
-        }
-
         private var starting: Job? = null
 
         // An account added while its list couldn't be read (#838): the next start opens it, not the last one.
         private var pendingAdded: Long? = null
+
+        init {
+            viewModelScope.launch { start() }
+        }
 
         /** The start screen's Try again after the accounts couldn't be read (#792). */
         fun retryStart() {
