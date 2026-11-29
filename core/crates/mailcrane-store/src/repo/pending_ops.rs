@@ -200,21 +200,23 @@ pub struct QueuedOps {
 /// a copy are refused until the wake lands ([`StoreError::Waking`]). Other
 /// copies of the same Message-ID, such as Gmail's All Mail or a Sent copy,
 /// can still be moved. The apps ask the same question to disable those
-/// actions (#504). ('snoozed' is mailcrane-core's SNOOZED_FOLDER_NAME,
-/// matched the same way, ignoring case.)
+/// actions (#504). Snoozed is matched by `snoozed_folder_sql!`, mailcrane-core's rule (#653).
 fn waking_copy(
     conn: &rusqlite::Connection,
     message: MessageId,
     account: AccountId,
 ) -> Result<bool, StoreError> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM snoozes s JOIN messages msg \
+        concat!(
+            "SELECT EXISTS (SELECT 1 FROM snoozes s JOIN messages msg \
              ON msg.message_id_header = s.message_id_header \
              JOIN folders f ON f.id = msg.folder_id \
              WHERE msg.id = ?1 AND s.account_id = ?2 AND f.account_id = ?2 \
              AND s.state = 'to_wake' AND s.step > 0 \
-             AND (f.id = s.original_folder_id OR f.role = 'inbox' \
-                  OR lower(f.remote_name) = 'snoozed'))",
+             AND (f.id = s.original_folder_id OR f.role = 'inbox' OR ",
+            snoozed_folder_sql!(),
+            "))"
+        ),
         params![message.0, account.0],
         |r| r.get(0),
     )?)

@@ -61,17 +61,7 @@ pub struct Woken {
 
 /// The account's Snoozed folder, if there is one locally.
 pub fn snoozed_folder(store: &Store, account: AccountId) -> Result<Option<Folder>, StoreError> {
-    Ok(store
-        .list_folders(account)?
-        .into_iter()
-        .find(is_snoozed_folder))
-}
-
-fn is_snoozed_folder(folder: &Folder) -> bool {
-    folder
-        .details
-        .remote_name
-        .eq_ignore_ascii_case(SNOOZED_FOLDER_NAME)
+    Ok(crate::folder_match::snoozed(&store.list_folders(account)?).cloned())
 }
 
 /// Snoozes `messages` until `wake_at` (unix seconds UTC). They are hidden
@@ -98,7 +88,7 @@ pub fn snooze(
         let folder = store
             .get_folder(header.details.folder_id)?
             .ok_or(SnoozeError::UnknownMessage)?;
-        let in_snoozed = is_snoozed_folder(&folder);
+        let in_snoozed = crate::folder_match::is_snoozed(&folder);
         plans.push((
             NewSnooze {
                 account_id: folder.details.account_id,
@@ -155,7 +145,7 @@ pub fn unsnooze(
             if !accounts.contains(&folder.details.account_id) {
                 accounts.push(folder.details.account_id);
             }
-            if is_snoozed_folder(&folder) {
+            if crate::folder_match::is_snoozed(&folder) {
                 store.set_message_hidden(*id, true)?;
             }
             listener.on_event(CoreEvent::MessagesChanged {

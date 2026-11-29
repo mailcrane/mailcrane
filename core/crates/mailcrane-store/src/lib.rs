@@ -2,6 +2,17 @@
 
 #![forbid(unsafe_code)]
 
+/// SQL that is true when folder `f` is Mailcrane's Snoozed folder: named `Snoozed` (any case) at the
+/// top, or directly under `INBOX` on servers that keep personal folders there (`INBOX.Snoozed`,
+/// `INBOX/Snoozed`). The same rule as mailcrane-core's `folder_match::is_snoozed` (#653); a test
+/// there compares the two. A macro, so it can go into `concat!` with the rest of a statement.
+macro_rules! snoozed_folder_sql {
+    () => {
+        "(lower(f.remote_name) = 'snoozed' OR (f.delimiter IS NOT NULL AND length(f.delimiter) = 1 \
+         AND lower(f.remote_name) = 'inbox' || lower(f.delimiter) || 'snoozed'))"
+    };
+}
+
 mod error;
 mod migrate;
 mod model;

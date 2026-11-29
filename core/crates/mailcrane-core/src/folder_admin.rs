@@ -20,8 +20,6 @@
 use mailcrane_imap::{mutf7, ChangeError, FolderCommandError, Session};
 use mailcrane_store::{AccountId, Folder, FolderId, NewFolder, Store, StoreError};
 
-use crate::snooze::SNOOZED_FOLDER_NAME;
-
 /// The longest folder name accepted, in characters.
 pub const MAX_FOLDER_NAME_CHARS: usize = 100;
 
@@ -217,7 +215,7 @@ pub fn is_system_folder(f: &Folder) -> bool {
     f.details.role.is_some()
         || f.details.virtual_role.is_some()
         || remote.eq_ignore_ascii_case("INBOX")
-        || decode(last_segment(remote, delimiter_of(f))) == SNOOZED_FOLDER_NAME
+        || crate::folder_match::is_snoozed(f)
 }
 
 /// Whether `f` may be renamed, moved or deleted (apart from the subfolder

@@ -95,9 +95,7 @@ use crate::actions::backoff_secs;
 use crate::events::{CoreEvent, EventListener};
 use crate::sync::SyncError;
 use mailcrane_imap::{save_folders, ChangeError, ImapError, Session, SystemFlag};
-use mailcrane_store::{
-    AccountId, Folder, FolderId, FolderRole, Snooze, SnoozeState, Store, StoreError,
-};
+use mailcrane_store::{AccountId, Folder, FolderId, Snooze, SnoozeState, Store, StoreError};
 
 /// How far a move without MOVE got, saved on the snooze row after each
 /// server step (store migration 0023), so a retry resumes instead of copying
@@ -862,16 +860,7 @@ fn wake_destination(store: &Store, s: &Snooze) -> Result<Folder, ChangeError> {
     folders
         .iter()
         .find(|f| Some(f.id) == s.original_folder_id)
-        .or_else(|| {
-            folders
-                .iter()
-                .find(|f| f.details.role == Some(FolderRole::Inbox))
-        })
-        .or_else(|| {
-            folders
-                .iter()
-                .find(|f| f.details.remote_name.eq_ignore_ascii_case("INBOX"))
-        })
+        .or_else(|| crate::folder_match::inbox(&folders))
         .cloned()
         .ok_or(ChangeError::Refused { transient: false })
 }

@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use mailcrane_imap::{save_folder_list, ImapAuth, ImapConfig, ImapSecurity, Secret, Session};
-use mailcrane_store::{AccountId, FolderId, FolderRole, Security, Store, StoreError};
+use mailcrane_store::{AccountId, FolderId, Security, Store, StoreError};
 
 use crate::account::credentials::{
     credential, needs_sign_in, refresh_if_needed, refresh_refused, Credential, CredentialError,
@@ -430,16 +430,7 @@ pub async fn refresh_folders(
 /// The account's inbox: the folder with the inbox role, otherwise the one
 /// named `INBOX` in any case (RFC 9051 §5.1).
 pub fn inbox_of(store: &Store, account: AccountId) -> Result<Option<FolderId>, StoreError> {
-    let folders = store.list_folders(account)?;
-    let by_role = folders
-        .iter()
-        .find(|f| f.details.role == Some(FolderRole::Inbox));
-    let by_name = || {
-        folders
-            .iter()
-            .find(|f| f.details.remote_name.eq_ignore_ascii_case("INBOX"))
-    };
-    Ok(by_role.or_else(by_name).map(|f| f.id))
+    Ok(crate::folder_match::inbox(&store.list_folders(account)?).map(|f| f.id))
 }
 
 #[cfg(test)]

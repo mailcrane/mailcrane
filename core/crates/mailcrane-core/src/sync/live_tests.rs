@@ -5,7 +5,7 @@
 use super::*;
 use crate::events::{CoreEvent, EventListener};
 use mailcrane_imap::{ImapAuth, ImapSecurity, Secret};
-use mailcrane_store::{NewAccount, NewFolder, Security};
+use mailcrane_store::{FolderRole, NewAccount, NewFolder, Security};
 use mailcrane_testkit::{FakeImap, Quirk};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
