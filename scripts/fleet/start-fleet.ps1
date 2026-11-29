@@ -32,6 +32,17 @@ seat" routine in docs/fleet.md. It refuses without -Confirm, for the lead, for a
 as a start-fleet window, and while that seat holds the heavy-job mutex. Add -DryRun to see what it would
 close. Only that seat's window is closed: it's found by its claude command line (-n mailbot.<seat>),
 never by process name.
+
+.EXAMPLE
+scripts/fleet/start-fleet.ps1 -Restart dev1 -Unattended
+Brings back a seat that crashed or vanished, with no keypress (#984), for when the maintainer is away.
+No development-channels flag (its prompt can't be skipped), so the seat polls dev_msg_history at every
+wake-up instead of getting live pushes. A per-seat --settings file pre-approves the project's synapse
+MCP server. It resumes the seat's session by ID when exactly one session has the name mailbot.<seat>,
+and otherwise starts a fresh one, never the session picker. It refuses for the lead, while the seat is
+running (any claude process with -n mailbot.<seat>), while it holds the heavy-job mutex, and within an
+hour of its last unattended restart. -DryRun prints the exact command line. A normal -Restart -Confirm
+with the maintainer present brings back live delivery.
 #>
 # No positional binding: under 'powershell -File', '-Seats lead, dev1' would
 # otherwise bind the stray 'dev1' to -PermissionMode.
@@ -44,7 +55,9 @@ param(
     [switch] $DryRun,
     # Restart one running seat (#723): close its window and open it again. Needs -Confirm.
     [string] $Restart,
-    [switch] $Confirm
+    [switch] $Confirm,
+    # With -Restart: bring back a seat that isn't running, with no prompts (#984). See the example above.
+    [switch] $Unattended
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +91,84 @@ function Stop-Fleet([string] $Message) {
     Write-Host "start-fleet: $Message" -ForegroundColor Red
     exit 1
 }
+
+$loop = '/loop Follow your role instructions and docs/fleet.md: do one wake-up now, then pace yourself with ScheduleWakeup.'
+# Appended to an unattended seat's /loop prompt, so every wake-up carries it (#984).
+$unattendedNote = ' Unattended restart (#984): this window has no live Synapse channel, so read dev_msg_history at every wake-up and keep a wake-up scheduled at most 600 s apart.'
+# Unattended restarts per seat, at most one an hour (#984): a seat that keeps crashing goes to the
+# maintainer, not into a restart loop.
+$unattendedMinutes = 60
+
+# Where Claude Code keeps a folder's sessions: <config>\projects\<the folder's path, every character
+# that isn't a letter or digit as '-'>.
+function Get-SessionDir([string] $Dir, [string] $ConfigDir = '') {
+    if (-not $ConfigDir) { $ConfigDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' } }
+    return [IO.Path]::Combine($ConfigDir, 'projects', ($Dir -replace '[^A-Za-z0-9]', '-'))
+}
+
+# The IDs (file names) of the sessions in $SessionDir named $Name: a session's name is its last
+# custom-title record, which -n and /rename write.
+function Find-NamedSessions([string] $SessionDir, [string] $Name) {
+    if (-not $SessionDir -or -not (Test-Path -LiteralPath $SessionDir)) { return , @() }
+    $needle = '"customTitle":' + (ConvertTo-Json $Name -Compress)
+    $ids = foreach ($f in @(Get-ChildItem -LiteralPath $SessionDir -Filter '*.jsonl' -File)) {
+        $last = Select-String -LiteralPath $f.FullName -Pattern '"type":"custom-title"' -SimpleMatch | Select-Object -Last 1
+        if ($last -and $last.Line.Contains($needle)) { $f.BaseName }
+    }
+    return , @($ids)
+}
+
+# A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
+# values and would swallow the /loop prompt after it, so an ordinary option always follows it. Unattended
+# (#984): no channels flag, the per-seat --settings file, and --resume with a session ID when one is given.
+function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [string] $SeatModel = '',
+    [string] $SettingsFile = '', [string] $ResumeId = '') {
+    $a = @()
+    if (-not $SettingsFile) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
+    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode)
+    if ($SeatModel) { $a += @('--model', $SeatModel) }
+    if ($SettingsFile) { $a += @('--settings', $SettingsFile) }
+    if ($ResumeId) { $a += @('--resume', $ResumeId) }
+    return , $a
+}
+
+# Single-quoted for the window's script.
+function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "''") + "'" }
+
+# The script a seat's window runs.
+function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '') {
+    $argText = ($ClaudeArgs | ForEach-Object { ConvertTo-Quoted $_ }) -join ' '
+    return @"
+`$host.UI.RawUI.WindowTitle = $(ConvertTo-Quoted "mailbot.$Seat")
+`$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
+`$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
+$CacheText
+claude $argText $(ConvertTo-Quoted $Prompt)
+"@
+}
+
+# Why an unattended restart must not happen now, or $null when it may (#984).
+function Get-UnattendedRefusal([string] $Seat, [bool] $Running, [string] $HeavyHolder, $LastRestart, [datetime] $Now) {
+    if ($Seat -eq 'lead') { return "the lead doesn't restart itself: the maintainer restarts the lead's window by hand" }
+    if ($Running) { return "mailbot.$Seat is running (a claude process with '-n mailbot.$Seat'): -Unattended is for a seat that crashed or vanished; a running seat restarts with -Restart -Confirm while the maintainer is present" }
+    if ($HeavyHolder -and $HeavyHolder -eq "mailbot.$Seat") { return "mailbot.$Seat holds the heavy-job mutex: its job may still be running" }
+    if ($LastRestart -and ($Now - $LastRestart).TotalMinutes -lt $unattendedMinutes) {
+        return "mailbot.$Seat was restarted unattended at $($LastRestart.ToString('HH:mm')) UTC, and it's at most once an hour: put it in the report and alert the maintainer instead"
+    }
+    return $null
+}
+
+# When a seat was last restarted unattended, from the state file, as UTC, or $null.
+function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
+    if (-not (Test-Path -LiteralPath $StateFile)) { return $null }
+    try {
+        $v = (Get-Content -Raw -LiteralPath $StateFile | ConvertFrom-Json).$Seat
+        if ($v) { return ([datetime]$v).ToUniversalTime() }
+    } catch { }
+    return $null
+}
+
+if ($env:START_FLEET_LIB -eq '1') { return }
 
 # --- Checks ------------------------------------------------------------------
 
@@ -199,7 +290,32 @@ $hookState = if (-not (Test-Path $hookPath)) {
 # --- Restart one seat (#723) ---------------------------------------------------
 
 $restartWindow = $null
-if ($Restart) {
+$unattendedSettings = ''
+$resumeId = ''
+$unattendedState = Join-Path $root '.worktrees\unattended-restarts.json'
+if ($Unattended -and -not $Restart) { Stop-Fleet '-Unattended goes with -Restart <seat> (#984).' }
+if ($Restart -and $Unattended) {
+    if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
+    $Seats = @($Restart)
+    $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+    . (Join-Path $PSScriptRoot 'seat-memory.ps1')
+    Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+    $running = (Get-MissingSeats (Get-FleetProcessList '') @($Restart)).Count -eq 0
+    $why = Get-UnattendedRefusal $Restart $running (Get-HeavyHolder) (Get-LastUnattendedRestart $unattendedState $Restart) ([datetime]::UtcNow)
+    if ($why) { Stop-Fleet "won't restart mailbot.$Restart unattended: $why." }
+    $seatDir = if ($Restart -eq 'lead') { $root } else { Join-Path $root ".worktrees\$Restart" }
+    $unattendedSettings = Join-Path $root ".worktrees\unattended-$Restart.settings.json"
+    $named = Find-NamedSessions (Get-SessionDir $seatDir) "mailbot.$Restart"
+    if ($named.Count -eq 1) { $resumeId = $named[0] }
+    $resumeText = if ($resumeId) { "resumes session $resumeId" } elseif ($named.Count -gt 1) { "a fresh session ($($named.Count) sessions are named mailbot.$Restart, so none is resumed)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
+    if ($DryRun) {
+        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $unattendedSettings $resumeId
+        Write-Host "  would write $unattendedSettings with {""enabledMcpjsonServers"":[""synapse""]}"
+        Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
+        Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
+        exit 0
+    }
+} elseif ($Restart) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
     $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
@@ -281,43 +397,39 @@ if ($restartWindow) {
     Write-Host "  closed mailbot.$Restart's window"
 }
 
-$loop = '/loop Follow your role instructions and docs/fleet.md: do one wake-up now, then pace yourself with ScheduleWakeup.'
+if ($unattendedSettings) {
+    # Pre-approves the project's synapse MCP server for this seat only (#984); the maintainer's global
+    # settings aren't touched.
+    [IO.File]::WriteAllText($unattendedSettings, '{"enabledMcpjsonServers":["synapse"]}', (New-Object Text.UTF8Encoding $false))
+}
 
 foreach ($seat in $Seats) {
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
-
-    # --dangerously-load-development-channels takes a list of values, so it
-    # would swallow the /loop prompt after it and claude would exit. It comes
-    # first, and an ordinary option always follows it to end the list.
-    $claudeArgs = @(
-        '--dangerously-load-development-channels', 'server:synapse',
-        '--agent', $roles[$seat],
-        '-n', "mailbot.$seat",
-        '--permission-mode', $PermissionMode
-    )
-    $seatModel = Get-SeatModel $seat
-    if ($seatModel) { $claudeArgs += @('--model', $seatModel) }
-    $argText = ($claudeArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
-
-    # Every value goes into the window's script single-quoted, so escape '.
-    $seatText = $seat -replace "'", "''"
-    $targetText = $target -replace "'", "''"
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $unattendedSettings $resumeId
+    $prompt = if ($unattendedSettings) { $loop + $unattendedNote } else { $loop }
     $cacheText = if ($useSccache) {
-        "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = '$($sccacheDir -replace "'", "''")'; `$env:SCCACHE_CACHE_SIZE = '10G'"
+        "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '10G'"
     } else { '' }
-    $command = @"
-`$host.UI.RawUI.WindowTitle = 'mailbot.$seatText'
-`$env:DEV_SYNC_SEAT = '$seatText'
-`$env:CARGO_TARGET_DIR = '$targetText'
-$cacheText
-claude $argText '$($loop -replace "'", "''")'
-"@
+    $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
     Write-Host "  started mailbot.$seat in $dir"
 }
 
-Write-Host ''
-Write-Host 'First launch in each window: accept the folder trust, the "synapse" MCP server and the development-channels warning.'
-Write-Host 'Close a window to stop that seat.'
+if ($unattendedSettings) {
+    # One unattended restart an hour per seat (#984).
+    $state = @{}
+    if (Test-Path -LiteralPath $unattendedState) {
+        try { (Get-Content -Raw -LiteralPath $unattendedState | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } } catch { }
+    }
+    $state[$Restart] = [datetime]::UtcNow.ToString('o')
+    [IO.File]::WriteAllText($unattendedState, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
+    Write-Host ''
+    Write-Host "mailbot.$Restart started unattended ($resumeText): no prompts, and it polls dev_msg_history instead of live pushes."
+    Write-Host 'Check within 3 minutes that it checked in (dev_sync_status). With the maintainer present, -Restart -Confirm brings back live delivery.'
+} else {
+    Write-Host ''
+    Write-Host 'First launch in each window: accept the folder trust, the "synapse" MCP server and the development-channels warning.'
+    Write-Host 'Close a window to stop that seat.'
+}

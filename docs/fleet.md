@@ -260,7 +260,15 @@ If `sccache` is installed (`cargo install sccache --locked`), every seat builds 
 
 **Restarting a seat** (#723, #474 rule 92): a seat grows about 0.5 GB an hour, so the lead restarts seats over about 600 MB at their next idle merge boundary, oldest and largest first.
 
-**Only while the maintainer is there** (#474 rule 104): a restarted seat's new window waits at Claude Code's first-launch prompts, which need a keypress, so a restart overnight leaves the seat offline until morning (dev3, 03:55). Restart a seat only when the maintainer is present, or once `start-fleet` can launch without an interactive prompt. Overnight, a long-context seat keeps working, or pauses and waits.
+**While the maintainer is away, only `-Unattended` restarts** (#474 rule 104, #984). A normal restart's window waits at the development-channels prompt, which needs a keypress, so overnight it left the seat offline until morning (dev3, 03:55). The routine below is for when the maintainer is present. Overnight, a long-context seat keeps working, or pauses and waits.
+
+**A seat that crashed or vanished** (#984): when pr-sweep's SEATS OFFLINE has listed a seat on 2 sweeps in a row (5 minutes or more), the lead runs `scripts/fleet/start-fleet.ps1 -Restart <seat> -Unattended` from the main checkout (`-DryRun` first prints the exact command line). It needs no keypress:
+- **No channels flag:** it starts without `--dangerously-load-development-channels`, whose prompt can't be skipped. So the seat gets no live pushes, and its start prompt tells it to read `dev_msg_history` at every wake-up and keep a wake-up scheduled at most 600 s apart.
+- **Per-seat settings:** a `--settings` file pre-approves the project's `synapse` MCP server for that seat only.
+- **Its session:** it resumes the seat's session by ID when exactly one session is named `mailbot.<seat>`, and otherwise starts a fresh one, never the session picker.
+- **Refusals:** the lead; a seat that is running; the heavy-job holder; and a second unattended restart of a seat within the hour.
+
+Within 3 minutes the lead checks that the seat checked in (`dev_sync_status`). If it didn't, the lead puts it in the report and alerts the maintainer, with no retry loop. When the maintainer is back, a normal restart (the routine below, after "ready to restart") brings back live delivery.
 1. The lead runs `scripts/fleet/seat-memory.ps1`: every seat's memory (found by its `-n mailbot.<seat>` command line, never by process name), free memory, growth since the last run, and RESTART flags (over 600 MB, or growing over 100 MB an hour).
 2. The lead DMs the seat. The seat gets to a safe point: the step finished, work pushed (a draft or a commit), its board task and PR comments say where it is, and no heavy job is running. Then it replies "ready to restart".
 3. The lead runs `scripts/fleet/start-fleet.ps1 -Restart <seat> -Confirm` from the main checkout (`-DryRun` first shows what it would close). It refuses without `-Confirm`, for the lead itself, for a seat that isn't running as a start-fleet window, and while that seat holds the heavy-job mutex. It closes only that seat's window and opens it again with the same settings.
