@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.MailServer
@@ -93,11 +94,11 @@ class SetupStepsTest {
         )
         compose.onNodeWithText("handled by Google Workspace", substring = true).assertExists()
         compose.onAllNodesWithText("Use these settings").assertCountEquals(0)
-        compose.onNodeWithText("Sign in with Google").performClick()
+        compose.onNodeWithText("Sign in with Google").performScrollTo().performClick()
         assertEquals(1, google)
         // An app password, for admins who allow it: today's password login.
-        compose.onNodeWithText("Use an app password instead").performClick()
-        compose.onNodeWithText("Use these settings").performClick()
+        compose.onNodeWithText("Use an app password instead").performScrollTo().performClick()
+        compose.onNodeWithText("Use these settings").performScrollTo().performClick()
         assertEquals(1, submitted)
     }
 
