@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.FolderRole
+import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AfterMoveAction
 import app.mailcrane.settings.RuleDraft
@@ -113,6 +114,13 @@ fun MailboxScreen(
     LaunchedEffect(state.selectedFolderId) { state.selectedFolderId?.let { folderShown(it) } }
     val selected = state.selected
     val loadError = state.loadError
+    // Debug builds: whether an open request reaches the mailbox, and in which state (#926), ids only.
+    LaunchedEffect(openMessageId) {
+        if (openMessageId != null) {
+            val folder = selected?.id
+            NavLog.event("open request in mailbox: message $openMessageId, folder $folder, error ${loadError != null}")
+        }
+    }
     when {
         selected != null -> {
             // The open message is kept here until there is app-wide navigation. The list keeps its
@@ -122,14 +130,6 @@ fun MailboxScreen(
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
             // isn't a list to step through; J/K steps through the folder list even beside a conversation.
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
-            LaunchedEffect(openMessageId) {
-                if (openMessageId != null) {
-                    // From a notification or the widget: its folder's list, not whatever opened last (#641 review).
-                    openedFrom = OpenedFrom.LIST
-                    openMessage = openMessageId
-                    onMessageOpened()
-                }
-            }
             val saved = rememberSaveableStateHolder()
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from a message; Settings opens each account's from its page.
@@ -146,6 +146,59 @@ fun MailboxScreen(
             // An open conversation (M4-02): its thread id and title.
             var openThread by
                 NavLog.logged(rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }, "thread") { it?.first }
+            // Next and previous message (J/K, ↓/↑) follow the order the list shows.
+            var listOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
+            // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15).
+            var threadOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
+            // From a notification or the widget (#926): in its own folder, the inbox (both only show inbox mail),
+            // so Back lands on that list and J/K steps through it, not whatever folder was open (#641 review). The
+            // inbox is chosen once per request ([openRequestStep]), so the user can change folder while it is
+            // pending; the request is cleared once the message is on screen (in `detail`). Message 0: just the
+            // inbox (a notification group's summary). Placed before the screens below return early, so a request
+            // closes them, and search and an open conversation, rather than waiting behind them (#934 review).
+            var routedFor by rememberSaveable { mutableStateOf<Long?>(null) }
+            val toTheList = {
+                showSettings = false
+                showRules = false
+                ruleFrom = null
+                showDrafts = false
+                showOutbox = false
+                showManageFolders = false
+                showSearch = false
+                openThread = null
+            }
+            LaunchedEffect(openMessageId, selected.id) {
+                val requested = openMessageId
+                if (requested == null) {
+                    routedFor = null
+                    return@LaunchedEffect
+                }
+                val routed = routedFor == requested
+                when (val step = openRequestStep(requested, routed, selected, state.folders, openMessage)) {
+                    is OpenStep.SelectFolder -> {
+                        routedFor = requested
+                        toTheList()
+                        openMessage = null
+                        // The old folder's order isn't the inbox's: J/K wait for the inbox list (#934 review).
+                        listOrder = emptyList()
+                        threadOrder = emptyList()
+                        viewModel.select(step.folderId)
+                    }
+                    OpenStep.Open -> {
+                        routedFor = requested
+                        toTheList()
+                        openedFrom = OpenedFrom.LIST
+                        openMessage = requested
+                    }
+                    OpenStep.Done -> {
+                        if (requested <= 0) {
+                            toTheList()
+                            openMessage = null
+                        }
+                        onMessageOpened()
+                    }
+                }
+            }
             // An Undo a conversation handed over as it closed, for the list to show (#571).
             if (showManageFolders) {
                 BackHandler { showManageFolders = false }
@@ -202,10 +255,6 @@ fun MailboxScreen(
             }
             val messageId = openMessage
             val layout = mailLayoutFor(LocalConfiguration.current.screenWidthDp.dp)
-            // Next and previous message (J/K, ↓/↑) follow the order the list shows.
-            var listOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
-            // The open conversation's messages, oldest first, for "After deleting or moving" (M4-15).
-            var threadOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
             // The list it was opened from and its neighbours there, taken when it opened: by id, and from that
             // list even if another one is shown later (#372 review). Opening the same message from elsewhere
             // (search, after the list) takes them again (#514).
@@ -230,6 +279,10 @@ fun MailboxScreen(
             }
             val detail: @Composable () -> Unit = {
                 if (messageId != null) {
+                    // On screen now: the open request is done (#926).
+                    val requested by rememberUpdatedState(openMessageId)
+                    val opened by rememberUpdatedState(onMessageOpened)
+                    LaunchedEffect(messageId, requested) { if (messageId == requested) opened() }
                     MessageScreen(
                         messageId = messageId,
                         onBack = { openMessage = null },
@@ -503,4 +556,46 @@ private fun Message(
             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
         }
     }
+}
+
+/** What an open request from outside does next (#926, #934 review). */
+internal sealed interface OpenStep {
+    /** Select this folder first; the message opens once it is shown. */
+    data class SelectFolder(
+        val folderId: Long,
+    ) : OpenStep
+
+    /** Open the requested message here. */
+    data object Open : OpenStep
+
+    /** Nothing more to do: the message is already open, or the request was for the inbox only. */
+    data object Done : OpenStep
+}
+
+/**
+ * The next step for open request [requested] (a message, or 0 for the inbox), with [routed] true once its folder
+ * was chosen, in [selected] among [folders] with [openMessage] open.
+ */
+internal fun openRequestStep(
+    requested: Long,
+    routed: Boolean,
+    selected: FolderSummary,
+    folders: List<FolderSummary>,
+    openMessage: Long?,
+): OpenStep {
+    // A real folder is only selected once the folder list holds it, so [folders] is loaded here (#934 review).
+    if (!routed) openRequestFolder(selected, folders)?.let { return OpenStep.SelectFolder(it) }
+    return if (requested <= 0 || openMessage == requested) OpenStep.Done else OpenStep.Open
+}
+
+/**
+ * The folder an open request from outside (a notification, the widget) selects first, or null to stay (#926):
+ * those only show inbox mail, so the account's inbox, unless the inbox or All inboxes is already shown.
+ */
+internal fun openRequestFolder(
+    selected: FolderSummary,
+    folders: List<FolderSummary>,
+): Long? {
+    if (selected.id == UNIFIED_FOLDER_ID || selected.role == FolderRole.INBOX) return null
+    return folders.firstOrNull { it.role == FolderRole.INBOX }?.id
 }

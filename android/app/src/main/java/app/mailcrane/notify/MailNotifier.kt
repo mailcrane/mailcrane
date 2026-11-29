@@ -17,6 +17,7 @@ import app.mailcrane.R
 import app.mailcrane.core.NewMailNotification
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
+import app.mailcrane.widget.EXTRA_OPEN_INBOX
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -138,7 +139,12 @@ class MailNotifier
                 Intent(context, MainActivity::class.java)
                     .putExtra(EXTRA_ACCOUNT_ID, m.accountId)
                     .putExtra(EXTRA_MESSAGE_ID, m.messageId)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    // CLEAR_TOP too: an existing MainActivity always gets the intent through onNewIntent; NEW_TASK and
+                    // SINGLE_TOP alone may only bring the task to the front without handing it over (#926).
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                    )
             return PendingIntent.getActivity(
                 context,
                 notificationId(m.messageId),
@@ -150,7 +156,15 @@ class MailNotifier
         private fun openAppIntent(account: Long): PendingIntent {
             val intent =
                 Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    // The collapsed group's tap (#926): that account's inbox, not whatever folder was last open.
+                    .putExtra(EXTRA_ACCOUNT_ID, account)
+                    .putExtra(EXTRA_OPEN_INBOX, true)
+                    // CLEAR_TOP too: an existing MainActivity always gets the intent through onNewIntent; NEW_TASK and
+                    // SINGLE_TOP alone may only bring the task to the front without handing it over (#926).
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                    )
             return PendingIntent.getActivity(
                 context,
                 summaryId(account),
