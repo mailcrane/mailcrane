@@ -113,6 +113,8 @@ jobs:
         with:
           # A pull request's merge commit and its first parent, the base.
           fetch-depth: 2
+          # Nothing here pushes; the merge-group fetch below is of a public repository.
+          persist-credentials: false
 
       # Here, so docs-only changes run it too: release builds refuse a
       # fragment with an unknown type, and a docs PR once broke the nightly
