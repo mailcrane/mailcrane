@@ -122,6 +122,11 @@ pub enum SendError {
     /// No password is stored for the account, or it can't be read.
     #[error("no stored credentials")]
     MissingCredentials,
+    /// The provider no longer accepts the account's OAuth sign-in (its
+    /// refresh token expired or was revoked): the user signs in again
+    /// (#663). Permanent, so the outbox doesn't keep trying.
+    #[error("sign in again")]
+    SignInAgain,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -261,6 +266,8 @@ fn all_attachments(
             .ok_or(SendError::Storage)?;
         for a in mailcrane_mime::attachments_of(&raw).map_err(|_| SendError::Storage)? {
             out.push(mailcrane_mime::OutgoingAttachment {
+                // The sender's raw name: building cleans it like every outgoing name, bidi controls
+                // and paths included (`clean_filename`, #711).
                 filename: a.filename.unwrap_or_default(),
                 mime_type: a.mime_type,
                 bytes: a.bytes,
@@ -347,10 +354,22 @@ pub(crate) fn smtp_settings(
     }
     // The password, or an OAuth access token (M3-02) that the caller
     // refreshed first.
-    use crate::account::credentials::{credential, Credential, CredentialError};
+    use crate::account::credentials::{
+        credential, needs_sign_in, refresh_refused, Credential, CredentialError,
+    };
     let credential = credential(store, secrets, account_id).map_err(|e| match e {
         CredentialError::Storage => SendError::Storage,
-        CredentialError::Missing | CredentialError::ReauthRequired => SendError::MissingCredentials,
+        CredentialError::Missing => SendError::MissingCredentials,
+        CredentialError::Refused => SendError::AuthFailed,
+        // No access token: sign in again only if the refresh token is gone
+        // (#663); otherwise it couldn't be refreshed just now (offline).
+        CredentialError::ReauthRequired => match needs_sign_in(store, secrets, account_id) {
+            Ok(true) => SendError::SignInAgain,
+            // Refused by the provider: permanent, not "couldn't connect" (#740 review).
+            Ok(false) if refresh_refused(store, account_id) => SendError::AuthFailed,
+            Ok(false) => SendError::CannotConnect,
+            Err(_) => SendError::Storage,
+        },
     })?;
     let security = match account.smtp_security {
         Security::Tls => SmtpSecurity::ImplicitTls,

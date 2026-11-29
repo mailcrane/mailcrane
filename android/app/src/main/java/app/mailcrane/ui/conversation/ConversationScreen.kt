@@ -50,6 +50,9 @@ import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.DEFAULT_SWIPE_LEFT
 import app.mailcrane.settings.DEFAULT_SWIPE_RIGHT
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.dismissShownUndo
+import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
 import app.mailcrane.ui.messagelist.MessageRow
@@ -59,7 +62,7 @@ import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.currentMinute
 import app.mailcrane.ui.messagelist.runSwipeAction
-import app.mailcrane.ui.messagelist.showSwipeUndo
+import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.swipeA11yLabel
 import app.mailcrane.ui.messagelist.swipeCoreAction
 import dagger.assisted.Assisted
@@ -73,10 +76,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
 
 /** The messages of one conversation, oldest first, across folders (M4-02). */
 @HiltViewModel(assistedFactory = ConversationViewModel.Factory::class)
@@ -86,6 +92,7 @@ class ConversationViewModel
         private val core: MailboxCore,
         settings: AppSettings,
         @Assisted private val threadId: Long,
+        private val clock: UndoClock,
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -117,6 +124,9 @@ class ConversationViewModel
          * (#571), and nothing is left over for the next time the conversation opens.
          */
         val undo: StateFlow<SwipeUndo> = _undo.asStateFlow()
+
+        /** What is left of [offer]'s Undo window now, on the monotonic clock; 0 when it has passed (#656). */
+        fun undoTimeLeft(offer: UndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
@@ -216,12 +226,13 @@ class ConversationViewModel
         ) {
             _undo.update { it.copy(inFlight = it.inFlight + 1) }
             viewModelScope.launch {
+                // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
+                val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
                 _undo.update {
                     it.copy(
                         inFlight = it.inFlight - 1,
-                        offer = if (refused == null && undoable) UndoOffer(messageId, swipe) else it.offer,
-                        offeredAt = if (refused == null && undoable) System.currentTimeMillis() else it.offeredAt,
+                        offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
                     )
                 }
                 if (refused != null) _notices.send(refused)
@@ -238,16 +249,14 @@ class ConversationViewModel
         }
     }
 
-/** Swipes in a conversation still waiting for the core, and the Undo to offer. */
+/**
+ * Swipes in a conversation still waiting for the core, and the Undo to offer: only the newest, made at its
+ * own `offeredAt` (#656).
+ */
 data class SwipeUndo(
     val inFlight: Int = 0,
     val offer: UndoOffer? = null,
-    /** When [offer] was made, in wall-clock milliseconds: an offer older than the Undo window isn't shown. */
-    val offeredAt: Long = 0,
-) {
-    /** Whether [offer] is still within the core's Undo window at [now]. */
-    fun fresh(now: Long = System.currentTimeMillis()): Boolean = offer != null && now - offeredAt < UNDO_WINDOW_MS
-}
+)
 
 @Composable
 fun ConversationScreen(
@@ -286,13 +295,17 @@ fun ConversationScreen(
     LaunchedEffect(viewModel) {
         viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
     }
-    val offer = undo.offer
-    LaunchedEffect(offer) {
-        if (offer != null) {
-            // Left over from an earlier visit, past the Undo window: dropped, not shown (#572 review).
-            if (undo.fresh() && showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
-            viewModel.offerDone(offer)
-        }
+    // The newest offer only, for what is left of its own window: one left over from an earlier visit past
+    // its window isn't shown (#572 review), and a same-frame Undo tap is never lost (#656, #679).
+    LaunchedEffect(viewModel) {
+        followUndoOffers(
+            offers = viewModel.undo.map { it.offer }.distinctUntilChanged(),
+            timeLeft = viewModel::undoTimeLeft,
+            show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
+            onUndo = { viewModel.undo(it.messageId) },
+            onDone = viewModel::offerDone,
+            dismissShowing = snackbar::dismissShownUndo,
+        )
     }
     // Leaving by Back or by opening a message: an Undo still on offer goes to the list (#572 review).
     val handOff by rememberUpdatedState(onUndoHandOff)
@@ -300,7 +313,7 @@ fun ConversationScreen(
         onDispose {
             val left = viewModel.undo.value
             left.offer?.let { offer ->
-                if (left.fresh()) handOff(offer)
+                if (viewModel.undoTimeLeft(offer) > 0) handOff(offer)
                 viewModel.offerDone(offer)
             }
         }

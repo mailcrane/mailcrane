@@ -42,6 +42,38 @@ pub enum CredentialError {
     /// no fresh access token: the user must sign in again.
     #[error("sign in again")]
     ReauthRequired,
+    /// The provider refused the refresh for another reason than
+    /// `invalid_grant` (a bad answer, `invalid_client`, an unknown
+    /// provider…): the refresh token is kept, but retrying won't help, so
+    /// it's permanent, not a connection problem (#740 review).
+    #[error("refresh refused")]
+    Refused,
+}
+
+/// The accounts (by database scope) whose last refresh the provider refused
+/// ([`CredentialError::Refused`]): a later "no access token" is then
+/// permanent, not "offline" (#740 review). Cleared by a refresh that works or
+/// ends in sign in again.
+static REFUSED: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_refused(scope: &str, account: AccountId, refused: bool) {
+    let mut set = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.retain(|(s, a)| !(s == scope && *a == account.0));
+    if refused {
+        set.push((scope.to_owned(), account.0));
+    }
+}
+
+/// Whether the account's last token refresh was refused by the provider (not
+/// `invalid_grant`, and not merely unreachable).
+pub fn refresh_refused(store: &Store, account: AccountId) -> bool {
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(s, a)| s == store.cache_scope() && *a == account.0)
 }
 
 fn now() -> i64 {
@@ -76,6 +108,29 @@ pub fn credential(
     Ok(Credential::Password(zeroize::Zeroizing::new(
         password.to_owned(),
     )))
+}
+
+/// Whether the account must sign in again (#663): it signs in with OAuth and
+/// no refresh token is left, because none was kept or the provider refused
+/// it and it was deleted ([`TokenCache::access_token`]). A password account
+/// never does. Merely having no cached access token (offline at start, say)
+/// is not this.
+pub fn needs_sign_in(
+    store: &Store,
+    secrets: &dyn SecretStore,
+    account: AccountId,
+) -> Result<bool, CredentialError> {
+    if store
+        .oauth_provider(account)
+        .map_err(|_| CredentialError::Storage)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    Ok(secrets
+        .get(&SecretKey::oauth_refresh_token(account.0))
+        .map_err(|_| CredentialError::Storage)?
+        .is_none())
 }
 
 /// The OAuth provider the account signs in with, or `None` for a password.
@@ -130,7 +185,7 @@ pub async fn refresh_token(
     extra_roots: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<(), CredentialError> {
-    token_cache()
+    let result = token_cache()
         .access_token(
             secrets,
             scope,
@@ -144,11 +199,24 @@ pub async fn refresh_token(
         .map(|_| ())
         .map_err(|e| match e {
             OAuthError::Storage => CredentialError::Storage,
-            // Couldn't reach Google now: a cached token may still work, and
-            // the connection will say if not.
-            OAuthError::Network | OAuthError::Tls => CredentialError::Missing,
-            _ => CredentialError::ReauthRequired,
-        })
+            // Couldn't reach the provider now, or it answered with something
+            // that isn't a token reply (an outage): a cached token may still
+            // work, and the connection will say if not. Only a clear refusal
+            // is permanent (#740 review).
+            OAuthError::Network | OAuthError::Tls | OAuthError::Malformed => {
+                CredentialError::Missing
+            }
+            // `invalid_grant` (the refresh token is deleted) or none at all.
+            OAuthError::ReauthRequired => CredentialError::ReauthRequired,
+            _ => CredentialError::Refused,
+        });
+    match &result {
+        Ok(()) | Err(CredentialError::ReauthRequired) => note_refused(scope, account, false),
+        Err(CredentialError::Refused) => note_refused(scope, account, true),
+        // Nothing learnt about the provider's answer.
+        Err(CredentialError::Missing | CredentialError::Storage) => {}
+    }
+    result
 }
 
 #[cfg(test)]

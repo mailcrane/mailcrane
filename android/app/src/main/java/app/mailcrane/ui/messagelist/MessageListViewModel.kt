@@ -20,6 +20,7 @@ import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.DEFAULT_SWIPE_LEFT
 import app.mailcrane.settings.DEFAULT_SWIPE_RIGHT
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.folders.takesMoves
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -34,13 +35,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
 
 data class MessageListState(
     /** The loaded part of the folder, newest first, as the core returned it. */
@@ -103,6 +104,7 @@ class MessageListViewModel
         private val core: MailboxCore,
         settings: AppSettings,
         @Assisted private val folderId: Long,
+        private val clock: UndoClock,
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -123,22 +125,50 @@ class MessageListViewModel
          */
         val errors: Flow<SyncErrorKind> = _errors.receiveAsFlow().filter { it != SyncErrorKind.BUSY }
 
-        // Buffered, so a later notice never replaces an earlier one (#541); [noticesQueued] keeps the same
-        // notice from queueing twice, as when a folder reset drops several changes at once.
-        private val _actionsUndone = Channel<Int>(Channel.BUFFERED)
-        private val noticesQueued = mutableSetOf<Int>()
+        // In order, so a later notice never replaces an earlier one (#541), and each once while waiting, as
+        // when a folder reset drops several changes at once. State, not a one-shot event: a notice whose
+        // snackbar the list left mid-way (opening a message) is shown again on return (#680).
+        private val _actionsUndone = MutableStateFlow<List<Int>>(emptyList())
 
         /** The swipe settings (right, left). */
         val swipes: StateFlow<Pair<SwipeAction, SwipeAction>> =
             combine(settings.swipeRight, settings.swipeLeft) { r, l -> r to l }
                 .stateIn(viewModelScope, SharingStarted.Eagerly, DEFAULT_SWIPE_RIGHT to DEFAULT_SWIPE_LEFT)
 
-        private val _undoOffers = Channel<UndoOffer>(Channel.BUFFERED)
+        // Only the newest: it replaces an older offer still showing, whose action then goes ahead. A queue
+        // showed each offer only once the one before had gone, past the core's hold for it (#656).
+        private val _undoOffer = MutableStateFlow<ListUndoOffer?>(null)
 
-        /** "Archived · Undo" and "Deleted · Undo", shown for [UNDO_WINDOW_MS]. */
-        val undoOffers: Flow<UndoOffer> = _undoOffers.receiveAsFlow()
+        /**
+         * The Undo on offer: "Archived · Undo" and "Deleted · Undo" after a swipe, "3 archived · Undo" after a
+         * bulk action (and "3 deleted for good", with no Undo). Shown for what is left of [UNDO_WINDOW_MS]
+         * from when the action was applied ([undoTimeLeft]), then handed back with [undoOfferDone].
+         */
+        val undoOffer: StateFlow<ListUndoOffer?> = _undoOffer.asStateFlow()
+
+        /** What is left of [offer]'s Undo window now; 0 when it has passed. */
+        fun undoTimeLeft(offer: ListUndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
+
+        /** An offer made elsewhere (a conversation that closed, #571), unless a newer one is on offer. */
+        fun takeOffer(offer: ListUndoOffer) {
+            _undoOffer.update { current ->
+                if (current == null || current.offeredAt <= offer.offeredAt) offer else current
+            }
+        }
+
+        /** The screen is done with [offer]; a newer offer made meanwhile stays. */
+        fun undoOfferDone(offer: ListUndoOffer) {
+            _undoOffer.compareAndSet(offer, null)
+        }
 
         private val _notices = Channel<Int>(Channel.BUFFERED)
+
+        // Said, never silent, but not an Undo offer: it mustn't replace a live Undo, nor be replaced by
+        // a newer one (#679 review).
+        private val _deletedForGood = Channel<Int>(Channel.BUFFERED)
+
+        /** "3 deleted for good" after a bulk Delete that couldn't go to Trash: how many. */
+        val deletedForGood: Flow<Int> = _deletedForGood.receiveAsFlow()
 
         init {
             // Follows the "Group by conversation" setting.
@@ -174,11 +204,6 @@ class MessageListViewModel
 
         /** One-off messages from swipes, as string resources. */
         val notices: Flow<Int> = _notices.receiveAsFlow()
-
-        private val _bulkUndoOffers = Channel<BulkUndoOffer>(Channel.BUFFERED)
-
-        /** "3 archived · Undo" after a bulk Archive, Delete or Move, shown for [UNDO_WINDOW_MS]. */
-        val bulkUndoOffers: Flow<BulkUndoOffer> = _bulkUndoOffers.receiveAsFlow()
 
         /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
         private var anchor: RowTarget? = null
@@ -440,13 +465,15 @@ class MessageListViewModel
         ) {
             viewModelScope.launch {
                 try {
+                    // Before the call: the core's hold starts inside it, so the Undo window must not
+                    // start later than the hold does (#679 review).
+                    val offeredAt = clock.now()
                     val applied = core.bulkAction(selection, action, undoable = undo != null)
                     when {
                         applied.messageIds.isEmpty() -> Unit
                         // Said, never silent, but with no Undo: it can't be promised for a permanent delete.
-                        applied.deletedForGood ->
-                            _bulkUndoOffers.send(BulkUndoOffer(applied.messageIds, BulkUndoKind.DELETED_FOR_GOOD))
-                        undo != null -> _bulkUndoOffers.send(BulkUndoOffer(applied.messageIds, undo))
+                        applied.deletedForGood -> _deletedForGood.send(applied.messageIds.size)
+                        undo != null -> _undoOffer.value = BulkUndoOffer(applied.messageIds, undo, offeredAt)
                     }
                     // Messages a wake is moving right now were left out (#544): say so, never silently.
                     if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
@@ -556,16 +583,30 @@ class MessageListViewModel
             swipe: SwipeAction,
         ) {
             viewModelScope.launch {
+                // Before the call, as for bulk actions: the core's hold starts inside it.
+                val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
                 when {
                     refused != null -> _notices.send(refused)
-                    undoable -> _undoOffers.send(UndoOffer(messageId, swipe))
+                    undoable -> _undoOffer.value = UndoOffer(messageId, swipe, offeredAt)
                 }
             }
         }
 
-        /** What to tell the user when a queued change couldn't be applied: a string resource. */
-        val actionsUndone: Flow<Int> = _actionsUndone.receiveAsFlow().onEach { noticesQueued.remove(it) }
+        /**
+         * What to tell the user when queued changes couldn't be applied, as string resources, oldest first.
+         * The screen shows the first and hands it back with [actionUndoneShown].
+         */
+        val actionsUndone: StateFlow<List<Int>> = _actionsUndone.asStateFlow()
+
+        /**
+         * [notice]'s snackbar has been shown; the same notice can come again later. One arriving while
+         * its own snackbar is still on screen joins it rather than queueing a second, identical one: the
+         * user is reading that very notice (#679 review).
+         */
+        fun actionUndoneShown(notice: Int) {
+            _actionsUndone.update { it - notice }
+        }
 
         /** How many of the newest messages the list holds; grows as you scroll. */
         private var window = PAGE_SIZE
@@ -582,7 +623,7 @@ class MessageListViewModel
                     .filter { it is CoreEvent.ActionFailed }
                     .collect {
                         val notice = undoneMessage(it as CoreEvent.ActionFailed)
-                        if (noticesQueued.add(notice)) _actionsUndone.send(notice)
+                        _actionsUndone.update { if (notice in it) it else it + notice }
                     }
             }
             viewModelScope.launch {
@@ -719,17 +760,27 @@ class MessageListViewModel
 /** What a bulk action did, for its snackbar. */
 enum class BulkUndoKind { ARCHIVED, DELETED, DELETED_FOR_GOOD, MOVED }
 
-/** Undo is offered for [messageIds] after a bulk action (M4-14); never for [BulkUndoKind.DELETED_FOR_GOOD]. */
+/** An Undo the list offers, made at [offeredAt] on the ViewModel's [UndoClock] (#656). */
+sealed interface ListUndoOffer {
+    val offeredAt: Long
+}
+
+/**
+ * Undo is offered for [messageIds] after a bulk action (M4-14); never for [BulkUndoKind.DELETED_FOR_GOOD],
+ * which is said through [MessageListViewModel.deletedForGood].
+ */
 data class BulkUndoOffer(
     val messageIds: List<Long>,
     val kind: BulkUndoKind,
-)
+    override val offeredAt: Long,
+) : ListUndoOffer
 
 /** Undo is offered for [messageId] after [action] (archive or delete). */
 data class UndoOffer(
     val messageId: Long,
     val action: SwipeAction,
-)
+    override val offeredAt: Long,
+) : ListUndoOffer
 
 private fun CoreEvent.isAbout(folderId: Long): Boolean =
     when (this) {

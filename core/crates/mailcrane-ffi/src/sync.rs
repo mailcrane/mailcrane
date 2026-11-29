@@ -29,6 +29,10 @@ pub enum SyncErrorKind {
     Tls,
     /// The server refused the credentials.
     Auth,
+    /// The provider no longer accepts the account's sign-in (an OAuth
+    /// refresh token expired or was revoked): show "Sign in again" and run
+    /// the sign-in for the same account (#663). Not retried.
+    SignInAgain,
     /// The server sent something unexpected, or refused a command.
     Protocol,
     /// The server took too long.
@@ -57,6 +61,7 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::Network => Self::Network,
             events::SyncErrorKind::Tls => Self::Tls,
             events::SyncErrorKind::Auth => Self::Auth,
+            events::SyncErrorKind::SignInAgain => Self::SignInAgain,
             events::SyncErrorKind::Protocol => Self::Protocol,
             events::SyncErrorKind::Timeout => Self::Timeout,
             events::SyncErrorKind::Storage => Self::Storage,
