@@ -261,6 +261,54 @@ jobs:
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$labels"
 
+      # Mechanical checks for review's most common misses (#1077). What they read: the PR's
+      # labels and description as they are now, its whole-file diff in store/core/ffi, main's
+      # migrations, and every open PR's files.
+      - name: Inputs for review's checks
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          base="$(git rev-parse HEAD^1)"
+          gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]' > "$RUNNER_TEMP/labels.json"
+          gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+          git diff --unified=100000 --no-renames "$base" HEAD -- \
+            core/crates/mailcrane-store/src core/crates/mailcrane-core/src core/crates/mailcrane-ffi/src \
+            > "$RUNNER_TEMP/rule123.diff"
+          git ls-tree --name-only "$base" core/crates/mailcrane-store/migrations/ > "$RUNNER_TEMP/main-migrations.txt"
+          gh pr list --repo "$REPO" --state open --limit 200 --json number,files > "$RUNNER_TEMP/open-prs.json"
+
+      # A new `pub` field or `pub enum` variant in store, core or ffi needs the PR's
+      # "## Paths (rule 123)" table, or the no-new-field label (fleet rule 123). A warning for
+      # its first day (from 30 Nov 2026); then drop --warn.
+      - name: A new field lists its paths (rule 123)
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/pr_checks.py --warn rule123 "$RUNNER_TEMP/rule123.diff" "$RUNNER_TEMP/body.md" \
+            "$(cat "$RUNNER_TEMP/labels.json")"
+
+      # A MIME change needs a fixture in tests/fixtures/mime/, or the no-fixture label and a
+      # "No fixture: <reason>" line. The sanitiser isn't MIME. A warning for its first day (from
+      # 30 Nov 2026); then drop --warn.
+      - name: A MIME change has a fixture
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/pr_checks.py --warn fixture "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/body.md" \
+            "$(cat "$RUNNER_TEMP/labels.json")"
+
+      # Two open PRs adding the same migration number (three clashes on 29 Nov): the later PR
+      # (the higher number) fails and is told the next free number; the earlier keeps it (rule 126).
+      - name: No other open PR has this migration number
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 scripts/pr_checks.py migration-clash "$PR" "$RUNNER_TEMP/changed.txt" \
+            "$RUNNER_TEMP/main-migrations.txt" "$RUNNER_TEMP/open-prs.json"
+
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
   # security. Plain pull_request, never pull_request_target, and only for
   # this repository's branches: a fork's token can't label, and fork PRs are
