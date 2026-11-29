@@ -45,8 +45,11 @@ pub enum SyncErrorKind {
     Timeout,
     /// The local database failed.
     Storage,
-    /// The folder or message does not exist (any more).
+    /// The folder does not exist (any more).
     NotFound,
+    /// The message was moved or deleted on the server, or is no longer
+    /// stored here (#748): say so, and look for where it went.
+    MessageGone,
     /// The server refused to hand over this message's content (#814). Shown
     /// on that message.
     DownloadRefused,
@@ -77,6 +80,7 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::Timeout => Self::Timeout,
             events::SyncErrorKind::Storage => Self::Storage,
             events::SyncErrorKind::NotFound => Self::NotFound,
+            events::SyncErrorKind::MessageGone => Self::MessageGone,
             events::SyncErrorKind::DownloadRefused => Self::DownloadRefused,
             events::SyncErrorKind::FolderReset => Self::FolderReset,
             events::SyncErrorKind::FolderResetUnfinished => Self::FolderResetUnfinished,
@@ -333,7 +337,7 @@ impl SyncEngine {
         let header = store
             .get_message_header(MessageId(message_id))
             .map_err(|_| failed(events::SyncErrorKind::Storage))?
-            .ok_or_else(|| failed(events::SyncErrorKind::NotFound))?;
+            .ok_or_else(|| failed(events::SyncErrorKind::MessageGone))?;
         drop(store);
         // Already downloaded (opened before, or in the background, M4-25):
         // no connection at all.
@@ -386,8 +390,9 @@ impl SyncEngine {
     pub fn mark_read(&self, message_id: i64) -> Result<(), SyncFailure> {
         match self.apply_action(vec![message_id], crate::actions::MessageAction::MarkRead) {
             Ok(_) => Ok(()),
+            // The message, not a folder (#748).
             Err(crate::actions::ActionFailure::NotFound) => {
-                Err(failed(events::SyncErrorKind::NotFound))
+                Err(failed(events::SyncErrorKind::MessageGone))
             }
             Err(_) => Err(failed(events::SyncErrorKind::Storage)),
         }

@@ -33,8 +33,11 @@ pub enum SyncErrorKind {
     Timeout,
     /// The local database failed.
     Storage,
-    /// The folder or message does not exist (any more).
+    /// The folder does not exist (any more).
     NotFound,
+    /// The message is gone: moved or deleted on the server, or no longer
+    /// stored here (#748). Not a folder problem.
+    MessageGone,
     /// The server refused to hand over this message's content (a JMAP `403`
     /// on its blob, RFC 8620 §6.2, #814).
     DownloadRefused,

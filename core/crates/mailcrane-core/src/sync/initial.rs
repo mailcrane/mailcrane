@@ -133,11 +133,13 @@ impl SyncError {
                 }
             }
             SyncError::Store(_) => SyncErrorKind::Storage,
-            SyncError::UnknownFolder | SyncError::UnknownMessage | SyncError::MessageGone => {
-                SyncErrorKind::NotFound
-            }
+            SyncError::UnknownFolder => SyncErrorKind::NotFound,
+            // A message, not its folder (#748).
+            SyncError::UnknownMessage | SyncError::MessageGone => SyncErrorKind::MessageGone,
             SyncError::FolderReset => SyncErrorKind::FolderReset,
-            SyncError::UnknownPushSubscription => SyncErrorKind::NotFound,
+            // Neither a folder nor a message: the server didn't know the push
+            // subscription it was asked about (#748, rule 72).
+            SyncError::UnknownPushSubscription => SyncErrorKind::Protocol,
             SyncError::Random => SyncErrorKind::Protocol,
         }
     }

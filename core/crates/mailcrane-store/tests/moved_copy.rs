@@ -1,0 +1,135 @@
+//! Finding where a message went after it moved on the server (#748).
+
+use mailcrane_store::*;
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+fn account(email: &str) -> NewAccount {
+    NewAccount {
+        display_name: "Alice".into(),
+        email: email.into(),
+        imap_host: "imap.example.org".into(),
+        imap_port: 993,
+        imap_security: Security::Tls,
+        smtp_host: "smtp.example.org".into(),
+        smtp_port: 587,
+        smtp_security: Security::Starttls,
+        username: email.into(),
+    }
+}
+
+fn folder(account_id: AccountId, name: &str, role: Option<FolderRole>) -> NewFolder {
+    NewFolder {
+        account_id,
+        remote_name: name.into(),
+        display_name: name.into(),
+        delimiter: Some("/".into()),
+        role,
+        uidvalidity: Some(1),
+        uidnext: Some(100),
+        highestmodseq: None,
+        is_subscribed: true,
+        selectable: true,
+        virtual_role: None,
+    }
+}
+
+fn header(
+    folder_id: FolderId,
+    uid: u32,
+    message_id: Option<&str>,
+    from: &str,
+    date: i64,
+) -> NewMessageHeader {
+    NewMessageHeader {
+        folder_id,
+        uid,
+        message_id_header: message_id.map(Into::into),
+        in_reply_to: None,
+        references_json: "[]".into(),
+        thread_id: None,
+        subject: "Release".into(),
+        from_name: None,
+        from_addr: Some(from.into()),
+        to_json: "[]".into(),
+        cc_json: "[]".into(),
+        date,
+        internal_date: date,
+        size: 100,
+        flags: Flags::default(),
+        keywords_json: "[]".into(),
+        has_attachments: false,
+        snippet: String::new(),
+    }
+}
+
+const ID: &str = "<release@example.org>";
+const BOB: &str = "bob@example.org";
+
+#[test]
+fn a_moved_message_is_found_in_archive_and_trash_comes_last() -> R {
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let trash = store.upsert_folder(&folder(account, "Trash", Some(FolderRole::Trash)))?;
+    let work = store.upsert_folder(&folder(account, "Work", None))?;
+    // The row the search hit points at, now gone from the server's Inbox.
+    let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
+    let in_trash = store.upsert_message_header(&header(trash, 5, Some(ID), BOB, 100))?;
+    // Only in Trash: Trash is still better than nothing.
+    assert_eq!(store.moved_copy(gone)?, Some(in_trash));
+    // In Work and Archive too (Gmail labels): Archive before another folder, deterministically.
+    store.upsert_message_header(&header(work, 9, Some(ID), BOB, 100))?;
+    let in_archive = store.upsert_message_header(&header(archive, 3, Some(ID), BOB, 100))?;
+    assert_eq!(store.moved_copy(gone)?, Some(in_archive));
+    assert_eq!(
+        store.moved_copy(gone)?,
+        Some(in_archive),
+        "the same answer each time"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_matching_message_id_from_someone_else_isnt_followed() -> R {
+    // A Message-ID is sender-written: a spoof with the same one, but another From or Date,
+    // mustn't open in place of the message tapped (#748's threat note).
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
+    store.upsert_message_header(&header(archive, 2, Some(ID), "mallory@example.net", 100))?;
+    store.upsert_message_header(&header(archive, 3, Some(ID), BOB, 101))?;
+    assert_eq!(store.moved_copy(gone)?, None);
+    // The From address is compared without regard to case.
+    let real =
+        store.upsert_message_header(&header(archive, 4, Some(ID), "Bob@Example.org", 100))?;
+    assert_eq!(store.moved_copy(gone)?, Some(real));
+    Ok(())
+}
+
+#[test]
+fn another_accounts_copy_and_a_missing_message_id_arent_followed() -> R {
+    let store = Store::open_in_memory()?;
+    let alice = store.insert_account(&account("alice@example.org"))?;
+    let other = store.insert_account(&account("carol@example.org"))?;
+    let inbox = store.upsert_folder(&folder(alice, "INBOX", Some(FolderRole::Inbox)))?;
+    let elsewhere = store.upsert_folder(&folder(other, "INBOX", Some(FolderRole::Inbox)))?;
+    let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
+    store.upsert_message_header(&header(elsewhere, 1, Some(ID), BOB, 100))?;
+    assert_eq!(
+        store.moved_copy(gone)?,
+        None,
+        "only within the same account"
+    );
+    let no_id = store.upsert_message_header(&header(inbox, 2, None, BOB, 100))?;
+    store.upsert_message_header(&header(inbox, 3, Some(" "), BOB, 100))?;
+    assert_eq!(
+        store.moved_copy(no_id)?,
+        None,
+        "no Message-ID, no following"
+    );
+    Ok(())
+}
