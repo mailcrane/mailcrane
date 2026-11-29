@@ -680,3 +680,29 @@ fn style_blocks_class_and_the_messages_viewport_still_go() {
     assert!(!out.html.contains("@media"), "{}", out.html);
     assert!(!out.html.contains("class"), "{}", out.html);
 }
+
+#[test]
+fn a_trailing_important_is_kept_and_nothing_hides_behind_it() {
+    // #958, the lead's decision: `!important` used to be dropped everywhere ("important" holds "import").
+    for (style, kept) in [
+        ("width:100% !important", "width:100% !important"),
+        ("max-width:600px!important", "max-width:600px !important"),
+        ("display:block ! IMPORTANT", "display:block !important"),
+        ("background:#fff !important", "background:#fff !important"),
+    ] {
+        let out = style_kept(style);
+        assert!(out.contains(kept), "{style} lost: {out}");
+    }
+    for style in [
+        "color:red !important blue",
+        "color:@import x",
+        "background:url(https://example.org/x.png) !important",
+        "width:expression(alert(1)) !important",
+        r"color:\69mport !important",
+        "width:100% !important !important",
+        "position:absolute !important",
+    ] {
+        let out = style_kept(style);
+        assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}

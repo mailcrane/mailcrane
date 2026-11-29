@@ -366,7 +366,10 @@ fn filter_style(style: &str, is_img: bool) -> String {
             continue;
         };
         let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
+        // One trailing `!important` is checked apart from the value and put
+        // back (#958, the lead's decision): "important" holds "import",
+        // which the safety check rejects, so every `!important` used to go.
+        let (value, important) = split_important(value.trim());
         if value.is_empty() {
             continue;
         }
@@ -375,10 +378,32 @@ fn filter_style(style: &str, is_img: bool) -> String {
             || (policy::COLOUR_ONLY_CSS_PROPERTIES.contains(&name.as_str()) && is_colour(value))
             || (is_img && hides_image(&name, value));
         if allowed && css_value_is_safe(value) {
-            out.push(format!("{name}:{value}"));
+            let important = if important { " !important" } else { "" };
+            out.push(format!("{name}:{value}{important}"));
         }
     }
     out.join(";")
+}
+
+/// A value and whether it ended in one `!important` (`! important`, any
+/// case). Only a trailing one: anywhere else it stays in the value, where the
+/// safety check rejects it.
+fn split_important(value: &str) -> (&str, bool) {
+    const WORD: &str = "important";
+    let trimmed = value.trim_end();
+    let Some(cut) = trimmed.len().checked_sub(WORD.len()) else {
+        return (value, false);
+    };
+    let (head, tail) = (trimmed.get(..cut), trimmed.get(cut..));
+    match (head, tail) {
+        (Some(head), Some(tail)) if tail.eq_ignore_ascii_case(WORD) => {
+            match head.trim_end().strip_suffix('!') {
+                Some(rest) => (rest.trim_end(), true),
+                None => (value, false),
+            }
+        }
+        _ => (value, false),
+    }
 }
 
 /// A layout property from [`policy::KEYWORD_CSS_PROPERTIES`] with one of its
