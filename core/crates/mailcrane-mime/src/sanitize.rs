@@ -521,6 +521,11 @@ fn filter_style(style: &str, is_img: bool) -> String {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
+        // Unicode `trim` here, not CSS whitespace only (#1096): it shapes the
+        // output, which the browser then reads as written, so trimming a
+        // U+00A0 at either end only makes a declaration the browser would drop
+        // into one it keeps, as the checks below see it. Changing it would
+        // change the output, apart from the visible check.
         let name = name.trim().to_ascii_lowercase();
         // One trailing `!important` is checked apart from the value and put
         // back (#958, the lead's decision): "important" holds "import",
@@ -627,7 +632,8 @@ fn hides_image(name: &str, value: &str) -> bool {
     match name {
         "display" => v == "none",
         "visibility" => v == "hidden",
-        "opacity" => v.parse::<f32>().is_ok_and(|n| n == 0.0),
+        // The one CSS number reader (#1096): `0.` isn't a number.
+        "opacity" => css_number::single(&v).is_some_and(|d| d.unit.is_empty() && d.value == 0.0),
         _ => false,
     }
 }

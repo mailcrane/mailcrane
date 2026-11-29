@@ -931,3 +931,62 @@ fn the_hidden_image_fixture_keeps_no_hiding_style() -> R {
     assert_eq!(out.trackers_removed, 1, "the image shrunk by its own style");
     Ok(())
 }
+
+/// #1095: a `margin` side without a space before a negative number. The
+/// sanitiser drops the declaration (`pulls_out_of_reach`), so the reader sees
+/// the text and the link check reads it as shown: today's safe outcome.
+#[test]
+fn sanitize_drops_a_margin_without_spaces_and_shows_its_text() {
+    let out = run(
+        r#"<a href="https://example.org/"><p style="margin:0-9999px">x</p></a>"#,
+        false,
+    );
+    assert!(!out.html.contains("margin"), "{}", out.html);
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("x"),
+        "{:?}",
+        out.links
+    );
+}
+
+/// #1095 (same root cause): `rgb(0-0-0)` is black to a browser (CSS Syntax
+/// §4.3), and the sanitiser keeps it, so black-on-black link text counts as
+/// hidden; the full text still goes to the link check as the second part.
+/// Not confirmed in a WebView: it rests on the tokenizer rules.
+#[test]
+fn sanitize_reads_a_colour_without_separators_as_the_browser_does() {
+    let out = run(
+        r#"<table><tr><td style="background-color:#000"><a href="https://example.org/"><span style="color:#fff"><b style="color:rgb(0-0-0)">x</b></span></a></td></tr></table>"#,
+        false,
+    );
+    assert!(out.html.contains("rgb(0-0-0)"), "kept: {}", out.html);
+    let text = out
+        .links
+        .first()
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        text,
+        format!("{}x", mailcrane_mime::LINK_TEXT_PARTS),
+        "nothing visible, then the full text"
+    );
+}
+
+/// #1096: `&nbsp;` in the middle of a value comes back as U+00A0, which
+/// isn't CSS whitespace: `1 %` (with U+00A0) is no font size, so the text
+/// is shown.
+#[test]
+fn sanitize_a_unicode_space_inside_a_font_size_is_no_size() {
+    let out = run(
+        r#"<a href="https://example.org/"><span style="font-size:1&nbsp;%">x</span></a>"#,
+        false,
+    );
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("x"),
+        "shown, no second part: {:?} / {}",
+        out.links,
+        out.html
+    );
+}
