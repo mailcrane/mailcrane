@@ -274,7 +274,8 @@ pub(crate) async fn get_following(
                     return Err(JmapError::InvalidUrl);
                 }
             }
-            401 | 403 => return Err(JmapError::Unauthorized),
+            401 => return Err(JmapError::Unauthorized),
+            403 => return Err(JmapError::Forbidden),
             other => return Err(JmapError::Http(other)),
         }
     }

@@ -133,7 +133,8 @@ pub async fn upload(
     .await?;
     match r.status {
         200..=299 => {}
-        401 | 403 => return Err(JmapError::Unauthorized),
+        401 => return Err(JmapError::Unauthorized),
+        403 => return Err(JmapError::Forbidden),
         413 => return Err(JmapError::TooLarge),
         other => return Err(JmapError::Http(other)),
     }

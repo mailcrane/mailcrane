@@ -104,7 +104,8 @@ pub(crate) async fn call_using(
     .await?;
     match r.status {
         200..=299 => parse_response(&r.body),
-        401 | 403 => Err(JmapError::Unauthorized),
+        401 => Err(JmapError::Unauthorized),
+        403 => Err(JmapError::Forbidden),
         other => Err(JmapError::Http(other)),
     }
 }

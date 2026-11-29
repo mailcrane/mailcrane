@@ -641,11 +641,13 @@ async fn handle_imap_command(
             format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n")
         }
         "LOGIN" => {
-            let reject = faults.contains(&Fault::RejectLogin);
-            let ok = !reject
+            let refusal = login_refusal(tag, &faults[..]);
+            let ok = refusal.is_none()
                 && parts.get(2).is_some_and(|name| *name == user.0)
                 && parts.get(3).is_some_and(|pass| *pass == user.1);
-            if ok {
+            if let Some(no) = refusal {
+                no
+            } else if ok {
                 format!("{tag} OK LOGIN completed\r\n")
             } else {
                 format!("{tag} NO authentication failed\r\n")
@@ -693,8 +695,8 @@ async fn handle_imap_command(
             }
         }
         "AUTHENTICATE" => {
-            if faults.contains(&Fault::RejectLogin) {
-                format!("{tag} NO authentication failed\r\n")
+            if let Some(no) = login_refusal(tag, &faults[..]) {
+                no
             } else {
                 stream
                     .write_all(b"+ \r\n")
@@ -2031,4 +2033,18 @@ mod envelope_tests {
             "{env}"
         );
     }
+}
+
+/// The tagged refusal for a login under `faults`, or None to accept it.
+fn login_refusal(tag: &str, faults: &[Fault]) -> Option<String> {
+    for f in faults {
+        match f {
+            Fault::RejectLoginWith(code) => {
+                return Some(format!("{tag} NO [{code}] login refused\r\n"))
+            }
+            Fault::RejectLogin => return Some(format!("{tag} NO authentication failed\r\n")),
+            _ => {}
+        }
+    }
+    None
 }

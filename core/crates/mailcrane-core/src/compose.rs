@@ -587,7 +587,7 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
     match err {
         J::Network | J::InvalidUrl | J::NotJmap => SendError::CannotConnect,
         J::Tls => SendError::TlsFailure,
-        J::Unauthorized => SendError::AuthFailed,
+        J::Unauthorized | J::Forbidden => SendError::AuthFailed,
         J::Timeout => SendError::Timeout,
         J::Http(code) if code >= 500 => SendError::Refused { temporary: true },
         _ => SendError::Refused { temporary: false },
