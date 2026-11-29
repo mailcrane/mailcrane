@@ -25,6 +25,8 @@ fn every_table_and_index_exists() -> R {
             "accounts",
             "attachments",
             "correspondents",
+            // A draft's attachments (#975).
+            "draft_attachments",
             "drafts",
             // Held-back flag changes owed a re-read (#708).
             "flags_owed",
@@ -108,7 +110,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 34);
+    assert_eq!(store.schema_version()?, 35);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -119,7 +121,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 34);
+    assert_eq!(store.schema_version()?, 35);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

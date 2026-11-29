@@ -287,6 +287,48 @@ fun toRichDoc(
     return RichDoc(blocks)
 }
 
+/**
+ * The styles of [text], the editor text a draft saved, from its [doc] (#975): the inverse of [toRichDoc]. Each
+ * non-blank line takes the formatting of the next paragraph or list item, when its text reads the same; a line
+ * that doesn't is left plain, and list prefixes and line breaks are always plain.
+ */
+fun stylesFromRichDoc(
+    text: String,
+    doc: RichDoc,
+): List<CharStyle> {
+    val lines =
+        doc.blocks
+            .flatMap { block ->
+                when (block) {
+                    is RichBlock.Paragraph -> listOf(block.spans)
+                    is RichBlock.BulletList -> block.items
+                    is RichBlock.NumberedList -> block.items
+                }
+            }.iterator()
+    val out = ArrayList<CharStyle>(text.length)
+    text.split('\n').forEachIndexed { index, line ->
+        if (index > 0) out += PLAIN_STYLE
+        if (line.isBlank()) {
+            repeat(line.length) { out += PLAIN_STYLE }
+            return@forEachIndexed
+        }
+        val prefix =
+            when {
+                line.startsWith(BULLET) -> BULLET.length
+                else -> NUMBERED.find(line)?.value?.length ?: 0
+            }
+        repeat(prefix) { out += PLAIN_STYLE }
+        val body = line.substring(prefix)
+        val spans = if (lines.hasNext()) lines.next() else emptyList()
+        if (spans.joinToString("") { it.text } == body) {
+            spans.forEach { span -> repeat(span.text.length) { out += CharStyle(span.bold, span.italic, span.link) } }
+        } else {
+            repeat(body.length) { out += PLAIN_STYLE }
+        }
+    }
+    return out
+}
+
 /** How the editor draws the styles (links underlined in [linkColor]). */
 fun styledText(
     text: String,

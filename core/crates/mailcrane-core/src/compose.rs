@@ -267,6 +267,16 @@ fn all_attachments(
 ) -> Result<Vec<mailcrane_mime::OutgoingAttachment>, SendError> {
     let mut out = draft.attachments.clone();
     if let Some(original) = draft.forward_attachments_of {
+        // A saved forward may outlive its original (deleted, or moved away, which drops the
+        // row): it is sent without those files rather than never (#989 review). An original
+        // still here whose body isn't downloaded is an error, as before.
+        if store
+            .get_message_header(original)
+            .map_err(|_| SendError::Storage)?
+            .is_none()
+        {
+            return Ok(out);
+        }
         let raw = store
             .get_body(original)
             .map_err(|_| SendError::Storage)?
