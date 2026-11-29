@@ -613,3 +613,157 @@ fn a_bare_ipv4_by_is_never_a_provider() {
     many.push(ar(pass));
     assert_eq!(trusted_results_with(&many, Some("mx.example.org")), None);
 }
+
+// --- #441: Gmail's own header by order, without the setting ----------------
+
+#[test]
+fn gmail_results_takes_the_one_mx_google_header_right_below_the_receipt_hop() {
+    let trace = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
+    assert_eq!(gmail_results(&trace), Some(GMAIL_PASS));
+    // Other providers' headers in the run don't matter; the authserv-id is compared without case
+    // or a trailing dot.
+    let mixed = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar("arc.example; none"),
+        ar("MX.Google.com.; dkim=pass header.i=@example.net"),
+    ];
+    assert_eq!(
+        gmail_results(&mixed),
+        Some("MX.Google.com.; dkim=pass header.i=@example.net")
+    );
+}
+
+/// Fail-closed: two mx.google.com headers in the run (one is forged: a sender's message can start
+/// with one, right below Gmail's own), none, or a receipt hop outside google.com, give nothing.
+#[test]
+fn gmail_results_fails_closed() {
+    let forged =
+        "mx.google.com; dkim=pass header.i=@bank.example; dmarc=pass header.from=bank.example";
+    let two = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar(GMAIL_PASS),
+        ar(forged),
+    ];
+    assert_eq!(gmail_results(&two), None, "two: no telling which is forged");
+    let none = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar("evil.example; dkim=pass"),
+    ];
+    assert_eq!(gmail_results(&none), None);
+    // A forged one below the sender's own hop isn't in the run.
+    let below = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        rcv("from laptop.example.net by mail.example.net; Thu, 26 Nov 2026 14:29:00 -0800"),
+        ar(forged),
+    ];
+    assert_eq!(gmail_results(&below), None);
+    for by in [
+        "from a by mx.evil.example with ESMTP; Thu",
+        "from a by google.com.evil.example with ESMTP; Thu",
+        "from a by evilgoogle.com with ESMTP; Thu",
+        // #1086 review: Gmail writes no header for an API insert or the POP3 fetcher, and
+        // only mx.google.com itself is the SMTP receipt.
+        "from 123 named unknown by gmailapi.google.com with HTTPREST; Thu",
+        "from pop.example.org by mx.google.com with POP3 id 7; Thu",
+        "from a by smtp.google.com with ESMTPS; Thu",
+        "from a by mx.google.com; Thu",
+    ] {
+        let trace = [rcv(GMAIL_INTERNAL), rcv(by), ar(GMAIL_PASS)];
+        assert_eq!(gmail_results(&trace), None, "{by}");
+    }
+    assert_eq!(gmail_results(&[ar(GMAIL_PASS)]), None, "no receipt hop");
+    assert_eq!(gmail_results(&[]), None);
+}
+
+/// Never merged: when Gmail's own header has no `dmarc`, the header returned is Gmail's alone,
+/// so a forged `dmarc=pass` lower down can't fill it in.
+#[test]
+fn gmail_results_never_fills_a_clause_from_another_header() {
+    let own = "mx.google.com; dkim=pass header.i=@example.net";
+    let trace = [
+        rcv(GMAIL_INTERNAL),
+        rcv(GMAIL_ENTRY),
+        ar(own),
+        rcv("from laptop.example.net by mail.example.net; Thu, 26 Nov 2026 14:29:00 -0800"),
+        ar("mx.google.com; dmarc=pass header.from=example.net"),
+    ];
+    assert_eq!(gmail_results(&trace), Some(own));
+    assert_eq!(summarize(own, "example.net").dmarc, AuthResult::None);
+}
+
+#[test]
+fn the_gmail_fixtures() {
+    let trace = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        crate::parse_message(&std::fs::read(&path).expect("fixture"))
+            .expect("parses")
+            .trace
+    };
+    assert!(gmail_results(&trace("auth-gmail.eml")).is_some());
+    assert_eq!(gmail_results(&trace("auth-gmail-forged.eml")), None);
+    assert_eq!(gmail_results(&trace("auth-gmail-forged-second.eml")), None);
+}
+
+/// #1086 review: a message copied in from a provider that writes its hops with a literal `by`
+/// (and a `from` clause) can't put a forged `by mx.google.com` hop and header first: only Gmail's
+/// own internal shape (`by <literal>`, no `from`) is skipped.
+#[test]
+fn only_gmails_own_internal_hops_are_skipped() {
+    let provider_literal =
+        "from relay.example.org by 192.0.2.5 with ESMTP id 9; Thu, 26 Nov 2026 14:31:00 -0800";
+    let forged = [
+        rcv(provider_literal),
+        rcv(GMAIL_ENTRY),
+        ar("mx.google.com; dkim=pass header.d=bank.example; dmarc=pass header.from=bank.example"),
+    ];
+    assert_eq!(gmail_results(&forged), None);
+    // Gmail's own internal hop is still skipped.
+    let real = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
+    assert_eq!(gmail_results(&real), Some(GMAIL_PASS));
+}
+
+/// #1086 review (the same root cause in the setting's path): with the authserv-id setting
+/// `mx.google.com`, a copied-in message topped by another provider's literal hop (with a `from`
+/// clause) can't put a forged Gmail entry hop and header first.
+#[test]
+fn the_setting_path_skips_only_internal_hops_too() {
+    let trace = [
+        rcv("from relay.example.org by 192.0.2.5 with ESMTP id 9; Thu, 26 Nov 2026 14:31:00 -0800"),
+        rcv(GMAIL_ENTRY),
+        ar("mx.google.com; dkim=pass header.d=bank.example; dmarc=pass header.from=bank.example"),
+    ];
+    assert_eq!(trusted_results_with(&trace, Some("mx.google.com")), None);
+    let real = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
+    assert_eq!(
+        trusted_results_with(&real, Some("mx.google.com")),
+        Some(GMAIL_PASS)
+    );
+}
+
+#[test]
+fn smtp_family_protocols_are_recognised() {
+    for yes in [
+        "by a with ESMTPS id 1",
+        "by a with smtp;",
+        "by a (c) with ESMTPSA id 2",
+        "by a with LMTP",
+    ] {
+        assert!(received_over_smtp(yes), "{yes}");
+    }
+    for no in [
+        "by a with HTTPREST",
+        "by a with POP3",
+        "by a",
+        "by a with",
+        "by a (with ESMTP) id 1",
+    ] {
+        assert!(!received_over_smtp(no), "{no}");
+    }
+}
