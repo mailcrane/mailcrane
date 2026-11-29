@@ -301,7 +301,10 @@ class MessageViewModel
                         if (message.body is MessageBody.NotDownloaded) {
                             // Moved on the server since it was indexed: the core opens the copy where it went,
                             // and this shows it (#748).
-                            messageId = core.fetchBodyFollowing(messageId)
+                            val followed = core.fetchBodyFollowing(messageId)
+                            // The copy, even when its body failed: Retry loads it, not the gone original (#986).
+                            messageId = followed.messageId
+                            followed.failure?.let { throw SyncFailure.Failed(it) }
                             message = core.getMessage(messageId, remoteAllowed)
                         }
                         _state.value =
