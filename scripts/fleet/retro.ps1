@@ -245,12 +245,13 @@ $fleetRuns = @($runs | Where-Object { Get-RunPr $_ } | ForEach-Object {
 function Get-LogCauses([string] $Log) {
     $causes = New-Object System.Collections.Generic.List[string]
     $compile = $Log -match 'error\[E\d{4}\]'
-    $summary = [regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|android)\s+FAILED')
+    $summary = [regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|advisories|android)\s+FAILED')
     foreach ($m in $summary) {
         switch ($m.Groups[1].Value) {
             'design' { $causes.Add('design check') }
             'fmt' { $causes.Add('rustfmt') }
             'deny' { $causes.Add('cargo deny / licences') }
+            'advisories' { $causes.Add('RustSec advisory') }
             'lint' {
                 if ($compile) { $causes.Add('Rust compile error') }
                 elseif ($Log -match '(?m)^\S*\s+error: |clippy::') { $causes.Add('clippy') }

@@ -395,7 +395,9 @@ jobs:
           # cargo-about checks the in-app licences list (#366).
           tool: cargo-deny,cargo-about@0.9.3
 
-      - run: cargo xtask ci --strict --only design,fmt,lint,deny
+      # `advisories` stays here until ci.yml gives it a job of its own outside fast-fail
+      # (#1016): splitting it out of `deny` must not drop it from PR CI meanwhile.
+      - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
 
 
   test:
