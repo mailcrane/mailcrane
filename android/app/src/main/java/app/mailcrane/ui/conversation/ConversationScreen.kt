@@ -62,6 +62,7 @@ import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.RowDateStyle
 import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.SwipeableRow
+import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.currentMinute
 import app.mailcrane.ui.messagelist.errorText
@@ -98,6 +99,7 @@ class ConversationViewModel
         settings: AppSettings,
         @Assisted private val threadId: Long,
         private val clock: UndoClock,
+        private val handOff: UndoHandOff = UndoHandOff(),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -144,6 +146,27 @@ class ConversationViewModel
 
         /** What is left of [offer]'s Undo window now, on the monotonic clock; 0 when it has passed (#656). */
         fun undoTimeLeft(offer: UndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
+
+        // Set when the screen really closed (#815): what completes after that goes to the list.
+        private var closed = false
+
+        /** The screen is (again) on show: swipes completing now offer Undo here. */
+        fun shown() {
+            closed = false
+        }
+
+        /**
+         * The conversation really closed (Back, another folder or account, or emptied): its Undo goes to the list
+         * now, for the time left, and a swipe still in flight hands its Undo (or its refusal) over when it
+         * completes (#815). Reopening never shows the same offer again.
+         */
+        fun close() {
+            closed = true
+            _undo.value.offer?.let { offer ->
+                if (undoTimeLeft(offer) > 0) handOff.handToList(offer)
+                offerDone(offer)
+            }
+        }
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
@@ -244,6 +267,17 @@ class ConversationViewModel
                 // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
                 val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
+                if (closed) {
+                    // The screen has gone: the list hears about it, within the Undo window only (#815).
+                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                    if (refused != null) {
+                        handOff.notice(refused)
+                    } else if (undoable) {
+                        val offer = UndoOffer(messageId, swipe, offeredAt)
+                        if (undoTimeLeft(offer) > 0) handOff.handToList(offer)
+                    }
+                    return@launch
+                }
                 _undo.update {
                     it.copy(
                         inFlight = it.inFlight - 1,
@@ -301,8 +335,6 @@ fun ConversationScreen(
     onOpenMessage: (Long) -> Unit,
     /** The message ids shown, in order, for "After deleting or moving" (M4-15). */
     onShownMessages: (List<Long>) -> Unit = {},
-    /** Takes an Undo still on offer when the conversation closes, so the list shows it (#571). */
-    onUndoHandOff: (UndoOffer) -> Unit = {},
     /**
      * Whether leaving now closes the conversation (Back, another folder or account, the whole mailbox screen
      * going), rather than a message opening over it in single pane (#800). The caller says "covered" only while
@@ -324,10 +356,7 @@ fun ConversationScreen(
     LaunchedEffect(list, undo.inFlight) {
         if (list != null && list.isEmpty() && undo.inFlight == 0) {
             NavLog.event("conversation $threadId closes: empty after its swipes")
-            undo.offer?.let { offer ->
-                onUndoHandOff(offer)
-                viewModel.offerDone(offer)
-            }
+            viewModel.close()
             onBack()
         }
     }
@@ -352,18 +381,12 @@ fun ConversationScreen(
     }
     // Closing (Back, another folder): an Undo still on offer goes to the list (#572 review). A message opened
     // over it keeps the offer here, shown again for the time left on return (#800).
-    val handOff by rememberUpdatedState(onUndoHandOff)
+    // The ViewModel decides, through state that outlives this screen: an offer now, or one still in flight
+    // when its swipe completes (#815).
     val isClosing by rememberUpdatedState(closing)
     DisposableEffect(viewModel) {
-        onDispose {
-            val left = viewModel.undo.value
-            left.offer?.let { offer ->
-                if (isClosing()) {
-                    if (viewModel.undoTimeLeft(offer) > 0) handOff(offer)
-                    viewModel.offerDone(offer)
-                }
-            }
-        }
+        viewModel.shown()
+        onDispose { if (isClosing()) viewModel.close() }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->
