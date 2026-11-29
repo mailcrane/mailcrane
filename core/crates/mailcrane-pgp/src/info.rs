@@ -224,7 +224,7 @@ fn created(sig: &Signature) -> u32 {
     sig.created().map_or(0, |t| t.as_secs())
 }
 
-fn hex_upper(bytes: &[u8]) -> String {
+pub(crate) fn hex_upper(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02X}");

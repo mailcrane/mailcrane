@@ -1,6 +1,8 @@
 //! OpenPGP keys for Mailcrane, on bytes only (ADR 0010).
 //!
-//! This crate parses, generates, unlocks and exports OpenPGP keys with rPGP.
+//! This crate parses, generates, unlocks and exports OpenPGP keys with rPGP,
+//! and decrypts and verifies messages ([`decrypt`], [`verify_detached_signature`],
+//! [`verify_cleartext`]).
 //! It knows nothing about the database, `SecretStore` or any platform: the
 //! core stores what it returns and wraps secret key material at rest.
 //!
@@ -11,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod info;
+mod read;
 
 use std::fmt;
 use std::io::Cursor;
@@ -26,6 +29,11 @@ use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey};
 use zeroize::Zeroizing;
 
 pub use info::KeyInfo;
+pub use read::{
+    decrypt, verify_cleartext, verify_detached_signature, CleartextVerified, Decrypted,
+    MessageError, SignatureStatus, MAX_COMPRESSION_LAYERS, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES,
+    MAX_VERIFIERS,
+};
 
 /// The largest input [`parse_keys`] accepts, checked before parsing.
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -459,7 +467,7 @@ fn is_stub(params: &S2kParams) -> bool {
 /// first byte (#824 review: "Мой ключ:" starts with a high-bit byte). Binary
 /// input is left alone: a binary packet is almost never valid UTF-8 up to a
 /// line that begins with an armor header.
-fn skip_to_armor(input: &[u8]) -> &[u8] {
+pub(crate) fn skip_to_armor(input: &[u8]) -> &[u8] {
     const BOM: &[u8] = b"\xEF\xBB\xBF";
     const HEADER: &[u8] = b"-----BEGIN PGP ";
     let input = input.strip_prefix(BOM).unwrap_or(input);
