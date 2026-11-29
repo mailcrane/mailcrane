@@ -25,7 +25,7 @@
 # the queue already ran everything on that exact commit (#752). Push runs on
 # main are never cancelled, so every merge gets an APK.
 #   auto-ready    marks a green fleet draft ready for review, unless it has the
-#                 wip label (#639)
+#                 wip label (#639) or lacks its self-review line (#981)
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step, and
@@ -721,5 +721,23 @@ jobs:
           if [ "$head" != "$TESTED" ]; then echo "Pushed to since this run: its own CI decides."; exit 0; fi
           case " $labels " in *" fleet "*) ;; *) echo "No fleet label: left as it is."; exit 0 ;; esac
           case " $labels " in *" wip "*) echo "Labelled wip: stays a draft."; exit 0 ;; esac
+          # The self-review is recorded first (#981, rule 117): #962 went ready, and merged, while its
+          # self-review was still running. Docs-only PRs are exempt. gh lists at most 100 files, so a
+          # list that long may be cut short and doesn't count as docs-only. The body is only matched,
+          # never run or printed. grep reads all its input (no -q), so pipefail never sees a SIGPIPE.
+          files=$(gh pr view "$PR" --repo "$REPO" --json files --jq '.files[].path')
+          count=$(printf '%s\n' "$files" | grep -c . || true)
+          docs_only=false
+          if [ "$count" -gt 0 ] && [ "$count" -lt 100 ] &&
+            ! printf '%s\n' "$files" | grep -E -v '^(docs/|website/|\.claude/agents/)' > /dev/null; then
+            docs_only=true
+          fi
+          if [ "$docs_only" != true ]; then
+            body=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body)
+            if ! printf '%s\n' "$body" | grep -E '^[[:space:]]*Self-review:[[:space:]]*done[[:space:]]*\([0-9]+ findings?, [0-9]+ fixed\)' > /dev/null; then
+              echo "No 'Self-review: done (<n> findings, <m> fixed)' line: stays a draft (#981)."
+              exit 0
+            fi
+          fi
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: ci-ok passed on $TESTED."

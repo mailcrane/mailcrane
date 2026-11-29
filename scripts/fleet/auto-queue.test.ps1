@@ -73,7 +73,8 @@ function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [
     }
 }
 function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-account', [string] $Base = 'main',
-    [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '') {
+    [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = 'Self-review: done (1 finding, 1 fixed)') {
+    # merge.ps1 refuses a code PR without the self-review line (#981), so the fixtures record one.
     @{
         number = $N; state = 'OPEN'; isDraft = $false; baseRefName = $Base; headRefOid = (Head $N)
         labels = @(@{ name = 'fleet' }, @{ name = 'review-cleared' }); author = @{ login = $Author }
@@ -115,7 +116,7 @@ Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
-Write-Pr 7 -Body 'Depends on #98 and depends on other/repo#5'
+Write-Pr 7 -Body "Depends on #98 and depends on other/repo#5`nSelf-review: done (0 findings, 0 fixed)"
 foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23) { Write-Status (Head $n) }
 Write-Status (Head 3) -By 'an-outsider'
 Write-Status (Head 12) -At '2026-11-28T19:30:00Z'

@@ -48,7 +48,7 @@ $clearedAndQa = $qaOk.TrimEnd(']') + ',' + $cleared.TrimStart('[')
 function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
-        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = '',
+        [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = 'Self-review: done (2 findings, 2 fixed)',
         [object[]] $Others = @(), [object[]] $CiRuns = $null)
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
@@ -101,9 +101,15 @@ try {
         $failed++
     }
     # #647: every "Depends on" number must be a merged PR or a closed issue.
+    # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
+    Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
+    Test-Merge 'the template placeholder' (New-Pr -Body 'Self-review: done (<n> findings, <m> fixed)') 2 "its body has no 'Self-review: done"
+    Test-Merge 'self-review recorded' (New-Pr -Body "Closes #50`n  Self-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'a docs-only PR needs no self-review line' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md', 'website/content/docs/faq.md', '.claude/agents/mailcrane-dev.md', 'docs/changelog.d/50.internal.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'docs and a script is not docs-only' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')) 2 "its body has no 'Self-review: done"
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
-    Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body 'Depends on #97') 2 'it depends on #97, not merged'
-    Test-Merge 'dependencies all done' (New-Pr -Body 'Depends on #98 & #96') 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body "Depends on #97`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #97, not merged'
+    Test-Merge 'dependencies all done' (New-Pr -Body "Depends on #98 & #96`nSelf-review: done (0 findings, 0 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'
     $env:FAKE_JOBS = ''
     Test-Merge 'red CI' (New-Pr -Ci 'FAILURE') 2 'ci-ok on the head is failure'

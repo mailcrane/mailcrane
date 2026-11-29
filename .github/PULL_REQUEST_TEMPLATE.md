@@ -1,6 +1,10 @@
 Closes #
 Owner: mailbot.<seat>
 <!-- Fleet PRs: the seat that opened it (dev1, dev2, dev3, docs...). The project board's Seat comes from this line (#753); people's PRs can drop it. -->
+Self-review: done (<n> findings, <m> fixed)
+<!-- Fleet PRs: fill in the numbers once your /code-review of the whole diff has run and its fixes are pushed, for example
+     "Self-review: done (4 findings, 4 fixed)". Until the line has numbers, auto-ready keeps the PR a draft and merge.ps1
+     won't queue it (#981, rule 117). Docs-only PRs (every file under docs/, website/ or .claude/agents/) are exempt. -->
 <!-- For a stacked PR, also add: Builds on #<n> -->
 <!-- If other PRs or issues must merge or close first, add a line in exactly this form (no colon), so
      merge.ps1, auto-queue and QA wait for them (#647):
