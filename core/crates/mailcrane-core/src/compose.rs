@@ -605,8 +605,9 @@ pub(crate) fn map_smtp(err: SmtpError) -> SendError {
         SmtpError::CannotConnect => SendError::CannotConnect,
         SmtpError::TlsFailure => SendError::TlsFailure,
         SmtpError::StartTlsNotOffered => SendError::StartTlsNotOffered,
-        // The server rejected the credentials: sign in again, for sending (#766).
-        SmtpError::AuthFailed => SendError::SignInAgain,
+        // Only the explicit rejection asks to sign in again, for sending (#766).
+        SmtpError::CredentialsRejected => SendError::SignInAgain,
+        SmtpError::AuthFailed => SendError::AuthFailed,
         SmtpError::AppPasswordRequired => SendError::AppPasswordRequired,
         SmtpError::Timeout => SendError::Timeout,
         SmtpError::RecipientsRejected { rejected } => SendError::RecipientsRejected { rejected },

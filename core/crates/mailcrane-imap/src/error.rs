@@ -27,11 +27,12 @@ pub enum ImapError {
     #[error("the server does not allow login")]
     LoginDisabled,
     /// The server refused the credentials explicitly: `[AUTHENTICATIONFAILED]`
-    /// or `[EXPIRED]` (RFC 5530 §3), or no usable mechanism for a token.
+    /// or `[EXPIRED]` (RFC 5530 §3).
     #[error("authentication failed")]
     AuthFailed,
-    /// The login was refused with no response code: a wrong password, or a
-    /// server hiccup. One alone proves nothing (#766).
+    /// The login was refused with no response code (a wrong password, or a
+    /// server hiccup: one alone proves nothing, #766), or there was no usable
+    /// mechanism for a token.
     #[error("login refused")]
     AuthRejected,
     /// The login was refused as `[UNAVAILABLE]` (RFC 5530 §3): a temporary

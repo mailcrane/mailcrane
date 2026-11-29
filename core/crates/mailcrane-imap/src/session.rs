@@ -297,8 +297,10 @@ impl Session {
         let password = match auth {
             ImapAuth::Password(password) => password,
             ImapAuth::XOAuth2(token) => {
+                // No usable mechanism: not a rejection of the credentials
+                // (#802 review), so it isn't "sign in again".
                 if !has_cap(&self.caps, "AUTH=XOAUTH2") {
-                    return Err(ImapError::AuthFailed);
+                    return Err(ImapError::AuthRejected);
                 }
                 let done = self.authenticate_xoauth2(username, token).await?;
                 return self.after_login(done).await;

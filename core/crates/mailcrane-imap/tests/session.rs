@@ -583,5 +583,6 @@ async fn xoauth2_needs_the_server_to_offer_it() {
     let config = config(&imap, ImapSecurity::ImplicitTls);
     let token = ImapAuth::XOAuth2(Secret::new("ya29.token"));
     let err = Session::connect_auth(&config, USER, &token).await.err();
-    assert!(matches!(err, Some(ImapError::AuthFailed)), "{err:?}");
+    // No usable mechanism isn't a rejection of the credentials (#802 review).
+    assert!(matches!(err, Some(ImapError::AuthRejected)), "{err:?}");
 }

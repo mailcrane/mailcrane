@@ -95,11 +95,11 @@ async fn wrong_password_is_auth_failed() {
         let config = config(&smtp, security);
         assert_eq!(
             send(&config, &auth(), &envelope(), MESSAGE).await,
-            Err(SmtpError::AuthFailed)
+            Err(SmtpError::CredentialsRejected)
         );
         assert_eq!(
             check_login(&config, &auth()).await,
-            Err(SmtpError::AuthFailed)
+            Err(SmtpError::CredentialsRejected)
         );
         assert!(smtp.sent().await.is_empty());
     }
@@ -120,6 +120,21 @@ async fn an_app_password_refusal_and_a_temporary_one_are_told_apart() {
         check_login(&busy, &auth()).await,
         Err(SmtpError::Temporary { code: 454, .. })
     ));
+}
+
+#[tokio::test]
+async fn only_535_is_a_credential_rejection() {
+    // #802 review: other refusals of AUTH (504, 530, 538) aren't the credentials; they stay
+    // AuthFailed and never ask to sign in again.
+    for code in ["504", "530", "538"] {
+        let smtp = fake(vec![Fault::RejectLoginWith(code.into())]).await;
+        let refused = config(&smtp, SmtpSecurity::ImplicitTls);
+        assert_eq!(
+            check_login(&refused, &auth()).await,
+            Err(SmtpError::AuthFailed),
+            "{code}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -260,7 +275,8 @@ async fn xoauth2_signs_in_with_the_token() {
     let refusing = fake(vec![Fault::RejectLogin]).await;
     assert_eq!(
         check_login(&config(&refusing, SmtpSecurity::ImplicitTls), &auth).await,
-        Err(SmtpError::AuthFailed)
+        // The server's 535 to the token: an explicit rejection (#766).
+        Err(SmtpError::CredentialsRejected)
     );
     // A token that could break the SASL string is refused before sending.
     let broken = SmtpAuth::XOAuth2 {

@@ -372,7 +372,9 @@ fn map_smtp(err: mailcrane_smtp::SmtpError) -> AddAccountError {
         E::TlsFailure => AddAccountError::TlsFailure { server },
         E::StartTlsNotOffered => AddAccountError::StartTlsNotOffered { server },
         // At setup the password is being typed: both read as "not accepted".
-        E::AuthFailed | E::AppPasswordRequired => AddAccountError::AuthFailed { server },
+        E::AuthFailed | E::CredentialsRejected | E::AppPasswordRequired => {
+            AddAccountError::AuthFailed { server }
+        }
         E::Timeout => AddAccountError::Timeout { server },
         E::CannotConnect
         | E::InvalidInput
