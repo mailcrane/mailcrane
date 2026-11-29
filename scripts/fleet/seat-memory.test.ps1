@@ -17,14 +17,25 @@ function Check([bool] $ok, [string] $what) {
 }
 
 $mb = 1MB
+# start-fleet's window for a seat: -NoExit -EncodedCommand of a script that sets DEV_SYNC_SEAT.
+function Window([string] $Seat) {
+    $script = "`$host.UI.RawUI.WindowTitle = 'mailbot.$Seat'`n`$env:DEV_SYNC_SEAT = '$Seat'`nclaude"
+    "powershell -NoExit -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script)))"
+}
 $procs = @(
-    @{ ProcessId = 100; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = 'powershell -NoExit -EncodedCommand AAAA'; WorkingSetSize = 80 * $mb },
+    @{ ProcessId = 100; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = (Window 'dev1'); WorkingSetSize = 80 * $mb },
     @{ ProcessId = 101; ParentProcessId = 100; Name = 'claude.exe'; CommandLine = "claude --dangerously-load-development-channels server:synapse --agent mailcrane-dev -n mailbot.dev1 --permission-mode auto '/loop …'"; WorkingSetSize = 900 * $mb },
-    @{ ProcessId = 200; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = 'powershell -NoExit -EncodedCommand BBBB'; WorkingSetSize = 80 * $mb },
+    @{ ProcessId = 200; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = (Window 'docs'); WorkingSetSize = 80 * $mb },
     @{ ProcessId = 201; ParentProcessId = 200; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-docs -n mailbot.docs --permission-mode auto"; WorkingSetSize = 400 * $mb },
     @{ ProcessId = 300; ParentProcessId = 1; Name = 'WindowsTerminal.exe'; CommandLine = 'wt'; WorkingSetSize = 50 * $mb },
     @{ ProcessId = 301; ParentProcessId = 300; Name = 'claude.exe'; CommandLine = 'claude'; WorkingSetSize = 2000 * $mb },
-    @{ ProcessId = 401; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-qa -n mailbot.qa"; WorkingSetSize = 300 * $mb }
+    @{ ProcessId = 401; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-qa -n mailbot.qa"; WorkingSetSize = 300 * $mb },
+    # review started by hand in the maintainer's own terminal: a plain powershell.exe parent.
+    @{ ProcessId = 500; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = 'powershell.exe'; WorkingSetSize = 90 * $mb },
+    @{ ProcessId = 501; ParentProcessId = 500; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-review -n mailbot.review"; WorkingSetSize = 350 * $mb },
+    # spec in a start-fleet window, but the window's script names another seat.
+    @{ ProcessId = 600; ParentProcessId = 1; Name = 'powershell.exe'; CommandLine = (Window 'coach'); WorkingSetSize = 80 * $mb },
+    @{ ProcessId = 601; ParentProcessId = 600; Name = 'claude.exe'; CommandLine = "claude --agent mailcrane-spec -n mailbot.spec"; WorkingSetSize = 320 * $mb }
 )
 $procFile = Join-Path $dir 'procs.json'
 $procs | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $procFile -Encoding utf8
@@ -58,10 +69,12 @@ $list = Get-FleetProcessList $procFile
 $w = Find-SeatWindow $list 'dev1'
 Check ($w -and $w.window -eq 100 -and $w.claude -eq 101) "dev1's window is its claude process's PowerShell parent"
 Check ($null -eq (Find-SeatWindow $list 'qa')) "a seat whose parent isn't a PowerShell window isn't closed"
-Check ($null -eq (Find-SeatWindow $list 'review')) 'a seat that is not running has no window'
+Check ($null -eq (Find-SeatWindow $list 'review')) "a seat started by hand in the maintainer's terminal: its plain powershell parent is never closed"
+Check ($null -eq (Find-SeatWindow $list 'spec')) "a start-fleet window whose script names another seat isn't closed"
+Check ($null -eq (Find-SeatWindow $list 'lead')) 'a seat that is not running has no window'
 Check ((Get-RestartRefusal 'dev1' $false $w '') -match '-Confirm') 'without -Confirm it refuses'
 Check ((Get-RestartRefusal 'lead' $true $w '') -match "lead doesn't restart itself") 'the lead never restarts itself'
-Check ((Get-RestartRefusal 'review' $true $null '') -match "isn't running") 'a seat that is not running is refused'
+Check ((Get-RestartRefusal 'review' $true $null '') -match "isn't running") 'a seat without a start-fleet window is refused'
 Check ((Get-RestartRefusal 'dev1' $true $w 'mailbot.dev1') -match 'heavy-job mutex') 'a seat holding the heavy-job mutex is refused'
 Check ($null -eq (Get-RestartRefusal 'dev1' $true $w 'mailbot.dev2')) "another seat's heavy job doesn't block it"
 Check ($null -eq (Get-RestartRefusal 'dev1' $true $w '')) 'confirmed, running, not holding the mutex: allowed'

@@ -51,13 +51,24 @@ function Get-SeatProcesses($Processes) {
     }
 }
 
+# Whether a PowerShell command line is the window start-fleet.ps1 opened for $Seat: `-NoExit
+# -EncodedCommand <base64>` whose script sets `$env:DEV_SYNC_SEAT = '<seat>'`. A terminal the maintainer
+# opened by hand never matches, so it's never closed (review's finding on #783).
+function Test-StartFleetWindow([string] $CommandLine, [string] $Seat) {
+    $m = [regex]::Match($CommandLine, '(?i)-NoExit\s+-EncodedCommand\s+([A-Za-z0-9+/=]+)')
+    if (-not $m.Success) { return $false }
+    try { $script = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Groups[1].Value)) } catch { return $false }
+    return $script.Contains("`$env:DEV_SYNC_SEAT = '$Seat'")
+}
+
 # The window to close for a seat: the PowerShell process start-fleet opened, which is the parent of the
-# seat's claude process. $null when the seat isn't running or its parent isn't a PowerShell window.
+# seat's claude process. $null when the seat isn't running, or its parent isn't start-fleet's window.
 function Find-SeatWindow($Processes, [string] $Seat) {
     $seatProc = @(Get-SeatProcesses $Processes | Where-Object { $_.seat -eq $Seat })
     if ($seatProc.Count -ne 1) { return $null }
     $parent = @($Processes | Where-Object { [int]$_.ProcessId -eq $seatProc[0].parent })
     if ($parent.Count -ne 1 -or "$($parent[0].Name)" -notmatch '(?i)^(powershell|pwsh)(\.exe)?$') { return $null }
+    if (-not (Test-StartFleetWindow "$($parent[0].CommandLine)" $Seat)) { return $null }
     return [pscustomobject]@{ seat = $Seat; window = [int]$parent[0].ProcessId; claude = $seatProc[0].pid }
 }
 
