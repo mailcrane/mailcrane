@@ -87,7 +87,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.R
 import app.mailcrane.core.AttachmentInfo
-import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.MessageAddress
@@ -119,7 +118,7 @@ fun MessageScreen(
     onBack: () -> Unit,
     folders: List<FolderSummary> = emptyList(),
     /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
-    accountId: Long = 0L,
+    accountId: Long,
     /** The message was archived, deleted or moved (M4-15); the caller shows what comes next. */
     onLeft: () -> Unit = onBack,
     onReply: (ReplyRequest) -> Unit = {},
@@ -263,12 +262,7 @@ fun MessageScreen(
         actions =
             MessageActions(
                 onArchive = { viewModel.archive(accountId) },
-                onDelete = {
-                    // In Trash already: deleted for good, with nothing to undo (#1008).
-                    val folder = (state as? MessageState.Ready)?.message?.folderId
-                    val inTrash = folders.firstOrNull { it.id == folder }?.role == FolderRole.TRASH
-                    viewModel.delete(accountId, inTrash)
-                },
+                onDelete = { viewModel.delete(accountId) },
                 onMarkUnread = viewModel::markUnread,
                 onMarkRead =
                     (state as? MessageState.Ready)?.takeIf { !it.message.isSeen }?.let { viewModel::markReadByHand },

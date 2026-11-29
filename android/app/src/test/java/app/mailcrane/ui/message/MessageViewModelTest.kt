@@ -4,6 +4,7 @@ import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
+import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
@@ -243,6 +244,11 @@ private class FakeMessageCore(
         actionFailure?.let { throw it }
         actions += action
     }
+
+    /** What [countDeletedForGood] says: a Delete of the message would be for good (in Trash). */
+    var inTrash = false
+
+    override suspend fun countDeletedForGood(selection: BulkSelection) = if (inTrash) selection.messageIds.size else 0
 
     /** Actions sent through the held path (as a swipe), with whether they were undoable (#1008). */
     val swiped = mutableListOf<Pair<MessageAction, Boolean>>()
@@ -543,21 +549,25 @@ class MessageViewModelTest {
     @Test
     fun archiveDeleteAndMoveLeaveAndMarkUnreadCloses() =
         runTest {
-            // M4-15: leaving the folder hands over to "After deleting or moving"; mark unread just closes.
+            // M4-15: leaving the folder hands over to "After deleting or moving"; mark unread just closes. One VM
+            // each: a message leaves once (#1040 review).
+            val leaving =
+                listOf<(MessageViewModel) -> Unit>(
+                    { it.archive(ACCOUNT) },
+                    { it.delete(ACCOUNT) },
+                    { it.moveTo(9) },
+                )
             val core = FakeMessageCore()
+            for (leave in leaving) {
+                val vm = messageViewModel(core)
+                leave(vm)
+                assertEquals(MessageEffect.Left, vm.effects.first())
+            }
             val vm = messageViewModel(core)
-            vm.archive(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
-            vm.delete(ACCOUNT, inTrash = false)
-            assertEquals(MessageEffect.Left, vm.effects.first())
-            vm.moveTo(9)
-            assertEquals(MessageEffect.Left, vm.effects.first())
             vm.markUnread()
             assertEquals(MessageEffect.Close, vm.effects.first())
-            assertEquals(
-                listOf(MessageAction.Archive, MessageAction.Delete, MessageAction.Move(9), MessageAction.MarkUnread),
-                core.actions,
-            )
+            assertEquals(listOf(MessageAction.Archive to true, MessageAction.Delete to true), core.swiped)
+            assertTrue(core.actions.containsAll(listOf(MessageAction.Move(9), MessageAction.MarkUnread)))
         }
 
     private val mailto = UnsubscribeMailto("unsub@example.net", "stop", null)
@@ -691,7 +701,7 @@ class MessageViewModelTest {
             val core = FakeMessageCore()
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, clock = UndoClock { 2_000L }, handOff = handOff)
-            vm.delete(ACCOUNT, inTrash = false)
+            vm.delete(ACCOUNT)
             assertEquals(MessageEffect.Left, vm.effects.first())
             assertEquals(listOf(MessageAction.Delete to true), core.swiped)
             assertEquals(HandedUndo(UndoOffer(ID, SwipeAction.DELETE, 2_000L), ACCOUNT), handOff.pending.value)
@@ -700,10 +710,10 @@ class MessageViewModelTest {
     @Test
     fun deleteFromTrashIsForGoodWithNoUndo() =
         runTest {
-            val core = FakeMessageCore()
+            val core = FakeMessageCore().apply { inTrash = true }
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, handOff = handOff)
-            vm.delete(ACCOUNT, inTrash = true)
+            vm.delete(ACCOUNT)
             assertEquals(MessageEffect.Left, vm.effects.first())
             assertEquals(listOf(MessageAction.Delete), core.actions)
             assertTrue(core.swiped.isEmpty())
@@ -725,10 +735,23 @@ class MessageViewModelTest {
                 val vm = messageViewModel(core, handOff = handOff)
                 vm.archive(ACCOUNT)
                 assertTrue(vm.effects.first() is MessageEffect.ActionRefused)
-                vm.delete(ACCOUNT, inTrash = false)
+                vm.delete(ACCOUNT)
                 assertTrue(vm.effects.first() is MessageEffect.ActionRefused)
                 assertNull("no offer for $failure", handOff.pending.value)
             }
+        }
+
+    @Test
+    fun aSecondDeleteWhileTheFirstIsOnItsWayIsIgnored() =
+        runTest {
+            // #1040 review: a repeated key or a double tap doesn't act on a message already leaving.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            vm.delete(ACCOUNT)
+            vm.archive(ACCOUNT)
+            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
         }
 
     @Test
@@ -961,7 +984,7 @@ class MessageViewModelTest {
             vm.archive(ACCOUNT)
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
             assertEquals("now shows as waking, so the screen disables them", true, ready(vm).snooze?.waking)
-            vm.delete(ACCOUNT, inTrash = false)
+            vm.delete(ACCOUNT)
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())
             vm.moveTo(9)
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.LEAVING_WHILE_WAKING), vm.effects.first())

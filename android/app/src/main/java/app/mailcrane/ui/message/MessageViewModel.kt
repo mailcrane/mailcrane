@@ -3,6 +3,7 @@ package app.mailcrane.ui.message
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
@@ -237,6 +238,9 @@ class MessageViewModel
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
         private val snoozeRefresh = Channel<Unit>(Channel.CONFLATED)
 
+        /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
+        private var leaving = false
+
         init {
             load()
             viewModelScope.launch {
@@ -351,17 +355,11 @@ class MessageViewModel
         fun archive(accountId: Long) = actWithUndo(MessageAction.Archive, SwipeAction.ARCHIVE, accountId)
 
         /**
-         * Moves the message to Trash with Undo, as [archive] does (#1008). [inTrash]: it is in Trash already, so
-         * it is deleted for good, with nothing to undo and no offer. Then [MessageEffect.Left].
+         * Moves the message to Trash with Undo, as [archive] does (#1008). One the core says a Delete deletes for
+         * good (it is in Trash already) takes the plain path, with nothing to undo and no offer. Then
+         * [MessageEffect.Left].
          */
-        fun delete(
-            accountId: Long,
-            inTrash: Boolean,
-        ) = if (inTrash) {
-            act(MessageAction.Delete, close = MessageEffect.Left)
-        } else {
-            actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
-        }
+        fun delete(accountId: Long) = actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
 
         /**
          * [action] through the core's held path (as a swipe, #640), then its Undo handed to the list and
@@ -373,19 +371,39 @@ class MessageViewModel
             swipe: SwipeAction,
             accountId: Long,
         ) {
+            // One at a time: a repeated key or a double tap would act on a message already leaving (#1040 review).
+            if (leaving) return
+            leaving = true
+            // The message this acts on, read once: a body fetch may follow it to a new id meanwhile (#748).
+            val id = messageId
             viewModelScope.launch {
-                val offeredAt = clock.now()
                 try {
-                    core.swipeAction(messageId, action, undoable = true)
+                    val folder = (_state.value as? MessageState.Ready)?.message?.folderId
+                    val forGood =
+                        action == MessageAction.Delete &&
+                            folder != null &&
+                            core.countDeletedForGood(oneMessage(id, folder)) > 0
+                    val offeredAt = clock.now()
+                    if (forGood) {
+                        core.applyAction(id, action)
+                    } else {
+                        core.swipeAction(id, action, undoable = true)
+                        val offer = UndoOffer(id, swipe, offeredAt)
+                        val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
+                        if (left > 0) handOff.handToList(offer, accountId)
+                    }
+                    _effects.send(MessageEffect.Left)
                 } catch (e: ActionFailure) {
+                    leaving = false
                     refused(e)
-                    return@launch
                 }
-                val offer = UndoOffer(messageId, swipe, offeredAt)
-                if (undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS) > 0) handOff.handToList(offer, accountId)
-                _effects.send(MessageEffect.Left)
             }
         }
+
+        private fun oneMessage(
+            id: Long,
+            folder: Long,
+        ) = BulkSelection(messageIds = listOf(id), folderId = folder, threadIds = emptyList())
 
         /** Moves the message to folder [folderId]; then [MessageEffect.Left]. */
         fun moveTo(folderId: Long) = act(MessageAction.Move(folderId), close = MessageEffect.Left)
