@@ -76,6 +76,10 @@
     <string name="start_read_failed_title">Couldn’t open your mail</string>
     <string name="start_read_failed_body">Mailcrane couldn’t read its data on this device. Nothing was removed. Try again in a moment.</string>
     <string name="start_read_failed_retry">Try again</string>
+    <string name="store_disk_full_title">Your phone is almost out of storage</string>
+    <string name="store_disk_full_body">Mailcrane needs a little space to update its data. Free up some space, then tap Try again. Nothing was removed.</string>
+    <string name="store_newer_title">This data is from a newer Mailcrane</string>
+    <string name="store_newer_body">Mailcrane’s data on this device was saved by a newer version of the app. Install the newer version to open it.</string>
     <!-- Date headers in the message list (M4-19). -->
     <string name="message_list_header_today">Today</string>
     <string name="message_list_header_yesterday">Yesterday</string>
