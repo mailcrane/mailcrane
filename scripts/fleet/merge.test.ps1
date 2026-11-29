@@ -49,16 +49,16 @@ function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
         [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = '',
-        [object[]] $Others = @())
+        [object[]] $Others = @(), [object[]] $CiRuns = $null)
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
         headRefOid = 'abcdef1234567890abcdef1234567890abcdef12'
         labels = @($Labels | ForEach-Object { @{ name = $_ } })
         author = @{ login = $Author }
         files = @($Files | ForEach-Object { @{ path = $_ } })
-        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' },
-            @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
-            @{ name = $Checks; conclusion = 'SUCCESS' }) + $Others
+        statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }) + $(if ($CiRuns) { $CiRuns } else { @(
+                    @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
+                    @{ name = $Checks; conclusion = 'SUCCESS' }) }) + $Others
         mergeable = $Mergeable; body = $Body
     } | ConvertTo-Json -Depth 5 -Compress
 }
@@ -112,6 +112,16 @@ try {
     Test-Merge 'red CI names the first failed step' (New-Pr -Ci 'CANCELLED') 2 'is cancelled, not success\. First failed step: test > Run the core tests\.'
     $env:FAKE_JOBS = ''
     Test-Merge 'CI still running' (New-Pr -Ci '') 2 'ci-ok on the head is'
+    # #968: only the newest ci-ok run decides, by completion time (#943: a cancelled run's failure, then the
+    # finished run's success, on the same head); a newer run still going is pending.
+    $ciFail = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-11-29T14:07:05Z'; completedAt = '2026-11-29T14:07:06Z' }
+    $ciPass = @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T14:07:06Z'; completedAt = '2026-11-29T14:23:51Z' }
+    Test-Merge 'ci-ok failure, then a newer success' (New-Pr -CiRuns @($ciFail, $ciPass)) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'ci-ok success, then a newer failure' (New-Pr -CiRuns @(
+            @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:00:00Z'; completedAt = '2026-11-29T13:20:00Z' },
+            @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; startedAt = '2026-11-29T14:00:00Z'; completedAt = '2026-11-29T14:10:00Z' })) 2 'ci-ok on the head is failure'
+    Test-Merge 'ci-ok failure, then a newer run still going' (New-Pr -CiRuns @($ciFail,
+            @{ name = 'ci-ok'; status = 'IN_PROGRESS'; conclusion = ''; startedAt = '2026-11-29T14:20:00Z'; completedAt = '0001-01-01T00:00:00Z' })) 2 'ci-ok on the head is running, not success'
     # #890: any other failed check refuses, even with ci-ok green (#850: zizmor red, ci-ok green).
     $zizmorRed = @{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'FAILURE'; startedAt = '2026-11-29T09:00:00Z'
         detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/2' }

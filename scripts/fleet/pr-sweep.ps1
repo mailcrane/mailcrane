@@ -246,7 +246,8 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         if ($commit -and $commit.statusCheckRollup) {
             $checks = @($commit.statusCheckRollup.contexts.nodes | Where-Object { $_.name })
         }
-        $ciOk = @($checks | Where-Object { $_.name -eq 'ci-ok' }) | Select-Object -Last 1
+        # The newest ci-ok run (#968), not whichever the API lists last.
+        $ciOk = Select-NewestRun @($checks | Where-Object { $_.name -eq 'ci-ok' })
         $ci = 'none'
         if ($ciOk) {
             if ($ciOk.status -ne 'COMPLETED') { $ci = 'running' }

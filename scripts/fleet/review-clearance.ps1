@@ -30,6 +30,31 @@ function Get-ReviewClearance([string] $Repo, [string] $Head, [string] $Account) 
     return $null
 }
 
+# A check run's time for "newest" (#968): when it completed, or when it started while it's still going.
+# GitHub reports an unfinished run's completedAt as 0001-01-01, which counts as not completed.
+function Get-RunTime($Run) {
+    foreach ($field in 'completedAt', 'startedAt') {
+        $v = $Run.$field
+        if (-not $v) { continue }
+        try { $t = ([datetime]$v).ToUniversalTime() } catch { continue }
+        if ($t.Year -gt 2000) { return $t }
+    }
+    return [datetime]::MinValue
+}
+
+# The newest of several runs of one check (#968): a head can carry two ci-ok runs when a run is
+# cancelled by a newer one on the same commit, and the older one's failure must not decide. Ties (no
+# times, or the same time) go to a run that isn't a success, so not knowing never passes.
+function Select-NewestRun($Runs) {
+    $runs = @($Runs | Where-Object { $_ })
+    if ($runs.Count -eq 0) { return $null }
+    $latest = ($runs | ForEach-Object { Get-RunTime $_ } | Measure-Object -Maximum).Maximum
+    $newest = @($runs | Where-Object { (Get-RunTime $_) -eq $latest })
+    $notOk = @($newest | Where-Object { "$($_.conclusion)" -ne 'SUCCESS' })
+    if ($notOk.Count -gt 0) { return $notOk[0] }
+    return $newest[0]
+}
+
 $QaStatusContext = 'mailbot-qa/passed'
 
 # When QA passed $Head (#762), as @{ At; Level }, or $null: the newest mailbot-qa/passed status on the

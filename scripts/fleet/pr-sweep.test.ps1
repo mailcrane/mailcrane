@@ -187,6 +187,22 @@ $stopData = @{ data = @{ organization = @{ projectV2 = @{ items = @{ pageInfo = 
 Merge-BoardPages $stopData { param($After) $null }
 Check (@($stopData.data.organization.projectV2.items.nodes).Count -eq 1) 'a page that can''t be read stops the paging, keeping what was read'
 
+# #968: the CI column uses the newest ci-ok run, not whichever the API lists last.
+$ciRunsData = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
+                    (New-Pr 980 -Checks @(
+                        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2'; startedAt = '2026-11-29T14:07:06Z'; completedAt = '2026-11-29T14:23:51Z' },
+                        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/3'; startedAt = '2026-11-29T14:07:05Z'; completedAt = '2026-11-29T14:07:06Z' })),
+                    (New-Pr 981 -Checks @(
+                        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/3'; startedAt = '2026-11-29T14:00:00Z'; completedAt = '2026-11-29T14:05:00Z' },
+                        @{ name = 'ci-ok'; status = 'IN_PROGRESS'; conclusion = $null; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/4'; startedAt = '2026-11-29T14:20:00Z'; completedAt = '0001-01-01T00:00:00Z' }))
+                ) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$ciRows = Get-SweepRows $ciRunsData ([datetime]'2026-11-29T14:30:00Z') { param($pr) [bool]$pr.clearedAtHead }
+Check ((($ciRows | Where-Object { $_.PR -eq 980 }).CI) -eq 'green') "an older failure, then a newer success, is green (got '$(($ciRows | Where-Object { $_.PR -eq 980 }).CI)')"
+Check ((($ciRows | Where-Object { $_.PR -eq 981 }).CI) -eq 'running') "a newer run still going is running, not the older failure (got '$(($ciRows | Where-Object { $_.PR -eq 981 }).CI)')"
+# The shared helper itself.
+$n = Select-NewestRun @(@{ conclusion = 'SUCCESS' }, @{ conclusion = 'FAILURE' })
+Check ("$($n.conclusion)" -eq 'FAILURE') 'with no times, a tie goes to the run that is not a success'
+
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {
     $vals = @()

@@ -141,14 +141,16 @@ if ($info.isDraft) { Exit-Refused 'it is a draft.' }
 # ci-ok into main, the site's build into website.
 $ciName = if ($website) { 'build' } else { 'ci-ok' }
 $ciOk = @($info.statusCheckRollup | Where-Object { $_.name -eq $ciName })
-$bad = @($ciOk | Where-Object { "$($_.conclusion)" -ne 'SUCCESS' })
 if ($ciOk.Count -eq 0) { Exit-Refused "$ciName on the head is missing, not success." }
-if ($bad.Count -gt 0) {
-    $ciState = "$($bad[0].conclusion)"
+# Only the newest run decides (#968): #943's head had a cancelled run's failure from 14:07 and the
+# finished run's success from 14:23. A newer run still going is pending, never the older result.
+$ci = Select-NewestRun $ciOk
+$ciState = if ("$($ci.status)" -and "$($ci.status)" -ne 'COMPLETED') { '' } else { "$($ci.conclusion)" }
+if ($ciState -ne 'SUCCESS') {
     if (-not $ciState) { $ciState = 'running' }
     $why = "$ciName on the head is $($ciState.ToLowerInvariant()), not success."
     if ($ciState -in @('FAILURE', 'CANCELLED')) {
-        $first = Get-FirstFailedStep $bad[0]
+        $first = Get-FirstFailedStep $ci
         if ($first) { $why += " First failed step: $first." }
     }
     Exit-Refused $why
@@ -160,9 +162,8 @@ $failing = @('FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
 $runs = @($info.statusCheckRollup | Where-Object { $_.name -and $_.name -ne $ciName -and $_.name -ne 'qa-gate' -and
         -not ($_.name -eq 'queue' -and $_.workflowName -eq 'Auto-queue') })
 foreach ($group in ($runs | Group-Object { "$($_.workflowName)/$($_.name)" })) {
-    # By start time, as DateTime (pwsh parses the timestamps, Windows PowerShell leaves strings).
-    $newest = @($group.Group | Sort-Object { if ($_.startedAt) { [datetime]$_.startedAt } else { [datetime]::MinValue } }) |
-        Select-Object -Last 1
+    # The newest run of that check (#968's rule, shared with ci-ok's): by completion, else start.
+    $newest = Select-NewestRun $group.Group
     if ("$($newest.conclusion)" -in $failing) {
         $label = if ($newest.workflowName) { "$($newest.workflowName) / $($newest.name)" } else { "$($newest.name)" }
         $why = "the check $label on the head is $("$($newest.conclusion)".ToLowerInvariant()), though $ciName passed."
