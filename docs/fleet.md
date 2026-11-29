@@ -33,7 +33,7 @@ The [Mailcrane project](https://github.com/orgs/mailcrane/projects/1) shows ever
 | Field | Values |
 |---|---|
 | Status | Backlog → Ready (`agent-ready`) → In progress → In review → QA → Done |
-| Seat | dev1, dev2, dev3, review, qa, lead, windows, human |
+| Seat | dev1, dev2, dev3, review, qa, spec, docs, coach, lead, windows, human |
 | Group | text: the grouped dispatch, such as `G6` |
 | Phase | M3 … M8, post-1.0 (a select; the repository milestone shows in the built-in Milestone field) |
 | Priority | P1 … P4 |

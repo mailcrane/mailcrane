@@ -26,7 +26,7 @@ param(
     [Parameter(Mandatory)] [int] $Item,
     [ValidateSet('Backlog', 'Ready', 'In progress', 'In review', 'QA', 'Done')]
     [string] $Status,
-    [ValidateSet('dev1', 'dev2', 'dev3', 'review', 'qa', 'lead', 'windows', 'human')]
+    [ValidateSet('dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach', 'lead', 'windows', 'human')]
     [string] $Seat,
     # Grouped dispatch, for example G6 (docs/fleet.md). '-' clears it.
     [string] $Group,
@@ -65,7 +65,10 @@ foreach ($name in $fields.Keys) {
     $value = $fields[$name]
     if (-not $value) { continue }
     & gh project item-edit $Project --owner $Owner --url $url --field $name --value $value | Out-Null
-    if ($LASTEXITCODE -ne 0) { Stop-Sync "could not set $name to '$value' on #$Item." }
+    if ($LASTEXITCODE -ne 0) {
+        $hint = if ($name -eq 'Seat') { " If it's a new seat, the board's Seat field may not have the option yet: add it in the project's settings (#584)." } else { '' }
+        Stop-Sync "could not set $name to '$value' on #$Item.$hint"
+    }
 }
 if ($Group -eq '-') {
     & gh project item-edit $Project --owner $Owner --url $url --field Group --clear | Out-Null
