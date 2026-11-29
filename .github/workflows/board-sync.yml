@@ -63,7 +63,10 @@ jobs:
 
       - name: Say why nothing is synced
         if: steps.app.outcome != 'success'
-        run: echo "::warning::Projects permission missing on the roadmap app (or its id or key isn't set), see #753: nothing synced."
+        # A block scalar: in a plain one, " #753" would start a YAML comment and
+        # cut the command off mid-quote (the bash error that failed every run).
+        run: |
+          echo "::warning::Projects permission missing on the roadmap app (or its id or key isn't set), see #753: nothing synced."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.app.outcome == 'success'

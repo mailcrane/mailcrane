@@ -15,8 +15,10 @@
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
 #   qa-gate       on a pull request: fails while it has needs-qa and not
-#                 qa-verified or qa-light, so the merge queue waits for QA (#606)
-#   ci-ok         passes only if every job above passed or was rightly skipped
+#                 qa-verified or qa-light (#606). Shown on the PR, but not part
+#                 of ci-ok: merge.ps1 and auto-queue require QA's pass at merge
+#   ci-ok         passes only if every job above except qa-gate passed or was
+#                 rightly skipped
 #
 # A push to main that came through the merge queue builds only android-apk:
 # the queue already ran everything on that exact commit (#752). Push runs on
@@ -668,7 +670,10 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, label, qa-gate, lint, test, android-lint, android-test, android-apk, windows, fleet]
+    # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
+    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready,
+    # which waits on ci-ok, and QA, which waits on ready, would wait on each other.
+    needs: [changes, label, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -698,22 +703,17 @@ jobs:
           NEED_FLEET: ${{ needs.changes.outputs.fleet }}
           PRIOR: ${{ needs.changes.outputs.prior }}
           LABEL: ${{ needs.label.result }}
-          QA_GATE: ${{ needs.qa-gate.result }}
           EVENT: ${{ github.event_name }}
         run: |
           echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
             "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
             "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
             "fleet ($NEED_FLEET): $FLEET"
-          echo "label=$LABEL qa-gate=$QA_GATE prior=$PRIOR"
+          echo "label=$LABEL prior=$PRIOR"
           [ "$CHANGES" = success ] || exit 1
           # The labeller only runs on some events; when it ran, it must have
           # worked, or qa-gate could miss needs-qa.
           case "$LABEL" in success | skipped) ;; *) exit 1 ;; esac
-          # On a pull request qa-gate always runs and must pass (#606).
-          if [ "$EVENT" = pull_request ]; then
-            [ "$QA_GATE" = success ] || exit 1
-          fi
           # check <needed> <result>
           check() {
             case "$2" in
