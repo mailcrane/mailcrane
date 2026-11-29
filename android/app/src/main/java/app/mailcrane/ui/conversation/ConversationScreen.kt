@@ -36,6 +36,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.CoreEvent
@@ -281,6 +282,7 @@ fun ConversationScreen(
     // offer goes to the list rather than being lost with the screen (#571).
     LaunchedEffect(list, undo.inFlight) {
         if (list != null && list.isEmpty() && undo.inFlight == 0) {
+            NavLog.event("conversation $threadId closes: empty after its swipes")
             undo.offer?.let { offer ->
                 onUndoHandOff(offer)
                 viewModel.offerDone(offer)

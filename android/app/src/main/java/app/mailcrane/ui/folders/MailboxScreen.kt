@@ -29,6 +29,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.UNIFIED_FOLDER_ID
@@ -117,7 +118,8 @@ fun MailboxScreen(
         selected != null -> {
             // The open message is kept here until there is app-wide navigation. The list keeps its
             // scroll position while a message is open.
-            var openMessage by rememberSaveable { mutableStateOf<Long?>(null) }
+            // Debug builds log each change with where it came from (#828).
+            var openMessage by NavLog.logged(rememberSaveable { mutableStateOf<Long?>(null) }, "message") { it }
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
             // isn't a list to step through; J/K steps through the folder list even beside a conversation.
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
@@ -143,7 +145,8 @@ fun MailboxScreen(
             // Each tap on search is a new opening; coming back from a result isn't (#481 review).
             var searchOpenings by rememberSaveable { mutableIntStateOf(0) }
             // An open conversation (M4-02): its thread id and title.
-            var openThread by rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }
+            var openThread by
+                NavLog.logged(rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }, "thread") { it?.first }
             // An Undo a conversation handed over as it closed, for the list to show (#571).
             var handedUndo by remember { mutableStateOf<UndoOffer?>(null) }
             if (showManageFolders) {
