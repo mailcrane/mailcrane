@@ -505,6 +505,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fleet script tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = @(Get-ChildItem scripts/fleet -File |
+            Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } |
+            Sort-Object Name)
+          $failed = @()
+          foreach ($t in $tests) {
+            Write-Host "== $($t.Name)"
+            & powershell -NoProfile -File $t.FullName
+            if ($LASTEXITCODE -ne 0) { $failed += $t.Name }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
+            exit 1
+          }
+          Write-Host "$($tests.Count) fleet test scripts passed"
+
   # Fast fail (#842): once a build job has finished with a failure, cancel the
   # rest of the run to save time (within about a minute: it polls once a
   # minute). It runs beside the builds and cancels only
@@ -547,26 +566,6 @@ jobs:
             # review). The jitter keeps concurrent runs from polling together.
             sleep $((50 + RANDOM % 21))
           done
-
-      - name: Fleet script tests
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tests = @(Get-ChildItem scripts/fleet -File |
-            Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } |
-            Sort-Object Name)
-          $failed = @()
-          foreach ($t in $tests) {
-            Write-Host "== $($t.Name)"
-            & powershell -NoProfile -File $t.FullName
-            if ($LASTEXITCODE -ne 0) { $failed += $t.Name }
-          }
-          if ($failed.Count -gt 0) {
-            Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
-            exit 1
-          }
-          Write-Host "$($tests.Count) fleet test scripts passed"
-
 
   ci-ok:
     if: always()
