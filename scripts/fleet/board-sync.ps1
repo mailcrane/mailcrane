@@ -159,7 +159,7 @@ function Get-Desired($Data, [string] $Fleet, [string[]] $SeatOptions, [hashtable
 #   board they're removed. An open item marked Done goes back to Ready (agent-ready) or Backlog.
 # - Closed issues and merged or closed PRs on a board: Done, on the board they belong on (moved there
 #   if they're on the other one). Ones on no board are left off.
-function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $SeatOptions) {
+function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $SeatOptions, [hashtable] $Alpha = @{}) {
     $hasFleet = $null -ne $Boards.fleet
     $where = @{}   # number -> @{ app = item; fleet = item }
     foreach ($b in @('app', 'fleet')) {
@@ -170,10 +170,13 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         }
     }
     # The Status each item has now, on whichever board, for Get-Desired's "set by hand" rule.
+    # On both boards (a move a capped or refused run left half done), the non-empty values count.
     $current = @{}
     foreach ($n in $where.Keys) {
-        $it = if ($where[$n].fleet) { $where[$n].fleet } else { $where[$n].app }
-        $current[$n] = @{ Status = $it.Status; Seat = $it.Seat }
+        $both = @($where[$n].fleet, $where[$n].app) | Where-Object { $_ }
+        $st = @($both | Where-Object { $_.Status } | Select-Object -First 1)
+        $se = @($both | Where-Object { $_.Seat } | Select-Object -First 1)
+        $current[$n] = @{ Status = $(if ($st) { $st[0].Status } else { $null }); Seat = $(if ($se) { $se[0].Seat } else { $null }) }
     }
     $desired = @{}
     foreach ($w in (Get-Desired $Open $Fleet $SeatOptions $current)) { $desired[[int]$w.Number] = $w }
@@ -195,7 +198,12 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if (-not $c) { continue }
         $labels = @($c.labels.nodes | ForEach-Object { $_.name })
         $files = if ($null -ne $c.files) { @($c.files.nodes | ForEach-Object { $_.path }) } else { $null }
-        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" } else { 'app' }
+        # GitHub lists at most 100 files here: a PR showing 100 may have more, so it goes by its labels,
+        # as project-sync decides too.
+        if ($null -ne $files -and $files.Count -ge 100) { $files = $null }
+        # On the alpha path: listed (or a release item), or a PR closing one that is.
+        $alphaPath = $Alpha.ContainsKey($n) -or ($null -ne $c.files -and @(Get-ClosedRefs "$($c.body)" | Where-Object { $Alpha.ContainsKey([int]$_) }).Count -gt 0)
+        $target = if ($hasFleet) { Get-ItemBoard $labels $files "$($c.body)" $alphaPath } else { 'app' }
         $other = if ($target -eq 'app') { 'fleet' } else { 'app' }
         $on = if ($where.ContainsKey($n)) { $where[$n] } else { @{} }
         $state = "$($c.state)"
@@ -208,12 +216,9 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if (-not $have) {
             $plan.Add(@{ Kind = 'add'; Board = $target; Number = $n; ContentId = $c.id; Why = $(if ($from) { "moved from the $other board" } else { 'not on its board yet' }) })
         }
-        if ($from -and $hasFleet) {
-            $plan.Add(@{ Kind = 'delete'; Board = $other; Number = $n; ItemId = $from.ItemId; Why = "belongs on the $target board" })
-        }
-        $nowStatus = if ($have) { $have.Status } elseif ($from) { $from.Status } else { $null }
+        $nowStatus = if ($have -and $have.Status) { $have.Status } elseif ($from) { $from.Status } else { $null }
         $nowSeat = if ($have) { $have.Seat } else { $null }
-        $carrySeat = if (-not $have -and $from) { $from.Seat } else { $null }
+        $carrySeat = if ((-not $have -or -not $have.Seat) -and $from) { $from.Seat } else { $null }
 
         $wantStatus = $null; $wantSeat = $null
         if ($closed) {
@@ -235,12 +240,17 @@ function Get-BoardPlan($Open, [hashtable] $Boards, [string] $Fleet, [string[]] $
         if ($wantSeat -and $wantSeat -ne $nowSeat) {
             $plan.Add(@{ Kind = 'set'; Board = $target; Number = $n; Field = 'Seat'; Value = $wantSeat; Why = $why })
         }
+        # The old board's item goes last, once its values are on the new one: a run that stops part-way
+        # leaves the item on both boards, and the next run finishes the move without losing them.
+        if ($from -and $hasFleet) {
+            $plan.Add(@{ Kind = 'delete'; Board = $other; Number = $n; ItemId = $from.ItemId; Why = "belongs on the $target board" })
+        }
     }
     return , $plan.ToArray()
 }
 
 $query = @'
-query($o: String!, $n: String!) {
+query($o: String!, $n: String!, $p: Int!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100) {
       nodes { id number state isDraft body author { login } editor { login } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
@@ -248,9 +258,14 @@ query($o: String!, $n: String!) {
     issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes { id number state body labels(first: 30) { nodes { name } } }
     }
+    alphaChecklist: issue(number: 917) { body }
   }
   organization(login: $o) {
-    projectsV2(first: 20) {
+    appBoard: projectV2(number: $p) {
+      id number title closed
+      fields(first: 30) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
+    }
+    fleetBoards: projectsV2(first: 20, query: "Mailcrane fleet") {
       nodes {
         id number title closed
         fields(first: 30) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
@@ -270,8 +285,8 @@ query($p: ID!, $after: String) {
         nodes {
           id
           content {
-            ... on Issue { id number state body labels(first: 30) { nodes { name } } }
-            ... on PullRequest { id number state body labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
+            ... on Issue { id number state body repository { nameWithOwner } labels(first: 30) { nodes { name } } }
+            ... on PullRequest { id number state body repository { nameWithOwner } labels(first: 30) { nodes { name } } files(first: 100) { nodes { path } } }
           }
           fieldValues(first: 20) {
             nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
@@ -296,6 +311,9 @@ function Get-BoardItems([string] $ProjectId) {
         $items = ($raw | ConvertFrom-Json).data.node.items
         foreach ($it in @($items.nodes)) {
             if (-not $it.content.number) { continue }
+            # Only this repository's items: a board can hold another repository's #12 too, and items are
+            # matched by number.
+            if ("$($it.content.repository.nameWithOwner)" -and "$($it.content.repository.nameWithOwner)" -ne $Repo) { continue }
             $f = @{ Status = $null; Seat = $null }
             foreach ($v in @($it.fieldValues.nodes)) {
                 if ($v.field.name -eq 'Status') { $f.Status = "$($v.name)" }
@@ -312,14 +330,13 @@ function Get-BoardItems([string] $ProjectId) {
 if ($env:BOARD_SYNC_LIB) { return }
 
 $owner, $name = $Repo.Split('/', 2)
-$raw = Invoke-GraphQL $query @('-f', "o=$owner", '-f', "n=$name")
+$raw = Invoke-GraphQL $query @('-f', "o=$owner", '-f', "n=$name", '-F', "p=$Project")
 # Without Projects permission the read fails: one warning, and the run passes (#753).
 if (-not $raw) { Write-Output "::warning::board-sync: can't read $Repo or the $Owner projects (Projects permission missing? see #753): nothing synced."; exit 0 }
 $data = $raw | ConvertFrom-Json
-$projects = @($data.data.organization.projectsV2.nodes | Where-Object { $_ -and -not $_.closed })
-$appBoard = $projects | Where-Object { $_.number -eq $Project } | Select-Object -First 1
+$appBoard = $data.data.organization.appBoard
+$fleetBoard = @($data.data.organization.fleetBoards.nodes | Where-Object { $_ -and $_.title -eq $FleetBoardTitle -and -not $_.closed }) | Select-Object -First 1
 if (-not $appBoard) { Write-Output "::warning::board-sync: project $Owner/$Project isn't readable with this token (Projects permission missing? see #753): nothing synced."; exit 0 }
-$fleetBoard = $projects | Where-Object { $_.title -eq $FleetBoardTitle } | Select-Object -First 1
 if (-not $fleetBoard) { Write-Output "board-sync: no '$FleetBoardTitle' project yet (scripts/fleet/board-setup.ps1 creates it): everything stays on the app board." }
 
 $meta = @{ app = $appBoard; fleet = $fleetBoard }
@@ -343,7 +360,13 @@ $addItem = 'mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: {projectId:
 $deleteItem = 'mutation($p: ID!, $i: ID!) { deleteProjectV2Item(input: {projectId: $p, itemId: $i}) { deletedItemId } }'
 $setField = 'mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2ItemFieldValue(input: {projectId: $p, itemId: $i, fieldId: $f, value: {singleSelectOptionId: $o}}) { projectV2Item { id } } }'
 
-$plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions
+$alpha = Get-AlphaNumbers "$($data.data.repository.alphaChecklist.body)"
+$plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions $alpha
+# Rule 128: only real writes count and wait (GitHub's secondary limit tripped on a burst at 17:20, 29 Nov).
+function Wait-Write {
+    if ($script:writes -gt 0 -and $WritePauseMs -gt 0) { Start-Sleep -Milliseconds $WritePauseMs }
+    $script:writes++
+}
 $newItem = @{}   # "board/number" -> item id of an item added this run
 $errors = 0
 $writes = 0
@@ -356,16 +379,15 @@ foreach ($a in $plan) {
         Write-Output "board-sync: $MaxWrites writes this run (rule 128): the rest waits for the next run."
         break
     }
-    # GitHub's secondary limit trips on bursts of writes from one account (17:20 on 29 Nov): a pause.
-    if ($writes -gt 0 -and $WritePauseMs -gt 0) { Start-Sleep -Milliseconds $WritePauseMs }
-    $writes++
     switch ($a.Kind) {
         'add' {
+            Wait-Write
             $added = Invoke-GraphQL $addItem @('-f', "p=$($board.id)", '-f', "c=$($a.ContentId)")
             if (-not $added) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be added to the $($a.Board) board (Projects write permission missing? see #753): stopping."; exit 0 }
             $newItem["$($a.Board)/$($a.Number)"] = ($added | ConvertFrom-Json).data.addProjectV2ItemById.item.id
         }
         'delete' {
+            Wait-Write
             $gone = Invoke-GraphQL $deleteItem @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)")
             if (-not $gone) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be removed from the $($a.Board) board: stopping."; exit 0 }
         }
@@ -375,11 +397,13 @@ foreach ($a in $plan) {
             $field = $board.fields.nodes | Where-Object { $_.name -eq $a.Field }
             $option = $field.options | Where-Object { $_.name -eq $a.Value } | Select-Object -First 1
             if (-not $option) { Write-Output "board-sync: #$($a.Number) $($a.Field) has no option '$($a.Value)' on the $($a.Board) board."; $errors++; continue }
+            Wait-Write
             $ok = Invoke-GraphQL $setField @('-f', "p=$($board.id)", '-f', "i=$itemId", '-f', "f=$($field.id)", '-f', "o=$($option.id)")
             if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't set $($a.Field) (Projects write permission missing? see #753): stopping."; exit 0 }
         }
     }
 }
-Write-Output "board-sync: $($plan.Count) change(s)$(if ($DryRun) { ' (dry run: none written)' })."
+if ($DryRun) { Write-Output "board-sync: $($plan.Count) change(s) planned (dry run: none written)." }
+else { Write-Output "board-sync: $writes written$(if ($plan.Count -gt $writes) { ", up to $($plan.Count - $writes) left for the next run" })." }
 if ($errors -gt 0) { exit 1 }
 exit 0

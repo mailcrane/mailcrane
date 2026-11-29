@@ -41,6 +41,12 @@ Check ((Get-ItemBoard @('area:android')) -eq 'app') 'an area:android issue -> ap
 Check ((Get-ItemBoard @('fleet', 'area:docs') $null 'Fold the note into docs/fleet.md') -eq 'fleet') 'a fleet docs issue about docs/fleet.md -> fleet'
 Check ((Get-ItemBoard @('fleet', 'area:docs') $null 'The user guide for colour flags') -eq 'app') 'a user-docs issue -> app'
 Check ((Get-ItemBoard @('fleet') @('website/content/docs/faq.md')) -eq 'app') 'the website -> app'
+# The alpha path stays on the app board, even with area:ci (the lead: the app board is what ships).
+Check ((Get-ItemBoard @('area:ci', 'm6')) -eq 'app') 'a milestone label (m6) keeps area:ci on the app board'
+Check ((Get-ItemBoard @('area:ci') @('.github/workflows/release.yml')) -eq 'app') 'a PR touching release.yml -> app'
+Check ((Get-ItemBoard @('area:ci') $null '' $true) -eq 'app') 'on the alpha path (#917 or a release item) -> app'
+$alphaSet = Get-AlphaNumbers "- [ ] **#70 Release builds signed.**`n- [ ] #905 Drawer`n- [x] #895 done`nsee #12abc"
+Check ($alphaSet.ContainsKey(905) -and $alphaSet.ContainsKey(895) -and $alphaSet.ContainsKey(70) -and $alphaSet.ContainsKey(1017) -and $alphaSet.ContainsKey(1018) -and -not $alphaSet.ContainsKey(12)) 'the checklist''s numbers and the release items are the alpha path (#12abc is not a reference)'
 
 $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
@@ -101,6 +107,9 @@ $i31 = Issue 31 @('area:android') -State 'CLOSED'
 $i32 = Issue 32 @('area:ci') -State 'CLOSED'
 $i106 = Issue 106 @('agent-ready')
 $i107 = Issue 107
+$i108 = Issue 108 @('area:ci', 'agent-ready')
+$i109 = Issue 109 @('area:ci') -Body 'half moved'
+$other102 = @{ id = 'OTHER102'; number = 102; state = 'CLOSED'; body = ''; repository = @{ nameWithOwner = 'mailcrane/other' }; labels = (Labels @()) }
 $repo = @{
     pullRequests = @{ nodes = @(
             (Pr 1 -Draft $true -Body "Closes #101`n`nOwner: mailbot.dev2"),          # draft, dev2; closes #101
@@ -112,7 +121,9 @@ $repo = @{
             (Pr 7 -Body 'Owner: mailbot.nobody'),                                     # unknown seat
             (Pr 8 -Body 'Owner: mailbot.dev3' -Editor 'an-outsider'),                 # body edited by someone else
             $pr9,                                                                     # wrong Status on the board: repaired
-            (Pr 20 -Body 'Owner: mailbot.docs' -F @('scripts/fleet/merge.ps1', 'docs/changelog.d/20.internal.md'))) }  # pipeline only: fleet board
+            (Pr 20 -Body 'Owner: mailbot.docs' -F @('scripts/fleet/merge.ps1', 'docs/changelog.d/20.internal.md')),  # pipeline only: fleet board
+            (Pr 21 -Body "Closes #108`nOwner: mailbot.dev3" -F @('.github/workflows/ci.yml'))) }  # closes an alpha item: app board
+    alphaChecklist = @{ body = "- [ ] #108 signing in CI`n- [ ] #905 drawer" }
     issues = @{ nodes = @(
             (Issue 101),                         # follows #1
             (Issue 102 @('agent-ready')),        # Ready
@@ -120,7 +131,9 @@ $repo = @{
             $i104,                               # on the board with no Status: Backlog
             $i105,                               # area:ci on the app board, by hand In progress: moved, Status kept
             $i106,                               # open, marked Done, agent-ready: back to Ready
-            $i107) }                             # open, marked Done: back to Backlog
+            $i107,                               # open, marked Done: back to Backlog
+            $i108,                               # area:ci but on the alpha checklist: stays on the app board
+            $i109) }                             # half moved: on both boards, the new item empty
 }
 $appItems = @(
     (Item 'APP' $pr2 'In review' 'dev3'),
@@ -133,15 +146,20 @@ $appItems = @(
     (Item 'APP' $i31 'Ready' ''),               # closed: Done
     (Item 'APP' $i32 'Ready' ''),               # closed area:ci on the app board: moved and Done
     (Item 'APP' $i106 'Done' ''),
-    (Item 'APP' $i107 'Done' ''))
+    (Item 'APP' $i107 'Done' ''),
+    (Item 'APP' $i108 'Ready' ''),
+    (Item 'APP' $i109 'In progress' 'dev3'),
+    (Item 'APP' $other102 'Ready' ''))        # another repository's #102: never touched
 function Write-Data([bool] $WithFleet) {
-    $projects = @((Board 'APP' 1 'Mailcrane'))
-    if ($WithFleet) { $projects += (Board 'FLEET' 2 'Mailcrane fleet') }
-    @{ data = @{ repository = $repo; organization = @{ projectsV2 = @{ nodes = $projects } } } } |
+    # The app board by number; the fleet board from a title search, which can return look-alikes.
+    $fleet = @((Board 'OLD' 9 'Mailcrane fleet old'))
+    if ($WithFleet) { $fleet += (Board 'FLEET' 2 'Mailcrane fleet') }
+    @{ data = @{ repository = $repo; organization = @{ appBoard = (Board 'APP' 1 'Mailcrane'); fleetBoards = @{ nodes = $fleet } } } } |
         ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $dir 'data.json')
 }
 Write-Items 'APP' $appItems
-Write-Items 'FLEET' @()
+$fleetStart = @((Item 'FLEET' $i109 '' ''))
+Write-Items 'FLEET' $fleetStart
 Write-Data $true
 
 $env:BOARD_SYNC_GH = $fake
@@ -184,11 +202,19 @@ try {
     Check ((Wrote 'APP' 'APP-ITEM31' 'Status' 'Done')) 'a closed issue -> Done'
     Check (@($w | Where-Object { $_ -eq 'add p=FLEET c=I32' }).Count -eq 1 -and @($w | Where-Object { $_ -eq 'delete p=APP i=APP-ITEM32' }).Count -eq 1 -and (Wrote 'FLEET' 'NEW-I32' 'Status' 'Done')) 'a closed area:ci item on the app board is moved and set Done'
     Check ((Wrote 'APP' 'APP-ITEM106' 'Status' 'Ready')) 'an open agent-ready item marked Done goes back to Ready'
+    # #108 follows the open PR that closes it (#21), on the app board: no move, no delete.
+    Check (-not ($w -contains 'add p=FLEET c=I108') -and -not ($w -contains 'delete p=APP i=APP-ITEM108') -and (Wrote 'APP' 'APP-ITEM108' 'Status' 'In review')) 'an area:ci issue on the alpha checklist stays on the app board'
+    Check (($w -contains 'add p=APP c=PR21') -and -not ($w -contains 'add p=FLEET c=PR21')) 'a pipeline PR that closes an alpha item goes on the app board'
+    # A move a capped run left half done: the values come from the old board, and the delete is last.
+    Check ((Wrote 'FLEET' 'FLEET-ITEM109' 'Status' 'In progress') -and (Wrote 'FLEET' 'FLEET-ITEM109' 'Seat' 'dev3')) 'a half-finished move keeps the old board''s Status and Seat'
+    $i109Writes = @($w | Where-Object { $_ -match 'ITEM109' })
+    Check ($i109Writes.Count -eq 3 -and $i109Writes[-1] -eq 'delete p=APP i=APP-ITEM109') "the old board's item is deleted last (got $($i109Writes -join ' | '))"
+    Check (-not ($w -match 'OTHER102') -and -not ($out -match '#102 -> .*Done')) "another repository's item with the same number is left alone"
     Check ((Wrote 'APP' 'APP-ITEM107' 'Status' 'Backlog') -and $out -match '#107 -> Status Backlog on the app board \(open but marked Done\)') 'an open item marked Done goes back to Backlog'
 
     # The second run, on what the first wrote, has nothing left to do for the moved items.
-    Write-Items 'APP' @($appItems | Where-Object { $_.content.number -notin 105, 32 })
-    Write-Items 'FLEET' @((Item 'FLEET' $i105 'In progress' 'docs'), (Item 'FLEET' $i32 'Done' ''))
+    Write-Items 'APP' @($appItems | Where-Object { $_.content.number -notin 105, 32, 109 })
+    Write-Items 'FLEET' @((Item 'FLEET' $i105 'In progress' 'docs'), (Item 'FLEET' $i32 'Done' ''), (Item 'FLEET' $i109 'In progress' 'dev3'))
     $out = Invoke-Sync
     Check (-not ($out -match '#105 ') -and -not ($out -match '#32 ')) "items already on the right board with the right fields aren't touched again:`n$out"
 
@@ -199,7 +225,7 @@ try {
     Check (-not ($w -match 'FLEET') -and -not ($w -match '^delete') -and $out -match "no 'Mailcrane fleet' project yet") 'no fleet board: nothing moved, nothing deleted'
     Check ((Wrote 'APP' 'APP-ITEM32' 'Status' 'Done')) 'no fleet board: closed items still get Done'
     Write-Data $true
-    Write-Items 'FLEET' @()
+    Write-Items 'FLEET' $fleetStart
 
     # Without Projects write (#753), the first refused write warns once and the run passes.
     $env:FAKE_FAIL_WRITES = '1'
@@ -209,10 +235,10 @@ try {
 
     # Rule 128: at most -MaxWrites writes a run; the rest waits for the next run.
     $out = Invoke-Sync @('-MaxWrites', '3')
-    Check (@($w).Count -eq 3 -and $out -match '3 writes this run \(rule 128\)') "at most -MaxWrites writes a run (got $(@($w).Count))"
+    Check (@($w).Count -eq 3 -and $out -match '3 writes this run \(rule 128\)' -and $out -match '3 written, up to \d+ left for the next run') "at most -MaxWrites writes a run, and the last line says how many are left (got $(@($w).Count))"
 
     $out = Invoke-Sync @('-DryRun')
-    Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA' -and $out -match 'dry run: none written') "a dry run says what it would do and writes nothing:`n$out"
+    Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA' -and $out -match 'planned \(dry run: none written\)') "a dry run says what it would do and writes nothing:`n$out"
 } finally {
     Remove-Item Env:\BOARD_SYNC_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

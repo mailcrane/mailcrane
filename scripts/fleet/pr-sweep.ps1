@@ -178,12 +178,12 @@ items(first: 100__AFTER__) {
         }
       }
 '@
-$boardPart = "  organization(login: `$o) {`n    fleetBoards: projectsV2(first: 20) { nodes { number title closed } }`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
+$boardPart = "  organization(login: `$o) {`n    fleetBoards: projectsV2(first: 20, query: `"Mailcrane fleet`") { nodes { number title closed } }`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
 # Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
 $query = $query.Replace('__BOARD__', $(if ($NoBoard) { '' } else { $boardPart }))
-# One further page of the board, after a cursor.
 # A page of another board by its number (the fleet board), with an optional cursor.
 $numberedBoardQuery = "query(`$o: String!, `$pn: Int!, `$after: String) {`n  organization(login: `$o) {`n    projectV2(number: `$pn) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
+# One further page of the board, after a cursor.
 $boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
 
 # The fleet board's items, every page (#1015): pipeline work moved off project 1, and the seat and

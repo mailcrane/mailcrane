@@ -50,6 +50,9 @@ function Get-SetupPlan($Fleet, $App) {
     $appStatus = @($App.fields.nodes | Where-Object { $_.name -eq 'Status' } | Select-Object -First 1)
     $appSeat = @($App.fields.nodes | Where-Object { $_.name -eq 'Seat' } | Select-Object -First 1)
     $want = @($appStatus.options | ForEach-Object { $_.name }) -join ','
+    # Nothing to copy (GitHub refuses a single-select field with no options): said, never half done.
+    if (-not $want) { return @(@{ Kind = 'report'; Why = "the app board's Status field has no options to copy" }) }
+    if (@($appSeat.options).Count -eq 0) { return @(@{ Kind = 'report'; Why = "the app board has no Seat field with options to copy" }) }
     if (-not $Fleet) {
         return @(@{ Kind = 'create'; Why = "no '$FleetBoardTitle' project" }, @{ Kind = 'link'; Why = 'new project' },
             @{ Kind = 'status'; Why = "Status options: $want" }, @{ Kind = 'seat'; Why = 'Seat field' })
@@ -66,12 +69,12 @@ function Get-SetupPlan($Fleet, $App) {
 }
 
 $fieldsFragment = 'fields(first: 30) { nodes { ... on ProjectV2SingleSelectField { id name options { id name color description } } } }'
-$readQuery = "query(`$o: String!, `$n: String!, `$p: Int!) { repository(owner: `$o, name: `$n) { id } organization(login: `$o) { id projectV2(number: `$p) { id title $fieldsFragment } projectsV2(first: 20) { nodes { id number title closed items(first: 1) { totalCount } repositories(first: 10) { nodes { nameWithOwner } } $fieldsFragment } } } }"
+$readQuery = "query(`$o: String!, `$ro: String!, `$n: String!, `$p: Int!) { repository(owner: `$ro, name: `$n) { id } organization(login: `$o) { id projectV2(number: `$p) { id title $fieldsFragment } projectsV2(first: 20, query: `"$FleetBoardTitle`") { nodes { id number title closed items(first: 1) { totalCount } repositories(first: 10) { nodes { nameWithOwner } } $fieldsFragment } } } }"
 
 if ($env:BOARD_SETUP_LIB) { return }
 
-$o, $n = $Repo.Split('/', 2)
-$raw = Invoke-GraphQL $readQuery @('-f', "o=$Owner", '-f', "n=$n", '-F', "p=$AppProject")
+$ro, $n = $Repo.Split('/', 2)
+$raw = Invoke-GraphQL $readQuery @('-f', "o=$Owner", '-f', "ro=$ro", '-f', "n=$n", '-F', "p=$AppProject")
 if (-not $raw) { Write-Output "board-setup: can't read $Owner's projects (gh needs the project scope)."; exit 1 }
 $data = ($raw | ConvertFrom-Json).data
 $app = $data.organization.projectV2

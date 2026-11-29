@@ -74,8 +74,15 @@ if ($target -eq 'auto') {
     $files = $null
     if ($issue -and $issue.pull_request) {
         $files = @(& gh api "repos/$Repo/pulls/$Item/files" --paginate --jq '.[].filename' 2>$null)
+        # board-sync sees at most 100 files: route a PR with more by its labels, as it does.
+        if ($files.Count -ge 100) { $files = $null }
     }
-    $target = Get-ItemBoard $labels $files "$($issue.body)"
+    # The alpha path (#917 and the release items) stays on the app board, as board-sync decides.
+    $checklist = & gh api "repos/$Repo/issues/$AlphaChecklistIssue" --jq .body 2>$null
+    $alpha = Get-AlphaNumbers "$($checklist -join "`n")"
+    $closes = @([regex]::Matches("$($issue.body)", '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+    $alphaPath = $alpha.ContainsKey($Item) -or ($null -ne $files -and @($closes | Where-Object { $alpha.ContainsKey($_) }).Count -gt 0)
+    $target = Get-ItemBoard $labels $files "$($issue.body)" $alphaPath
 }
 if ($target -eq 'fleet') {
     $list = & gh project list --owner $Owner --format json --limit 50 2>$null
