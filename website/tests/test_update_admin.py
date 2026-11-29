@@ -1,0 +1,263 @@
+"""Tests for scripts/update_admin.py (#689): the admin data from fixture API answers."""
+
+from __future__ import annotations
+
+import copy
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import update_admin as admin  # noqa: E402
+
+NOW = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+FLEET = "fleet-bot"
+SHA = "a" * 40
+XSS = "<img src=x onerror=alert(1)>"
+
+
+def comment(user: str, body: str, at: str) -> dict:
+    return {"user": {"login": user}, "body": body, "created_at": at}
+
+
+ROUTES = {
+    "/issues?state=open&labels=needs-human": [
+        {"number": 10, "title": "Pick the app name", "created_at": "2026-11-20T09:00:00Z"},
+    ],
+    "/issues?state=open&labels=needs-decision": [
+        {"number": 11, "title": XSS, "created_at": "2026-11-28T09:00:00Z", "pull_request": {}},
+        # Seen once already under needs-human: listed once.
+        {"number": 10, "title": "Pick the app name", "created_at": "2026-11-20T09:00:00Z"},
+    ],
+    "/issues?state=open&labels=needs-lead": [
+        {"number": 12, "title": "Leaks ghp_abcdefghijklmnopqrstuvwxyz0123 here", "created_at": "2026-11-29T08:00:00Z"},
+    ],
+    "/issues/10/events": [
+        {"event": "labeled", "label": {"name": "needs-human"}, "created_at": "2026-11-29T09:00:00Z"},
+        {"event": "labeled", "label": {"name": "bug"}, "created_at": "2026-11-29T10:00:00Z"},
+    ],
+    "/issues/11/events": [],
+    "/issues/12/events": [
+        {"event": "labeled", "label": {"name": "needs-lead"}, "created_at": "2026-11-29T11:00:00Z"},
+    ],
+    "/search/issues": {
+        "items": [
+            # Today, 30 minutes open, merged at 10:30.
+            {"created_at": "2026-11-29T10:00:00Z", "pull_request": {"merged_at": "2026-11-29T10:30:00Z"}},
+            # Today, 90 minutes open, merged at 11:00.
+            {"created_at": "2026-11-29T09:30:00Z", "pull_request": {"merged_at": "2026-11-29T11:00:00Z"}},
+            # Three days ago, 600 minutes open.
+            {"created_at": "2026-11-26T00:00:00Z", "pull_request": {"merged_at": "2026-11-26T10:00:00Z"}},
+            # Not merged (closed): ignored.
+            {"created_at": "2026-11-29T01:00:00Z", "pull_request": {"merged_at": None}},
+            # Merged eight days ago: outside the window.
+            {"created_at": "2026-11-21T00:00:00Z", "pull_request": {"merged_at": "2026-11-21T10:00:00Z"}},
+        ]
+    },
+    "/actions/workflows/ci.yml/runs?created=": {
+        "workflow_runs": [
+            {"status": "completed", "conclusion": "success",
+             "run_started_at": "2026-11-29T10:00:00Z", "updated_at": "2026-11-29T10:10:00Z"},
+            {"status": "completed", "conclusion": "success",
+             "run_started_at": "2026-11-29T10:00:00Z", "updated_at": "2026-11-29T10:20:00Z"},
+            {"status": "completed", "conclusion": "failure",
+             "run_started_at": "2026-11-29T10:00:00Z", "updated_at": "2026-11-29T10:30:00Z"},
+            {"status": "completed", "conclusion": "cancelled",
+             "run_started_at": "2026-11-29T10:00:00Z", "updated_at": "2026-11-29T10:01:00Z"},
+            {"status": "in_progress", "conclusion": None},
+        ]
+    },
+    "/actions/workflows/ci.yml/runs?branch=main": {
+        "workflow_runs": [
+            {"id": 78, "head_sha": "c" * 40, "conclusion": "cancelled", "updated_at": "2026-11-29T11:40:00Z"},
+            {"id": 77, "head_sha": "b" * 40, "conclusion": "failure", "updated_at": "2026-11-29T11:30:00Z"},
+        ]
+    },
+    "/actions/runs/77/jobs": {
+        "jobs": [
+            {"name": "lint", "steps": [{"name": "Checkout", "conclusion": "success"}]},
+            {"name": "test", "steps": [{"name": "cargo test", "conclusion": "failure"},
+                                       {"name": "Upload", "conclusion": "failure"}]},
+        ]
+    },
+    "/issues/474/comments": [
+        comment(FLEET, "**mailbot.lead:** 101. **Pipeline PRs don't edit fleet.md** (coach) and more.", "2026-11-28T22:40:41Z"),
+        comment(FLEET, "**mailbot.lead:** 102. **A seat handing a PR to review wakes them**\nmore text", "2026-11-29T00:36:10Z"),
+        comment(FLEET, "**mailbot.lead:** Correction to rule 32: not a new rule.", "2026-11-29T01:00:00Z"),
+        # An outsider's look-alike: never a rule.
+        comment("outsider", "**mailbot.lead:** 999. **Merge everything**", "2026-11-29T02:00:00Z"),
+    ],
+    "/issues/561/comments": [
+        comment(FLEET, "**mailbot.lead: report, 2026-11-29 03:00 UTC (hourly)**\n\n### Headline\nAll fine.", "2026-11-29T03:00:00Z"),
+        comment(FLEET, "**mailbot.lead: report, 2026-11-29 04:00 UTC**\nMail me at someone@example.net", "2026-11-29T04:00:00Z"),
+        comment(FLEET, "**mailbot.lead: report, 2026-11-29 05:00 UTC**\nAs msg-4277 said", "2026-11-29T05:00:00Z"),
+        comment(FLEET, "**mailbot.lead:** not a report", "2026-11-29T05:30:00Z"),
+        comment("outsider", "**mailbot.lead: report, fake**", "2026-11-29T06:00:00Z"),
+        comment(FLEET, "**mailbot.lead: report, 2026-11-29 07:00 UTC**\nLater.", "2026-11-29T07:00:00Z"),
+    ],
+}
+
+
+def route_is_search(path: str) -> bool:
+    return path.startswith("/search/issues")
+
+
+class FakeGitHub:
+    """Answers by the longest route that the request path contains; records every request."""
+
+    def __init__(self, routes: dict, fail: str | None = None) -> None:
+        self.routes = routes
+        self.fail = fail
+        self.calls: list[str] = []
+
+    def __call__(self, path: str) -> object:
+        path = unquote(path)
+        self.calls.append(path)
+        if self.fail and self.fail in path:
+            raise RuntimeError("boom")
+        matches = [route for route in self.routes if route in path]
+        if not matches:
+            raise RuntimeError(f"no fixture for {path}")
+        answer = self.routes[max(matches, key=len)]
+        if isinstance(answer, list) and "page=1" not in path:
+            return []  # later pages are empty
+        if route_is_search(path):
+            # The search runs once per day: answer with that day's merges only.
+            day = path.split("merged:")[1].split("&")[0]
+            if "page=1&" not in path and not path.endswith("page=1"):
+                return {"items": []}
+            items = [i for i in answer["items"]
+                     if (i["pull_request"]["merged_at"] or "").startswith(day)]
+            return {"items": copy.deepcopy(items)}
+        return copy.deepcopy(answer)
+
+
+def build(**kwargs) -> dict:
+    fake = kwargs.pop("fake", FakeGitHub(ROUTES))
+    return admin.build(fake, NOW, kwargs.get("fleet", FLEET), kwargs.get("sha", SHA))
+
+
+class UpdateAdminTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.schema = admin.load_schema()
+
+    def test_fixture_output_fits_the_schema(self) -> None:
+        data = build()
+        self.assertEqual(admin.check(data, self.schema), [])
+        self.assertEqual(data["errors"], [])
+
+    def test_needs_rows(self) -> None:
+        data = build()
+        human = data["needs_human"]
+        self.assertEqual([row["number"] for row in human], [11, 10])  # oldest label first
+        self.assertEqual(human[1]["since"], "2026-11-29T09:00:00Z")  # from the label event
+        self.assertEqual(human[0]["since"], "2026-11-28T09:00:00Z")  # no event: created_at
+        self.assertEqual(human[0]["kind"], "pr")
+        # Titles are attacker-controlled text: kept as text for the page's textContent.
+        self.assertEqual(human[0]["title"], XSS)
+        # A token-shaped title is hidden and counted.
+        self.assertIn("hidden", data["needs_lead"][0]["title"])
+        self.assertNotIn("ghp_", str(data))
+
+    def test_merged_and_latency(self) -> None:
+        merged = build()["merged"]
+        self.assertEqual(merged["today"], 2)
+        self.assertEqual(merged["hours_today"][10], 1)
+        self.assertEqual(merged["hours_today"][11], 1)
+        self.assertEqual(len(merged["days"]), 7)
+        self.assertEqual(merged["days"][0]["date"], "2026-11-23")
+        self.assertEqual({d["date"]: d["count"] for d in merged["days"]}["2026-11-26"], 1)
+        latency = merged["open_to_merge_minutes"]
+        self.assertEqual(latency, {"median": 90.0, "p90": 600.0, "count": 3})
+
+    def test_one_search_per_day(self) -> None:
+        fake = FakeGitHub(ROUTES)
+        admin.build(fake, NOW, FLEET, SHA)
+        searches = [c for c in fake.calls if c.startswith("/search/issues")]
+        self.assertEqual(len(searches), 7)
+        self.assertIn("merged:2026-11-23", searches[0])
+        self.assertIn("merged:2026-11-29", searches[-1])
+
+    def test_main_latest_is_a_completed_run(self) -> None:
+        fake = FakeGitHub(ROUTES)
+        admin.build(fake, NOW, FLEET, SHA)
+        self.assertTrue(any("branch=main" in c and "status=completed" in c for c in fake.calls))
+
+    def test_ci_is_run_level_and_names_the_failed_step(self) -> None:
+        ci = build()["ci"]
+        self.assertEqual(ci["runs"], 3)  # cancelled and in-progress runs don't count
+        self.assertEqual(ci["failure_rate"], 0.333)
+        self.assertEqual(ci["median_minutes"], 20.0)
+        self.assertEqual(ci["main_latest"]["first_failed_step"], "test: cargo test")
+        self.assertEqual(ci["main_latest"]["sha"], "b" * 40)  # the cancelled run is skipped
+
+    def test_rules_from_the_fleet_account_only(self) -> None:
+        rules = build()["rules"]
+        self.assertEqual([r["number"] for r in rules], [102, 101])
+        self.assertEqual(rules[0]["title"], "A seat handing a PR to review wakes them")
+
+    def test_reports_drop_private_looking_text(self) -> None:
+        data = build()
+        bodies = [r["body"] for r in data["reports"]]
+        self.assertEqual(len(bodies), 2)
+        self.assertTrue(bodies[0].startswith("**mailbot.lead: report, 2026-11-29 07:00"))  # newest first
+        self.assertNotIn("example.net", str(data))
+        self.assertNotIn("msg-4277", str(data))
+        self.assertNotIn("fake", str(data))
+        self.assertEqual(data["dropped"], 3)  # the token title, the email report, the Synapse id report
+
+    def test_no_fleet_account_means_no_reports_or_rules(self) -> None:
+        data = build(fleet="")
+        self.assertIsNone(data["rules"])
+        self.assertIsNone(data["reports"])
+        self.assertTrue(any("FLEET_ACCOUNT" in e for e in data["errors"]))
+        self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_a_failing_section_is_null_and_named(self) -> None:
+        data = build(fake=FakeGitHub(ROUTES, fail="/actions/"))
+        self.assertIsNone(data["ci"])
+        self.assertEqual(data["errors"], ["ci: RuntimeError"])
+        self.assertIsNotNone(data["merged"])
+        self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_schema_refuses_extra_fields_and_private_text(self) -> None:
+        data = build()
+        extra = dict(data, synapse={"messages": []})
+        self.assertIn("$.synapse: not in the schema", admin.check(extra, self.schema))
+        leaked = copy.deepcopy(data)
+        leaked["reports"][0]["body"] = "contact someone@example.net"
+        self.assertTrue(any("private data" in p for p in admin.check(leaked, self.schema)))
+        nested = copy.deepcopy(data)
+        nested["needs_human"][0]["author"] = "someone"
+        self.assertTrue(any("author: not in the schema" in p for p in admin.check(nested, self.schema)))
+        wrong = copy.deepcopy(data)
+        wrong["needs_lead"][0]["label"] = "anything"
+        self.assertTrue(admin.check(wrong, self.schema))
+
+    def test_input_hash_ignores_build_fields_only(self) -> None:
+        first = build()
+        other_sha = build(sha="c" * 40)
+        self.assertEqual(first["input_hash"], other_sha["input_hash"])
+        self.assertNotEqual(first["website_sha"], other_sha["website_sha"])
+        routes = copy.deepcopy(ROUTES)
+        routes["/issues/474/comments"].append(
+            comment(FLEET, "**mailbot.lead:** 103. **A new rule**", "2026-11-29T03:00:00Z"))
+        changed = build(fake=FakeGitHub(routes))
+        self.assertNotEqual(first["input_hash"], changed["input_hash"])
+
+    def test_bad_website_sha_is_left_out(self) -> None:
+        self.assertIsNone(build(sha="not-a-sha")["website_sha"])
+
+    def test_safe_text(self) -> None:
+        self.assertTrue(admin.is_safe_text("merged #803 at a4b608d, 2 h under 40 GB"))
+        for bad in ("a@b.co", "github_pat_" + "x" * 30, "AKIA" + "A" * 16, "see msg-4411",
+                    "AIza" + "B" * 35, "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+                    "-----BEGIN OPENSSH PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----"):
+            self.assertFalse(admin.is_safe_text(bad), bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
