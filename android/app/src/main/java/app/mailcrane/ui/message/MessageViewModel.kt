@@ -232,6 +232,10 @@ class MessageViewModel
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
         private val snoozeRefresh = Channel<Unit>(Channel.CONFLATED)
 
+        // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
+        // ticks run on IO threads and could otherwise reach the core in either order.
+        private val colourOrder = Mutex()
+
         init {
             load()
             viewModelScope.launch {
@@ -509,10 +513,6 @@ class MessageViewModel
                 }
             }
         }
-
-        // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
-        // ticks run on IO threads and could otherwise reach the core in either order.
-        private val colourOrder = Mutex()
 
         private fun act(
             action: MessageAction,
