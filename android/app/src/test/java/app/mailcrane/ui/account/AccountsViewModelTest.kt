@@ -151,6 +151,8 @@ class AccountsViewModelTest {
             assertFalse(vm.state.value.loadFailed)
             val after = vm.state.value.accounts
             assertEquals(3, after?.size)
+            // Try again opens the account just added, not the last one used (#838 review).
+            assertEquals(3L, vm.state.value.currentId)
         }
 
     @Test
