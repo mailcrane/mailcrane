@@ -16,6 +16,7 @@ mod rules;
 mod search;
 mod server_rules;
 mod settings;
+mod sign_in;
 mod snooze;
 mod threads;
 
@@ -38,6 +39,7 @@ pub use settings::{
     is_valid_authserv_id, SignatureSetting, ACCOUNT_COLOR_COUNT, MAX_AUTHSERV_ID_LEN,
     MAX_SIGNATURE_BYTES,
 };
+pub use sign_in::{SignInMethod, SignInNeeded, SignInScope};
 pub use snooze::{
     KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing,
 };

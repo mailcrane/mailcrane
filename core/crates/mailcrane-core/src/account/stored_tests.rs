@@ -237,3 +237,33 @@ async fn a_local_or_missing_account_never_reads_a_secret_or_connects() {
         ));
     }
 }
+
+#[tokio::test]
+async fn a_rejected_login_is_recorded_and_never_tried_again_until_signing_in() {
+    // #766: the server's explicit rejection is kept per scope, and nothing logs in again for it: many
+    // servers lock an account after a few failed logins.
+    let imap = fake(&["INBOX"]).await;
+    let store = Store::open_in_memory().expect("store");
+    let secrets = Secrets::default();
+    let id = account(&store, &secrets, &imap, "not-the-password");
+    let first = connect(&store, &secrets, id, Some(imap.root_cert_der())).await;
+    assert!(matches!(first, Err(SyncErrorKind::SignInAgain)));
+    let needed = store.sign_in_needed(id).expect("read");
+    assert_eq!(needed.len(), 1);
+    assert_eq!(needed[0].scope, mailcrane_store::SignInScope::Receiving);
+    assert_eq!(needed[0].method, mailcrane_store::SignInMethod::Password);
+    let logins = imap.connections_accepted();
+    for _ in 0..3 {
+        let again = connect(&store, &secrets, id, Some(imap.root_cert_der())).await;
+        assert!(matches!(again, Err(SyncErrorKind::SignInAgain)));
+    }
+    assert_eq!(
+        imap.connections_accepted(),
+        logins,
+        "no further login attempts"
+    );
+    // Signing in again clears it, and the login is tried again.
+    store.clear_sign_in_needed(id).expect("clear");
+    let _ = connect(&store, &secrets, id, Some(imap.root_cert_der())).await;
+    assert_eq!(imap.connections_accepted(), logins + 1);
+}
