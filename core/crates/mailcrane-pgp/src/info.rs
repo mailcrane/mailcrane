@@ -190,7 +190,7 @@ impl KeyInfo {
 }
 
 #[derive(Clone, Copy)]
-enum Use {
+pub(crate) enum Use {
     Sign,
     Encrypt,
 }
@@ -198,7 +198,7 @@ enum Use {
 /// The key flags subpacket in a signature's hashed area, if it has one. Not
 /// `Signature::key_flags`, which returns the same empty flags for "no
 /// subpacket" and "a subpacket granting nothing".
-fn key_flags(sig: &Signature) -> Option<KeyFlags> {
+pub(crate) fn key_flags(sig: &Signature) -> Option<KeyFlags> {
     sig.config()?
         .hashed_subpackets()
         .find_map(|p| match &p.data {
@@ -210,7 +210,7 @@ fn key_flags(sig: &Signature) -> Option<KeyFlags> {
 /// Whether key flags allow a use. A signature without a key flags subpacket
 /// allows whatever the algorithm can do (RFC 9580 §5.2.3.29); one with an
 /// empty subpacket allows nothing.
-fn allows(flags: Option<&KeyFlags>, usage: Use) -> bool {
+pub(crate) fn allows(flags: Option<&KeyFlags>, usage: Use) -> bool {
     match flags {
         Some(f) => match usage {
             Use::Sign => f.sign(),
@@ -220,7 +220,7 @@ fn allows(flags: Option<&KeyFlags>, usage: Use) -> bool {
     }
 }
 
-fn created(sig: &Signature) -> u32 {
+pub(crate) fn created(sig: &Signature) -> u32 {
     sig.created().map_or(0, |t| t.as_secs())
 }
 

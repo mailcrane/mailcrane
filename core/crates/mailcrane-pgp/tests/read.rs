@@ -355,3 +355,113 @@ fn dearmor(armored: &[u8]) -> Vec<u8> {
         .unwrap();
     out
 }
+
+// #898 review: signatures that verify but mustn't show as Valid, and inputs
+// that must read.
+
+fn statuses(sig: &str, keys: &[&[u8]]) -> Vec<SignatureStatus> {
+    verify_detached_signature(&entity(), &message(sig), keys).unwrap()
+}
+
+#[test]
+fn someone_elses_signing_subkey_bound_without_a_back_signature_doesnt_sign_for_the_binder() {
+    // mallory's key binds grace's signing subkey as authenticate-only, so
+    // there's no back-signature. Grace's signature must not show as mallory's.
+    let mallory = public("messages/mallory-binds-grace.pub.asc");
+    let got = statuses("entity-grace.sig.asc", &[&mallory]);
+    assert!(
+        matches!(got[..], [SignatureStatus::UnknownKey { .. }]),
+        "{got:?}"
+    );
+    // With grace's own key, her subkey (back-signed) signs for her.
+    let grace = public("messages/grace.pub.asc");
+    let got = statuses("entity-grace.sig.asc", &[&grace]);
+    assert!(
+        matches!(got[..], [SignatureStatus::Valid { .. }]),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_signature_by_a_revoked_subkey_is_revoked() {
+    let grace = public("messages/grace-revoked-subkey.pub.asc");
+    let got = statuses("entity-grace.sig.asc", &[&grace]);
+    assert!(
+        matches!(got[..], [SignatureStatus::RevokedKey { .. }]),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_sha1_signature_is_a_weak_hash_not_valid() {
+    let alice = alice_public();
+    assert_eq!(
+        statuses("entity-alice-sha1.sig.asc", &[&alice]),
+        vec![SignatureStatus::WeakHash {
+            fingerprint: gpg_fingerprint("alice")
+        }]
+    );
+}
+
+#[test]
+fn an_expired_signature_is_expired_not_valid() {
+    // Made at 04:00 on 29 Nov 2026 with a one-hour expiry.
+    let alice = alice_public();
+    assert_eq!(
+        statuses("entity-alice-expired-sig.sig.asc", &[&alice]),
+        vec![SignatureStatus::Expired {
+            fingerprint: gpg_fingerprint("alice")
+        }]
+    );
+}
+
+#[test]
+fn inline_signed_text_comes_back_dash_unescaped() {
+    let alice = alice_public();
+    let got = verify_cleartext(&message("inline-signed-dashes.asc"), &[&alice]).unwrap();
+    assert!(
+        matches!(got.signatures[..], [SignatureStatus::Valid { .. }]),
+        "{:?}",
+        got.signatures
+    );
+    assert!(!got.text.contains("- --"), "{:?}", got.text);
+    assert!(!got.text.contains("- -----"), "{:?}", got.text);
+    assert!(got.text.contains("-----BEGIN not armor"), "{:?}", got.text);
+    assert!(got.text.contains("From the list"), "{:?}", got.text);
+}
+
+#[test]
+fn a_footer_after_the_signature_doesnt_stop_the_check() {
+    let mut body = message("inline-signed-alice.asc");
+    body.extend_from_slice(b"_______________\r\nlist@example.org\r\n");
+    let alice = alice_public();
+    let got = verify_cleartext(&body, &[&alice]).unwrap();
+    assert!(
+        matches!(got.signatures[..], [SignatureStatus::Valid { .. }]),
+        "{:?}",
+        got.signatures
+    );
+    assert!(!got.text.contains("list@example.org"));
+}
+
+#[test]
+fn gnupg_ocb_is_unsupported_not_damaged() {
+    let alice = alice_secret();
+    let err = decrypt(&message("encrypted-alice-ocb.asc"), &[&alice], &[]).unwrap_err();
+    assert_eq!(
+        err,
+        MessageError::Unsupported {
+            what: "GnuPG's OCB encryption"
+        }
+    );
+}
+
+#[test]
+fn a_verifier_key_that_doesnt_parse_is_skipped() {
+    let alice = alice_public();
+    let got = statuses("entity-alice.sig.asc", &[b"not a key", &alice]);
+    assert!(
+        matches!(got[..], [SignatureStatus::Valid { .. }]),
+        "{got:?}"
+    );
+}

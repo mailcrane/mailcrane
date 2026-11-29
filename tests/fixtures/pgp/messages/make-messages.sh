@@ -49,4 +49,31 @@ printf 'Hello, this text is signed inline.\nSecond line.\n' > inline.txt
 g --passphrase '' --local-user alice@example.org --output inline-signed-alice.asc --clearsign inline.txt
 rm inline.txt
 
+# #898 review: signatures that verify but mustn't show as Valid, and inputs that must read.
+# A SHA-1 signature (a weak hash, RFC 9580 §9.5).
+g --passphrase '' --armor --local-user alice@example.org --digest-algo SHA1 --output entity-alice-sha1.sig.asc --detach-sign entity.txt
+# A signature that has expired: made at 04:00 on 29 Nov 2026 (after alice's key) with a one-hour expiry.
+g --passphrase '' --armor --local-user alice@example.org --faked-system-time 20261129T040000 --default-sig-expire seconds=3600 --output entity-alice-expired-sig.sig.asc --detach-sign entity.txt
+# Cleartext with lines GnuPG dash-escapes.
+printf -- '-- \nFrom the list\n-----BEGIN not armor\nplain line\n' > dashes.txt
+g --passphrase '' --local-user alice@example.org --output inline-signed-dashes.asc --clearsign dashes.txt
+rm dashes.txt
+# GnuPG's OCB (packet type 20): not standard, refused as unsupported.
+g --armor --force-ocb --recipient alice@example.org --output encrypted-alice-ocb.asc --encrypt entity.txt
+# grace: a certify-only primary and a signing subkey (with its back-signature), and her signature.
+g --passphrase '' --quick-gen-key 'Grace Example <grace@example.org>' ed25519 cert never
+GRACE="$(gpg --batch --with-colons --list-keys grace@example.org | awk -F: '$1=="fpr"{print $10; exit}')"
+g --passphrase '' --quick-add-key "$GRACE" ed25519 sign never
+g --passphrase '' --armor --local-user grace@example.org --output entity-grace.sig.asc --detach-sign entity.txt
+g --armor --export grace@example.org > grace.pub.asc
+SUBGRIP="$(gpg --batch --with-colons --with-keygrip --list-keys grace@example.org | awk -F: '$1=="sub"{s=1} s&&$1=="grp"{print $10; exit}')"
+# mallory binds grace's signing subkey as authenticate-only, so with no back-signature (the attack).
+g --passphrase '' --quick-gen-key 'Mallory Example <mallory@example.org>' ed25519 cert never
+MAL="$(gpg --batch --with-colons --list-keys mallory@example.org | awk -F: '$1=="fpr"{print $10; exit}')"
+printf 'addkey\n13\n%s\ns\na\nq\n0\ny\nsave\n' "$SUBGRIP" | gpg --batch --yes --expert --pinentry-mode loopback --passphrase '' --command-fd 0 --edit-key "$MAL" >/dev/null
+g --armor --export mallory@example.org > mallory-binds-grace.pub.asc
+# grace with her signing subkey revoked.
+printf 'key 1\nrevkey\ny\n0\n\ny\nsave\n' | gpg --batch --yes --pinentry-mode loopback --passphrase '' --command-fd 0 --edit-key "$GRACE" >/dev/null
+g --armor --export grace@example.org > grace-revoked-subkey.pub.asc
+
 gpg --version | head -1 > gpg-version.txt
