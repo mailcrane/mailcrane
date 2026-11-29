@@ -187,6 +187,8 @@ $fakeSweep = Join-Path $sweepDir 'disk-sweep.ps1'
 "Write-Output ('sweep ran, MAILCRANE_HEAVY=' + `$env:MAILCRANE_HEAVY)" | Set-Content -Encoding utf8 $fakeSweep
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fakeSweep -Apply) -join "`n"
 Check ($LASTEXITCODE -eq 0 -and $out -match 'sweep ran, MAILCRANE_HEAVY=1') "under 10 GB, disk-sweep.ps1 still runs inside the mutex (exit $LASTEXITCODE): $out"
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command "Write-Output 'disk-sweep.ps1 named, built anyway'") -join "`n"
+Check ($LASTEXITCODE -eq 3 -and $out -notmatch 'built anyway') "under 10 GB, a command that only names disk-sweep.ps1 is still refused (exit $LASTEXITCODE)"
 $env:MAILCRANE_HEAVY_FREE_DISK_GB = '50'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'Write-Output ran-fine') -join "`n"
 Check ($LASTEXITCODE -eq 0 -and $out -match 'ran-fine') "with 50 GB of disk a heavy job runs (exit $LASTEXITCODE)"

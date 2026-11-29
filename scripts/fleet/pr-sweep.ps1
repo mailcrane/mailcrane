@@ -1050,8 +1050,11 @@ $diskLow = $false
 if (-not $NoDisk -and -not $env:GITHUB_ACTIONS -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table'))) {
     $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
     $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
-    $diskLow = $LASTEXITCODE -eq 1
+    $diskCode = $LASTEXITCODE
     $diskOut | ForEach-Object { Write-Output $_ }
+    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
+    if ($diskCode -eq 10) { $diskLow = $true }
+    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
 }
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }

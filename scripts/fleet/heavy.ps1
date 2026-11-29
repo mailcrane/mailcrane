@@ -300,7 +300,10 @@ $deadline = [DateTime]::UtcNow.AddSeconds($maxWait)
 # itself (disk-sweep.ps1) is never refused: it's what frees the space. MAILCRANE_HEAVY_MIN_DISK_GB changes
 # the limit; tests set MAILCRANE_HEAVY_FREE_DISK_GB to the free space to assume.
 $minDiskGB = if ($env:MAILCRANE_HEAVY_MIN_DISK_GB) { [double]$env:MAILCRANE_HEAVY_MIN_DISK_GB } else { 10 }
-$isSweep = [bool]($Command | Where-Object { $_ -match 'disk-sweep\.ps1' } | Select-Object -First 1)
+# Only a command that runs disk-sweep.ps1 itself as its -File script is exempt, not one that merely names it.
+$fileAt = -1
+for ($i = 0; $i -lt $Command.Count; $i++) { if ($Command[$i] -ieq '-File') { $fileAt = $i; break } }
+$isSweep = $fileAt -ge 0 -and $fileAt + 1 -lt $Command.Count -and $Command[$fileAt + 1] -match 'disk-sweep\.ps1$'
 if (-not $isSweep) {
     $diskGB = if ($env:MAILCRANE_HEAVY_FREE_DISK_GB) { [double]$env:MAILCRANE_HEAVY_FREE_DISK_GB } else {
         $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
