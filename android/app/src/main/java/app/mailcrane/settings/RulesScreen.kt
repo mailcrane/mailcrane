@@ -5,9 +5,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -52,6 +55,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -685,7 +689,7 @@ internal fun virtualTarget(
         }
     }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun RuleEditor(
     draft: RuleDraft,
@@ -703,7 +707,13 @@ internal fun RuleEditor(
         snackbarHost = { snackbar?.let { SnackbarHost(it) } },
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit)) },
+                title = {
+                    Text(
+                        stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit),
+                        // The screen's heading for TalkBack (M6-01, #1048).
+                        modifier = Modifier.semantics { heading() },
+                    )
+                },
                 navigationIcon = { TextButton(onClick = onCancel) { Text(stringResource(R.string.rules_cancel)) } },
                 actions = {
                     TextButton(onClick = {
@@ -744,7 +754,8 @@ internal fun RuleEditor(
                 ) { onChange(draft.copy(matchAll = false)) }
             }
             draft.conditions.forEachIndexed { i, c ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // As the Then row: Remove takes its own line rather than squeezing the field's label (#728).
+                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                     KindMenu(
                         stringResource(c.kind.label),
                         ConditionKind.entries.map { it to stringResource(it.label) },
@@ -773,7 +784,9 @@ internal fun RuleEditor(
                                     ),
                                 )
                             },
-                            modifier = Modifier.weight(1f),
+                            // A fixed intrinsic width the weight then widens: Material's 280 dp default
+                            // would make FlowRow put it on its own line at normal size (#1048 review).
+                            modifier = Modifier.weight(1f).width(96.dp),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
@@ -801,7 +814,8 @@ internal fun RuleEditor(
             }
             Text(stringResource(R.string.rules_then), style = MaterialTheme.typography.titleSmall)
             draft.actions.forEachIndexed { i, a ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // Remove takes its own line when the row is full, rather than breaking mid-word (#728).
+                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                     KindMenu(stringResource(a.kind.label), ActionKind.entries.map { it to stringResource(it.label) }) {
                         onChange(draft.copy(actions = draft.actions.replace(i, a.copy(kind = it))))
                     }
@@ -875,7 +889,8 @@ private fun Choice(
                     selected = selected,
                     onClick = onClick,
                     role = Role.RadioButton,
-                ).padding(end = 16.dp),
+                ).heightIn(min = 48.dp) // A 48 dp touch target (M6-01), found once the check ran (#1048).
+                .padding(end = 16.dp),
     ) {
         RadioButton(selected = selected, onClick = null)
         Text(label)
