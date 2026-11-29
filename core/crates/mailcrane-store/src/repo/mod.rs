@@ -11,6 +11,7 @@ mod messages;
 mod notify;
 mod outbox;
 mod pending_ops;
+mod pgp_keys;
 mod push;
 mod rules;
 mod search;
@@ -31,6 +32,7 @@ pub use pending_ops::{
     CancelReport, DroppedOp, HalfDoneMessage, HalfDoneOp, NewOp, OpId, OpKind, OpMessage,
     PendingOp, QueuedOps,
 };
+pub use pgp_keys::{PgpKeyRow, WrappedPrivate};
 pub use push::PushSubscriptionRow;
 pub use rules::{NewRule, Rule, RuleAction, RuleCondition, RuleId};
 pub use search::SearchFilter;

@@ -51,6 +51,8 @@ fn every_table_and_index_exists() -> R {
             "outbox",
             "pending_op_messages",
             "pending_ops",
+            // OpenPGP keys (#525).
+            "pgp_keys",
             "rule_actions",
             "rule_conditions",
             "rules",
@@ -72,6 +74,7 @@ fn every_table_and_index_exists() -> R {
         "idx_pending_ops_account",
         "idx_pending_op_messages_message",
         "idx_notified_at",
+        "idx_pgp_keys_account",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -103,7 +106,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 29);
+    assert_eq!(store.schema_version()?, 30);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -114,7 +117,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 29);
+    assert_eq!(store.schema_version()?, 30);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

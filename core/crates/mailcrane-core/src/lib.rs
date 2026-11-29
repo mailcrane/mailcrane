@@ -22,6 +22,7 @@ pub mod phishing;
 pub mod rules;
 pub mod sasl;
 pub mod search;
+pub mod secret_at_rest;
 pub mod secrets;
 pub mod snooze;
 pub mod sync;
