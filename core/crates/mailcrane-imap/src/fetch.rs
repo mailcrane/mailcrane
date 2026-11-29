@@ -14,8 +14,11 @@ use crate::session::{expect_ok, Session};
 /// 44 KiB, under the 64 KiB line limit. Keep it below `max_line / 11`.
 pub const SEARCH_WINDOW: u32 = 4096;
 
+/// Most keywords kept from `PERMANENTFLAGS` (#1000).
+const MAX_PERMANENT_KEYWORDS: usize = 4096;
+
 /// What `SELECT` told us about a folder (RFC 9051 §6.3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SelectInfo {
     /// Number of messages.
@@ -32,6 +35,10 @@ pub struct SelectInfo {
     /// lists `\*`, or the server sent no `PERMANENTFLAGS`, in which case all
     /// flags can be changed permanently (RFC 9051 §7.1).
     pub custom_keywords: bool,
+    /// The keywords (not `\`-flags) `PERMANENTFLAGS` lists, lowercased: the
+    /// ones stored for good even without `\*`. Any other keyword may be
+    /// kept "for the remainder of the current session only" (RFC 9051 §7.1).
+    pub permanent_keywords: Vec<String>,
 }
 
 /// The result of fetching headers for a set of UIDs.
@@ -109,16 +116,29 @@ pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError
         code_number::<u64>(untagged, "HIGHESTMODSEQ")
             .filter(|m| *m > 0 && i64::try_from(*m).is_ok())
     };
-    let custom_keywords = code_args(untagged, "PERMANENTFLAGS").is_none_or(|args| {
-        args.split_whitespace()
-            .any(|f| f.trim_matches(['(', ')']) == "\\*")
-    });
+    let permanent = code_args(untagged, "PERMANENTFLAGS");
+    let listed = || {
+        permanent
+            .iter()
+            .flat_map(|args| args.split_whitespace())
+            .map(|f| f.trim_matches(['(', ')']))
+            .filter(|f| !f.is_empty())
+    };
+    let custom_keywords = permanent.is_none() || listed().any(|f| f == "\\*");
+    // Bounded, far above real lists: a server at its keyword limit lists
+    // every keyword in use (#1000 review); the line limit caps it anyway.
+    let permanent_keywords = listed()
+        .filter(|f| !f.starts_with('\\'))
+        .take(MAX_PERMANENT_KEYWORDS)
+        .map(str::to_ascii_lowercase)
+        .collect();
     Ok(SelectInfo {
         exists,
         uidvalidity,
         uidnext,
         highestmodseq,
         custom_keywords,
+        permanent_keywords,
     })
 }
 
@@ -143,14 +163,14 @@ impl Session {
             .await?;
         expect_ok(&done)?;
         let info = select_info(&done.untagged)?;
-        self.selected = Some((raw_name.to_owned(), info));
+        self.selected = Some((raw_name.to_owned(), info.clone()));
         Ok(info)
     }
 
     /// What the `SELECT` of the folder selected now reported (with or without
     /// QRESYNC), or `None` when no folder is selected. No command is sent.
     pub fn selected_info(&self) -> Option<SelectInfo> {
-        self.selected.as_ref().map(|(_, info)| *info)
+        self.selected.as_ref().map(|(_, info)| info.clone())
     }
 
     /// Like [`Session::select`], but when `raw_name` is already the selected
@@ -161,7 +181,7 @@ impl Session {
     /// while the folder stays selected without ending the session.
     pub async fn select_reusing(&mut self, raw_name: &str) -> Result<SelectInfo, ImapError> {
         match &self.selected {
-            Some((name, info)) if name == raw_name => Ok(*info),
+            Some((name, info)) if name == raw_name => Ok(info.clone()),
             _ => self.select(raw_name).await,
         }
     }
@@ -605,6 +625,26 @@ mod tests {
         }
     }
 
+    /// #1000 review: a server at its keyword limit lists every keyword in use
+    /// and no `\*`; a colour keyword far down the list still counts as stored.
+    #[test]
+    fn a_long_permanentflags_list_is_read_whole() {
+        let raw = include_bytes!("../../../../tests/fixtures/imap/select-keyword-limit.imap");
+        let mut untagged = Vec::new();
+        let mut rest: &[u8] = raw;
+        while !rest.is_empty() {
+            let (response, used) = crate::parser::parse_response(rest).expect("parses");
+            if let crate::parser::Response::Untagged(u) = response {
+                untagged.push(u);
+            }
+            rest = &rest[used..];
+        }
+        let info = select_info(&untagged).expect("info");
+        assert!(!info.custom_keywords);
+        assert_eq!(info.permanent_keywords.len(), 100);
+        assert!(info.permanent_keywords.iter().any(|k| k == "$label2"));
+    }
+
     #[test]
     fn permanentflags_decides_custom_keywords() {
         let base = || vec![code("UIDVALIDITY", Some("7")), code("UIDNEXT", Some("9"))];
@@ -617,6 +657,14 @@ mod tests {
         assert!(with("(\\*)"));
         assert!(!with("(\\Seen \\Flagged \\Deleted)"));
         assert!(!with("()"));
+        // #1000: the keywords listed are stored for good; others aren't.
+        let listed = |flags: &str| {
+            let mut u = base();
+            u.push(code("PERMANENTFLAGS", Some(flags)));
+            select_info(&u).expect("info").permanent_keywords
+        };
+        assert_eq!(listed("(\\Seen $Label1 $junk)"), ["$label1", "$junk"]);
+        assert!(listed("(\\Seen \\Flagged \\*)").is_empty());
         // Missing: every flag can be changed permanently (RFC 9051 §7.1).
         assert!(select_info(&base()).expect("info").custom_keywords);
     }

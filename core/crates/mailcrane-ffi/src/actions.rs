@@ -87,6 +87,24 @@ impl ColourFlag {
         found.dedup();
         found.into_iter().map(ColourFlag::from).collect()
     }
+
+    /// The colour flags every message has, from `pairs`: each message's
+    /// `keywords_json` then `local_keywords_json` (#944 review). Empty for
+    /// no messages or an odd list.
+    pub(crate) fn on_every(pairs: &[String]) -> Vec<ColourFlag> {
+        if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+            return Vec::new();
+        }
+        let mut all: Option<Vec<ColourFlag>> = None;
+        for message in pairs.chunks(2) {
+            let mine = Self::union_of(message);
+            all = Some(match all {
+                None => mine,
+                Some(so_far) => so_far.into_iter().filter(|f| mine.contains(f)).collect(),
+            });
+        }
+        all.unwrap_or_default()
+    }
 }
 
 impl From<MessageAction> for Action {
@@ -551,3 +569,23 @@ impl From<events::CoreEvent> for CoreEvent {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod colour_tests {
+    use super::ColourFlag;
+
+    #[test]
+    fn on_every_is_the_colours_each_message_has_on_the_server_or_here() {
+        // #944 review: message 1 has Work on the server and Later here;
+        // message 2 has Work here only.
+        let pairs = [
+            r#"["$label2"]"#.to_owned(),
+            r#"["$label5"]"#.to_owned(),
+            "[]".to_owned(),
+            r#"["$label2"]"#.to_owned(),
+        ];
+        assert_eq!(ColourFlag::on_every(&pairs), [ColourFlag::Work]);
+        assert!(ColourFlag::on_every(&[]).is_empty());
+        assert!(ColourFlag::on_every(&pairs[..3]).is_empty(), "odd list");
+    }
+}

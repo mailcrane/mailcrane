@@ -169,6 +169,8 @@ data class ComposeUiState(
     val inReplyTo: String? = null,
     /** For a reply: the thread's Message-IDs, sent as `References`. */
     val references: List<String> = emptyList(),
+    /** The priority to send it with (#264); kept with a saved draft and through Undo send (#949). */
+    val priority: Priority = Priority.NORMAL,
     /** The reply this screen was filled for, so rotation doesn't fill it again. */
     val prefilledFor: ReplyRequest? = null,
     /** The signature put into [body], so a change of From can swap it if it wasn't edited. */
@@ -373,6 +375,7 @@ class ComposeViewModel
                     inReplyTo = draft.inReplyTo,
                     references = draft.references,
                     forwardAttachmentsOf = draft.forwardAttachmentsOf,
+                    priority = draft.priority,
                     plainTextOnly = true,
                 )
             }
@@ -415,7 +418,7 @@ class ComposeViewModel
             // Half-typed recipients are kept too.
             fun entries(f: RecipientFieldState) = f.chips.map { it.text } + listOf(f.input).filter { it.isNotBlank() }
             return ComposeDraft(
-                priority = Priority.NORMAL,
+                priority = priority,
                 accountId = account,
                 to = entries(to),
                 cc = entries(cc),
@@ -778,7 +781,7 @@ class ComposeViewModel
             _state.value = committed.copy(sending = true)
             val draft =
                 ComposeDraft(
-                    priority = Priority.NORMAL,
+                    priority = committed.priority,
                     accountId = accountId,
                     to = committed.to.chips.map { it.text },
                     cc = committed.cc.chips.map { it.text },
@@ -835,7 +838,7 @@ class ComposeViewModel
             _state.value = committed.copy(sending = true, error = null)
             val draft =
                 ComposeDraft(
-                    priority = Priority.NORMAL,
+                    priority = committed.priority,
                     accountId = accountId,
                     to = committed.to.chips.map { it.text },
                     cc = committed.cc.chips.map { it.text },

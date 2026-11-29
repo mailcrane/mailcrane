@@ -267,41 +267,19 @@ fn clean_domain(value: &str) -> Option<String> {
 
 /// The domains that passed DKIM (`dkim=pass`, from `header.d=` or the
 /// domain of `header.i=`) in one `Authentication-Results` header value
-/// (RFC 8601 §2.2). Comments are ignored. Lowercase.
+/// (RFC 8601 §2.2), lowercase, each once. Read through [`parse`], which skips
+/// comments and knows quoted strings, so text the sender controls inside the
+/// provider's header (a quoted `smtp.mailfrom` holding `; dkim=pass ...`)
+/// can't make up a result (#1032).
 pub fn dkim_pass_domains(header: &str) -> Vec<String> {
-    let text = strip_comments(header);
-    let mut parts = text.split(';');
-    // The first part is the authserv-id (and an optional version).
-    parts.next();
     let mut out = Vec::new();
-    for resinfo in parts {
-        let mut tokens = resinfo.split_whitespace();
-        let Some(method) = tokens.next() else {
-            continue;
-        };
-        let Some((name, result)) = method.split_once('=') else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case("dkim") || !result.eq_ignore_ascii_case("pass") {
+    for r in parse(header).results {
+        if r.method != "dkim" || r.result != AuthResult::Pass {
             continue;
         }
-        for token in tokens {
-            let Some((key, value)) = token.split_once('=') else {
-                continue;
-            };
-            let value = value.trim_matches('"');
-            let domain = if key.eq_ignore_ascii_case("header.d") {
-                Some(value)
-            } else if key.eq_ignore_ascii_case("header.i") {
-                value.rsplit_once('@').map(|(_, d)| d)
-            } else {
-                None
-            };
-            if let Some(d) = domain {
-                let d = d.trim_end_matches('.').to_ascii_lowercase();
-                if !d.is_empty() && !out.contains(&d) {
-                    out.push(d);
-                }
+        if let Some(d) = dkim_domain_of(&r) {
+            if !out.contains(&d) {
+                out.push(d);
             }
         }
     }

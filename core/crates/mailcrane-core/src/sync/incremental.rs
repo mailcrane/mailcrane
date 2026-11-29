@@ -560,18 +560,3 @@ pub(super) fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
-
-/// `uids` as runs of consecutive UIDs, `(low, high)`, sorted.
-pub(crate) fn uid_runs(uids: &[u32]) -> Vec<(u32, u32)> {
-    let mut sorted = uids.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for uid in sorted {
-        match runs.last_mut() {
-            Some((_, high)) if high.checked_add(1) == Some(uid) => *high = uid,
-            _ => runs.push((uid, uid)),
-        }
-    }
-    runs
-}

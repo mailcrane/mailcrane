@@ -122,6 +122,21 @@ def check_contrast(data):
                     f"{theme}: Outline/{background}={ratio:.2f}:1 "
                     f"(required 3:1 for non-text, {outline_hex} on {background_hex})"
                 )
+    # Colour flags (#262): each label's dot against the page and its containers,
+    # 3:1 for non-text (WCAG 2.2 SC 1.4.11), in both themes.
+    for theme in ("light", "dark"):
+        labels = data[theme]["labels"]
+        if len(labels) != 5:
+            failures.append(f"{theme}: labels must list 5 colours, found {len(labels)}")
+        for index, label_hex in enumerate(labels):
+            for background in NON_TEXT_BACKGROUNDS:
+                background_hex = mapped[theme][background]
+                ratio = contrast_ratio(label_hex, background_hex)
+                if ratio < 3.0:
+                    failures.append(
+                        f"{theme}: label {index + 1}/{background}={ratio:.2f}:1 "
+                        f"(required 3:1 for non-text, {label_hex} on {background_hex})"
+                    )
     return failures
 
 
@@ -136,7 +151,11 @@ def kotlin_hex(value):
     return "0xFF" + rgb
 
 
-def android_source(mapped):
+def label_list(labels):
+    return ", ".join(f"Color({kotlin_hex(value)})" for value in labels)
+
+
+def android_source(mapped, data):
     light = mapped["light"]
     dark = mapped["dark"]
     lines = [
@@ -151,16 +170,20 @@ def android_source(mapped):
     lines.extend([
         "data class MailcraneExtendedColors(",
         "    val success: Color,",
+        "    /** Colour flags' dots (#262), in ColourFlag order: Important, Work, Personal, To do, Later. */",
+        "    val labels: List<Color>,",
         ")",
         "",
         "val MailcraneLightExtendedColors =",
         "    MailcraneExtendedColors(",
         f"        success = Color({kotlin_hex(light['Success'])}),",
+        f"        labels = listOf({label_list(data['light']['labels'])}),",
         "    )",
         "",
         "val MailcraneDarkExtendedColors =",
         "    MailcraneExtendedColors(",
         f"        success = Color({kotlin_hex(dark['Success'])}),",
+        f"        labels = listOf({label_list(data['dark']['labels'])}),",
         "    )",
         "",
     ])
@@ -196,7 +219,7 @@ def android_source(mapped):
 
 def expected_outputs(data):
     mapped = mapped_colours(data)
-    return {ANDROID_PATH: android_source(mapped)}
+    return {ANDROID_PATH: android_source(mapped, data)}
 
 
 def write_outputs(outputs):

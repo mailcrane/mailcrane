@@ -74,6 +74,7 @@ import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.EmptyFolderState
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
@@ -253,6 +254,32 @@ fun MessageListScreen(
             onDismiss = viewModel::cancelDeleteForGood,
         )
     }
+    // Colour flags for the selection (#262): a pick sets or clears it on every selected row, with Undo.
+    var colouring by rememberSaveable { mutableStateOf(false) }
+    // Selecting ended some other way (a reload, another action): the sheet doesn't come back by itself.
+    LaunchedEffect(state.selecting) { if (!state.selecting) colouring = false }
+    val colourNotice by viewModel.colourNotice.collectAsStateWithLifecycle()
+    val keptHere = stringResource(R.string.colour_flags_local_only)
+    LaunchedEffect(colourNotice) {
+        if (colourNotice) {
+            val accounts = viewModel.colourNoticeAccounts()
+            if (accounts.isNotEmpty()) {
+                // Marked as it appears (#944 review): leaving while it shows doesn't bring it back.
+                viewModel.colourNoticeShown(accounts)
+                snackbar.showSnackbar(keptHere)
+            }
+        }
+    }
+    if (colouring && state.selecting) {
+        ColourFlagSheet(
+            on = state.selectedColourFlags,
+            onToggle = { flag, on ->
+                colouring = false
+                viewModel.colourFlagSelection(flag, on)
+            },
+            onDismiss = { colouring = false },
+        )
+    }
     val selection =
         SelectionHandlers(
             onToggleMessage = viewModel::toggleMessage,
@@ -260,6 +287,7 @@ fun MessageListScreen(
             onClear = viewModel::clearSelection,
             onAction = viewModel::bulk,
             onMove = { viewModel.startMove(folders) },
+            onColourFlags = { colouring = true },
             onDragStart = viewModel::startDragSelect,
             onDragTo = viewModel::dragSelectTo,
             onDragEnd = viewModel::endDragSelect,

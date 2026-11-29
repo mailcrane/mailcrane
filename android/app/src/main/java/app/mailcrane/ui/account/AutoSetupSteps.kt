@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -96,6 +97,9 @@ internal fun EmailStepContent(
     }
 }
 
+/** Refusals the confirm step answers by asking for the password again (#998). */
+private val PASSWORD_REFUSALS = setOf(SetupFailure.AUTH_FAILED, SetupFailure.APP_PASSWORD_REQUIRED)
+
 /** Step two: what was found, for the user to confirm before logging in. */
 @Composable
 internal fun ConfirmStepContent(
@@ -137,6 +141,9 @@ internal fun ConfirmStepContent(
         // admins turn app passwords off; an app password stays one tap away. Builds without Google sign-in
         // (debug, #405) keep the password path.
         var appPassword by rememberSaveable(found) { mutableStateOf(false) }
+        // Once the password is asked for here, the field stays while the user types (#998): typing fills the
+        // password and clears its error, which must not take the field away.
+        var passwordAsked by rememberSaveable(found) { mutableStateOf(false) }
         if (found?.handledByGoogle == true && state.googleSignIn && !appPassword) {
             Text(
                 text = stringResource(R.string.setup_google_workspace_note),
@@ -149,7 +156,11 @@ internal fun ConfirmStepContent(
                 onClick = actions.onSignInWithGoogle,
             )
             TextButton(
-                onClick = { appPassword = true },
+                // An app password replaces whatever was typed on step one (#1007 self-review).
+                onClick = {
+                    appPassword = true
+                    passwordAsked = true
+                },
                 enabled = !state.checking,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(stringResource(R.string.setup_use_app_password)) }
@@ -162,7 +173,15 @@ internal fun ConfirmStepContent(
             ) { Text(stringResource(R.string.setup_auto_edit)) }
         } else {
             // Continue didn't ask for a password where Google sign-in exists (#939 review): ask for it here.
-            if (state.googleSignIn && (state.password.isEmpty() || state.fieldErrors[Field.PASSWORD] != null)) {
+            // Also, in every build, when the server refused the one given or wants an app password (#998).
+            val refused = state.error?.failure in PASSWORD_REFUSALS
+            val askPassword =
+                passwordAsked ||
+                    refused ||
+                    (state.googleSignIn && (state.password.isEmpty() || state.fieldErrors[Field.PASSWORD] != null))
+            if (askPassword) {
+                // Set as this composition applies, before the field can take a keystroke (#1007 self-review).
+                SideEffect { passwordAsked = true }
                 PasswordField(state, actions, enabled = !state.checking)
             }
             ProgressButton(

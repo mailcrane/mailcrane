@@ -435,6 +435,27 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aDraftsPriorityIsKeptWhenItIsEditedAndSaved() {
+        // #949: a High draft (from the server, or back from Undo send) stays High through the compose screen.
+        val core = FakeCore()
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Urgent",
+                "Body",
+                priority = Priority.HIGH,
+            )
+        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        assertEquals(Priority.HIGH, vm.state.value.priority)
+        vm.onBodyChange("Body, and more")
+        vm.requestClose()
+        assertEquals(Priority.HIGH, core.drafts.getValue(50).priority)
+    }
+
+    @Test
     fun discardAsksAndDeletesTheSavedDraft() {
         val core = FakeCore()
         val vm = started(core)
