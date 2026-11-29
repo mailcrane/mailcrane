@@ -101,6 +101,7 @@ import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
+import app.mailcrane.ui.messagelist.DeleteForGoodDialog
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
@@ -135,6 +136,18 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // A Delete that would be for good, waiting for the user's yes (#1068).
+    var confirmForGood by rememberSaveable { mutableStateOf(false) }
+    if (confirmForGood) {
+        DeleteForGoodDialog(
+            count = 1,
+            onConfirm = {
+                confirmForGood = false
+                viewModel.deleteForGood()
+            },
+            onDismiss = { confirmForGood = false },
+        )
+    }
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
@@ -158,6 +171,7 @@ fun MessageScreen(
             when (effect) {
                 MessageEffect.Close -> back()
                 MessageEffect.Left -> left()
+                MessageEffect.ConfirmDeleteForGood -> confirmForGood = true
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(

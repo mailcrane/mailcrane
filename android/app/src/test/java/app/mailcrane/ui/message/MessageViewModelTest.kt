@@ -750,15 +750,24 @@ class MessageViewModelTest {
         }
 
     @Test
-    fun deleteFromTrashIsForGoodWithNoUndo() =
+    fun deleteFromTrashAsksFirstAndCancelKeepsTheMessage() =
         runTest {
+            // #1068: a Delete that would be for good asks first, as the list does; nothing is deleted until the
+            // user confirms, and there is no Undo for it.
             val core = FakeMessageCore().apply { inTrash = true }
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, handOff = handOff)
             vm.delete(ACCOUNT)
+            assertEquals(MessageEffect.ConfirmDeleteForGood, vm.effects.first())
+            assertTrue("nothing deleted yet", core.actions.isEmpty() && core.swiped.isEmpty())
+            // Cancel: the dialog just closes; the message stays, and Delete can be asked again.
+            assertTrue(vm.state.value is MessageState.Ready)
+            vm.delete(ACCOUNT)
+            assertEquals(MessageEffect.ConfirmDeleteForGood, vm.effects.first())
+            // Confirmed: deleted for good through the plain path, with no offer.
+            vm.deleteForGood()
             assertEquals(MessageEffect.Left, vm.effects.first())
             assertEquals(listOf(MessageAction.Delete), core.actions)
-            assertTrue(core.swiped.isEmpty())
             assertNull(handOff.pending.value)
         }
 

@@ -61,6 +61,12 @@ sealed interface MessageEffect {
     data object Close : MessageEffect
 
     /**
+     * A Delete would delete the message for good (it is in Trash already, or the account has none): ask first,
+     * as the list does, and [MessageViewModel.deleteForGood] only once confirmed (#1068).
+     */
+    data object ConfirmDeleteForGood : MessageEffect
+
+    /**
      * The message was archived, deleted or moved out of the folder. The screen shows what "After deleting
      * or moving" says (M4-15): the next or previous message, or the list.
      */
@@ -374,6 +380,9 @@ class MessageViewModel
          */
         fun delete(accountId: Long) = actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
 
+        /** Deletes the message for good, once the user confirmed it (#1068); then [MessageEffect.Left]. */
+        fun deleteForGood() = act(MessageAction.Delete, close = MessageEffect.Left)
+
         /**
          * [action] through the core's held path (as a swipe, #640), then its Undo handed to the list and
          * [MessageEffect.Left] (#1008). The offer's time starts before the call, where the core's hold starts, and
@@ -398,13 +407,15 @@ class MessageViewModel
                         action == MessageAction.Delete && core.countDeletedForGood(oneMessage(id, folder)) > 0
                     val offeredAt = clock.now()
                     if (forGood) {
-                        core.applyAction(id, action)
-                    } else {
-                        core.swipeAction(id, action, undoable = true)
-                        val offer = UndoOffer(id, swipe, offeredAt)
-                        val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
-                        if (left > 0) handOff.handToList(offer, accountId)
+                        // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms.
+                        leaving = false
+                        _effects.send(MessageEffect.ConfirmDeleteForGood)
+                        return@launch
                     }
+                    core.swipeAction(id, action, undoable = true)
+                    val offer = UndoOffer(id, swipe, offeredAt)
+                    val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
+                    if (left > 0) handOff.handToList(offer, accountId)
                     _effects.send(MessageEffect.Left)
                 } catch (e: ActionFailure) {
                     leaving = false
