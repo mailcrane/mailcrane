@@ -436,3 +436,18 @@ mod bulk {
         assert_eq!(store.count_pending_ops(c_account).expect("count"), 0);
     }
 }
+
+#[test]
+fn a_conversations_colour_flags_are_the_union_of_its_messages() {
+    // #262: each label once, in Thunderbird's order, from bounded parsing.
+    let keywords = [
+        r#"["$label4","$Junk"]"#.to_string(),
+        r#"["$LABEL1","$label4"]"#.to_string(),
+        "not json".to_string(),
+    ];
+    assert_eq!(
+        ColourFlag::union_of(&keywords),
+        [ColourFlag::Important, ColourFlag::ToDo]
+    );
+    assert_eq!(ColourFlag::union_of(&[]), []);
+}

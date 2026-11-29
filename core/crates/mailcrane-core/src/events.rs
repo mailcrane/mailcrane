@@ -69,6 +69,8 @@ pub enum ActionKind {
     Move,
     /// Delete for good.
     Delete,
+    /// Set or clear a colour flag (#262).
+    ColourFlag,
 }
 
 /// Something changed.

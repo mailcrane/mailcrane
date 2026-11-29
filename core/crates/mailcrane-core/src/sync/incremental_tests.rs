@@ -1218,3 +1218,35 @@ fn owed_uids_are_fetched_in_runs_of_consecutive_uids() {
     );
     assert!(super::uid_runs(&[]).is_empty());
 }
+
+/// #262: a colour flag set or cleared in another client (Thunderbird) shows
+/// after one sync, with every strategy.
+#[tokio::test]
+async fn a_colour_flag_changed_elsewhere_shows_after_one_sync() {
+    use crate::flags::{colour_flags, ColourLabel};
+    for (quirk, strategy) in STRATEGIES {
+        let imap = fake(3, quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let labels = |store: &Store| {
+            let id = message_id(store, folder, 2);
+            colour_flags(
+                &store
+                    .get_message_header(id)
+                    .expect("read")
+                    .expect("exists")
+                    .details
+                    .keywords_json,
+            )
+        };
+        mailbox.add_flag(INBOX, 2, "$label4").await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(labels(&store), [ColourLabel::ToDo], "{strategy:?}: added");
+        mailbox.remove_flag(INBOX, 2, "$label4").await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(labels(&store), [], "{strategy:?}: removed");
+    }
+}

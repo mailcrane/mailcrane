@@ -50,6 +50,9 @@ pub struct MessageSummary {
     /// folders, so its actions need to know each message's (#571).
     #[uniffi(default = 0)]
     pub folder_id: i64,
+    /// Its colour flags (#262), in Thunderbird's order.
+    #[uniffi(default = [])]
+    pub colour_flags: Vec<crate::actions::ColourFlag>,
 }
 
 /// Colours for account markers.
@@ -119,6 +122,9 @@ impl From<MessageHeader> for MessageSummary {
             account_id: 0,
             account_color: 0,
             folder_id: d.folder_id.0,
+            colour_flags: crate::actions::ColourFlag::union_of(std::slice::from_ref(
+                &d.keywords_json,
+            )),
         }
     }
 }

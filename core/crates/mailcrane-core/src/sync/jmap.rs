@@ -311,6 +311,15 @@ impl<'a> JmapSyncer<'a> {
                     keyword: "$flagged".into(),
                     on: true,
                 }),
+                // `keywords/$labelN`: true or null (#262; RFC 8621 §4.1.1).
+                OpKind::AddKeyword(label) => Some(EmailAction::Keyword {
+                    keyword: label.keyword().into(),
+                    on: true,
+                }),
+                OpKind::RemoveKeyword(label) => Some(EmailAction::Keyword {
+                    keyword: label.keyword().into(),
+                    on: false,
+                }),
                 OpKind::Unflag => Some(EmailAction::Keyword {
                     keyword: "$flagged".into(),
                     on: false,
