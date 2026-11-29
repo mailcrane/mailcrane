@@ -308,6 +308,59 @@ try {
     Remove-Item -Force -LiteralPath $fixtureFile -ErrorAction SilentlyContinue
 }
 
+# #951 (rule 120): ready to queue but outside the merge queue for over 10 minutes is UNQUEUED.
+function Ready-Pr([int] $N, [string] $ClearedAt, [string] $GreenAt, [string[]] $Files = @('core/src/lib.rs'), [string] $QaAt = '', [bool] $Queued = $false, [string[]] $Labels = @('fleet')) {
+    $p = New-Pr $N -Files $Files -Labels $Labels -Cleared $true -ClearedAt $ClearedAt -Checks @(
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2'; completedAt = $GreenAt })
+    if ($QaAt) { $p.qaPassedAt = $QaAt }
+    if ($Queued) { $p.mergeQueueEntry = @{ state = 'QUEUED' } }
+    $p
+}
+$unqData = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
+                    (Ready-Pr 970 '2026-11-29T12:10:00Z' '2026-11-29T12:12:00Z'),                       # ready 18 min: UNQUEUED
+                    (Ready-Pr 971 '2026-11-29T12:25:00Z' '2026-11-29T12:20:00Z'),                       # ready 5 min: not yet
+                    (Ready-Pr 972 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' -Queued $true),         # in the queue: fine
+                    (Ready-Pr 973 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' -Labels @('fleet', 'wip')), # held: not ready
+                    (Ready-Pr 974 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' @('android/a.kt') '2026-11-29T12:24:00Z')  # QA passed 6 min ago
+                ) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$clearOf = { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } }
+$qaTimeOf = { param($pr) if ($pr.qaPassedAt) { [datetime]$pr.qaPassedAt } else { [bool]$pr.qaPassedAtHead } }
+$unqRows = Get-SweepRows $unqData $stallNow $clearOf $qaTimeOf
+function UnqRow([int] $N) { $unqRows | Where-Object { $_.PR -eq $N } }
+Check ((UnqRow 970).Flags -match 'UNQUEUED \(18 min\)') "ready 18 min outside the queue is UNQUEUED (got '$((UnqRow 970).Flags)')"
+Check ((UnqRow 971).Flags -notmatch 'UNQUEUED') 'ready 5 min is not yet'
+Check ((UnqRow 972).Flags -notmatch 'UNQUEUED') 'a queued PR is not UNQUEUED'
+Check ((UnqRow 973).Flags -notmatch 'UNQUEUED') 'a wip PR is not UNQUEUED'
+Check ((UnqRow 974).Flags -notmatch 'UNQUEUED' -and (UnqRow 974).Waiting -eq 'lead') "an android PR counts from QA's pass, not its clearance (got '$((UnqRow 974).Flags)')"
+
+# #951: seat-memory's state file from git's common directory (that path once lost its backslash).
+Check ((Get-SeatStateFile 'C:/Users/x/mailcrane/.git') -eq 'C:\Users\x\mailcrane\.worktrees\seat-memory.json') "the state file sits in the main checkout's .worktrees (got '$(Get-SeatStateFile 'C:/Users/x/mailcrane/.git')')"
+Check ((Get-SeatStateFile '') -eq '') 'no repository, no state file'
+
+# #951 (rule 119): SEATS OFFLINE names an expected seat with no running process, with when it was last seen.
+$offDir = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-offline-$PID"
+New-Item -ItemType Directory -Force $offDir | Out-Null
+$offFixture = Join-Path $offDir 'fixture.json'
+@{ data = @{ repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+        organization = @{ projectV2 = @{ items = @{ nodes = @() } } } } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $offFixture -Encoding utf8
+$offState = Join-Path $offDir 'state.json'
+'{"spec":{"mb":300,"time":"2026-11-29T11:20:00Z"}}' | Set-Content -LiteralPath $offState -Encoding utf8
+function Proc([int] $Id, [string] $Seat) { @{ ProcessId = $Id; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude -n mailbot.$Seat"; WorkingSetSize = 300MB } }
+$noSpecProcs = Join-Path $offDir 'nospec.json'
+@((Proc 1 'dev1'), (Proc 2 'docs')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $noSpecProcs -Encoding utf8
+$allProcs = Join-Path $offDir 'all.json'
+@((Proc 1 'dev1'), (Proc 2 'docs'), (Proc 3 'spec')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $allProcs -Encoding utf8
+try {
+    $off = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec') -join "`n"
+    Check ($off -match 'SEATS OFFLINE \(no running process; rule 119\): spec \(last seen 11:20 UTC 2026-11-29\)' -and $off -match '1 seat\(s\) offline') "with spec's process absent, SEATS OFFLINE names it:`n$off"
+    $on = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $allProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec') -join "`n"
+    Check ($on -notmatch 'SEATS OFFLINE' -and $on -match '0 seat\(s\) offline') "with every seat present there's no row:`n$on"
+    $offJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -Out json) -join "`n" | ConvertFrom-Json
+    Check ((@($offJson.seatsOffline) | ForEach-Object { $_.Seat }) -join ',' -eq 'spec') '-Out json carries seatsOffline'
+} finally {
+    Remove-Item -Recurse -Force -LiteralPath $offDir -ErrorAction SilentlyContinue
+}
+
 # #852: a missing fleet account still exits 2, with its message, in JSON format too.
 $noUserDir2 = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-nouser2-$PID"
 New-Item -ItemType Directory -Force $noUserDir2 | Out-Null
