@@ -1,0 +1,82 @@
+# The qa-gate commit status on a pull request's head (#823): pending while the
+# PR has needs-qa and QA hasn't passed that exact commit (mailbot-qa/passed,
+# set by the fleet's account, #762), success otherwise. It builds nothing.
+#
+# It was a job in ci.yml, which made CI run on every label change: each such
+# run cancelled the one before, and a cancelled run left a failed ci-ok on the
+# head (#822, #825). CI now runs only on code events, and this small workflow
+# answers label changes. It's for people and pr-sweep: merge.ps1 and
+# auto-queue check QA's pass on the head themselves.
+#
+# Triggers: label changes (QA's qa-pass.ps1 adds a label, which raises one),
+# and CI finishing on a PR, which covers the needs-qa label CI's labeller adds
+# with the workflow token (that raises no event of its own).
+#
+# It checks out main and runs only main's scripts/pr_checks.py; the PR is read
+# through the API as data and nothing from it runs, so pull_request_target and
+# workflow_run are safe here. The token can only write commit statuses.
+name: QA gate
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] main's scripts only; nothing from the PR is checked out or run
+    types: [opened, reopened, labeled, unlabeled]
+  workflow_run: # zizmor: ignore[dangerous-triggers] main's scripts only; the PR is read through the API as data
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: qa-gate-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  qa-gate:
+    if: >-
+      github.repository == 'mailcrane/mailcrane' &&
+      (github.event_name == 'pull_request_target' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Set qa-gate on the head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FLEET: ${{ vars.FLEET_ACCOUNT }}
+          PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -eu
+          [ -n "$PR" ] || { echo "no pull request for this run"; exit 0; }
+          # The PR's head now, not the event's: a later push moves it.
+          pr="$(gh api "repos/$REPO/pulls/$PR")"
+          if [ "$(printf '%s' "$pr" | jq -r .state)" != open ]; then echo "#$PR isn't open"; exit 0; fi
+          head="$(printf '%s' "$pr" | jq -r .head.sha)"
+          labels="$(printf '%s' "$pr" | jq -c '[.labels[].name]')"
+          echo "#$PR head $head labels: $labels"
+          # QA's pass on this exact head, set by the fleet's account. Without
+          # FLEET_ACCOUNT nothing counts (#762 review).
+          if [ -z "$FLEET" ]; then
+            echo "::warning::FLEET_ACCOUNT isn't set, so no QA status counts as a pass."
+          fi
+          gh api "repos/$REPO/commits/$head/statuses?per_page=100" > "$RUNNER_TEMP/statuses.json"
+          passed="$(python3 scripts/pr_checks.py qa-passed "$RUNNER_TEMP/statuses.json" "$FLEET")"
+          echo "QA passed this head: $passed"
+          if python3 scripts/pr_checks.py qa-gate "$labels" "$passed"; then
+            state=success
+            description="QA passed this commit, or it doesn't need QA"
+          else
+            state=pending
+            description="Waiting for QA on this commit (qa-pass.ps1 records it)"
+          fi
+          gh api -X POST "repos/$REPO/statuses/$head" -f state="$state" -f context=qa-gate \
+            -f description="$description" >/dev/null
+          echo "qa-gate: $state"
