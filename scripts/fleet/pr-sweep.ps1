@@ -49,6 +49,15 @@ table (default): the tables above, for people. json: one JSON object on stdout a
 `generatedAt`, `repo`, `prs` (the PR rows), `issues`, `decisions`, `seats` and `boardGaps`, for the
 website's /admin board (#689), so its stage and flag rules are this script's and nowhere else.
 
+.PARAMETER Report
+Print the hourly report's data block for #561 instead of the tables (#974), ready to paste: the window
+since the last report (the newest comment on #561 by the fleet's account that starts with
+`**mailbot.lead: report`, or the last hour), the PRs merged in it, Actions runs and their failures and
+cancels, open PRs by stage with their owner, #917's alpha checklist tally, the oldest review and QA waits,
+and seats offline. The headline, decisions and problems are left for the lead. Read-only; exit 0
+whenever GitHub could be read. With -Json, the fixture's `report` object holds `comments`, `merged`,
+`runs` and `checklist`.
+
 .PARAMETER ExpectedSeats
 The seats that should be running (#951, rule 119): any without a running process (seat-memory.ps1's
 `-n mailbot.<seat>` match) is printed in SEATS OFFLINE, with when seat-memory last saw it. Not -Seats:
@@ -74,6 +83,7 @@ param(
     [string] $Json,
     [datetime] $Now = [datetime]::UtcNow,
     [ValidateSet('table', 'json')] [string] $Out = 'table',
+    [switch] $Report,
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoBus,
@@ -420,7 +430,7 @@ function Get-SeatSignals($Data, $PrRows, [datetime] $At, [string] $Fleet = '') {
         }
         if ("$($r.Waiting)" -like 'owner*' -and $r.Waiting -ne 'owner (wip)') { & $add $seat "#$($r.PR) waits on it ($($r.Waiting))" }
     }
-    return @{ Busy = $busy; LastPush = $lastPush; Unattributed = $unattributed }
+    return @{ Busy = $busy; LastPush = $lastPush; Unattributed = $unattributed; PrSeat = $prSeat }
 }
 
 # seat-memory.ps1's state file, from git's common directory (forward slashes, as git prints it): the main
@@ -604,6 +614,135 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
     return , $rows
 }
 
+# The hourly report's data block (#974). The lead missed two hourly reports during incidents (12:00 and
+# 13:00 on 29 Nov): gathering the data took about 10 minutes, so this prints it and the lead adds the
+# judgment. The parts below are pure, for the tests; the live reads are in the main section.
+$ReportPrefix = '**mailbot.lead: report'
+
+# The window's start: the newest report comment on #561 by the fleet's account (rule 96: who wrote it,
+# not what it says, decides), before $At; otherwise an hour before $At.
+function Get-ReportSince($Comments, [string] $Fleet, [datetime] $At) {
+    $times = @($Comments | Where-Object {
+            "$($_.user.login)" -and "$($_.user.login)" -eq $Fleet -and "$($_.body)".StartsWith($ReportPrefix)
+        } | ForEach-Object { ([datetime]$_.created_at).ToUniversalTime() } | Where-Object { $_ -lt $At } | Sort-Object)
+    if ($times.Count -gt 0) { return $times[-1] }
+    return $At.AddHours(-1)
+}
+
+# #917's checkboxes: fleet items start with an issue number, the maintainer's with bold text.
+function Get-ChecklistTally([string] $Body) {
+    $t = [ordered]@{ FleetDone = 0; FleetAll = 0; MaintainerDone = 0; MaintainerAll = 0 }
+    foreach ($line in ("$Body" -split "`r?`n")) {
+        if ($line -notmatch '^\s*[-*]\s+\[([ xX])\]\s+(.*)$') { continue }
+        $done = $Matches[1] -ne ' '
+        $text = $Matches[2]
+        if ($text -match '^#\d') { $t.FleetAll++; if ($done) { $t.FleetDone++ } }
+        elseif ($text -match '^\*\*') { $t.MaintainerAll++; if ($done) { $t.MaintainerDone++ } }
+    }
+    return $t
+}
+
+# Text from GitHub put into a Markdown table cell: no pipe or line break breaks the table, and no
+# @mention notifies anyone when the lead pastes it.
+function ConvertTo-ReportCell([string] $Text) {
+    return ("$Text" -replace '[\r\n]+', ' ' -replace '\|', '\|' -replace '@', "@$([char]0x200B)").Trim()
+}
+
+# A timestamp from GitHub, in UTC, or $null when it's missing or not a time (that entry is skipped).
+function ConvertTo-ReportUtc($Value) {
+    if (-not $Value) { return $null }
+    try { return ([datetime]$Value).ToUniversalTime() } catch { return $null }
+}
+
+# A JSON list from gh as separate items: Windows PowerShell's ConvertFrom-Json passes a whole array down
+# the pipeline as one object, so filters would see one item with array-valued fields.
+function ConvertFrom-JsonList($Raw) {
+    if (-not $Raw) { return , @() }
+    return , @(($Raw | ConvertFrom-Json) | ForEach-Object { $_ })
+}
+
+function Format-ReportTime([datetime] $T) {
+    return $T.ToUniversalTime().ToString('d MMM HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+# The data block, as lines. $Merged: number, title, mergedAt. $Runs: workflowName, status, conclusion,
+# createdAt. $Rows: Get-SweepRows' rows. $PrSeat: PR number to seat. $Offline: SEATS OFFLINE's rows.
+function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $Tally, $Rows, [hashtable] $PrSeat, $Offline) {
+    $since = $Since.ToUniversalTime()
+    $at = $At.ToUniversalTime()
+    $out = [System.Collections.Generic.List[string]]::new()
+    $out.Add("$ReportPrefix, $(Format-ReportTime $at) UTC (hourly)**")
+    $out.Add('')
+    $out.Add("Data from ``pr-sweep.ps1 -Report``, $(Format-ReportTime $since)-$($at.ToString('HH:mm')) UTC (since the last report). The lead adds the headline and the judgment lines.")
+    $out.Add('')
+    $out.Add('### Headline')
+    $out.Add('- _(the lead)_')
+    $out.Add("- Alpha checklist (#917): fleet items **$($Tally.FleetDone) of $($Tally.FleetAll) done**; maintainer items $($Tally.MaintainerDone) of $($Tally.MaintainerAll).")
+    $out.Add('')
+
+    $inWindow = { param($v) $t = ConvertTo-ReportUtc $v; $null -ne $t -and $t -ge $since -and $t -le $at }
+    $merged = @($Merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-ReportUtc $_.mergedAt })
+    $out.Add("### Merged since $($since.ToString('HH:mm')) ($($merged.Count))")
+    if ($merged.Count -eq 0) { $out.Add('None.') } else {
+        $out.Add('| PR | Title |')
+        $out.Add('|---|---|')
+        foreach ($m in $merged) { $out.Add("| #$($m.number) | $(ConvertTo-ReportCell $m.title) |") }
+    }
+    $out.Add('')
+
+    $runs = @($Runs | Where-Object { $_ -and (& $inWindow $_.createdAt) })
+    $going = @($runs | Where-Object { "$($_.status)" -ne 'completed' })
+    $done = @($runs | Where-Object { "$($_.status)" -eq 'completed' })
+    $failed = @($done | Where-Object { "$($_.conclusion)" -in 'failure', 'timed_out', 'startup_failure' })
+    $cancelled = @($done | Where-Object { "$($_.conclusion)" -eq 'cancelled' })
+    $ok = @($done | Where-Object { "$($_.conclusion)" -eq 'success' })
+    $out.Add('### CI in the window')
+    $out.Add("- $($runs.Count) Actions runs: $($ok.Count) succeeded, $($failed.Count) failed, $($cancelled.Count) cancelled, $($going.Count) still going; the rest skipped or neutral.")
+    $bad = @(@($failed) + @($cancelled) | Group-Object { "$($_.workflowName)" } | Sort-Object Count -Descending)
+    if ($bad.Count -gt 0) {
+        $parts = foreach ($g in $bad) {
+            $f = @($g.Group | Where-Object { "$($_.conclusion)" -ne 'cancelled' }).Count
+            $c = $g.Count - $f
+            "$(ConvertTo-ReportCell $g.Name) ($f failed, $c cancelled)"
+        }
+        $out.Add("- Failed or cancelled, by workflow: $($parts -join '; ').")
+    }
+    $out.Add('')
+
+    $open = @($Rows | Sort-Object { [int]$_.PR })
+    $out.Add("### In flight ($($open.Count) open)")
+    if ($open.Count -eq 0) { $out.Add('None.') } else {
+        $out.Add('| PR | Stage | Waiting on | Owner |')
+        $out.Add('|---|---|---|---|')
+        foreach ($p in $open) {
+            $stage = @()
+            if ($p.Draft) { $stage += 'draft' }
+            $stage += "CI $($p.CI)"
+            if ($p.Notes) { $stage += $p.Notes }
+            if ($p.Flags) { $stage += $p.Flags }
+            $owner = if ($PrSeat -and $PrSeat.ContainsKey([int]$p.PR)) { $PrSeat[[int]$p.PR] } else { '?' }
+            $out.Add("| #$($p.PR) $(ConvertTo-ReportCell $p.Title) | $(ConvertTo-ReportCell ($stage -join ', ')) | $($p.Waiting) | $owner |")
+        }
+    }
+    $out.Add('')
+
+    $out.Add('### Waits')
+    foreach ($who in 'review', 'QA') {
+        $w = @($open | Where-Object { $_.Waiting -eq $who } | Sort-Object { [int]$_.Idle } -Descending)
+        $line = if ($w.Count -eq 0) { 'none' } else { "$($w.Count); oldest #$($w[0].PR), $($w[0].Idle) min since its last activity" }
+        $out.Add("- Waiting on ${who}: $line.")
+    }
+    $off = @($Offline | Where-Object { $_ })
+    $out.Add("- Seats offline: $(if ($off.Count -eq 0) { 'none' } else { @($off | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; ' }).")
+    $out.Add('')
+    $out.Add('### Decisions / new rules')
+    $out.Add('- _(the lead)_')
+    $out.Add('')
+    $out.Add('### Problems & fixes')
+    $out.Add('- _(the lead)_')
+    return , $out.ToArray()
+}
+
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -690,6 +829,32 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
                 [pscustomobject]@{ Seat = $m; LastSeen = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory' } }
             }
         } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile)
+}
+
+if ($Report) {
+    $at = $Now.ToUniversalTime()
+    if ($Json) {
+        $rep = $data.report
+        $since = Get-ReportSince @($rep.comments) $fleetLogin $at
+        $merged = @($rep.merged); $runs = @($rep.runs); $checklist = "$($rep.checklist)"
+    } else {
+        # Reports from the last day are enough to find the newest; one page, no paging.
+        $recent = Invoke-Gh @('api', "repos/$Repo/issues/561/comments?per_page=100&since=$($at.AddDays(-1).ToString('yyyy-MM-ddTHH:mm:ssZ'))")
+        $since = Get-ReportSince (ConvertFrom-JsonList $recent) $fleetLogin $at
+        $sinceIso = $since.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $mergedRaw = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "merged:>=$sinceIso", '--limit', '200', '--json', 'number,title,mergedAt')
+        $merged = ConvertFrom-JsonList $mergedRaw
+        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--created', ">=$sinceIso", '--limit', '1000', '--json', 'workflowName,status,conclusion,createdAt')
+        $runs = ConvertFrom-JsonList $runsRaw
+        $issueRaw = Invoke-Gh @('api', "repos/$Repo/issues/917")
+        $checklist = if ($issueRaw) { "$(($issueRaw | ConvertFrom-Json).body)" } else { '' }
+        if (-not $recent -or $null -eq $mergedRaw -or $null -eq $runsRaw -or -not $issueRaw) {
+            Write-Output "pr-sweep: can't read part of the report's data from GitHub; check the block before posting it."
+        }
+    }
+    $prSeat = if ($signals.PrSeat) { $signals.PrSeat } else { @{} }
+    Format-SweepReport $since $at $merged $runs (Get-ChecklistTally $checklist) $rows $prSeat $offline | Write-Output
+    exit 0
 }
 
 if ($Out -eq 'json') {
