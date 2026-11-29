@@ -287,22 +287,32 @@ $both = Get-MigrationClashes (Migration-Data @(
         (Mig-Pr 950 @(@{ path = "${mig}0033_priority.sql"; changeType = 'ADDED' }, @{ path = 'core/src/lib.rs'; changeType = 'MODIFIED' })),
         (Mig-Pr 978 @(@{ path = "${mig}0033_trusted_senders.sql"; changeType = 'ADDED' }))))
 Check ($both.Count -eq 1 -and $both[0].Number -eq '0033' -and $both[0].PRs -eq '#950, #978') "two PRs adding 0033 are one clash naming both (got $(@($both | ForEach-Object { "$($_.Number) $($_.PRs)" }) -join '; '))"
-Check ($both[0].Detail -match '#950 keeps 0033, #978 takes 0034, merged in that order') "the clash gives the order (got '$($both[0].Detail)')"
+Check ($both[0].Detail -match '0033_trusted_senders\.sql in #978: also added by #950, the older PR, which keeps it\. Renumber it to 0034') "the newer PR takes the next free number (got '$($both[0].Detail)')"
 $gap = Get-MigrationClashes (Migration-Data @((Mig-Pr 981 @(@{ path = "${mig}0034_x.sql"; changeType = 'ADDED' }))))
-Check ($gap.Count -eq 1 -and $gap[0].Number -eq '0034' -and $gap[0].Detail -match 'a gap') "0034 after main's 0032 with no 0033 open is a gap (got $(@($gap | ForEach-Object { $_.Detail }) -join '; '))"
+Check ($gap.Count -eq 1 -and $gap[0].Number -eq '0034' -and $gap[0].Detail -match 'after a gap.*nothing open adds 0033.*Renumber it to 0033') "0034 after main's 0032 with no 0033 open is a gap, renumbered to 0033 (got $(@($gap | ForEach-Object { $_.Detail }) -join '; '))"
 $clean = Get-MigrationClashes (Migration-Data @(
         (Mig-Pr 950 @(@{ path = "${mig}0033_priority.sql"; changeType = 'ADDED' })),
         (Mig-Pr 978 @(@{ path = "${mig}0034_trusted_senders.sql"; changeType = 'ADDED' }))))
 Check ($clean.Count -eq 0) "a clean sequence (0033 then 0034 in two PRs) isn't flagged (got $($clean.Count))"
-$old = Get-MigrationClashes (Migration-Data @((Mig-Pr 982 @(@{ path = "${mig}0032_again.sql"; changeType = 'ADDED' }))))
-Check ($old.Count -eq 1 -and $old[0].Detail -match 'already on main') 'a number already on main is flagged'
+$old = Get-MigrationClashes (Migration-Data @((Mig-Pr 982 @(@{ path = "${mig}0032_again.sql"; changeType = 'ADDED' })), (Mig-Pr 984 @(@{ path = "${mig}0033_a.sql"; changeType = 'ADDED' }))))
+Check ($old.Count -eq 1 -and $old[0].Detail -match 'already on main.*Renumber it to 0034') "a number on main is moved past the open PRs' numbers, not onto #984's 0033 (got '$($old[0].Detail)')"
 $edit = Get-MigrationClashes (Migration-Data @(
         (Mig-Pr 983 @(@{ path = "${mig}0032_local_colour_flags.sql"; changeType = 'MODIFIED' })),
         (Mig-Pr 984 @(@{ path = "${mig}0033_a.sql"; changeType = 'ADDED' }))))
 Check ($edit.Count -eq 0) 'editing an existing migration is not a clash'
+$renamed = Get-MigrationClashes (Migration-Data @(
+        (Mig-Pr 985 @(@{ path = "${mig}0033_moved.sql"; changeType = 'RENAMED' })),
+        (Mig-Pr 986 @(@{ path = "${mig}0033_x.sql"; changeType = 'ADDED' }))))
+Check ($renamed.Count -eq 1 -and $renamed[0].PRs -eq '#985, #986') 'a migration renamed to a new number counts'
 $three = Get-MigrationClashes (Migration-Data @(
         (Mig-Pr 990 @(@{ path = "${mig}0033_a.sql" })), (Mig-Pr 991 @(@{ path = "${mig}0033_b.sql" })), (Mig-Pr 992 @(@{ path = "${mig}0034_c.sql" })), (Mig-Pr 993 @(@{ path = "${mig}0033_d.sql" }))))
-Check ($three.Count -eq 1 -and $three[0].Detail -match '#990 keeps 0033, #991 takes 0035, #993 takes 0036') "three PRs on 0033 with 0034 taken: the others take the next free numbers (got '$($three[0].Detail)')"
+Check ((@($three | ForEach-Object { "$($_.PRs)>$([regex]::Match($_.Detail, 'Renumber it to (\d+)').Groups[1].Value)" }) -join ' ') -eq '#990, #991>0035 #990, #993>0036') "three PRs on 0033 with 0034 taken: the others take 0035 and 0036 (got $(@($three | ForEach-Object { $_.Detail }) -join ' | '))"
+$dupGap = Get-MigrationClashes (Migration-Data @((Mig-Pr 990 @(@{ path = "${mig}0035_a.sql" })), (Mig-Pr 991 @(@{ path = "${mig}0035_b.sql" }))))
+Check ((@($dupGap | ForEach-Object { [regex]::Match($_.Detail, 'Renumber it to (\d+)').Groups[1].Value }) -join ',') -eq '0033,0034') "two PRs on 0035 past a gap: both move, to 0033 and 0034 (got $(@($dupGap | ForEach-Object { $_.Detail }) -join ' | '))"
+$twice = Get-MigrationClashes (Migration-Data @((Mig-Pr 995 @(@{ path = "${mig}0033_a.sql" }, @{ path = "${mig}0033_b.sql" }))))
+Check ($twice.Count -eq 1 -and $twice[0].Detail -match 'added twice in #995 \(0033_a\.sql keeps it\).*Renumber it to 0034') "one PR adding 0033 twice is flagged (got $(@($twice | ForEach-Object { $_.Detail }) -join ' | '))"
+$noMain = @{ data = @{ repository = @{ mainMigrations = $null; pullRequests = @{ nodes = @((Mig-Pr 981 @(@{ path = "${mig}0033_x.sql" }))) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+Check ((Get-MigrationClashes $noMain).Count -eq 0) "main's migrations unreadable: nothing is checked, not every PR flagged"
 Check ((Get-MigrationClashes (Migration-Data @((Mig-Pr 1 @(@{ path = 'core/src/lib.rs' }))))).Count -eq 0) 'no migrations: no rows'
 
 # #738: idle seats with their next item, and decisions waiting on the lead.
