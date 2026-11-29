@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -161,8 +162,20 @@ internal fun ConfirmStepContent(
                 border = outlinedButtonBorder(!state.checking),
             ) { Text(stringResource(R.string.setup_auto_edit)) }
         } else {
-            // Continue didn't ask for a password where Google sign-in exists (#939 review): ask for it here.
-            if (state.googleSignIn && (state.password.isEmpty() || state.fieldErrors[Field.PASSWORD] != null)) {
+            // Continue didn't ask for a password where Google sign-in exists (#939 review): ask for it here,
+            // also when the server refused the one given. Once asked, the field stays while the user types
+            // (#998): typing fills the password and clears its error, which must not take the field away.
+            var passwordAsked by rememberSaveable(found) { mutableStateOf(false) }
+            val askPassword =
+                state.googleSignIn &&
+                    (
+                        passwordAsked ||
+                            state.password.isEmpty() ||
+                            state.fieldErrors[Field.PASSWORD] != null ||
+                            state.error?.failure == SetupFailure.AUTH_FAILED
+                    )
+            if (askPassword) {
+                LaunchedEffect(Unit) { passwordAsked = true }
                 PasswordField(state, actions, enabled = !state.checking)
             }
             ProgressButton(

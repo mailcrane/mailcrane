@@ -1,14 +1,19 @@
 package app.mailcrane.ui.account
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.DiscoveredSettings
 import app.mailcrane.core.MailServer
@@ -67,6 +72,72 @@ class SetupStepsTest {
                 actions,
             )
         }
+    }
+
+    /**
+     * The confirm step with live state: typing changes the password and clears its error, as
+     * [ManualSetupViewModel]'s `edit(Field.PASSWORD)` does (#998).
+     */
+    private fun liveConfirm(
+        handledByGoogle: Boolean,
+        password: String = "",
+        error: SetupError? = null,
+    ): () -> ManualSetupUiState {
+        var state by mutableStateOf(
+            ManualSetupUiState(
+                email = "ana@example.org",
+                step = SetupStep.CONFIRM,
+                found = found(handledByGoogle),
+                googleSignIn = true,
+                password = password,
+                error = error,
+                fieldErrors = if (password.isEmpty()) mapOf(Field.PASSWORD to FieldProblem.EMPTY) else emptyMap(),
+            ),
+        )
+        compose.setContent {
+            MailcraneTheme {
+                ConfirmStepContent(
+                    state,
+                    ManualSetupActions(
+                        onPasswordChange = {
+                            state =
+                                state.copy(password = it, fieldErrors = state.fieldErrors - Field.PASSWORD)
+                        },
+                    ),
+                )
+            }
+        }
+        return { state }
+    }
+
+    private fun typeTwoCharacters() {
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextInput("a")
+        compose.waitForIdle()
+        // The field is still there after the first keystroke (#998).
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextInput("b")
+    }
+
+    @Test
+    fun thePasswordAskedForOnTheConfirmStepStaysWhileTyping() {
+        val state = liveConfirm(handledByGoogle = false)
+        typeTwoCharacters()
+        assertEquals("ab", state().password)
+    }
+
+    @Test
+    fun anAppPasswordForAWorkspaceDomainCanBeTyped() {
+        val state = liveConfirm(handledByGoogle = true)
+        compose.onNodeWithText("Use an app password instead").performScrollTo().performClick()
+        typeTwoCharacters()
+        assertEquals("ab", state().password)
+    }
+
+    @Test
+    fun aRefusedPasswordCanBeCorrectedOnTheConfirmStep() {
+        // The server refused the password typed on step one: it shows as a card, and the field is offered here.
+        val state = liveConfirm(handledByGoogle = false, password = "x", error = SetupError(SetupFailure.AUTH_FAILED))
+        typeTwoCharacters()
+        assertEquals(3, state().password.length)
     }
 
     @Test
