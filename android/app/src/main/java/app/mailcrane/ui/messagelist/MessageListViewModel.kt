@@ -705,6 +705,11 @@ class MessageListViewModel
 
         private val _colourNotice = MutableStateFlow(false)
 
+        // Accounts whose "shown" couldn't be saved: not raised again from this list (#944 review), or a failing
+        // write would show the notice over and over.
+        // Declared before `init` too, which reads it at once.
+        private val unsaved = mutableSetOf<Long>()
+
         /**
          * Whether to say colours are kept on this phone (#262). Declared before `init`, which reads it at once with an immediate
          * dispatcher. State, not a one-off notice: only the list on
@@ -741,10 +746,6 @@ class MessageListViewModel
             }
             viewModelScope.launch { checkColourNotices() }
         }
-
-        // Accounts whose "shown" couldn't be saved: not raised again from this list (#944 review), or a failing
-        // write would show the notice over and over.
-        private val unsaved = mutableSetOf<Long>()
 
         private suspend fun checkColourNotices() {
             val pending =
