@@ -98,6 +98,32 @@ fun MailHome(
             )
         }
     }
+    // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
+    val showResult: (ComposeResult) -> Unit = { result ->
+        if (result is ComposeResult.Sent) {
+            notice =
+                if (result.rejected.isEmpty()) {
+                    resources.getString(R.string.compose_sent)
+                } else {
+                    resources.getString(
+                        R.string.compose_sent_partly,
+                        result.rejected.joinToString(", "),
+                    )
+                }
+        }
+        if (result is ComposeResult.Undoable) {
+            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
+        }
+        if (result is ComposeResult.Scheduled) {
+            notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
+        }
+        if (result is ComposeResult.Queued) {
+            notice = resources.getString(R.string.compose_queued)
+        }
+        if (result is ComposeResult.SavedDraft) {
+            notice = resources.getString(R.string.compose_draft_saved)
+        }
+    }
     Box(Modifier.fillMaxSize()) {
         ComposeOrMailbox(
             composing = composing,
@@ -108,29 +134,7 @@ fun MailHome(
                     draft = draft,
                     prefill = prefill,
                     onDone = { result ->
-                        if (result is ComposeResult.Sent) {
-                            notice =
-                                if (result.rejected.isEmpty()) {
-                                    resources.getString(R.string.compose_sent)
-                                } else {
-                                    resources.getString(
-                                        R.string.compose_sent_partly,
-                                        result.rejected.joinToString(", "),
-                                    )
-                                }
-                        }
-                        if (result is ComposeResult.Undoable) {
-                            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
-                        }
-                        if (result is ComposeResult.Scheduled) {
-                            notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
-                        }
-                        if (result is ComposeResult.Queued) {
-                            notice = resources.getString(R.string.compose_queued)
-                        }
-                        if (result is ComposeResult.SavedDraft) {
-                            notice = resources.getString(R.string.compose_draft_saved)
-                        }
+                        showResult(result)
                         composing = false
                         reply = null
                         draft = null
@@ -171,6 +175,7 @@ fun MailHome(
                         prefill = null
                         composing = true
                     },
+                    onUnsubscribeSent = showResult,
                     onComposeTo = {
                         prefill = it
                         reply = null

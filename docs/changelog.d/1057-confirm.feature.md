@@ -1,0 +1,1 @@
+Unsubscribing by email now asks first: "Send an unsubscribe email to … from …?". Send sends it straight away through the outbox (with Undo send when it is on); Edit first opens it in compose, as before.

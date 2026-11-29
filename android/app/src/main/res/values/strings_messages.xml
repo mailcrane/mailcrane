@@ -19,4 +19,13 @@
         <item quantity="one">Colour flag changed on %1$d message</item>
         <item quantity="other">Colour flag changed on %1$d messages</item>
     </plurals>
+    <!-- The confirm before an unsubscribe email is sent (#1057). -->
+    <string name="unsubscribe_confirm_title">Unsubscribe by email?</string>
+    <!-- %1$s: the address the email goes to; %2$s: the account it is sent from. -->
+    <string name="unsubscribe_confirm_text">Send an unsubscribe email to %1$s from %2$s?</string>
+    <string name="unsubscribe_confirm_send">Send</string>
+    <string name="unsubscribe_confirm_edit">Edit first</string>
+    <string name="unsubscribe_confirm_cancel">Cancel</string>
+    <!-- The core refused to send the unsubscribe email. -->
+    <string name="unsubscribe_send_failed">Couldn\'t send the unsubscribe email</string>
 </resources>

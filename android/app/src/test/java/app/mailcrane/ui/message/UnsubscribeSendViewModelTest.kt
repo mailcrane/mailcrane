@@ -1,0 +1,149 @@
+package app.mailcrane.ui.message
+
+import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.ComposeCore
+import app.mailcrane.core.ComposeDraft
+import app.mailcrane.core.DraftKind
+import app.mailcrane.core.DraftSummary
+import app.mailcrane.core.OutboxEntry
+import app.mailcrane.core.RecipientInput
+import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.SendFailure
+import app.mailcrane.core.SendResult
+import app.mailcrane.settings.FakeAppSettings
+import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.compose.ComposeResult
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+private class FakeSendCore : ComposeCore {
+    val queued = mutableListOf<Pair<ComposeDraft, Int>>()
+    val sent = mutableListOf<ComposeDraft>()
+    var refuse = false
+
+    val saved = mutableListOf<ComposeDraft>()
+
+    override suspend fun scheduleMessage(
+        draft: ComposeDraft,
+        sendAt: Long,
+    ): Long {
+        scheduled += draft to sendAt
+        return 88
+    }
+
+    override suspend fun rescheduleOutbox(
+        outboxId: Long,
+        sendAt: Long,
+    ) = Unit
+
+    val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
+
+    override suspend fun cancelPending(outboxId: Long): ComposeDraft? = null
+
+    override suspend fun saveDraft(
+        draftId: Long?,
+        draft: ComposeDraft,
+    ): Long {
+        saved += draft
+        return 31
+    }
+
+    override suspend fun enqueueWithDelay(
+        draft: ComposeDraft,
+        delaySeconds: Int,
+    ): Long {
+        if (refuse) throw SendFailure.AccountNotFound()
+        queued += draft to delaySeconds
+        return 55
+    }
+
+    override suspend fun listAccounts() = emptyList<AccountSummary>()
+
+    override fun parseRecipients(
+        text: String,
+        whole: Boolean,
+    ) = RecipientInput(emptyList(), text)
+
+    override suspend fun prepareReply(
+        messageId: Long,
+        kind: ReplyKind,
+        quoteHeader: String,
+    ): ComposeDraft = error("unused")
+
+    override suspend fun signatureFor(accountId: Long): String? = null
+
+    override fun applySignature(
+        body: String,
+        signature: String?,
+        kind: DraftKind,
+    ) = body
+
+    override fun swapSignature(
+        body: String,
+        old: String?,
+        new: String?,
+        quoteHeader: String?,
+        kind: DraftKind?,
+    ) = body
+
+    override suspend fun getDraft(draftId: Long): ComposeDraft = error("unused")
+
+    override suspend fun openDraft(messageId: Long): Long = 0
+
+    override suspend fun deleteDraft(draftId: Long) = Unit
+
+    override suspend fun listDrafts(accountId: Long) = emptyList<DraftSummary>()
+
+    override suspend fun listOutbox(accountId: Long) = emptyList<OutboxEntry>()
+
+    override suspend fun retryOutbox(outboxId: Long) = Unit
+
+    override suspend fun deleteOutbox(outboxId: Long) = Unit
+
+    override suspend fun editOutbox(outboxId: Long): Long = 0
+
+    override suspend fun send(draft: ComposeDraft): SendResult {
+        if (refuse) throw SendFailure.AccountNotFound()
+        sent += draft
+        return SendResult(emptyList())
+    }
+}
+
+/** #1057: Send in the unsubscribe confirm goes through the outbox, as compose sends. */
+class UnsubscribeSendViewModelTest {
+    private val prefill = ComposePrefill(to = "unsub@lists.example.org", subject = "", body = "remove me")
+
+    @Test
+    fun withUndoSendOnItWaitsInTheOutboxAndOffersUndo() =
+        runTest {
+            val core = FakeSendCore()
+            val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 500L })
+            assertEquals(ComposeResult.Undoable(55, 10, 500L), vm.sendNow(4, prefill))
+            val (draft, delay) = core.queued.single()
+            assertEquals(10, delay)
+            assertEquals(4L, draft.accountId)
+            assertEquals(listOf("unsub@lists.example.org"), draft.to)
+            assertEquals("unsubscribe", draft.subject)
+            assertEquals("remove me", draft.bodyText)
+        }
+
+    @Test
+    fun withUndoSendOffItIsSentAtOnce() =
+        runTest {
+            val core = FakeSendCore()
+            val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 0), UndoClock { 0L })
+            assertEquals(ComposeResult.Sent(emptyList()), vm.sendNow(4, prefill.copy(subject = "Unsubscribe me")))
+            assertEquals("Unsubscribe me", core.sent.single().subject)
+        }
+
+    @Test
+    fun aRefusalIsNothingSent() =
+        runTest {
+            val core = FakeSendCore().apply { refuse = true }
+            val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 0L })
+            assertNull(vm.sendNow(4, prefill))
+        }
+}

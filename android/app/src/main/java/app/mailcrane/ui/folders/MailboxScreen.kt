@@ -44,6 +44,7 @@ import app.mailcrane.ui.MailPanes
 import app.mailcrane.ui.NoMessageSelected
 import app.mailcrane.ui.account.SignInAgainBanners
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.DraftRequest
 import app.mailcrane.ui.compose.LocalDraftsScreen
 import app.mailcrane.ui.compose.OutboxScreen
@@ -88,6 +89,8 @@ fun MailboxScreen(
     onReply: (ReplyRequest) -> Unit = {},
     onOpenDraft: (DraftRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
+    /** An unsubscribe email sent from a message (#1057): shown as compose's result is. */
+    onUnsubscribeSent: (ComposeResult) -> Unit = {},
     viewModel: FolderDrawerViewModel =
         hiltViewModel<FolderDrawerViewModel, FolderDrawerViewModel.Factory>(
             key = "folders-$accountId",
@@ -324,6 +327,8 @@ fun MailboxScreen(
                         },
                         onReply = onReply,
                         onComposeTo = onComposeTo,
+                        onUnsubscribeSent = onUnsubscribeSent,
+                        accountLabel = accounts.firstOrNull { it.id == accountId }?.email,
                         onCreateRule = {
                             ruleFrom = it
                             showRules = true

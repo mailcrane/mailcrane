@@ -99,6 +99,7 @@ import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
+import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
@@ -124,6 +125,10 @@ fun MessageScreen(
     onLeft: () -> Unit = onBack,
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
+    /** The unsubscribe email went to the outbox or out (#1057): the result is shown as compose's is. */
+    onUnsubscribeSent: (ComposeResult) -> Unit = {},
+    /** The account's address, named in the unsubscribe confirm (#1057). */
+    accountLabel: String? = null,
     onCreateRule: ((String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -134,6 +139,33 @@ fun MessageScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
+    // The unsubscribe email waiting for the user's Send or Edit first (#1057).
+    var confirmUnsubscribe by rememberSaveable { mutableStateOf<ComposePrefill?>(null) }
+    val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
+    val scope = rememberCoroutineScope()
+    val sent by rememberUpdatedState(onUnsubscribeSent)
+    val composeTo by rememberUpdatedState(onComposeTo)
+    confirmUnsubscribe?.let { prefill ->
+        UnsubscribeConfirm(
+            to = prefill.to,
+            from = accountLabel,
+            onSend = {
+                confirmUnsubscribe = null
+                unsubscriber.send(accountId, prefill) { result ->
+                    if (result != null) {
+                        sent(result)
+                    } else {
+                        scope.launch { snackbar.showSnackbar(resources.getString(R.string.unsubscribe_send_failed)) }
+                    }
+                }
+            },
+            onEdit = {
+                confirmUnsubscribe = null
+                composeTo(prefill)
+            },
+            onDismiss = { confirmUnsubscribe = null },
+        )
+    }
     val resources = LocalResources.current
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
@@ -171,7 +203,8 @@ fun MessageScreen(
                             },
                         ),
                     )
-                is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
+                // Asked first: Send, or Edit first in compose as before (#1057).
+                is MessageEffect.ComposeUnsubscribe -> confirmUnsubscribe = effect.prefill
                 is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
                 is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
                 is MessageEffect.Unsubscribed ->
@@ -812,3 +845,40 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/**
+ * "Send an unsubscribe email to [to] from [from]?" (#1057): Send sends it now through the outbox (Undo send
+ * applies); Edit first opens compose with it; the account is named, since the email confirms that address.
+ */
+@Composable
+internal fun UnsubscribeConfirm(
+    to: String,
+    from: String?,
+    onSend: () -> Unit,
+    onEdit: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.unsubscribe_confirm_title)) },
+        text = {
+            Text(
+                stringResource(R.string.unsubscribe_confirm_text, to, from ?: "—"),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onSend, modifier = Modifier.testTag("unsubscribe-send")) {
+                Text(stringResource(R.string.unsubscribe_confirm_send))
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_confirm_cancel)) }
+                TextButton(onClick = onEdit, modifier = Modifier.testTag("unsubscribe-edit")) {
+                    Text(stringResource(R.string.unsubscribe_confirm_edit))
+                }
+            }
+        },
+    )
+}
