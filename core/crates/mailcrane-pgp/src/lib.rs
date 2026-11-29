@@ -22,7 +22,7 @@ use pgp::composed::{
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey};
+use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey, Tag};
 use zeroize::Zeroizing;
 
 pub use info::KeyInfo;
@@ -119,6 +119,16 @@ impl ParsedKey {
         &self.info
     }
 
+    /// Every user id packet in the key, verified or not, byte-exact. For
+    /// checks that must see what's stored, not only what counts (#857 review).
+    pub fn all_user_ids(&self) -> Vec<Vec<u8>> {
+        let details = match &self.key {
+            PublicOrSecret::Public(k) => &k.details,
+            PublicOrSecret::Secret(k) => &k.details,
+        };
+        details.users.iter().map(|u| u.id.id().to_vec()).collect()
+    }
+
     /// What it holds of its secret part.
     pub fn secret_state(&self) -> SecretState {
         self.secret
@@ -182,6 +192,36 @@ impl SecretKeyMaterial {
             .to_public_key()
             .to_bytes()
             .map_err(|_| KeyError::Operation)
+    }
+
+    /// This secret key with the self-signatures, user ids and subkeys of
+    /// `public` (binary: the stored public key after [`merge_public`]), so the
+    /// wrapped copy says what the stored public row says: a revocation or a
+    /// renewed expiry already stored survives an import of an older secret
+    /// backup (#857 review). Subkeys `public` has whose secret this key lacks
+    /// are kept as public subkeys; secret subkeys `public` doesn't list keep
+    /// their own signatures.
+    pub fn with_public_signatures(&self, public: &[u8]) -> Result<Self, KeyError> {
+        let mut key = parse_secret(&self.bytes)?;
+        let public =
+            SignedPublicKey::from_bytes(Cursor::new(public)).map_err(|_| KeyError::Malformed)?;
+        if public.primary_key.fingerprint() != key.primary_key.fingerprint() {
+            return Err(KeyError::DifferentKey);
+        }
+        key.details = public.details;
+        key.public_subkeys.clear();
+        for sub in public.public_subkeys {
+            match key
+                .secret_subkeys
+                .iter_mut()
+                .find(|s| s.key.fingerprint() == sub.key.fingerprint())
+            {
+                Some(secret) => secret.signatures = sub.signatures,
+                None => key.public_subkeys.push(sub),
+            }
+        }
+        let bytes = Zeroizing::new(key.to_bytes().map_err(|_| KeyError::Operation)?);
+        Self::from_unwrapped(bytes)
     }
 
     /// A detached signature over `data` by the primary key (SHA-256), in
@@ -319,14 +359,19 @@ pub fn public_key_info(public_key: &[u8]) -> Result<KeyInfo, KeyError> {
 
 /// Merges a newly received copy of a key into the stored one (both binary
 /// transferable public keys of the same primary key) and returns the merged
-/// key, binary.
+/// key, binary. Merging a key with itself cleans it.
 ///
-/// It's a union: every signature, user id and subkey of either copy is kept,
+/// It's a union of what the key holder signed: every self-signature, user id
+/// and subkey of either copy that verifies against the primary key is kept,
 /// so an older or stripped copy (from an attachment, an Autocrypt header or a
 /// keyserver) can never erase a revocation, a renewed expiry or a subkey
-/// already stored (#824 review). Which of them count is decided when they're
-/// read, by [`KeyInfo`]'s verification, so a signature someone appended
-/// without the key holder's key is kept but has no effect.
+/// already stored (#824 review). Everything else is dropped: signatures that
+/// don't verify against the primary key (third-party certifications, junk),
+/// and user ids, attributes and subkeys left with no verified signature. They
+/// would have no effect when read anyway, and keeping them would let anyone
+/// pad a stored key until it can't be merged any more, locking out a later
+/// revocation (certificate flooding, #857 review). A merged key larger than
+/// [`MAX_INPUT_BYTES`] is refused.
 pub fn merge_public(stored: &[u8], incoming: &[u8]) -> Result<Vec<u8>, KeyError> {
     for input in [stored, incoming] {
         if input.len() > MAX_INPUT_BYTES {
@@ -384,7 +429,48 @@ pub fn merge_public(stored: &[u8], incoming: &[u8]) -> Result<Vec<u8>, KeyError>
             None => merged.public_subkeys.push(sub),
         }
     }
-    merged.to_bytes().map_err(|_| KeyError::Operation)
+    keep_self_signed(&mut merged);
+    let bytes = merged.to_bytes().map_err(|_| KeyError::Operation)?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(KeyError::TooLarge {
+            max: MAX_INPUT_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Keeps only what the primary key itself signed: the same checks [`KeyInfo`]
+/// reads with, so what's dropped never counted.
+fn keep_self_signed(key: &mut SignedPublicKey) {
+    let primary = key.primary_key.clone();
+    key.details
+        .revocation_signatures
+        .retain(|sig| sig.verify_key(&primary).is_ok());
+    key.details
+        .direct_signatures
+        .retain(|sig| sig.verify_key(&primary).is_ok());
+    for user in &mut key.details.users {
+        let id = user.id.clone();
+        user.signatures
+            .retain(|sig| sig.verify_certification(&primary, Tag::UserId, &id).is_ok());
+    }
+    key.details.users.retain(|u| !u.signatures.is_empty());
+    for attr in &mut key.details.user_attributes {
+        let a = attr.attr.clone();
+        attr.signatures.retain(|sig| {
+            sig.verify_certification(&primary, Tag::UserAttribute, &a)
+                .is_ok()
+        });
+    }
+    key.details
+        .user_attributes
+        .retain(|a| !a.signatures.is_empty());
+    for sub in &mut key.public_subkeys {
+        let subkey = sub.key.clone();
+        sub.signatures
+            .retain(|sig| sig.verify_subkey_binding(&primary, &subkey).is_ok());
+    }
+    key.public_subkeys.retain(|s| !s.signatures.is_empty());
 }
 
 /// Checks a detached signature (binary) over `data` against the primary key

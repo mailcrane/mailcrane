@@ -326,3 +326,240 @@ fn a_lost_platform_key_makes_the_secret_keys_unavailable_until_cleared() {
     )
     .unwrap();
 }
+
+/// Wraps nothing: every wrap needs the screen lock first. Counts unwraps.
+struct NeedsScreenLock(Mutex<usize>);
+
+impl KeyWrap for NeedsScreenLock {
+    fn key_state(&self, _: WrapPolicy) -> Result<KeyState, WrapError> {
+        Ok(KeyState::Present)
+    }
+    fn create_key(&self, _: WrapPolicy) -> Result<(), WrapError> {
+        Ok(())
+    }
+    fn delete_key(&self, _: WrapPolicy) -> Result<(), WrapError> {
+        Ok(())
+    }
+    fn wrap(&self, _: WrapPolicy, _: &[u8], _: &[u8]) -> Result<Wrapped, WrapError> {
+        Err(WrapError::AuthenticationRequired)
+    }
+    fn unwrap(
+        &self,
+        _: WrapPolicy,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, WrapError> {
+        *self.0.lock().unwrap() += 1;
+        Err(WrapError::AuthenticationRequired)
+    }
+}
+
+/// A key revocation by the key itself, added to its public part (binary).
+fn revoked_public(secret: &mailcrane_pgp::SecretKeyMaterial) -> Vec<u8> {
+    use ::pgp::composed::{Deserializable, SignedSecretKey};
+    use ::pgp::crypto::hash::HashAlgorithm;
+    use ::pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use ::pgp::ser::Serialize;
+    use ::pgp::types::{KeyDetails, Password, Timestamp};
+    let key = SignedSecretKey::from_bytes(std::io::Cursor::new(secret.expose())).unwrap();
+    let mut config = SignatureConfig::v4(
+        SignatureType::KeyRevocation,
+        key.primary_key.algorithm(),
+        HashAlgorithm::Sha256,
+    );
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            key.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let sig = config
+        .sign_key(
+            &key.primary_key,
+            &Password::empty(),
+            key.primary_key.public_key(),
+        )
+        .unwrap();
+    let mut public = key.to_public_key();
+    public.details.revocation_signatures.push(sig);
+    public.to_bytes().unwrap()
+}
+
+#[test]
+fn an_import_that_fails_part_way_stores_nothing() {
+    // #857 review: a keyring of a public key, then a secret key whose wrap fails
+    // (the screen lock is needed). Before, the public key was already stored.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let secret = mailcrane_pgp::generate("Fay <fay@example.org>").unwrap();
+    let mut keyring = fixture("alice.pub.gpg");
+    keyring.extend_from_slice(secret.expose());
+    let kw = NeedsScreenLock(Mutex::new(0));
+    assert!(matches!(
+        pgp::import(
+            &store,
+            &kw,
+            &keyring,
+            None,
+            None,
+            WrapPolicy::ScreenLock,
+            NOW
+        ),
+        Err(PgpError::AuthenticationRequired)
+    ));
+    assert!(pgp::list(&store).unwrap().is_empty(), "nothing stored");
+    // With a working platform key, the same keyring stores both.
+    let kw = MemoryKeyWrap::new();
+    let fprs = pgp::import(&store, &kw, &keyring, None, None, WrapPolicy::Plain, NOW).unwrap();
+    assert_eq!(fprs.len(), 2);
+    assert_eq!(pgp::list(&store).unwrap().len(), 2);
+}
+
+#[test]
+fn an_older_secret_backup_does_not_hide_a_stored_revocation() {
+    // #857 review: the public row knew the key was revoked; importing an older
+    // secret backup (no revocation) must not leave an unwrapped key saying otherwise.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = MemoryKeyWrap::new();
+    let secret = mailcrane_pgp::generate("Gus <gus@example.org>").unwrap();
+    let fpr = secret.info().fingerprint.clone();
+    pgp::import(
+        &store,
+        &kw,
+        secret.expose(),
+        None,
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    pgp::import(
+        &store,
+        &kw,
+        &revoked_public(&secret),
+        None,
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    assert!(pgp::list(&store).unwrap()[0].info.revoked);
+    // The old backup again.
+    pgp::import(
+        &store,
+        &kw,
+        secret.expose(),
+        None,
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    assert!(pgp::list(&store).unwrap()[0].info.revoked);
+    assert!(
+        pgp::secret_key(&store, &kw, &fpr).unwrap().info().revoked,
+        "the unwrapped key says what the stored row says"
+    );
+}
+
+#[test]
+fn a_row_that_no_longer_parses_is_still_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    store
+        .upsert_pgp_public_key(&mailcrane_store::PgpKeyRow {
+            fingerprint: "ABCD".repeat(10),
+            key_version: 4,
+            public_key: b"not a key any more".to_vec(),
+            primary_user_id: None,
+            created_at: 5,
+            added_at: NOW,
+            account: None,
+            wrapped: None,
+        })
+        .unwrap();
+    let listed = pgp::list(&store).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].readable);
+    assert_eq!(listed[0].info.fingerprint, "ABCD".repeat(10));
+    assert!(listed[0].info.user_ids.is_empty() && !listed[0].info.can_sign);
+    assert!(pgp::delete(&store, &"ABCD".repeat(10)).unwrap());
+}
+
+#[test]
+fn clearing_unusable_keys_unwraps_nothing() {
+    // #857 review: only the platform key's state is asked; no key is decrypted
+    // and no screen-lock prompt is raised.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let memory = MemoryKeyWrap::new();
+    pgp::generate(
+        &store,
+        &memory,
+        "Hal <hal@example.org>",
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    let counting = NeedsScreenLock(Mutex::new(0));
+    assert_eq!(
+        pgp::remove_unusable_secret_keys(&store, &counting).unwrap(),
+        0
+    );
+    assert_eq!(*counting.0.lock().unwrap(), 0, "no unwrap");
+    assert!(pgp::list(&store).unwrap()[0].has_secret);
+}
+
+#[test]
+fn debug_builds_refuse_real_addresses_in_generate_and_in_unsigned_user_ids() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let kw = MemoryKeyWrap::new();
+    assert!(matches!(
+        pgp::generate(
+            &store,
+            &kw,
+            "Real <someone@gmail.com>",
+            None,
+            WrapPolicy::Plain,
+            NOW
+        ),
+        Err(PgpError::NotATestKey)
+    ));
+    // A user id the key holder never signed (here carrying another key's signature) never counts
+    // in the key's info, but it's in the bytes all the same.
+    use ::pgp::composed::{Deserializable, SignedPublicKey};
+    use ::pgp::ser::Serialize;
+    use ::pgp::types::{PacketHeaderVersion, SignedUser};
+    let mut key =
+        SignedPublicKey::from_bytes(std::io::Cursor::new(fixture("alice.pub.gpg"))).unwrap();
+    let id =
+        ::pgp::packet::UserId::from_str(PacketHeaderVersion::New, "Someone <someone@gmail.com>")
+            .unwrap();
+    let carol_bytes = mailcrane_pgp::parse_keys(&fixture("carol-sign-only.pub.asc")).unwrap()[0]
+        .public_key_bytes()
+        .unwrap();
+    let carol = SignedPublicKey::from_bytes(std::io::Cursor::new(carol_bytes)).unwrap();
+    let foreign = carol.details.users[0].signatures[0].clone();
+    key.details.users.push(SignedUser::new(id, vec![foreign]));
+    assert!(matches!(
+        pgp::import(
+            &store,
+            &kw,
+            &key.to_bytes().unwrap(),
+            None,
+            None,
+            WrapPolicy::Plain,
+            NOW
+        ),
+        Err(PgpError::NotATestKey)
+    ));
+    assert!(pgp::list(&store).unwrap().is_empty());
+}

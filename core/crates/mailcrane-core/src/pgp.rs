@@ -8,10 +8,12 @@
 //!
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
 
+use std::collections::BTreeMap;
+
 use mailcrane_pgp::{KeyError, KeyInfo, SecretKeyMaterial, SecretState};
 use mailcrane_store::{AccountId, PgpKeyRow, Store, StoreError, WrappedPrivate};
 
-use crate::secret_at_rest::{self, KeyWrap, WrapError, WrapPolicy, Wrapped};
+use crate::secret_at_rest::{self, KeyState, KeyWrap, WrapError, WrapPolicy, Wrapped};
 
 /// The AAD label for a wrapped OpenPGP secret key.
 pub const SECRET_LABEL: &str = "mailcrane/pgp-secret";
@@ -67,6 +69,10 @@ pub struct StoredKey {
     pub info: KeyInfo,
     /// Whether this install holds its secret part (it's one of the user's own keys).
     pub has_secret: bool,
+    /// False when the stored public key no longer parses (say after a library upgrade made parsing
+    /// stricter): `info` then holds only the fingerprint, version and creation time from the row,
+    /// with no user ids and no capabilities. The row is listed anyway, so it can be seen and deleted.
+    pub readable: bool,
     /// The account it was made or imported for, if that account still exists.
     pub account: Option<AccountId>,
     /// When it was added, unix seconds.
@@ -78,6 +84,7 @@ impl std::fmt::Debug for StoredKey {
         f.debug_struct("StoredKey")
             .field("info", &self.info)
             .field("has_secret", &self.has_secret)
+            .field("readable", &self.readable)
             .field("account", &self.account)
             .finish()
     }
@@ -93,8 +100,11 @@ pub fn generate(
     policy: WrapPolicy,
     now: i64,
 ) -> Result<String, PgpError> {
+    check_test_user_ids([user_id.as_bytes()])?;
     let secret = mailcrane_pgp::generate(user_id)?;
-    store_secret(store, kw, &secret, account, policy, now)?;
+    let mut batch = Batch::default();
+    batch.add_secret(store, kw, &secret, policy)?;
+    batch.write(store, account, now)?;
     Ok(secret.info().fingerprint.clone())
 }
 
@@ -113,34 +123,135 @@ pub fn import(
     now: i64,
 ) -> Result<Vec<String>, PgpError> {
     enum Ready {
-        Public(Vec<u8>, KeyInfo),
+        Public(Vec<u8>),
         Secret(SecretKeyMaterial),
     }
     let mut ready = Vec::new();
     for key in mailcrane_pgp::parse_keys(input)? {
-        check_test_key(key.info())?;
+        // Every user id packet, verified or not: an unsigned one is stored too.
+        check_test_user_ids(key.all_user_ids().iter().map(Vec::as_slice))?;
         ready.push(match key.secret_state() {
-            SecretState::None => Ready::Public(key.public_key_bytes()?, key.info().clone()),
+            SecretState::None => Ready::Public(key.public_key_bytes()?),
             SecretState::Stubbed => return Err(KeyError::StubbedSecret.into()),
             SecretState::Unlocked | SecretState::Locked => {
                 Ready::Secret(mailcrane_pgp::unlock(key, passphrase)?)
             }
         });
     }
-    let mut fingerprints = Vec::new();
+    // Merged and wrapped in memory first, so a failure here (a wrap error, a stored copy that won't
+    // merge) stores nothing; then every write in one transaction (AGENTS.md §3, #857 review).
+    let mut batch = Batch::default();
     for item in ready {
         match item {
-            Ready::Public(bytes, info) => {
-                upsert_public(store, &bytes, &info, account, now)?;
-                fingerprints.push(info.fingerprint);
+            Ready::Public(bytes) => {
+                batch.add_public(store, &bytes)?;
             }
-            Ready::Secret(secret) => {
-                store_secret(store, kw, &secret, account, policy, now)?;
-                fingerprints.push(secret.info().fingerprint.clone());
-            }
+            Ready::Secret(secret) => batch.add_secret(store, kw, &secret, policy)?,
         }
     }
-    Ok(fingerprints)
+    Ok(batch.write(store, account, now)?)
+}
+
+/// Keys merged and wrapped in memory, written in one transaction by [`Batch::write`].
+#[derive(Default)]
+struct Batch {
+    /// Fingerprints in the order first seen.
+    order: Vec<String>,
+    /// Each key's public part, merged with the stored copy and with earlier copies in this batch.
+    public: BTreeMap<String, (Vec<u8>, KeyInfo)>,
+    /// Wrapped secret parts.
+    secret: BTreeMap<String, WrappedPrivate>,
+}
+
+impl Batch {
+    /// Merges a public key with what's stored or already in the batch (merging a new key with
+    /// itself cleans it of anything not self-signed), and returns the merged copy.
+    fn add_public(&mut self, store: &Store, public: &[u8]) -> Result<Vec<u8>, PgpError> {
+        let fingerprint = mailcrane_pgp::public_key_info(public)?.fingerprint;
+        let base = match self.public.get(&fingerprint) {
+            Some((bytes, _)) => Some(bytes.clone()),
+            None => store.pgp_key(&fingerprint)?.map(|row| row.public_key),
+        };
+        let merged = mailcrane_pgp::merge_public(base.as_deref().unwrap_or(public), public)?;
+        let info = mailcrane_pgp::public_key_info(&merged)?;
+        if !self.public.contains_key(&fingerprint) {
+            self.order.push(fingerprint.clone());
+        }
+        self.public.insert(fingerprint, (merged.clone(), info));
+        Ok(merged)
+    }
+
+    /// Merges the secret key's public part like [`Batch::add_public`], and wraps the secret
+    /// rebuilt with the merged signatures, so the unwrapped key never says less than the stored
+    /// public row (a revocation, a renewed expiry; #857 review).
+    fn add_secret(
+        &mut self,
+        store: &Store,
+        kw: &dyn KeyWrap,
+        secret: &SecretKeyMaterial,
+        policy: WrapPolicy,
+    ) -> Result<(), PgpError> {
+        let merged = self.add_public(store, &secret.public_key_bytes()?)?;
+        let secret = secret.with_public_signatures(&merged)?;
+        let fingerprint = secret.info().fingerprint.clone();
+        let wrapped = secret_at_rest::wrap_secret(
+            kw,
+            policy,
+            SECRET_LABEL,
+            fingerprint.as_bytes(),
+            secret.expose(),
+            store.pgp_wrapped_under(policy.code())?,
+        )?;
+        self.secret.insert(
+            fingerprint,
+            WrappedPrivate {
+                ciphertext: wrapped.ciphertext,
+                nonce: wrapped.nonce,
+                policy: policy.code(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Writes every key in one transaction: all of them or none. Returns the fingerprints.
+    fn write(
+        self,
+        store: &Store,
+        account: Option<AccountId>,
+        now: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let Batch {
+            order,
+            public,
+            secret,
+        } = self;
+        store.in_transaction(|tx| {
+            for fingerprint in &order {
+                let Some((bytes, info)) = public.get(fingerprint) else {
+                    continue;
+                };
+                let primary_user_id = info
+                    .primary_user_id
+                    .and_then(|i| info.user_ids.get(i))
+                    .map(|id| String::from_utf8_lossy(id).into_owned());
+                tx.upsert_pgp_public_key(&PgpKeyRow {
+                    fingerprint: fingerprint.clone(),
+                    key_version: info.version,
+                    public_key: bytes.clone(),
+                    primary_user_id,
+                    created_at: info.created_at,
+                    added_at: now,
+                    account,
+                    wrapped: None,
+                })?;
+                if let Some(wrapped) = secret.get(fingerprint) {
+                    tx.set_pgp_wrapped_private(fingerprint, wrapped)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(order)
+    }
 }
 
 /// The stored key's public part, ASCII-armored, to share.
@@ -149,19 +260,34 @@ pub fn export_public(store: &Store, fingerprint: &str) -> Result<String, PgpErro
     Ok(mailcrane_pgp::public_armored(&row.public_key)?)
 }
 
-/// Every stored key, by fingerprint. A row whose public key no longer parses is left out.
+/// Every stored key, by fingerprint. A row whose public key no longer parses is listed with
+/// `readable: false`, so it can still be seen and deleted (#857 review).
 pub fn list(store: &Store) -> Result<Vec<StoredKey>, PgpError> {
     Ok(store
         .pgp_keys()?
         .into_iter()
-        .filter_map(|row| {
-            let info = mailcrane_pgp::public_key_info(&row.public_key).ok()?;
-            Some(StoredKey {
+        .map(|row| {
+            let parsed = mailcrane_pgp::public_key_info(&row.public_key).ok();
+            let readable = parsed.is_some();
+            let info = parsed.unwrap_or_else(|| KeyInfo {
+                fingerprint: row.fingerprint.clone(),
+                key_id: String::new(),
+                version: row.key_version,
+                user_ids: Vec::new(),
+                primary_user_id: None,
+                created_at: row.created_at,
+                expires_at: None,
+                revoked: false,
+                can_encrypt: false,
+                can_sign: false,
+            });
+            StoredKey {
                 info,
                 has_secret: row.wrapped.is_some(),
+                readable,
                 account: row.account,
                 added_at: row.added_at,
-            })
+            }
         })
         .collect())
 }
@@ -197,115 +323,64 @@ pub fn secret_key(
 /// Clears every secret key that can't be unwrapped any more because its platform key is gone,
 /// keeping their public parts, so the policy's platform key can be made again (ADR 0010). Returns
 /// how many were cleared.
+///
+/// It asks the platform once per policy whether its key is missing or invalidated, and unwraps
+/// nothing: no key is decrypted, and no screen-lock prompt is raised (#857 review).
 pub fn remove_unusable_secret_keys(store: &Store, kw: &dyn KeyWrap) -> Result<usize, PgpError> {
+    let mut gone: BTreeMap<i64, bool> = BTreeMap::new();
     let mut cleared = 0;
     for row in store.pgp_keys()? {
-        if row.wrapped.is_none() {
+        let Some(wrapped) = &row.wrapped else {
             continue;
-        }
-        // Usable, damaged or needing the screen lock: not this function's to clear.
-        if matches!(
-            secret_key(store, kw, &row.fingerprint),
-            Err(PgpError::KeysUnavailable)
-        ) && store.clear_pgp_wrapped_private(&row.fingerprint)?
-        {
+        };
+        // An unknown policy code is damage, not a lost platform key: not this function's to clear.
+        let Some(policy) = WrapPolicy::from_code(wrapped.policy) else {
+            continue;
+        };
+        let unusable = *gone.entry(wrapped.policy).or_insert_with(|| {
+            matches!(
+                kw.key_state(policy),
+                Ok(KeyState::Missing) | Err(WrapError::Invalidated)
+            )
+        });
+        if unusable && store.clear_pgp_wrapped_private(&row.fingerprint)? {
             cleared += 1;
         }
     }
     Ok(cleared)
 }
 
-fn store_secret(
-    store: &Store,
-    kw: &dyn KeyWrap,
-    secret: &SecretKeyMaterial,
-    account: Option<AccountId>,
-    policy: WrapPolicy,
-    now: i64,
-) -> Result<(), PgpError> {
-    let info = secret.info();
-    let public = secret.public_key_bytes()?;
-    let wrapped = secret_at_rest::wrap_secret(
-        kw,
-        policy,
-        SECRET_LABEL,
-        info.fingerprint.as_bytes(),
-        secret.expose(),
-        store.pgp_wrapped_under(policy.code())?,
-    )?;
-    upsert_public(store, &public, info, account, now)?;
-    store.set_pgp_wrapped_private(
-        &info.fingerprint,
-        &WrappedPrivate {
-            ciphertext: wrapped.ciphertext,
-            nonce: wrapped.nonce,
-            policy: policy.code(),
-        },
-    )?;
-    Ok(())
-}
-
-/// Stores a public key, merged with the copy already stored, if any.
-fn upsert_public(
-    store: &Store,
-    public: &[u8],
-    info: &KeyInfo,
-    account: Option<AccountId>,
-    now: i64,
-) -> Result<(), PgpError> {
-    let (bytes, info) = match store.pgp_key(&info.fingerprint)? {
-        Some(stored) => {
-            let merged = mailcrane_pgp::merge_public(&stored.public_key, public)?;
-            let merged_info = mailcrane_pgp::public_key_info(&merged)?;
-            (merged, merged_info)
-        }
-        None => (public.to_vec(), info.clone()),
-    };
-    let primary_user_id = info
-        .primary_user_id
-        .and_then(|i| info.user_ids.get(i))
-        .map(|id| String::from_utf8_lossy(id).into_owned());
-    store.upsert_pgp_public_key(&PgpKeyRow {
-        fingerprint: info.fingerprint.clone(),
-        key_version: info.version,
-        public_key: bytes,
-        primary_user_id,
-        created_at: info.created_at,
-        added_at: now,
-        account,
-        wrapped: None,
-    })?;
-    Ok(())
-}
-
-/// In debug builds, every address in the key's user ids must be on an RFC 2606 domain.
-fn check_test_key(info: &KeyInfo) -> Result<(), PgpError> {
-    if cfg!(debug_assertions) && !info.user_ids.iter().all(|id| is_test_user_id(id)) {
+/// In debug builds, every address in every user id must be on an RFC 2606 domain.
+fn check_test_user_ids<'a>(ids: impl IntoIterator<Item = &'a [u8]>) -> Result<(), PgpError> {
+    if cfg!(debug_assertions) && !ids.into_iter().all(is_test_user_id) {
         return Err(PgpError::NotATestKey);
     }
     Ok(())
 }
 
-/// Whether a user id's address (in angle brackets, or the whole id when it's a bare address) is on
-/// a domain RFC 2606 reserves. A user id with no address passes.
+/// Whether every address in a user id is on a domain RFC 2606 reserves: each word with an `@` in
+/// it, wherever it stands (in angle brackets or not, one or several), must end in such a domain.
+/// A user id with no `@` passes.
 pub fn is_test_user_id(user_id: &[u8]) -> bool {
     let text = String::from_utf8_lossy(user_id);
-    let address = match (text.rfind('<'), text.rfind('>')) {
-        (Some(open), Some(close)) if open < close => text.get(open + 1..close).unwrap_or(""),
-        _ => text.trim(),
-    };
-    let Some((_, domain)) = address.rsplit_once('@') else {
-        return true;
-    };
-    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    text.split(|c: char| c.is_whitespace() || "<>()[],;:\"'".contains(c))
+        .filter(|word| word.contains('@'))
+        .all(|word| {
+            let domain = word
+                .rsplit_once('@')
+                .map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase())
+                .unwrap_or_default();
+            is_test_domain(&domain)
+        })
+}
+
+fn is_test_domain(domain: &str) -> bool {
     const SECOND_LEVEL: [&str; 3] = ["example.com", "example.net", "example.org"];
     const TOP_LEVEL: [&str; 4] = ["test", "example", "invalid", "localhost"];
     SECOND_LEVEL
         .iter()
+        .chain(TOP_LEVEL.iter())
         .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
-        || TOP_LEVEL
-            .iter()
-            .any(|t| domain == *t || domain.ends_with(&format!(".{t}")))
 }
 
 #[cfg(test)]
@@ -331,6 +406,11 @@ mod tests {
             "x@notexample.org",
             "x@example.co",
             "<x@test.com>",
+            // #857 review: an address outside the brackets, or empty brackets after one.
+            "someone@gmail.com <>",
+            "<a@example.org> b@gmail.com",
+            "Two <a@example.org>, <b@gmail.com>",
+            "x@",
         ] {
             assert!(!is_test_user_id(real.as_bytes()), "{real}");
         }
