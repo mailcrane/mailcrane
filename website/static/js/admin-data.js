@@ -21,6 +21,10 @@ const AdminData = (() => {
   const REPORTS_ISSUE = 561;
   // Days of older reports added per "Load older" click (#660).
   const OLDER_DAYS = 3;
+  // The exit criteria and their targets: the lead's decision on #689 (08:04), matching the coach's.
+  const LEAD_WAIT_TARGET = 5;
+  const CLEARED_TO_MERGED_TARGET = 30;
+  const CI_FAILURE_TARGET = 0.05;
 
   function el(doc, tag, className, content) {
     const element = doc.createElement(tag);
@@ -391,6 +395,50 @@ const AdminData = (() => {
     target.replaceChildren(...cards);
   }
 
+  function criterion(doc, name, value, target, met, note) {
+    const li = el(doc, "li", "admin-row");
+    const title = el(doc, "span", "admin-title");
+    title.append(el(doc, "strong", null, name), el(doc, "span", null, ` ${value}`));
+    if (note) title.append(el(doc, "span", "admin-meta admin-block", note));
+    const badges = el(doc, "span", "admin-badges");
+    badges.append(
+      met === null ? pill(doc, "no data", "neutral") : pill(doc, met ? "met" : "missed", met ? "ok" : "fail"),
+      el(doc, "span", "admin-muted", `target ${target}`),
+    );
+    li.append(title, badges);
+    return li;
+  }
+
+  function renderExit(doc, data) {
+    const target = doc.getElementById("admin-exit");
+    if (!target) return;
+    const exit = data.exit;
+    const ul = el(doc, "ul", "admin-list");
+    if (exit) {
+      const hours = isCount(exit.hours) ? exit.hours : 24;
+      const wait = isNumber(exit.lead_wait_p90) ? exit.lead_wait_p90 : null;
+      const merge = isNumber(exit.cleared_to_merged_p90) ? exit.cleared_to_merged_p90 : null;
+      ul.append(
+        criterion(doc, "Lead wait, p90:", duration(wait), `< ${LEAD_WAIT_TARGET} min`,
+          wait === null ? null : wait < LEAD_WAIT_TARGET,
+          `From cleared and green to queued, ${isCount(exit.lead_wait_count) ? exit.lead_wait_count : 0} PRs in ${hours} h.`),
+        criterion(doc, "Cleared to merged, p90:", duration(merge), `≤ ${CLEARED_TO_MERGED_TARGET} min`,
+          merge === null ? null : merge <= CLEARED_TO_MERGED_TARGET,
+          `Includes the merge queue's CI, ${isCount(exit.cleared_to_merged_count) ? exit.cleared_to_merged_count : 0} PRs in ${hours} h.`),
+      );
+    } else {
+      ul.append(el(doc, "li", "admin-row admin-empty", "Lead wait: not available in this build."));
+    }
+    const rate = data.ci && isNumber(data.ci.failure_rate) ? data.ci.failure_rate : null;
+    ul.append(
+      criterion(doc, "Real CI failures:", rate === null ? "–" : `${Math.round(rate * 100)} %`,
+        `< ${Math.round(CI_FAILURE_TARGET * 100)} % avoidable`, rate === null ? null : rate < CI_FAILURE_TARGET,
+        "The data can't tell avoidable failures from real ones yet, so this counts every failure in 24 h (rule 97)."),
+      criterion(doc, "Conflicts or ejections waiting over 15 min:", "–", "0", null, "Comes with the pipeline board (#852)."),
+    );
+    target.replaceChildren(ul);
+  }
+
   function renderThroughput(doc, data) {
     const target = doc.getElementById("admin-throughput");
     if (!target) return;
@@ -551,6 +599,7 @@ const AdminData = (() => {
   function render(doc, data, now, fetcher) {
     renderNeeds(doc, data, now);
     renderCards(doc, data, now);
+    renderExit(doc, data);
     renderThroughput(doc, data);
     renderRules(doc, data);
     renderReports(doc, data, fetcher || (() => Promise.reject(new Error("no fetch"))));

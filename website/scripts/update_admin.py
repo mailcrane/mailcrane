@@ -73,6 +73,35 @@ TOKEN = re.compile(
 SYNAPSE_ID = re.compile(r"\bmsg-\d{3,}\b")
 
 Get = Callable[[str], object]
+# GraphQL: (query, variables) -> the answer's "data".
+Query = Callable[[str, dict], object]
+
+REVIEW_STATUS = "mailbot-review/cleared"
+EXIT_HOURS = 24
+LEAD_WAIT_QUERY = """
+query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 50, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number
+        mergedAt
+        timelineItems(last: 5, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT]) {
+          nodes { ... on AddedToMergeQueueEvent { createdAt } }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              status { contexts { context state createdAt creator { login } } }
+              statusCheckRollup { contexts(first: 60) { nodes { ... on CheckRun { name conclusion completedAt } } } }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 def is_safe_text(text: str) -> bool:
@@ -320,6 +349,77 @@ def reports(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
     return rows
 
 
+def lead_wait(query: Query, fleet: str, now: datetime) -> dict:
+    """The exit-criteria timings for PRs merged in the last EXIT_HOURS (the lead's decision on #689).
+
+    - lead wait: from the head being cleared (the fleet account's REVIEW_STATUS, rule 96) and green
+      (ci-ok passed) to the PR entering the merge queue; p90 target < 5 min;
+    - cleared to merged: from that status to the merge; p90 target <= 30 min (it includes the queue's CI).
+    A PR the fleet didn't clear (Renovate, a hand merge) isn't counted. Website PRs have no queue, so
+    they count only for cleared to merged.
+    """
+    since = iso(now - timedelta(hours=EXIT_HOURS))
+    waits: list[float] = []
+    to_merge: list[float] = []
+    after = None
+    for _ in range(10):
+        data = query(LEAD_WAIT_QUERY, {"q": f"repo:{REPOSITORY} is:pr is:merged merged:>={since}", "after": after})
+        search = data.get("search") if isinstance(data, dict) else None
+        if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
+            raise RuntimeError("lead wait: unexpected search answer")
+        for pr in search["nodes"]:
+            if not isinstance(pr, dict):
+                continue
+            merged_at = parse_time(pr.get("mergedAt"))
+            commits = ((pr.get("commits") or {}).get("nodes") or [{}])
+            commit = (commits[-1] or {}).get("commit") or {}
+            contexts = ((commit.get("status") or {}).get("contexts")) or []
+            cleared = [
+                parse_time(c.get("createdAt"))
+                for c in contexts
+                if isinstance(c, dict)
+                and c.get("context") == REVIEW_STATUS
+                and c.get("state") == "SUCCESS"
+                and ((c.get("creator") or {}).get("login") == fleet)
+            ]
+            cleared = [t for t in cleared if t]
+            if not cleared or merged_at is None:
+                continue
+            cleared_at = max(cleared)
+            if merged_at >= cleared_at:
+                to_merge.append((merged_at - cleared_at).total_seconds() / 60)
+            checks = (((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes")) or []
+            green = [
+                parse_time(c.get("completedAt"))
+                for c in checks
+                if isinstance(c, dict) and c.get("name") == "ci-ok" and c.get("conclusion") == "SUCCESS"
+            ]
+            green = [t for t in green if t]
+            queued = [
+                parse_time(e.get("createdAt"))
+                for e in ((pr.get("timelineItems") or {}).get("nodes") or [])
+                if isinstance(e, dict)
+            ]
+            queued = [t for t in queued if t]
+            if not green or not queued:
+                continue
+            ready = max(cleared_at, max(green))
+            last_queued = max(queued)
+            if last_queued >= ready:
+                waits.append((last_queued - ready).total_seconds() / 60)
+        page = search.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            break
+        after = page.get("endCursor")
+    return {
+        "hours": EXIT_HOURS,
+        "lead_wait_p90": percentile(waits, 0.9),
+        "lead_wait_count": len(waits),
+        "cleared_to_merged_p90": percentile(to_merge, 0.9),
+        "cleared_to_merged_count": len(to_merge),
+    }
+
+
 # ---------- The whole file ----------
 
 
@@ -336,6 +436,7 @@ def build(
     website_sha: str | None,
     main_inputs: str | None = None,
     every_report: list | None = None,
+    query: Query | None = None,
 ) -> dict:
     """The admin data. A section that fails is null and named in `errors`; the rest still builds.
 
@@ -356,6 +457,10 @@ def build(
     section("needs_lead", lambda: needs(get, LEAD_LABELS, dropped))
     section("merged", lambda: merged(get, now))
     section("ci", lambda: ci(get, now))
+    if fleet and query is not None:
+        section("exit", lambda: lead_wait(query, fleet, now))
+    else:
+        data["exit"] = None
     if fleet:
         section("rules", lambda: rules(get, fleet, dropped))
         found: list[dict] = []
@@ -505,11 +610,25 @@ def reports_file(every_report: list, now: datetime) -> dict:
     return {"schema": SCHEMA_VERSION, "generated_at": iso(now), "reports": every_report}
 
 
+def github_query(query: str, variables: dict) -> object:
+    """A GraphQL query with the build's token; returns the answer's data."""
+    headers = {"User-Agent": "Mailcrane-admin-data", "Content-Type": "application/json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body = json.dumps({"query": query, "variables": variables}).encode()
+    with urlopen(Request(API + "/graphql", data=body, headers=headers), timeout=30) as response:
+        answer = json.load(response)
+    if not isinstance(answer, dict) or answer.get("errors"):
+        raise RuntimeError("graphql: errors in the answer")
+    return answer.get("data")
+
+
 def main(output: Path = OUTPUT, reports_output: Path = REPORTS_OUTPUT) -> int:
     now = datetime.now(timezone.utc)
     fleet = os.environ.get("FLEET_ACCOUNT", "").strip()
     every_report: list = []
-    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs(), every_report)
+    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs(), every_report, github_query)
     schema = load_schema()
     problems = check(data, schema)
     if problems:

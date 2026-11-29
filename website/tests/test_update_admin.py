@@ -358,3 +358,78 @@ class UpdateAdminTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def pr_node(number, merged, cleared=None, cleared_by=FLEET, green=None, queued=None):
+    statuses = []
+    if cleared:
+        statuses.append({"context": "mailbot-review/cleared", "state": "SUCCESS", "createdAt": cleared,
+                         "creator": {"login": cleared_by}})
+    statuses.append({"context": "qa-gate", "state": "SUCCESS", "createdAt": merged, "creator": {"login": "github-actions"}})
+    checks = [{"name": "lint", "conclusion": "SUCCESS", "completedAt": merged}]
+    if green:
+        checks.append({"name": "ci-ok", "conclusion": "SUCCESS", "completedAt": green})
+    return {
+        "number": number,
+        "mergedAt": merged,
+        "timelineItems": {"nodes": [{"createdAt": queued}] if queued else []},
+        "commits": {"nodes": [{"commit": {"status": {"contexts": statuses},
+                                          "statusCheckRollup": {"contexts": {"nodes": checks}}}}]},
+    }
+
+
+class LeadWaitTest(unittest.TestCase):
+    PAGES = [
+        {"search": {"pageInfo": {"hasNextPage": True, "endCursor": "c1"}, "nodes": [
+            # Cleared 10:00, green 10:05, queued 10:07, merged 10:30: waited 2 min; 30 min to merge.
+            pr_node(1, "2026-11-29T10:30:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:05:00Z",
+                    queued="2026-11-29T10:07:00Z"),
+            # Cleared by someone else: not counted at all (rule 96).
+            pr_node(2, "2026-11-29T10:30:00Z", "2026-11-29T10:00:00Z", cleared_by="outsider",
+                    green="2026-11-29T10:05:00Z", queued="2026-11-29T10:06:00Z"),
+        ]}},
+        {"search": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
+            # A website PR: no queue, so only cleared to merged (10 min).
+            pr_node(3, "2026-11-29T09:10:00Z", "2026-11-29T09:00:00Z"),
+            # Queued (by hand) before it was green: no lead wait; 60 min to merge.
+            pr_node(4, "2026-11-29T11:00:00Z", "2026-11-29T10:00:00Z", green="2026-11-29T10:20:00Z",
+                    queued="2026-11-29T10:10:00Z"),
+            # Green after clearing: the wait starts at green (11:10), queued 11:20 -> 10 min.
+            pr_node(5, "2026-11-29T11:40:00Z", "2026-11-29T11:00:00Z", green="2026-11-29T11:10:00Z",
+                    queued="2026-11-29T11:20:00Z"),
+            # Not cleared (Renovate, a hand merge): not counted.
+            pr_node(6, "2026-11-29T11:00:00Z", green="2026-11-29T10:00:00Z", queued="2026-11-29T10:01:00Z"),
+        ]}},
+    ]
+
+    def fake(self):
+        calls = []
+
+        def query(text, variables):
+            calls.append(variables)
+            return copy.deepcopy(self.PAGES[0 if variables.get("after") is None else 1])
+
+        return query, calls
+
+    def test_lead_wait_and_cleared_to_merged(self) -> None:
+        query, calls = self.fake()
+        exit_ = admin.lead_wait(query, FLEET, NOW)
+        self.assertEqual([c["after"] for c in calls], [None, "c1"])  # follows the pages
+        self.assertIn("merged:>=2026-11-28T12:00:00Z", calls[0]["q"])  # the last 24 hours
+        self.assertEqual(exit_["lead_wait_count"], 2)  # PRs 1 and 5
+        self.assertEqual(exit_["lead_wait_p90"], 10.0)
+        self.assertEqual(exit_["cleared_to_merged_count"], 4)  # PRs 1, 3, 4, 5
+        self.assertEqual(exit_["cleared_to_merged_p90"], 60.0)
+
+    def test_exit_in_the_data_fits_the_schema(self) -> None:
+        query, _ = self.fake()
+        data = admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA, None, None, query)
+        self.assertEqual(data["exit"]["lead_wait_count"], 2)
+        self.assertEqual(admin.check(data, admin.load_schema()), [])
+        # Without a query function (or a fleet account) the section is null, not an error.
+        self.assertIsNone(admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA)["exit"])
+
+    def test_a_bad_answer_is_an_error_not_a_crash(self) -> None:
+        data = admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA, None, None, lambda q, v: {"nope": 1})
+        self.assertIsNone(data["exit"])
+        self.assertIn("exit: RuntimeError", data["errors"])

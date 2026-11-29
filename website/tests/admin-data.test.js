@@ -126,7 +126,7 @@ function fixture() {
   };
 }
 
-const IDS = ["admin-needs", "admin-cards", "admin-throughput", "admin-rules", "admin-reports"];
+const IDS = ["admin-needs", "admin-cards", "admin-exit", "admin-throughput", "admin-rules", "admin-reports"];
 
 function rendered(data, now = NOW, fetcher) {
   const doc = makeDocument(IDS);
@@ -357,4 +357,29 @@ test("reports: none, or not in this build", () => {
   assert.ok(rendered(data).roots["admin-reports"].textContent.includes("No reports yet."));
   data.reports = null;
   assert.ok(rendered(data).roots["admin-reports"].textContent.includes("Not available"));
+});
+
+// ---------- Exit criteria (#689, the lead's decision) ----------
+
+test("exit criteria: each against its target, with met or missed", () => {
+  const data = fixture();
+  data.exit = { hours: 24, lead_wait_p90: 2.5, lead_wait_count: 40, cleared_to_merged_p90: 51.1, cleared_to_merged_count: 60 };
+  data.ci.failure_rate = 0.04;
+  const rows = rendered(data).roots["admin-exit"].children[0].children;
+  const texts = rows.map((r) => r.textContent);
+  assert.ok(texts[0].includes("Lead wait, p90: 3 min") && texts[0].includes("met") && texts[0].includes("< 5 min"), texts[0]);
+  assert.ok(texts[1].includes("51 min") && texts[1].includes("missed") && texts[1].includes("≤ 30 min"), texts[1]);
+  assert.ok(texts[2].includes("4 %") && texts[2].includes("met") && texts[2].includes("can't tell avoidable"), texts[2]);
+  assert.ok(texts[3].includes("no data") && texts[3].includes("#852"), texts[3]);
+});
+
+test("exit criteria: missing data says so instead of claiming a pass", () => {
+  const data = fixture();
+  data.exit = null;
+  data.ci = null;
+  const text = rendered(data).roots["admin-exit"].textContent;
+  assert.ok(text.includes("Lead wait: not available"));
+  const ci = rendered(data).roots["admin-exit"].children[0].children[1].textContent;
+  assert.ok(ci.startsWith("Real CI failures: –") && ci.includes("no data"), ci);
+  assert.ok(!text.includes("met"), text);
 });
