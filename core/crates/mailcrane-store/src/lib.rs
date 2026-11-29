@@ -26,6 +26,20 @@ macro_rules! snoozed_folder_sql {
     };
 }
 
+/// SQL for the folder id a wake of snooze row `s` moves its message to: its original folder while it
+/// still exists, else the account's Inbox by role, else the folder named `INBOX` in any case. The same
+/// rule as mailcrane-core's `wake_destination` and `folder_match::inbox` (#610, #653); ties go
+/// by name, as `list_folders` orders them.
+macro_rules! wake_destination_sql {
+    () => {
+        "COALESCE((SELECT o.id FROM folders o WHERE o.id = s.original_folder_id), \
+         (SELECT i.id FROM folders i WHERE i.account_id = s.account_id AND i.role = 'inbox' \
+          ORDER BY i.remote_name LIMIT 1), \
+         (SELECT i.id FROM folders i WHERE i.account_id = s.account_id \
+          AND lower(i.remote_name) = 'inbox' ORDER BY i.remote_name LIMIT 1))"
+    };
+}
+
 mod error;
 mod migrate;
 mod model;

@@ -196,7 +196,10 @@ pub struct QueuedOps {
 
 /// Whether `message` is a copy that a wake of `account` is moving back right
 /// now (past its first step): the one in Snoozed, or the one in the wake's
-/// destination (its original folder, or the Inbox). Move and expunge of such
+/// destination, chosen as the wake chooses it (`wake_destination_sql!`, #610):
+/// its original folder while that exists, else the Inbox by role, else the
+/// folder named INBOX. A copy in the Inbox isn't locked when the wake goes back
+/// to another folder. Move and expunge of such
 /// a copy are refused until the wake lands ([`StoreError::Waking`]). Other
 /// copies of the same Message-ID, such as Gmail's All Mail or a Sent copy,
 /// can still be moved. The apps ask the same question to disable those
@@ -212,8 +215,9 @@ fn waking_copy(
              ON msg.message_id_header = s.message_id_header \
              JOIN folders f ON f.id = msg.folder_id \
              WHERE msg.id = ?1 AND s.account_id = ?2 AND f.account_id = ?2 \
-             AND s.state = 'to_wake' AND s.step > 0 \
-             AND (f.id = s.original_folder_id OR f.role = 'inbox' OR ",
+             AND s.state = 'to_wake' AND s.step > 0 AND (f.id = ",
+            wake_destination_sql!(),
+            " OR ",
             snoozed_folder_sql!(),
             "))"
         ),
