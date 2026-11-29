@@ -136,6 +136,8 @@ pub(super) const TAG_ATTRIBUTES: &[(&str, &[&str])] = &[
         "th",
         &[
             "align", "valign", "bgcolor", "width", "height", "colspan", "rowspan",
+            // As on `td` (#958).
+            "nowrap",
         ],
     ),
     ("col", &["span", "width"]),
@@ -221,14 +223,15 @@ pub(super) const CSS_PROPERTIES: &[&str] = &[
 
 /// Layout properties kept only with one of their listed keyword values
 /// (#958, the lead's decision): enough for real email layouts (columns that
-/// float, preheaders hidden with `display:none`, cells that clip or wrap),
-/// and nothing that positions content over other content. `position` stays
-/// out.
+/// float, cells that wrap or scroll), and nothing that positions content over
+/// other content or hides it. `position` stays out, and so do `display:none`
+/// and `overflow:hidden`/`clip`: a hidden wrapper would hide a remote image
+/// from the tracker check (#967 review). An image's own `display:none` is
+/// still seen, through the tracker path.
 pub(super) const KEYWORD_CSS_PROPERTIES: &[(&str, &[&str])] = &[
     (
         "display",
         &[
-            "none",
             "block",
             "inline",
             "inline-block",
@@ -241,15 +244,9 @@ pub(super) const KEYWORD_CSS_PROPERTIES: &[(&str, &[&str])] = &[
     ("float", &["left", "right", "none"]),
     ("clear", &["left", "right", "both", "none"]),
     ("box-sizing", &["content-box", "border-box"]),
-    ("overflow", &["visible", "hidden", "clip", "auto", "scroll"]),
-    (
-        "overflow-x",
-        &["visible", "hidden", "clip", "auto", "scroll"],
-    ),
-    (
-        "overflow-y",
-        &["visible", "hidden", "clip", "auto", "scroll"],
-    ),
+    ("overflow", &["visible", "auto", "scroll"]),
+    ("overflow-x", &["visible", "auto", "scroll"]),
+    ("overflow-y", &["visible", "auto", "scroll"]),
     (
         "word-break",
         &["normal", "break-all", "keep-all", "break-word"],

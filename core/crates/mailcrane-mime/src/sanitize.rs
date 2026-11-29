@@ -417,8 +417,10 @@ fn keyword_allowed(name: &str, value: &str) -> bool {
         .is_some_and(|(_, keywords)| keywords.contains(&v))
 }
 
-/// One colour: `#` and 3, 4, 6 or 8 hex digits, a colour name, or an
-/// allow-listed colour function with only numbers inside (#958).
+/// One colour value: `#` and 3, 4, 6 or 8 hex digits, an allow-listed colour
+/// function with only numbers and angle units inside, or one plain keyword
+/// (a colour name, or a harmless one such as `none` or `inherit`) (#958).
+/// Never an image, gradient, position or a second token.
 fn is_colour(value: &str) -> bool {
     let v = squash(value);
     let v = v.strip_suffix("!important").unwrap_or(&v);
@@ -428,8 +430,12 @@ fn is_colour(value: &str) -> bool {
     if let Some((function, rest)) = v.split_once('(') {
         return policy::CSS_FUNCTIONS.contains(&function)
             && rest.strip_suffix(')').is_some_and(|args| {
-                args.chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '%' | '/' | '-'))
+                // Numbers, separators, and `hsl`'s angle units (deg, turn, rad, grad).
+                args.chars().all(|c| {
+                    c.is_ascii_digit()
+                        || matches!(c, '.' | ',' | '%' | '/' | '-')
+                        || "degturnrad".contains(c)
+                })
             });
     }
     !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphabetic())
@@ -661,6 +667,8 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                         continue;
                     };
                     let prop = prop.trim().to_ascii_lowercase();
+                    // A kept `!important` mustn't hide a tracker (#967 self-review).
+                    let (val, _) = split_important(val.trim());
                     if matches!(prop.as_str(), "width" | "height") && tiny(val) {
                         return Some(TrackerKind::Tiny);
                     }

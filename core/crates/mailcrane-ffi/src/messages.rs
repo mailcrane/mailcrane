@@ -510,7 +510,9 @@ fn cid_url(content_id: &str) -> String {
 /// screen; `initial-scale=1` kept it at full size, cut off on the right
 /// (#342). Its CSS also keeps one wide element from zooming the whole message
 /// out under that overview (#958): a `pre` wraps, a table cell may break a long
-/// URL or token, nested quotes don't eat the width, and images never exceed it.
+/// URL or token (`break-word`, so ordinary words stay whole), nested quotes
+/// keep a line and some space but don't eat the width, and images never
+/// exceed it.
 fn html_document(body: &str, allow_remote: bool) -> String {
     let remote = if allow_remote { " https:" } else { "" };
     format!(
@@ -523,8 +525,8 @@ fn html_document(body: &str, allow_remote: bool) -> String {
          <style>body{{margin:16px;overflow-wrap:break-word}}\
          img{{max-width:100%;height:auto}}\
          pre{{white-space:pre-wrap}}\
-         td,th{{overflow-wrap:anywhere}}\
-         blockquote{{margin:0 0 0 .5em;padding-left:.5em}}</style>\
+         td,th{{overflow-wrap:break-word}}\
+         blockquote{{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}}</style>\
          </head><body>{body}</body></html>"
     )
 }
@@ -986,8 +988,8 @@ mod tests {
         // #958: one wide element mustn't zoom the whole message out.
         for rule in [
             "pre{white-space:pre-wrap}",
-            "td,th{overflow-wrap:anywhere}",
-            "blockquote{margin:0 0 0 .5em;padding-left:.5em}",
+            "td,th{overflow-wrap:break-word}",
+            "blockquote{margin:.5em 0 .5em .5em;padding-left:.5em;border-left:2px solid #ccc}",
             "img{max-width:100%;height:auto}",
         ] {
             assert!(html.contains(rule), "missing {rule}");

@@ -576,12 +576,11 @@ fn style_kept(style: &str) -> String {
 fn layout_keywords_are_kept() {
     for (style, kept) in [
         ("display:block", "display:block"),
-        ("display:none", "display:none"),
         ("display:inline-block", "display:inline-block"),
         ("float:left", "float:left"),
         ("clear:both", "clear:both"),
         ("box-sizing:border-box", "box-sizing:border-box"),
-        ("overflow:hidden", "overflow:hidden"),
+        ("overflow:auto", "overflow:auto"),
         ("overflow-x:auto", "overflow-x:auto"),
         ("overflow-y:scroll", "overflow-y:scroll"),
         ("word-break:break-all", "word-break:break-all"),
@@ -603,6 +602,10 @@ fn layout_properties_with_other_values_are_dropped() {
         "clear:everything",
         "box-sizing:padding-box",
         "overflow:overlay",
+        // Hiding a wrapper would hide a remote image from the tracker check (#967 review).
+        "display:none",
+        "overflow:hidden",
+        "overflow-y:clip",
         "word-break:auto-phrase",
         "overflow-wrap:url(x)",
         // Still dropped entirely: it could put content over other content.
@@ -688,6 +691,10 @@ fn a_trailing_important_is_kept_and_nothing_hides_behind_it() {
         ("width:100% !important", "width:100% !important"),
         ("max-width:600px!important", "max-width:600px !important"),
         ("display:block ! IMPORTANT", "display:block !important"),
+        (
+            "background:hsl(210deg 50% 50%)",
+            "background:hsl(210deg 50% 50%)",
+        ),
         ("background:#fff !important", "background:#fff !important"),
     ] {
         let out = style_kept(style);
@@ -704,5 +711,96 @@ fn a_trailing_important_is_kept_and_nothing_hides_behind_it() {
     ] {
         let out = style_kept(style);
         assert!(!out.contains("style="), "{style} survived: {out}");
+    }
+}
+
+#[test]
+fn a_tracker_hidden_or_shrunk_with_important_is_still_removed() {
+    // #967 self-review: the kept `!important` mustn't hide a tracking pixel from the second stage.
+    for style in [
+        "display:none !important",
+        "visibility:hidden !important",
+        "opacity:0 !important",
+        "width:1px !important;height:1px !important",
+    ] {
+        let out = run(
+            &format!("<p>x</p><img src=\"https://t.example.org/p.gif\" style=\"{style}\">"),
+            true,
+        );
+        assert!(
+            !out.html.contains("t.example.org"),
+            "{style}: tracker kept: {}",
+            out.html
+        );
+        assert_eq!(out.trackers_removed, 1, "{style}: not counted");
+    }
+}
+
+/// The body of a single-part text/html `.eml` fixture in `tests/fixtures/mime/`.
+fn layout_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read_to_string(&path)?.replace("\r\n", "\n");
+    let (_, body) = raw.split_once("\n\n").ok_or("no body")?;
+    Ok(body.to_owned())
+}
+
+#[test]
+fn the_layout_fixtures_keep_their_layout() -> R {
+    // #958: the five synthetic layouts, sanitised: what their layout depends on survives.
+    let news = run(&layout_fixture("layout-newsletter-600.eml")?, false).html;
+    for kept in [
+        "width=\"600\"",
+        "max-width:600px",
+        "display:inline-block",
+        "background:#1a73e8",
+    ] {
+        assert!(news.contains(kept), "newsletter lost {kept}");
+    }
+    let receipt = run(&layout_fixture("layout-receipt-nested.eml")?, false).html;
+    assert!(receipt.contains("nowrap"), "receipt lost nowrap");
+    assert!(receipt.contains("<pre"), "receipt lost its pre");
+    let responsive = run(&layout_fixture("layout-responsive-media.eml")?, false).html;
+    assert!(
+        !responsive.contains("@media (") && !responsive.contains("class="),
+        "style or class kept: {responsive}"
+    );
+    assert!(
+        responsive.contains("display:inline-block"),
+        "inline layout lost"
+    );
+    let center = run(&layout_fixture("layout-center-align.eml")?, false).html;
+    for kept in ["align=\"left\"", "hspace=\"8\"", "vspace=\"4\""] {
+        assert!(center.contains(kept), "center-align lost {kept}");
+    }
+    let simple = run(&layout_fixture("layout-simple.eml")?, false).html;
+    assert_eq!(simple.matches("<blockquote").count(), 3, "quotes lost");
+    Ok(())
+}
+
+#[test]
+fn a_wrapper_cant_hide_a_remote_image_from_the_tracker_check() {
+    // #967 review: `display:none` or `overflow:hidden` on a wrapper isn't kept, so it can't hide an image.
+    for wrapper in [
+        "display:none",
+        "height:0;overflow:hidden",
+        "max-height:0;overflow:clip",
+    ] {
+        let out = run(
+            &format!("<div style=\"{wrapper}\"><img src=\"https://t.example.org/o.gif\" width=\"300\" height=\"200\"></div>"),
+            true,
+        );
+        assert!(
+            !out.html.contains("display:none"),
+            "{wrapper}: {}",
+            out.html
+        );
+        assert!(
+            !out.html.contains("overflow:hidden") && !out.html.contains("overflow:clip"),
+            "{wrapper}: {}",
+            out.html
+        );
     }
 }
