@@ -887,6 +887,8 @@ impl<'a> JmapSyncer<'a> {
     /// Forgets every folder's emails and the Email state, so each folder
     /// fills again on its next sync.
     fn start_over(&self) -> Result<(), SyncError> {
+        // Everything is read again: nothing is held back any more (#841 review).
+        self.store.clear_held_syncs(&self.held_scope())?;
         for (folder, _) in self.store.jmap_mailboxes(self.account)? {
             let dropped = self.store.forget_folder(folder)?;
             self.listener

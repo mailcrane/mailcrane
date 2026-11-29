@@ -1161,3 +1161,40 @@ async fn a_change_held_past_the_limit_is_owed_and_paid_once_the_action_is_gone()
         );
     }
 }
+
+/// #841 review: the refresh and background-sync path (`sync_folder`) pays
+/// owed flags too, not only IDLE's inbox (`sync_changes`).
+#[tokio::test]
+async fn a_refresh_pays_owed_flags() {
+    let imap = fake(5, None, &[]).await;
+    let mailbox = imap.mailbox();
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    let id = message_id(&store, folder, 2);
+    crate::actions::apply_action(
+        &store,
+        &[id],
+        crate::actions::Action::MarkRead,
+        ACTION_NOW,
+        &events,
+    )
+    .expect("applies");
+    mailbox.add_flag(INBOX, 2, "\\Flagged").await;
+    for _ in 0..=super::HOLD_SYNCS {
+        refresh(&store, &mut session, &events, account, folder).await;
+    }
+    assert!(crate::actions::undo(&store, id, &events).expect("undo"));
+    refresh(&store, &mut session, &events, account, folder).await;
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+}
+
+#[test]
+fn owed_uids_are_fetched_in_runs_of_consecutive_uids() {
+    assert_eq!(
+        super::uid_runs(&[480_000, 12, 13, 14, 20, 12]),
+        [(12, 14), (20, 20), (480_000, 480_000)]
+    );
+    assert!(super::uid_runs(&[]).is_empty());
+}

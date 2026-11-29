@@ -97,17 +97,28 @@ impl FolderSyncer<'_> {
     /// whose `UIDVALIDITY` changed, gets a first sync instead. On failure
     /// everything already stored is kept, and a `SyncError` event is sent.
     pub async fn sync_changes(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
-        let mut result = self.sync_changes_inner(folder).await;
-        if let Ok(report) = &mut result {
-            // While the folder is still selected: flags owed since the cursor
-            // moved past a long-held change (#708). Best effort: what isn't
-            // read now stays owed for the next sync.
+        let result = self.sync_changes_inner(folder).await;
+        self.report(result)
+    }
+
+    /// [`Self::sync_strategy`], then the flags owed since the cursor moved
+    /// past a long-held change (#708), while the folder is still selected.
+    /// Every path that syncs a folder's changes comes through here: IDLE's
+    /// inbox, a refresh and background sync (#841 review).
+    pub(super) async fn sync_changes_inner(
+        &mut self,
+        folder: FolderId,
+    ) -> Result<SyncReport, SyncError> {
+        let mut report = self.sync_strategy(folder).await?;
+        // Not selected (not selectable): nothing to read the owed flags from.
+        if report.strategy != Strategy::NotSelectable {
+            // Best effort: what isn't read now stays owed for the next sync.
             match self.pay_owed_flags(folder).await {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
-                Err(e) => tracing::debug!(folder = folder.0, error = %e, "owed flags not read yet"),
+                Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
             }
         }
-        self.report(result)
+        Ok(report)
     }
 
     /// Re-reads the flags of `folder`'s owed messages that nothing is queued
@@ -118,18 +129,27 @@ impl FolderSyncer<'_> {
             return Ok(0);
         }
         let uids: Vec<u32> = ready.iter().map(|(_, uid)| *uid).collect();
-        let fetched = self.fetch_flags_windowed(&uids).await?;
+        // Only the owed UIDs, in runs of consecutive ones: never one range over
+        // everything between two far-apart UIDs (#612, #841 review).
+        let mut fetched = FetchedFlags::default();
+        for (low, high) in uid_runs(&uids) {
+            let part = self.session.uid_fetch_flags(low, high, None).await?;
+            fetched.updates.extend(part.updates);
+            fetched.skipped.extend(part.skipped);
+        }
         let wanted: HashSet<u32> = uids.iter().copied().collect();
         let rows: Vec<RemoteFlags> = to_rows(&fetched, u32::MAX)
             .into_iter()
             .filter(|row| wanted.contains(&row.uid))
             .collect();
+        let read: HashSet<u32> = rows.iter().map(|row| row.uid).collect();
         let applied = self.apply(folder, &[], &rows)?;
-        // A row that a new action holds again stays owed.
+        // Paid only when its flags were read and stored: a UID skipped or not
+        // returned stays owed (#841 review), and so does one a new action holds.
         let paid: Vec<_> = ready
             .iter()
+            .filter(|(id, uid)| read.contains(uid) && !applied.held_ids.contains(id))
             .map(|(id, _)| *id)
-            .filter(|id| !applied.held_ids.contains(id))
             .collect();
         self.store.flags_paid(&paid)?;
         Ok(applied.changed)
@@ -166,10 +186,7 @@ impl FolderSyncer<'_> {
         Ok(true)
     }
 
-    pub(super) async fn sync_changes_inner(
-        &mut self,
-        folder: FolderId,
-    ) -> Result<SyncReport, SyncError> {
+    async fn sync_strategy(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
         if !self.selectable(folder)? {
             return Ok(SyncReport {
                 strategy: Strategy::NotSelectable,
@@ -242,6 +259,9 @@ impl FolderSyncer<'_> {
         info: &SelectInfo,
     ) -> Result<SyncReport, SyncError> {
         let new = self.fill_newest(folder, info).await?;
+        // A folder filled again holds nothing back yet (#841 review).
+        self.store
+            .clear_held_syncs(&format!("folder:{}", folder.0))?;
         Ok(SyncReport {
             strategy: Strategy::Initial,
             new,
@@ -521,4 +541,19 @@ pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// `uids` as runs of consecutive UIDs, `(low, high)`, sorted.
+fn uid_runs(uids: &[u32]) -> Vec<(u32, u32)> {
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for uid in sorted {
+        match runs.last_mut() {
+            Some((_, high)) if high.checked_add(1) == Some(uid) => *high = uid,
+            _ => runs.push((uid, uid)),
+        }
+    }
+    runs
 }
