@@ -100,6 +100,16 @@ try {
     Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-z')) 'an explicit -KeepHours overrides the low-space cutoff'
     & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-z -Targets none -CargoOnly -Apply -FreeGB 40 | Out-Null
     Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-z')) 'under 50 GB: units over 6 h beyond the newest 8 go'
+
+    # Under 40 GB free (#795) the cutoff is 2 h. Fresh units: 12 aged 0.5 to about 5.5 h, so with 8
+    # kept (0.5-3.7 h) the 4 oldest (4.1-5.5 h, all over 2 h) go; at 45 GB (the 6-h tier) none of them would.
+    for ($i = 0; $i -lt 12; $i++) { New-Unit (Join-Path $build ("mailcrane-w\{0:x16}" -f (600 + $i))) (0.5 + 0.45 * $i) }
+    $crit = & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-w -Targets none -CargoOnly -FreeGB 30
+    Assert-Equal $true (($crit -join "`n") -match 'under 40 GB free .*cutoff is 2 h') 'under 40 GB says the cutoff is 2 h'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-w -Targets none -CargoOnly -Apply -FreeGB 45 | Out-Null
+    Assert-Equal 12 (Get-Count (Join-Path $build 'mailcrane-w')) 'at 45 GB the 6-h tier keeps units under 6 h'
+    & powershell -NoProfile -File $sweep -WorktreesDir $fixture -Crates mailcrane-w -Targets none -CargoOnly -Apply -FreeGB 30 | Out-Null
+    Assert-Equal 8 (Get-Count (Join-Path $build 'mailcrane-w')) 'under 40 GB: units over 2 h beyond the newest 8 go'
 } finally {
     Remove-Item Env:MAILCRANE_HEAVY -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
