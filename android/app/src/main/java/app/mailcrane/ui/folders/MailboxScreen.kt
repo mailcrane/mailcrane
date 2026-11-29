@@ -132,9 +132,9 @@ fun MailboxScreen(
             }
             val saved = rememberSaveableStateHolder()
             var showSettings by rememberSaveable { mutableStateOf(false) }
-            // The Rules screen (M4-09), opened from Settings or from a message.
+            // The Rules screen (M4-09), opened from a message; Settings opens each account's from its page.
             var showRules by rememberSaveable { mutableStateOf(false) }
-            // The account the Rules screen belongs to, named on its row and its top bar (#500).
+            // The account the Rules screen belongs to, named on its top bar (#500).
             val rulesAccount = accounts.firstOrNull { it.id == accountId }?.let(::accountName)
             var ruleFrom by rememberSaveable { mutableStateOf<String?>(null) }
             var showDrafts by rememberSaveable { mutableStateOf(false) }
@@ -197,8 +197,6 @@ fun MailboxScreen(
                     onAddAccount = onAddAccount,
                     onRemoveAccount = onRemoveAccount,
                     onAccountsChanged = onAccountsChanged,
-                    onOpenRules = { showRules = true },
-                    rulesAccount = rulesAccount,
                 )
                 return
             }

@@ -902,4 +902,17 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="account_page_security_starttls">STARTTLS</string>
     <string name="account_page_server_failed">Couldn’t read this account’s server settings.</string>
     <string name="account_page_details_failed">Couldn’t read how this account signs in.</string>
+    <!-- Settings groups (#772 part 2) -->
+    <string name="settings_accounts_count">Accounts (%1$d)</string>
+    <string name="settings_status_grouped">Grouped by conversation</string>
+    <string name="settings_status_not_grouped">One row per message</string>
+    <string name="settings_status_undo_send">Undo send: %1$s</string>
+    <string name="settings_status_swipe">Right: %1$s · Left: %2$s</string>
+    <string name="settings_status_on">On</string>
+    <string name="settings_status_off">Off</string>
+    <string name="settings_status_pair">%1$s · %2$s</string>
+    <string name="settings_status_app_lock_on">App lock on</string>
+    <string name="settings_status_app_lock_off">App lock off</string>
+    <string name="settings_status_blocked">Off in your phone’s settings</string>
+    <string name="settings_privacy_header">Privacy</string>
 </resources>
