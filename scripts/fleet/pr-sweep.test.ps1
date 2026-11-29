@@ -180,6 +180,57 @@ function SeatRow([string] $S) { $seatRows | Where-Object { $_.Seat -eq $S } }
 Check (-not (SeatRow 'dev1') -and -not (SeatRow 'dev3') -and -not (SeatRow 'qa')) 'seats with an item in progress, in review or in QA are not idle'
 Check ((SeatRow 'dev2').Next -match '^#102 ') "idle dev2 gets the oldest free, unblocked dev2-lane issue (got '$((SeatRow 'dev2').Next)')"
 Check ((SeatRow 'docs').Next -match '^#104 ' -and (SeatRow 'docs').Why -match 'skipped #103 overlaps #620 \(docs/fleet.md\)') "docs skips the issue that overlaps an open fleet PR, naming it (got '$((SeatRow 'docs').Why)')"
+# Rule 114 (#929): idle means nothing on GitHub shows the seat at work, not only no board task.
+$sigNow = [datetime]'2026-11-29T11:30:00Z'
+$sigData = @{
+    data = @{
+        repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+        organization = @{ projectV2 = @{ items = @{ nodes = @(
+                        (Item 924 'dev2' 'Ready'),       # dev2's PR: no In progress status (stale), but pushed 5 min ago
+                        (Item 925 'dev1' 'Ready'),       # dev1's PR: last push 30 min ago, nothing waiting on dev1
+                        (Item 926 'docs' 'Ready'),       # docs' PR: waits on its owner (CI red)
+                        (Item 927 'dev3' 'Ready')) } } } # dev3's PR: held with wip, pushed long ago
+    }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$prRows = @(
+    [pscustomobject]@{ PR = 924; Waiting = 'review'; PushedAt = $sigNow.AddMinutes(-5) },
+    [pscustomobject]@{ PR = 925; Waiting = 'review'; PushedAt = $sigNow.AddMinutes(-30) },
+    [pscustomobject]@{ PR = 926; Waiting = 'owner'; PushedAt = $sigNow.AddMinutes(-90) },
+    [pscustomobject]@{ PR = 927; Waiting = 'owner (wip)'; PushedAt = $sigNow.AddHours(-5) },
+    [pscustomobject]@{ PR = 928; Waiting = 'QA'; PushedAt = $sigNow.AddMinutes(-60) })
+$idle = Get-SeatRows $sigData $prRows $sigNow
+function IdleRow([string] $S) { $idle | Where-Object { $_.Seat -eq $S } }
+Check (-not (IdleRow 'dev2')) 'a seat with a stale board status but a push 5 min ago is not idle'
+Check ((IdleRow 'dev1') -and (IdleRow 'dev1').Evidence -match 'no push in 20 min \(last push #925 at 11:00\)') "a seat with no task and no push for 30 min is idle, with the evidence (got '$((IdleRow 'dev1').Evidence)')"
+Check (-not (IdleRow 'docs')) 'a seat with a PR waiting on it is not idle'
+Check ((IdleRow 'dev3') -and (IdleRow 'dev3').Evidence -match 'last push #927') 'a held wip PR alone does not make its seat busy'
+Check (-not (IdleRow 'qa')) 'QA is busy while a PR waits for QA'
+$busy = (Get-SeatSignals $sigData $prRows $sigNow).Busy
+Check ((@($busy['dev2']) -join ',') -eq '#924 pushed 11:25' -and (@($busy['docs']) -join ',') -match '#926 waits on it \(owner\)') 'each busy seat gets its evidence'
+Check ((@($busy['qa']) -join ',') -eq '#928 waits for QA') "QA's evidence names the PR"
+
+# #929: a PR with no board Seat takes its seat from an Owner line the fleet account wrote and last
+# edited (rule 96); a recent push on a PR nobody's seat claims is listed as unattributed.
+$ownData = @{
+    data = @{
+        repository = @{ pullRequests = @{ nodes = @(
+                    @{ number = 940; body = "Closes #1`nOwner: mailbot.dev2"; author = @{ login = 'fleet-bot' }; editor = $null },
+                    @{ number = 941; body = "Owner: mailbot.dev1"; author = @{ login = 'fleet-bot' }; editor = @{ login = 'outsider' } },
+                    @{ number = 942; body = "Owner: mailbot.dev3"; author = @{ login = 'outsider' }; editor = $null },
+                    @{ number = 943; body = 'no owner line'; author = @{ login = 'fleet-bot' }; editor = $null }) }
+            readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+        organization = @{ projectV2 = @{ items = @{ nodes = @() } } }
+    }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$ownRows = @(940, 941, 942, 943 | ForEach-Object { [pscustomobject]@{ PR = $_; Waiting = 'review'; PushedAt = $sigNow.AddMinutes(-3) } })
+$own = Get-SeatSignals $ownData $ownRows $sigNow 'fleet-bot'
+Check ((@($own.Busy['dev2']) -join ',') -eq '#940 pushed 11:27') "the fleet's own Owner line gives the PR's seat"
+Check (-not $own.Busy.ContainsKey('dev1')) 'an Owner line edited by someone else is ignored'
+Check (-not $own.Busy.ContainsKey('dev3')) "an outsider's Owner line is ignored"
+Check ((@($own.Unattributed) -join ',') -eq '941,942,943') "recent pushes nobody's seat claims are listed as unattributed (got '$(@($own.Unattributed) -join ',')')"
+$ownIdle = Get-SeatRows $ownData $ownRows $sigNow 'fleet-bot'
+Check ((@($ownIdle | Where-Object { $_.Seat -eq 'dev1' })).Evidence -match 'unattributed recent push: #941, #942, #943') 'an idle row warns about unattributed pushes'
+
 $decisionRows = Get-DecisionRows $seatData $now
 Check (($decisionRows | ForEach-Object { $_.Item }) -join ',' -eq '690,691') 'decisions are listed oldest first'
 $d690 = $decisionRows | Where-Object { $_.Item -eq 690 }
