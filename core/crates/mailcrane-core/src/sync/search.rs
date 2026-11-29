@@ -40,6 +40,9 @@ impl FolderSyncer<'_> {
         if query.flagged {
             keys.push(SearchKey::Flagged);
         }
+        // Colour flags the server stores (#262); ones kept on this device only
+        // are found by the local search.
+        keys.extend(query.labels.iter().map(|l| SearchKey::Keyword(l.keyword())));
         if keys.is_empty() {
             return Ok(0);
         }

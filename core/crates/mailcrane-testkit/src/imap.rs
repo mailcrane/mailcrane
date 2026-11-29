@@ -1242,7 +1242,7 @@ fn in_uid_set(set: &str, uid: u32, max: u32) -> bool {
 }
 
 /// Whether message `m` matches every search key in `keys` (TEXT, FROM, TO,
-/// SUBJECT with one-word values; UNSEEN; FLAGGED). Case-insensitive
+/// SUBJECT with one-word values; KEYWORD; UNSEEN; FLAGGED). Case-insensitive
 /// substring matches, like most servers.
 fn search_keys_match(m: &crate::mailbox::Message, keys: &[&str]) -> bool {
     let text = String::from_utf8_lossy(&m.raw).to_lowercase();
@@ -1274,6 +1274,10 @@ fn search_keys_match(m: &crate::mailbox::Message, keys: &[&str]) -> bool {
                 }
                 continue;
             }
+            // RFC 9051 §6.4.4: a keyword, matched without case.
+            "KEYWORD" => value
+                .as_ref()
+                .is_some_and(|v| m.flags.iter().any(|f| f.eq_ignore_ascii_case(v))),
             _ => false,
         };
         if !ok {
