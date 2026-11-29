@@ -71,7 +71,13 @@ $env:QA_SHOTS_ROOT = $root
 $env:FAKE_DIR = $dir
 $env:DEV_SYNC_SEAT = 'mailbot.qa'
 $calls = Join-Path $dir 'calls.txt'
-function Invoke-Shots([string[]] $Arguments) {
+$manifest = Join-Path $root 'qa-shots-manifest.txt'
+# A live run as QA does it (#936): a -DryRun first, which writes the manifest, then the run itself. -Raw
+# runs exactly the arguments given, for the manifest's own checks.
+function Invoke-Shots([string[]] $Arguments, [switch] $Raw) {
+    if (-not $Raw -and $Arguments -notcontains '-DryRun') {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $script @($Arguments + '-DryRun') | Out-Null
+    }
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
     Get-ChildItem $dir -Filter 'body-*.md' | Remove-Item
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script @Arguments) -join "`n"
@@ -137,6 +143,38 @@ try {
     Check (@($r.Calls -match '^put .*/contents/pr-702/3333333/fresh\.png').Count -eq 1) "the folder name's SHA is the commit shown:`n$($r.Calls -join "`n")"
     Check ($r.Out -match '#701 already has a qa-shots comment; skipped') 'a PR already posted is skipped'
     Check (@($r.Calls -match '^put .*/contents/pr-703/703/nosha\.png').Count -eq 1) "a folder with no SHA goes under its own name, never pr-<n>//:`n$($r.Calls -join "`n")"
+
+    # #936: what QA reviews is exactly what goes up.
+    Remove-Item -LiteralPath $manifest -ErrorAction SilentlyContinue
+    $r = Invoke-Shots @('-Pr', '893') -Raw
+    Check ($r.Code -eq 2 -and $r.Out -match "no reviewed manifest" -and $r.Calls.Count -eq 0) "a live run without a manifest is refused (got $($r.Code)):`n$($r.Out)"
+    Remove-Item (Join-Path $dir 'comments-893.json') -ErrorAction SilentlyContinue
+    $r = Invoke-Shots @('-Pr', '893', '-DryRun') -Raw
+    $listed = @(Get-Content $manifest | Where-Object { $_ -and -not $_.StartsWith('#') })
+    Check (($listed -join '|') -eq '893-abc1234/inbox_light.webp|893-abc1234/settings-dark-2.0x.png' -and $r.Calls.Count -eq 0) "the dry run writes exactly the images it would upload, and uploads nothing (got '$($listed -join '|')')"
+    # QA rejects one image: only the other goes up.
+    @('# reviewed', '893-abc1234/inbox_light.webp') | Set-Content -Encoding UTF8 $manifest
+    $r = Invoke-Shots @('-Pr', '893') -Raw
+    Check ((($r.Calls -match '^put ') -join '|') -eq 'put repos/mailcrane/qa-screenshots/contents/pr-893/abc1234/inbox_light.webp 100') "a path removed from the manifest isn't uploaded (got $($r.Calls -join '|'))"
+    Check ($r.Out -match 'skipped 893-abc1234/settings-dark-2\.0x\.png: not in the reviewed manifest') 'the skipped image is named'
+    Check (-not (Test-Path $manifest)) 'the manifest is deleted after the live run'
+    # A folder the dry run didn't list (QA added it afterwards) is skipped, not uploaded.
+    @('893-abc1234/inbox_light.webp') | Set-Content -Encoding UTF8 $manifest
+    New-Png (Join-Path $root '704-5555555/late.png')
+    ('{"state":"OPEN","mergedAt":null,"headRefOid":"5555555aa"}') | Set-Content (Join-Path $dir 'pr-704.json')
+    $r = Invoke-Shots @('-Backfill') -Raw
+    Check (@($r.Calls -match 'pr-704').Count -eq 0 -and $r.Out -match '#704 skipped: none of its images are in the reviewed manifest') "the live run covers the dry-run set and nothing else:`n$($r.Out)"
+    # withheld/ never goes up, even when someone lists it.
+    New-Png (Join-Path $root '893-abc1234/withheld/keyboard.png')
+    $r = Invoke-Shots @('-Pr', '893', '-Dir', '893-abc1234/withheld', '-DryRun') -Raw
+    Check (-not ((Get-Content $manifest -Raw) -match 'withheld')) "a withheld folder is never listed:`n$(Get-Content $manifest -Raw)"
+    @('893-abc1234/withheld/keyboard.png') | Set-Content -Encoding UTF8 $manifest
+    $r = Invoke-Shots @('-Pr', '893', '-Dir', '893-abc1234/withheld') -Raw
+    Check (@($r.Calls -match 'withheld').Count -eq 0) "withheld/ is never uploaded, even when the manifest names it:`n$($r.Calls -join "`n")"
+    # A manifest line pointing outside qa-artifacts is ignored.
+    @('../outside/secret.png', '893-abc1234/inbox_light.webp') | Set-Content -Encoding UTF8 $manifest
+    $r = Invoke-Shots @('-Pr', '893', '-Dir', '893-abc1234') -Raw
+    Check (@($r.Calls -match 'secret').Count -eq 0) 'a manifest path outside qa-artifacts is ignored'
 } finally {
     Remove-Item Env:\QA_SHOTS_GH, Env:\QA_SHOTS_ROOT, Env:\FAKE_DIR, Env:\DEV_SYNC_SEAT, Env:\FAKE_PUT_FAIL, Env:\FAKE_COMMENT_FAIL -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue
