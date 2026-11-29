@@ -90,7 +90,7 @@
 //! `start_snooze_move_if`). The wake then finds Snoozed empty and cleans up
 //! nothing that isn't its own.
 
-use super::{format_keyword, snoozed_folder, KEYWORD_PREFIX, SNOOZED_FOLDER_NAME};
+use super::{format_keyword, snoozed_folder, KEYWORD_PREFIX};
 use crate::actions::backoff_secs;
 use crate::events::{CoreEvent, EventListener};
 use crate::sync::SyncError;
@@ -560,7 +560,17 @@ async fn ensure_snoozed_folder(
     if let Some(f) = snoozed_folder(store, account).map_err(store_err)? {
         return Ok(f);
     }
-    session.create_folder(SNOOZED_FOLDER_NAME).await?;
+    // Under the personal namespace (#940 review): a Courier-style server takes only `INBOX.Snoozed`.
+    // The server's NAMESPACE answer if it gives one, else what the folder list suggests.
+    let namespace = match session.personal_namespace().await {
+        Ok(Some(prefix)) => Some(prefix),
+        _ => {
+            crate::folder_admin::derive_namespace(&store.list_folders(account).map_err(store_err)?)
+        }
+    };
+    session
+        .create_folder(&crate::folder_match::snoozed_name_for(namespace.as_deref()))
+        .await?;
     let listed = session.list_folders().await?;
     save_folders(store, account, &listed).map_err(|e| match e {
         ImapError::Store(e) => store_err(e),

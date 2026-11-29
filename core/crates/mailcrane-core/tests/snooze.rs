@@ -1499,3 +1499,63 @@ async fn a_resnooze_while_waking_is_refused_until_the_wake_lands() {
         assert_eq!(keywords, vec![&new_keyword], "{name}: only the new keyword");
     }
 }
+
+/// #940 review: a Courier-style server keeps every personal folder under `INBOX.` and refuses a
+/// top-level `CREATE Snoozed`. The snooze creates `INBOX.Snoozed`, finds it and parks the message.
+#[tokio::test]
+async fn on_a_courier_style_server_snoozed_is_created_under_inbox() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .namespace("INBOX.", '.')
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .folder("INBOX.Sent", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    let message = visible(&store, inbox)[0];
+    snooze(&store, &[message], WAKE, &Quiet).expect("snooze");
+    let report = run_sync(&imap, &store, account, NOW).await;
+    assert_eq!(report.snoozed, 1, "{report:?}");
+    assert!(imap.mailbox().messages("INBOX").await.is_empty());
+    assert_eq!(imap.mailbox().messages("INBOX.Snoozed").await.len(), 1);
+    assert!(
+        !imap
+            .mailbox()
+            .folder_names()
+            .await
+            .iter()
+            .any(|n| n == "Snoozed"),
+        "no top-level folder"
+    );
+}
+
+/// #940 review: on a Dovecot-style account (namespace "") a user's own `INBOX/Snoozed` isn't
+/// Mailcrane's: the snooze makes a top-level `Snoozed`, and the user's folder is left alone.
+#[tokio::test]
+async fn a_users_own_inbox_snoozed_folder_is_left_alone() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .folder("INBOX/Snoozed", vec![raw("Mine", "mine@example.net")])
+        .folder("Work", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    let users = folder(&store, account, "INBOX/Snoozed");
+    assert_eq!(visible(&store, users).len(), 1, "the user's message shows");
+    let message = visible(&store, inbox)[0];
+    snooze(&store, &[message], WAKE, &Quiet).expect("snooze");
+    run_sync(&imap, &store, account, NOW).await;
+    assert_eq!(imap.mailbox().messages("Snoozed").await.len(), 1);
+    assert_eq!(
+        imap.mailbox().messages("INBOX/Snoozed").await.len(),
+        1,
+        "untouched"
+    );
+}

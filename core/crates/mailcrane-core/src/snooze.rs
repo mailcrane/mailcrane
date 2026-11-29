@@ -88,7 +88,8 @@ pub fn snooze(
         let folder = store
             .get_folder(header.details.folder_id)?
             .ok_or(SnoozeError::UnknownMessage)?;
-        let in_snoozed = crate::folder_match::is_snoozed(&folder);
+        let folders = store.list_folders(folder.details.account_id)?;
+        let in_snoozed = crate::folder_match::is_snoozed(&folders, &folder);
         plans.push((
             NewSnooze {
                 account_id: folder.details.account_id,
@@ -145,7 +146,8 @@ pub fn unsnooze(
             if !accounts.contains(&folder.details.account_id) {
                 accounts.push(folder.details.account_id);
             }
-            if crate::folder_match::is_snoozed(&folder) {
+            let folders = store.list_folders(folder.details.account_id)?;
+            if crate::folder_match::is_snoozed(&folders, &folder) {
                 store.set_message_hidden(*id, true)?;
             }
             listener.on_event(CoreEvent::MessagesChanged {

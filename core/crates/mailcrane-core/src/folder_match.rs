@@ -1,13 +1,17 @@
 //! One definition each of "the account's Inbox" and "Mailcrane's Snoozed folder" (#653).
 //!
 //! Before, the Snoozed folder was matched three ways (the whole name, the last segment of any path,
-//! and SQL on the whole name), so on a server that puts personal folders under `INBOX.` the snooze
+//! and SQL on the whole name), so on a server that keeps personal folders under `INBOX.` the snooze
 //! code couldn't find the `INBOX.Snoozed` it had just created. And "the Inbox by role, else by name"
 //! was copied in four places. Everything uses these now; the store's SQL uses
-//! `mailcrane_store`'s `snoozed_folder_sql!`, which a test keeps equal to [`is_snoozed`].
+//! `mailcrane_store`'s `snoozed_folder_sql!`, which a test keeps equal to [`snoozed`].
+//!
+//! The Snoozed folder is decided per account, never per folder (#940 review): at most one folder of
+//! an account is it, so a second folder with a similar name is never taken for it.
 
 use mailcrane_store::{Folder, FolderRole};
 
+use crate::folder_admin::derive_namespace;
 use crate::snooze::SNOOZED_FOLDER_NAME;
 
 /// The account's Inbox among `folders`: the one with the Inbox role, otherwise the one named
@@ -23,66 +27,42 @@ pub fn inbox(folders: &[Folder]) -> Option<&Folder> {
         })
 }
 
-/// Whether `folder` is Mailcrane's Snoozed folder: see [`is_snoozed_name`].
-pub fn is_snoozed(folder: &Folder) -> bool {
-    is_snoozed_name(
-        &folder.details.remote_name,
-        folder.details.delimiter.as_deref(),
-    )
-}
-
-/// Whether a server name is Mailcrane's Snoozed folder: `Snoozed` (any case) at the top, or directly
-/// under `INBOX` on servers that keep personal folders there (`INBOX.Snoozed`, `INBOX/Snoozed`;
-/// RFC 9051 §5.1, the personal namespace). A folder called Snoozed anywhere else (`Work/Snoozed`) is
-/// the user's own.
-pub fn is_snoozed_name(remote_name: &str, delimiter: Option<&str>) -> bool {
-    if remote_name.eq_ignore_ascii_case(SNOOZED_FOLDER_NAME) {
-        return true;
-    }
-    // One character, as RFC 9051 §6.3.9 defines the hierarchy delimiter.
-    let Some(d) = delimiter.filter(|d| d.chars().count() == 1) else {
-        return false;
-    };
-    remote_name.split_once(d).is_some_and(|(parent, child)| {
-        parent.eq_ignore_ascii_case("INBOX") && child.eq_ignore_ascii_case(SNOOZED_FOLDER_NAME)
-    })
-}
-
-/// The account's Snoozed folder among `folders`: the top-level one if there is one, else the one
-/// under `INBOX`.
+/// The account's Snoozed folder among `folders` (all of one account's): `Snoozed` (any case) at
+/// the top if there is one; otherwise `INBOX<d>Snoozed`, but only on an account whose personal
+/// folders all live under `INBOX<d>` (a Courier-style personal namespace, RFC 9051 §6.3.10, as
+/// [`derive_namespace`] reads it from the folder list). On other servers (Dovecot's namespace is
+/// `""`) an `INBOX/Snoozed` is the user's own folder, and a `Work/Snoozed` always is.
 pub fn snoozed(folders: &[Folder]) -> Option<&Folder> {
+    if let Some(top) = folders.iter().find(|f| {
+        f.details
+            .remote_name
+            .eq_ignore_ascii_case(SNOOZED_FOLDER_NAME)
+    }) {
+        return Some(top);
+    }
+    let prefix = derive_namespace(folders)?;
+    let name = format!("{prefix}{SNOOZED_FOLDER_NAME}");
     folders
         .iter()
-        .find(|f| {
-            f.details
-                .remote_name
-                .eq_ignore_ascii_case(SNOOZED_FOLDER_NAME)
-        })
-        .or_else(|| folders.iter().find(|f| is_snoozed(f)))
+        .find(|f| f.details.remote_name.eq_ignore_ascii_case(&name))
+}
+
+/// Whether `folder` is its account's Snoozed folder ([`snoozed`] of `folders`, by id).
+pub fn is_snoozed(folders: &[Folder], folder: &Folder) -> bool {
+    snoozed(folders).is_some_and(|s| s.id == folder.id)
+}
+
+/// The name to create the Snoozed folder as: under the personal namespace (`INBOX.Snoozed` on a
+/// Courier-style server, which refuses a top-level `Snoozed`), else at the top. `namespace` is the
+/// server's NAMESPACE answer when it gave one, else what the folder list suggests.
+pub fn snoozed_name_for(namespace: Option<&str>) -> String {
+    format!("{}{SNOOZED_FOLDER_NAME}", namespace.unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mailcrane_store::{AccountId, FolderId, NewAccount, NewFolder, Security, Store};
-
-    const NAMES: [(&str, Option<&str>, bool); 14] = [
-        ("Snoozed", Some("/"), true),
-        ("snoozed", None, true),
-        ("SNOOZED", Some("."), true),
-        ("INBOX.Snoozed", Some("."), true),
-        ("INBOX/Snoozed", Some("/"), true),
-        ("inbox.snoozed", Some("."), true),
-        // Not Mailcrane's: deeper, another parent, the wrong delimiter, or no delimiter at all.
-        ("Work/Snoozed", Some("/"), false),
-        ("INBOX/Work/Snoozed", Some("/"), false),
-        ("INBOX.Snoozed", Some("/"), false),
-        ("INBOX.Snoozed", None, false),
-        ("INBOXSnoozed", None, false),
-        ("Snoozed2", Some("/"), false),
-        ("INBOX", Some("/"), false),
-        ("Snoozed.Old", Some("."), false),
-    ];
 
     fn folder(id: i64, remote: &str, delimiter: Option<&str>, role: Option<FolderRole>) -> Folder {
         Folder {
@@ -103,23 +83,69 @@ mod tests {
         }
     }
 
+    /// An account as its folders (name, delimiter), and the Snoozed folder it has.
+    type Account = (
+        &'static [(&'static str, &'static str)],
+        Option<&'static str>,
+    );
+
+    /// Accounts and the Snoozed folder each has.
+    const ACCOUNTS: [Account; 9] = [
+        // A top-level Snoozed.
+        (&[("INBOX", "/"), ("Snoozed", "/")], Some("Snoozed")),
+        (&[("INBOX", "/"), ("snoozed", "/")], Some("snoozed")),
+        // Courier-style: everything under INBOX.
+        (
+            &[("INBOX", "."), ("INBOX.Sent", "."), ("INBOX.Snoozed", ".")],
+            Some("INBOX.Snoozed"),
+        ),
+        (
+            &[("INBOX", "."), ("INBOX.snoozed", ".")],
+            Some("INBOX.snoozed"),
+        ),
+        // Both: only the top-level one is Mailcrane's.
+        (
+            &[("INBOX", "."), ("Snoozed", "."), ("INBOX.Snoozed", ".")],
+            Some("Snoozed"),
+        ),
+        // Dovecot-style (namespace ""): INBOX/Snoozed is the user's.
+        (
+            &[("INBOX", "/"), ("INBOX/Snoozed", "/"), ("Work", "/")],
+            None,
+        ),
+        // Elsewhere, or deeper: the user's.
+        (&[("INBOX", "/"), ("Work/Snoozed", "/")], None),
+        (&[("INBOX", "."), ("INBOX.Work.Snoozed", ".")], None),
+        (&[("INBOX", "/")], None),
+    ];
+
+    fn list(names: &[(&str, &str)]) -> Vec<Folder> {
+        names
+            .iter()
+            .zip(1..)
+            .map(|((n, d), id)| folder(id, n, Some(d), None))
+            .collect()
+    }
+
     #[test]
-    fn snoozed_names() {
-        for (name, delimiter, want) in NAMES {
-            assert_eq!(
-                is_snoozed_name(name, delimiter),
-                want,
-                "{name} {delimiter:?}"
-            );
+    fn the_snoozed_folder_of_each_account() {
+        for (names, want) in ACCOUNTS {
+            let folders = list(names);
+            let got = snoozed(&folders).map(|f| f.details.remote_name.as_str());
+            assert_eq!(got, want, "{names:?}");
+            // Exactly that one folder counts.
+            for f in &folders {
+                let expected = Some(f.details.remote_name.as_str()) == want;
+                assert_eq!(is_snoozed(&folders, f), expected, "{names:?}");
+            }
         }
     }
 
-    /// The store's SQL (`snoozed_folder_sql!`) says the same as [`is_snoozed`] for every name. Each
-    /// name gets its own account: some appear with several delimiters, and a name is unique per account.
+    /// The store's SQL (`snoozed_folder_sql!`) picks the same folder as [`snoozed`] in every account.
     #[test]
     fn the_stores_sql_matches_the_same_folders() {
         let store = Store::open_in_memory().expect("store");
-        for (i, (name, delimiter, is)) in NAMES.iter().enumerate() {
+        for (i, (names, _)) in ACCOUNTS.iter().enumerate() {
             let email = format!("a{i}@example.org");
             let account = store
                 .insert_account(&NewAccount {
@@ -134,22 +160,17 @@ mod tests {
                     username: email,
                 })
                 .expect("account");
-            let mut f = folder(0, name, *delimiter, None);
-            f.details.account_id = account;
-            let id = store.upsert_folder(&f.details).expect("folder");
-            let want = if *is { vec![id] } else { Vec::new() };
+            for f in list(names) {
+                let mut details = f.details;
+                details.account_id = account;
+                store.upsert_folder(&details).expect("folder");
+            }
+            let stored = store.list_folders(account).expect("folders");
+            let want: Vec<FolderId> = snoozed(&stored).map(|f| f.id).into_iter().collect();
             assert_eq!(
                 store.snoozed_folder_ids(account).expect("query"),
                 want,
-                "{name} {delimiter:?}"
-            );
-            assert_eq!(
-                is_snoozed(&Folder {
-                    id,
-                    details: f.details
-                }),
-                *is,
-                "{name} {delimiter:?}"
+                "{names:?}"
             );
         }
     }
@@ -170,21 +191,14 @@ mod tests {
     }
 
     #[test]
-    fn the_top_level_snoozed_folder_wins() {
-        let both = [
-            folder(1, "INBOX.Snoozed", Some("."), None),
-            folder(2, "Snoozed", Some("."), None),
-        ];
-        assert_eq!(snoozed(&both).map(|f| f.id), Some(FolderId(2)));
-        let nested = [
-            folder(1, "Work.Snoozed", Some("."), None),
-            folder(2, "INBOX.Snoozed", Some("."), None),
-        ];
-        assert_eq!(snoozed(&nested).map(|f| f.id), Some(FolderId(2)));
+    fn the_name_to_create_follows_the_namespace() {
+        assert_eq!(snoozed_name_for(None), "Snoozed");
+        assert_eq!(snoozed_name_for(Some("")), "Snoozed");
+        assert_eq!(snoozed_name_for(Some("INBOX.")), "INBOX.Snoozed");
     }
 
-    /// The bug behind #653: on a server that keeps personal folders under `INBOX.`, the Snoozed folder
-    /// Mailcrane creates is `INBOX.Snoozed`, and the snooze code looked for `Snoozed` alone.
+    /// The bug behind #653: on a server that keeps personal folders under `INBOX.`, the Snoozed
+    /// folder Mailcrane creates is `INBOX.Snoozed`, and the snooze code looked for `Snoozed` alone.
     #[test]
     fn snooze_finds_its_folder_under_inbox() {
         let store = Store::open_in_memory().expect("store");
@@ -201,14 +215,19 @@ mod tests {
                 username: "a@example.org".into(),
             })
             .expect("account");
-        let mut f = folder(0, "INBOX.Snoozed", Some("."), None);
-        f.details.account_id = account;
-        let id = store.upsert_folder(&f.details).expect("folder");
+        let mut id = None;
+        for name in ["INBOX", "INBOX.Sent", "INBOX.Snoozed"] {
+            let mut f = folder(0, name, Some("."), None);
+            f.details.account_id = account;
+            let got = store.upsert_folder(&f.details).expect("folder");
+            if name == "INBOX.Snoozed" {
+                id = Some(got);
+            }
+        }
         let found = crate::snooze::snoozed_folder(&store, account).expect("read");
-        assert_eq!(found.map(|f| f.id), Some(id));
-        assert!(crate::folder_admin::is_system_folder(&Folder {
-            id,
-            details: f.details
-        }));
+        assert_eq!(found.map(|f| f.id), id);
+        let folders = store.list_folders(account).expect("folders");
+        let row = folders.iter().find(|f| Some(f.id) == id).expect("stored");
+        assert!(crate::folder_admin::is_system_folder(&folders, row));
     }
 }
