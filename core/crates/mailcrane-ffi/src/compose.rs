@@ -23,9 +23,9 @@ pub struct AccountSummary {
     /// else the automatic one.
     #[uniffi(default = 0)]
     pub color: u32,
-    /// The account signs in with OAuth and the provider no longer accepts
-    /// it (its refresh token expired or was revoked): show "Sign in again"
-    /// (#663). Always false for a password account.
+    /// A server signed the account out (#766): a rejected login, or a
+    /// refused OAuth refresh (#663). Show "Sign in again"; read from the
+    /// store's `sign_in_needed`, so listing decrypts nothing (#770).
     #[uniffi(default = false)]
     pub needs_sign_in: bool,
 }
@@ -39,21 +39,16 @@ pub fn list_accounts(db_path: String) -> Result<Vec<AccountSummary>, SyncFailure
     let store = Store::open(&db_path).map_err(|_| storage())?;
     let accounts = store.list_accounts().map_err(|_| storage())?;
     let colors = crate::messages::marker_colors(&store).map_err(|_| storage())?;
-    // Unreadable secure storage hides the banner rather than the accounts.
-    let secrets = secrets::secret_store().ok();
     Ok(accounts
         .into_iter()
         .map(|a| AccountSummary {
             id: a.id.0,
-            // A refused OAuth refresh (#663), or any scope the server signed out (#766).
+            // Any scope the server signed out, a refused OAuth refresh included
+            // (#766): read from the store, so listing decrypts no token (#770).
             needs_sign_in: !store
                 .sign_in_needed(a.id)
                 .map(|n| n.is_empty())
-                .unwrap_or(true)
-                || secrets.as_ref().is_some_and(|s| {
-                    mailcrane_core::account::credentials::needs_sign_in(&store, s.as_ref(), a.id)
-                        .unwrap_or(false)
-                }),
+                .unwrap_or(true),
             email: a.details.email,
             display_name: a.details.display_name,
             color: crate::messages::marker_color(&colors, a.id.0),
@@ -657,6 +652,21 @@ mod tests {
                 needs_sign_in: false,
             }]
         );
+        // A signed-out scope shows, read from the store (#766, #770).
+        Store::open(&db_path)
+            .expect("store")
+            .set_sign_in_needed(
+                id,
+                mailcrane_store::SignInScope::Sending,
+                mailcrane_store::SignInMethod::Password,
+                1,
+            )
+            .expect("record");
+        assert!(list_accounts(db_path.clone()).expect("list")[0].needs_sign_in);
+        Store::open(&db_path)
+            .expect("store")
+            .clear_sign_in_needed(id)
+            .expect("clear");
 
         let options = core::SendOptions {
             timeout: HANG_GUARD,
