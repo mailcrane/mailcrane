@@ -10,6 +10,8 @@ import app.mailcrane.core.MessageAction
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
 import app.mailcrane.core.SearchFlag
+import app.mailcrane.core.SyncErrorKind
+import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
@@ -58,7 +60,13 @@ internal class FakeThreadCore : MailboxCore {
             FolderSummary(13, "Outbox", null, 0u, 0u, canTakeMoves = false),
         )
 
-    override suspend fun listThreadMessages(threadId: Long) = if (threadId == THREAD) thread else emptyList()
+    /** When set, reading the conversation fails as a busy database would. */
+    var readFailure: SyncFailure? = null
+
+    override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> {
+        readFailure?.let { throw it }
+        return if (threadId == THREAD) thread else emptyList()
+    }
 
     override suspend fun swipeAction(
         messageId: Long,
@@ -231,6 +239,38 @@ class ConversationViewModelTest {
             vm.swipe(threadMessage(2), SwipeAction.MOVE)
             val (_, offered) = vm.moveTargets.value!!
             assertTrue(offered.any { it.id == 14L })
+        }
+
+    /** #798 review: a failed first read is said, with Try again, instead of loading forever. */
+    @Test
+    fun aFailedFirstReadIsSaidAndTryAgainLoads() =
+        runTest {
+            val core = FakeThreadCore().apply { readFailure = SyncFailure.Failed(SyncErrorKind.STORAGE) }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            assertEquals("not empty: nothing was read", null, vm.messages.value)
+            assertTrue(vm.loadFailed.value)
+            core.readFailure = null
+            vm.retryLoad()
+            assertTrue("loaded", !vm.messages.value.isNullOrEmpty())
+            assertTrue(!vm.loadFailed.value)
+        }
+
+    /** #781: a failed read keeps what is shown and says so; it never empties (and so closes) the conversation. */
+    @Test
+    fun aFailedReadNeverEmptiesTheConversation() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            val shown = vm.messages.value
+            assertTrue("loaded", !shown.isNullOrEmpty())
+            core.readFailure = SyncFailure.Failed(SyncErrorKind.BUSY)
+            core.events.tryEmit(CoreEvent.MessagesChanged(1))
+            assertEquals("still shown", shown, vm.messages.value)
+            assertEquals(R.string.sync_error_busy, vm.notices.first())
+            core.readFailure = null
+            core.thread = listOf(threadMessage(1))
+            core.events.tryEmit(CoreEvent.MessagesChanged(1))
+            assertEquals("the recovery read ran", listOf(threadMessage(1)), vm.messages.value)
         }
 
     /** #572 review, on the monotonic clock (#656): an Undo left over past its window has no time left. */
