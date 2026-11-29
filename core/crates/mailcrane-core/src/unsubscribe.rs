@@ -16,7 +16,7 @@ pub use mailcrane_mime::unsubscribe::MailtoTarget;
 
 use mailcrane_mime::parse_message;
 use mailcrane_mime::unsubscribe::{
-    dkim_aligned, dkim_pass_domains, parse_list_unsubscribe, trusted_results_with,
+    dkim_aligned, dkim_pass_domains, parse_list_unsubscribe_with, trusted_results_with,
 };
 use mailcrane_store::{MessageId, Store, StoreError};
 
@@ -95,7 +95,11 @@ pub fn options_from_raw_with(
 ) -> Option<UnsubscribeOptions> {
     let parsed = parse_message(raw).ok()?;
     let header = parsed.list_unsubscribe.as_deref()?;
-    let list = parse_list_unsubscribe(header, parsed.list_unsubscribe_post.as_deref());
+    // An IDN domain becomes its A-labels, so the address passes compose's check (#1057).
+    let list = parse_list_unsubscribe_with(header, parsed.list_unsubscribe_post.as_deref(), |d| {
+        let ascii = url::quirks::domain_to_ascii(d);
+        (!ascii.is_empty()).then_some(ascii)
+    });
     if list.is_empty() {
         return None;
     }

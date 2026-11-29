@@ -197,3 +197,42 @@ fn a_row_with_no_size_still_follows() -> R {
     assert_eq!(store.moved_copy(gone)?, Some(copy));
     Ok(())
 }
+
+#[test]
+fn with_no_size_only_a_single_candidate_is_followed() -> R {
+    // #986: a size of 0 turns the size check off, so among several copies there's no telling which is real.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let work = store.upsert_folder(&folder(account, "Work", None))?;
+    let mut original = header(inbox, 1, Some(ID), BOB, 100);
+    original.size = 0;
+    let gone = store.upsert_message_header(&original)?;
+    let first = store.upsert_message_header(&header(archive, 2, Some(ID), BOB, 100))?;
+    assert_eq!(store.moved_copy(gone)?, Some(first));
+    store.upsert_message_header(&header(work, 3, Some(ID), BOB, 100))?;
+    assert_eq!(
+        store.moved_copy(gone)?,
+        None,
+        "two candidates, no size to tell them apart"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_exact_size_beats_unknown_ones() -> R {
+    // #986: with the gone row's size known, a copy of that size is taken even beside one of unknown size.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let work = store.upsert_folder(&folder(account, "Work", None))?;
+    let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
+    let mut unknown = header(archive, 2, Some(ID), BOB, 100);
+    unknown.size = 0;
+    store.upsert_message_header(&unknown)?;
+    let exact = store.upsert_message_header(&header(work, 3, Some(ID), BOB, 100))?;
+    assert_eq!(store.moved_copy(gone)?, Some(exact));
+    Ok(())
+}

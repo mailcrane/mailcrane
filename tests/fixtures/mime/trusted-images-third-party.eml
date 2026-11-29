@@ -1,0 +1,10 @@
+Authentication-Results: mx1.example.org; dkim=pass header.d=mailer.example.com; dmarc=none header.from=example.net
+Received: from out.example.net by mx2.example.org with ESMTPS; Wed, 25 Nov 2026 08:00:00 +0000
+From: Ana <ana@example.net>
+To: bob@example.org
+Subject: Trusted images: third-party signer
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Message-ID: <ti-third@example.net>
+Content-Type: text/html; charset=utf-8
+
+<p>Hi</p><img src="https://images.example.net/a.png">

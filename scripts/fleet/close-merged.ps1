@@ -53,6 +53,8 @@ function Get-ClosedIssues([string] $Body) {
 }
 
 $errors = 0
+# Set when GitHub's rate limit stops close-issue.ps1 (exit 3): the loops stop (#1019).
+$stopped = $false
 $done = @()
 foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
     if ($commit -notmatch '^[0-9a-fA-F]{7,40}$') { Write-Output "close-merged: skipped '$commit': not a commit SHA."; continue }
@@ -69,9 +71,17 @@ foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
             $out = & (Get-Process -Id $PID).Path @closeArgs
             $code = $LASTEXITCODE
             $out | ForEach-Object { Write-Output "close-merged: #$($pr.number) | $_" }
+            if ($code -eq 3) {
+                # GitHub's rate limit stopped close-issue.ps1 (#1019, rule 128): no more calls this run.
+                Write-Output "::warning title=close-merged: rate-limited::GitHub's rate limit stopped close-issue.ps1 on #${n}: no more issues this run (rule 128)."
+                $stopped = $true
+                break
+            }
             if ($code -ne 0 -and $code -ne 2) { $errors++ }
         }
+        if ($stopped) { break }
     }
+    if ($stopped) { break }
 }
 if ($errors -gt 0) { exit 1 }
 exit 0

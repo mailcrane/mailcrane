@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Search (rule 109: one file per area). -->
+<resources>
+    <!-- The search chip for colour flags (#262): `label:` in the query. -->
+    <string name="search_chip_colour">Colour</string>
+    <!-- The Colour chip's menu entry that removes the colour filter. -->
+    <string name="search_chip_any_colour">Any colour</string>
+</resources>

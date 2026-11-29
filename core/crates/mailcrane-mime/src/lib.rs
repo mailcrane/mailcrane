@@ -24,13 +24,15 @@ pub mod unsubscribe;
 use mail_parser::{MessageParser, PartFlags, PartKind};
 
 pub use address::{
-    parse_address_list, split_address_list, AddressEntry, AddressProblem, InvalidAddress, SplitList,
+    check_addr_spec, parse_address_list, split_address_list, AddressEntry, AddressProblem,
+    InvalidAddress, SplitList,
 };
 pub use bidi::{is_bidi_control, strip_bidi};
 pub use build::{
     build_message, format_date, new_message_id, AddressField, BuildError, OutgoingAttachment,
     OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
+pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 

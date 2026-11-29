@@ -1,0 +1,16 @@
+From: Shop <news@shop.example>
+To: test@example.org
+Subject: Synthetic: remote images hidden by layout tricks (#1003)
+Date: Sun, 29 Nov 2026 12:00:00 +0000
+Message-ID: <hidden-remote-image@shop.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Each block below hides a remote image a different way. The sanitiser keeps none of the hiding styles.</p>
+<div style="overflow:auto;height:0"><img src="https://t.example.net/a.gif" width="600" height="300" alt="a"></div>
+<div style="display:table;table-layout:fixed;width:1px"><div style="display:table-cell;overflow-y:scroll"><img src="https://t.example.net/b.gif" width="600" height="300" alt="b"></div></div>
+<div style="margin-left:-9999px"><img src="https://t.example.net/c.gif" width="600" height="300" alt="c"></div>
+<div style="text-indent:-9999px"><img src="https://t.example.net/d.gif" width="600" height="300" alt="d"></div>
+<img style="max-width:0;max-height:0" src="https://t.example.net/e.gif" width="600" height="300" alt="e">
+</body></html>

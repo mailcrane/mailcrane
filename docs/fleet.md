@@ -20,7 +20,9 @@ The spec, docs and coach seats were added on 2026-11-28 (#582), by the maintaine
 
 Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-it)).
 
-**Models** (#507, approved by the maintainer on 2026-11-27; dev3 moved to Opus on 2026-11-28, #595): `qa` runs on Sonnet, because emulator checks don't need the larger model. Every other seat uses the account's default model (Opus).
+**Models** (#507, approved by the maintainer on 2026-11-27; dev3 moved to Opus on 2026-11-28, #595; #1092 on 2026-11-29): `qa` runs on Sonnet, because emulator checks don't need the larger model. `docs`, `spec` and `coach` run on Sonnet too, as a one-day trial from 29 Nov (the maintainer's token card B): coach compares their output and tokens with the day before, and the lead reports whether it stays. `lead`, `review` and the dev seats use the account's default model (Opus). `start-fleet.ps1 -Model` overrides every seat.
+
+**Context** (#1092, token card A): every seat starts with `--autocompact 200000`, so Claude Code compacts its context at about 200k tokens instead of near the end of a 1M window. Every turn re-reads the whole context, so a smaller one costs fewer tokens. The setting applies when a seat starts or restarts.
 
 ## The source of truth
 
@@ -28,27 +30,25 @@ Start them all with `scripts/fleet/start-fleet.ps1` (see [Running it](#running-i
 
 ## The project board
 
-The [Mailcrane project](https://github.com/orgs/mailcrane/projects/1) shows every open issue and PR, for people more than for seats. It mirrors GitHub and the Synapse board; it's never the source of truth (#538). It lives in the `mailcrane` organisation since the repository moved there (#624). The old board under the maintainer's account (`users/level-98/projects/1`) is retired, and the maintainer may delete it.
+Two org projects mirror GitHub and the Synapse board; they're never the source of truth (#538). [`docs/board.md`](board.md) explains them for the maintainer, with the click-by-click steps for their views:
+- **[Mailcrane](https://github.com/orgs/mailcrane/projects/1)**, the app board: the app, user docs and the website.
+- **Mailcrane fleet**, the fleet board (#1015): CI and workflows, fleet scripts, the roles and this file.
+
+`scripts/fleet/board-route.ps1` decides which board an item belongs on:
+- `area:ci` always means the fleet board;
+- otherwise a PR goes by its changed files, and an issue by its labels.
+
+The fleet board is found by its title, never by number. `scripts/fleet/board-setup.ps1` created it with the app board's Status and Seat options, and it's safe to run again.
 
 | Field | Values |
 |---|---|
 | Status | Backlog → Ready (`agent-ready`) → In progress → In review → QA → Done |
 | Seat | dev1, dev2, dev3, review, qa, spec, docs, coach, lead, windows, human |
-| Group | text: the grouped dispatch, such as `G6` |
-| Phase | M3 … M8, post-1.0 (a select; the repository milestone shows in the built-in Milestone field) |
-| Priority | P1 … P4 |
+| Group | text: the grouped dispatch, such as `G6` (app board only) |
+| Phase | M3 … M8, post-1.0 (app board only) |
+| Priority | P1 … P4 (app board only) |
 
-Views: **Board** (columns by Status), **By seat** (a table grouped by Seat) and **Needs Alex** (open items labelled `needs-human` or `needs-decision`).
-
-The project's own workflows add new issues and PRs from this repository and move closed or merged items to Done. GitHub lets them be switched on only in the web UI, once, by the maintainer (an organisation owner):
-
-1. Open the [project](https://github.com/orgs/mailcrane/projects/1), then **⋯** (top right) → **Workflows**.
-2. **Auto-add to project:** choose the repository `mailcrane/mailcrane`, set the filter to `is:issue,pr is:open`, save, and switch it on.
-3. **Item closed:** set Status to **Done**, save, and switch it on.
-4. **Pull request merged:** set Status to **Done**, save, and switch it on.
-5. **Item reopened:** set Status to **Backlog**, save, and switch it on.
-
-**Status and Seat are automatic** (#753): `.github/workflows/board-sync.yml` runs `scripts/fleet/board-sync.ps1` on PR and issue events and every 30 minutes. A fleet PR's Status follows its state (draft: In progress; ready: In review; `needs-qa` without a QA label: QA), and its Seat comes from the body's `Owner: mailbot.<seat>` line, which every fleet PR carries (the template has it) and which counts only on the fleet account's own PRs. An issue follows the open fleet PR that closes it; otherwise `agent-ready` makes it Ready. A Status set by hand on an issue is left alone. The workflow uses the roadmap app's token, which needs Projects (read and write) on the organisation.
+**Status, Seat, Done and the board are automatic** (#753, #1015): `.github/workflows/board-sync.yml` runs `scripts/fleet/board-sync.ps1` on PR and issue events and every 30 minutes. It reads both boards in full, puts each item on its board and removes it from the other, sets Done when an issue closes or a PR is merged or closed (no project workflow is relied on: 137 finished items had stayed in Ready or In review by 29 Nov), and moves an open item marked Done back to Ready or Backlog. A fleet PR's Status follows its state (draft: In progress; ready: In review; `needs-qa` without a QA label: QA), and its Seat comes from the body's `Owner: mailbot.<seat>` line, which every fleet PR carries (the template has it) and which counts only on the fleet account's own PRs. An issue follows the open fleet PR that closes it; otherwise `agent-ready` makes it Ready. A Status set by hand on an issue is left alone. The workflow uses the roadmap app's token, which needs Projects (read and write) on the organisation.
 
 The lead sets Group, Phase and Priority, and corrects anything by hand, with:
 
@@ -57,7 +57,7 @@ scripts/fleet/project-sync.ps1 -Item 538 -Status 'In progress' -Seat dev3
 scripts/fleet/project-sync.ps1 -Item 522 -Status QA -Group G6 -Phase M4
 ```
 
-It adds the issue or PR if it isn't there yet, sets only the fields given (`-Group -` clears the group), and uses the maintainer's `gh` sign-in, which needs the `project` scope. Seats don't edit the board by hand.
+It picks the item's board the same way board-sync does (`-Board app` or `-Board fleet` overrides). It adds the issue or PR if it isn't there yet and sets only the fields given (`-Group -` clears the group). On the fleet board it skips Group, Phase and Priority. It uses the maintainer's `gh` sign-in, which needs the `project` scope. Seats don't edit the boards by hand. pr-sweep reads both boards for its seat and board-gap rows.
 
 ## The flow
 
@@ -176,6 +176,11 @@ These came from things that cost time in the fleet's first days. The working lis
   - migration numbers are reserved in dispatch order, and stacked or parallel PRs merge in number order;
   - pr-sweep prints **MIGRATION CLASH** when two open PRs add the same migration number (#992).
 - **QA posts its screenshots** (#474 rule 125). A `verified` pass on an `android/` PR posts its reviewed screenshots with `qa-shots.ps1` straight after `qa-pass.ps1`. A `light` pass with no visible change says so in its comment. Since #916, only #967 (and #903 from the backfill) had got a qa-shots comment.
+- **Go easy on GitHub** (#474 rule 128, #1019). Every seat shares one account, and GitHub's secondary limit counts all of them: a bulk board job (137 items, hundreds of mutations) tripped it at 17:20 on 29 Nov, and calls that kept coming re-tripped it, freezing every seat for over 25 minutes. So:
+  - nobody polls `gh` more than once a minute. Status comes from `pr-sweep` once per wake-up, not from per-PR loops;
+  - `scripts/fleet/gh-call.ps1` waits and retries once on a 429, a 403 that says "rate limit", or a GraphQL refusal such as "was submitted too quickly". Refused again, it prints `gh-call: rate-limited` and ends the script with **exit code 3**. A loop that runs scripts (auto-queue running `merge.ps1`, a hand loop of `project-sync.ps1`) stops on exit 3 and doesn't move on to its next item;
+  - bulk writes are paced: at least 1 s apart, at most 60 a minute, and at most 300 in one run (headroom under GitHub's 80 and 500). board-sync keeps the same limits (1.1 s apart, 75 a scheduled run), and a run started by an issue or PR event handles only that item;
+  - `project-sync.ps1` reads the item's fields once and writes only the ones that differ, so an unchanged item costs no write.
 - **Advisories** (#474 rule 127, #1016). A new RustSec advisory turns `cargo deny` red on every PR at once (RUSTSEC-2026-0620 on 29 Nov, from about 16:40; the first report came at 17:03). `.github/workflows/advisories.yml` runs `cargo deny check advisories` on main every hour. On an error-level advisory (a vulnerability, or a yanked crate) it opens one issue labelled `fleet`, `area:ci` and `incident`, titled "Advisory on main: <what fails>". When that changes, or it comes back after a clear note, it comments, and when main is clear again it says so once. It trusts only its own issue and comments, by author (rule 96). When that issue opens, the lead:
   1. posts the incident in `all`: no new PRs or rebases until the fix merges, to keep runners free;
   2. reads each advisory and decides whether Mailcrane is affected;
@@ -289,6 +294,13 @@ If `sccache` is installed (`cargo install sccache --locked`), every seat builds 
 Within 3 minutes the lead checks that the seat checked in (`dev_sync_status`). If it didn't, the lead puts it in the report and alerts the maintainer, with no retry loop. When the maintainer is back, a normal restart (the routine above, after "ready to restart") brings back live delivery.
 
 **Disk space** (#615): each seat's cargo target directory grows by about 20 GB a day, because every source change leaves a new hash directory. The fleet deletes only what can be rebuilt or has a copy elsewhere: cargo or Gradle build output, and CI-built APKs of closed PRs. Never a worktree, a branch, uncommitted work, an open PR's artifacts, screenshots, or anything outside `.worktrees/`, without the maintainer (#474 rule 64). `scripts/fleet/disk-sweep.ps1` shows, in GB, what is stale: the workspace's own cargo build and incremental directories untouched for over 24 hours (6 hours while the drive has under 50 GB free, #761; 2 hours under 40 GB, #795) (the 8 newest of each crate or target always stay), and the APKs of closed PRs in `qa-artifacts`. It also reports what it never deletes: AVDs, system images, the Gradle caches, Temp and `qa-target`. It's a dry run by default. `-Apply -HeavyJobHeld` deletes, only when run through heavy.ps1 (so it holds the mutex) and no cargo, rustc or Java process is running, and only under `.worktrees/`. The lead runs it at the first wake-up of each day and whenever the drive has under 50 GB free, and adds "disk: X GB free, swept Y GB" to the report. `scripts/fleet/disk-sweep.test.ps1` checks its rules on a fixture.
+
+**The disk check runs by itself** (#1067). On 29 Nov the disk fell to 0.6 GB free unnoticed, because the sweep under 50 GB was a step someone had to remember. Now every table run of `pr-sweep.ps1` on this machine runs `scripts/fleet/disk-watch.ps1`:
+- **under 50 GB free:** a `DISK LOW` row, with the GB a sweep would reclaim. It counts as a flag;
+- **under 30 GB:** it also starts `disk-sweep.ps1 -Apply` through `heavy.ps1` by itself. The sweep waits for the heavy-job slot, so it never deletes during a build, and a second one doesn't start while the first is still waiting or running;
+- **under 10 GB:** it also prints `DISK CRITICAL`. The lead then tells the maintainer at once with an urgent `dev_notify_human` and pauses big builds (a script can't call Synapse).
+Also, `heavy.ps1` refuses a heavy job at once (exit 3, "disk: X GB free, run disk-sweep") while the drive has under 10 GB free, as a build would fail half-way; `disk-sweep.ps1` itself always runs.
+`-NoDisk` skips the check. `scripts/fleet/disk-watch.test.ps1` covers it with a fake free-space value, and `test-heavy.ps1` covers heavy's refusal.
 
 ## Known gaps
 

@@ -47,6 +47,8 @@ fn link(inner: &str) -> String {
 }
 
 /// Every route from spec's gap check, and the ones found since, as a link's inner HTML.
+// Negative margins that pulled one word over the space before or after it were routes too, until #1013 made
+// the sanitiser drop every negative margin: the space then shows, so there's nothing to warn about.
 const ROUTES: &[(&str, &str)] = &[
     ("1 font-size:0 space", "paypal.com<span style=\"font-size:0\"> .</span>"),
     ("2 zero-width space", "pay&#8203;pal.com"),
@@ -73,9 +75,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("8 letter-spacing", "paypal<span style=\"letter-spacing:-999px\">!</span>.com"),
     ("9 text-indent", "paypal.com<div style=\"text-indent:-9999px\">! junk</div>"),
     ("9 text-indent in percent", "paypal.com<div style=\"text-indent:-100%\">! junk</div>"),
-    ("negative word-spacing", "paypal<span style=\"word-spacing:-1em\"> </span>.com"),
-    ("negative margin pulls over a space", "paypal <span style=\"margin-left:-0.3em\">.com</span>"),
-    ("negative right margin", "<span style=\"margin-right:-0.3em\">paypal</span> .com"),
+    ("negative word-spacing", "paypal<span style=\"word-spacing:-0.2em\"> </span>.com"),
     ("hair space", "paypal&#8202;.com"),
     ("one dot leader", "paypal&#8228;com"),
     ("a Lisu tone mark drawn as a dot", "paypal&#42232;com"),

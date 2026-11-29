@@ -37,6 +37,23 @@ interface MessageCore {
         action: MessageAction,
     )
 
+    /**
+     * Like [applyAction], and with [undoable] the core holds the server change for the Undo window, so the list
+     * can take it back (#640, #1008). No default: one that ignored [undoable] would offer an Undo that can't work.
+     * @throws ActionFailure
+     */
+    suspend fun swipeAction(
+        messageId: Long,
+        action: MessageAction,
+        undoable: Boolean,
+    )
+
+    /**
+     * How many of [selection]'s messages a Delete would delete for good (they are in Trash already): the core
+     * decides, not the app (#1008). @throws ActionFailure
+     */
+    suspend fun countDeletedForGood(selection: BulkSelection): Int
+
     /** How the message can be unsubscribed from, or null (M4-10). Reads only the database. */
     suspend fun unsubscribeOptions(messageId: Long): UnsubscribeInfo? = null
 
@@ -61,12 +78,14 @@ interface MessageCore {
 
     /**
      * [fetchBody], following a move (#748): when the message is gone from the server but a copy is stored in
-     * another folder of its account, that copy's body is fetched and its id returned, to show instead. The core
-     * decides (AGENTS.md §9). @throws SyncFailure, MESSAGE_GONE when it's simply gone
+     * another folder of its account, that copy's body is fetched and its id returned, to show instead. When the
+     * copy is found but its body fails (offline, sign-in), the copy's id comes back with that failure, so Retry
+     * loads the copy (#986). The core decides (AGENTS.md §9). @throws SyncFailure, MESSAGE_GONE when it's simply
+     * gone
      */
-    suspend fun fetchBodyFollowing(messageId: Long): Long {
+    suspend fun fetchBodyFollowing(messageId: Long): FollowedBody {
         fetchBody(messageId)
-        return messageId
+        return FollowedBody(messageId, null)
     }
 
     /** The message's snooze, or null if it isn't snoozed. @throws SnoozeFailure */

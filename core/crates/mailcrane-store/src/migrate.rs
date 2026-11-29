@@ -40,6 +40,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0032_local_colour_flags.sql"),
     include_str!("../migrations/0033_message_priority.sql"),
     include_str!("../migrations/0034_draft_priority.sql"),
+    include_str!("../migrations/0035_draft_attachments.sql"),
+    include_str!("../migrations/0036_trusted_image_senders.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -363,9 +365,12 @@ mod tests {
     /// A table's CREATE statement without AUTOINCREMENT and the quotes a
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
-        // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's (#264).
+        // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
+        // (#264, #949), 0035's (#975).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
+            .replace(", rich_json TEXT, forward_of INTEGER", "")
+            .replace(", rich_json TEXT", "")
             .replace(", local_keywords_json TEXT NOT NULL DEFAULT '[]'", "")
             .replace(
                 ", priority TEXT NOT NULL DEFAULT 'normal'

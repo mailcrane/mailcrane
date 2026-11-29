@@ -20,9 +20,12 @@ mod settings;
 mod sign_in;
 mod snooze;
 mod threads;
+mod trusted_images;
 
 pub use contacts::Correspondent;
-pub use drafts::{Draft, DraftFields, DraftId, ServerCopy};
+pub use drafts::{
+    Draft, DraftAttachment, DraftFields, DraftId, ServerCopy, MAX_DRAFT_ATTACHMENT_BYTES,
+};
 pub use jmap::{JmapRow, JmapUpserted, Protocol};
 pub use notify::NewMail;
 pub use outbox::{
@@ -46,6 +49,7 @@ pub use snooze::{
     KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing,
 };
 pub use threads::{ThreadSummary, UnthreadedMessage};
+pub use trusted_images::{TrustKind, TrustedImageSender};
 
 use crate::error::StoreError;
 

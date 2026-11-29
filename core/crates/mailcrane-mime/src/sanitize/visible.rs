@@ -181,45 +181,13 @@ impl Len {
     }
 }
 
-/// A CSS number at the start of `v` (sign, digits, fraction, exponent:
-/// `0e0`, `-1.5E+2`) and the rest (#990 review: `0e0px` is 0px).
-fn split_number(v: &str) -> Option<(f32, &str)> {
-    let b = v.as_bytes();
-    let mut i = 0;
-    if matches!(b.first(), Some(b'+' | b'-')) {
-        i += 1;
-    }
-    let digits_from = |mut i: usize| {
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        i
-    };
-    let int_end = digits_from(i);
-    let mut end = int_end;
-    if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
-        end = digits_from(end + 1);
-    }
-    if end == i {
-        return None;
-    }
-    if matches!(b.get(end), Some(b'e' | b'E')) {
-        let mut j = end + 1;
-        if matches!(b.get(j), Some(b'+' | b'-')) {
-            j += 1;
-        }
-        if b.get(j).is_some_and(u8::is_ascii_digit) {
-            end = digits_from(j);
-        }
-    }
-    let n: f32 = v.get(..end)?.parse().ok().filter(|n: &f32| n.is_finite())?;
-    Some((n, v.get(end..)?))
-}
-
-/// A length: a number with a unit, a percentage, or a bare 0.
+/// A length: a number with a unit, a percentage, or a bare 0. The number is
+/// read by the one CSS tokenizer (`css_number`, CSS Syntax §4.3; #1037), so
+/// `0e0px` is 0px and `0-9999px` isn't one length.
 fn parse_len(v: &str) -> Option<Len> {
-    let (n, unit) = split_number(v.trim())?;
-    match unit {
+    let d = super::css_number::single(v)?;
+    let n = d.value;
+    match d.unit.as_str() {
         "" if n == 0.0 => Some(Len::Px(0.0)),
         "%" => Some(Len::Percent(n)),
         "px" => Some(Len::Px(n)),
@@ -591,8 +559,75 @@ pub(super) struct Opened {
 
 #[cfg(test)]
 mod tests {
-    use super::super::policy;
     use super::*;
+
+    /// #1037's oracle: the old `split_number`-based `parse_len` and the one on
+    /// `css_number` agree on every length here. The expected values were
+    /// recorded from the old code before the refactor and kept.
+    #[test]
+    fn lengths_read_as_before_the_shared_tokenizer() {
+        let digits = format!("{}px", "9".repeat(60));
+        let cases: &[(&str, Option<Len>)] = &[
+            ("0", Some(Len::Px(0.0))),
+            ("0px", Some(Len::Px(0.0))),
+            ("+0px", Some(Len::Px(0.0))),
+            ("0e0px", Some(Len::Px(0.0))),
+            ("-0", Some(Len::Px(0.0))),
+            (".5em", Some(Len::Em(0.5))),
+            ("0-9999px", None),
+            ("1e3px", Some(Len::Px(1000.0))),
+            ("9999999999px", Some(Len::Px(10_000_000_000.0))),
+            ("calc(0px)", None),
+            ("", None),
+            ("\u{660}px", None),
+            (&digits, None),
+            ("-100px", Some(Len::Px(-100.0))),
+            ("-99.9px", Some(Len::Px(-99.9))),
+            ("5em", Some(Len::Em(5.0))),
+            ("-5em", Some(Len::Em(-5.0))),
+            ("4.9em", Some(Len::Em(4.9))),
+            ("1in", Some(Len::Px(96.0))),
+            ("-2.6cm", Some(Len::Px(-2.6 * 96.0 / 2.54))),
+            ("50%", Some(Len::Percent(50.0))),
+            ("-110%", Some(Len::Percent(-110.0))),
+            ("3", None),
+            ("5 px", None),
+            ("5px junk", None),
+            ("1e", None),
+            ("1e+2px", Some(Len::Px(100.0))),
+            ("-.5em", Some(Len::Em(-0.5))),
+            ("+.5em", Some(Len::Em(0.5))),
+            ("1.5E+2px", Some(Len::Px(150.0))),
+            (".px", None),
+            ("-px", None),
+            ("100vw", Some(Len::Px(400.0))),
+            ("-30vh", Some(Len::Px(-120.0))),
+            ("2rem", Some(Len::Px(32.0))),
+            ("10q", Some(Len::Px(10.0 * 96.0 / 101.6))),
+            ("3pc", Some(Len::Px(48.0))),
+            ("12pt", Some(Len::Px(16.0))),
+            ("1ex", Some(Len::Em(0.5))),
+            ("2ch", Some(Len::Em(1.0))),
+        ];
+        for (input, want) in cases {
+            assert_eq!(parse_len(input), *want, "{input:?}");
+        }
+    }
+
+    /// #1037: the `margin` shorthand's sides: 1 to 4 values, and a fifth
+    /// refused, as before.
+    #[test]
+    fn margin_shorthand_sides_are_read_as_before() {
+        let px = |n: f32| Some(Len::Px(n));
+        assert_eq!(margin_sides("-120px"), (px(-120.0), px(-120.0)));
+        assert_eq!(margin_sides("0 -120px"), (px(-120.0), px(-120.0)));
+        assert_eq!(margin_sides("0 -120px 0"), (px(-120.0), px(-120.0)));
+        assert_eq!(margin_sides("0 1px 0 -120px"), (px(-120.0), px(1.0)));
+        assert_eq!(margin_sides("0 1px 0 -120px 5px"), (None, None));
+        assert_eq!(margin_sides("10px auto"), (None, None));
+    }
+
+    use super::super::policy;
 
     /// #976's guard: every property and keyword value the sanitiser keeps is
     /// classified as able to hide text (read here) or not. Allowing a new one

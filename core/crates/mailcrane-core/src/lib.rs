@@ -30,6 +30,7 @@ pub mod secrets;
 pub mod snooze;
 pub mod sync;
 pub mod threading;
+pub mod trusted_images;
 pub mod unsubscribe;
 
 /// The name of this crate.

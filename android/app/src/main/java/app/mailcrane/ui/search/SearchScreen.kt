@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
@@ -73,7 +74,9 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.AccountDot
+import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.NoResultsState
+import app.mailcrane.ui.components.colourFlagName
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.messagelist.MessageRow
 import dagger.assisted.Assisted
@@ -216,6 +219,9 @@ class SearchViewModel
         /** The Account chip: only mail of the account with address [email], or every account with null. */
         fun onAccount(email: String?) = onQueryChange(core.searchWithAccount(_state.value.query, email))
 
+        /** The Colour chip (#262): only messages with colour flag [label], or any with null. */
+        fun onLabel(label: ColourFlag?) = onQueryChange(core.searchWithLabel(_state.value.query, label))
+
         fun useRecent(query: String) {
             _state.update { it.copy(query = query, filters = core.searchFilters(query)) }
             submit()
@@ -308,6 +314,7 @@ fun SearchScreen(
                 onFrom = viewModel::onFrom,
                 onDates = viewModel::onDates,
                 onAccount = viewModel::onAccount,
+                onLabel = viewModel::onLabel,
             ),
     )
 }
@@ -328,6 +335,7 @@ data class SearchChipActions(
     val onFrom: () -> Unit = {},
     val onDates: (Long?, Long?) -> Unit = { _, _ -> },
     val onAccount: (String?) -> Unit = {},
+    val onLabel: (ColourFlag?) -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -494,6 +502,7 @@ private fun SearchChips(
 ) {
     var pickingDates by remember { mutableStateOf(false) }
     var pickingAccount by remember { mutableStateOf(false) }
+    var pickingLabel by remember { mutableStateOf(false) }
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier =
@@ -540,6 +549,42 @@ private fun SearchChips(
             },
             modifier = Modifier.testTag("chip-date"),
         )
+        // Colour flags (#262): `label:` in the query.
+        val label = filters.label
+        Box {
+            FilterChip(
+                selected = label != null,
+                onClick = { pickingLabel = true },
+                leadingIcon =
+                    label?.let { chosen ->
+                        { ColourFlagDots(listOf(chosen)) }
+                    },
+                label = {
+                    val name = label?.let { colourFlagName(it) } ?: R.string.search_chip_colour
+                    Text(stringResource(name), maxLines = 1)
+                },
+                modifier = Modifier.testTag("chip-colour"),
+            )
+            DropdownMenu(expanded = pickingLabel, onDismissRequest = { pickingLabel = false }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.search_chip_any_colour)) },
+                    onClick = {
+                        pickingLabel = false
+                        actions.onLabel(null)
+                    },
+                )
+                ColourFlag.entries.forEach { flag ->
+                    DropdownMenuItem(
+                        leadingIcon = { ColourFlagDots(listOf(flag)) },
+                        text = { Text(stringResource(colourFlagName(flag))) },
+                        onClick = {
+                            pickingLabel = false
+                            actions.onLabel(flag)
+                        },
+                    )
+                }
+            }
+        }
         if (actions.accounts.size > 1) {
             val chosen = filters.account
             Box {

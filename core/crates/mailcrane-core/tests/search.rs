@@ -126,3 +126,41 @@ async fn offline_local_search_still_works() {
     let hits = local_search(&store, account, None, &parse_query("lunch"), 50).expect("local");
     assert_eq!(hits.len(), 1);
 }
+
+/// #262: `label:work` asks the server for the keyword too, so a coloured
+/// message that isn't stored yet is found.
+#[tokio::test]
+async fn server_search_finds_a_colour_flag_not_stored_locally() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "Noon?")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    imap.mailbox()
+        .deliver("INBOX", raw("Budget", "Set to Work in another client"))
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 2, "$label2", true)
+        .await;
+    let query = parse_query("label:work");
+    assert!(local_search(&store, account, None, &query, 50)
+        .expect("local")
+        .is_empty());
+    let mut session = connect(&imap).await;
+    let stored = {
+        let mut syncer =
+            FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+        syncer
+            .search_server(inbox, &query)
+            .await
+            .expect("server search")
+    };
+    session.logout().await;
+    assert_eq!(stored, 1);
+    let hits = local_search(&store, account, None, &query, 50).expect("local");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].details.subject, "Budget");
+}

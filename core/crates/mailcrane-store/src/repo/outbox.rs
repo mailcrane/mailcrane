@@ -221,7 +221,7 @@ fn split(text: &str) -> Vec<String> {
 const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_header, \
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
-    copy_attempts, schedule_mode, priority";
+    copy_attempts, schedule_mode, priority, rich_json";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -241,6 +241,11 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
             in_reply_to: r.get(11)?,
             references: references.split_whitespace().map(str::to_owned).collect(),
             priority: crate::Priority::parse(&r.get::<_, String>(24)?),
+            rich_json: r.get(25)?,
+            // A forward's attachments are already in `raw`.
+            forward_of: None,
+            // Inside `raw`, the built message.
+            attachments: Vec::new(),
         },
         state: OutboxState::parse(&r.get::<_, String>(13)?)?,
         attempts: narrow(r.get(14)?, "attempts")?,
@@ -264,8 +269,9 @@ impl Store {
         self.conn.execute(
             "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
              to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
-             next_attempt_at, not_before, created_at, schedule_mode, priority) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+             ?18)",
             params![
                 m.account_id.0,
                 m.raw,
@@ -283,7 +289,8 @@ impl Store {
                 m.not_before,
                 now,
                 if m.scheduled { "pending" } else { "none" },
-                f.priority.as_str()
+                f.priority.as_str(),
+                f.rich_json
             ],
         )?;
         Ok(OutboxId(self.conn.last_insert_rowid()))

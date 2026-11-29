@@ -65,9 +65,15 @@ internal class FakeThreadCore : MailboxCore {
     /** When set, reading the conversation fails as a busy database would. */
     var readFailure: SyncFailure? = null
 
+    /** When set, the first read returns what it saw and then waits for this, as a slow one would (#987). */
+    var firstReadGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    private var reads = 0
+
     override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> {
         readFailure?.let { throw it }
-        return if (threadId == THREAD) thread else emptyList()
+        val seen = if (threadId == THREAD) thread else emptyList()
+        if (reads++ == 0) firstReadGate?.await()
+        return seen
     }
 
     /** When set, a swipe's core call waits for it, as a slow one would (#815). */
@@ -264,6 +270,21 @@ class ConversationViewModelTest {
             vm.retryLoad()
             assertTrue("loaded", !vm.messages.value.isNullOrEmpty())
             assertTrue(!vm.loadFailed.value)
+        }
+
+    /** #987: the newest read wins from the first one on: a slow first read can't overwrite a newer list. */
+    @Test
+    fun aSlowFirstReadDoesNotOverwriteANewerOne() =
+        runTest {
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val core = FakeThreadCore().apply { firstReadGate = gate }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            // The first read saw two messages and is still running; then one moved away.
+            core.thread = listOf(threadMessage(1))
+            core.events.tryEmit(CoreEvent.MessagesChanged(1))
+            assertEquals("the newer read is shown", listOf(threadMessage(1)), vm.messages.value)
+            gate.complete(Unit)
+            assertEquals("the first read was cancelled", listOf(threadMessage(1)), vm.messages.value)
         }
 
     /** #781: a failed read keeps what is shown and says so; it never empties (and so closes) the conversation. */

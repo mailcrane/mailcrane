@@ -2,7 +2,7 @@
 
 <!-- The privacy page on mailcrane.app is built from this file (website/scripts/build_privacy.py on the website branch). Edit the policy here only. -->
 
-> **Draft:** Mailcrane is not released yet, and the maintainer hasn't approved this policy. It describes what the app does today; it takes effect, with a date in the table at the end, when the first release is published.
+> Mailcrane is not released yet. This policy describes what the app does today. It takes effect, with a date in the table at the end, when the first release is published.
 
 Mailcrane is an email app. It collects nothing: no account with us, no analytics, no crash reports, no ads. The project has no servers of its own, so there is nowhere for your data to go.
 
@@ -10,12 +10,14 @@ Mailcrane is an email app. It collects nothing: no account with us, no analytics
 
 Your mail, contacts, settings, passwords and sign-in tokens stay on your phone. The app sends them only to the mail servers you add (IMAP, SMTP, JMAP and ManageSieve, always over TLS), so it can fetch, send and organise your mail. Your mail provider's own privacy policy covers what they do with it.
 
-Passwords and sign-in tokens are kept in Android's secure storage (Android Keystore). They are never put in the app's database or logs, and they're left out of backups and transfers to a new phone.
+Passwords and sign-in tokens are kept in an encrypted file on your phone, encrypted with a key kept in Android Keystore. The key can't be copied off the phone. They are never put in the app's database or logs, and they're left out of backups and transfers to a new phone.
+
+On Android 12 and newer, moving to a new phone with Android's transfer tool copies your mail and settings, but not passwords or sign-in tokens, so you sign in again. On older Android versions the transfer tool copies nothing from Mailcrane.
 
 ## Every other connection, and when it happens
 
 - **Account setup.** To find your server settings, the app asks your provider's servers (those named by your email domain or its mail records) for their settings file, and uses your phone's normal DNS to look up your domain's mail records. It also checks a list of known providers that is built into the app (from Mozilla's ISPDB), so your domain is never sent to Mozilla or anyone else.
-- **Remote images.** Images stored on the sender's servers load only when you tap "Load remote images", for that one message, without cookies. Loading them tells the sender's server that the message was opened.
+- **Remote images.** Images stored on the sender's servers load only when you tap "Load remote images" for that message, **or for senders you've chosen to trust**: one address, or one exact domain, in one account, and only when your provider confirmed the sender is genuine (DKIM or DMARC passed). You can remove a trusted sender in Settings at any time. Images load without cookies or a referrer, and known tracking pixels are always removed. Loading them tells the sender's server that the message was opened ([ADR 0012](decisions/0012-trusted-image-senders.md)).
 - **No link or image checks.** The app's message viewer never contacts Google, or anyone else, to check the links and images in a message: Android's Safe Browsing is turned off in it. A link you tap opens in your browser, which may check it with its own Safe Browsing.
 - **Unsubscribe.** If you confirm a one-tap unsubscribe, the app contacts the sender's server to remove you from the list. Other unsubscribe options open an email for you to send or the sender's web page.
 - **Links.** Tapping a link in a message opens it in your browser, after showing where it goes (unless you turn that off).

@@ -1,0 +1,10 @@
+From: News <news@example.org>
+To: alice@example.org
+Subject: Weekly (IDN domain)
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Message-ID: <unsubscribe-idn.eml@example.org>
+List-Unsubscribe: <mailto:unsub@bücher.example?subject=unsubscribe>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello

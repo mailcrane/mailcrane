@@ -642,11 +642,27 @@ fn the_namespace_is_derived_from_the_folder_list() {
     assert_eq!(derive_namespace(&namespaced()).as_deref(), Some("INBOX."));
     // Folders outside INBOX: no namespace.
     assert_eq!(derive_namespace(&folders()), None);
+    // A special-use folder outside INBOX: not a Courier-style account.
     let mut mixed = namespaced();
-    let mut outside = folder(9, "Archive", None);
+    let mut outside = folder(9, "Trash", Some(FolderRole::Trash));
     outside.details.delimiter = Some(".".into());
     mixed.push(outside);
     assert_eq!(derive_namespace(&mixed), None);
+    // #1002: another namespace in the list (`user.bob.Shared`, RFC 2342 §5) doesn't count when
+    // the special-use folders are all under INBOX.
+    let mut shared = namespaced();
+    let mut other = folder(10, "user.bob.Shared", None);
+    other.details.delimiter = Some(".".into());
+    shared.push(other);
+    assert_eq!(derive_namespace(&shared).as_deref(), Some("INBOX."));
+    // Without any special-use folder, every folder must still be under INBOX.
+    let mut plain: Vec<Folder> = shared.clone();
+    for f in &mut plain {
+        if f.details.role == Some(FolderRole::Sent) {
+            f.details.role = None;
+        }
+    }
+    assert_eq!(derive_namespace(&plain), None);
     // Only the Inbox, or an Inbox without a delimiter: nothing to go by.
     assert_eq!(derive_namespace(&namespaced()[..1]), None);
     let mut flat = namespaced();

@@ -35,6 +35,13 @@ ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, 
 ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
 all unmerged).
 
+Three more issue flags (#1076), from the lifecycle audit: SPECCED-UNLABELLED (an open issue with a spec
+comment over 2 hours old, by the `<!-- mailcrane:spec -->` marker or a comment opening with
+`**mailbot.spec: spec`, but no agent-ready label; the row names `label-ready.ps1`), READY-UNDISPATCHED
+(agent-ready over 6 hours, by the label's event, with no open PR naming it and no board item In progress or
+In review; bugs first, pipeline items marked) and STALE-TASK (a board item not Done whose issue is closed
+or whose PR merged).
+
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
 so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
 main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
@@ -76,6 +83,14 @@ For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
 
+.PARAMETER NoDisk
+Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
+.worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
+heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer.
+
+.PARAMETER DiskFreeGB
+For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
+
 .PARAMETER NoBoard
 Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
 and board-gap tables, which need it: `seats` and `boardGaps` are empty, not every seat shown idle.
@@ -92,6 +107,9 @@ param(
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoBus,
+    # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
+    [switch] $NoDisk,
+    [double] $DiskFreeGB = -1,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach'),
     [string] $ProcessFile,
     [string] $SeatStateFile
@@ -108,7 +126,12 @@ function Invoke-Gh([string[]] $Arguments) {
 }
 
 $query = @'
-query($o: String!, $n: String!) {
+query($o: String!, $n: String!, $sq: String!) {
+  # Open issues that aren't agent-ready or held, with their last comments, for SPECCED-UNLABELLED (#1076):
+  # a search, so an issue specced long ago and not touched since is still seen.
+  openIssues: search(query: $sq, type: ISSUE, first: 100) {
+    nodes { ... on Issue { number title labels(first: 30) { nodes { name } } comments(last: 20) { nodes { createdAt body author { login } } } } }
+  }
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
@@ -158,7 +181,10 @@ query($o: String!, $n: String!) {
     # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
     mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
     readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes { number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } } }
+      nodes {
+        number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } }
+        timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } }
+      }
     }
     leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
       nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
@@ -185,11 +211,34 @@ items(first: 100__AFTER__) {
         }
       }
 '@
-$boardPart = "  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
+$boardPart = "  organization(login: `$o) {`n    fleetBoards: projectsV2(first: 20, query: `"Mailcrane fleet`") { nodes { number title closed } }`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
 # Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
 $query = $query.Replace('__BOARD__', $(if ($NoBoard) { '' } else { $boardPart }))
+# A page of another board by its number (the fleet board), with an optional cursor.
+$numberedBoardQuery = "query(`$o: String!, `$pn: Int!, `$after: String) {`n  organization(login: `$o) {`n    projectV2(number: `$pn) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
 # One further page of the board, after a cursor.
 $boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
+
+# The fleet board's items, every page (#1015): pipeline work moved off project 1, and the seat and
+# board-gap signals read both boards. $FetchPage takes the board's number and a cursor ('' for the first
+# page) and returns that page's `items` (pageInfo and nodes), or $null. Its items join $Data's project
+# items, so the rest of the sweep reads one list. No fleet board (by title, board-route.ps1): nothing.
+function Add-FleetBoardItems($Data, [scriptblock] $FetchPage, [int] $MaxPages = 20) {
+    $org = $Data.data.organization
+    if (-not $org -or -not $org.projectV2) { return }
+    $fleet = @($org.fleetBoards.nodes | Where-Object { $_ -and $_.title -eq $FleetBoardTitle -and -not $_.closed }) | Select-Object -First 1
+    if (-not $fleet) { return }
+    $all = @($org.projectV2.items.nodes)
+    $cursor = ''
+    for ($i = 0; $i -lt $MaxPages; $i++) {
+        $page = & $FetchPage ([int]$fleet.number) $cursor
+        if (-not $page) { break }
+        $all += @($page.nodes)
+        if (-not $page.pageInfo -or -not $page.pageInfo.hasNextPage -or -not $page.pageInfo.endCursor) { break }
+        $cursor = "$($page.pageInfo.endCursor)"
+    }
+    $org.projectV2.items.nodes = $all
+}
 
 # Appends the board's further pages to $Data's items. $FetchPage takes a cursor and returns that page's
 # `items` object (pageInfo and nodes), or $null when it can't be read. Pure but for $FetchPage, so the
@@ -631,6 +680,88 @@ $ReportPrefix = '**mailbot.lead: report'
 $ReportEndMarker = '<!-- pr-sweep report data to {0} -->'
 $ReportEndPattern = '<!-- pr-sweep report data to (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) -->'
 
+# The marker spec puts in a finished spec comment (#1076); the older form, a comment opening with
+# "**mailbot.spec: spec", counts too.
+$SpecMarker = '<!-- mailcrane:spec -->'
+
+# Rows for issues and board tasks the lifecycle has dropped (#1076). Rule 96: only data that needs write
+# access counts, so a spec comment counts only from $Fleet (the fleet's account) and a PR names an issue only
+# if $Fleet opened it; with $Fleet unknown (a fixture without it), nothing from text counts.
+# - SPECCED-UNLABELLED: an open issue with a spec comment over 2 hours old and no agent-ready label, nor a
+#   label that holds it on purpose ($NotNow, wontfix, duplicate), so no seat can take it;
+# - READY-UNDISPATCHED: agent-ready for over 6 hours (by the label's own event; the issue's age when that
+#   isn't known), not held, not claimed (a claim assigns it), with no open fleet PR naming it (Closes, Fixes,
+#   Resolves or Part of, lists included) and no board item In progress or In review; bugs first, then the
+#   oldest, pipeline (area:ci) items marked;
+# - STALE-TASK: a board item not Done whose issue is closed or whose PR merged or closed, once per number.
+# Without the board (-NoBoard), READY-UNDISPATCHED and STALE-TASK aren't reported: they'd be wrong.
+function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
+    $repo = $Data.data.repository
+    $rows = @()
+    $held = @($NotNow) + @('wontfix', 'duplicate')
+    $labelsOf = { param($i) @($i.labels.nodes | ForEach-Object { "$($_.name)" }) }
+    $isHeld = { param($labels) @($labels | Where-Object { $_ -in $held }).Count -gt 0 }
+    foreach ($issue in @($Data.data.openIssues.nodes)) {
+        if (-not $issue -or -not $issue.number) { continue }
+        $labels = & $labelsOf $issue
+        if ($labels -contains 'agent-ready' -or (& $isHeld $labels)) { continue }
+        $spec = @($issue.comments.nodes | Where-Object {
+                $body = "$($_.body)"
+                $Fleet -and "$($_.author.login)" -eq $Fleet -and ($body.Contains($SpecMarker) -or $body.StartsWith('**mailbot.spec: spec'))
+            } | Sort-Object { [datetime]$_.createdAt } | Select-Object -Last 1)
+        if ($spec.Count -eq 0) { continue }
+        $hours = ($At - ([datetime]$spec[0].createdAt).ToUniversalTime()).TotalHours
+        if ($hours -le 2) { continue }
+        $rows += [pscustomobject]@{ Issue = [int]$issue.number; Flag = 'SPECCED-UNLABELLED'
+            Detail = "specced $([int][math]::Floor($hours)) h ago, not agent-ready: scripts/fleet/label-ready.ps1 $($issue.number)" }
+    }
+    $board = $Data.data.organization.projectV2
+    if (-not $board) { return $rows }
+    $named = @{}
+    foreach ($pr in @($repo.pullRequests.nodes)) {
+        if (-not $Fleet -or "$($pr.author.login)" -ne $Fleet) { continue }
+        foreach ($m in [regex]::Matches("$($pr.body)", '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\s*:?\s*(#\d+(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)#\d+)*)')) {
+            foreach ($ref in [regex]::Matches($m.Groups[1].Value, '#(\d+)')) { $named[[int]$ref.Groups[1].Value] = [int]$pr.number }
+        }
+    }
+    $items = @($board.items.nodes | Where-Object { $_ -and $_.content })
+    $working = @{}
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if ($status -in 'In progress', 'In review' -and $it.content.state -eq 'OPEN') { $working[[int]$it.content.number] = $true }
+    }
+    $ready = @()
+    foreach ($issue in @($repo.readyIssues.nodes)) {
+        if (-not $issue) { continue }
+        $n = [int]$issue.number
+        $labels = & $labelsOf $issue
+        if ((& $isHeld $labels) -or @($issue.assignees.nodes).Count -gt 0) { continue }
+        if ($named.ContainsKey($n) -or $working.ContainsKey($n)) { continue }
+        $labelled = @($issue.timelineItems.nodes | Where-Object { "$($_.label.name)" -eq 'agent-ready' } |
+            ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1)
+        $since = if ($labelled.Count -gt 0) { $labelled[0] } else { ([datetime]$issue.createdAt).ToUniversalTime() }
+        $hours = ($At - $since).TotalHours
+        if ($hours -le 6) { continue }
+        $ready += [pscustomobject]@{ Bug = $labels -contains 'bug'; Hours = $hours; Row = [pscustomobject]@{
+                Issue = $n; Flag = 'READY-UNDISPATCHED'
+                Detail = "agent-ready $([int][math]::Floor($hours)) h, no PR, no seat$(if ($labels -contains 'area:ci') { ' (pipeline lane)' })$(if ($labels -contains 'bug') { ', a bug' })" } }
+    }
+    $rows += @($ready | Sort-Object @{ Expression = 'Bug'; Descending = $true }, @{ Expression = 'Hours'; Descending = $true } | ForEach-Object { $_.Row })
+    $reported = @{}
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if (-not $status -or $status -eq 'Done') { continue }
+        $state = "$($it.content.state)"
+        if ($state -notin 'CLOSED', 'MERGED') { continue }
+        $n = [int]$it.content.number
+        if ($reported.ContainsKey($n)) { continue }
+        $reported[$n] = $true
+        $what = if ($it.content.__typename -eq 'PullRequest') { "PR $($state.ToLowerInvariant())" } else { 'issue closed' }
+        $rows += [pscustomobject]@{ Issue = $n; Flag = 'STALE-TASK'; Detail = "board task still '$status', but the $what" }
+    }
+    $rows
+}
+
 # The window's start, from the newest report comment on #561 by the fleet's account (rule 96: who wrote
 # it, not what it says, decides which comments count) posted before $At: where its data ended (its end
 # marker), or, for a report without one, when it was posted. With no report, an hour before $At.
@@ -823,6 +954,7 @@ function Get-MigrationClashes($Data) {
 }
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'board-route.ps1')
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -834,7 +966,9 @@ if ($Json) {
     $queryFile = [IO.Path]::GetTempFileName()
     [IO.File]::WriteAllText($queryFile, $query)
     try {
-        $raw = Invoke-Gh @('api', 'graphql', '-F', "query=@$queryFile", '-f', "o=$owner", '-f', "n=$name")
+        $held = (@('agent-ready') + $NotNow + @('wontfix', 'duplicate') | ForEach-Object { "-label:$_" }) -join ' '
+        $specSearch = "repo:$Repo is:issue is:open comments:>0 $held"
+        $raw = Invoke-Gh @('api', 'graphql', '-F', "query=@$queryFile", '-f', "o=$owner", '-f', "n=$name", '-f', "sq=$specSearch")
     } finally {
         Remove-Item -Force -LiteralPath $queryFile -ErrorAction SilentlyContinue
     }
@@ -846,6 +980,17 @@ if ($Json) {
             $pageFile = [IO.Path]::GetTempFileName()
             [IO.File]::WriteAllText($pageFile, $boardPageQuery)
             try { $pageRaw = Invoke-Gh @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-f', "after=$After") }
+            finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
+            if (-not $pageRaw) { return $null }
+            ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
+        }
+        Add-FleetBoardItems $data {
+            param($Number, $After)
+            $pageFile = [IO.Path]::GetTempFileName()
+            [IO.File]::WriteAllText($pageFile, $numberedBoardQuery)
+            $vars = @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-F', "pn=$Number")
+            if ($After) { $vars += @('-f', "after=$After") }
+            try { $pageRaw = Invoke-Gh $vars }
             finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
             if (-not $pageRaw) { return $null }
             ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
@@ -882,8 +1027,8 @@ $stateOf = if ($Json) {
         return "$($item.state)".ToUpperInvariant()
     }
 }
-$issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
 $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
+$issues = @(Get-IssueRows $data $Now.ToUniversalTime() $stateOf) + @(Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin)
 $seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data $rows $Now.ToUniversalTime() $fleetLogin }
 $signals = if ($NoBoard) { @{ Busy = @{}; Unattributed = @() } } else { Get-SeatSignals $data $rows $Now.ToUniversalTime() $fleetLogin }
 $atWork = $signals.Busy
@@ -999,6 +1144,18 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
     $busOut | ForEach-Object { Write-Output $_ }
     $busDown = $busCode -ne 0
 }
+# The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
+$diskLow = $false
+# -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
+if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
+    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
+    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
+    $diskCode = $LASTEXITCODE
+    $diskOut | ForEach-Object { Write-Output $_ }
+    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
+    if ($diskCode -eq 10) { $diskLow = $true }
+    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
+}
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
 exit 0

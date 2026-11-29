@@ -566,6 +566,7 @@ fn downloaded_bodies_can_be_forgotten_except_local_ones() -> R {
             unread: false,
             flagged: false,
             has_attachment: false,
+            labels: Vec::new(),
             after: None,
             before: None,
             limit: 10,

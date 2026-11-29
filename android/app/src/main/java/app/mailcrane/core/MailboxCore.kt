@@ -137,6 +137,12 @@ interface MailboxCore {
         account: String?,
     ): String = query
 
+    /** [query] limited to messages with colour flag [label] (#262), or any with null. */
+    fun searchWithLabel(
+        query: String,
+        label: ColourFlag?,
+    ): String = query
+
     /**
      * Wakes every snooze that is due and starts moving those messages back; returns them, once each,
      * for a notification. @throws SnoozeFailure
@@ -192,7 +198,7 @@ interface MailboxCore {
 const val UNIFIED_FOLDER_ID = -1L
 
 /** A query with no filters. */
-val NO_FILTERS = SearchFilters(emptyList(), false, false, false, null, null, null)
+val NO_FILTERS = SearchFilters(emptyList(), false, false, false, null, null, null, null)
 
 /** How long Undo is offered after archiving or deleting with a swipe. */
 const val UNDO_WINDOW_MS = 5_000L
@@ -268,7 +274,7 @@ class UniffiMailboxCore(
             listMessages(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
-    override suspend fun fetchBodyFollowing(messageId: Long): Long =
+    override suspend fun fetchBodyFollowing(messageId: Long): FollowedBody =
         withContext(io) { engine.fetchBodyFollowing(messageId) }
 
     override suspend fun syncFolder(folderId: Long) {
@@ -522,6 +528,11 @@ class UniffiMailboxCore(
         query: String,
         account: String?,
     ): String = app.mailcrane.core.searchWithAccount(query, account)
+
+    override fun searchWithLabel(
+        query: String,
+        label: ColourFlag?,
+    ): String = app.mailcrane.core.searchWithLabel(query, label)
 
     // Replays outlive the screen that started them (an archived message's screen closes at once).
     private val background = CoroutineScope(SupervisorJob() + io)
