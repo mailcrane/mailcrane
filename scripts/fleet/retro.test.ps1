@@ -32,6 +32,8 @@ $cases = @(
     @{ body = '**mailbot.review:** Review of abc1234: 2 findings, please fix both.'; login = 'outsider'; ask = $false; what = "someone else's comment with the prefix never counts" },
     @{ body = 'Please fix the loop bound.'; login = $f; ask = $false; what = 'a fleet comment without the review prefix does not count' }
 )
+Check (-not (Test-ReviewAsk '**mailbot.review:** Review of abc1234: 2 findings, please fix both.' $f '')) 'with no fleet account known, nothing counts as a request (#806)'
+
 foreach ($c in $cases) {
     Check ((Test-ReviewAsk $c.body $c.login $f) -eq $c.ask) $c.what
 }
