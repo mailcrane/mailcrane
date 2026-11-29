@@ -442,37 +442,20 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             session
                 .uid_store_keyword(&uids, label.keyword(), true)
                 .await?;
-            if info.custom_keywords {
-                return Ok(Outcome::Done { expunged: false });
-            }
-            // Without `\*` only a keyword PERMANENTFLAGS lists sticks (the
-            // usual case when a server is at its keyword limit). Read the
-            // flags back: where it didn't stick, the colour is kept on this
-            // device only (part A2).
-            let mut stuck = std::collections::HashSet::new();
-            for (low, high) in crate::sync::uid_runs(&uids) {
-                let read = session.uid_fetch_flags(low, high, None).await?;
-                for update in read.updates {
-                    if update
-                        .flags
-                        .iter()
-                        .any(|f| f.eq_ignore_ascii_case(label.keyword()))
-                    {
-                        stuck.insert(update.uid);
-                    }
-                }
-            }
-            let kept: Vec<_> = op
-                .messages
+            // Stored for good only with `\*` or when PERMANENTFLAGS lists the
+            // keyword. Any other keyword the server may keep "for the
+            // remainder of the current session only" (RFC 9051 §7.1), so
+            // reading it back proves nothing: the colour is kept on this
+            // device too (#1000).
+            let listed = info
+                .permanent_keywords
                 .iter()
-                .filter(|m| !stuck.contains(&m.uid))
-                .copied()
-                .collect();
-            if kept.is_empty() {
+                .any(|k| k.eq_ignore_ascii_case(label.keyword()));
+            if info.custom_keywords || listed {
                 return Ok(Outcome::Done { expunged: false });
             }
             store
-                .set_local_colour(op.folder_id, &kept, label, true)
+                .set_local_colour(op.folder_id, &op.messages, label, true)
                 .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
             Ok(Outcome::KeptLocal)
         }

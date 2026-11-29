@@ -107,4 +107,8 @@ pub enum Quirk {
     FutureRelease,
     /// IMAP: `PERMANENTFLAGS` without `\*`, so custom keywords don't stick.
     NoCustomKeywords,
+    /// IMAP: `PERMANENTFLAGS` without `\*`, but a new keyword is kept and
+    /// read back for the rest of the session (RFC 9051 §7.1). A test drops it
+    /// on the server ([`crate::Mailbox::store_flag`]) to end that session.
+    SessionOnlyKeywords,
 }

@@ -1546,6 +1546,53 @@ async fn a_colour_flag_can_be_undone_before_it_is_sent() {
     assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
 }
 
+/// #1000: a server without `\*` that keeps a new keyword for the session
+/// only (RFC 9051 §7.1) reads it back, but it is gone after a reconnect. The
+/// colour is kept on this device, so a later sync doesn't lose it.
+#[tokio::test]
+async fn a_keyword_kept_for_the_session_only_is_kept_here_too() {
+    use crate::flags::{header_has, ColourLabel};
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    assert!(
+        server_flags(&imap, "INBOX", 1)
+            .await
+            .iter()
+            .any(|f| f == "$label2"),
+        "the session shows it"
+    );
+    // The session ends: the server no longer has it.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", false)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    let row = s
+        .store
+        .list_messages(s.inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.uid == 1)
+        .expect("message");
+    assert!(header_has(&row, ColourLabel::Work), "kept on this device");
+}
+
 /// #262 part A2: a server that can't store new keywords (no `\*`, and it
 /// drops them) keeps the colour on this device only; the notice is pending
 /// until the app shows it; clearing hides it at once and still sends
