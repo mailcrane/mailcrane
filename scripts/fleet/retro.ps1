@@ -69,7 +69,8 @@ $offerPattern = '(?i)\b(\d+|one|an?) (optional |small |fail-safe )?nits?\b(?! *,
 # ... or that asks outright: "please fold in", "must be corrected before merging; then it's cleared".
 $requestPattern = '(?i)\b(please|must|needs? to be|before merg\w*|then it.s cleared)\b'
 function Test-ReviewAsk([string] $Body, [string] $Login, [string] $Fleet) {
-    if ($Fleet -and $Login -ne $Fleet) { return $false }
+    # No fleet account known (gh api user failed): count none, never everyone (#806).
+    if (-not $Fleet -or $Login -ne $Fleet) { return $false }
     if ($Body -notmatch '^\s*\*\*mailbot\.review:\*\*') { return $false }
     $isClear = $Body -match $clearPattern -and $Body -notmatch '(?i)not a clearance'
     return ((-not $isClear) -or $Body -match $offerPattern -or $Body -match $requestPattern)
@@ -492,6 +493,7 @@ $lines.Add('')
 
 $lines.Add('## Pushes after the review cleared')
 $lines.Add('')
+if (-not $fleetLogin) { $lines.Add("The fleet account couldn't be read (gh api user), so no push counts as asked for by review (#806)."); $lines.Add('') }
 $lines.Add('"Not asked for" is friction; "asked for by review" followed a review comment asking for a change after the clearance (#598).')
 $lines.Add('')
 if ($fixRounds.Count -eq 0) { $lines.Add('None.') }

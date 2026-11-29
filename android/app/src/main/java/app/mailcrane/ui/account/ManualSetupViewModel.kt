@@ -32,6 +32,12 @@ enum class SetupFailure {
     TLS_FAILURE,
     STARTTLS_NOT_OFFERED,
     AUTH_FAILED,
+
+    /** The server doesn't allow logging in this way (LOGINDISABLED): not a wrong password (#766). */
+    LOGIN_DISABLED,
+
+    /** The server knows the account but won't let it in: the provider has to fix it (#766). */
+    ACCOUNT_REFUSED,
     TIMEOUT,
     SAVE_FAILED,
 
@@ -408,6 +414,8 @@ internal fun Throwable.toSetupError(): SetupError =
         is AddAccountException.TlsFailure -> SetupError(SetupFailure.TLS_FAILURE, server)
         is AddAccountException.StartTlsNotOffered -> SetupError(SetupFailure.STARTTLS_NOT_OFFERED, server)
         is AddAccountException.AuthFailed -> SetupError(SetupFailure.AUTH_FAILED, server)
+        is AddAccountException.LoginDisabled -> SetupError(SetupFailure.LOGIN_DISABLED, server)
+        is AddAccountException.AccountRefused -> SetupError(SetupFailure.ACCOUNT_REFUSED, server)
         is AddAccountException.Timeout -> SetupError(SetupFailure.TIMEOUT, server)
         is AddAccountException.SaveFailed -> SetupError(SetupFailure.SAVE_FAILED)
         is AddAccountException.AlreadyAdded -> SetupError(SetupFailure.ALREADY_ADDED)

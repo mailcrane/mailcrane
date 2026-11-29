@@ -112,37 +112,41 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class CiPassedTests(unittest.TestCase):
-    def test_only_ci_workflow_jobs_count(self):
-        runs = [
-            {"id": 1, "path": ".github/workflows/ci.yml"},
-            # Another workflow with a job named like CI's: it must not count (#606 review, rule 93).
-            {"id": 2, "path": ".github/workflows/other.yml"},
-        ]
-        jobs = {
-            "1": [{"name": "lint", "conclusion": "success"}, {"name": "test", "conclusion": "failure"}],
-            "2": [{"name": "test", "conclusion": "success"}],
-        }
-        self.assertEqual(pr_checks.ci_passed_jobs(runs, jobs), {"lint"})
+class QaStatusGateTests(unittest.TestCase):
+    """#762: with QA's per-commit status given, the labels don't decide."""
 
-    def test_a_job_that_passed_in_any_ci_run_for_the_head_counts(self):
-        runs = [{"id": 1, "path": ".github/workflows/ci.yml"}, {"id": 3, "path": ".github/workflows/ci.yml"}]
-        jobs = {"1": [{"name": "test", "conclusion": "cancelled"}], "3": [{"name": "test", "conclusion": "success"}]}
-        self.assertEqual(pr_checks.ci_passed_jobs(runs, jobs), {"test"})
+    def test_needs_qa_without_a_pass_on_the_head_waits_even_with_the_label(self):
+        self.assertIsNotNone(pr_checks.qa_gate_problem({"needs-qa", "qa-verified"}, qa_passed=False))
 
-    def test_the_command_reads_runs_and_jobs_files(self):
-        with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "runs.json"), "w", encoding="utf-8") as f:
-                json.dump([{"id": 7, "path": ".github/workflows/ci.yml"}, {"id": 8, "path": ".github/workflows/x.yml"}], f)
-            with open(os.path.join(d, "7.json"), "w", encoding="utf-8") as f:
-                json.dump([{"name": "windows", "conclusion": "success"}], f)
-            with open(os.path.join(d, "8.json"), "w", encoding="utf-8") as f:
-                json.dump([{"name": "test", "conclusion": "success"}], f)
-            import io
-            from contextlib import redirect_stdout
+    def test_a_pass_on_the_head_satisfies_it_without_any_label(self):
+        self.assertIsNone(pr_checks.qa_gate_problem({"needs-qa"}, qa_passed=True))
 
-            out = io.StringIO()
-            with redirect_stdout(out):
-                code = pr_checks.main(["ci-passed", os.path.join(d, "runs.json"), d])
-            self.assertEqual(code, 0)
-            self.assertEqual(out.getvalue().split(), ["windows"])
+    def test_no_needs_qa_never_waits(self):
+        self.assertIsNone(pr_checks.qa_gate_problem({"area:core"}, qa_passed=False))
+
+    def test_the_command_takes_the_status(self):
+        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa", "qa-light"]', "false"]), 1)
+        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa"]', "true"]), 0)
+
+
+class QaPassedTests(unittest.TestCase):
+    """#762 review: the status counts only from the fleet's account, and never without one."""
+
+    def status(self, state="success", login="fleet-account", context="mailbot-qa/passed"):
+        return {"context": context, "state": state, "creator": {"login": login}}
+
+    def test_a_success_by_the_fleet_account_counts(self):
+        self.assertTrue(pr_checks.qa_passed([self.status()], "fleet-account"))
+
+    def test_without_a_fleet_account_nothing_counts(self):
+        self.assertFalse(pr_checks.qa_passed([self.status()], ""))
+
+    def test_a_status_by_anyone_else_does_not_count(self):
+        self.assertFalse(pr_checks.qa_passed([self.status(login="github-actions[bot]")], "fleet-account"))
+
+    def test_the_newest_for_the_context_decides(self):
+        statuses = [self.status(state="failure"), self.status()]
+        self.assertFalse(pr_checks.qa_passed(statuses, "fleet-account"))
+
+    def test_other_contexts_are_ignored(self):
+        self.assertFalse(pr_checks.qa_passed([self.status(context="mailbot-review/cleared")], "fleet-account"))

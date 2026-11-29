@@ -297,8 +297,10 @@ impl Session {
         let password = match auth {
             ImapAuth::Password(password) => password,
             ImapAuth::XOAuth2(token) => {
+                // No usable mechanism: not a rejection of the credentials
+                // (#802 review), so it isn't "sign in again".
                 if !has_cap(&self.caps, "AUTH=XOAUTH2") {
-                    return Err(ImapError::AuthFailed);
+                    return Err(ImapError::AuthRejected);
                 }
                 let done = self.authenticate_xoauth2(username, token).await?;
                 return self.after_login(done).await;
@@ -324,7 +326,7 @@ impl Session {
     /// The end of a login: the server's answer, then its capabilities.
     async fn after_login(&mut self, done: Done) -> Result<(), ImapError> {
         if done.status != StatusKind::Ok {
-            return Err(ImapError::AuthFailed);
+            return Err(login_refusal(&done));
         }
         // Capabilities may change after login (RFC 9051 §6.2.2).
         self.caps = match caps_from_code(&done.text).or_else(|| capabilities_in(&done)) {
@@ -946,6 +948,23 @@ mod label_tests {
             assert!(name.chars().all(|c| c.is_ascii_alphabetic()), "{name}");
             assert_eq!(format!("{error:?}"), name);
         }
+    }
+}
+
+/// Why a login was refused, from its RFC 5530 response code (#766): only an
+/// explicit `[AUTHENTICATIONFAILED]` or `[EXPIRED]` is a credential
+/// rejection; `[UNAVAILABLE]` is temporary; `[AUTHORIZATIONFAILED]` and
+/// `[CONTACTADMIN]` are the provider's to fix; no code proves nothing alone.
+fn login_refusal(done: &Done) -> ImapError {
+    let code = match &done.text.code {
+        Some(crate::parser::Code::Other { name, .. }) => name.to_ascii_uppercase(),
+        _ => String::new(),
+    };
+    match code.as_str() {
+        "AUTHENTICATIONFAILED" | "EXPIRED" => ImapError::AuthFailed,
+        "UNAVAILABLE" => ImapError::LoginUnavailable,
+        "AUTHORIZATIONFAILED" | "CONTACTADMIN" => ImapError::AccountRefused,
+        _ => ImapError::AuthRejected,
     }
 }
 

@@ -18,6 +18,9 @@ pub enum JmapError {
     /// The server refused the credentials (HTTP 401 or 403).
     #[error("authentication failed")]
     Unauthorized,
+    /// HTTP 403: the server knows the account but won't let it in (#766).
+    #[error("the server refused this account")]
+    Forbidden,
     /// Any other unexpected HTTP status.
     #[error("HTTP status {0}")]
     Http(u16),

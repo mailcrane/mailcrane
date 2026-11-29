@@ -121,10 +121,12 @@ if ($Duplicate -gt 0) {
     # Rule 96 (#730): which issue a PR fixes comes from its body, which its author can edit after the
     # merge. Trust it only from the fleet account's PRs, or from a body nobody edited after the merge,
     # so the closing line was there when a maintainer merged it.
-    $fleet = Invoke-Gh @('api', 'user', '--jq', '.login')
+    $fleet = "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim()
+    # Without it, which PRs are the fleet's can't be told (#830): refuse rather than guess.
+    if (-not $fleet) { Exit-Error "can't tell the fleet's account (gh api user failed): sign gh in, then run it again." }
     $trusted = {
         param($Pr)
-        if ($fleet -and $Pr.author -and $Pr.author.login -eq $fleet.Trim()) { return $true }
+        if ($Pr.author -and $Pr.author.login -eq $fleet) { return $true }
         if (-not $Pr.lastEditedAt) { return $true }
         return ([datetime]$Pr.lastEditedAt) -le ([datetime]$Pr.mergedAt)
     }
