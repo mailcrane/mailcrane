@@ -60,7 +60,7 @@ Each group's row shows its current value, so you can check a setting without ope
 
 Tap an account under Accounts. The top bar shows its name and address. Below that, a status line shows how the account connects and whether it's signed in, for example "IMAP · Signed in". If the account needs you to sign in again, the line says **Sign in again**, in red.
 
-- **Sign-in:** how the account signs in. A Google account says "Signs in with Google". If that sign-in has expired, the row shows the **Sign in again** card. A password account says "Signs in with a password". **Update password** is greyed out for now: changing the password here isn't available yet.
+- **Sign-in:** how the account signs in. A Google account says "Signs in with Google". If that sign-in has expired, the row shows the **Sign in again** card. A password account says "Signs in with a password", and **Update password** changes the password Mailcrane uses: type the new one and tap **Save**. Mailcrane checks it with your mail server before keeping it, and keeps the old one if the server refuses it.
 - **Signature:** the text added to the end of messages from this account.
 - **Notifications:** opens this account's notifications in your phone's settings, for its sound, vibration and how they show.
 - **Save sent messages to the Sent folder:** whether a copy of each message you send is saved on the server.
