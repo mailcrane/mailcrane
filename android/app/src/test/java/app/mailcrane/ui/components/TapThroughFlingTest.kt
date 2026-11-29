@@ -116,6 +116,9 @@ class TapThroughFlingTest {
      */
     private fun untilItLooksStopped() {
         var before = rows()
+        // Stopped only after it was seen moving: the first frames after the swipe may not have moved yet,
+        // and a tap then lands on a fast fling (the guard's case).
+        var moving = false
         repeat(600) {
             compose.mainClock.advanceTimeByFrame()
             val after = rows()
@@ -123,10 +126,11 @@ class TapThroughFlingTest {
                 after.keys
                     .intersect(before.keys)
                     .maxOfOrNull { abs(after.getValue(it) - before.getValue(it)) } ?: 0f
-            if (moved < 0.5f) return
+            if (moved >= 2f) moving = true
+            if (moving && moved < 0.5f) return
             before = after
         }
-        error("still moving after 600 frames")
+        error(if (moving) "still moving after 600 frames" else "the swipe didn't fling")
     }
 
     /** Taps the clickable row in the middle of the screen, as a finger would, and lets it settle. */
