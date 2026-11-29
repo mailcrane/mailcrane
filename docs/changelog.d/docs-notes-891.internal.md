@@ -1,0 +1,1 @@
+Fleet docs: auto-queue refusals don't fail its run (#891), the cancelled-run rule matches #850's fast-fail, merge.ps1 refuses any failed check (#890), and close-merged.yml closes merged PRs' issues (#897).
