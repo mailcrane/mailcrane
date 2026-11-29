@@ -61,10 +61,12 @@ sealed interface MessageEffect {
     data object Close : MessageEffect
 
     /**
-     * A Delete would delete the message for good (it is in Trash already, or the account has none): ask first,
-     * as the list does, and [MessageViewModel.deleteForGood] only once confirmed (#1068).
+     * A Delete would delete message [messageId] for good (it is in Trash already, or the account has none): ask
+     * first, as the list does, and [MessageViewModel.deleteForGood] only once confirmed (#1068).
      */
-    data object ConfirmDeleteForGood : MessageEffect
+    data class ConfirmDeleteForGood(
+        val messageId: Long,
+    ) : MessageEffect
 
     /**
      * The message was archived, deleted or moved out of the folder. The screen shows what "After deleting
@@ -380,8 +382,35 @@ class MessageViewModel
          */
         fun delete(accountId: Long) = actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
 
-        /** Deletes the message for good, once the user confirmed it (#1068); then [MessageEffect.Left]. */
-        fun deleteForGood() = act(MessageAction.Delete, close = MessageEffect.Left)
+        /**
+         * Deletes message [id] for good, once the user confirmed it (#1068); then [MessageEffect.Left]. Nothing if
+         * another message is shown by now (#1088 self-review). Asked of the core again first: one that is no
+         * longer a for-good delete (a sync moved it out of Trash) takes the undoable path instead.
+         */
+        fun deleteForGood(
+            id: Long,
+            accountId: Long,
+        ) {
+            if (id != messageId || leaving) return
+            leaving = true
+            viewModelScope.launch {
+                val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
+                val stillForGood =
+                    try {
+                        core.countDeletedForGood(oneMessage(id, folder)) > 0
+                    } catch (e: ActionFailure) {
+                        leaving = false
+                        refused(e)
+                        return@launch
+                    }
+                leaving = false
+                if (stillForGood) {
+                    act(MessageAction.Delete, close = MessageEffect.Left)
+                } else {
+                    actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
+                }
+            }
+        }
 
         /**
          * [action] through the core's held path (as a swipe, #640), then its Undo handed to the list and
@@ -409,7 +438,7 @@ class MessageViewModel
                     if (forGood) {
                         // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms.
                         leaving = false
-                        _effects.send(MessageEffect.ConfirmDeleteForGood)
+                        _effects.send(MessageEffect.ConfirmDeleteForGood(id))
                         return@launch
                     }
                     core.swipeAction(id, action, undoable = true)

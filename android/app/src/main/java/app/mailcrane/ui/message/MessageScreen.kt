@@ -136,16 +136,16 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    // A Delete that would be for good, waiting for the user's yes (#1068).
-    var confirmForGood by rememberSaveable { mutableStateOf(false) }
-    if (confirmForGood) {
+    // A Delete that would be for good, waiting for the user's yes (#1068): the message it was asked about.
+    var confirmForGood by rememberSaveable { mutableStateOf<Long?>(null) }
+    confirmForGood?.let { asked ->
         DeleteForGoodDialog(
             count = 1,
             onConfirm = {
-                confirmForGood = false
-                viewModel.deleteForGood()
+                confirmForGood = null
+                viewModel.deleteForGood(asked, accountId)
             },
-            onDismiss = { confirmForGood = false },
+            onDismiss = { confirmForGood = null },
         )
     }
     val back by rememberUpdatedState(onBack)
@@ -171,7 +171,7 @@ fun MessageScreen(
             when (effect) {
                 MessageEffect.Close -> back()
                 MessageEffect.Left -> left()
-                MessageEffect.ConfirmDeleteForGood -> confirmForGood = true
+                is MessageEffect.ConfirmDeleteForGood -> confirmForGood = effect.messageId
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(
