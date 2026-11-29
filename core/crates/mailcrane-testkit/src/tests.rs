@@ -1017,3 +1017,13 @@ mod suite {
         server.shutdown().await;
     }
 }
+
+/// #982: only bare LFs become CRLF; CRLF and 8-bit bytes are kept.
+#[test]
+fn crlf_fixes_bare_line_feeds_only() {
+    assert_eq!(crate::crlf(b"a\nb\r\nc\n"), b"a\r\nb\r\nc\r\n");
+    assert_eq!(crate::crlf(b"\n\n"), b"\r\n\r\n");
+    assert_eq!(crate::crlf(b"caf\xe9\r\n"), b"caf\xe9\r\n");
+    assert_eq!(crate::crlf(b"lone\r"), b"lone\r");
+    assert_eq!(crate::crlf(b""), b"");
+}

@@ -270,7 +270,9 @@ impl FakeJmapBuilder {
     /// Adds an email. With any, `Email/changes` from `e0` reports every
     /// email as created, from `e1` nothing, and from anything else
     /// `cannotCalculateChanges`.
-    pub fn email(mut self, email: FakeEmail) -> Self {
+    pub fn email(mut self, mut email: FakeEmail) -> Self {
+        // Loaded as CRLF (#982); only CRs are added, so it stays UTF-8.
+        email.raw = String::from_utf8(crate::crlf(email.raw.as_bytes())).unwrap_or(email.raw);
         self.emails.push(email);
         self
     }
