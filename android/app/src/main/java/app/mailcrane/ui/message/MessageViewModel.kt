@@ -636,8 +636,9 @@ class MessageViewModel
         private fun act(
             action: MessageAction,
             close: MessageEffect?,
-            onRefused: () -> Unit = {},
+            // Before [onRefused], so callers' trailing lambdas still bind to it (#1088).
             target: Long = messageId,
+            onRefused: () -> Unit = {},
         ) {
             // Nothing else that closes the message while an Archive, Delete or Move is on its way: the list's
             // Undo takes back the newest action, which would then be the wrong one (#1040 review).
