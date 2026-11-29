@@ -127,6 +127,10 @@ pub enum SendError {
     /// (#663). Permanent, so the outbox doesn't keep trying.
     #[error("sign in again")]
     SignInAgain,
+    /// The server wants an app-specific password for sending (`534`): the
+    /// account password alone won't do (#766). Permanent.
+    #[error("an app password is required")]
+    AppPasswordRequired,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -601,7 +605,9 @@ pub(crate) fn map_smtp(err: SmtpError) -> SendError {
         SmtpError::CannotConnect => SendError::CannotConnect,
         SmtpError::TlsFailure => SendError::TlsFailure,
         SmtpError::StartTlsNotOffered => SendError::StartTlsNotOffered,
-        SmtpError::AuthFailed => SendError::AuthFailed,
+        // The server rejected the credentials: sign in again, for sending (#766).
+        SmtpError::AuthFailed => SendError::SignInAgain,
+        SmtpError::AppPasswordRequired => SendError::AppPasswordRequired,
         SmtpError::Timeout => SendError::Timeout,
         SmtpError::RecipientsRejected { rejected } => SendError::RecipientsRejected { rejected },
         SmtpError::Temporary { .. } => SendError::Refused { temporary: true },

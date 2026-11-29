@@ -371,6 +371,9 @@ async fn authenticate(conn: &mut Conn, caps: &Reply, auth: &SmtpAuth) -> Result<
         match reply.code {
             235 => return Ok(()),
             400..=499 => return Err(classify(reply.code, &reply.text())),
+            // RFC 4954 §6: 534 means the mechanism or password won't do here
+            // (Gmail: an app password or a web sign-in first) (#766).
+            534 => return Err(SmtpError::AppPasswordRequired),
             // Wrong credentials: do not retry with another mechanism.
             _ if !login => return Err(SmtpError::AuthFailed),
             535 => return Err(SmtpError::AuthFailed),
@@ -389,6 +392,7 @@ async fn authenticate(conn: &mut Conn, caps: &Reply, auth: &SmtpAuth) -> Result<
     match reply.code {
         235 => Ok(()),
         400..=499 => Err(classify(reply.code, &reply.text())),
+        534 => Err(SmtpError::AppPasswordRequired),
         _ => Err(SmtpError::AuthFailed),
     }
 }

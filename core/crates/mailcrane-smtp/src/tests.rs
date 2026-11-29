@@ -106,6 +106,23 @@ async fn wrong_password_is_auth_failed() {
 }
 
 #[tokio::test]
+async fn an_app_password_refusal_and_a_temporary_one_are_told_apart() {
+    // #766 (RFC 4954 §6): 534 asks for an app password; 454 is temporary, never "sign in again".
+    let smtp = fake(vec![Fault::RejectLoginWith("534".into())]).await;
+    let app = config(&smtp, SmtpSecurity::ImplicitTls);
+    assert_eq!(
+        check_login(&app, &auth()).await,
+        Err(SmtpError::AppPasswordRequired)
+    );
+    let smtp = fake(vec![Fault::RejectLoginWith("454".into())]).await;
+    let busy = config(&smtp, SmtpSecurity::ImplicitTls);
+    assert!(matches!(
+        check_login(&busy, &auth()).await,
+        Err(SmtpError::Temporary { code: 454, .. })
+    ));
+}
+
+#[tokio::test]
 async fn check_login_succeeds() {
     for security in [SmtpSecurity::ImplicitTls, SmtpSecurity::StartTls] {
         let smtp = fake(vec![]).await;

@@ -277,11 +277,7 @@ async fn smtp_connection(
                 }
             }
             "AUTH" => stream
-                .write_all(if faults.contains(&Fault::RejectLogin) {
-                    b"535 Authentication failed\r\n"
-                } else {
-                    b"235 Authentication successful\r\n"
-                })
+                .write_all(auth_reply(&faults[..]).as_bytes())
                 .await
                 .map_err(|error| error.to_string())?,
             "MAIL" => {
@@ -442,11 +438,7 @@ async fn smtp_plain_stream(
                 .await
                 .map_err(|error| error.to_string())?,
             "AUTH" => stream
-                .write_all(if faults.contains(&Fault::RejectLogin) {
-                    b"535 Authentication failed\r\n"
-                } else {
-                    b"235 Authentication successful\r\n"
-                })
+                .write_all(auth_reply(&faults[..]).as_bytes())
                 .await
                 .map_err(|error| error.to_string())?,
             "MAIL" => {
@@ -574,4 +566,22 @@ fn smtp_reply(faults: &[Fault], success: &'static [u8], failure: &'static [u8]) 
     } else {
         success
     }
+}
+
+/// The reply to `AUTH` under `faults`: `535` for [`Fault::RejectLogin`], the
+/// given code for [`Fault::RejectLoginWith`] (`534` reads as Gmail's
+/// app-password refusal), else `235`.
+fn auth_reply(faults: &[Fault]) -> String {
+    for f in faults {
+        match f {
+            Fault::RejectLoginWith(code) if code == "534" => {
+                return "534-5.7.9 Application-specific password required\r\n534 5.7.9 See your provider\r\n"
+                    .to_owned()
+            }
+            Fault::RejectLoginWith(code) => return format!("{code} Authentication refused\r\n"),
+            Fault::RejectLogin => return "535 Authentication failed\r\n".to_owned(),
+            _ => {}
+        }
+    }
+    "235 Authentication successful\r\n".to_owned()
 }
