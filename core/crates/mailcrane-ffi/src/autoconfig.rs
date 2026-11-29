@@ -49,6 +49,10 @@ pub struct DiscoveredSettings {
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
     pub username: String,
+    /// Google handles this mail (a Google Workspace domain, say): setup
+    /// offers Sign in with Google first (#906).
+    #[uniffi(default = false)]
+    pub handled_by_google: bool,
 }
 
 /// Why nothing was found. The app then offers manual setup.
@@ -85,7 +89,9 @@ fn server(c: mailcrane_core::account::setup::ServerConfig) -> ServerConfig {
 
 impl From<DiscoveredConfig> for DiscoveredSettings {
     fn from(c: DiscoveredConfig) -> Self {
+        let handled_by_google = c.handled_by_google();
         Self {
+            handled_by_google,
             source: match c.source {
                 core::Source::Autoconfig => SettingsSource::Autoconfig,
                 core::Source::Srv => SettingsSource::Srv,

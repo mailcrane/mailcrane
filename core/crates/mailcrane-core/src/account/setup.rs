@@ -343,6 +343,71 @@ impl Default for SetupOptions {
     }
 }
 
+/// A setup that didn't succeed: why, and the IMAP server's `[ALERT]` text
+/// beside it (#885), cleaned by [`server_message`]. `AddAccountError` stays
+/// free of server text. Display only: the outcome is `error`, decided by the
+/// response code; nothing may decide anything on the message (rule 96).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SetupRefusal {
+    pub error: AddAccountError,
+    /// The server's own words, sanitised; `None` when it sent none.
+    pub server_message: Option<String>,
+}
+
+impl From<AddAccountError> for SetupRefusal {
+    fn from(error: AddAccountError) -> Self {
+        Self {
+            error,
+            server_message: None,
+        }
+    }
+}
+
+/// Debug shows the error and only whether a message came, never its text.
+impl std::fmt::Debug for SetupRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupRefusal")
+            .field("error", &self.error)
+            .field("server_message", &self.server_message.as_ref().map(|_| "…"))
+            .finish()
+    }
+}
+
+/// The most characters of a server message shown (#885).
+pub const SERVER_MESSAGE_MAX_CHARS: usize = 200;
+
+/// A server's `[ALERT]` text made safe to show as plain text (#885): bidi
+/// controls stripped (no reversed URLs), C0/C1 controls and DEL removed,
+/// whitespace runs collapsed, trimmed, and capped at
+/// [`SERVER_MESSAGE_MAX_CHARS`] with "…". `None` when nothing is left.
+pub fn server_message(raw: &str) -> Option<String> {
+    let no_bidi = mailcrane_mime::strip_bidi(raw);
+    let mut out = String::new();
+    let mut space = false;
+    for c in no_bidi.chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().count() > SERVER_MESSAGE_MAX_CHARS {
+        let cut: String = out.chars().take(SERVER_MESSAGE_MAX_CHARS - 1).collect();
+        out = format!("{}…", cut.trim_end());
+    }
+    Some(out)
+}
+
 fn map_imap(err: mailcrane_imap::ImapError) -> AddAccountError {
     use mailcrane_imap::ImapError as E;
     let server = Protocol::Imap;
@@ -403,7 +468,7 @@ async fn check_imap(
     username: &str,
     login: LoginWith<'_>,
     options: &SetupOptions,
-) -> Result<(), AddAccountError> {
+) -> Result<(), SetupRefusal> {
     let security = match server.security {
         Security::Tls => mailcrane_imap::ImapSecurity::ImplicitTls,
         Security::StartTls => mailcrane_imap::ImapSecurity::StartTls,
@@ -421,15 +486,22 @@ async fn check_imap(
         LoginWith::Token(t) => mailcrane_imap::ImapAuth::XOAuth2(mailcrane_imap::Secret::new(t)),
     };
     let attempt = async {
-        let session = mailcrane_imap::Session::connect_auth(&config, username, &auth).await?;
+        let session =
+            mailcrane_imap::Session::connect_reporting_alert(&config, username, &auth).await?;
         session.logout().await;
-        Ok::<(), mailcrane_imap::ImapError>(())
+        Ok::<(), mailcrane_imap::LoginFailure>(())
     };
     match tokio::time::timeout(options.timeout, attempt).await {
-        Ok(result) => result.map_err(map_imap),
+        Ok(result) => result.map_err(|failure| SetupRefusal {
+            error: map_imap(failure.error),
+            server_message: failure
+                .alert
+                .and_then(|alert| server_message(alert.for_display())),
+        }),
         Err(_) => Err(AddAccountError::Timeout {
             server: Protocol::Imap,
-        }),
+        }
+        .into()),
     }
 }
 
@@ -490,6 +562,18 @@ pub async fn check_account(
     password: &Secret,
     options: &SetupOptions,
 ) -> Result<(), AddAccountError> {
+    check_account_reporting(config, password, options)
+        .await
+        .map_err(|refusal| refusal.error)
+}
+
+/// [`check_account`], with the IMAP server's `[ALERT]` text beside a refusal
+/// (#885), for setup to show.
+pub async fn check_account_reporting(
+    config: &ManualAccountConfig,
+    password: &Secret,
+    options: &SetupOptions,
+) -> Result<(), SetupRefusal> {
     let mut errors = validate(config).err().unwrap_or_default();
     if let Some(problem) = password_problem(password) {
         errors.push(FieldError {
@@ -498,7 +582,7 @@ pub async fn check_account(
         });
     }
     if !errors.is_empty() {
-        return Err(AddAccountError::Invalid(errors));
+        return Err(AddAccountError::Invalid(errors).into());
     }
     let (imap_port, smtp_port) = ports(config)?;
     let password = std::str::from_utf8(password.expose()).map_err(|_| {
@@ -513,7 +597,9 @@ pub async fn check_account(
         check_smtp(&config.smtp, smtp_port, &config.username, login, options),
     );
     imap?;
-    smtp
+    // SMTP's text isn't shown: its fixed messages say enough (#886), and it
+    // would be a second place for a server to write to the user (#885).
+    smtp.map_err(SetupRefusal::from)
 }
 
 /// [`check_account`] for an account that signs in with OAuth (M3-02): both
@@ -530,7 +616,7 @@ pub async fn check_oauth_account(
         check_imap(&config.imap, imap_port, &config.username, login, options),
         check_smtp(&config.smtp, smtp_port, &config.username, login, options),
     );
-    imap?;
+    imap.map_err(|refusal| refusal.error)?;
     smtp
 }
 

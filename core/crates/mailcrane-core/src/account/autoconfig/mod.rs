@@ -72,6 +72,20 @@ pub struct DiscoveredConfig {
     pub username: String,
 }
 
+impl DiscoveredConfig {
+    /// Whether Google handles this mail (#906): its IMAP server is Gmail's,
+    /// as for a Google Workspace domain (found through its MX, `google.com`
+    /// or `googlemail.com`) or an SRV record pointing at Gmail. Setup then
+    /// offers Sign in with Google, since many Workspace admins turn app
+    /// passwords off. No lookup of its own: it reads what discovery found.
+    pub fn handled_by_google(&self) -> bool {
+        self.imap
+            .host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("imap.gmail.com")
+    }
+}
+
 /// Why nothing could be offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DiscoveryError {

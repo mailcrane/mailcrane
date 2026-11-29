@@ -104,7 +104,13 @@ class UniffiMailcraneCore(
     override suspend fun addAccountManual(
         config: ManualAccountConfig,
         password: String,
-    ): Long = app.mailcrane.core.addAccountManual(dbPath, config, password)
+    ): Long {
+        val outcome = app.mailcrane.core.addAccountManualReporting(dbPath, config, password)
+        outcome.accountId?.let { return it }
+        val error = outcome.error ?: AddAccountException.SaveFailed()
+        // The server's [ALERT] words, already cleaned by the core, go beside the error (#885).
+        throw outcome.serverMessage?.let { SetupRefusedException(error, it) } ?: error
+    }
 
     override suspend fun addAccountJmap(
         setup: JmapAccountSetup,
@@ -144,3 +150,12 @@ class UniffiMailcraneCore(
             app.mailcrane.core.removeAccount(dbPath, accountId)
         }
 }
+
+/**
+ * A refused setup with the server's own words beside the error (#885): its `[ALERT]` text, sanitised by the
+ * core. Show [serverMessage] as plain text, labelled as the server's; decide nothing on it.
+ */
+class SetupRefusedException(
+    val error: AddAccountException,
+    val serverMessage: String,
+) : Exception(error)

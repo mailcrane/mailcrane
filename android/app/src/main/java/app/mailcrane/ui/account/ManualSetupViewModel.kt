@@ -15,6 +15,7 @@ import app.mailcrane.core.ManualAccountConfig
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.core.SetupRefusedException
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -54,10 +55,14 @@ enum class SetupFailure {
     UNEXPECTED,
 }
 
-/** A failed check: what went wrong, and on which server (if one). */
+/**
+ * A failed check: what went wrong, and on which server (if one). [serverMessage] is the server's own words
+ * (its `[ALERT]`, cleaned by the core, #885), shown beside the failure, never deciding it.
+ */
 data class SetupError(
     val failure: SetupFailure,
     val server: MailServer? = null,
+    val serverMessage: String? = null,
 )
 
 /**
@@ -367,6 +372,11 @@ class ManualSetupViewModel
 
         private fun ManualSetupUiState.withFailure(e: Throwable): ManualSetupUiState =
             when (e) {
+                // The server's words don't change what failed: unwrapped, then carried along (#885).
+                is SetupRefusedException ->
+                    withFailure(e.error).let { s ->
+                        s.copy(error = s.error?.copy(serverMessage = e.serverMessage))
+                    }
                 is AddAccountException.Invalid ->
                     copy(
                         checking = false,
@@ -413,6 +423,7 @@ internal fun ManualSetupUiState.toJmapSetup() =
 
 internal fun Throwable.toSetupError(): SetupError =
     when (this) {
+        is SetupRefusedException -> error.toSetupError().copy(serverMessage = serverMessage)
         is AddAccountException.CannotConnect -> SetupError(SetupFailure.CANNOT_CONNECT, server)
         is AddAccountException.TlsFailure -> SetupError(SetupFailure.TLS_FAILURE, server)
         is AddAccountException.StartTlsNotOffered -> SetupError(SetupFailure.STARTTLS_NOT_OFFERED, server)

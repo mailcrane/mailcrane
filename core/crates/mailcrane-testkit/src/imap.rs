@@ -1899,6 +1899,9 @@ fn login_refusal(tag: &str, faults: &[Fault]) -> Option<String> {
             Fault::RejectLoginWith(code) => {
                 return Some(format!("{tag} NO [{code}] login refused\r\n"))
             }
+            Fault::RejectLoginWithAlert(text) => {
+                return Some(format!("{tag} NO [ALERT] {text}\r\n"))
+            }
             Fault::RejectLogin => return Some(format!("{tag} NO authentication failed\r\n")),
             _ => {}
         }

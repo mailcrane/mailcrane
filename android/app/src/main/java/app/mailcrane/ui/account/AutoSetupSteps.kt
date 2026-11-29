@@ -24,6 +24,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -80,16 +84,8 @@ internal fun EmailStepContent(
                 label = R.string.setup_auto_continue,
                 onClick = actions.onDiscover,
             )
-            // Google Workspace accounts on their own domain, where this build offers Google
-            // sign-in at all (not in debug builds, #405).
-            if (state.googleSignIn) {
-                OutlinedButton(
-                    onClick = actions.onSignInWithGoogle,
-                    enabled = enabled && !state.checking,
-                    modifier = Modifier.fillMaxWidth(),
-                    border = outlinedButtonBorder(enabled && !state.checking),
-                ) { Text(stringResource(R.string.setup_google_sign_in)) }
-            }
+            // Google Workspace on its own domain is found after Continue, from the domain's mail
+            // servers, and offered on the next step (#906): no Google button here for everyone else.
         }
         state.error?.let { ErrorCard(it) }
         TextButton(
@@ -137,18 +133,40 @@ internal fun ConfirmStepContent(
         }
         state.error?.let { ErrorCard(it) }
         Spacer(Modifier.height(8.dp))
-        ProgressButton(
-            busy = state.checking,
-            busyLabel = R.string.setup_checking,
-            label = R.string.setup_auto_use,
-            onClick = actions.onSubmit,
-        )
-        OutlinedButton(
-            onClick = actions.onEditSettings,
-            enabled = !state.checking,
-            modifier = Modifier.fillMaxWidth(),
-            border = outlinedButtonBorder(!state.checking),
-        ) { Text(stringResource(R.string.setup_auto_edit)) }
+        // Google handles this mail (a Workspace domain, #906): Sign in with Google first, since many Workspace
+        // admins turn app passwords off; an app password stays one tap away. Builds without Google sign-in
+        // (debug, #405) keep the password path.
+        var appPassword by rememberSaveable(found) { mutableStateOf(false) }
+        if (found?.handledByGoogle == true && state.googleSignIn && !appPassword) {
+            Text(
+                text = stringResource(R.string.setup_google_workspace_note),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            ProgressButton(
+                busy = state.checking,
+                busyLabel = R.string.setup_google_signing_in,
+                label = R.string.setup_google_sign_in,
+                onClick = actions.onSignInWithGoogle,
+            )
+            TextButton(
+                onClick = { appPassword = true },
+                enabled = !state.checking,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(stringResource(R.string.setup_use_app_password)) }
+        } else {
+            ProgressButton(
+                busy = state.checking,
+                busyLabel = R.string.setup_checking,
+                label = R.string.setup_auto_use,
+                onClick = actions.onSubmit,
+            )
+            OutlinedButton(
+                onClick = actions.onEditSettings,
+                enabled = !state.checking,
+                modifier = Modifier.fillMaxWidth(),
+                border = outlinedButtonBorder(!state.checking),
+            ) { Text(stringResource(R.string.setup_auto_edit)) }
+        }
     }
 }
 

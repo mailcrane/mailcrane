@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -502,11 +503,17 @@ internal fun ErrorCard(error: SetupError) {
                 .padding(top = 8.dp)
                 .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
-        Text(
-            text = stringResource(error.message()),
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(16.dp),
-        )
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(text = stringResource(error.message()), style = MaterialTheme.typography.bodyMedium)
+            // The server's own words (#885): labelled as its, plain text, never a link.
+            error.serverMessage?.let { message ->
+                Text(
+                    text = stringResource(R.string.setup_server_message, message),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.testTag("setup-server-message"),
+                )
+            }
+        }
     }
 }
 
