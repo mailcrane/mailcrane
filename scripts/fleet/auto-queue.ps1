@@ -22,8 +22,11 @@ on the head, no conflict, no open threads, the android/ QA gate, website PRs onl
 website PR, with --match-head-commit. merge.ps1 stays the one place those guards live; the lead still
 runs it by hand.
 
-Every decision is printed, one line per PR. A refusal isn't an error: the PR is looked at again on the
-next run. Exit code: 0, or 1 when GitHub couldn't be read or merge.ps1 hit an error.
+Every decision is printed, one line per PR. A refusal, or an error queueing one PR (merge.ps1 exit 1,
+such as gh pr merge failing), belongs to that PR, not to the run (#871): it is printed, an error also
+as a workflow warning, and the PR gets one note per head saying why; the loop goes on to the next PR,
+and the PR is looked at again on the next run. Exit code: 0, or 1 only when the PR list couldn't be read
+or merge.ps1 ended in a way it never does (a crash), so one PR's problem doesn't turn every run red.
 
 The `gh` it runs can be swapped through $env:AUTO_QUEUE_GH, and merge.ps1's through $env:MERGE_PS1_GH,
 which is how auto-queue.test.ps1 checks each case.
@@ -84,6 +87,29 @@ if ($null -eq $raw) { Write-Output "auto-queue: can't list $Repo's pull requests
 $prs = @(($raw | ConvertFrom-Json).data.repository.pullRequests.nodes)
 if ($prs.Count -eq 0) { Write-Output 'auto-queue: no open fleet PR.'; exit 0 }
 
+# Through a file: Windows PowerShell splits a native argument holding double quotes (#811).
+function Add-Comment([int] $Number, [string] $Body) {
+    $file = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($file, $Body, (New-Object Text.UTF8Encoding $false))
+        Invoke-Gh @('pr', 'comment', "$Number", '--repo', $Repo, '--body-file', $file) | Out-Null
+    } finally {
+        Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue
+    }
+}
+
+# Says once per head why a cleared PR wasn't queued (#871). The marker only stops a repeat note: someone
+# who writes it in a comment can at most silence this note, never queue or block anything (rule 96), so
+# the comment's author isn't checked. When the comments can't be read, no note: better none than one a run.
+function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
+    $marker = "<!-- auto-queue-note $Head -->"
+    $raw = Invoke-Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'comments')
+    if ($null -eq $raw) { Write-Output "auto-queue: #$Number | can't read its comments, so no note this run."; return }
+    $comments = @(($raw | ConvertFrom-Json).comments)
+    if (@($comments | Where-Object { "$($_.body)".Contains($marker) }).Count -gt 0) { return }
+    Add-Comment $Number "**auto-queue:** cleared at $($Head.Substring(0, 7)), but not queued: $Reason It's tried again on every run; this note isn't repeated for this head (#871).`n`n$marker"
+}
+
 $errors = 0
 # Each queued PR changes main for the next, so in ascending order, like the lead.
 foreach ($pr in ($prs | Sort-Object number)) {
@@ -113,15 +139,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
         if (-not $DryRun -and $labels -contains 'review-cleared') {
             Invoke-Gh @('pr', 'edit', "$n", '--repo', $Repo, '--remove-label', 'review-cleared') | Out-Null
             # The one note about an eviction (the rebase fan-out, #701, posts none).
-            $note = "**auto-queue:** the merge queue removed this PR ($($removed.reason)) after review cleared $short. Fix it and push; review re-clears the new head, and auto-queue re-queues it (#690)."
-            # Through a file: Windows PowerShell splits a native argument holding double quotes (#811).
-            $noteFile = [IO.Path]::GetTempFileName()
-            try {
-                [IO.File]::WriteAllText($noteFile, $note, (New-Object Text.UTF8Encoding $false))
-                Invoke-Gh @('pr', 'comment', "$n", '--repo', $Repo, '--body-file', $noteFile) | Out-Null
-            } finally {
-                Remove-Item -Force -LiteralPath $noteFile -ErrorAction SilentlyContinue
-            }
+            Add-Comment $n "**auto-queue:** the merge queue removed this PR ($($removed.reason)) after review cleared $short. Fix it and push; review re-clears the new head, and auto-queue re-queues it (#690)."
         }
         continue
     }
@@ -134,7 +152,16 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $out = & $hostExe @mergeArgs
     $code = $LASTEXITCODE
     $out | ForEach-Object { Write-Output "auto-queue: #$n | $_" }
-    if ($code -eq 1) { $errors++ }
+    if ($code -eq 1 -or $code -eq 2) {
+        # merge.ps1's own reason line: "merge: #<n> refused: ..." or "merge: error: ...".
+        $reason = @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^merge: (#\d+ refused|error): ' }) | Select-Object -Last 1
+        if (-not $reason) { $reason = "merge.ps1 exited $code without saying why." }
+        $reason = $reason -replace '^merge: (#\d+ refused: )?', ''
+        if ($code -eq 1) { Write-Output "::warning title=auto-queue: #$n not queued::$reason" }
+        if (-not $DryRun) { Add-HeadNote $n "$($pr.headRefOid)" $reason }
+    } elseif ($code -ne 0) {
+        $errors++
+    }
 }
 if ($errors -gt 0) { exit 1 }
 exit 0

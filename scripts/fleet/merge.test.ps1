@@ -27,6 +27,10 @@ if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { $env:FAKE_THREADS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'mergeQueueEntry') { $env:FAKE_STATE; exit 0 }
+if ($args[0] -eq 'pr' -and $args[1] -eq 'merge' -and $env:FAKE_MERGE_FAIL) {
+    Write-Error -Message $env:FAKE_MERGE_FAIL
+    exit 1
+}
 if ($args[0] -eq 'pr' -and $args[1] -eq 'merge') {
     Set-Content -LiteralPath (Join-Path $env:FAKE_DIR 'merged.txt') -Value $all
     exit 0
@@ -122,6 +126,10 @@ try {
     Test-Merge 'conflict' (New-Pr -Mergeable 'CONFLICTING') 2 'merge conflict'
     Test-Merge 'closed' (New-Pr -State 'CLOSED') 2 'is closed'
     Test-Merge 'dry run' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # #871: gh's own message, not "run it by hand", so the run's log says why.
+    $env:FAKE_MERGE_FAIL = 'GraphQL: refusing to allow a GitHub App to create or update workflow .github/workflows/ci.yml without workflows permission'
+    Test-Merge 'gh pr merge fails' (New-Pr) 1 'error: gh pr merge failed for #7: GraphQL: refusing to allow a GitHub App .* without workflows permission'
+    Remove-Item Env:\FAKE_MERGE_FAIL
     # -ReviewedHead is required: without it, nothing stops a merge of a head review never saw.
     $env:MERGE_PS1_GH = $fake
     $env:FAKE_PR = (New-Pr)

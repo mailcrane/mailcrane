@@ -7,7 +7,9 @@ Queued: a PR whose head has review's commit status and green CI; one whose depen
 issue and a merged PR; a website PR (squash-merged). Not queued: no status, a status by someone else, a
 status on an older head, wip, no fleet label, an open dependency anywhere in a "Depends on" list, one
 already queued, red CI, a contributor's PR, and one the merge queue removed after its clearance (which
-also loses its label and gets a note). A dry run changes nothing.
+also loses its label and gets a note). A PR whose gh pr merge fails (#871) doesn't fail the run: it
+is a warning, the next PR is still queued, and like a refusal it gets one note per head, never a second.
+A dry run changes nothing.
 
 .EXAMPLE
 scripts/fleet/auto-queue.test.ps1
@@ -30,6 +32,15 @@ if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThrea
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'query=@') { Get-Content -Raw (Join-Path $d 'list.json'); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
     '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}'; exit 0
+}
+if ($args[0] -eq 'pr' -and $args[1] -eq 'view' -and $all -match '--json comments') {
+    $f = Join-Path $d "comments-$($args[2]).json"
+    if (Test-Path $f) { Get-Content -Raw $f } else { '{"comments":[]}' }
+    exit 0
+}
+if ($args[0] -eq 'pr' -and $args[1] -eq 'merge' -and $args[2] -eq '20') {
+    Write-Error -Message 'GraphQL: refusing to allow a GitHub App to create or update workflow without workflows permission'
+    exit 1
 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { Get-Content -Raw (Join-Path $d "pr-$($args[2]).json"); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/statuses') {
@@ -91,17 +102,18 @@ $nodes = @(
     (New-Node 16 -Labels @('fleet')),                                 # the status without the label: queued (#758)
     (New-Node 17 -Labels @('fleet') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' })),  # evicted, label already off: quiet
     (New-Node 18 -Labels @('fleet')),                                 # not cleared, no label: no line at all
-    (New-Node 19 -Labels @('fleet', 'review-cleared') -Draft $true)    # a draft: skipped before any lookup
+    (New-Node 19 -Labels @('fleet', 'review-cleared') -Draft $true),   # a draft: skipped before any lookup
+    (New-Node 20)                                                     # cleared, but gh pr merge fails (#871)
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..19) { Write-Pr $n }
+foreach ($n in 1..20) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
 Write-Pr 7 -Body 'Depends on #98 and depends on other/repo#5'
-foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19) { Write-Status (Head $n) }
+foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20) { Write-Status (Head $n) }
 Write-Status (Head 3) -By 'an-outsider'
 Write-Status (Head 12) -At '2026-11-28T19:30:00Z'
 Write-Status (Head 14) -State 'failure'
@@ -123,7 +135,7 @@ try {
     $code = $LASTEXITCODE
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' } | ForEach-Object { ($_ -split ' ')[2] })
-    Check ($code -eq 0) "exit 0 when there are only refusals (got $code):`n$out"
+    Check ($code -eq 0) "exit 0 with refusals and one PR's merge error (got $code):`n$out"
     Check (($merged -join ',') -eq '1,7,12,13,16') "only #1, #7, #12, #13 and #16 are queued or merged (got '$($merged -join ',')')"
     Check (($lines -match "^pr merge 1 .*--auto --match-head-commit $(Head 1)").Count -eq 1) 'it queues on the exact head'
     Check (($lines -match "^pr merge 13 .*--squash --match-head-commit $(Head 13)").Count -eq 1) 'a website PR is squash-merged on its head'
@@ -144,6 +156,29 @@ try {
     Check (($lines -match '^pr comment 11 ').Count -eq 1) 'an evicted PR gets a note'
     Check ($out -match '#14 skipped: labelled review-cleared, but no mailbot-review/cleared status') 'a clearance taken back (newest status failure) is not one'
     Check ($out -match '#15 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head 000000f' -and ($lines -notmatch '^pr merge 15 ').Count -eq $lines.Count) "an older commit's clearance never counts for a moved head (#743)"
+
+    # #871: one PR's error is that PR's, not the run's.
+    Check ($out -match '::warning title=auto-queue: #20 not queued::error: gh pr merge failed for #20: GraphQL: refusing to allow a GitHub App') "a merge error is a warning with gh's message:`n$out"
+    $note20 = @($lines -match '^pr comment 20 ')
+    Check ($note20.Count -eq 1) "a PR whose merge failed gets one note (got $($note20.Count))"
+    foreach ($n in 6, 9, 10) {
+        Check (@($lines -match "^pr comment $n ").Count -eq 1) "refused #$n gets one note"
+    }
+    foreach ($n in 1, 2, 3, 4, 5, 7, 8, 12, 13, 14, 15, 16, 17, 18, 19) {
+        Check (@($lines -match "^pr comment $n ").Count -eq 0) "#$n gets no note"
+    }
+
+    # The next run: #20 and #6 already carry the note for their heads; #9's note is for an older head.
+    foreach ($pair in @(@(20, (Head 20)), @(6, (Head 6)), @(9, ('fffffff' + ('0' * 33))))) {
+        @{ comments = @(@{ body = "**auto-queue:** ...`n`n<!-- auto-queue-note $($pair[1]) -->" }) } | ConvertTo-Json -Depth 4 |
+            Set-Content -Encoding utf8 (Join-Path $dir "comments-$($pair[0]).json")
+    }
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $code = $LASTEXITCODE
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check ($code -eq 0 -and @($lines -match '^pr comment (20|6) ').Count -eq 0) "no second note for the same head (exit $code):`n$($lines -join "`n")"
+    Check (@($lines -match '^pr comment 9 ').Count -eq 1) 'a note for an older head is no note for this one'
 
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -DryRun) -join "`n"

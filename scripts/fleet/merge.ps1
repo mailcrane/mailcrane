@@ -192,8 +192,15 @@ if ($DryRun) {
 
 # Queue it on exactly this head (into website: merge it, squashed; that branch has no queue).
 $how = if ($website) { @('--squash') } else { @('--auto') }
-$merged = Invoke-Gh (@('pr', 'merge', "$Pr", '--repo', $Repo) + $how + @('--match-head-commit', $head))
-if ($null -eq $merged) { Exit-Error "gh pr merge failed for #$Pr (see gh's message by running it by hand)." }
+# With gh's own message on failure (#871): "run it by hand" hid why a run went red.
+[string[]] $mergeArgs = @('pr', 'merge', "$Pr", '--repo', $Repo) + $how + @('--match-head-commit', $head)
+$mergeOut = & $gh @mergeArgs 2>&1
+if ($LASTEXITCODE -ne 0) {
+    $why = (@($mergeOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ') -replace '\p{Cc}', ''
+    if ($why.Length -gt 300) { $why = $why.Substring(0, 300) + '...' }
+    if (-not $why) { $why = 'gh printed nothing.' }
+    Exit-Error "gh pr merge failed for #${Pr}: $why"
+}
 
 # What GitHub says now (rule 46).
 $stateQuery = 'query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { state mergeQueueEntry { state position } autoMergeRequest { enabledAt } } } }'
