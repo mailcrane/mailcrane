@@ -11,9 +11,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
 import app.mailcrane.core.MessageSummary
@@ -132,9 +132,12 @@ class DateHeadersUiTest {
         return { next: MessageListState -> state = next } to list
     }
 
+    /** The date header [label], not a row's date that reads the same ("Yesterday" on a conversation row). */
+    private fun header(label: String) = hasText(label) and isHeading
+
     private fun headerY(label: String) =
         compose
-            .onNodeWithText(label)
+            .onNode(header(label))
             .fetchSemanticsNode()
             .positionInRoot.y
 
@@ -213,7 +216,7 @@ class DateHeadersUiTest {
             (1..60).flatMap {
                 compose.mainClock.advanceTimeByFrame()
                 compose
-                    .onAllNodesWithText("Yesterday")
+                    .onAllNodes(header("Yesterday"))
                     .fetchSemanticsNodes()
                     .map { it.positionInRoot.y }
             }
