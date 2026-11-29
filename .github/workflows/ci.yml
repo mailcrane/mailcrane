@@ -270,7 +270,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      # Only to start the QA gate for a PR with needs-qa (#1045); no build code runs in this job.
+      # Only to start the QA gate when it adds needs-qa (#1045); no build code runs in this job.
       actions: write
     steps:
       # main's rules, not the PR's (see the top of this file).
@@ -327,13 +327,10 @@ jobs:
           fi
           want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" | paste -sd, -)"
           echo "labels: ${want:-none}"
-          # The QA gate concerns this head when the PR has needs-qa, wanted now or already there (a
-          # push that changes the app removed QA's label above, so its gate goes back to pending).
-          # Written before any label edit, so the next step still starts the gate if an edit fails.
-          qa=false
-          if printf '%s' "$want" | grep -q 'needs-qa'; then qa=true; fi
-          if gh_retry api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx 'needs-qa'; then qa=true; fi
-          echo "qa=$qa" >> "$GITHUB_OUTPUT"
+          # Whether this run newly adds needs-qa: then the next step starts the QA gate (#1045). A PR
+          # that already had it gets the gate from its own pushes (qa-gate.yml's synchronize trigger).
+          had_qa=false
+          if gh_retry api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx 'needs-qa'; then had_qa=true; fi
           [ -z "$want" ] && exit 0
           # qa-light never stays beside needs-qa: it would let the change past qa-gate.
           if printf '%s' "$want" | grep -q 'needs-qa'; then
@@ -341,10 +338,15 @@ jobs:
           else
             gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want"
           fi
-      # Starts the QA gate on this head for a PR that needs QA (#1045), instead of the gate running
-      # after every CI run. always(): even when a label edit above failed after needs-qa was decided.
+          # Only once the label is really on the PR: the gate reads the labels, and started after a
+          # failed edit it would post success for a head that needs QA.
+          if printf '%s' "$want" | grep -q 'needs-qa' && [ "$had_qa" = false ]; then
+            echo "qa_added=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Starts the QA gate when this run newly added needs-qa (#1045), instead of the gate running after
+      # every CI run. The label raises no event (the workflow token added it); a dispatch does run.
       - name: Start the QA gate
-        if: always() && steps.label.outputs.qa == 'true'
+        if: steps.label.outputs.qa_added == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
