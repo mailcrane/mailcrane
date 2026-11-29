@@ -89,6 +89,12 @@ $seatModels = @{
     coach = 'sonnet'
 }
 
+# The user-level plugins a seat keeps (#1098 B): every other plugin enabled in the maintainer's user
+# settings is turned off for the seat's session, so its skills, agents and MCP servers aren't listed in
+# every call. Seat -> plugin IDs as the user settings name them ('name@marketplace'). Empty for every
+# seat today: the fleet uses only the project's synapse server. A role that needs a plugin opts in here.
+$seatPlugins = @{}
+
 # Every seat compacts its context at about 200k tokens (#1092, the maintainer's token card A), not near
 # the end of a 1M window: each turn re-reads the whole context, so a smaller one costs less. It's Claude
 # Code's documented --autocompact flag (a token count, 100k or more; it overrides a saved /autocompact for
@@ -135,16 +141,47 @@ function Find-NamedSessions([string] $SessionDir, [string] $Name) {
 
 # A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
 # values and would swallow the /loop prompt after it, so an ordinary option always follows it. Unattended
-# (#984): no channels flag, the per-seat --settings file, and --resume with a session ID when one is given.
+# (#984): no channels flag, and --resume with a session ID when one is given. Both pass the per-seat
+# --settings file (#1098 B, see Get-SeatSettings).
 function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [string] $SeatModel = '',
-    [string] $SettingsFile = '', [string] $ResumeId = '') {
+    [string] $SettingsFile = '', [string] $ResumeId = '', [bool] $Unattended = $false) {
     $a = @()
-    if (-not $SettingsFile) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
+    if (-not $Unattended) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
     $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode, '--autocompact', $AutoCompactWindow)
     if ($SeatModel) { $a += @('--model', $SeatModel) }
     if ($SettingsFile) { $a += @('--settings', $SettingsFile) }
     if ($ResumeId) { $a += @('--resume', $ResumeId) }
     return , $a
+}
+
+# The maintainer's user settings file, which start-fleet only reads.
+function Get-UserSettingsPath {
+    $dir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
+    return Join-Path $dir 'settings.json'
+}
+
+# A seat's --settings content (#1098 B), as JSON: only the project's synapse MCP server pre-approved
+# (#984), and every plugin enabled in the user settings at $UserSettings turned off, unless $seatPlugins
+# keeps it for $Seat. The IDs are read at every start, so a newly installed plugin is off too. A missing
+# or unreadable user settings file gives an empty map and a warning, never a failed start. Nothing is
+# written to the user's or the project's settings, and no plugin is uninstalled.
+function Get-SeatSettings([string] $Seat, [string] $UserSettings) {
+    $plugins = [ordered]@{}
+    $user = $null
+    if ($UserSettings -and (Test-Path -LiteralPath $UserSettings)) {
+        try { $user = Get-Content -Raw -LiteralPath $UserSettings | ConvertFrom-Json }
+        catch { Write-Warning "start-fleet: can't read $UserSettings ($($_.Exception.Message)); the seat's plugins stay as they are" }
+    } else {
+        Write-Warning "start-fleet: no user settings at $UserSettings; no plugin to turn off"
+    }
+    $keep = @($seatPlugins[$Seat])
+    if ($user -and $user.enabledPlugins) {
+        foreach ($p in $user.enabledPlugins.PSObject.Properties) {
+            if ($p.Value -eq $true) { $plugins[$p.Name] = ($keep -contains $p.Name) }
+        }
+    }
+    $settings = [ordered]@{ enabledMcpjsonServers = @('synapse'); enabledPlugins = $plugins }
+    return ConvertTo-Json -InputObject $settings -Compress -Depth 4
 }
 
 # Single-quoted for the window's script.
@@ -158,6 +195,8 @@ function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "'
 # Only these session markers go: settings set on purpose (CLAUDE_CODE_USE_POWERSHELL_TOOL,
 # CLAUDE_CODE_GIT_BASH_PATH, a provider's variables) stay, whoever started the window.
 $InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(AGENT|ENTRYPOINT|EXECPATH|CHILD_\w+|MESSAGING_\w+|SESSION_\w+))$'
+# ENABLE_CLAUDEAI_MCP_SERVERS=false (#1098 B): no claude.ai connectors in the seat's session (Claude
+# Code's documented switch; the fleet uses none of them). Only this window's process gets it.
 function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '') {
     $argText = ($ClaudeArgs | ForEach-Object { ConvertTo-Quoted $_ }) -join ' '
     return @"
@@ -165,6 +204,7 @@ Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $Inherite
 `$host.UI.RawUI.WindowTitle = $(ConvertTo-Quoted "mailbot.$Seat")
 `$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
+`$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
 $CacheText
 claude $argText $(ConvertTo-Quoted $Prompt)
 "@
@@ -323,13 +363,14 @@ $hookState = if (-not (Test-Path $hookPath)) {
 # --- Restart one seat (#723) ---------------------------------------------------
 
 $restartWindow = $null
-$unattendedSettings = ''
 $resumeId = ''
 $unattendedState = Join-Path $root '.worktrees\unattended-restarts.json'
 if ($Unattended -and -not $Restart) { Stop-Fleet '-Unattended goes with -Restart <seat> (#984).' }
 # The Synapse identity and window name, as -Seats uses them: 'Dev1' would be another identity.
 if ($Restart) { $Restart = $Restart.Trim().ToLowerInvariant() }
 $leftover = @()
+$isUnattended = $false
+function Get-SeatSettingsFile([string] $Seat) { return Join-Path $root ".worktrees\seat-$Seat.settings.json" }
 if ($Restart -and $Unattended) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
@@ -342,14 +383,15 @@ if ($Restart -and $Unattended) {
     $why = Get-UnattendedRefusal $Restart $running (Get-HeavyHolder) (Get-LastUnattendedRestart $unattendedState $Restart) ([datetime]::UtcNow) (Test-Path -LiteralPath $seatDir)
     if ($why) { Stop-Fleet "won't restart mailbot.$Restart unattended: $why." }
     $leftover = Find-LeftoverWindows $procs $Restart
-    $unattendedSettings = Join-Path $root ".worktrees\unattended-$Restart.settings.json"
+    $isUnattended = $true
     $named = Find-NamedSessions (Get-SessionDir $seatDir) "mailbot.$Restart"
     if ($named.Count -gt 0) { $resumeId = $named[0] }
     $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
-        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $unattendedSettings $resumeId
+        $file = Get-SeatSettingsFile $Restart
+        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true
         foreach ($w in $leftover) { Write-Host "  would close the crashed seat's leftover window (PowerShell pid $w)" }
-        Write-Host "  would write $unattendedSettings with {""enabledMcpjsonServers"":[""synapse""]}"
+        Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath))"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
         Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
         exit 0
@@ -381,6 +423,7 @@ if ($DryRun) {
         $seatModel = Get-SeatModel $seat
         $modelText = if ($seatModel) { $seatModel } else { 'account default' }
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
+        Write-Host "    with --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath))"
     }
     exit 0
 }
@@ -442,17 +485,17 @@ foreach ($w in $leftover) {
     & taskkill.exe /PID $w /T /F 2>&1 | Out-Null
     Write-Host "  closed mailbot.$Restart's leftover window (PowerShell pid $w)"
 }
-if ($unattendedSettings) {
-    # Pre-approves the project's synapse MCP server for this seat only (#984); the maintainer's global
-    # settings aren't touched.
-    [IO.File]::WriteAllText($unattendedSettings, '{"enabledMcpjsonServers":["synapse"]}', (New-Object Text.UTF8Encoding $false))
-}
 
 foreach ($seat in $Seats) {
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
-    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $unattendedSettings $resumeId
-    $prompt = if ($unattendedSettings) { $loop + $unattendedNote } else { $loop }
+    # Per seat, every start (#1098 B; #984 for the synapse pre-approval): the maintainer's own settings
+    # aren't touched.
+    $settingsFile = Get-SeatSettingsFile $seat
+    New-Item -ItemType Directory -Force (Split-Path $settingsFile -Parent) | Out-Null
+    [IO.File]::WriteAllText($settingsFile, (Get-SeatSettings $seat (Get-UserSettingsPath)), (New-Object Text.UTF8Encoding $false))
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended
+    $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '10G'"
     } else { '' }
@@ -462,7 +505,7 @@ foreach ($seat in $Seats) {
     Write-Host "  started mailbot.$seat in $dir"
 }
 
-if ($unattendedSettings) {
+if ($isUnattended) {
     # One unattended restart an hour per seat (#984).
     $state = @{}
     if (Test-Path -LiteralPath $unattendedState) {
