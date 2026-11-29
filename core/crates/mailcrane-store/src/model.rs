@@ -276,7 +276,7 @@ pub struct RemoteFlags {
 }
 
 /// What [`Store::apply_remote_changes`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteApplied {
     /// Rows deleted or whose flags were overwritten.
     pub changed: usize,
@@ -287,6 +287,9 @@ pub struct RemoteApplied {
     /// the server's state as fully applied: keep the old `HIGHESTMODSEQ`, so
     /// the change is asked for again (#632).
     pub held_back: usize,
+    /// The messages whose change was held back, for when the cursor must
+    /// move on anyway and owes them a re-read (#708).
+    pub held_ids: Vec<MessageId>,
 }
 
 /// Whether the raw body is cached.

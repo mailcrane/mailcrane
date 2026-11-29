@@ -2,6 +2,7 @@ package app.mailcrane.ui.conversation
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -36,6 +38,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import app.mailcrane.NavLog
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.CoreEvent
@@ -59,8 +62,10 @@ import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.RowDateStyle
 import app.mailcrane.ui.messagelist.SwipeHandlers
 import app.mailcrane.ui.messagelist.SwipeableRow
+import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.currentMinute
+import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.messagelist.runSwipeAction
 import app.mailcrane.ui.messagelist.showListUndo
 import app.mailcrane.ui.messagelist.swipeA11yLabel
@@ -69,6 +74,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,6 +99,7 @@ class ConversationViewModel
         settings: AppSettings,
         @Assisted private val threadId: Long,
         private val clock: UndoClock,
+        private val handOff: UndoHandOff = UndoHandOff(),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -104,10 +111,22 @@ class ConversationViewModel
         /** Null while loading. */
         val messages: StateFlow<List<MessageSummary>?> = _messages.asStateFlow()
 
+        private val _loadFailed = MutableStateFlow(false)
+
+        /**
+         * The last read failed (#781). With nothing read yet, the screen says so with Try again rather than
+         * loading forever (#798 review); otherwise the messages read before stay.
+         */
+        val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
+
+        // Before init: a failing first read sends a notice (#781).
+        private val _notices = Channel<Int>(Channel.BUFFERED)
+
         init {
             viewModelScope.launch { load() }
             viewModelScope.launch {
-                core.events.collect { if (it is CoreEvent.MessagesChanged) load() }
+                // The newest read wins: an older one finishing later can't overwrite it (#798 review).
+                core.events.collect { if (it is CoreEvent.MessagesChanged) reload() }
             }
         }
 
@@ -128,12 +147,32 @@ class ConversationViewModel
         /** What is left of [offer]'s Undo window now, on the monotonic clock; 0 when it has passed (#656). */
         fun undoTimeLeft(offer: UndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
 
+        // Set when the screen really closed (#815): what completes after that goes to the list.
+        private var closed = false
+
+        /** The screen is (again) on show: swipes completing now offer Undo here. */
+        fun shown() {
+            closed = false
+        }
+
+        /**
+         * The conversation really closed (Back, another folder or account, or emptied): its Undo goes to the list
+         * now, for the time left, and a swipe still in flight hands its Undo (or its refusal) over when it
+         * completes (#815). Reopening never shows the same offer again.
+         */
+        fun close() {
+            closed = true
+            val left = _undo.value
+            left.offer?.let { offer ->
+                if (undoTimeLeft(offer) > 0) handOff.handToList(offer, left.offerAccount)
+                offerDone(offer)
+            }
+        }
+
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
 
-        private val _notices = Channel<Int>(Channel.BUFFERED)
-
-        /** One-off messages from swipes, as string resources. */
+        /** One-off messages from swipes and failed reads, as string resources. */
         val notices: Flow<Int> = _notices.receiveAsFlow()
 
         private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
@@ -154,7 +193,7 @@ class ConversationViewModel
                 SwipeAction.ARCHIVE -> archive(message)
                 else -> {
                     val (coreAction, undoable) = swipeCoreAction(message, action) ?: return
-                    run(message.id, coreAction, undoable, action)
+                    run(message.id, message.accountId, coreAction, undoable, action)
                 }
             }
         }
@@ -166,6 +205,7 @@ class ConversationViewModel
             viewModelScope.launch {
                 try {
                     // The conversation spans folders: offer the message's account's folders, except its own.
+                    movingAccount = message.accountId
                     _moveTargets.value =
                         message.id to
                         foldersOf(message.accountId).filter { it.takesMoves && it.id != message.folderId }
@@ -188,16 +228,31 @@ class ConversationViewModel
                 if (role == FolderRole.ARCHIVE || role == FolderRole.ALL_MAIL) {
                     _notices.send(R.string.conversation_already_archived)
                 } else {
-                    run(message.id, MessageAction.Archive, undoable = true, swipe = SwipeAction.ARCHIVE)
+                    run(
+                        message.id,
+                        message.accountId,
+                        MessageAction.Archive,
+                        undoable = true,
+                        swipe = SwipeAction.ARCHIVE,
+                    )
                 }
             }
         }
+
+        // The account of the message the Move dialog is for (#839).
+        private var movingAccount = 0L
 
         /** The Move swipe, once a folder is picked. */
         fun move(folderId: Long) {
             val messageId = _moveTargets.value?.first ?: return
             _moveTargets.value = null
-            run(messageId, MessageAction.Move(folderId), undoable = false, swipe = SwipeAction.MOVE)
+            run(
+                messageId,
+                movingAccount,
+                MessageAction.Move(folderId),
+                undoable = false,
+                swipe = SwipeAction.MOVE,
+            )
         }
 
         /** The Move dialog was closed without a pick. */
@@ -220,6 +275,7 @@ class ConversationViewModel
 
         private fun run(
             messageId: Long,
+            accountId: Long,
             action: MessageAction,
             undoable: Boolean,
             swipe: SwipeAction,
@@ -229,23 +285,55 @@ class ConversationViewModel
                 // Before the call, where the core's hold starts (#679 review), on the monotonic clock.
                 val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
+                if (closed) {
+                    // The screen has gone: the list hears about it, within the Undo window only (#815).
+                    _undo.update { it.copy(inFlight = it.inFlight - 1) }
+                    if (refused != null) {
+                        handOff.notice(refused, accountId, clock.now())
+                    } else if (undoable) {
+                        val offer = UndoOffer(messageId, swipe, offeredAt)
+                        if (undoTimeLeft(offer) > 0) handOff.handToList(offer, accountId)
+                    }
+                    return@launch
+                }
                 _undo.update {
                     it.copy(
                         inFlight = it.inFlight - 1,
                         offer = if (refused == null && undoable) UndoOffer(messageId, swipe, offeredAt) else it.offer,
+                        offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
                     )
                 }
                 if (refused != null) _notices.send(refused)
             }
         }
 
+        /**
+         * Reads the conversation. A failed read never looks empty (#781): an empty conversation closes, so a
+         * passing failure (the database busy with a sync) sent the user back to the list. The messages already
+         * shown stay, the failure is said, and the next change reads again.
+         */
         private suspend fun load() {
-            _messages.value =
-                try {
-                    core.listThreadMessages(threadId)
-                } catch (_: SyncFailure) {
-                    emptyList()
+            try {
+                _messages.value = core.listThreadMessages(threadId)
+                _loadFailed.value = false
+            } catch (e: SyncFailure) {
+                // Said once per run of failures, not once per read while a sync keeps the database busy, so the
+                // notices never queue up ahead of an Undo (#798 review).
+                if (!_loadFailed.value) {
+                    _notices.send(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
                 }
+                _loadFailed.value = true
+            }
+        }
+
+        /** Try again after a failed first read (#798 review). */
+        fun retryLoad() = reload()
+
+        private var loading: Job? = null
+
+        private fun reload() {
+            loading?.cancel()
+            loading = viewModelScope.launch { load() }
         }
     }
 
@@ -256,6 +344,8 @@ class ConversationViewModel
 data class SwipeUndo(
     val inFlight: Int = 0,
     val offer: UndoOffer? = null,
+    /** The account of [offer]'s message, for the list it may be handed to (#839). */
+    val offerAccount: Long = 0,
 )
 
 @Composable
@@ -266,8 +356,13 @@ fun ConversationScreen(
     onOpenMessage: (Long) -> Unit,
     /** The message ids shown, in order, for "After deleting or moving" (M4-15). */
     onShownMessages: (List<Long>) -> Unit = {},
-    /** Takes an Undo still on offer when the conversation closes, so the list shows it (#571). */
-    onUndoHandOff: (UndoOffer) -> Unit = {},
+    /**
+     * Whether leaving now closes the conversation (Back, another folder or account, the whole mailbox screen
+     * going), rather than a message opening over it in single pane (#800). The caller says "covered" only while
+     * a message is open over it. Only a close hands the Undo to the list; under a message the offer
+     * stays here and shows again, for the time left, when the conversation comes back.
+     */
+    closing: () -> Boolean = { true },
     viewModel: ConversationViewModel =
         hiltViewModel<ConversationViewModel, ConversationViewModel.Factory>(
             key = "thread-$threadId",
@@ -281,10 +376,8 @@ fun ConversationScreen(
     // offer goes to the list rather than being lost with the screen (#571).
     LaunchedEffect(list, undo.inFlight) {
         if (list != null && list.isEmpty() && undo.inFlight == 0) {
-            undo.offer?.let { offer ->
-                onUndoHandOff(offer)
-                viewModel.offerDone(offer)
-            }
+            NavLog.event("conversation $threadId closes: empty after its swipes")
+            viewModel.close()
             onBack()
         }
     }
@@ -307,25 +400,26 @@ fun ConversationScreen(
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
-    // Leaving by Back or by opening a message: an Undo still on offer goes to the list (#572 review).
-    val handOff by rememberUpdatedState(onUndoHandOff)
+    // Closing (Back, another folder): an Undo still on offer goes to the list (#572 review). A message opened
+    // over it keeps the offer here, shown again for the time left on return (#800).
+    // The ViewModel decides, through state that outlives this screen: an offer now, or one still in flight
+    // when its swipe completes (#815).
+    val isClosing by rememberUpdatedState(closing)
     DisposableEffect(viewModel) {
-        onDispose {
-            val left = viewModel.undo.value
-            left.offer?.let { offer ->
-                if (viewModel.undoTimeLeft(offer) > 0) handOff(offer)
-                viewModel.offerDone(offer)
-            }
-        }
+        viewModel.shown()
+        onDispose { if (isClosing()) viewModel.close() }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { (_, folders) ->
         MoveDialog(folders = folders, onPick = viewModel::move, onDismiss = viewModel::cancelMove)
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
+    val loadFailed by viewModel.loadFailed.collectAsStateWithLifecycle()
     ConversationContent(
         title = title,
         messages = list,
+        loadFailed = loadFailed,
+        onRetry = viewModel::retryLoad,
         onBack = onBack,
         onOpenMessage = onOpenMessage,
         swipe = SwipeHandlers(right = swipes.first, left = swipes.second, onSwipe = viewModel::swipe),
@@ -343,6 +437,9 @@ fun ConversationContent(
     /** Swipes on the messages, as in the list (#552). */
     swipe: SwipeHandlers = SwipeHandlers(),
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
+    /** The first read failed (#798 review): said with Try again instead of loading forever. */
+    loadFailed: Boolean = false,
+    onRetry: () -> Unit = {},
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
@@ -364,7 +461,14 @@ fun ConversationContent(
     ) { padding ->
         if (messages == null) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                if (loadFailed) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(stringResource(R.string.conversation_load_failed))
+                        TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+                    }
+                } else {
+                    CircularProgressIndicator()
+                }
             }
             return@Scaffold
         }

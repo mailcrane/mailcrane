@@ -38,6 +38,7 @@ import app.mailcrane.ui.MailHome
 import app.mailcrane.ui.account.AccountsViewModel
 import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
+import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
 import app.mailcrane.ui.theme.FollowSystemBars
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
@@ -170,6 +171,11 @@ class MainActivity : FragmentActivity() {
                     accountsModel.added(it)
                 })
             }
+            // A failed read is said, never shown as "no accounts" (the first-run screen, #792).
+            accounts.loadFailed && accounts.accounts == null ->
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    StartReadFailedState(onRetry = accountsModel::retryStart)
+                }
             accounts.accounts == null -> Surface(color = MaterialTheme.colorScheme.surface) {}
             id != null ->
                 // A new key per account, so its screens start fresh.

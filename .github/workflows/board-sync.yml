@@ -57,6 +57,9 @@ jobs:
           app-id: ${{ vars.ROADMAP_APP_ID }}
           private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
           owner: mailcrane
+          # Only this repository; the organisation's project is reached through the
+          # organisation-level permission below, which repositories doesn't narrow.
+          repositories: mailcrane
           permission-organization-projects: write
           permission-pull-requests: read
           permission-issues: read

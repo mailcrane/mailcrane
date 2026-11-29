@@ -34,11 +34,13 @@ jobs:
           path: pr
           sparse-checkout: docs/privacy.md
           sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Check out the website branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: website
           path: site
+          persist-credentials: false
       - name: Install Zola and lychee
         run: |
           curl --fail --location --silent --show-error \

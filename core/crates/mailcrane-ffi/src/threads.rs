@@ -39,7 +39,7 @@ pub fn list_threads(
     offset: u32,
     limit: u32,
 ) -> Result<Vec<ThreadSummary>, SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
     // Mail stored before threading existed, or by a sync that was cut off.
     threading::assign_new(&store, None).map_err(storage)?;
@@ -73,7 +73,7 @@ pub fn list_thread_messages(
     db_path: String,
     thread_id: i64,
 ) -> Result<Vec<MessageSummary>, SyncFailure> {
-    let storage = |_| failed(events::SyncErrorKind::Storage);
+    let storage = store_failure;
     let store = Store::open(&db_path).map_err(storage)?;
     // As list_threads: a member stored by a sync that hasn't threaded it yet
     // isn't missed (#745). Best effort: a busy or failed threading write (a
@@ -106,6 +106,17 @@ pub fn list_thread_messages(
             Ok(summary)
         })
         .collect()
+}
+
+/// A store error as the app hears it: a database held by another connection
+/// (a sync writing) is `Busy`, a passing state the app treats as such, not a
+/// storage failure (#798 review).
+fn store_failure(e: mailcrane_store::StoreError) -> SyncFailure {
+    if e.is_busy() {
+        failed(events::SyncErrorKind::Busy)
+    } else {
+        failed(events::SyncErrorKind::Storage)
+    }
 }
 
 #[cfg(test)]

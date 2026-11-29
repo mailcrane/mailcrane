@@ -162,6 +162,12 @@ pub(crate) async fn send_via_outbox_with(
                 queued: true,
             })
         }
+        // Signed out (#766): kept queued with the reason, and the compose
+        // screen says to sign in again (#867 review).
+        Err(core::SendError::SignInAgain) => {
+            record_one(db_path, id, Err(core::SendError::SignInAgain))?;
+            return Err(core::SendError::SignInAgain.into());
+        }
         Err(e) => {
             delete_quietly(db_path, id);
             return Err(e.into());
@@ -173,6 +179,11 @@ pub(crate) async fn send_via_outbox_with(
             rejected,
             queued: false,
         }),
+        // Kept queued, but the user is told to sign in again (#867 review).
+        SendOutcome::Queued {
+            error: core::SendError::SignInAgain,
+            ..
+        } => Err(core::SendError::SignInAgain.into()),
         SendOutcome::Queued { .. } => Ok(SendResult {
             rejected: Vec::new(),
             queued: true,
@@ -308,6 +319,12 @@ pub(crate) async fn send_outbox_with(
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
+            // Signed out for sending (#766): kept queued with the reason, and
+            // the rest wait too (no login is tried).
+            Err(core::SendError::SignInAgain) => {
+                record_one(db_path, id, Err(core::SendError::SignInAgain)).map_err(storage)?;
+                break;
+            }
             // Claimed elsewhere, or failed for good (recorded already).
             Ok(None) | Err(_) => continue,
         };

@@ -29,7 +29,8 @@ ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, 
 ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
 all unmerged).
 
-Exit code: 0 with no flags, 1 when any row has one, 2 when GitHub can't be read.
+Exit code: 0 with no flags, 1 when any row has one, 2 when GitHub can't be read. With -Out json it's 0
+whenever GitHub could be read: the flags are in the JSON, and a build step that reads it shouldn't fail.
 
 .PARAMETER Repo
 owner/name. Default: mailcrane/mailcrane.
@@ -37,13 +38,24 @@ owner/name. Default: mailcrane/mailcrane.
 .PARAMETER Json
 Read the GraphQL answer from this file instead of calling GitHub, and skip the jobs calls (for tests).
 
+.PARAMETER Out
+table (default): the tables above, for people. json: one JSON object on stdout and nothing else, with
+`generatedAt`, `repo`, `prs` (the PR rows), `issues`, `decisions`, `seats` and `boardGaps`, for the
+website's /admin board (#689), so its stage and flag rules are this script's and nowhere else.
+
+.PARAMETER NoBoard
+Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
+and board-gap tables, which need it: `seats` and `boardGaps` are empty, not every seat shown idle.
+
 .EXAMPLE
 scripts/fleet/pr-sweep.ps1
 #>
 param(
     [string] $Repo = 'mailcrane/mailcrane',
     [string] $Json,
-    [datetime] $Now = [datetime]::UtcNow
+    [datetime] $Now = [datetime]::UtcNow,
+    [ValidateSet('table', 'json')] [string] $Out = 'table',
+    [switch] $NoBoard
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
@@ -61,7 +73,7 @@ query($o: String!, $n: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title body isDraft headRefOid mergeable mergeStateStatus updatedAt
+        number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt
         labels(first: 30) { nodes { name } }
         files(first: 100) { nodes { path } }
         mergeQueueEntry { state position }
@@ -127,6 +139,22 @@ query($o: String!, $n: String!) {
   }
 }
 '@
+
+# Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
+if ($NoBoard) { $query = $query.Replace(@'
+  organization(login: $o) {
+    projectV2(number: 1) {
+      items(first: 100) {
+        nodes {
+          content { __typename ... on Issue { number state } ... on PullRequest { number state } }
+          fieldValues(first: 20) {
+            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2SingleSelectField { name } } } }
+          }
+        }
+      }
+    }
+  }
+'@, '') }
 
 # The first failed step of the run behind a check, as "job > step", or $null (#681).
 function Get-FirstFailedStep([string] $DetailsUrl) {
@@ -238,6 +266,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
             Waiting = $waiting
             Idle = $idle
             Flags = $flags -join '; '
+            # Not in the table; for -Out json (#852).
+            Base = "$($pr.baseRefName)"
+            Draft = [bool]$pr.isDraft
+            Cleared = $cleared
         }
     }
     return , $rows
@@ -460,7 +492,6 @@ $clearedOf = if ($Json) {
     { param($pr) [bool](Get-ReviewClearance $Repo $pr.headRefOid $account) }.GetNewClosure()
 }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf
-$rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
@@ -475,26 +506,41 @@ $stateOf = if ($Json) {
     }
 }
 $issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
+$seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data }
+$gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
+$decisions = Get-DecisionRows $data $Now.ToUniversalTime()
+$stale = @($decisions | Where-Object { $_.Flag })
+
+if ($Out -eq 'json') {
+    [ordered]@{
+        generatedAt = $Now.ToUniversalTime().ToString('o')
+        repo        = $Repo
+        prs         = @($rows)
+        issues      = @($issues)
+        decisions   = @($decisions)
+        seats       = @($seatRows)
+        boardGaps   = @($gaps)
+    } | ConvertTo-Json -Depth 8 | Write-Output
+    exit 0
+}
+
+$rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
 }
-$seatRows = Get-SeatRows $data
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
     $seatRows | Format-Table -AutoSize -Wrap Seat, Next, Why | Out-String -Width 220 | Write-Output
 }
-$gaps = Get-BoardGaps $data
 if ($gaps.Count -gt 0) {
     Write-Output 'BOARD-GAP (fill these so IDLE SEATS is right):'
     $gaps | Format-Table -AutoSize Issue, PR, Missing, Fix | Out-String -Width 220 | Write-Output
 }
-$decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 if ($decisions.Count -gt 0) {
     Write-Output 'DECISIONS (needs-lead):'
     $decisions | Format-Table -AutoSize -Wrap Item, Age, Seat, Title, Flag | Out-String -Width 220 | Write-Output
     $decisions | Where-Object { $_.Alert } | ForEach-Object { Write-Output $_.Alert }
 }
-$stale = @($decisions | Where-Object { $_.Flag })
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s)."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0) { exit 1 }
 exit 0

@@ -71,6 +71,11 @@
     <!-- Message list (M1-10) -->
     <string name="message_list_loading">Checking for mail…</string>
     <string name="message_list_retry">Try again</string>
+    <string name="search_failed">Search didn’t work. Try again.</string>
+    <!-- Start screen when the saved accounts couldn't be read (#792): never the first-run screen. -->
+    <string name="start_read_failed_title">Couldn’t open your mail</string>
+    <string name="start_read_failed_body">Mailcrane couldn’t read its data on this device. Nothing was removed. Try again in a moment.</string>
+    <string name="start_read_failed_retry">Try again</string>
     <!-- Date headers in the message list (M4-19). -->
     <string name="message_list_header_today">Today</string>
     <string name="message_list_header_yesterday">Yesterday</string>
@@ -575,6 +580,7 @@
     <string name="compose_error_draft_unavailable">The draft couldn’t be opened.</string>
     <string name="local_drafts_title">Drafts on this device</string>
     <string name="local_drafts_empty">No drafts saved on this device.</string>
+    <string name="local_drafts_load_failed">Couldn’t read the drafts saved on this device. They haven’t been removed.</string>
     <string name="local_drafts_on_server">Saved to your Drafts folder</string>
     <string name="local_drafts_not_uploaded">Only on this device for now</string>
     <string name="local_drafts_conflict">Changed on another device: kept as a copy</string>
@@ -696,6 +702,7 @@
     <string name="swipe_flag">Flag or unflag</string>
     <string name="swipe_move">Move to…</string>
     <string name="conversation_already_archived">This message is already archived.</string>
+    <string name="conversation_load_failed">Couldn’t read this conversation.</string>
     <string name="swipe_archived">Archived</string>
     <string name="swipe_deleted">Deleted</string>
     <string name="swipe_undo_too_late">Too late to undo: the change already reached the server</string>

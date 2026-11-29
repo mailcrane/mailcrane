@@ -19,7 +19,8 @@ Waiting never holds the mutex (#649):
   again. "Available" counts the standby cache, which Windows hands back at once, as the memory that's
   really usable; "free" alone left out 1.5 GB or more and refused builds that fit (#763).
 - It waits at most 9 minutes in all (MAILCRANE_HEAVY_MAX_WAIT_SECONDS), for memory or for the mutex,
-  then exits 3 with "busy, try later". It never waits forever, and it ends before a seat's harness would
+  then exits 3 with "busy, try later". It never waits forever: if available memory is more than 1 GB
+  below the gate when it starts, it exits 3 at once, since a wait would rarely end in a build (#809), and it ends before a seat's harness would
   move it to the background at 10 minutes, where it invites TaskStop.
 
 The holder writes who it is to %LOCALAPPDATA%\mailcrane\heavy.lock, machine-wide like the mutex (pid,
@@ -277,6 +278,9 @@ $isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
 # 22:58). Both are parameters, to lower with data.
 $DefaultMinGradleMB = 5632   # 5.5 GB
 $DefaultMinOtherMB = 1536    # 1.5 GB
+# More than this below its gate at the start, a job doesn't wait at all (#809): the memory rarely comes
+# back within the 9 minutes, and the wait only delayed the push that lets CI build it.
+$FailFastMarginMB = 1024
 $minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { $DefaultMinGradleMB }
 $minOther = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER } else { $DefaultMinOtherMB }
 $minFree = if ($isGradle) { $minGradle } else { $minOther }
@@ -312,11 +316,34 @@ function Exit-Busy([string] $Why) {
 }
 
 # Waits, without the mutex, until enough memory is free for a Gradle build.
+# Records a refusal for the coach (#809): time, seat, command class, available and needed MB.
+function Write-Refusal([int] $Available) {
+    try {
+        # Tests point MAILCRANE_HEAVY_REFUSALS_FILE elsewhere, so they don't count.
+        $file = $env:MAILCRANE_HEAVY_REFUSALS_FILE
+        if (-not $file) {
+            $dir = Join-Path $env:LOCALAPPDATA 'mailcrane'
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $file = Join-Path $dir 'heavy-refusals.csv'
+        }
+        $kind = if ($isGradle) { 'gradle' } else { 'other' }
+        $seat = if ($env:DEV_SYNC_SEAT) { $env:DEV_SYNC_SEAT } else { 'unknown' }
+        "$([DateTime]::UtcNow.ToString('o')),$seat,$kind,$Available,$minFree" | Add-Content -LiteralPath $file
+    } catch {}
+}
+
 function Wait-ForMemory {
+    # Far below the gate at the start: refuse at once instead of waiting it out (#809).
+    $first = Get-FreeMB
+    if ($first -lt $minFree - $FailFastMarginMB) {
+        Write-Refusal $first
+        Write-Host ("heavy: not enough memory for a local build ({0:N1} GB available, needs {1:N1}): push and let CI compile (rule 99)." -f ($first / 1024), ($minFree / 1024))
+        exit 3
+    }
     while ($true) {
         $free = Get-FreeMB
         if ($free -ge $minFree) { return }
-        if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($free MB available, $needs $minFree MB)" }
+        if ([DateTime]::UtcNow -ge $deadline) { Write-Refusal $free; Exit-Busy "memory ($free MB available, $needs $minFree MB)" }
         Write-Host "heavy: waiting for memory: $free MB available ($(Get-StrictFreeMB) MB free), $needs $minFree MB. Using the most:"
         Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
             Write-Host ("heavy:   {0,-24} {1,6} MB (pid {2})" -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB), $_.Id)
