@@ -33,12 +33,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.ComposeCore
-import app.mailcrane.core.DraftFailure
 import app.mailcrane.core.DraftSummary
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,7 +75,10 @@ class LocalDraftsViewModel
                 try {
                     _drafts.value = core.listDrafts(accountId)
                     _loadFailed.value = false
-                } catch (_: DraftFailure) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Any failure, the core's or the binding's, is said and never crashes (#808 review).
                     _loadFailed.value = true
                 }
             }

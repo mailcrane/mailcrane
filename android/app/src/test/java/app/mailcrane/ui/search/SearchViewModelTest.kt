@@ -190,6 +190,24 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun aFailedSearchNeverListsAnotherQuerysResults() {
+        // #808 review: "lun" found something; "lunch" fails: "lun"'s results aren't shown for "lunch".
+        val core = FakeSearch().apply { local = mapOf("lun" to listOf(summary(1))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        vm.onQueryChange("lun")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        core.localFailure = SyncErrorKind.BUSY
+        vm.onQueryChange("lunch")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertTrue(vm.state.value.failed)
+        assertNull(vm.state.value.results)
+        vm.onQueryChange("lunc")
+        assertFalse("a new query starts without the failure", vm.state.value.failed)
+    }
+
+    @Test
     fun submittingAsksTheServerAndRemembersTheQuery() {
         val core =
             FakeSearch().apply {

@@ -11,6 +11,7 @@ import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.StartView
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -98,10 +99,14 @@ class AccountsViewModel
             viewModelScope.launch { start() }
         }
 
+        private var starting: Job? = null
+
         /** The start screen's Try again after the accounts couldn't be read (#792). */
         fun retryStart() {
+            // A second tap while a try is running does nothing (#808 review).
+            if (starting?.isActive == true) return
             _state.update { it.copy(loadFailed = false) }
-            viewModelScope.launch { start() }
+            starting = viewModelScope.launch { start() }
         }
 
         private suspend fun start() {
@@ -143,13 +148,17 @@ class AccountsViewModel
             listed: List<AccountSummary>? = null,
             startInUnified: Boolean? = null,
             startFolderId: Long? = null,
+            /** An account just removed: never kept on screen, even if the re-read fails (#808 review). */
+            removed: Long? = null,
         ) {
-            // A failed re-read keeps the accounts shown (#792); the next change reads again.
+            // A failed re-read keeps the accounts shown (#792), less one just removed; the next change reads
+            // again.
             val accounts =
                 listed ?: try {
                     core.listAccounts()
                 } catch (_: SyncFailure) {
-                    return
+                    if (removed == null) return
+                    _state.value.accounts?.filterNot { it.id == removed } ?: return
                 }
             val current =
                 accounts.firstOrNull { it.id == preferred }?.id
@@ -210,7 +219,7 @@ class AccountsViewModel
                 } catch (_: RemoveAccountFailure) {
                     _state.update { it.copy(removeFailed = true) }
                 }
-                reload(preferred = _state.value.currentId?.takeIf { it != id })
+                reload(preferred = _state.value.currentId?.takeIf { it != id }, removed = id)
             }
         }
     }

@@ -106,6 +106,8 @@ data class SearchState(
      * The results found before stay.
      */
     val failed: Boolean = false,
+    /** The query [results] were found for (#808 review). */
+    val resultsQuery: String? = null,
 )
 
 /** Search: local results as you type, then the server's when you press search. */
@@ -152,7 +154,8 @@ class SearchViewModel
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
-            _state.update { it.copy(query = query, filters = core.searchFilters(query)) }
+            // A new query starts without the last one's failure (#808 review).
+            _state.update { it.copy(query = query, filters = core.searchFilters(query), failed = false) }
             typing?.cancel()
             typing =
                 viewModelScope.launch {
@@ -240,12 +243,25 @@ class SearchViewModel
                         core.searchMessages(accountId, null, query, LIMIT)
                     }
                 } catch (_: SyncFailure) {
-                    // Said, and the results found before stay (#792).
-                    _state.update { if (it.query.trim() == query.trim()) it.copy(failed = true) else it }
+                    // Said, and the results found before stay, but only results of this same query: another
+                    // query's would be listed as if they matched (#808 review).
+                    _state.update {
+                        when {
+                            it.query.trim() != query.trim() -> it
+                            it.resultsQuery == query.trim() -> it.copy(failed = true)
+                            else -> it.copy(failed = true, results = null)
+                        }
+                    }
                     return
                 }
             // Only if the query hasn't changed meanwhile.
-            _state.update { if (it.query.trim() == query.trim()) it.copy(results = found, failed = false) else it }
+            _state.update {
+                if (it.query.trim() == query.trim()) {
+                    it.copy(results = found, failed = false, resultsQuery = query.trim())
+                } else {
+                    it
+                }
+            }
         }
 
         companion object {

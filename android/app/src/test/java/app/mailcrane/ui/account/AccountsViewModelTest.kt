@@ -108,6 +108,23 @@ class AccountsViewModelTest {
         }
 
     @Test
+    fun aRemovedAccountNeverStaysOnScreenWhenTheReReadFails() =
+        runTest {
+            // #808 review: removed, then the re-read fails: the account is gone from what's shown anyway.
+            val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
+            val vm = AccountsViewModel(core, FakeAppSettings())
+            vm.select(1)
+            core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
+            vm.remove(1)
+            assertEquals(
+                listOf(2L),
+                vm.state.value.accounts
+                    ?.map { it.id },
+            )
+            assertEquals(2L, vm.state.value.currentId)
+        }
+
+    @Test
     fun addingOpensTheNewAccountAndRemovingFallsBack() =
         runTest {
             val core = FakeAccounts(mutableListOf(acct(1)))

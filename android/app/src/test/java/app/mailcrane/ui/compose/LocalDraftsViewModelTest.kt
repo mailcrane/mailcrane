@@ -51,6 +51,15 @@ class LocalDraftsViewModelTest {
     }
 
     @Test
+    fun anyOtherFailureIsSaidTooNeverACrash() {
+        // #808 review: not only DraftFailure.
+        val core = ComposeViewModelTest.FakeCore().apply { draftsError = IllegalStateException("binding") }
+        val vm = LocalDraftsViewModel(core, 1)
+        vm.refresh()
+        assertTrue(vm.loadFailed.value)
+    }
+
+    @Test
     fun aSuccessfulEmptyReadIsTheRealEmptyState() {
         val vm = LocalDraftsViewModel(ComposeViewModelTest.FakeCore(), 1)
         vm.refresh()

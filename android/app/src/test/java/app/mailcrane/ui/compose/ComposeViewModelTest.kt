@@ -131,8 +131,12 @@ class ComposeViewModelTest {
         /** When set, reading the drafts fails, as an unreadable database would (#792). */
         var draftsFailure: DraftFailure? = null
 
+        /** When set, reading the drafts throws it (any exception, #808 review). */
+        var draftsError: Exception? = null
+
         override suspend fun listDrafts(accountId: Long): List<DraftSummary> {
             draftsFailure?.let { throw it }
+            draftsError?.let { throw it }
             return draftSummaries
         }
 
