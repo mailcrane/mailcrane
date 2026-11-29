@@ -1,0 +1,10 @@
+From: News <news@example.org>
+To: alice@example.org
+Subject: Weekly (VERP local part)
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Message-ID: <unsubscribe-verp.eml@example.org>
+List-Unsubscribe: <mailto:unsub-a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4@lists.example.org>, <https://lists.example.org/u/1>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hello
