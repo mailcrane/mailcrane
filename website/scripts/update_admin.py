@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Write static/admin-data.json: the data behind /admin (#689).
+
+Built in the website build and deployed with the site, never committed
+(plan: website/plans/689-admin.md). The page reads this one same-origin file
+instead of calling GitHub from the browser.
+
+Everything here is already public on GitHub, but the file is public too, so it
+holds only the fields in data/admin-schema.json:
+- numbers, states, label names, run timings, SHAs and timestamps;
+- PR and issue titles (attacker-controlled text: the page shows them with
+  textContent only);
+- report bodies from #561 and rule lines from #474, written by the fleet
+  account only (FLEET_ACCOUNT).
+Never other bodies or comments, emails, review text, or anything from Synapse,
+Claude Docs or seat memory. Any text with an email address, a token-shaped
+string or a Synapse message id is dropped, and the drop is counted.
+
+The pipeline board and the blocked-PR counts come later, from
+`pr-sweep.ps1 -Out json -NoBoard` (#852), so the rules live in one place.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from statistics import median
+from typing import Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+REPOSITORY = "mailcrane/mailcrane"
+API = "https://api.github.com"
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "static" / "admin-data.json"
+SCHEMA_FILE = ROOT / "data" / "admin-schema.json"
+SCHEMA_VERSION = 1
+
+RULES_ISSUE = 474
+REPORTS_ISSUE = 561
+REPORT_START = "**mailbot.lead: report"
+REPORT_DAYS = 14
+REPORTS_MAX = 40
+# "**mailbot.lead:** 102. **A seat handing a PR ..." (the shape every new rule has used).
+RULE = re.compile(r"\A\*\*mailbot\.lead:\*\*\s+(\d{1,4})\.\s+\*\*(.+?)\*\*", re.S)
+HUMAN_LABELS = ("needs-human", "needs-decision")
+LEAD_LABELS = ("needs-lead",)
+NEEDS_MAX = 25
+
+# Text that must never reach the public file (#689 review, point 3).
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+TOKEN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})"
+)
+SYNAPSE_ID = re.compile(r"\bmsg-\d{3,}\b")
+
+Get = Callable[[str], object]
+
+
+def is_safe_text(text: str) -> bool:
+    """No email address, token-shaped string or Synapse message id."""
+    return not (EMAIL.search(text) or TOKEN.search(text) or SYNAPSE_ID.search(text))
+
+
+def parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def percentile(values: list[float], fraction: float) -> float | None:
+    """Nearest-rank percentile; None for no values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, -(-len(ordered) * fraction // 1))  # ceil without math
+    return round(ordered[int(rank) - 1], 1)
+
+
+class Dropped:
+    """Counts text left out by the safety check, so the page can say so."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def title(self, text: object) -> str:
+        value = text if isinstance(text, str) else ""
+        if is_safe_text(value):
+            return value[:300]
+        self.count += 1
+        return "(title hidden: it looked like private data)"
+
+
+def pages(get: Get, path: str, limit: int = 5) -> list:
+    """Up to `limit` pages of a list endpoint (100 per page)."""
+    items: list = []
+    joiner = "&" if "?" in path else "?"
+    for page in range(1, limit + 1):
+        batch = get(f"{path}{joiner}per_page=100&page={page}")
+        if not isinstance(batch, list):
+            raise RuntimeError(f"{path}: expected a list")
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+    return items
+
+
+# ---------- Sections ----------
+
+
+def labelled_at(get: Get, number: int, label: str) -> str | None:
+    """When `label` was last added to the issue or PR, from its events."""
+    events = pages(get, f"/repos/{REPOSITORY}/issues/{number}/events", limit=3)
+    times = [
+        e.get("created_at")
+        for e in events
+        if isinstance(e, dict)
+        and e.get("event") == "labeled"
+        and isinstance(e.get("label"), dict)
+        and e["label"].get("name") == label
+    ]
+    times = [t for t in times if parse_time(t)]
+    return max(times) if times else None
+
+
+def needs(get: Get, labels: tuple[str, ...], dropped: Dropped) -> list[dict]:
+    """Open issues and PRs carrying any of `labels`, oldest label first."""
+    found: dict[int, dict] = {}
+    for label in labels:
+        for item in pages(get, f"/repos/{REPOSITORY}/issues?state=open&labels={quote(label)}", limit=2):
+            if not isinstance(item, dict) or not isinstance(item.get("number"), int):
+                continue
+            number = item["number"]
+            if number in found or len(found) >= NEEDS_MAX:
+                continue
+            found[number] = {
+                "number": number,
+                "title": dropped.title(item.get("title")),
+                "kind": "pr" if "pull_request" in item else "issue",
+                "label": label,
+                "since": labelled_at(get, number, label) or item.get("created_at"),
+            }
+    return sorted(found.values(), key=lambda row: row["since"] or "")
+
+
+def merged(get: Get, now: datetime) -> dict:
+    """Merges today (UTC) by hour, the last 7 days by day, and open-to-merge minutes."""
+    start = (now - timedelta(days=6)).date()
+    items: list = []
+    # One search per day: a single 7-day search would hit the per-query page cap on a busy week.
+    for offset in range(7):
+        day = (start + timedelta(days=offset)).isoformat()
+        query = quote(f"repo:{REPOSITORY} is:pr is:merged merged:{day}")
+        for page in range(1, 11):
+            answer = get(f"/search/issues?q={query}&per_page=100&page={page}")
+            batch = answer.get("items") if isinstance(answer, dict) else None
+            if not isinstance(batch, list):
+                raise RuntimeError("search: expected items")
+            items.extend(batch)
+            if len(batch) < 100:
+                break
+    days = {(start + timedelta(days=i)).isoformat(): 0 for i in range(7)}
+    hours = [0] * 24
+    latency: list[float] = []
+    today = now.date().isoformat()
+    for item in items:
+        pull = item.get("pull_request") if isinstance(item, dict) else None
+        merged_at = parse_time(pull.get("merged_at")) if isinstance(pull, dict) else None
+        opened = parse_time(item.get("created_at"))
+        if merged_at is None:
+            continue
+        day = merged_at.date().isoformat()
+        if day in days:
+            days[day] += 1
+        if day == today:
+            hours[merged_at.hour] += 1
+        if opened is not None and merged_at >= opened:
+            latency.append((merged_at - opened).total_seconds() / 60)
+    return {
+        "today": days.get(today, 0),
+        "hours_today": hours,
+        "days": [{"date": d, "count": c} for d, c in days.items()],
+        "open_to_merge_minutes": {
+            "median": round(median(latency), 1) if latency else None,
+            "p90": percentile(latency, 0.9),
+            "count": len(latency),
+        },
+    }
+
+
+def first_failed_step(get: Get, run_id: int) -> str | None:
+    """The first failed step of a run (rule 82), from its jobs."""
+    answer = get(f"/repos/{REPOSITORY}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+    jobs = answer.get("jobs") if isinstance(answer, dict) else None
+    for job in jobs if isinstance(jobs, list) else []:
+        for step in job.get("steps") or [] if isinstance(job, dict) else []:
+            if isinstance(step, dict) and step.get("conclusion") == "failure":
+                return f"{job.get('name', '?')}: {step.get('name', '?')}"[:200]
+    return None
+
+
+def ci(get: Get, now: datetime) -> dict:
+    """Run-level CI health for 24 hours (qa-gate is its own workflow, so it isn't here)."""
+    since = iso(now - timedelta(hours=24))
+    answer = get(f"/repos/{REPOSITORY}/actions/workflows/ci.yml/runs?created=%3E%3D{since}&per_page=100")
+    runs = answer.get("workflow_runs") if isinstance(answer, dict) else None
+    if not isinstance(runs, list):
+        raise RuntimeError("ci runs: expected workflow_runs")
+    walls: list[float] = []
+    passed = failed = 0
+    for run in runs:
+        if not isinstance(run, dict) or run.get("status") != "completed":
+            continue
+        if run.get("conclusion") == "success":
+            passed += 1
+        elif run.get("conclusion") == "failure":
+            failed += 1
+        else:
+            continue  # cancelled or skipped runs aren't a pass or a failure
+        start, end = parse_time(run.get("run_started_at")), parse_time(run.get("updated_at"))
+        if start and end and end >= start:
+            walls.append((end - start).total_seconds() / 60)
+    latest = get(f"/repos/{REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=20")
+    latest_runs = latest.get("workflow_runs") if isinstance(latest, dict) else None
+    main_latest = None
+    # The newest run that passed or failed: a cancelled one says nothing about main's health.
+    decided_runs = [
+        r for r in (latest_runs if isinstance(latest_runs, list) else [])
+        if isinstance(r, dict) and r.get("conclusion") in ("success", "failure")
+    ]
+    if decided_runs:
+        run = decided_runs[0]
+        conclusion = run.get("conclusion") if isinstance(run.get("conclusion"), str) else None
+        main_latest = {
+            "sha": str(run.get("head_sha", ""))[:40],
+            "conclusion": conclusion,
+            "at": run.get("updated_at") if parse_time(run.get("updated_at")) else None,
+            "first_failed_step": first_failed_step(get, run["id"])
+            if conclusion == "failure" and isinstance(run.get("id"), int)
+            else None,
+        }
+    decided = passed + failed
+    return {
+        "runs": decided,
+        "failure_rate": round(failed / decided, 3) if decided else None,
+        "median_minutes": round(median(walls), 1) if walls else None,
+        "main_latest": main_latest,
+    }
+
+
+def fleet_comments(get: Get, issue: int, fleet: str, since: datetime | None = None) -> list[dict]:
+    path = f"/repos/{REPOSITORY}/issues/{issue}/comments"
+    if since is not None:
+        path += f"?since={iso(since)}"
+    return [
+        c
+        for c in pages(get, path, limit=10)
+        if isinstance(c, dict)
+        and isinstance(c.get("user"), dict)
+        and c["user"].get("login") == fleet
+        and isinstance(c.get("body"), str)
+    ]
+
+
+def rules(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
+    """Every numbered rule from #474, newest first: its number, first sentence and date."""
+    found: dict[int, dict] = {}
+    for comment in fleet_comments(get, RULES_ISSUE, fleet):
+        match = RULE.match(comment["body"])
+        if not match:
+            continue
+        title = " ".join(match.group(2).split())[:200]
+        if not is_safe_text(title):
+            dropped.count += 1
+            continue
+        found[int(match.group(1))] = {
+            "number": int(match.group(1)),
+            "title": title,
+            "date": comment.get("created_at"),
+        }
+    return sorted(found.values(), key=lambda row: row["number"], reverse=True)
+
+
+def reports(get: Get, fleet: str, now: datetime, dropped: Dropped) -> list[dict]:
+    """The fleet's reports from #561 for the last REPORT_DAYS days, newest first."""
+    rows = []
+    for comment in fleet_comments(get, REPORTS_ISSUE, fleet, since=now - timedelta(days=REPORT_DAYS)):
+        body = comment["body"]
+        if not body.startswith(REPORT_START):
+            continue
+        if not is_safe_text(body):
+            dropped.count += 1
+            continue
+        rows.append({"date": comment.get("created_at"), "body": body[:20000]})
+    rows.sort(key=lambda row: row["date"] or "", reverse=True)
+    return rows[:REPORTS_MAX]
+
+
+# ---------- The whole file ----------
+
+
+def input_hash(data: dict) -> str:
+    """A hash of everything but the build's own fields, for the skip check (#845)."""
+    content = {k: v for k, v in data.items() if k not in ("generated_at", "website_sha", "input_hash")}
+    return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def build(get: Get, now: datetime, fleet: str, website_sha: str | None) -> dict:
+    """The admin data. A section that fails is null and named in `errors`; the rest still builds."""
+    dropped = Dropped()
+    errors: list[str] = []
+    data: dict = {"schema": SCHEMA_VERSION}
+
+    def section(name: str, make: Callable[[], object]) -> None:
+        try:
+            data[name] = make()
+        except (HTTPError, URLError, RuntimeError, ValueError, TypeError, KeyError, OSError) as error:
+            data[name] = None
+            errors.append(f"{name}: {type(error).__name__}")
+
+    section("needs_human", lambda: needs(get, HUMAN_LABELS, dropped))
+    section("needs_lead", lambda: needs(get, LEAD_LABELS, dropped))
+    section("merged", lambda: merged(get, now))
+    section("ci", lambda: ci(get, now))
+    if fleet:
+        section("rules", lambda: rules(get, fleet, dropped))
+        section("reports", lambda: reports(get, fleet, now, dropped))
+    else:
+        data["rules"] = data["reports"] = None
+        errors.append("FLEET_ACCOUNT isn't set, so no reports or rules can be trusted")
+    data["dropped"] = dropped.count
+    data["errors"] = errors
+    data["generated_at"] = iso(now)
+    data["website_sha"] = website_sha if website_sha and re.fullmatch(r"[0-9a-f]{40}", website_sha) else None
+    data["input_hash"] = input_hash(data)
+    return data
+
+
+# ---------- Schema check (the allow-list) ----------
+
+
+def check(value: object, spec: dict, where: str = "$", defs: dict | None = None) -> list[str]:
+    """Problems with `value` against a spec from admin-schema.json; empty when it fits."""
+    if defs is None:
+        defs = spec.get("defs", {})
+    if "$ref" in spec:
+        spec = {**defs[spec["$ref"]], **{k: v for k, v in spec.items() if k != "$ref"}}
+    if value is None:
+        return [] if spec.get("nullable") else [f"{where}: null"]
+    kind = spec.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return [f"{where}: not an object"]
+        fields = spec.get("fields", {})
+        problems = [f"{where}.{key}: not in the schema" for key in value if key not in fields]
+        for key, sub in fields.items():
+            if key in value:
+                problems += check(value[key], sub, f"{where}.{key}", defs)
+            elif not sub.get("optional"):
+                problems.append(f"{where}.{key}: missing")
+        return problems
+    if kind == "list":
+        if not isinstance(value, list):
+            return [f"{where}: not a list"]
+        if len(value) > spec.get("max", 1000):
+            return [f"{where}: more than {spec.get('max')} items"]
+        problems = []
+        for i, item in enumerate(value):
+            problems += check(item, spec["items"], f"{where}[{i}]", defs)
+        return problems
+    if kind == "string":
+        if not isinstance(value, str):
+            return [f"{where}: not a string"]
+        if len(value) > spec.get("max", 200):
+            return [f"{where}: longer than {spec.get('max', 200)}"]
+        if "enum" in spec and value not in spec["enum"]:
+            return [f"{where}: {value!r} not allowed"]
+        if "pattern" in spec and not re.fullmatch(spec["pattern"], value):
+            return [f"{where}: doesn't match {spec['pattern']}"]
+        if spec.get("text") and not is_safe_text(value):
+            return [f"{where}: looks like private data"]
+        return []
+    if kind == "int":
+        return [] if isinstance(value, int) and not isinstance(value, bool) else [f"{where}: not an int"]
+    if kind == "number":
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return [] if ok else [f"{where}: not a number"]
+    return [f"{where}: unknown schema type {kind!r}"]
+
+
+def load_schema(path: Path = SCHEMA_FILE) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ---------- GitHub ----------
+
+
+def github_get(path: str) -> object:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "Mailcrane-admin-data",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    with urlopen(Request(API + path, headers=headers), timeout=30) as response:
+        return json.load(response)
+
+
+def main(output: Path = OUTPUT) -> int:
+    now = datetime.now(timezone.utc)
+    fleet = os.environ.get("FLEET_ACCOUNT", "").strip()
+    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"))
+    problems = check(data, load_schema())
+    if problems:
+        # Never publish a field outside the allow-list: write only the error.
+        print("admin-data: schema check failed:\n  " + "\n  ".join(problems[:20]), file=sys.stderr)
+        data = {"schema": SCHEMA_VERSION, "errors": ["the data failed its schema check"], "generated_at": iso(now)}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    print(f"admin-data: {len(data.get('errors', []))} error(s), {data.get('dropped', 0)} dropped -> {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
