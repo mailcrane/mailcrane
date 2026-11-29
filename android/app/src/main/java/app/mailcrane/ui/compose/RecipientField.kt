@@ -102,7 +102,8 @@ fun RecipientField(
                     Modifier
                         .weight(1f)
                         .widthIn(min = 96.dp)
-                        .padding(vertical = 10.dp)
+                        // 12 dp above and below a 24 dp line: a 48 dp touch target (M6-01, #1048).
+                        .padding(vertical = 12.dp)
                         .semantics { contentDescription = label }
                         .onFocusChanged {
                             // Leaving the field finishes what was typed.
