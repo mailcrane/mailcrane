@@ -57,8 +57,9 @@ const CI_STEPS: [Step; 7] = [
         run: deny,
     },
     // Its own step (#1016): a RustSec advisory published today can fail it on
-    // every branch at once (RUSTSEC-2026-0620, rule 127), so CI runs it as a
-    // separate job outside the fast-fail group. A plain `ci` still runs it.
+    // every branch at once (RUSTSEC-2026-0620, rule 127), so CI can run it as
+    // a separate job outside the fast-fail group, once ci.yml gives it one (for
+    // now it stays in the lint job). A plain `ci` still runs it.
     Step {
         name: "advisories",
         run: advisories,
@@ -610,6 +611,11 @@ fn check_release_guard(
     Ok(())
 }
 
+/// `deny`'s check: bans, licences and sources, never advisories (#1016).
+const DENY_ARGS: [&str; 5] = ["deny", "check", "bans", "licenses", "sources"];
+/// `advisories`'s check.
+const ADVISORIES_ARGS: [&str; 3] = ["deny", "check", "advisories"];
+
 /// Why `cargo deny` can't run here, if it can't.
 fn deny_missing(ctx: &Ctx) -> Option<Outcome> {
     if !ctx.core.join("deny.toml").is_file() {
@@ -627,8 +633,7 @@ fn deny(ctx: &Ctx) -> Result<Outcome, Error> {
     if let Some(skipped) = deny_missing(ctx) {
         return Ok(skipped);
     }
-    let args = ["deny", "check", "bans", "licenses", "sources"];
-    if !run(&ctx.core, &cargo(), &args)? {
+    if !run(&ctx.core, &cargo(), &DENY_ARGS)? {
         return Ok(Outcome::Failed(
             "`cargo deny check bans licenses sources` failed".into(),
         ));
@@ -643,7 +648,7 @@ fn advisories(ctx: &Ctx) -> Result<Outcome, Error> {
     if let Some(skipped) = deny_missing(ctx) {
         return Ok(skipped);
     }
-    if !run(&ctx.core, &cargo(), &["deny", "check", "advisories"])? {
+    if !run(&ctx.core, &cargo(), &ADVISORIES_ARGS)? {
         return Ok(Outcome::Failed(
             "`cargo deny check advisories` failed".into(),
         ));
@@ -1159,6 +1164,9 @@ mod tests {
         assert_eq!(names(&o), ["advisories"]);
         let o = parse(&["--skip", "advisories"]).unwrap();
         assert!(names(&o).contains(&"deny") && !names(&o).contains(&"advisories"));
+        // `deny` itself never checks advisories, so one isn't checked twice (#1034 review).
+        assert!(!DENY_ARGS.contains(&"advisories"));
+        assert_eq!(ADVISORIES_ARGS, ["deny", "check", "advisories"]);
     }
 
     #[test]
