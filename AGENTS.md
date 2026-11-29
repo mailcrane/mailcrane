@@ -92,5 +92,5 @@ It runs `fmt`, `clippy -D warnings`, the tests, `cargo deny`, the no-panic lint,
 - **FFI:** the apps only see `mailcrane-ffi`. Keep its types simple and keep mail logic out of the apps.
 - **Kotlin:** Compose with Material 3, coroutines and Flow, Hilt, ktlint. `minSdk 26`.
 - **Storage:** SQLite through `rusqlite`; every schema change is a numbered migration.
-- **Text shown to users** lives in `strings.xml`, never in code.
+- **Text shown to users** lives in `values/strings*.xml` resources, never in code. Once #909 has merged (until then, add them to `strings.xml`), new strings go in the area's file (`strings_setup.xml`, `strings_settings.xml`, `strings_conversation.xml`, `strings_pgp.xml` and so on): one file per area, not per PR, so near-simultaneous PRs don't all append to the end of one file. Existing strings stay where they are.
 - UTF-8 and LF line endings.
