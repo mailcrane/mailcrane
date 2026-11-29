@@ -1,1 +1,1 @@
-The core reads a message's priority (X-Priority, Importance, Priority) when the list syncs, over IMAP and JMAP, and can send High or Low priority; the app's marker and compose option come with #264's Android half.
+The core reads a message's priority (X-Priority, Importance, Priority) when the list syncs, over IMAP and JMAP, and can send High or Low priority. Mail already stored before this update keeps Normal: only newly synced mail is marked. The app's marker and compose option come with #264's Android half.

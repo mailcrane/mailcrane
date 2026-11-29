@@ -345,7 +345,9 @@ fn priority_values() {
     assert_eq!(x(" 3 (Normal)"), Priority::Normal);
     assert_eq!(x("4 (Low)"), Priority::Low);
     assert_eq!(x("5 (Lowest)"), Priority::Low);
-    for garbage in ["", "0", "6", "9", "high", "\u{0}1"] {
+    for garbage in [
+        "", "0", "6", "9", "high", "\u{0}1", "10", "1x", "5000", "3.5",
+    ] {
         assert_eq!(x(garbage), Priority::Normal, "{garbage:?}");
     }
     let imp = |v| priority_of(None, Some(v), None);

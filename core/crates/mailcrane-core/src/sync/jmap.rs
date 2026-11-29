@@ -1006,8 +1006,6 @@ impl<'a> JmapSyncer<'a> {
     }
 }
 
-/// Whether a failed call is worth trying again later.
-/// Whether the server's state of an email shows `action` carried out.
 /// The sender's priority from a JMAP email's header values (#264).
 fn jmap_priority(e: &JmapEmail) -> mailcrane_store::Priority {
     let [x, importance, priority] = &e.priority_headers;
@@ -1018,6 +1016,8 @@ fn jmap_priority(e: &JmapEmail) -> mailcrane_store::Priority {
     ))
 }
 
+/// Whether a failed call is worth trying again later.
+/// Whether the server's state of an email shows `action` carried out.
 fn applied(action: &mailcrane_jmap::EmailAction, email: Option<&JmapEmail>) -> bool {
     use mailcrane_jmap::EmailAction;
     match action {
