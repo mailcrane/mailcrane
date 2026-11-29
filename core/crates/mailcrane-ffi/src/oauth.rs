@@ -225,6 +225,15 @@ pub(crate) fn attach_with(
     Ok(())
 }
 
+/// Whether a finished sign-in brought a refresh token: without one, an
+/// account signed in again would need it again within the hour (#740 review).
+pub(crate) fn finished_has_refresh_token(sign_in_id: &str) -> bool {
+    sessions()
+        .finished
+        .get(sign_in_id)
+        .is_some_and(|(tokens, _)| tokens.refresh_token.is_some())
+}
+
 /// The access token of a finished sign-in, still waiting for an account.
 pub(crate) fn finished_access_token(sign_in_id: &str) -> Option<String> {
     sessions()

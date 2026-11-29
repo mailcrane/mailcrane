@@ -21,10 +21,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxDefaults
@@ -74,14 +72,18 @@ import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
-import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.EmptyFolderState
+import app.mailcrane.ui.components.dismissShownUndo
+import app.mailcrane.ui.components.followUndoOffers
+import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZonedDateTime
 import java.util.Locale
 
@@ -105,6 +107,10 @@ fun MessageListScreen(
     onOpenThread: (Long, String) -> Unit = { _, _ -> },
     /** The ids shown, in order, for next/previous message (M4-13). */
     onShownMessages: (List<Long>) -> Unit = {},
+    /** Shown under the top bar, above the messages: "Sign in again" (#663). */
+    banner: (@Composable () -> Unit)? = null,
+    /** A sync found the account's sign-in expired (#663): re-read the accounts, so the banner shows. */
+    onSignInExpired: () -> Unit = {},
     /** An Undo handed over by a conversation that closed while offering it (#571), and its "shown". */
     handedUndo: UndoOffer? = null,
     onHandedUndoShown: () -> Unit = {},
@@ -119,25 +125,39 @@ fun MessageListScreen(
     LaunchedEffect(state.messages) { shown(state.messages.map { it.id }) }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    val signInExpired by rememberUpdatedState(onSignInExpired)
     LaunchedEffect(viewModel) {
-        viewModel.errors.collect { kind -> snackbar.showSnackbar(resources.getString(errorText(kind))) }
+        viewModel.errors.collect { kind ->
+            if (kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
+            snackbar.showSnackbar(resources.getString(errorText(kind)))
+        }
     }
     LaunchedEffect(viewModel) {
         viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
     }
+    // Swipes' and bulk actions' Undo: only the newest shows, for what is left of its own window (#656).
     LaunchedEffect(viewModel) {
-        viewModel.undoOffers.collect { offer ->
-            if (showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
-        }
+        followUndoOffers(
+            offers = viewModel.undoOffer,
+            timeLeft = viewModel::undoTimeLeft,
+            show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
+            onUndo = { offer ->
+                when (offer) {
+                    is UndoOffer -> viewModel.undo(offer.messageId)
+                    is BulkUndoOffer -> viewModel.undoBulk(offer.messageIds)
+                }
+            },
+            onDone = viewModel::undoOfferDone,
+            dismissShowing = snackbar::dismissShownUndo,
+        )
     }
     val handedShown by rememberUpdatedState(onHandedUndoShown)
+    // A conversation's last Undo, handed over when it closed (#571): it joins the list's own offers, shown for
+    // what is left of its window like any other (#656).
     LaunchedEffect(handedUndo) {
         val offer = handedUndo ?: return@LaunchedEffect
-        try {
-            if (showSwipeUndo(snackbar, resources, offer)) viewModel.undo(offer.messageId)
-        } finally {
-            handedShown()
-        }
+        viewModel.takeOffer(offer)
+        handedShown()
     }
     val swipes by viewModel.swipes.collectAsStateWithLifecycle()
     var moving by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -177,28 +197,20 @@ fun MessageListScreen(
                 }
             },
         )
+    // Handed back only once shown: if the list leaves mid-way (opening a message), it shows on return (#680).
     LaunchedEffect(viewModel) {
-        viewModel.actionsUndone.collect { message -> snackbar.showSnackbar(resources.getString(message)) }
+        viewModel.actionsUndone.map { it.firstOrNull() }.distinctUntilChanged().collectLatest { notice ->
+            if (notice == null) return@collectLatest
+            snackbar.showSnackbar(resources.getString(notice))
+            viewModel.actionUndoneShown(notice)
+        }
     }
-    // Multi-select (M4-14).
+    // Multi-select (M4-14): its Undo offers come with the swipes' above. A permanent delete is said, with
+    // no Undo it couldn't keep.
     LaunchedEffect(viewModel) {
-        viewModel.bulkUndoOffers.collect { offer ->
-            val count = offer.messageIds.size
-            val text = resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
-            // A permanent delete is said, with no Undo it couldn't keep.
-            if (offer.kind == BulkUndoKind.DELETED_FOR_GOOD) {
-                snackbar.showSnackbar(text)
-                return@collect
-            }
-            val result =
-                withTimeoutOrNull(UNDO_WINDOW_MS) {
-                    snackbar.showSnackbar(
-                        message = text,
-                        actionLabel = resources.getString(R.string.undo_send_undo),
-                        duration = SnackbarDuration.Indefinite,
-                    )
-                }
-            if (result == SnackbarResult.ActionPerformed) viewModel.undoBulk(offer.messageIds)
+        viewModel.deletedForGood.collect { count ->
+            val text = resources.getQuantityString(bulkUndoLabel(BulkUndoKind.DELETED_FOR_GOOD), count, count)
+            snackbar.showSnackbar(text)
         }
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
@@ -233,6 +245,7 @@ fun MessageListScreen(
         }
     }
     MessageListContent(
+        banner = banner,
         state = state,
         title = title,
         snackbar = snackbar,
@@ -274,6 +287,8 @@ fun MessageListContent(
     swipe: SwipeHandlers = SwipeHandlers(),
     onOpenSearch: (() -> Unit)? = null,
     selection: SelectionHandlers = SelectionHandlers(),
+    /** Shown under the top bar, above the messages: "Sign in again" (#663). */
+    banner: (@Composable () -> Unit)? = null,
 ) {
     // Back ends selection before it leaves the screen (M4-14).
     BackHandler(enabled = state.selecting) { selection.onClear() }
@@ -352,40 +367,43 @@ fun MessageListContent(
             }
         },
     ) { padding ->
-        PullToRefreshBox(
-            isRefreshing = state.isRefreshing,
-            onRefresh = onRefresh,
-            modifier = Modifier.fillMaxSize().padding(padding),
-        ) {
-            when {
-                state.isLoading -> Centered { CircularProgressIndicator() }
-                state.loadError != null && state.messages.isEmpty() ->
-                    Centered {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(errorText(state.loadError)))
-                            TextButton(onClick = onRefresh) { Text(stringResource(R.string.message_list_retry)) }
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            banner?.invoke()
+            PullToRefreshBox(
+                isRefreshing = state.isRefreshing,
+                onRefresh = onRefresh,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            ) {
+                when {
+                    state.isLoading -> Centered { CircularProgressIndicator() }
+                    state.loadError != null && state.messages.isEmpty() ->
+                        Centered {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(stringResource(errorText(state.loadError)))
+                                TextButton(onClick = onRefresh) { Text(stringResource(R.string.message_list_retry)) }
+                            }
                         }
-                    }
-                state.messages.isEmpty() && state.isRefreshing ->
-                    Centered {
-                        Text(
-                            text = stringResource(R.string.message_list_loading),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    state.messages.isEmpty() && state.isRefreshing ->
+                        Centered {
+                            Text(
+                                text = stringResource(R.string.message_list_loading),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    state.messages.isEmpty() -> EmptyFolderState()
+                    else ->
+                        Messages(
+                            state = state,
+                            listState = listState,
+                            onLoadMore = onLoadMore,
+                            onOpenMessage = onOpenMessage,
+                            // No swipes while selecting: a stray swipe would act on one row only.
+                            swipe = if (state.selecting) SwipeHandlers() else swipe,
+                            onOpenThread = onOpenThread,
+                            selection = selection,
+                            endPadding = listEndPadding,
                         )
-                    }
-                state.messages.isEmpty() -> EmptyFolderState()
-                else ->
-                    Messages(
-                        state = state,
-                        listState = listState,
-                        onLoadMore = onLoadMore,
-                        onOpenMessage = onOpenMessage,
-                        // No swipes while selecting: a stray swipe would act on one row only.
-                        swipe = if (state.selecting) SwipeHandlers() else swipe,
-                        onOpenThread = onOpenThread,
-                        selection = selection,
-                        endPadding = listEndPadding,
-                    )
+                }
             }
         }
     }
@@ -692,6 +710,7 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.NETWORK -> R.string.sync_error_network
         SyncErrorKind.TLS -> R.string.sync_error_tls
         SyncErrorKind.AUTH -> R.string.sync_error_auth
+        SyncErrorKind.SIGN_IN_AGAIN -> R.string.sync_error_sign_in_again
         SyncErrorKind.PROTOCOL -> R.string.sync_error_protocol
         SyncErrorKind.TIMEOUT -> R.string.sync_error_timeout
         SyncErrorKind.STORAGE -> R.string.sync_error_storage
@@ -700,22 +719,28 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.BUSY -> R.string.sync_error_busy
     }
 
-/** Shows "Archived · Undo" or "Deleted · Undo" for [offer] for [UNDO_WINDOW_MS]; true if Undo was tapped. */
-internal suspend fun showSwipeUndo(
+/**
+ * Shows [offer]: "Archived · Undo", "Deleted · Undo" or "3 archived · Undo" for [timeLeftMs] at most; true
+ * if Undo was tapped.
+ */
+internal suspend fun showListUndo(
     snackbar: SnackbarHostState,
     resources: Resources,
-    offer: UndoOffer,
+    offer: ListUndoOffer,
+    timeLeftMs: Long,
 ): Boolean {
-    val label = if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived
-    val result =
-        withTimeoutOrNull(UNDO_WINDOW_MS) {
-            snackbar.showSnackbar(
-                message = resources.getString(label),
-                actionLabel = resources.getString(R.string.undo_send_undo),
-                duration = SnackbarDuration.Indefinite,
-            )
+    val text =
+        when (offer) {
+            is UndoOffer ->
+                resources.getString(
+                    if (offer.action == SwipeAction.DELETE) R.string.swipe_deleted else R.string.swipe_archived,
+                )
+            is BulkUndoOffer -> {
+                val count = offer.messageIds.size
+                resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
+            }
         }
-    return result == SnackbarResult.ActionPerformed
+    return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs)
 }
 
 /** Whether swiping [action] takes the message out of the list it's in (archive, delete). */

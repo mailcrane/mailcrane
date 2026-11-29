@@ -390,6 +390,106 @@ async fn add_oauth_with(
     Ok(id.0)
 }
 
+/// Signs an OAuth account in again (#663) once its provider stopped
+/// accepting it (a refresh token that expired or was revoked). Checks that a
+/// finished sign-in ([`crate::oauth::oauth_complete`]) logs in to this
+/// account's own servers as its own user, so another Google account can't be
+/// attached to it, then keeps the new tokens for the same account id. Its
+/// settings, signature, rules and mail stay as they are.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn sign_in_again(
+    db_path: String,
+    sign_in_id: String,
+    account_id: i64,
+) -> Result<(), AddAccountError> {
+    crate::worker::on_worker_thread(move || async move {
+        let secrets = secrets::secret_store().map_err(|_| AddAccountError::NotReady)?;
+        sign_in_again_with(
+            &db_path,
+            secrets.as_ref(),
+            &sign_in_id,
+            account_id,
+            &core::SetupOptions::default(),
+        )
+        .await
+    })
+    .await
+    .unwrap_or(Err(AddAccountError::NotReady))
+}
+
+pub(crate) async fn sign_in_again_with(
+    db_path: &str,
+    secrets: &dyn SecretStore,
+    sign_in_id: &str,
+    account_id: i64,
+    options: &core::SetupOptions,
+) -> Result<(), AddAccountError> {
+    // A sign-in that expired or was never finished: sign in again.
+    let token =
+        crate::oauth::finished_access_token(sign_in_id).ok_or(AddAccountError::AuthFailed {
+            server: MailServer::Imap,
+        })?;
+    // No refresh token: it would need signing in again within the hour.
+    if !crate::oauth::finished_has_refresh_token(sign_in_id) {
+        return Err(AddAccountError::SaveFailed);
+    }
+    // The account's own servers and user. The store is dropped before the
+    // await: it isn't `Sync`.
+    let config = {
+        let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+        let account = mailcrane_store::AccountId(account_id);
+        // Only an account that signs in with OAuth: a password account has
+        // nothing to attach tokens to.
+        if store
+            .oauth_provider(account)
+            .map_err(|_| AddAccountError::SaveFailed)?
+            .is_none()
+        {
+            return Err(AddAccountError::SaveFailed);
+        }
+        let d = store
+            .get_account(account)
+            .map_err(|_| AddAccountError::SaveFailed)?
+            .ok_or(AddAccountError::SaveFailed)?
+            .details;
+        let security = |s: mailcrane_store::Security| match s {
+            mailcrane_store::Security::Tls => core::Security::Tls,
+            mailcrane_store::Security::Starttls => core::Security::StartTls,
+        };
+        core::ManualAccountConfig {
+            email: d.email,
+            display_name: d.display_name,
+            imap: core::ServerConfig {
+                host: d.imap_host,
+                port: u32::from(d.imap_port),
+                security: security(d.imap_security),
+            },
+            smtp: core::ServerConfig {
+                host: d.smtp_host,
+                port: u32::from(d.smtp_port),
+                security: security(d.smtp_security),
+            },
+            username: d.username,
+        }
+    };
+    core::check_oauth_account(&config, &token, options).await?;
+    // Removed during the check (#740 review): attach nothing, or its secret
+    // would be left behind.
+    {
+        let store = Store::open(db_path).map_err(|_| AddAccountError::SaveFailed)?;
+        let account = mailcrane_store::AccountId(account_id);
+        let still = store
+            .oauth_provider(account)
+            .map_err(|_| AddAccountError::SaveFailed)?
+            .is_some();
+        if !still {
+            return Err(AddAccountError::SaveFailed);
+        }
+    }
+    crate::oauth::attach_with(secrets, &Store::scope_of(db_path), sign_in_id, account_id)
+        .map_err(|_| AddAccountError::SaveFailed)
+}
+
 async fn add_with(
     db_path: &str,
     secrets: &dyn SecretStore,
@@ -698,6 +798,123 @@ mod tests {
             .expect("list")
             .is_empty());
         assert!(secrets.keys().is_empty());
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_keeps_the_same_account_and_only_with_its_own_login() {
+        // #663: the provider refused the refresh token (deleted, as `access_token` does on
+        // invalid_grant). Signing in again attaches new tokens to the same account id, keeping its
+        // settings, and only after the new token logs in to that account's own server.
+        use mailcrane_core::account::credentials::needs_sign_in;
+        use mailcrane_core::secrets::SecretKey;
+        use mailcrane_testkit::{FakeImap, FakeSmtp, FakeTokenEndpoint};
+        let tokens = FakeTokenEndpoint::start().await.expect("token endpoint");
+        let smtp = FakeSmtp::builder().start().await.expect("fake smtp");
+        let secrets = mailcrane_testkit::MemorySecretStore::new();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("mailcrane.sqlite");
+        let db_path = db_path.to_str().expect("utf-8 path");
+        // An IMAP server that takes only `token`, and options trusting it.
+        let imap_for = |token: String| async move {
+            FakeImap::builder()
+                .user("ann@gmail.com", "unused")
+                .xoauth2_token(token)
+                .start()
+                .await
+                .expect("fake imap")
+        };
+        let options = |imap: &FakeImap| core::SetupOptions {
+            timeout: HANG_GUARD,
+            extra_root_certs: vec![imap.root_cert_der().to_vec(), smtp.root_cert_der().to_vec()],
+        };
+        let point_at = |imap: &FakeImap| {
+            rusqlite::Connection::open(db_path)
+                .expect("open")
+                .execute(
+                    "UPDATE accounts SET imap_port = ?1",
+                    [i64::from(imap.addr().port())],
+                )
+                .expect("port");
+        };
+
+        let (first, token) = signed_in(&tokens).await;
+        let imap = imap_for(token).await;
+        let mut config =
+            mailcrane_core::oauth::providers::google::account_config("ann@gmail.com", "Ann");
+        config.imap.host = "localhost".into();
+        config.imap.port = u32::from(imap.addr().port());
+        config.smtp.host = "localhost".into();
+        config.smtp.port = u32::from(smtp.addr().port());
+        let id = add_oauth_with(
+            db_path,
+            &secrets,
+            &first,
+            &config,
+            "google",
+            &options(&imap),
+        )
+        .await
+        .expect("account added");
+        let account = mailcrane_store::AccountId(id);
+        Store::open(db_path)
+            .expect("open")
+            .set_signature(
+                account,
+                &mailcrane_store::SignatureSetting {
+                    text: "Ann's signature".into(),
+                    enabled: true,
+                },
+            )
+            .expect("signature");
+        secrets
+            .delete(&SecretKey::oauth_refresh_token(id))
+            .expect("revoked");
+        let store = Store::open(db_path).expect("open");
+        assert!(needs_sign_in(&store, &secrets, account).expect("read"));
+
+        // A sign-in whose token this account's server refuses (another Google account) attaches
+        // nothing.
+        let (other, _) = signed_in(&tokens).await;
+        let refusing = imap_for("someone-elses-token".into()).await;
+        point_at(&refusing);
+        assert_eq!(
+            sign_in_again_with(db_path, &secrets, &other, id, &options(&refusing)).await,
+            Err(AddAccountError::AuthFailed {
+                server: MailServer::Imap
+            })
+        );
+        assert!(needs_sign_in(&store, &secrets, account).expect("read"));
+
+        // The right account: new tokens, the same id, its settings kept.
+        let (again, token) = signed_in(&tokens).await;
+        let imap = imap_for(token).await;
+        point_at(&imap);
+        sign_in_again_with(db_path, &secrets, &again, id, &options(&imap))
+            .await
+            .expect("signed in again");
+        assert!(!needs_sign_in(&store, &secrets, account).expect("read"));
+        assert_eq!(
+            secrets.keys(),
+            vec![SecretKey::oauth_refresh_token(id).as_str().to_owned()]
+        );
+        let accounts = store.list_accounts().expect("list");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts.first().map(|a| a.id), Some(account));
+        assert_eq!(
+            store
+                .get_signature(account)
+                .expect("read")
+                .map(|s| s.text)
+                .as_deref(),
+            Some("Ann's signature")
+        );
+        // A password account has nothing to sign in again to.
+        store.set_oauth_provider(account, None).expect("provider");
+        let (late, _) = signed_in(&tokens).await;
+        assert_eq!(
+            sign_in_again_with(db_path, &secrets, &late, id, &options(&imap)).await,
+            Err(AddAccountError::SaveFailed)
+        );
     }
 
     #[tokio::test]

@@ -14,3 +14,5 @@ build/
 
 # Agent fleet worktrees and their build output (docs/fleet.md)
 /.worktrees/
+# Kotlin compiler session files (#740 review).
+android/.kotlin/
