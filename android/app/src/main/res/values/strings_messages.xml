@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Colour flags (#262): Thunderbird's tags, synced as $label1 to $label5. The names are the app's own. -->
+<!-- The message list and the message view (rule 109: one file per area). -->
 <resources>
+    <!-- Colour flags (#262): Thunderbird's tags, synced as $label1 to $label5. The names are the app's own. -->
     <string name="colour_flag_important">Important</string>
     <string name="colour_flag_work">Work</string>
     <string name="colour_flag_personal">Personal</string>

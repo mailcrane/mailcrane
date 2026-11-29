@@ -569,6 +569,18 @@ fn revert_local(
     folder: FolderId,
     m: OpMessage,
 ) -> Result<bool, StoreError> {
+    // Undoing a colour that was set: only the server's keywords go back. A copy kept on the phone
+    // from before stays (#944 review); clearing it is for a real removal, not an undo.
+    if let OpKind::AddKeyword(label) = kind {
+        let n = tx.execute(
+            &format!(
+                "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
+                keywords_with(false)
+            ),
+            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+        )?;
+        return Ok(n > 0);
+    }
     match kind.opposite() {
         Some(opposite) => apply_local(tx, opposite, folder, m),
         None => {

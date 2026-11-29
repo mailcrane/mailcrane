@@ -780,3 +780,33 @@ fn a_wake_whose_folder_is_gone_locks_the_inbox_found_by_name() -> R {
     assert_eq!(queued.skipped_waking, [f.messages[1].message_id]);
     Ok(())
 }
+
+/// #944 review: undoing a colour that was set leaves a copy kept on the
+/// phone from before; only a real removal clears it.
+#[test]
+fn undoing_a_colour_keeps_the_copy_kept_on_this_phone() -> R {
+    use mailcrane_store::ColourLabel;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    let local = |store: &Store| -> Result<String, StoreError> {
+        Ok(store
+            .get_message_header(m.message_id)?
+            .ok_or("exists")
+            .map_err(|_| StoreError::Corrupt { column: "test" })?
+            .local_keywords_json)
+    };
+    f.store
+        .set_local_colour(f.inbox, &[m], ColourLabel::Later, true)?;
+    assert!(local(&f.store)?.contains("$label5"));
+    f.store.queue_op(
+        f.account,
+        OpKind::AddKeyword(ColourLabel::Later),
+        f.inbox,
+        None,
+        &[m],
+        100,
+    )?;
+    assert!(f.store.cancel_queued(m.message_id)?.is_some(), "undone");
+    assert!(local(&f.store)?.contains("$label5"), "the kept copy stays");
+    Ok(())
+}

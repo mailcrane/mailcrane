@@ -262,8 +262,11 @@ fun MessageListScreen(
     val keptHere = stringResource(R.string.colour_flags_local_only)
     LaunchedEffect(colourNotice) {
         if (colourNotice) {
-            snackbar.showSnackbar(keptHere)
-            viewModel.colourNoticeShown()
+            val accounts = viewModel.colourNoticeAccounts()
+            if (accounts.isNotEmpty()) {
+                snackbar.showSnackbar(keptHere)
+                viewModel.colourNoticeShown(accounts)
+            }
         }
     }
     if (colouring && state.selecting) {

@@ -45,6 +45,8 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -504,6 +506,10 @@ class MessageViewModel
             }
         }
 
+        // Colour flags are sent one at a time, in the order they were ticked (#944 review): quick on-off
+        // ticks run on IO threads and could otherwise reach the core in either order.
+        private val colourOrder = Mutex()
+
         private fun act(
             action: MessageAction,
             close: MessageEffect?,
@@ -511,7 +517,11 @@ class MessageViewModel
         ) {
             viewModelScope.launch {
                 try {
-                    core.applyAction(messageId, action)
+                    if (action is MessageAction.ColourFlag) {
+                        colourOrder.withLock { core.applyAction(messageId, action) }
+                    } else {
+                        core.applyAction(messageId, action)
+                    }
                     if (close != null) _effects.send(close)
                 } catch (e: ActionFailure) {
                     onRefused()

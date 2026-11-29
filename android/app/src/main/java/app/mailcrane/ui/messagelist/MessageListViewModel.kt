@@ -752,23 +752,34 @@ class MessageListViewModel
             if (pending.isNotEmpty()) _colourNotice.value = true
         }
 
-        /** The screen showed the notice: each account's is marked shown, and it isn't shown again. */
-        fun colourNoticeShown() {
+        /**
+         * The accounts to tell now, read again just before showing (#944 review): another folder's list may have
+         * shown and marked them since this one raised its flag. Empty: nothing to show, and the flag goes down.
+         */
+        suspend fun colourNoticeAccounts(): List<Long> {
+            val pending =
+                try {
+                    core.pendingColourNotices()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            if (pending.isEmpty()) _colourNotice.value = false
+            return pending
+        }
+
+        /** The screen showed the notice for [accounts]: exactly those are marked shown, not any added since. */
+        fun colourNoticeShown(accounts: List<Long>) {
             _colourNotice.value = false
             viewModelScope.launch {
-                val pending =
-                    try {
-                        core.pendingColourNotices()
-                    } catch (_: Exception) {
-                        return@launch
-                    }
-                for (account in pending) {
+                for (account in accounts) {
                     try {
                         core.colourNoticeShown(account)
                     } catch (_: Exception) {
                         // Shown again next time: better twice than never.
                     }
                 }
+                // One that arrived while it was on screen: shown next.
+                checkColourNotices()
             }
         }
 
