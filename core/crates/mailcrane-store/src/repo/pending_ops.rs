@@ -26,6 +26,54 @@ pub enum OpKind {
     Move,
     /// Set `\Deleted` and expunge (delete for good).
     Expunge,
+    /// Set a colour flag's keyword (#262).
+    AddKeyword(ColourLabel),
+    /// Clear a colour flag's keyword (#262).
+    RemoveKeyword(ColourLabel),
+}
+
+/// A colour flag (#262): Thunderbird's tag keywords `$label1` to `$label5`
+/// (Important, Work, Personal, To do, Later), so a flag set here shows in
+/// Thunderbird and the other way round. The only keywords an action ever
+/// writes: no keyword text from outside reaches a server command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ColourLabel {
+    Important,
+    Work,
+    Personal,
+    ToDo,
+    Later,
+}
+
+impl ColourLabel {
+    /// Every label, in Thunderbird's order.
+    pub const ALL: [ColourLabel; 5] = [
+        ColourLabel::Important,
+        ColourLabel::Work,
+        ColourLabel::Personal,
+        ColourLabel::ToDo,
+        ColourLabel::Later,
+    ];
+
+    /// The IMAP keyword (RFC 9051 §2.3.2), which is also the JMAP one (RFC
+    /// 8621 §4.1.1: keywords are case-insensitive, and lower case is what is
+    /// sent).
+    pub fn keyword(self) -> &'static str {
+        match self {
+            ColourLabel::Important => "$label1",
+            ColourLabel::Work => "$label2",
+            ColourLabel::Personal => "$label3",
+            ColourLabel::ToDo => "$label4",
+            ColourLabel::Later => "$label5",
+        }
+    }
+
+    /// The label for `keyword`, ignoring case, if it is one.
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|l| l.keyword().eq_ignore_ascii_case(keyword))
+    }
 }
 
 impl OpKind {
@@ -37,18 +85,36 @@ impl OpKind {
             Self::Unflag => "unflag",
             Self::Move => "move",
             Self::Expunge => "expunge",
+            Self::AddKeyword(_) => "keyword_add",
+            Self::RemoveKeyword(_) => "keyword_remove",
         }
     }
 
+    /// The `keyword` column for this kind.
+    fn keyword(self) -> Option<&'static str> {
+        match self {
+            Self::AddKeyword(l) | Self::RemoveKeyword(l) => Some(l.keyword()),
+            _ => None,
+        }
+    }
+
+    /// Reads [`KIND`]: `kind`, with `:keyword` for the keyword kinds.
     fn parse(text: &str) -> Result<Self, StoreError> {
-        Ok(match text {
-            "mark_read" => Self::MarkRead,
-            "mark_unread" => Self::MarkUnread,
-            "flag" => Self::Flag,
-            "unflag" => Self::Unflag,
-            "move" => Self::Move,
-            "expunge" => Self::Expunge,
-            _ => return Err(StoreError::Corrupt { column: "kind" }),
+        let corrupt = || StoreError::Corrupt { column: "kind" };
+        let label = |keyword: &str| ColourLabel::from_keyword(keyword).ok_or_else(corrupt);
+        Ok(match text.split_once(':') {
+            Some(("keyword_add", k)) => Self::AddKeyword(label(k)?),
+            Some(("keyword_remove", k)) => Self::RemoveKeyword(label(k)?),
+            Some(_) => return Err(corrupt()),
+            None => match text {
+                "mark_read" => Self::MarkRead,
+                "mark_unread" => Self::MarkUnread,
+                "flag" => Self::Flag,
+                "unflag" => Self::Unflag,
+                "move" => Self::Move,
+                "expunge" => Self::Expunge,
+                _ => return Err(corrupt()),
+            },
         })
     }
 
@@ -59,6 +125,8 @@ impl OpKind {
             Self::MarkUnread => Some(Self::MarkRead),
             Self::Flag => Some(Self::Unflag),
             Self::Unflag => Some(Self::Flag),
+            Self::AddKeyword(l) => Some(Self::RemoveKeyword(l)),
+            Self::RemoveKeyword(l) => Some(Self::AddKeyword(l)),
             Self::Move | Self::Expunge => None,
         }
     }
@@ -210,11 +278,13 @@ fn apply_and_queue_in_tx(
             // row id that another message took since (#503).
             let latest: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT o.id, o.kind FROM pending_ops o \
+                    &format!(
+                        "SELECT o.id, {O_KIND} FROM pending_ops o \
                          JOIN pending_op_messages pm ON pm.op_id = o.id \
                          WHERE pm.message_id = ?1 AND pm.uid = ?2 AND o.folder_id = ?3 \
                          AND o.attempts = 0 AND o.step = 0 \
-                         ORDER BY o.id DESC LIMIT 1",
+                         ORDER BY o.id DESC LIMIT 1"
+                    ),
                     params![m.message_id.0, m.uid, folder.0],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -241,14 +311,15 @@ fn apply_and_queue_in_tx(
     } else {
         tx.execute(
             "INSERT INTO pending_ops (account_id, kind, folder_id, dest_folder_id, \
-                 next_attempt_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 next_attempt_at, created_at, keyword) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 account.0,
                 kind.as_str(),
                 folder.0,
                 dest.map(|d| d.0),
                 due.max(now),
-                now
+                now,
+                kind.keyword()
             ],
         )?;
         let op = tx.last_insert_rowid();
@@ -270,11 +341,13 @@ fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<Folde
     // now (#503).
     let latest: Option<(i64, String, i64, u32)> = tx
         .query_row(
-            "SELECT o.id, o.kind, o.folder_id, pm.uid FROM pending_ops o \
+            &format!(
+                "SELECT o.id, {O_KIND}, o.folder_id, pm.uid FROM pending_ops o \
                  JOIN pending_op_messages pm ON pm.op_id = o.id \
                  JOIN messages m ON m.id = pm.message_id \
                    AND m.folder_id = o.folder_id AND m.uid = pm.uid \
-                 WHERE pm.message_id = ?1 ORDER BY o.id DESC LIMIT 1",
+                 WHERE pm.message_id = ?1 ORDER BY o.id DESC LIMIT 1"
+            ),
             params![message.0],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -307,11 +380,32 @@ fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<Folde
     Ok(Some(FolderId(folder)))
 }
 
+/// An op's kind as [`OpKind::parse`] reads it: `kind`, with `:keyword` for
+/// the keyword kinds (#262). [`O_KIND`] is the same for the alias `o`.
+const KIND: &str = "(kind || coalesce(':' || keyword, ''))";
+const O_KIND: &str = "(o.kind || coalesce(':' || o.keyword, ''))";
+
 /// The rows a queued action may change: `m`'s row only while it is still
 /// that UID of the action's folder. Row ids are reused once a row is
 /// deleted, so an undo or a revert that runs later could otherwise change
 /// another message that took the id (#503).
 const SAME_MESSAGE: &str = "WHERE id = ?1 AND folder_id = ?2 AND uid = ?3";
+
+/// `keywords_json` with keyword `?4` added (`add`) or removed, compared
+/// without case; every other keyword is kept as it is (#262). Unreadable
+/// JSON counts as no keywords, never an error.
+fn keywords_with(add: bool) -> &'static str {
+    if add {
+        "CASE WHEN EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
+         THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
+         THEN keywords_json \
+         ELSE json_insert(CASE WHEN json_valid(keywords_json) THEN keywords_json ELSE '[]' END, \
+         '$[#]', ?4) END"
+    } else {
+        "coalesce((SELECT json_group_array(value) FROM json_each(CASE WHEN json_valid(keywords_json) \
+         THEN keywords_json ELSE '[]' END) WHERE lower(value) <> lower(?4)), '[]')"
+    }
+}
 
 /// Applies `kind` to `m`'s row. Returns whether the row still holds `m`.
 fn apply_local(
@@ -326,6 +420,17 @@ fn apply_local(
         OpKind::Flag => "flagged = 1",
         OpKind::Unflag => "flagged = 0",
         OpKind::Move | OpKind::Expunge => "hidden = 1",
+        OpKind::AddKeyword(label) | OpKind::RemoveKeyword(label) => {
+            let add = matches!(kind, OpKind::AddKeyword(_));
+            let n = tx.execute(
+                &format!(
+                    "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
+                    keywords_with(add)
+                ),
+                params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            )?;
+            return Ok(n > 0);
+        }
     };
     let n = tx.execute(
         &format!("UPDATE messages SET {set} {SAME_MESSAGE}"),
@@ -357,7 +462,7 @@ fn revert_local(
 fn op_folder(tx: &Transaction<'_>, op: OpId) -> Result<Option<(OpKind, FolderId)>, StoreError> {
     let row: Option<(String, i64)> = tx
         .query_row(
-            "SELECT kind, folder_id FROM pending_ops WHERE id = ?1",
+            &format!("SELECT {KIND}, folder_id FROM pending_ops WHERE id = ?1"),
             params![op.0],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -427,8 +532,9 @@ pub(crate) fn take_folder_ops(
     folder: FolderId,
 ) -> Result<Vec<DroppedOp>, StoreError> {
     let ops: Vec<(i64, String, i64)> = {
-        let mut stmt =
-            tx.prepare("SELECT id, kind, step FROM pending_ops WHERE folder_id = ?1 ORDER BY id")?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, {KIND}, step FROM pending_ops WHERE folder_id = ?1 ORDER BY id"
+        ))?;
         let rows = stmt.query_map(params![folder.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<Result<_, _>>()?
     };
@@ -578,10 +684,10 @@ impl Store {
     /// ones not due yet (the caller replays in order and stops at the first
     /// that isn't due, so later actions never overtake earlier ones).
     pub fn pending_ops(&self, account: AccountId) -> Result<Vec<PendingOp>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, folder_id, dest_folder_id, step, attempts, next_attempt_at \
-             FROM pending_ops WHERE account_id = ?1 ORDER BY id",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, {KIND}, folder_id, dest_folder_id, step, attempts, next_attempt_at \
+             FROM pending_ops WHERE account_id = ?1 ORDER BY id"
+        ))?;
         let mut rows = stmt.query(params![account.0])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {

@@ -39,6 +39,11 @@ pub enum Action {
         /// The destination.
         to: FolderId,
     },
+    /// Set (`on`) or clear a colour flag (#262).
+    ColourFlag {
+        label: crate::flags::ColourLabel,
+        on: bool,
+    },
 }
 
 /// Why an action could not be applied. Nothing was changed.
@@ -230,6 +235,14 @@ fn plan(
         Action::MarkUnread => (OpKind::MarkUnread, None),
         Action::Flag => (OpKind::Flag, None),
         Action::Unflag => (OpKind::Unflag, None),
+        Action::ColourFlag { label, on } => (
+            if on {
+                OpKind::AddKeyword(label)
+            } else {
+                OpKind::RemoveKeyword(label)
+            },
+            None,
+        ),
         Action::Archive => {
             // Gmail has no Archive folder: archiving removes the Inbox label,
             // which a move to All Mail (`\All`, RFC 6154) does (M3-02).
@@ -266,6 +279,13 @@ fn plan(
                 OpKind::Unflag => f.flagged,
                 OpKind::Move => dest != Some(folder_id),
                 OpKind::Expunge => true,
+                // Already as wanted: skipped, as for the star (#262).
+                OpKind::AddKeyword(l) => {
+                    !crate::flags::has_colour_flag(&h.details.keywords_json, l)
+                }
+                OpKind::RemoveKeyword(l) => {
+                    crate::flags::has_colour_flag(&h.details.keywords_json, l)
+                }
             }
         })
         .map(|h| OpMessage {

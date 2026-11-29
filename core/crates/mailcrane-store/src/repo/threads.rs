@@ -38,6 +38,9 @@ pub struct ThreadSummary {
     pub is_flagged: bool,
     /// The newest message in the folder (opened when the thread has one).
     pub newest_message_id: MessageId,
+    /// Each listed message's `keywords_json`, for the conversation's colour
+    /// flags (#262): the union of its messages'.
+    pub keywords_json: Vec<String>,
 }
 
 impl Store {
@@ -250,7 +253,7 @@ impl Store {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut people = self.conn.prepare_cached(
-            "SELECT id, subject, from_name, from_addr FROM messages \
+            "SELECT id, subject, from_name, from_addr, keywords_json FROM messages \
              WHERE folder_id = ?1 AND thread_id = ?2 AND hidden = 0 AND deleted = 0 ORDER BY date DESC, id DESC",
         )?;
         let mut out = Vec::with_capacity(rows.len());
@@ -258,8 +261,10 @@ impl Store {
             let mut participants: Vec<String> = Vec::new();
             let mut subject = String::new();
             let mut newest = None;
+            let mut keywords_json = Vec::new();
             let mut q = people.query(params![folder.0, thread])?;
             while let Some(r) = q.next()? {
+                keywords_json.push(r.get::<_, String>(4)?);
                 if newest.is_none() {
                     newest = Some(MessageId(r.get(0)?));
                     subject = r.get(1)?;
@@ -285,6 +290,7 @@ impl Store {
                 has_attachments: attach != 0,
                 is_flagged: flagged != 0,
                 newest_message_id: newest,
+                keywords_json,
             });
         }
         Ok(out)

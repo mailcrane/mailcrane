@@ -24,6 +24,9 @@ pub struct ThreadSummary {
     pub is_flagged: bool,
     /// The newest message in the folder.
     pub newest_message_id: i64,
+    /// The colour flags of its messages here, each once (#262).
+    #[uniffi(default = [])]
+    pub colour_flags: Vec<crate::actions::ColourFlag>,
 }
 
 /// Most rows returned at once.
@@ -62,6 +65,7 @@ pub fn list_threads(
             has_attachments: t.has_attachments,
             is_flagged: t.is_flagged,
             newest_message_id: t.newest_message_id.0,
+            colour_flags: crate::actions::ColourFlag::union_of(&t.keywords_json),
         })
         .collect())
 }

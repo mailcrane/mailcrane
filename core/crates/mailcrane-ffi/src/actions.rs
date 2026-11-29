@@ -6,6 +6,7 @@
 use crate::sync::{CoreEvent, ListenerAdapter, SyncEngine, SyncErrorKind, SyncFailure};
 use mailcrane_core::actions::{self, Action, ActionError};
 use mailcrane_core::events;
+use mailcrane_store::ColourLabel;
 use mailcrane_store::{AccountId, FolderId, MessageId, ThreadId};
 
 /// What the user asked to do with a message.
@@ -28,6 +29,65 @@ pub enum MessageAction {
         /// Row id of the destination folder.
         folder_id: i64,
     },
+    /// Set (`on`) or clear a colour flag (#262). Separate from the star.
+    ColourFlag { label: ColourFlag, on: bool },
+}
+
+/// A colour flag (#262): Thunderbird's tags, synced as the keywords
+/// `$label1` to `$label5`. The names shown are the app's own (localised);
+/// only the keyword is shared with other clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum ColourFlag {
+    /// `$label1`, red.
+    Important,
+    /// `$label2`, orange.
+    Work,
+    /// `$label3`, green.
+    Personal,
+    /// `$label4`, blue.
+    ToDo,
+    /// `$label5`, purple.
+    Later,
+}
+
+impl From<ColourFlag> for ColourLabel {
+    fn from(flag: ColourFlag) -> Self {
+        match flag {
+            ColourFlag::Important => ColourLabel::Important,
+            ColourFlag::Work => ColourLabel::Work,
+            ColourFlag::Personal => ColourLabel::Personal,
+            ColourFlag::ToDo => ColourLabel::ToDo,
+            ColourFlag::Later => ColourLabel::Later,
+        }
+    }
+}
+
+impl From<ColourLabel> for ColourFlag {
+    fn from(label: ColourLabel) -> Self {
+        match label {
+            ColourLabel::Important => ColourFlag::Important,
+            ColourLabel::Work => ColourFlag::Work,
+            ColourLabel::Personal => ColourFlag::Personal,
+            ColourLabel::ToDo => ColourFlag::ToDo,
+            ColourLabel::Later => ColourFlag::Later,
+        }
+    }
+}
+
+impl ColourFlag {
+    /// The colour flags in any of `keywords_json` (stored keyword arrays),
+    /// in Thunderbird's order, each once. Bounded and never failing.
+    pub(crate) fn union_of(keywords_json: &[String]) -> Vec<ColourFlag> {
+        ColourLabel::ALL
+            .into_iter()
+            .filter(|label| {
+                keywords_json
+                    .iter()
+                    .any(|k| mailcrane_core::flags::has_colour_flag(k, *label))
+            })
+            .map(ColourFlag::from)
+            .collect()
+    }
 }
 
 impl From<MessageAction> for Action {
@@ -41,6 +101,10 @@ impl From<MessageAction> for Action {
             MessageAction::Delete => Action::Delete,
             MessageAction::Move { folder_id } => Action::Move {
                 to: FolderId(folder_id),
+            },
+            MessageAction::ColourFlag { label, on } => Action::ColourFlag {
+                label: label.into(),
+                on,
             },
         }
     }
@@ -61,6 +125,8 @@ pub enum ActionKind {
     Move,
     /// Delete for good.
     Delete,
+    /// Set or clear a colour flag (#262).
+    ColourFlag,
 }
 
 impl From<events::ActionKind> for ActionKind {
@@ -72,6 +138,7 @@ impl From<events::ActionKind> for ActionKind {
             events::ActionKind::Unflag => Self::Unflag,
             events::ActionKind::Move => Self::Move,
             events::ActionKind::Delete => Self::Delete,
+            events::ActionKind::ColourFlag => Self::ColourFlag,
         }
     }
 }

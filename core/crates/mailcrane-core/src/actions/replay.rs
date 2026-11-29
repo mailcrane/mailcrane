@@ -315,6 +315,7 @@ pub(crate) fn action_kind(kind: OpKind) -> ActionKind {
         OpKind::Unflag => ActionKind::Unflag,
         OpKind::Move => ActionKind::Move,
         OpKind::Expunge => ActionKind::Delete,
+        OpKind::AddKeyword(_) | OpKind::RemoveKeyword(_) => ActionKind::ColourFlag,
     }
 }
 
@@ -409,6 +410,20 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             delete_for_good(store, session, op, &uids).await
         }
         OpKind::Expunge => delete_for_good(store, session, op, &uids).await,
+        // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262): only the five fixed
+        // atoms, so no keyword text from outside reaches the command.
+        OpKind::AddKeyword(label) => {
+            session
+                .uid_store_keyword(&uids, label.keyword(), true)
+                .await?;
+            Ok(Outcome::Done { expunged: false })
+        }
+        OpKind::RemoveKeyword(label) => {
+            session
+                .uid_store_keyword(&uids, label.keyword(), false)
+                .await?;
+            Ok(Outcome::Done { expunged: false })
+        }
     }
 }
 

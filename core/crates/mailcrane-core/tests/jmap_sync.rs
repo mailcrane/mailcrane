@@ -1677,4 +1677,39 @@ async fn a_jmap_password_account_updates_its_password_against_its_own_server() {
         .expect("read")
         .expect("saved");
     assert_eq!(saved.expose(), b"new-s3cret");
+
+/// #262 on JMAP: a colour flag is `keywords/$label2` set to true, then null
+/// (RFC 8621 §4.1.1), through the same queue.
+#[tokio::test]
+async fn a_colour_flag_is_its_keyword_on_jmap() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::flags::ColourLabel;
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    let m2 = s
+        .store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Subject m2")
+        .expect("m2")
+        .id;
+    let set = |on| Action::ColourFlag {
+        label: ColourLabel::Work,
+        on,
+    };
+    apply_action(&s.store, &[m2], set(true), 0, &NoListener).expect("set");
+    assert_eq!(j.replay_actions(0).await.expect("replay").done, 1);
+    let keywords = s.server.email_keywords("m2").expect("m2 on server");
+    assert!(keywords.iter().any(|k| k == "$label2"), "{keywords:?}");
+    apply_action(&s.store, &[m2], set(false), 0, &NoListener).expect("clear");
+    assert_eq!(j.replay_actions(0).await.expect("replay").done, 1);
+    let keywords = s.server.email_keywords("m2").expect("m2 on server");
+    assert!(!keywords.iter().any(|k| k == "$label2"), "{keywords:?}");
 }

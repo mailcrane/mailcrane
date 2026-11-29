@@ -36,6 +36,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0028_flags_owed.sql"),
     include_str!("../migrations/0029_sign_in_needed.sql"),
     include_str!("../migrations/0030_pgp_keys.sql"),
+    include_str!("../migrations/0031_colour_flag_ops.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -375,6 +376,68 @@ mod tests {
     }
 
     #[test]
+    fn the_keyword_rebuild_keeps_every_queued_op_and_its_counter() -> R {
+        // #262: 0031 adds two kinds and the keyword column to pending_ops.
+        // Every op and its messages stay, nothing else in the schema changes,
+        // AUTOINCREMENT's counter is the same, and the new CHECK pairs the
+        // keyword with its kinds.
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        run(&mut conn, before("-- Schema v31")?)?;
+        conn.execute_batch(
+            "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,              smtp_host, smtp_port, smtp_security, username) VALUES              ('A','a@example.org','i',993,'tls','s',465,'tls','a');              INSERT INTO folders (id, account_id, remote_name, display_name, role)              VALUES (1, 1, 'INBOX', 'Inbox', 'inbox');              INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size)              VALUES (10, 1, 1, 's', 1, 1, 1);              INSERT INTO pending_ops (account_id, kind, folder_id, next_attempt_at, created_at)              VALUES (1, 'flag', 1, 0, 0), (1, 'move', 1, 0, 0);              DELETE FROM pending_ops WHERE kind = 'move';              INSERT INTO pending_op_messages (op_id, message_id, uid)              SELECT id, 10, 1 FROM pending_ops;",
+        )?;
+        let before_schema = schema(&conn)?;
+        let seq = |c: &Connection| -> Result<i64, rusqlite::Error> {
+            c.query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'pending_ops'",
+                [],
+                |r| r.get(0),
+            )
+        };
+        let seq_before = seq(&conn)?;
+        let ops = |c: &Connection| -> Result<Vec<(i64, String)>, rusqlite::Error> {
+            c.prepare("SELECT id, kind FROM pending_ops ORDER BY id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        };
+        let ops_before = ops(&conn)?;
+
+        run(&mut conn, MIGRATIONS.get(..31).ok_or("migrations")?)?;
+        assert_eq!(user_version(&conn)?, 31);
+        assert_eq!(ops(&conn)?, ops_before, "every queued op kept, with its id");
+        assert_eq!(
+            seq(&conn)?,
+            seq_before,
+            "the deleted op's id is never handed out again"
+        );
+        let linked: i64 =
+            conn.query_row("SELECT count(*) FROM pending_op_messages", [], |r| r.get(0))?;
+        assert_eq!(linked, 1);
+        let after_schema = schema(&conn)?;
+        for (kind, name, sql) in &before_schema {
+            let after = after_schema
+                .iter()
+                .find(|(k, n, _)| k == kind && n == name)
+                .ok_or(format!("{kind} {name} is gone"))?;
+            if name != "pending_ops" {
+                assert_eq!(&after.2, sql, "{kind} {name} unchanged");
+            }
+        }
+        // The new kinds need a keyword, and only they may have one.
+        let insert = |kind: &str, keyword: Option<&str>| {
+            conn.execute(
+                "INSERT INTO pending_ops (account_id, kind, folder_id, next_attempt_at, created_at, keyword)                  VALUES (1, ?1, 1, 0, 0, ?2)",
+                rusqlite::params![kind, keyword],
+            )
+        };
+        assert!(insert("keyword_add", Some("$label2")).is_ok());
+        assert!(insert("keyword_remove", None).is_err());
+        assert!(insert("flag", Some("$label2")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_id_rebuild_changes_nothing_but_autoincrement_and_keeps_every_row() -> R {
         // #631, #638, #651: the oracle. Every index and trigger is byte for
         // byte as it was at v26, each rebuilt table differs only by
@@ -400,8 +463,10 @@ mod tests {
         let fts_before = fts(&conn)?;
         let senders_before = senders(&conn)?;
 
-        run(&mut conn, MIGRATIONS)?;
-        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())?);
+        // Through 0027 only: later migrations change these tables on purpose
+        // (0031 adds pending_ops.keyword, #262) and have their own oracles.
+        run(&mut conn, MIGRATIONS.get(..27).ok_or("migrations")?)?;
+        assert_eq!(user_version(&conn)?, 27);
         let after_schema = schema(&conn)?;
         for (kind, name, sql) in &before_schema {
             let after = after_schema

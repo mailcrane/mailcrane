@@ -1454,3 +1454,94 @@ async fn archiving_from_gmail_all_mail_is_not_already_archived() {
         "{result:?}"
     );
 }
+
+/// #262: a colour flag is the keyword `$labelN` on the server (`UID STORE
+/// +FLAGS ($label2)`, then `-FLAGS`), applied locally at once, and every
+/// other keyword is left alone, here and on the server.
+#[tokio::test]
+async fn a_colour_flag_is_its_keyword_here_and_on_the_server() {
+    use crate::flags::{colour_flags, ColourLabel};
+    let imap = fake(&[], &[]).await;
+    imap.mailbox().add_flag("INBOX", 1, "$Junk").await;
+    imap.mailbox()
+        .add_flag("INBOX", 1, "$snoozed-until-1800000000")
+        .await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let keywords = |s: &Setup| {
+        s.store
+            .get_message_header(s.message(1))
+            .expect("read")
+            .expect("exists")
+            .details
+            .keywords_json
+    };
+    let work = Action::ColourFlag {
+        label: ColourLabel::Work,
+        on: true,
+    };
+    act(&s, 1, work, &events);
+    assert_eq!(colour_flags(&keywords(&s)), [ColourLabel::Work], "at once");
+    assert!(keywords(&s).contains("$Junk"), "other keywords kept");
+    // Already set: nothing more is queued.
+    let again = apply_action(&s.store, &[s.message(1)], work, NOW, &events).expect("applies");
+    assert!(matches!(again, Some(Applied { queued: false, .. })));
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let on_server = server_flags(&imap, "INBOX", 1).await;
+    assert!(on_server.iter().any(|f| f == "$label2"), "{on_server:?}");
+    assert!(on_server.iter().any(|f| f == "$Junk"));
+    assert!(on_server.iter().any(|f| f == "$snoozed-until-1800000000"));
+    assert!(!on_server.iter().any(|f| f == "\\Flagged"), "not the star");
+
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: false,
+        },
+        &events,
+    );
+    assert_eq!(colour_flags(&keywords(&s)), []);
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let on_server = server_flags(&imap, "INBOX", 1).await;
+    assert!(!on_server.iter().any(|f| f == "$label2"), "{on_server:?}");
+    assert!(on_server.iter().any(|f| f == "$Junk"));
+    assert!(imap
+        .received_commands()
+        .await
+        .iter()
+        .any(|c| c == "UID STORE"));
+}
+
+/// #262: setting a colour flag can be undone before it is sent, like any
+/// other action, and the keyword goes again here.
+#[tokio::test]
+async fn a_colour_flag_can_be_undone_before_it_is_sent() {
+    use crate::flags::{colour_flags, ColourLabel};
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let id = s.message(2);
+    let applied = apply_bulk_action(
+        &s.store,
+        &[id],
+        Action::ColourFlag {
+            label: ColourLabel::ToDo,
+            on: true,
+        },
+        NOW,
+        &events,
+    )
+    .expect("applies");
+    assert_eq!(applied.messages, [id]);
+    let undone = undo_bulk(&s.store, &applied.messages, &events).expect("undoes");
+    assert_eq!(undone.undone, 1);
+    let header = s
+        .store
+        .get_message_header(id)
+        .expect("read")
+        .expect("exists");
+    assert_eq!(colour_flags(&header.details.keywords_json), []);
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}
