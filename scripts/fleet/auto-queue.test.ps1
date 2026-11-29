@@ -29,6 +29,8 @@ Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $all = $args -join ' '
 $d = $env:FAKE_DIR
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { '0'; exit 0 }
+# The fixes-only release window (#1072): closed in these tests.
+if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') { '0'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'query=@') { Get-Content -Raw (Join-Path $d 'list.json'); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
     '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}'; exit 0

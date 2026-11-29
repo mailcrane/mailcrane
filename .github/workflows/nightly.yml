@@ -81,6 +81,8 @@ jobs:
       contents: write
     with:
       build_only: true
+      # versionName <next pre-release>-nightly.<date> (#1072).
+      nightly: true
 
   sign:
     needs: build

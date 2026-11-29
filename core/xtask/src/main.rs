@@ -115,6 +115,10 @@ Commands:
   release-check <tag>
             check that a release tag (vMAJOR.MINOR.PATCH[-pre]) matches versionName and
             versionCode in android/app/build.gradle.kts (docs/releasing.md). Not part of ci.
+  nightly-version [--date YYYYMMDD] [--apply]
+            a nightly build's versionName (<next pre-release>-nightly.<date>) and versionCode
+            (one below that release's), from the newest v* tag (#1072); --apply writes them
+            into the working copy's build.gradle.kts. For nightly.yml. Not part of ci.
   dev-mail [--new-mail-every <seconds>]
             run a fake IMAP and SMTP server for the Android emulator, seeded with tests/fixtures;
             copy its CA certificate to running emulators and forward its ports with adb reverse,
@@ -177,6 +181,10 @@ fn real_main() -> Result<ExitCode, Error> {
     }
     if command == "release-check" {
         release::run(&context()?, args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if command == "nightly-version" {
+        release::run_nightly(&context()?, args)?;
         return Ok(ExitCode::SUCCESS);
     }
     if command == "dev-mail" {

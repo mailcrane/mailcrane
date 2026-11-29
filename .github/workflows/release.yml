@@ -34,6 +34,12 @@ on:
         description: Run the build job only, never this workflow's sign job.
         type: boolean
         default: false
+      nightly:
+        description: >-
+          A nightly build (#1072): versionName <next pre-release>-nightly.<date> and a
+          versionCode below that release's, written into the working copy before building.
+        type: boolean
+        default: false
     outputs:
       version:
         description: The build's name, e.g. dev-1a2b3c4 (the artifact holds mailcrane-<version>-unsigned.apk).
@@ -90,14 +96,20 @@ jobs:
             echo "::notice title=Not signed::Pull request run: the release build is checked but never signed."
           fi
 
-      - name: Tag is on main
+      - name: Tag is on main or a release branch
         if: github.event_name == 'push'
         run: |
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$GITHUB_REF_NAME points at a commit that is not on main. Tag a commit on main."
-            exit 1
-          fi
+          # Trunk-based (#1018, #1072): a release is a tag on a tested main commit. A hotfix to
+          # a shipped alpha is tagged on a short release/* branch (docs/releasing.md).
+          git fetch --no-tags origin main '+refs/heads/release/*:refs/remotes/origin/release/*'
+          for ref in origin/main $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/release/); do
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$ref"; then
+              echo "$GITHUB_REF_NAME is on $ref."
+              exit 0
+            fi
+          done
+          echo "::error::$GITHUB_REF_NAME points at a commit that is on neither main nor a release/* branch. Tag a commit on main (or on release/* for a hotfix)."
+          exit 1
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -145,6 +157,14 @@ jobs:
         run: cargo xtask ci --strict
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+
+      # A nightly names the release it leads up to (#1018, #1072): <next pre-release>-nightly.<date>,
+      # with a versionCode one below it, so that release installs over every nightly before it.
+      # Written into this working copy only; nothing is committed.
+      - name: Nightly version
+        if: inputs.nightly
+        working-directory: core
+        run: cargo xtask nightly-version --apply
 
       - name: Build the unsigned release APK and AAB
         working-directory: android

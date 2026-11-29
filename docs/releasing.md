@@ -6,7 +6,7 @@ How a maintainer makes a signed release (M6-03, issue #70). The workflow is [.gi
 
 Pushing a tag such as `v0.1.0` runs two jobs:
 
-1. **build** (no secrets): checks that the tag is on `main` and matches the version in Gradle (`cargo xtask release-check`), runs `cargo xtask ci --strict`, builds the unsigned release APK and AAB (with `checkFreeDependencies`, so nothing non-free gets in) and the release notes from `docs/changelog.d/`.
+1. **build** (no secrets): checks that the tag is on `main` (or on a `release/*` branch, for a hotfix) and matches the version in Gradle (`cargo xtask release-check`), runs `cargo xtask ci --strict`, builds the unsigned release APK and AAB (with `checkFreeDependencies`, so nothing non-free gets in) and the release notes from `docs/changelog.d/`.
 2. **sign** (the `release` environment): waits for a maintainer to approve it, signs the APK (`apksigner`) and AAB (`jarsigner`), writes `SHA256SUMS`, and makes a **draft** GitHub Release with the APK, AAB, checksums and notes. You read the draft and press Publish.
 
 The signing key is only ever on the runner of the sign job, which builds nothing, so no build script or library code runs next to it. The keystore is written to a temporary file and deleted at the end, even if signing fails. GitHub masks the secrets in logs, and the workflow never prints them.
@@ -104,6 +104,8 @@ Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v0.1.0`, `v
 4. Open the draft release, read the notes, check that the APK, AAB and `SHA256SUMS` are attached, and publish it. Tags with a `-` are marked as pre-releases.
 5. Optional check on your own computer: `sha256sum -c SHA256SUMS`, and `apksigner verify --print-certs mailcrane-0.1.0.apk` shows the digest from step 5 of the setup.
 
+**A hotfix to a shipped alpha** (#1018, #1072), when `main` can't be tagged yet: make a short `release/<version>` branch from the shipped tag, cherry-pick the fix from `main` onto it, and tag that branch's commit. The build accepts a tag on `release/*` as well as on `main`. The first time, the maintainer adds a **branch** rule `release/*` to the `release` environment's deployment rules (step 3), or the sign job can't reach the secrets.
+
 If the release job fails, fix the cause on `main` and tag again with a new PATCH, or delete the tag and the draft and push the tag again. Re-running a failed sign job replaces the files on the existing draft and keeps its text.
 
 ## Nightly test builds
@@ -114,6 +116,8 @@ If the release job fails, fix the cause on `main` and tag again with a new PATCH
 2. **build** is the build job of `release.yml`, called with `build_only`: the same `cargo xtask ci --strict` and Gradle release build as a release.
 3. **sign** runs in the `nightly` environment with the **development key** that the earlier test builds used, never the release key. It only downloads the APK, then zipaligns and signs it. Without the secrets it prints "No test build published" and stops.
 4. **publish** (no secrets, `main` only) makes a pre-release named `test-build-<YYYYMMDD>-nightly` with the APK, its SHA-256 and the commits since the last test build. It's never a `v*` tag, a normal release or "latest". Then it deletes test builds beyond the newest 7 (`scripts/prune_test_builds.py`, which can only delete `test-build-*` pre-releases; `--dry-run` lists what it would delete).
+
+The APK's `versionName` is the release it leads up to, `<next pre-release>-nightly.<YYYYMMDD>` (`1.0.0-alpha.2-nightly.20261129` after `v1.0.0-alpha.1`; `1.0.0-alpha.1-nightly.…` before any tag), and its `versionCode` is one below that release's, so the release installs over every nightly before it (`cargo xtask nightly-version`, #1072).
 
 A development-key build installs over earlier test builds, not over a store or release version.
 

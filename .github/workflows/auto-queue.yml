@@ -111,6 +111,8 @@ jobs:
         if: steps.app.outcome == 'success'
         shell: pwsh
         env:
+          # The fixes-only release window (#1018, #1072): merge.ps1 then queues only bug PRs.
+          RELEASE_WINDOW: ${{ vars.RELEASE_WINDOW }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
           MERGE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
           REPO: ${{ github.repository }}

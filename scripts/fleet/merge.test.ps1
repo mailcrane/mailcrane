@@ -19,6 +19,7 @@ Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $all = $args -join ' '
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { $env:FAKE_PR; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
+if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') { if ($env:FAKE_WINDOW) { $env:FAKE_WINDOW } else { '0' }; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/actions/runs/4242/jobs') { $env:FAKE_JOBS; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/.+/statuses') { $env:FAKE_STATUSES; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)$') {
@@ -185,6 +186,17 @@ try {
         Write-Host "FAIL: the merge call was '$call'" -ForegroundColor Red
         $failed++
     }
+    # #1072: the fixes-only release window lets only bug PRs into main.
+    $env:FAKE_WINDOW = '1'
+    Test-Merge 'release window: a feature PR' (New-Pr) 2 'release window: fixes only \(#1018\)'
+    Test-Merge 'release window: a bug PR' (New-Pr -Labels @('fleet', 'bug')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'release window: website is exempt' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    $env:FAKE_WINDOW = '0'
+    $env:RELEASE_WINDOW = '1'
+    Test-Merge 'release window by the variable' (New-Pr) 2 'release window: fixes only'
+    Remove-Item Env:\RELEASE_WINDOW
+    Test-Merge 'no window: a feature PR queues' (New-Pr) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Remove-Item Env:\FAKE_WINDOW
     # A request that didn't take is an error, not a "queued" line (rule 46).
     Test-Merge 'request not taken' (New-Pr) 1 "didn't take" -State '{"state":"OPEN","mergeQueueEntry":null,"autoMergeRequest":null}'
 } finally {
