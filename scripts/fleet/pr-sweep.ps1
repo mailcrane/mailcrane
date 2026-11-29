@@ -35,6 +35,13 @@ ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, 
 ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
 all unmerged).
 
+Three more issue flags (#1076), from the lifecycle audit: SPECCED-UNLABELLED (an open issue with a spec
+comment over 2 hours old, by the `<!-- mailcrane:spec -->` marker or a comment opening with
+`**mailbot.spec: spec`, but no agent-ready label; the row names `label-ready.ps1`), READY-UNDISPATCHED
+(agent-ready over 6 hours, by the label's event, with no open PR naming it and no board item In progress or
+In review; bugs first, pipeline items marked) and STALE-TASK (a board item not Done whose issue is closed
+or whose PR merged).
+
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
 so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
 main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
@@ -169,7 +176,14 @@ query($o: String!, $n: String!) {
     # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
     mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
     readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes { number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } } }
+      nodes {
+        number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } }
+        timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } }
+      }
+    }
+    # Open issues and their last comments, for SPECCED-UNLABELLED (#1076).
+    openIssues: issues(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title labels(first: 30) { nodes { name } } comments(last: 10) { nodes { createdAt body } } }
     }
     leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
       nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
@@ -665,6 +679,79 @@ $ReportPrefix = '**mailbot.lead: report'
 $ReportEndMarker = '<!-- pr-sweep report data to {0} -->'
 $ReportEndPattern = '<!-- pr-sweep report data to (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) -->'
 
+# The marker spec puts in a finished spec comment (#1076); the older form, a comment opening with
+# "**mailbot.spec: spec", counts too.
+$SpecMarker = '<!-- mailcrane:spec -->'
+# Labels that mean an unlabelled spec is held on purpose.
+$SpecHeld = @('needs-human', 'needs-lead', 'blocked', 'wontfix', 'duplicate')
+
+# Rows for issues and board tasks the lifecycle has dropped (#1076):
+# - SPECCED-UNLABELLED: an open issue with a spec comment over 2 hours old and no agent-ready label (nor a
+#   label that holds it on purpose), so no seat can take it;
+# - READY-UNDISPATCHED: agent-ready for over 6 hours (by the label's own event; the issue's age when that
+#   isn't known) with no open PR naming it (Closes, Fixes, Resolves or Part of) and no board item In progress
+#   or In review for it; bugs first, then the oldest, and pipeline (area:ci) items marked, since only dev3 or
+#   docs take them;
+# - STALE-TASK: a board item not Done whose issue is closed or whose PR merged or closed.
+function Get-LifecycleRows($Data, [datetime] $At) {
+    $repo = $Data.data.repository
+    $rows = @()
+    $labelsOf = { param($i) @($i.labels.nodes | ForEach-Object { "$($_.name)" }) }
+    foreach ($issue in @($repo.openIssues.nodes)) {
+        if (-not $issue) { continue }
+        $labels = & $labelsOf $issue
+        if ($labels -contains 'agent-ready' -or @($labels | Where-Object { $_ -in $SpecHeld }).Count -gt 0) { continue }
+        $spec = @($issue.comments.nodes | Where-Object {
+                $body = "$($_.body)"
+                $body.Contains($SpecMarker) -or $body.StartsWith('**mailbot.spec: spec')
+            } | Sort-Object { [datetime]$_.createdAt } | Select-Object -Last 1)
+        if ($spec.Count -eq 0) { continue }
+        $hours = ($At - ([datetime]$spec[0].createdAt).ToUniversalTime()).TotalHours
+        if ($hours -le 2) { continue }
+        $rows += [pscustomobject]@{ Issue = [int]$issue.number; Flag = 'SPECCED-UNLABELLED'
+            Detail = "specced $([int][math]::Floor($hours)) h ago, not agent-ready: scripts/fleet/label-ready.ps1 $($issue.number)" }
+    }
+    $named = @{}
+    foreach ($pr in @($repo.pullRequests.nodes)) {
+        foreach ($m in [regex]::Matches("$($pr.body)", '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\s+#(\d+)')) {
+            $named[[int]$m.Groups[1].Value] = [int]$pr.number
+        }
+    }
+    $items = @($Data.data.organization.projectV2.items.nodes | Where-Object { $_ -and $_.content })
+    $working = @{}
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if ($status -in 'In progress', 'In review' -and $it.content.state -eq 'OPEN') { $working[[int]$it.content.number] = $true }
+    }
+    $ready = @()
+    foreach ($issue in @($repo.readyIssues.nodes)) {
+        if (-not $issue) { continue }
+        $n = [int]$issue.number
+        if ($named.ContainsKey($n) -or $working.ContainsKey($n)) { continue }
+        $labelled = @($issue.timelineItems.nodes | Where-Object { "$($_.label.name)" -eq 'agent-ready' } |
+            ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1)
+        $since = if ($labelled.Count -gt 0) { $labelled[0] } else { ([datetime]$issue.createdAt).ToUniversalTime() }
+        $hours = ($At - $since).TotalHours
+        if ($hours -le 6) { continue }
+        $labels = & $labelsOf $issue
+        $pipeline = $labels -contains 'area:ci'
+        $ready += [pscustomobject]@{ Bug = $labels -contains 'bug'; Hours = $hours; Row = [pscustomobject]@{
+                Issue = $n; Flag = 'READY-UNDISPATCHED'
+                Detail = "agent-ready $([int][math]::Floor($hours)) h, no PR, no seat$(if ($pipeline) { ' (pipeline: dev3 or docs)' })$(if ($labels -contains 'bug') { ', a bug' })" } }
+    }
+    $rows += @($ready | Sort-Object @{ Expression = 'Bug'; Descending = $true }, @{ Expression = 'Hours'; Descending = $true } | ForEach-Object { $_.Row })
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if (-not $status -or $status -eq 'Done') { continue }
+        $state = "$($it.content.state)"
+        if ($state -notin 'CLOSED', 'MERGED') { continue }
+        $what = if ($it.content.__typename -eq 'PullRequest') { "PR $($state.ToLowerInvariant())" } else { 'issue closed' }
+        $rows += [pscustomobject]@{ Issue = [int]$it.content.number; Flag = 'STALE-TASK'
+            Detail = "board task still '$status', but the $what" }
+    }
+    $rows
+}
+
 # The window's start, from the newest report comment on #561 by the fleet's account (rule 96: who wrote
 # it, not what it says, decides which comments count) posted before $At: where its data ended (its end
 # marker), or, for a report without one, when it was posted. With no report, an hour before $At.
@@ -928,7 +1015,7 @@ $stateOf = if ($Json) {
         return "$($item.state)".ToUpperInvariant()
     }
 }
-$issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
+$issues = @(Get-IssueRows $data $Now.ToUniversalTime() $stateOf) + @(Get-LifecycleRows $data $Now.ToUniversalTime())
 $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
 $seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data $rows $Now.ToUniversalTime() $fleetLogin }
 $signals = if ($NoBoard) { @{ Busy = @{}; Unattributed = @() } } else { Get-SeatSignals $data $rows $Now.ToUniversalTime() $fleetLogin }
