@@ -13,8 +13,9 @@ fleet PR (into main or website) it checks, in order:
    set by the fleet's account. That status is the only clearance: it needs write access, so nobody
    outside can fake one on this public repository, and it belongs to the commit, so it can't go stale
    when the head moves. The `review-cleared` label is for people to see; it decides nothing (#758);
-4. the merge queue hasn't removed it since that clearance (compared by time, so a broken PR can't loop
-   through the queue). The first run that sees the removal also takes the `review-cleared` label off
+4. the merge queue hasn't ejected it since that clearance (compared by time, so a broken PR can't loop
+   through the queue). A deliberate dequeue (reason `manual`) isn't an ejection: that PR is held by its
+   `wip` or `hold` label and queued again once the label comes off (#927). The first run that sees the removal also takes the `review-cleared` label off
    and posts the one note about it; later runs skip the PR quietly;
 and then hands over to merge.ps1 -Pr <n> -ReviewedHead <head>, which checks everything else (open, base
 main or website, author, the clearance again, every "Depends on #N" done (#647), not a draft, CI green
@@ -134,7 +135,13 @@ foreach ($pr in ($prs | Sort-Object number)) {
         continue
     }
 
-    $removed = @($pr.timelineItems.nodes | Where-Object { $_.createdAt } | Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
+    # Only an ejection counts (failed checks, a conflict, a failed merge group). A deliberate dequeue
+    # (`manual`, rule 105) isn't one: a PR held back that way stays out by its `wip` or `hold` label, and is
+    # queued again once the label comes off, on the same cleared head (#927). `merged` is the queue's own
+    # removal of a PR it merged. The reasons are GitHub's RemovedFromMergeQueueEvent.reason values.
+    $notEjections = @('manual', 'merged')
+    $removed = @($pr.timelineItems.nodes | Where-Object { $_.createdAt -and "$($_.reason)" -notin $notEjections } |
+            Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
     if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt) {
         Write-Output "auto-queue: #$n skipped: the merge queue removed it ($($removed.reason)) after review cleared $short; it needs a fix and a new clearance."
         # The label still on means this is the first run to see it: take it off and post the one note.
