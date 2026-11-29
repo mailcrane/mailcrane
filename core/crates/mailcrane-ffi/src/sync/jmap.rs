@@ -95,9 +95,10 @@ impl SyncEngine {
             .map_err(|e| report(e.kind()))?;
             let result = job(&mut syncer).await;
             drop(syncer);
-            // New rows join their conversations (M4-02), as after IMAP syncs.
+            // New rows join their conversations (M4-02), as after IMAP syncs,
+            // announced once threaded (#745).
             if result.is_ok() && access == JmapAccess::Writer {
-                let _ = mailcrane_core::threading::assign_new(store, Some(account));
+                mailcrane_core::threading::assign_new_and_announce(store, account, &listener);
             }
             result.map_err(SyncFailure::from)
         })

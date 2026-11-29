@@ -49,6 +49,10 @@ internal class TestUndoClock(
 /** The bulk action's offer on screen, Undo or "deleted for good". */
 private fun MessageListViewModel.bulkOffer(): BulkUndoOffer = undoOffer.value as BulkUndoOffer
 
+private fun threadCounts(vm: MessageListViewModel): List<UInt> =
+    vm.state.value.threads
+        .map { it.messageCount }
+
 private fun summary(id: Long) =
     MessageSummary(
         id = id,
@@ -488,6 +492,23 @@ class MessageListViewModelTest {
             val offer = vm.bulkOffer()
             assertEquals(BulkUndoKind.ARCHIVED, offer.kind)
             assertEquals(500L, offer.offeredAt)
+        }
+
+    @Test
+    fun theListCatchesUpWhenItIsShownAgain() =
+        runTest {
+            // #745: a conversation replaced the list and archived one of its messages; the list missed the
+            // change. Back on screen, it re-reads its conversations.
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            // The first showing is init's own read: no second read for it (#785 review).
+            vm.onShown()
+            core.threads = listOf(thread(4, count = 3u))
+            vm.onShown()
+            assertEquals(listOf(3u), threadCounts(vm))
+            core.threads = listOf(thread(4, count = 2u))
+            vm.onShown()
+            assertEquals("the count after the archive", listOf(2u), threadCounts(vm))
         }
 
     @Test

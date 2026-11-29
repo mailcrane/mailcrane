@@ -844,10 +844,11 @@ impl SyncEngine {
                 }
             }
             session.logout().await;
-            // New headers join their conversations (M4-02). A failure here
-            // only leaves them unthreaded until the next sync.
+            // New headers join their conversations (M4-02), announced once
+            // threaded (#745). A failure only leaves them unthreaded until the
+            // next sync.
             if result.is_ok() {
-                let _ = mailcrane_core::threading::assign_new(&store, Some(account));
+                mailcrane_core::threading::assign_new_and_announce(&store, account, &listener);
             }
             result.map_err(SyncFailure::from)
         })
