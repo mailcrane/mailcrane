@@ -131,8 +131,14 @@ $env:FAKE_DIR = $dir
 try {
     $changes = Join-Path $dir 'changes.txt'
     Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $env:GITHUB_STEP_SUMMARY = Join-Path $dir 'summary.md'
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
     $code = $LASTEXITCODE
+    Remove-Item Env:\GITHUB_STEP_SUMMARY
+    $summary = if (Test-Path (Join-Path $dir 'summary.md')) { @(Get-Content (Join-Path $dir 'summary.md')) } else { @() }
+    $rows = @($summary | Where-Object { $_ -match '^\| #\d+ ' } | ForEach-Object { ($_ -split ' ')[1] })
+    Check (($rows -join ',') -eq '#6,#9,#10,#20') "the job summary names each PR not queued (got '$($rows -join ',')')"
+    Check (@($summary -match '^\| #20 \| 0000014 \| error \| ').Count -eq 1) "the summary row says error, with the head:`n$($summary -join "`n")"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' } | ForEach-Object { ($_ -split ' ')[2] })
     Check ($code -eq 0) "exit 0 with refusals and one PR's merge error (got $code):`n$out"

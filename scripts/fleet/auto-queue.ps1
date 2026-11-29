@@ -111,6 +111,8 @@ function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
 }
 
 $errors = 0
+# One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
+$notQueued = New-Object System.Collections.Generic.List[string]
 # Each queued PR changes main for the next, so in ascending order, like the lead.
 foreach ($pr in ($prs | Sort-Object number)) {
     $n = $pr.number
@@ -158,10 +160,16 @@ foreach ($pr in ($prs | Sort-Object number)) {
         if (-not $reason) { $reason = "merge.ps1 exited $code without saying why." }
         $reason = $reason -replace '^merge: (#\d+ refused: )?', ''
         if ($code -eq 1) { Write-Output "::warning title=auto-queue: #$n not queued::$reason" }
+        $kind = if ($code -eq 1) { 'error' } else { 'refused' }
+        $notQueued.Add("| #$n | $short | $kind | $($reason -replace '\|', '/') |")
         if (-not $DryRun) { Add-HeadNote $n "$($pr.headRefOid)" $reason }
     } elseif ($code -ne 0) {
         $errors++
     }
+}
+if ($env:GITHUB_STEP_SUMMARY -and $notQueued.Count -gt 0) {
+    $summary = @('### Cleared but not queued', '', '| PR | Head | Kind | Reason |', '|---|---|---|---|') + $notQueued
+    Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
 }
 if ($errors -gt 0) { exit 1 }
 exit 0
