@@ -765,7 +765,7 @@ async fn bad_credentials_are_reported_once_and_the_loop_ends() {
     assert!(events.all().iter().all(|e| matches!(
         e,
         CoreEvent::SyncError {
-            kind: SyncErrorKind::Auth,
+            kind: SyncErrorKind::SignInAgain,
             ..
         }
     )));

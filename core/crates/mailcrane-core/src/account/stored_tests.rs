@@ -163,7 +163,8 @@ async fn a_wrong_password_is_an_auth_error() {
     let secrets = Secrets::default();
     let id = account(&store, &secrets, &imap, "not-the-password");
     let result = connect(&store, &secrets, id, Some(imap.root_cert_der())).await;
-    assert!(matches!(result, Err(SyncErrorKind::Auth)));
+    // The fake refuses with [AUTHENTICATIONFAILED]: an explicit rejection, so sign in again (#766).
+    assert!(matches!(result, Err(SyncErrorKind::SignInAgain)));
 }
 
 #[test]

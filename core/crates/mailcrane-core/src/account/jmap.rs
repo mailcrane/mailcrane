@@ -153,6 +153,7 @@ fn map_error(e: JmapError) -> AddAccountError {
     let server = Protocol::Imap;
     match e {
         JmapError::Unauthorized => AddAccountError::AuthFailed { server },
+        JmapError::Forbidden => AddAccountError::AccountRefused { server },
         JmapError::Tls => AddAccountError::TlsFailure { server },
         JmapError::Timeout => AddAccountError::Timeout { server },
         _ => AddAccountError::CannotConnect { server },

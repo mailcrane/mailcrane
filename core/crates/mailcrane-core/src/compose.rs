@@ -127,6 +127,10 @@ pub enum SendError {
     /// (#663). Permanent, so the outbox doesn't keep trying.
     #[error("sign in again")]
     SignInAgain,
+    /// The server wants an app-specific password for sending (`534`): the
+    /// account password alone won't do (#766). Permanent.
+    #[error("an app password is required")]
+    AppPasswordRequired,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -589,7 +593,7 @@ pub(crate) fn map_jmap(err: mailcrane_jmap::JmapError) -> SendError {
     match err {
         J::Network | J::InvalidUrl | J::NotJmap => SendError::CannotConnect,
         J::Tls => SendError::TlsFailure,
-        J::Unauthorized => SendError::AuthFailed,
+        J::Unauthorized | J::Forbidden => SendError::AuthFailed,
         J::Timeout => SendError::Timeout,
         J::Http(code) if code >= 500 => SendError::Refused { temporary: true },
         _ => SendError::Refused { temporary: false },
@@ -601,7 +605,10 @@ pub(crate) fn map_smtp(err: SmtpError) -> SendError {
         SmtpError::CannotConnect => SendError::CannotConnect,
         SmtpError::TlsFailure => SendError::TlsFailure,
         SmtpError::StartTlsNotOffered => SendError::StartTlsNotOffered,
+        // Only the explicit rejection asks to sign in again, for sending (#766).
+        SmtpError::CredentialsRejected => SendError::SignInAgain,
         SmtpError::AuthFailed => SendError::AuthFailed,
+        SmtpError::AppPasswordRequired => SendError::AppPasswordRequired,
         SmtpError::Timeout => SendError::Timeout,
         SmtpError::RecipientsRejected { rejected } => SendError::RecipientsRejected { rejected },
         SmtpError::Temporary { .. } => SendError::Refused { temporary: true },

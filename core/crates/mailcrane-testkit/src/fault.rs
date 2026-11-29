@@ -27,6 +27,9 @@ pub enum Fault {
     Delay(Duration),
     MalformedResponse,
     RejectLogin,
+    /// IMAP only: refuse the login with this RFC 5530 response code, as
+    /// `NO [<code>] ...` (`AUTHENTICATIONFAILED`, `UNAVAILABLE`, …).
+    RejectLoginWith(String),
     TempFailure,
     PermFailure,
     NoStartTls,

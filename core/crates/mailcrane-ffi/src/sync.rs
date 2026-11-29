@@ -33,6 +33,12 @@ pub enum SyncErrorKind {
     /// refresh token expired or was revoked): show "Sign in again" and run
     /// the sign-in for the same account (#663). Not retried.
     SignInAgain,
+    /// The server doesn't allow logging in this way (`LOGINDISABLED`): a
+    /// server policy, not the password (#766).
+    LoginDisabled,
+    /// The server won't let this account in; the provider has to fix it
+    /// (#766).
+    AccountRefused,
     /// The server sent something unexpected, or refused a command.
     Protocol,
     /// The server took too long.
@@ -62,6 +68,8 @@ impl From<events::SyncErrorKind> for SyncErrorKind {
             events::SyncErrorKind::Tls => Self::Tls,
             events::SyncErrorKind::Auth => Self::Auth,
             events::SyncErrorKind::SignInAgain => Self::SignInAgain,
+            events::SyncErrorKind::LoginDisabled => Self::LoginDisabled,
+            events::SyncErrorKind::AccountRefused => Self::AccountRefused,
             events::SyncErrorKind::Protocol => Self::Protocol,
             events::SyncErrorKind::Timeout => Self::Timeout,
             events::SyncErrorKind::Storage => Self::Storage,
