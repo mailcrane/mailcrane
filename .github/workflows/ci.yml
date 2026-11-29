@@ -485,6 +485,9 @@ jobs:
       contents: read
       # To read this run's jobs and name the step that failed (#681).
       actions: read
+      # To put that step in ci-ok's own check title, which `gh pr checks`
+      # shows (#746). Only this job's check run is written.
+      checks: write
     steps:
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
@@ -536,14 +539,32 @@ jobs:
           ATTEMPT: ${{ github.run_attempt }}
           REPO: ${{ github.repository }}
         run: |
-          first=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate \
-            --jq '.jobs[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"' \
-            | head -n 1)
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' | jq -s .)
+          first=$(jq -r '[.[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty' <<< "$jobs")
+          # The failed job reads "cancelled" too (the fast fail cancels its own
+          # job), so it's left out of this list.
+          failed_job="${first%% > *}"
+          cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed) | .name] | join(", ")' <<< "$jobs")
           if [ -n "$first" ]; then
+            title="failed: $first"
             echo "First failed step: $first"
             echo "::error title=First failure::$first"
           else
+            title="cancelled, no failed step"
             echo "No step failed: a needed job was cancelled or skipped (see the results above)."
+          fi
+          summary="$title"
+          if [ -n "$cancelled" ]; then
+            summary="$title. Cancelled (fast-fail): $cancelled."
+          fi
+          echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
+          # ci-ok's own check run carries the title, so `gh pr checks` and the
+          # PR's checks list show the real failure, not "cancelled" (#746).
+          check=$(jq -r '[.[] | select(.name == "ci-ok") | .check_run_url | split("/") | last] | first // empty' <<< "$jobs")
+          if [ -n "$check" ]; then
+            gh api -X PATCH "repos/$REPO/check-runs/$check" \
+              -f "output[title]=$title" -f "output[summary]=$summary" >/dev/null \
+              || echo "::warning::Couldn't set ci-ok's check title."
           fi
 
   # Marks a fleet draft ready for review as soon as ci-ok passes on its head

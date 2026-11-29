@@ -1,5 +1,6 @@
 package app.mailcrane.ui.compose
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -19,6 +20,7 @@ import app.mailcrane.core.RecipientProblem
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendFailure
 import app.mailcrane.settings.AppSettings
+import app.mailcrane.ui.components.UndoClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -111,6 +113,8 @@ sealed interface ComposeResult {
     data class Undoable(
         val outboxId: Long,
         val seconds: Int,
+        /** When it was queued, on [UndoClock]: the wait is counted from here (#679 review). */
+        val sentAt: Long,
     ) : ComposeResult
 }
 
@@ -212,6 +216,7 @@ class ComposeViewModel
         private val core: ComposeCore,
         private val settings: AppSettings,
         private val deviceContacts: DeviceContacts = NoDeviceContacts,
+        private val clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
     ) : ViewModel() {
         private var suggesting: Job? = null
         private val _state = MutableStateFlow(ComposeUiState())
@@ -855,9 +860,12 @@ class ComposeViewModel
             draftId: Long?,
         ) {
             try {
+                // Before the call: the outbox's wait starts inside it, so Undo must not be offered
+                // for longer than the message really waits (#679 review).
+                val sentAt = clock.now()
                 val id = core.enqueueWithDelay(draft, delay)
                 draftId?.let { deleteQuietly(it) }
-                _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay)) }
+                _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

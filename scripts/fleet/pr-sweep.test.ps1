@@ -131,6 +131,65 @@ Check ($flags -eq '703:ISSUE-OPEN-AFTER-MERGE,649:ISSUE-CLOSED-WITHOUT-FIX') "th
 Check (($issueRows | Where-Object { $_.Issue -eq 649 }).Detail -match '#686, meant to close it, isn''t merged') '#649 names the unmerged PR'
 Check (($issueRows | Where-Object { $_.Issue -eq 703 }).Detail -match '#714 merged into website') '#703 names the website merge'
 
+# #738: idle seats with their next item, and decisions waiting on the lead.
+function Item([int] $N, [string] $Seat, [string] $Status) {
+    $vals = @()
+    if ($Seat) { $vals += @{ name = $Seat; field = @{ name = 'Seat' } } }
+    if ($Status) { $vals += @{ name = $Status; field = @{ name = 'Status' } } }
+    @{ content = @{ __typename = 'Issue'; number = $N; state = 'OPEN' }; fieldValues = @{ nodes = $vals } }
+}
+function Ready([int] $N, [string[]] $Labels, [string] $Body = '', [string] $Title = "issue $N", [bool] $Assigned = $false) {
+    @{ number = $N; title = $Title; body = $Body; createdAt = '2026-11-01T00:00:00Z'
+        assignees = @{ nodes = @(if ($Assigned) { @{ login = 'someone' } }) }
+        labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) } }
+}
+function Lead([int] $N, [string] $At) {
+    @{ number = $N; title = "decision $N"; timelineItems = @{ nodes = @(@{ createdAt = $At; label = @{ name = 'needs-lead' } }) } }
+}
+$seatData = @{
+    data = @{
+        repository = @{
+            pullRequests = @{ nodes = @(
+                    @{ number = 620; isDraft = $false; body = 'Closes #602'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @(@{ path = 'docs/fleet.md' }) } },
+                    @{ number = 621; isDraft = $true; body = 'Closes #555'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @() } },
+                    @{ number = 622; isDraft = $false; body = 'Fixes #600'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @() } },
+                    @{ number = 900; labels = @{ nodes = @() }; files = @{ nodes = @(@{ path = 'android/app/src/main/x/Other.kt' }) } }) }
+            readyIssues = @{ nodes = @(
+                    (Ready 100 @('agent-ready', 'area:ci') -Body 'Files: .github/workflows/ci.yml' -Assigned $true),  # dev2 lane, but claimed
+                    (Ready 101 @('agent-ready', 'area:ci', 'blocked') -Body 'Files: .github/workflows/ci.yml'),        # dev2 lane, blocked
+                    (Ready 102 @('agent-ready', 'area:ci') -Body 'Files: `android/app/build.gradle.kts`'),             # dev2's next
+                    (Ready 103 @('agent-ready', 'area:docs') -Body 'Files: docs/fleet.md'),                            # docs lane, overlaps #620
+                    (Ready 104 @('agent-ready', 'area:docs') -Body 'Files: website/index.html'),                       # docs' next
+                    (Ready 105 @('agent-ready', 'area:android') -Body 'Files: android/app/src/main/x/Other.kt'),       # #900 isn't a fleet PR: no overlap
+                    (Ready 106 @('agent-ready', 'security') -Title 'OpenPGP 2/5: read' -Body 'decrypt'),               # dev3 lane
+                    (Ready 107 @('agent-ready', 'area:android', 'post-1.0')),                                           # never now
+                    (Ready 108 @('agent-ready', 'area:android'))) }                                                     # on the board in progress
+            leadIssues = @{ nodes = @((Lead 690 '2026-11-28T19:10:00Z'), (Lead 691 '2026-11-28T19:25:00Z')) }
+            leadPrs = @{ nodes = @() }
+        }
+        organization = @{ projectV2 = @{ items = @{ nodes = @(
+                        (Item 600 'dev1' 'In review'),     # dev1 is busy
+                        (Item 108 'dev3' 'In progress'),   # dev3 too
+                        (Item 601 'qa' 'QA'),              # qa is busy
+                        (Item 602 'dev2' ''),              # dev2's item has no Status: idle, and a board gap
+                        (Item 690 'dev2' 'Ready')) } } }
+    }
+} | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$seatRows = Get-SeatRows $seatData
+function SeatRow([string] $S) { $seatRows | Where-Object { $_.Seat -eq $S } }
+Check (-not (SeatRow 'dev1') -and -not (SeatRow 'dev3') -and -not (SeatRow 'qa')) 'seats with an item in progress, in review or in QA are not idle'
+Check ((SeatRow 'dev2').Next -match '^#102 ') "idle dev2 gets the oldest free, unblocked dev2-lane issue (got '$((SeatRow 'dev2').Next)')"
+Check ((SeatRow 'docs').Next -match '^#104 ' -and (SeatRow 'docs').Why -match 'skipped #103 overlaps #620 \(docs/fleet.md\)') "docs skips the issue that overlaps an open fleet PR, naming it (got '$((SeatRow 'docs').Why)')"
+$decisionRows = Get-DecisionRows $seatData $now
+Check (($decisionRows | ForEach-Object { $_.Item }) -join ',' -eq '690,691') 'decisions are listed oldest first'
+$d690 = $decisionRows | Where-Object { $_.Item -eq 690 }
+Check ($d690.Age -eq 20 -and $d690.Flag -eq 'DECISION-STALE' -and $d690.Seat -eq 'dev2' -and $d690.Alert -match 'waited 20 min on #690') "a needs-lead label 20 min old is DECISION-STALE with its alert line (got $($d690.Age), '$($d690.Flag)')"
+Check (-not ($decisionRows | Where-Object { $_.Item -eq 691 }).Flag) 'a 5-minute-old decision is not stale yet'
+$gaps = Get-BoardGaps $seatData
+$gapText = ($gaps | ForEach-Object { "$($_.Issue):$($_.Missing)" }) -join ','
+Check ($gapText -eq '602:no Status,555:not on the board') "board gaps: #602 has a Seat but no Status, #555 isn't on the board; #600 is complete (got '$gapText')"
+Check (($gaps | Where-Object { $_.Issue -eq 555 }).Fix -eq "scripts/fleet/project-sync.ps1 -Item 555 -Status 'In progress' -Seat <seat>") 'a draft PR suggests In progress'
+
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'
 exit 0

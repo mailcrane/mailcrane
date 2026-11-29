@@ -68,6 +68,11 @@ fn received(store: &Store, folder: FolderId, files: &[(&str, &[u8])]) -> Message
         ..OutgoingMessage::default()
     })
     .expect("build");
+    stored(store, folder, &raw)
+}
+
+/// Stores `raw` as a received message in `folder`.
+fn stored(store: &Store, folder: FolderId, raw: &[u8]) -> MessageId {
     let id = store
         .upsert_message_header(&NewMessageHeader {
             folder_id: folder,
@@ -90,7 +95,7 @@ fn received(store: &Store, folder: FolderId, files: &[(&str, &[u8])]) -> Message
             snippet: String::new(),
         })
         .expect("header");
-    store.store_body(id, &raw, 1_000).expect("body");
+    store.store_body(id, raw, 1_000).expect("body");
     id
 }
 
@@ -183,6 +188,57 @@ fn forwarding_takes_the_attachments_along_and_sending_includes_new_ones() {
     let reply = prepare_reply(&store, id, ReplyKind::Reply, "Wrote:").expect("reply");
     assert_eq!(reply.forward_attachments_of, None);
     let _ = account;
+}
+
+#[test]
+fn a_forwarded_attachment_name_loses_its_direction_tricks() {
+    // #711: the sender's raw name went out as is, so `invoice<RLO>fdp.exe` reached the next recipient,
+    // under the user's name, displayed as `invoiceexe.pdf`.
+    let (store, _, folder) = setup();
+    // A synthetic fixture: building it ourselves would clean the name (AGENTS.md section 7).
+    let raw = std::fs::read_to_string(format!(
+        "{}/../../../tests/fixtures/mime/attachment-rlo-filename.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    let id = stored(&store, folder, raw.as_bytes());
+    let original = parse_message(raw.as_bytes()).expect("parse");
+    assert_eq!(
+        original
+            .attachments
+            .first()
+            .and_then(|a| a.filename.clone())
+            .as_deref(),
+        Some("invoice\u{202E}fdp.exe"),
+        "the original really carries the override"
+    );
+    let mut draft = prepare_reply(&store, id, ReplyKind::Forward, "Forwarded:").expect("forward");
+    draft.to = vec!["carol@example.com".into()];
+    // A file the user picked, with the same trick, is cleaned the same way.
+    draft.attachments.push(OutgoingAttachment {
+        filename: "photo\u{2067}gpj.scr".into(),
+        mime_type: "application/octet-stream".into(),
+        bytes: b"x".to_vec(),
+    });
+    let built = build_for_sending(&store, &draft).expect("build");
+    let rlo = "\u{202E}".as_bytes();
+    assert!(
+        !built.raw.windows(rlo.len()).any(|w| w == rlo),
+        "no override in the sent message"
+    );
+    assert!(!String::from_utf8_lossy(&built.raw)
+        .to_ascii_uppercase()
+        .contains("%E2%80%AE"));
+    let names: Vec<Option<String>> = parse_message(&built.raw)
+        .expect("parse")
+        .attachments
+        .iter()
+        .map(|a| a.filename.clone())
+        .collect();
+    assert_eq!(
+        names,
+        [Some("photogpj.scr".into()), Some("invoicefdp.exe".into())]
+    );
 }
 
 #[test]

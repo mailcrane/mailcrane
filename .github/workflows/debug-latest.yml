@@ -1,0 +1,101 @@
+# Publishes the debug APK of every green push to main as the rolling
+# `debug-latest` pre-release (#712), which /admin's Downloads card shows (#724).
+#
+# Only from a CI run that passed (ci-ok included) for a push to main in this
+# repository: never a pull request, merge group or fork run, so only a merge,
+# which needs write access, can publish. Nothing is checked out or run from
+# that run; the job only downloads its `android-debug-apk` artifact, by that
+# run's id, and publishes it with its SHA-256.
+#
+# The release is deleted and created again each time, with the tag moved to the
+# new commit: /admin lists the 30 newest releases by creation date, and an
+# updated asset would keep the old date until the build drops off the list.
+# The debug build is signed with the shared, public debug key (ADR 0011): test
+# data only, never a v* tag, never the latest release.
+#
+# Third-party actions are pinned to a commit SHA; the comment gives the version
+# it was taken from.
+name: Debug latest
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  # Two merges close together leave the newer build.
+  group: debug-latest
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    # Fields GitHub sets, never text from the run (rule 96).
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # The pre-release and its tag.
+      contents: write
+      # That run's artifact.
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-debug-apk
+          path: dist
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: One debug APK, and its SHA-256
+        run: |
+          set -eu
+          shopt -s nullglob
+          apks=(dist/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "::error title=Debug latest::expected one debug APK in run $RUN_ID, found ${#apks[@]}"
+            exit 1
+          fi
+          mv "${apks[0]}" dist/mailcrane-debug-latest.apk
+          (cd dist && sha256sum mailcrane-debug-latest.apk > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish debug-latest
+        run: |
+          set -eu
+          tag=debug-latest
+          short="${HEAD_SHA:0:7}"
+          {
+            echo "**Debug build** of \`main\` at $short (CI run $RUN_ID), package \`app.mailcrane.debug\`."
+            echo
+            echo "**Test data only.** It is signed with the shared, public debug key (ADR 0011), so anyone could build an update that installs over it. Use Load test mail or the dev mail server, never a real account."
+            echo
+            echo "Commit: $HEAD_SHA"
+            echo
+            echo "SHA-256:"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > notes.md
+          # Created again rather than updated, with the tag moved (see the top).
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release delete "$tag" --yes --cleanup-tag
+          elif gh api "repos/$GH_REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+            gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$tag"
+          fi
+          gh release create "$tag" dist/mailcrane-debug-latest.apk dist/SHA256SUMS \
+            --prerelease --latest=false --target "$HEAD_SHA" \
+            --title "Debug build $short (test data only)" --notes-file notes.md
+          echo "::notice title=Published::$tag at $short"

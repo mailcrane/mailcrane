@@ -19,7 +19,7 @@ pub use repo::{
     ScheduleMode, SearchFilter, SentCopy, ServerCopy, SignatureSetting, ThreadSummary,
     UnthreadedMessage, ACCOUNT_COLOR_COUNT, MAX_SIGNATURE_BYTES,
 };
-pub use repo::{JmapRow, Protocol};
+pub use repo::{JmapRow, JmapUpserted, Protocol};
 pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};
 pub use repo::{ServerRules, ServerRulesState};
 

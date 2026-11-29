@@ -12,9 +12,12 @@ tool's shell, Git Bash, a terminal). So the run is never a long-lived shell, and
 stop it, and everything it started, as one tree (#649).
 
 Waiting never holds the mutex (#649):
-- Before a Gradle command it waits until at least 4 GB of memory is free (MAILCRANE_HEAVY_MIN_FREE_MB
-  changes the limit), saying every 30 s what uses the most, and only then takes the mutex. Once it holds
-  the mutex it checks memory again; if another job took it meanwhile, it lets go and waits again.
+- Before a Gradle command it waits until at least 5.5 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
+  changes the limit), and before any other heavy command until at least 1.5 GB is
+  (MAILCRANE_HEAVY_MIN_FREE_MB_OTHER), saying every 30 s what uses the most, and only then takes the mutex.
+  Once it holds the mutex it checks memory again; if another job took it meanwhile, it lets go and waits
+  again. "Available" counts the standby cache, which Windows hands back at once, as the memory that's
+  really usable; "free" alone left out 1.5 GB or more and refused builds that fit (#763).
 - It waits at most 9 minutes in all (MAILCRANE_HEAVY_MAX_WAIT_SECONDS), for memory or for the mutex,
   then exits 3 with "busy, try later". It never waits forever, and it ends before a seat's harness would
   move it to the background at 10 minutes, where it invites TaskStop.
@@ -39,7 +42,9 @@ Two other ways to call it, instead of a command:
   gone, or that has held the mutex for longer than 3 hours (MAILCRANE_HEAVY_MAX_HOLD_MINUTES). It refuses
   to touch a holder that looks healthy, or a process it can't prove is the recorded one.
 
-The Synapse lock locks/heavy-job is still taken too, so other seats can see the queue (docs/fleet.md).
+Its mutex is the only heavy-job queue: seats no longer take the Synapse lock locks/heavy-job (docs/fleet.md
+rule 11). The command it runs sees MAILCRANE_HEAVY=1, so a script such as disk-sweep.ps1 -Apply can check
+it's inside the mutex (#721).
 In a fleet seat, a PreToolUse hook (scripts/fleet/heavy-guard.ps1) refuses heavy commands that don't go
 through this wrapper; it's best-effort, so the rule, not the hook, is what binds. scripts/fleet/heavy.sh
 is the Git Bash twin and shares the same mutex.
@@ -266,7 +271,16 @@ $arguments = @($Command | Select-Object -Skip 1)
 $gradlewArg = $Command | Where-Object { $_ -match 'gradlew' } | Select-Object -First 1
 $isGradle = [bool]$gradlewArg
 $isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
-$minFree = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { 4096 }
+# Available memory each kind of command waits for (#763).
+# A Gradle run takes about 3 GB of available memory, and the seat harness's low-memory guard kills idle
+# waiters at about 2.4 GB available, so Gradle starts only with room above that (the coach's measurements,
+# 22:58). Both are parameters, to lower with data.
+$DefaultMinGradleMB = 5632   # 5.5 GB
+$DefaultMinOtherMB = 1536    # 1.5 GB
+$minGradle = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB } else { $DefaultMinGradleMB }
+$minOther = if ($env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER) { [int]$env:MAILCRANE_HEAVY_MIN_FREE_MB_OTHER } else { $DefaultMinOtherMB }
+$minFree = if ($isGradle) { $minGradle } else { $minOther }
+$needs = if ($isGradle) { 'Gradle needs' } else { 'the floor is' }
 $memoryPoll = if ($env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS } else { 30 }
 $mutexPoll = if ($env:MAILCRANE_HEAVY_POLL_SECONDS) { [double]$env:MAILCRANE_HEAVY_POLL_SECONDS } else { 15 }
 # 540 s: under the 600 s after which a seat's harness moves a command to the background, where it
@@ -274,13 +288,22 @@ $mutexPoll = if ($env:MAILCRANE_HEAVY_POLL_SECONDS) { [double]$env:MAILCRANE_HEA
 $maxWait = if ($env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS) { [double]$env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS } else { 540 }
 $deadline = [DateTime]::UtcNow.AddSeconds($maxWait)
 
-# Free memory in MB. Tests point MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
+# Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point
+# MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
 function Get-FreeMB {
     if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) {
         return [int](Get-Content -Raw $env:MAILCRANE_HEAVY_FREE_MB_FILE).Trim()
     }
+    $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction SilentlyContinue
+    if ($perf) { return [int]$perf.AvailableMBytes }
     $os = Get-CimInstance Win32_OperatingSystem
     return [int]($os.FreePhysicalMemory / 1024)
+}
+
+# Free memory alone (without the standby cache), only for the messages: the coach compares both (#763).
+function Get-StrictFreeMB {
+    if ($env:MAILCRANE_HEAVY_FREE_MB_FILE) { return (Get-FreeMB) }
+    return [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
 }
 
 function Exit-Busy([string] $Why) {
@@ -293,8 +316,8 @@ function Wait-ForMemory {
     while ($true) {
         $free = Get-FreeMB
         if ($free -ge $minFree) { return }
-        if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($free MB free, Gradle needs $minFree MB)" }
-        Write-Host "heavy: waiting for memory: $free MB free, Gradle needs $minFree MB. Using the most:"
+        if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory ($free MB available, $needs $minFree MB)" }
+        Write-Host "heavy: waiting for memory: $free MB available ($(Get-StrictFreeMB) MB free), $needs $minFree MB. Using the most:"
         Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object {
             Write-Host ("heavy:   {0,-24} {1,6} MB (pid {2})" -f $_.ProcessName, [int]($_.WorkingSet64 / 1MB), $_.Id)
         }
@@ -333,7 +356,7 @@ $held = $false
 $code = 1
 try {
     while (-not $held) {
-        if ($isGradle) { Wait-ForMemory }
+        Wait-ForMemory
         $reported = $null
         while (-not $held) {
             try {
@@ -351,7 +374,7 @@ try {
             if ($line -ne $reported) { Write-Host $line; $reported = $line }
         }
         # Checked again while holding the mutex: another job may have taken the memory meanwhile.
-        if ($isGradle -and (Get-FreeMB) -lt $minFree) {
+        if ((Get-FreeMB) -lt $minFree) {
             $mutex.ReleaseMutex()
             $held = $false
             if ([DateTime]::UtcNow -ge $deadline) { Exit-Busy "memory (it dropped again under $minFree MB)" }
@@ -371,6 +394,9 @@ try {
         seat = Get-Seat; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
     } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $lockPath
 
+    # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It
+    # guards against mistakes, not malice: anyone can set it.
+    $env:MAILCRANE_HEAVY = '1'
     & $exe @arguments
     $code = $LASTEXITCODE
     if ($null -eq $code) { $code = 0 }
