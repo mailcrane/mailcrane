@@ -108,6 +108,21 @@ $r = Invoke-AutoReady -Body "Closes #1`n<!-- for example`nSelf-review: done (4 f
 Check (-not $r.Ready) "a line inside an HTML comment doesn't count ($($r.Out))"
 $r = Invoke-AutoReady -Labels 'fleet wip' -Body $line
 Check (-not $r.Ready -and $r.Out -match 'Labelled wip') "wip keeps it a draft even with the line ($($r.Out))"
+# #1075: the body names its issue, outside HTML comments; Renovate's are exempt (above).
+$r = Invoke-AutoReady -Body "Tidies the parser.`n$line"
+Check (-not $r.Ready -and $r.Out -match 'names no issue') "no issue named keeps it a draft ($($r.Out))"
+$r = Invoke-AutoReady -Body "<!-- Closes #1 -->`n$line"
+Check (-not $r.Ready) "a Closes inside an HTML comment doesn't count ($($r.Out))"
+$r = Invoke-AutoReady -Body "Part of #5.`n$line"
+Check (-not $r.Ready) "a bare Part of keeps it a draft ($($r.Out))"
+$r = Invoke-AutoReady -Body "Part of #5, remaining: the Android half.`n$line"
+Check ($r.Ready) "Part of with what's left goes ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "Part of o/n#5, item 3`n$line"
+Check ($r.Ready) "Part of this repo's #5 with an item goes ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "No issue: a docs note.`n$line"
+Check ($r.Ready) "No issue with a reason goes ready ($($r.Out))"
+$r = Invoke-AutoReady -Body "No issue:`n`n$line"
+Check (-not $r.Ready) "No issue with no reason on its line keeps it a draft ($($r.Out))"
 $r = Invoke-AutoReady -Labels 'docs' -Body $line
 Check (-not $r.Ready) "no fleet label: left alone ($($r.Out))"
 $r = Invoke-AutoReady -Head 'def456' -Body $line

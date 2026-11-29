@@ -17,8 +17,7 @@
 # PRs that don't need QA).
 #
 # It also re-runs the failed jobs of the head's CI run when `no-changelog` is
-# added or removed, or the body is edited (#1075: the check that a fleet PR
-# names its issue reads it) (#840 review): CI's fragment check reads the labels as they
+# added or removed (#840 review): CI's fragment check reads the labels as they
 # are, but CI no longer runs on a label change. Renovate labels its PRs after
 # opening them, so without this they'd stay red (#784). It's its own job,
 # outside the gate's concurrency group, so a dispatch can't cancel it. Rule 103:
@@ -33,7 +32,7 @@ name: QA gate
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] main's scripts only; nothing from the PR is checked out or run
-    types: [opened, reopened, synchronize, labeled, unlabeled, edited]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       pr:
@@ -49,7 +48,7 @@ jobs:
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
       (github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request_target' && github.event.action != 'edited' &&
+        (github.event_name == 'pull_request_target' &&
           (github.event.action != 'synchronize' ||
             contains(github.event.pull_request.labels.*.name, 'needs-qa'))))
     # One group per PR for label events, pushes and dispatches alike, so two can't both post (#1045).
@@ -119,9 +118,8 @@ jobs:
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
       github.event_name == 'pull_request_target' &&
-      ((contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) &&
-        github.event.label.name == 'no-changelog') ||
-        (github.event.action == 'edited' && github.event.changes.body != null))
+      contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) &&
+      github.event.label.name == 'no-changelog'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -129,7 +127,7 @@ jobs:
       actions: write
       pull-requests: read
     steps:
-      - name: Re-run CI's failed jobs after no-changelog or the body changes
+      - name: Re-run CI's failed jobs after no-changelog changes
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

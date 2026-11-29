@@ -14,10 +14,10 @@ links set by hand in the sidebar close nothing. close-issue.ps1 decides the rest
 (the PR merged, the fleet's PR or a body unedited since the merge, rule 96), so this script can't
 close anything a person couldn't with close-issue.ps1.
 
-For "Part of #n" (#1075), only in a PR the fleet's account opened (rule 96): the text after
-"remaining:" on that line is posted on the issue, so what's left is on record, and "item N" (or
-"items 2 and 4") ticks those checklist boxes in the issue's body, counted from its first `- [ ]` line
-(rule 51's follow-up lists).
+For "Part of #n" (#1075, parsed by issue-refs.ps1), only in a PR the fleet's account opened (rule 96):
+the text after "remaining:" on that line is posted on the issue once (mentions defused), so what's left
+is on record, and "item N" before it (or "items 2 and 4", "items 1-3") ticks those checklist boxes in
+the issue's body, counted over its `- [ ]` lines outside code blocks.
 
 A refusal is printed and isn't an error. Exit code: 0, or 1 when GitHub couldn't be read or
 close-issue.ps1 hit an error (#871: one item's refusal doesn't fail the run).
@@ -57,28 +57,17 @@ function Get-ClosedIssues([string] $Body) {
     return , $seen
 }
 
-# "Part of #n" references (#1075): the issue, the text after "remaining:" on that line, and the checklist
-# items it names ("item 3", "items 2 and 4").
-function Get-PartRefs([string] $Body) {
-    $repoRef = [regex]::Escape($Repo)
-    $refs = @()
-    foreach ($m in [regex]::Matches("$Body", "(?im)\bpart of\s*:?\s+(?:$repoRef)?#(\d+)\b([^\r\n]*)")) {
-        $rest = $m.Groups[2].Value
-        $remaining = if ($rest -match '(?i)\bremaining\s*:\s*(.+)$') { $Matches[1].Trim() } else { '' }
-        $items = @()
-        if ($rest -match '(?i)\bitems?\s+(\d+(?:\s*(?:,|and|&)\s*\d+)*)') {
-            $items = @([regex]::Matches($Matches[1], '\d+') | ForEach-Object { [int]$_.Value })
-        }
-        $refs += [pscustomobject]@{ Issue = [int]$m.Groups[1].Value; Remaining = $remaining; Items = $items }
-    }
-    return , $refs
-}
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
 
-# $Body with checklist items $Items (1-based, in body order) ticked.
+# $Body with checklist items $Items ticked, counted 1-based over the body's `- [ ]` lines outside fenced
+# code blocks (the whole body, not only a follow-up list).
 function Set-Ticked([string] $Body, [int[]] $Items) {
     $lines = $Body -split "`n"
     $k = 0
+    $inCode = $false
     for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*```') { $inCode = -not $inCode; continue }
+        if ($inCode) { continue }
         if ($lines[$i] -match '^(\s*[-*]\s+)\[( |x|X)\](.*)$') {
             $k++
             if ($Items -contains $k) { $lines[$i] = "$($Matches[1])[x]$($Matches[3])" }
@@ -92,14 +81,21 @@ function Set-Ticked([string] $Body, [int[]] $Items) {
 function Update-PartOf($Pr) {
     $fleet = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
     if (-not $fleet -or "$($Pr.user.login)" -ne $fleet) { return }
-    foreach ($ref in (Get-PartRefs "$($Pr.body)")) {
+    foreach ($ref in (Get-PartRefs "$($Pr.body)" $Repo)) {
         $n = $ref.Issue
         if ($ref.Remaining) {
             $left = $ref.Remaining
             if ($left.Length -gt 500) { $left = $left.Substring(0, 500) + '...' }
-            if ($DryRun) {
+            # Mentions are defused, so the workflow notifies nobody (a zero-width space after each @).
+            $left = $left.Replace('@', "@$([char]0x200B)")
+            $marker = "**auto-close:** #$($Pr.number) merged, part of this issue."
+            # Once per PR and issue: the same merged PR can come up in more than one push.
+            $seen = Invoke-Gh @('api', "repos/$Repo/issues/$n/comments?per_page=100", '--jq', '[.[].body]')
+            if ($seen -and "$seen".Contains($marker)) {
+                Write-Output "close-merged: #$($Pr.number) | what's left is on #$n already"
+            } elseif ($DryRun) {
                 Write-Output "close-merged: #$($Pr.number) | would post what's left on #$n"
-            } elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', "**auto-close:** #$($Pr.number) merged, part of this issue. Remaining: $left"))) {
+            } elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', "$marker Remaining: $left"))) {
                 Write-Output "close-merged: #$($Pr.number) | can't post what's left on #$n."; $script:errors++
             } else {
                 Write-Output "close-merged: #$($Pr.number) | posted what's left on #$n"

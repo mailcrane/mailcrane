@@ -108,41 +108,6 @@ class MainTests(unittest.TestCase):
         self.assertEqual(self.run_main("nonsense"), 2)
 
 
-
-class RefsTest(unittest.TestCase):
-    """#1075: a fleet PR names its issue so it closes on merge, or says what's left."""
-
-    def test_a_closing_keyword_passes(self):
-        for body in ["Closes #12.", "fixes: #3", "Resolves mailcrane/mailcrane#7", "Some text\nCloses #1, then more"]:
-            self.assertIsNone(pr_checks.refs_problem(body, {"fleet"}), body)
-
-    def test_part_of_needs_whats_left_or_an_item(self):
-        self.assertIsNone(pr_checks.refs_problem("Part of #748, remaining: the Android half.", {"fleet"}))
-        self.assertIsNone(pr_checks.refs_problem("Part of #579, item 3", {"fleet"}))
-        self.assertIsNone(pr_checks.refs_problem("Part of: #579, items 2 and 4", {"fleet"}))
-        problem = pr_checks.refs_problem("Part of #748.", {"fleet"})
-        self.assertIn("remaining", problem)
-
-    def test_no_issue_needs_a_reason(self):
-        self.assertIsNone(pr_checks.refs_problem("No issue: a docs note for rules 122 and 123.", {"fleet"}))
-        self.assertIsNotNone(pr_checks.refs_problem("No issue:", {"fleet"}))
-
-    def test_a_fleet_pr_with_no_reference_fails(self):
-        self.assertIn("names no issue", pr_checks.refs_problem("Tidies the parser. See #12.", {"fleet"}))
-        self.assertIsNotNone(pr_checks.refs_problem("", {"fleet"}))
-
-    def test_other_prs_arent_checked(self):
-        self.assertIsNone(pr_checks.refs_problem("Bumps a dependency.", {"dependencies"}))
-
-    def test_the_command_reads_the_body_from_a_file(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
-            f.write("Part of #748.")
-            path = f.name
-        try:
-            self.assertEqual(pr_checks.main(["refs", path, '["fleet"]']), 1)
-        finally:
-            os.unlink(path)
-
 if __name__ == "__main__":
     unittest.main()
 

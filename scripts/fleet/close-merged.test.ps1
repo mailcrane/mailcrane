@@ -40,6 +40,11 @@ if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
     '{"data":{"repository":{"issue":{"closedByPullRequestsReferences":{"nodes":[{"number":10,"mergedAt":"2026-11-29T09:00:00Z","baseRefName":"main","lastEditedAt":null,"author":{"login":"fleet-account"}}]}}}}}'
     exit 0
 }
+if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/issues/(\d+)/comments') {
+    $f = Join-Path $d "comments-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f } else { '[]' }
+    exit 0
+}
 if ($args[0] -eq 'api' -and $args.Count -eq 2 -and $args[1] -match '^repos/.+/issues/(\d+)$') {
     $f = Join-Path $d "issue-$($Matches[1]).json"
     if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
@@ -108,7 +113,21 @@ try {
     $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
     Check ($rawCalls -match '(?s)PATCH repos/mailcrane/mailcrane/issues/71 -f body=Plan.*\[x\] first.*\[ \] second.*\[x\] third.*\[x\] fourth') "items 1 and 4 of #71 are ticked, the rest left (calls: $rawCalls)"
     Check (-not ($lines -match '72')) "another author's PR posts and ticks nothing"
+    # Once per PR and issue: a second run finds its comment and posts nothing more; mentions are defused; an
+    # "items" after "remaining:" is what's left, not something to tick.
+    '["**auto-close:** #12 merged, part of this issue. Remaining: the Android half."]' | Set-Content -Encoding utf8 (Join-Path $dir 'comments-70.json')
+    @{ body = "- [ ] a`n- [ ] b`n- [ ] c" } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir 'issue-74.json')
+    Write-Pulls 'abcdef0' @(@{ number = 14; merged_at = '2026-11-29T11:00:00Z'; user = @{ login = 'fleet-account' }
+            body = "Part of #73, remaining: ask @someone about items 1 and 2`nPart of #74, remaining: items 2 and 3" })
     Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee abcdef0') -join "`n"
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check (-not ($rawCalls -match 'comment 70') -and $out -match "what's left is on #70 already") "a repeat run doesn't post on #70 again:`n$out"
+    # The fake's log is written in the ANSI code page, so the zero-width space shows as '?': check that the
+    # mention no longer reads as one.
+    Check ($rawCalls -match 'comment 73 .*Remaining: ask @' -and -not ($rawCalls -match '@someone')) "a mention in what's left is defused (calls: $rawCalls)"
+    Check (-not ($rawCalls -match 'issues/74')) "'items' after 'remaining:' ticks nothing (calls: $rawCalls)"
+    Remove-Item -LiteralPath $calls, (Join-Path $dir 'comments-70.json') -ErrorAction SilentlyContinue
     $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee' -DryRun) -join "`n"
     Check (-not (Test-Path $calls) -and $out -match "would post what's left on #70" -and $out -match "would tick #71's items 1, 4") "a dry run only says what it would do:`n$out"
 } finally {
