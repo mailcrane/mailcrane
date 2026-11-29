@@ -51,7 +51,8 @@ if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so 
 
 # gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
-function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
+# -Once: no 5xx retry, for a comment, which a retry could post twice.
+function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 
 $query = @'
@@ -89,7 +90,7 @@ function Add-Comment([int] $Number, [string] $Body) {
     $file = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllText($file, $Body, (New-Object Text.UTF8Encoding $false))
-        Invoke-Gh @('pr', 'comment', "$Number", '--repo', $Repo, '--body-file', $file) | Out-Null
+        Invoke-Gh @('pr', 'comment', "$Number", '--repo', $Repo, '--body-file', $file) -Once | Out-Null
     } finally {
         Remove-Item -Force -LiteralPath $file -ErrorAction SilentlyContinue
     }
@@ -157,6 +158,12 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $out = & $hostExe @mergeArgs
     $code = $LASTEXITCODE
     $out | ForEach-Object { Write-Output "auto-queue: #$n | $_" }
+    if ($code -eq $GhRateLimitedExit) {
+        # GitHub's rate limit stopped merge.ps1 (#1019, rule 128): no more calls this run, so the limit can
+        # clear; the next run picks up where this one stopped.
+        Write-Output "::warning title=auto-queue: rate-limited::GitHub's rate limit stopped merge.ps1 on #${n}: no more PRs this run (rule 128)."
+        break
+    }
     if ($code -eq 1 -or $code -eq 2) {
         # merge.ps1's own reason line: "merge: #<n> refused: ..." or "merge: error: ...".
         $reason = @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^merge: (#\d+ refused|error): ' }) | Select-Object -Last 1

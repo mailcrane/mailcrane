@@ -51,24 +51,42 @@ param(
     # Say what would change without writing.
     [switch] $DryRun,
     # Rule 128 (#1019): writes at least 1 s apart (1.1 s keeps under 60 a minute), and at most
-    # -MaxWrites a run: the workflow runs every 30 minutes, so 150 keeps it under 300 an hour. A big move
+    # -MaxWrites a run: the workflow runs every 15 minutes (#1031), so 75 keeps it under 300 an hour. A big move
     # (the first run after #1015) spreads over runs by itself: each run carries on from the boards' state.
     [int] $WritePauseMs = 1100,
-    [int] $MaxWrites = 150,
+    [int] $MaxWrites = 75,
     # With -DryRun and no fleet board yet: plan as if an empty one existed, to see the first move
     # before board-setup.ps1 creates it.
-    [switch] $PlanFleet
+    [switch] $PlanFleet,
+    # Only this item (and the issues its PR closes): the workflow passes the event's issue or PR in
+    # BOARD_SYNC_ITEM, so an event run makes a few writes, and only the scheduled runs (every 30 minutes,
+    # at most -MaxWrites each) do whole-board work: rule 128's 300 an hour holds (#1038 review).
+    [int] $Item = $(if ($env:BOARD_SYNC_ITEM -match '^\d+$') { [int]$env:BOARD_SYNC_ITEM } else { 0 })
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 
 $gh = if ($env:BOARD_SYNC_GH) { $env:BOARD_SYNC_GH } else { 'gh' }
 
 function Invoke-Gh([string[]] $Arguments) {
-    # Windows PowerShell turns a native program's stderr into errors; read only stdout and the exit code.
+    # Windows PowerShell turns a native program's stderr into errors; keep it in a file, for the reason.
     $ErrorActionPreference = 'Continue'
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
+    $errFile = [IO.Path]::GetTempFileName()
+    try {
+        $out = & $gh @Arguments 2>$errFile
+        $code = $LASTEXITCODE
+        $script:LastGhError = [IO.File]::ReadAllText($errFile)
+    } finally { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { return $null }
     return ($out -join "`n")
+}
+
+# Why the last write was refused, for its warning: GitHub's rate limit (rule 128) or, otherwise, the
+# token's Projects permission (#753).
+function Get-RefusalReason {
+    if ("$script:LastGhError" -match '(?i)rate limit|submitted too quickly|RATE_LIMITED|HTTP 429') {
+        return "rate-limited by GitHub (rule 128): the next run carries on"
+    }
+    return 'Projects write permission missing? see #753'
 }
 
 # A GraphQL call with the query in a file (a multi-line argument doesn't survive Windows PowerShell).
@@ -362,12 +380,21 @@ $setField = 'mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2I
 
 $alpha = Get-AlphaNumbers "$($data.data.repository.alphaChecklist.body)"
 $plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions $alpha
+if ($Item -gt 0) {
+    # An event run: this item, and the issues it closes if it's an open PR.
+    $keep = @($Item)
+    $pr = @($data.data.repository.pullRequests.nodes | Where-Object { [int]$_.number -eq $Item }) | Select-Object -First 1
+    if ($pr) { $keep += @(Get-ClosedRefs "$($pr.body)") }
+    $plan = @($plan | Where-Object { $keep -contains [int]$_.Number })
+    Write-Output "board-sync: an event run for #${Item}: only $(($keep | ForEach-Object { "#$_" }) -join ', ')."
+}
 # Rule 128: only real writes count and wait (GitHub's secondary limit tripped on a burst at 17:20, 29 Nov).
 function Wait-Write {
     if ($script:writes -gt 0 -and $WritePauseMs -gt 0) { Start-Sleep -Milliseconds $WritePauseMs }
     $script:writes++
 }
 $newItem = @{}   # "board/number" -> item id of an item added this run
+$setFailed = @{} # numbers with a field that couldn't be set: their old board's item isn't deleted
 $errors = 0
 $writes = 0
 foreach ($a in $plan) {
@@ -383,23 +410,27 @@ foreach ($a in $plan) {
         'add' {
             Wait-Write
             $added = Invoke-GraphQL $addItem @('-f', "p=$($board.id)", '-f', "c=$($a.ContentId)")
-            if (-not $added) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be added to the $($a.Board) board (Projects write permission missing? see #753): stopping."; exit 0 }
+            if (-not $added) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be added to the $($a.Board) board ($(Get-RefusalReason)): stopping."; exit 0 }
             $newItem["$($a.Board)/$($a.Number)"] = ($added | ConvertFrom-Json).data.addProjectV2ItemById.item.id
         }
         'delete' {
+            if ($setFailed.ContainsKey([int]$a.Number)) {
+                Write-Output "board-sync: #$($a.Number) stays on the $($a.Board) board too: a field couldn't be set on its new board, so nothing is lost (add the option there; the next run finishes the move)."
+                continue
+            }
             Wait-Write
             $gone = Invoke-GraphQL $deleteItem @('-f', "p=$($board.id)", '-f', "i=$($a.ItemId)")
-            if (-not $gone) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be removed from the $($a.Board) board: stopping."; exit 0 }
+            if (-not $gone) { Write-Output "::warning::board-sync: #$($a.Number) couldn't be removed from the $($a.Board) board ($(Get-RefusalReason)): stopping."; exit 0 }
         }
         'set' {
             $itemId = $newItem["$($a.Board)/$($a.Number)"]
             if (-not $itemId) { $itemId = (@($boards[$a.Board]) | Where-Object { $_.Number -eq $a.Number } | Select-Object -First 1).ItemId }
             $field = $board.fields.nodes | Where-Object { $_.name -eq $a.Field }
             $option = $field.options | Where-Object { $_.name -eq $a.Value } | Select-Object -First 1
-            if (-not $option) { Write-Output "board-sync: #$($a.Number) $($a.Field) has no option '$($a.Value)' on the $($a.Board) board."; $errors++; continue }
+            if (-not $option) { Write-Output "board-sync: #$($a.Number) $($a.Field) has no option '$($a.Value)' on the $($a.Board) board."; $errors++; $setFailed[[int]$a.Number] = $true; continue }
             Wait-Write
             $ok = Invoke-GraphQL $setField @('-f', "p=$($board.id)", '-f', "i=$itemId", '-f', "f=$($field.id)", '-f', "o=$($option.id)")
-            if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't set $($a.Field) (Projects write permission missing? see #753): stopping."; exit 0 }
+            if (-not $ok) { Write-Output "::warning::board-sync: #$($a.Number) couldn't set $($a.Field) ($(Get-RefusalReason)): stopping."; exit 0 }
         }
     }
 }
