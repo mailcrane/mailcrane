@@ -292,3 +292,24 @@ fn base64_matches_rfc_4648_vectors() {
     assert_eq!(lines.first().map(|l| l.len()), Some(76));
     assert_eq!(lines.get(1).copied(), Some("AA=="));
 }
+
+/// #982: a fixture committed or checked out with LF line endings imports with
+/// its subject, stored as CRLF.
+#[test]
+fn an_lf_only_fixture_imports_with_its_subject() {
+    let store = Store::open_in_memory().expect("store");
+    let lf = String::from_utf8(eml("plain-lf"))
+        .expect("utf-8")
+        .replace("\r\n", "\n");
+    assert!(!lf.contains('\r'));
+    let report =
+        import_fixtures(&store, &[file("mime/lf.eml", lf.as_bytes())], NOW).expect("import");
+    let messages = store.list_messages(report.inbox, 10, 0).expect("list");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].details.subject, "plain-lf");
+    let raw = store
+        .get_body(messages[0].id)
+        .expect("body")
+        .expect("stored");
+    assert_eq!(raw, eml("plain-lf"), "stored as the CRLF message");
+}

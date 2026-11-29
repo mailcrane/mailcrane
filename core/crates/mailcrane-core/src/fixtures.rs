@@ -117,7 +117,9 @@ pub fn import_fixtures(
         *last = last.saturating_add(1);
         let raw = match kind_of(&file.path) {
             Some(Kind::Html) => wrap_html(&file.path, &file.bytes, date),
-            _ => file.bytes.clone(),
+            // Six fixtures are committed with LF (#982): loaded as CRLF, like
+            // dev-mail and the fake servers do, so their subject shows.
+            _ => crlf(&file.bytes),
         };
         let header = header_for(folder, *last, &file.path, &raw, date);
         let id = store.upsert_message_header(&header)?;
@@ -149,6 +151,22 @@ pub fn import_fixtures(
 enum Kind {
     Eml,
     Html,
+}
+
+/// `raw` with every bare LF made CRLF (#982), as mail is on the wire
+/// (RFC 5322 §2.1). Only for loading fixtures, never in the parser; the same
+/// as `mailcrane_testkit::crlf`, which this debug loader can't depend on.
+fn crlf(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / 32);
+    let mut previous = 0u8;
+    for &b in raw {
+        if b == b'\n' && previous != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        previous = b;
+    }
+    out
 }
 
 fn kind_of(path: &str) -> Option<Kind> {
