@@ -27,7 +27,7 @@ class LocalDraftsViewModelTest {
 
     @Test
     fun aFailedReadKeepsTheDraftsAndSaysSo() {
-        val core = ComposeViewModelTest.FakeCore().apply { drafts = listOf(draft(1)) }
+        val core = ComposeViewModelTest.FakeCore().apply { draftSummaries = listOf(draft(1)) }
         val vm = LocalDraftsViewModel(core, 1)
         vm.refresh()
         assertEquals(listOf(draft(1)), vm.drafts.value)

@@ -126,14 +126,14 @@ class ComposeViewModelTest {
             drafts.remove(draftId)
         }
 
-        var drafts: List<DraftSummary> = emptyList()
+        var draftSummaries: List<DraftSummary> = emptyList()
 
         /** When set, reading the drafts fails, as an unreadable database would (#792). */
         var draftsFailure: DraftFailure? = null
 
         override suspend fun listDrafts(accountId: Long): List<DraftSummary> {
             draftsFailure?.let { throw it }
-            return drafts
+            return draftSummaries
         }
 
         val delayed = mutableListOf<Pair<ComposeDraft, Int>>()
