@@ -406,7 +406,8 @@ pub async fn download_blob(
     let r = send(Method::GET, &url, Some(auth), None, config).await?;
     match r.status {
         200..=299 => Ok(r.body),
-        401 | 403 => Err(JmapError::Unauthorized),
+        401 => Err(JmapError::Unauthorized),
+        403 => Err(JmapError::Forbidden),
         other => Err(JmapError::Http(other)),
     }
 }
