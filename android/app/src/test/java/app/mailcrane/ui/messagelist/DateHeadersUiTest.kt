@@ -193,10 +193,36 @@ class DateHeadersUiTest {
     }
 
     @Test
+    fun switchingToConversationsReplacesHeadersRatherThanSlidingThem() {
+        // #1036 review: the two lists' headers have their own keys, so a header isn't animated from its place in
+        // the message list to its place in the conversation list.
+        val thread = { id: Long, date: Long ->
+            ThreadSummary(id, "T$id", listOf("Ana"), 2u, 0u, date, false, false, id)
+        }
+        val yesterday = now.minusDays(1).toEpochSecond()
+        val threads = listOf(thread(30, yesterday))
+        val many = (1L..4L).map { message(300 + it, now.toEpochSecond()) } + messages
+        val (set, _) = showChanging(MessageListState(messages = many, isLoading = false))
+        val (_, frames, after) =
+            movement("Yesterday") {
+                set(MessageListState(messages = many, isLoading = false, grouped = true, threads = threads))
+            }
+        assertTrue("in its new place at once: $frames, $after", frames.all { kotlin.math.abs(it - after) < 0.5f })
+    }
+
+    @Test
     fun aPinnedHeaderStaysPutWhenARowAboveLeaves() {
         // #1036 self-review: with Yesterday pinned at the top, a Today row leaving off-screen doesn't move it.
         val today = (1L..3L).map { message(100 + it, now.toEpochSecond()) }
-        val older = (1L..40L).map { message(200 + it, now.minusDays(1).toEpochSecond() - it) }
+        // From the middle of yesterday, so none falls on the day before, whenever the test runs.
+        val noonYesterday =
+            now
+                .toLocalDate()
+                .minusDays(1)
+                .atTime(12, 0)
+                .atZone(now.zone)
+                .toEpochSecond()
+        val older = (1L..40L).map { message(200 + it, noonYesterday - it) }
         val (set, list) = showChanging(MessageListState(messages = today + older, isLoading = false))
         compose.onNode(hasScrollToIndexAction()).performScrollToIndex(20)
         compose.waitForIdle()
