@@ -2174,3 +2174,128 @@ mod envelope_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fetch_bytes_tests {
+    //! #902: the fake sends 8-bit messages byte for byte, and every literal's `{n}` matches what
+    //! follows it.
+    use super::{handle_uid_command, split_command};
+    use crate::Mailbox;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    async fn fetch(raw: Vec<u8>, items: &str) -> Vec<u8> {
+        let mailbox = Mailbox::new(&[("INBOX", vec![raw])]);
+        let command = format!("a1 UID FETCH 1:* {items}");
+        let parts = split_command(&command);
+        handle_uid_command(&parts, &mailbox, &[], "INBOX").await
+    }
+
+    /// Walks a response, skipping each `{n}\r\n` literal by its count, and returns the literals.
+    /// Panics when a literal runs past the end, or isn't followed by ` ` or `)` as it must be in
+    /// a FETCH response (RFC 9051 §4.3): a `{n}` shorter than what was sent shows up here.
+    fn literals(response: &[u8]) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < response.len() {
+            if response[i] == b'{' {
+                let digits: Vec<u8> = response[i + 1..]
+                    .iter()
+                    .copied()
+                    .take_while(u8::is_ascii_digit)
+                    .collect();
+                let after = i + 1 + digits.len();
+                if !digits.is_empty() && response[after..].starts_with(b"}\r\n") {
+                    let n: usize = std::str::from_utf8(&digits).unwrap().parse().unwrap();
+                    let start = after + 3;
+                    let end = start + n;
+                    assert!(
+                        end <= response.len(),
+                        "literal {{{n}}} runs past the response"
+                    );
+                    found.push(response[start..end].to_vec());
+                    assert!(
+                        matches!(response.get(end), Some(b' ' | b')')),
+                        "after a {{{n}}} literal: {:?}",
+                        String::from_utf8_lossy(&response[end..response.len().min(end + 20)])
+                    );
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        found
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[tokio::test]
+    async fn an_8bit_message_goes_out_byte_for_byte() {
+        for name in ["iso-8859-1.eml", "windows-1252.eml", "shift-jis.eml"] {
+            let raw = fixture(name);
+            assert!(std::str::from_utf8(&raw).is_err(), "{name} is 8-bit");
+            for items in ["(UID BODY.PEEK[])", "(UID FLAGS BODY[])"] {
+                let response = fetch(raw.clone(), items).await;
+                assert_eq!(
+                    literals(&response),
+                    std::slice::from_ref(&raw),
+                    "{name} {items}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bodystructure_reports_the_message_charset_and_8bit() {
+        for (name, charset) in [
+            ("iso-8859-1.eml", "ISO-8859-1"),
+            ("windows-1252.eml", "WINDOWS-1252"),
+            ("shift-jis.eml", "SHIFT_JIS"),
+        ] {
+            let response = fetch(fixture(name), "(UID BODYSTRUCTURE)").await;
+            let want = format!("(\"CHARSET\" \"{charset}\") NIL NIL \"8BIT\"");
+            assert!(
+                contains(&response, want.as_bytes()),
+                "{name}: {}",
+                String::from_utf8_lossy(&response)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn header_fields_and_envelope_keep_8bit_header_bytes() {
+        let raw = b"From: Ann <ann@example.org>\r\nSubject: caf\xe9 au lait\r\n\
+            In-Reply-To: <p@example.org>\r\nList-ID: Caf\xe9 list <cafe.example.org>\r\n\
+            Message-ID: <m@example.org>\r\n\r\nbody\r\n"
+            .to_vec();
+        let response = fetch(
+            raw.clone(),
+            "(UID BODY.PEEK[HEADER.FIELDS (IN-REPLY-TO LIST-ID)])",
+        )
+        .await;
+        let found = literals(&response);
+        assert_eq!(found.len(), 1);
+        assert!(
+            contains(&found[0], b"List-ID: Caf\xe9 list <cafe.example.org>\r\n"),
+            "{:?}",
+            found[0]
+        );
+        assert!(contains(&found[0], b"In-Reply-To: <p@example.org>\r\n"));
+        // ENVELOPE: the subject's bytes as stored, in a literal whose count fits.
+        let response = fetch(raw, "(UID ENVELOPE)").await;
+        assert!(
+            literals(&response).iter().any(|l| l == b"caf\xe9 au lait"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+}

@@ -725,3 +725,27 @@ fn namespace_responses() {
         assert!(ns(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
     }
 }
+
+#[test]
+fn an_8bit_body_literal_comes_back_byte_for_byte() {
+    // #902: the client keeps a literal's bytes, whatever the charset; it was the
+    // fake server that mangled them. Latin-1 0xE9, CP1252 0x80-0x9F and
+    // Shift_JIS bytes, none of them valid UTF-8 here.
+    let bodies: [&[u8]; 3] = [
+        b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9 na\xefve\r\n",
+        b"Content-Type: text/plain; charset=windows-1252\r\n\r\nprice \x80 5 \x93quoted\x94\r\n",
+        b"Content-Type: text/plain; charset=shift_jis\r\n\r\n\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\r\n",
+    ];
+    for body in bodies {
+        assert!(std::str::from_utf8(body).is_err());
+        let mut input = format!("* 1 FETCH (UID 7 BODY[] {{{}}}\r\n", body.len()).into_bytes();
+        input.extend_from_slice(body);
+        input.extend_from_slice(b")\r\n* 2 EXISTS\r\n");
+        let (r, used) = parse_response(&input).expect("parses");
+        let Response::Untagged(Untagged::Fetch(data)) = r else {
+            panic!("expected a FETCH response");
+        };
+        assert_eq!(data.body.as_deref(), Some(body));
+        assert_eq!(&input[used..], b"* 2 EXISTS\r\n");
+    }
+}
