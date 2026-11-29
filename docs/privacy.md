@@ -2,7 +2,7 @@
 
 <!-- The privacy page on mailcrane.app is built from this file (website/scripts/build_privacy.py on the website branch). Edit the policy here only. -->
 
-> **Draft:** Mailcrane is not released yet, and the maintainer hasn't approved this policy. It describes what the app does today; it takes effect, with a date in the table at the end, when the first release is published.
+> Mailcrane is not released yet. This policy describes what the app does today. It takes effect, with a date in the table at the end, when the first release is published.
 
 Mailcrane is an email app. It collects nothing: no account with us, no analytics, no crash reports, no ads. The project has no servers of its own, so there is nowhere for your data to go.
 
@@ -10,7 +10,9 @@ Mailcrane is an email app. It collects nothing: no account with us, no analytics
 
 Your mail, contacts, settings, passwords and sign-in tokens stay on your phone. The app sends them only to the mail servers you add (IMAP, SMTP, JMAP and ManageSieve, always over TLS), so it can fetch, send and organise your mail. Your mail provider's own privacy policy covers what they do with it.
 
-Passwords and sign-in tokens are kept in Android's secure storage (Android Keystore). They are never put in the app's database or logs, and they're left out of backups and transfers to a new phone.
+Passwords and sign-in tokens are kept in an encrypted file on your phone, encrypted with a key kept in Android Keystore. The key can't be copied off the phone. They are never put in the app's database or logs, and they're left out of backups and transfers to a new phone.
+
+On Android 12 and newer, moving to a new phone with Android's transfer tool copies your mail and settings, but not passwords or sign-in tokens, so you sign in again. On older Android versions the transfer tool copies nothing from Mailcrane.
 
 ## Every other connection, and when it happens
 
