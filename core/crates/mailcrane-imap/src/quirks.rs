@@ -17,9 +17,12 @@ pub enum ServerQuirk {
     /// what Gmail says they mean (#390).
     GmailLabels,
     /// Gmail: its own `Authentication-Results: mx.google.com`, the one right
-    /// below its receipt hop, is trusted without the authserv-id setting, by
-    /// header order and only when it's the only one there (#441;
-    /// `mailcrane_mime::auth::gmail_results`).
+    /// below its receipt hop, can be trusted without the authserv-id setting,
+    /// by header order (#441; `mailcrane_mime::auth::gmail_results`).
+    /// Informational: the sender check is gated by the stored account
+    /// (`Store::is_gmail_for_message`: signed in with Google, or on Gmail's
+    /// IMAP host), never by this quirk, since any server can advertise
+    /// `X-GM-EXT-1`.
     GmailAuthResults,
 }
 

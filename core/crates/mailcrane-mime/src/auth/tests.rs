@@ -704,3 +704,21 @@ fn the_gmail_fixtures() {
     assert_eq!(gmail_results(&trace("auth-gmail-forged.eml")), None);
     assert_eq!(gmail_results(&trace("auth-gmail-forged-second.eml")), None);
 }
+
+/// #1086 review: a message copied in from a provider that writes its hops with a literal `by`
+/// (and a `from` clause) can't put a forged `by mx.google.com` hop and header first: only Gmail's
+/// own internal shape (`by <literal>`, no `from`) is skipped.
+#[test]
+fn only_gmails_own_internal_hops_are_skipped() {
+    let provider_literal =
+        "from relay.example.org by 192.0.2.5 with ESMTP id 9; Thu, 26 Nov 2026 14:31:00 -0800";
+    let forged = [
+        rcv(provider_literal),
+        rcv(GMAIL_ENTRY),
+        ar("mx.google.com; dkim=pass header.d=bank.example; dmarc=pass header.from=bank.example"),
+    ];
+    assert_eq!(gmail_results(&forged), None);
+    // Gmail's own internal hop is still skipped.
+    let real = [rcv(GMAIL_INTERNAL), rcv(GMAIL_ENTRY), ar(GMAIL_PASS)];
+    assert_eq!(gmail_results(&real), Some(GMAIL_PASS));
+}

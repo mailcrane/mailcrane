@@ -169,8 +169,9 @@ impl Store {
     /// Whether the message's account is a Gmail account (#441): signed in with
     /// Google, or on Gmail's IMAP host. Every account reaches its server over
     /// TLS (`imap_security` allows only TLS and STARTTLS), and a local-only
-    /// account is never Gmail. The sender check then trusts Gmail's own
-    /// header by order (`ServerQuirk::GmailAuthResults`).
+    /// account is never Gmail. This is the gate for trusting Gmail's own
+    /// header by order (#441), not the IMAP capability, which any server can
+    /// advertise.
     pub fn is_gmail_for_message(&self, message: crate::MessageId) -> Result<bool, StoreError> {
         Ok(self
             .conn

@@ -1099,6 +1099,33 @@ mod tests {
         assert!(!html.contains("<script"));
     }
 
+    /// #441: `get_message` passes the account's Gmail-ness to the sender check, so a Google
+    /// account gets Gmail's verdict without the server name setting.
+    #[test]
+    fn a_google_account_gets_gmails_verdict_in_get_message() {
+        let (_dir, path, folder) = setup();
+        let raw = std::fs::read(format!(
+            "{}/../../../tests/fixtures/mime/auth-gmail.eml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture");
+        let id = with_body(&path, folder, 1, &raw);
+        let verdict = |path: &String| {
+            get_message(path.clone(), id, false)
+                .expect("message")
+                .sender_check
+                .and_then(|c| c.verdict)
+        };
+        assert_eq!(verdict(&path), None, "not a Google account yet");
+        let store = Store::open(&path).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        assert!(store
+            .set_oauth_provider(account, Some("google"))
+            .expect("set"));
+        drop(store);
+        assert_eq!(verdict(&path), Some(AuthVerdict::Verified));
+    }
+
     #[test]
     fn trusting_an_authenticated_sender_loads_its_images_without_asking() {
         // #555: `images_allowed` flips after `trust_image_sender`, and only for the

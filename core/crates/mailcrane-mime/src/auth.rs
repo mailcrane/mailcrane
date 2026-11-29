@@ -536,7 +536,11 @@ pub fn gmail_results(trace: &[TraceHeader]) -> Option<&str> {
     let mut hop = None;
     for (i, header) in trace.iter().enumerate() {
         if let TraceHeader::Received(r) = header {
-            if literal < MAX_LITERAL_HOPS && by_is_ip_literal(r) {
+            // Only Gmail's own internal shape is skipped: `by <address literal>` with no
+            // `from` clause (#1086 review). Another provider's literal hop (`from x by
+            // 192.0.2.1`) ends the search here, so a copied-in message can't put a forged
+            // `by mx.google.com` hop and header first.
+            if literal < MAX_LITERAL_HOPS && by_is_ip_literal(r) && !has_from(r) {
                 literal = literal.saturating_add(1);
                 continue;
             }
@@ -566,6 +570,14 @@ pub fn gmail_results(trace: &[TraceHeader]) -> Option<&str> {
         });
     let first = ours.next()?;
     ours.next().is_none().then_some(first)
+}
+
+/// Whether a Received header value has a `from` clause (RFC 5321 §4.4).
+fn has_from(received: &str) -> bool {
+    strip_comments(received)
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("from"))
 }
 
 /// The first Authentication-Results header with authserv-id `id` in the run

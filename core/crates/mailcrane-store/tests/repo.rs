@@ -558,5 +558,11 @@ fn gmail_accounts_are_recognised_for_the_sender_check() -> R {
     assert!(s.is_gmail_for_message(message(by_oauth)?)?);
     assert!(!s.is_gmail_for_message(message(plain)?)?);
     assert!(!s.is_gmail_for_message(MessageId(9999))?);
+    // A local-only account is never Gmail, even with Gmail's host.
+    let mut local = account();
+    local.email = "fixtures@example.org".into();
+    local.imap_host = "imap.gmail.com".into();
+    let local = s.insert_local_account(&local)?;
+    assert!(!s.is_gmail_for_message(message(local)?)?);
     Ok(())
 }
