@@ -275,6 +275,36 @@ $repCode = $LASTEXITCODE
 Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
 Check ($repCode -eq 0 -and "$(@($repOut)[0])".StartsWith('**mailbot.lead: report') -and ($repOut -join "`n") -match 'Merged since 14:37 \(2\)') "pr-sweep.ps1 -Report runs whole from a fixture (exit $repCode, first line '$(@($repOut)[0])')"
 
+# #992: MIGRATION CLASH. Main has 0031 and 0032.
+$mig = 'core/crates/mailcrane-store/migrations/'
+function Migration-Data([object[]] $Prs) {
+    @{ data = @{ repository = @{
+                mainMigrations = @{ entries = @(@{ name = '0031_colour_flag_ops.sql' }, @{ name = '0032_local_colour_flags.sql' }, @{ name = 'README.md' }) }
+                pullRequests = @{ nodes = $Prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+}
+function Mig-Pr([int] $N, [object[]] $Files) { @{ number = $N; files = @{ nodes = $Files } } }
+$both = Get-MigrationClashes (Migration-Data @(
+        (Mig-Pr 950 @(@{ path = "${mig}0033_priority.sql"; changeType = 'ADDED' }, @{ path = 'core/src/lib.rs'; changeType = 'MODIFIED' })),
+        (Mig-Pr 978 @(@{ path = "${mig}0033_trusted_senders.sql"; changeType = 'ADDED' }))))
+Check ($both.Count -eq 1 -and $both[0].Number -eq '0033' -and $both[0].PRs -eq '#950, #978') "two PRs adding 0033 are one clash naming both (got $(@($both | ForEach-Object { "$($_.Number) $($_.PRs)" }) -join '; '))"
+Check ($both[0].Detail -match '#950 keeps 0033, #978 takes 0034, merged in that order') "the clash gives the order (got '$($both[0].Detail)')"
+$gap = Get-MigrationClashes (Migration-Data @((Mig-Pr 981 @(@{ path = "${mig}0034_x.sql"; changeType = 'ADDED' }))))
+Check ($gap.Count -eq 1 -and $gap[0].Number -eq '0034' -and $gap[0].Detail -match 'a gap') "0034 after main's 0032 with no 0033 open is a gap (got $(@($gap | ForEach-Object { $_.Detail }) -join '; '))"
+$clean = Get-MigrationClashes (Migration-Data @(
+        (Mig-Pr 950 @(@{ path = "${mig}0033_priority.sql"; changeType = 'ADDED' })),
+        (Mig-Pr 978 @(@{ path = "${mig}0034_trusted_senders.sql"; changeType = 'ADDED' }))))
+Check ($clean.Count -eq 0) "a clean sequence (0033 then 0034 in two PRs) isn't flagged (got $($clean.Count))"
+$old = Get-MigrationClashes (Migration-Data @((Mig-Pr 982 @(@{ path = "${mig}0032_again.sql"; changeType = 'ADDED' }))))
+Check ($old.Count -eq 1 -and $old[0].Detail -match 'already on main') 'a number already on main is flagged'
+$edit = Get-MigrationClashes (Migration-Data @(
+        (Mig-Pr 983 @(@{ path = "${mig}0032_local_colour_flags.sql"; changeType = 'MODIFIED' })),
+        (Mig-Pr 984 @(@{ path = "${mig}0033_a.sql"; changeType = 'ADDED' }))))
+Check ($edit.Count -eq 0) 'editing an existing migration is not a clash'
+$three = Get-MigrationClashes (Migration-Data @(
+        (Mig-Pr 990 @(@{ path = "${mig}0033_a.sql" })), (Mig-Pr 991 @(@{ path = "${mig}0033_b.sql" })), (Mig-Pr 992 @(@{ path = "${mig}0034_c.sql" })), (Mig-Pr 993 @(@{ path = "${mig}0033_d.sql" }))))
+Check ($three.Count -eq 1 -and $three[0].Detail -match '#990 keeps 0033, #991 takes 0035, #993 takes 0036') "three PRs on 0033 with 0034 taken: the others take the next free numbers (got '$($three[0].Detail)')"
+Check ((Get-MigrationClashes (Migration-Data @((Mig-Pr 1 @(@{ path = 'core/src/lib.rs' }))))).Count -eq 0) 'no migrations: no rows'
+
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {
     $vals = @()
