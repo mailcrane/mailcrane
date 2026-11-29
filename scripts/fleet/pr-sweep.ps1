@@ -455,6 +455,8 @@ $clearedOf = if ($Json) {
 } else {
     # The fleet's account, which sets review's status: MERGE_FLEET_ACCOUNT, or who gh is signed in as.
     $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
+    # Without it no clearance can be checked (#830): stop rather than show every PR as uncleared.
+    if (-not "$account".Trim()) { Write-Output "pr-sweep: can't tell the fleet's account (set MERGE_FLEET_ACCOUNT or sign gh in)."; exit 2 }
     { param($pr) [bool](Get-ReviewClearance $Repo $pr.headRefOid $account) }.GetNewClosure()
 }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf
