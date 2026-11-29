@@ -65,11 +65,9 @@ function Exit-Error([string] $Why) {
 }
 
 # gh, with its output as text; $null when it failed.
-function Invoke-Gh([string[]] $Arguments) {
-    $out = & $gh @Arguments 2>$null
-    if ($LASTEXITCODE -ne 0) { return $null }
-    return ($out -join "`n")
-}
+# gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
+. (Join-Path $PSScriptRoot 'gh-call.ps1')
+function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
 
 # The first step that failed in the workflow run behind a check. A failed CI job
 # cancels the rest of the run, which marks the failed job itself cancelled too,
