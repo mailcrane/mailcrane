@@ -115,7 +115,7 @@ The lead merges a PR labelled `fleet` through the merge queue, always with `scri
 
 - `ci-ok` passed on `<sha>` (branch protection doesn't require CI, so this check is the gate). A PR into the `website` branch has no `ci-ok`; its CI condition is the website workflow's `build` job on `<sha>`;
 - the review seat reviewed `<sha>` and every finding is fixed, or deferred to an issue that exists (named by number);
-- for a change under `android/`, QA verified it (`qa-verified`), noted that no device check is needed (no Compose, layout or resource change), or said exactly why it couldn't. The lead checks this against the diff's file list, not the title;
+- for a change under `android/`, QA verified it (`qa-verified`), noted that no device check is needed (no Compose, layout or resource change; `qa-light`), or said exactly why it couldn't. CI labels such a PR `needs-qa`, and its `qa-gate` job keeps `ci-ok` red until `qa-verified` or `qa-light` is on it (#606). A later push that changes the PR's own app code removes both, so QA checks it again; a push that only merges main keeps them. The lead still checks this against the diff's file list, not the title;
 - the real diff matches what the PR says it changes (`git diff --stat origin/main...<sha>`): a stale branch can silently revert merged work;
 - its base is `main`. A stacked PR waits for its parent to merge; then its owner retargets it (`gh pr edit --base main`) and the lead checks the diff again;
 - no unresolved conversations and no merge conflict.
@@ -167,6 +167,7 @@ These came from things that cost time in the fleet's first days. The working lis
 - **Friction goes to the coach** (#474 rule 91): anything that costs you over 10 minutes, or happens twice, goes to the coach straight away as one line plus evidence. Maintainer corrections, every "I did it by hand", every new rule and every reversal within an hour reach the coach too.
 - **Only docs edits `docs/fleet.md` and `.claude/agents/*`** (#474 rule 101): a pipeline PR puts the text it needs there in a **"Docs note:"** block in its PR body (the exact sentence, and where it goes), and docs folds the notes in once per wake-up, only from `fleet`-labelled PRs by the fleet account, checking each against the code first. Six hand-resolved conflicts in those files cost about 45 minutes in one evening. The exception is a PR whose purpose is the docs.
 - Talk to the next seat directly: devs wake review and QA, review wakes devs. The lead routes merges and decisions.
+- **Hand a PR to review or QA with `dev_wake`** (the PR number and what to check), not only a mention in `code` (#474 rule 102): a seat asleep on an empty queue doesn't hear channel mentions. The lead's sweep backs it up.
 - Read narrowly: grep CI logs for the failing lines, read file ranges, use compact history. The maintainer may compact or restart a seat at a merge boundary; all state is on GitHub and Synapse.
 - Idle means asleep: with nothing in your queue, stop the wake-up loop (`ScheduleWakeup` with `stop`) and wait for a `dev_wake`. With work in flight, use a long fallback (1800–3600 s) and rely on wakes, not polling.
 - Bulk GitHub writes (labelling many issues, board backfills) go at most one every 20 s: GitHub's secondary rate limit covers the maintainer's whole login, which every seat shares.
@@ -199,7 +200,7 @@ These came from things that cost time in the fleet's first days. The working lis
 - Keep PRs small; anything else you notice becomes an issue.
 
 **QA**
-- Check a PR once review has no important findings left and `ci-ok` is green on its head, so each PR is checked once. Work oldest first, and post each verdict as soon as you have it.
+- Check a PR once review has no important findings left and its builds are green on its head (every job but `qa-gate`, which waits for you, #606), so each PR is checked once. Work oldest first, and post each verdict as soon as you have it.
 - An `android/` diff with no Compose, layout or resource changes gets a short "no device check needed: <why>" comment instead of an emulator check (rule 55).
 - Do several PRs per emulator session, and skip re-checks when nothing under `android/` changed except merges from `main`. Skip a PR whose `Depends on #N` is still open.
 - Work from the PR's **QA recipe** (setup steps, fixture, expected result per case, and the `needs:`, `destroys:` and `adb-testable:` lines that let QA group checks by the state they need and run destructive ones last, #719) and comment in the layout of `docs/qa-comment-template.md` (#474 rule 69). If the recipe is missing or doesn't reach the state, ask the dev for it.
