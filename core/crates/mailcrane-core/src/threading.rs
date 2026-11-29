@@ -75,17 +75,16 @@ fn assign_new_in(
     store: &Store,
     account: Option<AccountId>,
 ) -> Result<Vec<UnthreadedMessage>, StoreError> {
-    let pending = store.unthreaded_messages(account)?;
-    if pending.is_empty() {
-        return Ok(pending);
-    }
+    // Read inside the write transaction: two callers (a sync, and a
+    // conversation being read) can't both take the same unthreaded rows and
+    // thread one twice, nor can the sync miss announcing them (#785 review).
     store.in_transaction(|s| {
+        let pending = s.unthreaded_messages(account)?;
         for m in &pending {
             assign_one(s, m)?;
         }
-        Ok(())
-    })?;
-    Ok(pending)
+        Ok(pending)
+    })
 }
 
 /// Forgets the account's threads and threads every message again.

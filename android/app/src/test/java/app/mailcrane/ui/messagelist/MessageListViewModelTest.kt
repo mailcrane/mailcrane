@@ -428,6 +428,8 @@ class MessageListViewModelTest {
             // change. Back on screen, it re-reads its conversations.
             val core = FakeMailbox(stored = 3)
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER)
+            // The first showing is init's own read: no second read for it (#785 review).
+            vm.onShown()
             core.threads = listOf(thread(4, count = 3u))
             vm.onShown()
             assertEquals(listOf(3u), threadCounts(vm))

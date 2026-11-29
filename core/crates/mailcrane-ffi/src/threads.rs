@@ -76,8 +76,12 @@ pub fn list_thread_messages(
     let storage = |_| failed(events::SyncErrorKind::Storage);
     let store = Store::open(&db_path).map_err(storage)?;
     // As list_threads: a member stored by a sync that hasn't threaded it yet
-    // isn't missed (#745).
-    threading::assign_new(&store, None).map_err(storage)?;
+    // isn't missed (#745). Best effort: a busy or failed threading write (a
+    // sync holding the lock) still reads what is stored, never fails the read,
+    // which would empty an open conversation (#785 review).
+    if let Err(e) = threading::assign_new(&store, None) {
+        tracing::warn!(error = %e, "threading before reading a conversation failed");
+    }
     let rows = store
         .thread_messages(ThreadId(thread_id))
         .map_err(storage)?;
