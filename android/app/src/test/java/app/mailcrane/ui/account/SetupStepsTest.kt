@@ -82,16 +82,17 @@ class SetupStepsTest {
         handledByGoogle: Boolean,
         password: String = "",
         error: SetupError? = null,
+        googleSignIn: Boolean = true,
     ): () -> ManualSetupUiState {
         var state by mutableStateOf(
             ManualSetupUiState(
                 email = "ana@example.org",
                 step = SetupStep.CONFIRM,
                 found = found(handledByGoogle),
-                googleSignIn = true,
+                googleSignIn = googleSignIn,
                 password = password,
                 error = error,
-                fieldErrors = if (password.isEmpty()) mapOf(Field.PASSWORD to FieldProblem.EMPTY) else emptyMap(),
+                // As discovery leaves it: no field errors on the confirm step.
             ),
         )
         compose.setContent {
@@ -130,6 +131,41 @@ class SetupStepsTest {
         compose.onNodeWithText("Use an app password instead").performScrollTo().performClick()
         typeTwoCharacters()
         assertEquals("ab", state().password)
+    }
+
+    @Test
+    fun anAppPasswordRequiredCanBeTypedOnTheConfirmStep() {
+        // SMTP 534 (#814): the card says an app password is needed, and the field is there to type it.
+        val state =
+            liveConfirm(
+                handledByGoogle = false,
+                password = "x",
+                error = SetupError(SetupFailure.APP_PASSWORD_REQUIRED),
+            )
+        typeTwoCharacters()
+        assertEquals(3, state().password.length)
+    }
+
+    @Test
+    fun aRefusedPasswordCanBeCorrectedInABuildWithoutGoogleSignIn() {
+        val state =
+            liveConfirm(
+                handledByGoogle = false,
+                password = "x",
+                error = SetupError(SetupFailure.AUTH_FAILED),
+                googleSignIn = false,
+            )
+        typeTwoCharacters()
+        assertEquals(3, state().password.length)
+    }
+
+    @Test
+    fun anAppPasswordForAWorkspaceDomainReplacesTheStepOnePassword() {
+        // A password typed on step one is usually the account's own, which Workspace refuses: the field is offered.
+        val state = liveConfirm(handledByGoogle = true, password = "secret")
+        compose.onNodeWithText("Use an app password instead").performScrollTo().performClick()
+        typeTwoCharacters()
+        assertEquals(8, state().password.length)
     }
 
     @Test
