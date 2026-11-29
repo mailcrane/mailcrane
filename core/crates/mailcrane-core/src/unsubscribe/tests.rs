@@ -54,6 +54,12 @@ fn one_click_needs_an_aligned_dkim_pass_from_the_top_header() {
         Some("mx.example.org; dkim=fail header.d=example.net"),
         Some("mx.example.org; dkim=pass header.d=other.example"),
         Some("mx.example.org; dkim=none"),
+        // A `;` inside a quoted, sender-written smtp.mailfrom can't make up a DKIM pass for the
+        // From's domain (#1032): the only real pass here is evil.example's.
+        Some(
+            "mx.example.org; spf=pass smtp.mailfrom=\"x; dkim=pass header.d=example.net \
+             \"@evil.example; dkim=pass header.d=evil.example",
+        ),
     ] {
         let o = options_from_raw(&raw(auth, "news@example.net", LIST, POST)).expect("options");
         assert_eq!(o.one_click, None, "{auth:?}");
