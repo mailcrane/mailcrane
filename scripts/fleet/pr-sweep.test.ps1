@@ -207,6 +207,74 @@ $n = Select-NewestRun @(
     @{ status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:50:00Z'; completedAt = '2026-11-29T14:30:00Z' })
 Check ("$($n.status)" -eq 'IN_PROGRESS') 'a run still going wins over an older success that finished after it started'
 
+# #974: the hourly report's data block.
+# UTC throughout: a [datetime] literal with Z is local time, and DateTime comparisons ignore the zone.
+$repAt = ([datetime]'2026-11-29T15:40:00Z').ToUniversalTime()
+$repComments = @(
+    @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T13:37:00Z'; body = '**mailbot.lead: report, 29 Nov 13:40 UTC (hourly)**' },
+    @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:37:03Z'; body = '**mailbot.lead: report, 29 Nov 14:40 UTC (hourly)**' },
+    @{ user = @{ login = 'someone-else' }; created_at = '2026-11-29T15:00:00Z'; body = '**mailbot.lead: report, forged' },
+    @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T15:10:00Z'; body = 'a note, not a report' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+$repSince = Get-ReportSince $repComments 'fleet-account' $repAt
+Check ($repSince -eq ([datetime]'2026-11-29T14:37:03Z').ToUniversalTime()) "the window starts at the fleet's newest report, not another author's or a non-report (got $repSince)"
+$marked = @([pscustomobject]@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:37:03Z'; body = "**mailbot.lead: report, x`n<!-- pr-sweep report data to 2026-11-29T14:30:00Z -->" })
+Check ((Get-ReportSince $marked 'fleet-account' $repAt) -eq ([datetime]'2026-11-29T14:30:00Z').ToUniversalTime()) "a report with an end marker starts the next window where its data ended, not when it was posted"
+Check ((Get-ReportSince @() 'fleet-account' $repAt) -eq $repAt.AddHours(-1)) 'with no report yet, the window is the last hour'
+$tally = Get-ChecklistTally "- [ ] **#70 Release builds signed.** x`n- [x] **Gmail** y`n- [ ] #905 Drawer first tap`n- [x] #895 Update password`n- [X] #696 Swipes`n  - [ ] not a list item of either kind`nplain text"
+Check ($tally.FleetDone -eq 2 -and $tally.FleetAll -eq 3 -and $tally.MaintainerDone -eq 1 -and $tally.MaintainerAll -eq 2) "the checklist tally splits fleet and maintainer items (got $($tally.FleetDone)/$($tally.FleetAll), $($tally.MaintainerDone)/$($tally.MaintainerAll))"
+$repMerged = @(
+    @{ number = 965; title = 'fix: keep a server flag | across a reset'; mergedAt = '2026-11-29T15:19:00Z' },
+    @{ number = 969; title = 'fix(fleet): newest ci-ok @someone'; mergedAt = '2026-11-29T14:50:00Z' },
+    @{ number = 940; title = 'before the window'; mergedAt = '2026-11-29T14:00:00Z' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+$repRuns = @(
+    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'success'; createdAt = '2026-11-29T14:40:00Z' },
+    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T14:45:00Z' },
+    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'cancelled'; createdAt = '2026-11-29T14:46:00Z' },
+    @{ workflowName = 'Security'; status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T15:00:00Z' },
+    @{ workflowName = 'CI'; status = 'in_progress'; conclusion = ''; createdAt = '2026-11-29T15:35:00Z' },
+    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T14:00:00Z' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+$repRows = @(
+    [pscustomobject]@{ PR = 977; Title = 'docs(fleet): rules'; CI = 'green'; Notes = 'cleared'; Waiting = 'queue'; Idle = 5; Flags = ''; Draft = $false },
+    [pscustomobject]@{ PR = 944; Title = 'colour flags B'; CI = 'green'; Notes = 'cleared, needs QA'; Waiting = 'QA'; Idle = 40; Flags = 'QA-STALL'; Draft = $false },
+    [pscustomobject]@{ PR = 962; Title = 'moved message'; CI = 'green'; Notes = 'needs QA'; Waiting = 'review'; Idle = 12; Flags = ''; Draft = $false },
+    [pscustomobject]@{ PR = 967; Title = 'html squished'; CI = 'green'; Notes = ''; Waiting = 'review'; Idle = 30; Flags = ''; Draft = $false })
+$repLines = Format-SweepReport $repSince $repAt $repMerged $repRuns $tally $repRows @{ 977 = 'docs'; 944 = 'dev2' } @([pscustomobject]@{ Seat = 'spec'; LastSeen = 'last seen 15:01 UTC 2026-11-29' })
+$repText = $repLines -join "`n"
+Check ($repLines[0].StartsWith('**mailbot.lead: report')) "the block starts with the exact prefix (got '$($repLines[0])')"
+Check ($repLines[0] -eq '**mailbot.lead: report, 29 Nov 15:40 UTC (hourly)**') "the first line names the report's time (got '$($repLines[0])')"
+Check ($repText -match 'Merged since 14:37 \(2\)' -and $repText -notmatch '#940') 'merges are counted in the window only'
+Check ($repText.IndexOf('| #969 |') -lt $repText.IndexOf('| #965 |')) 'merges are listed oldest first'
+Check ($repText -match 'keep a server flag \\\| across' -and $repText -match "@$([char]0x200B)someone") "a title's pipe is escaped and its @mention can't notify"
+Check ($repText -match '- 5 Actions runs: 1 succeeded, 2 failed, 1 cancelled, 1 still going') "runs are counted in the window by outcome"
+Check ($repText -match 'CI \(1 failed, 1 cancelled\); Security \(1 failed, 0 cancelled\)') 'failures and cancels are grouped by workflow'
+Check ($repText -match 'fleet items \*\*2 of 3 done\*\*; maintainer items 1 of 2') 'the checklist tally is in the headline'
+Check ($repText -match '\| #944 colour flags B \| CI green, cleared, needs QA, QA-STALL \| QA \| dev2 \|') 'an open PR shows its stage, wait and owner'
+Check ($repText -match '\| #962 moved message \| [^|]+ \| review \| \? \|') "an open PR with no known owner shows '?'"
+Check ($repText -match 'Waiting on review: 2; oldest #967, 30 min') 'the oldest review wait is named'
+Check ($repText -match 'Waiting on QA: 1; oldest #944, 40 min') 'the oldest QA wait is named'
+Check ($repText -match 'Seats offline: spec \(last seen 15:01') 'seats offline are listed'
+$odd = Format-SweepReport $repSince $repAt @([pscustomobject]@{ number = 1; title = 'no time' }, [pscustomobject]@{ number = 2; title = 'bad'; mergedAt = 'soon' }) @() $tally @() @{} @()
+Check (($odd -join "`n") -match 'Merged since 14:37 \(0\)') 'a merge without a readable time is skipped, not a crash'
+Check (@($repLines | Where-Object { $_ -eq '- _(the lead)_' }).Count -eq 3) 'the headline, decisions and problems are left for the lead'
+Check ($repLines[-1] -eq '<!-- pr-sweep report data to 2026-11-29T15:40:00Z -->') "the block ends with its data's end time (got '$($repLines[-1])')"
+Check ((Get-ReportSince @([pscustomobject]@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T15:47:00Z'; body = $repText }) 'fleet-account' $repAt.AddHours(1)) -eq $repAt) 'a pasted block is read back: the next window starts at its end'
+Check ($repText -notmatch 'Owners need the project board') 'with the board read, no owner note'
+$noBoardText = (Format-SweepReport $repSince $repAt @() @() $tally $repRows @{} @() $false) -join "`n"
+Check ($noBoardText -match 'Owners need the project board') 'with -NoBoard, the block says owners are unknown'
+$list = ConvertFrom-JsonList '[{"n":1},{"n":2}]'
+Check ($list.Count -eq 2 -and $list[1].n -eq 2) "a JSON array from gh becomes separate items (got $($list.Count))"
+Check ((ConvertFrom-JsonList '').Count -eq 0) 'no output from gh is an empty list'
+# The whole script, from a fixture: -Report prints the block and exits 0.
+$repFixture = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-report-$PID.json"
+@{ data = @{ repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } } }
+    # Unrolled: Windows PowerShell serialises an array from ConvertFrom-Json as {value, Count}.
+    report = @{ comments = @($repComments | ForEach-Object { $_ }); merged = @($repMerged | ForEach-Object { $_ }); runs = @($repRuns | ForEach-Object { $_ }); checklist = '- [x] #1 a' } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $repFixture -Encoding UTF8
+$env:MERGE_FLEET_ACCOUNT = 'fleet-account'
+$repOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -Now '2026-11-29T15:40:00Z'
+$repCode = $LASTEXITCODE
+Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
+Check ($repCode -eq 0 -and "$(@($repOut)[0])".StartsWith('**mailbot.lead: report') -and ($repOut -join "`n") -match 'Merged since 14:37 \(2\)') "pr-sweep.ps1 -Report runs whole from a fixture (exit $repCode, first line '$(@($repOut)[0])')"
+
 # #738: idle seats with their next item, and decisions waiting on the lead.
 function Item([int] $N, [string] $Seat, [string] $Status) {
     $vals = @()
