@@ -11,12 +11,14 @@ Each row has:
 - whether the head has any CI at all (rule 76);
 - review: cleared at the head, by review's `mailbot-review/cleared` commit status on it (#700's
   Get-ReviewClearance; only a writer can set one, rule 96);
-- QA (qa-verified, for a PR that touches android/), wip and hold labels;
+- QA, for a PR that touches android/: QA's `mailbot-qa/passed` status on the head (#762), not a label; wip and hold labels;
 - who it's waiting on, and how many minutes since anything happened;
 - the merge queue: in it, or removed from it (with GitHub's reason) since the last push.
 
 Flags: CONFLICT, CI-FAIL (with the step), NO-CI (the head has had no CI for over 5 minutes),
-QUEUE-EJECTED, IDLE (over 60 minutes with no activity, while waiting on someone), and READY-TO-QUEUE
+QUEUE-EJECTED, QA-STALL (a cleared, green android/ PR with no QA pass on its head for over 20 minutes,
+from the later of the clearance and the green ci-ok; rule 118, #946), IDLE (over 60 minutes with no
+activity, while waiting on someone), and READY-TO-QUEUE
 (cleared at the head, green, QA done or not needed, not queued).
 
 Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing them at work (rule 114,
@@ -114,7 +116,7 @@ query($o: String!, $n: String!) {
               committedDate
               statusCheckRollup {
                 contexts(first: 100) {
-                  nodes { ... on CheckRun { name status conclusion detailsUrl startedAt } }
+                  nodes { ... on CheckRun { name status conclusion detailsUrl startedAt completedAt } }
                 }
               }
             }
@@ -212,9 +214,12 @@ function Get-PushedAt($Pr) {
 }
 
 # The rows and their flags, from the GraphQL answer. Pure, so the tests can call it.
-# $ClearedOf answers whether review cleared a PR's head: live, it's #700's Get-ReviewClearance (the
-# mailbot-review/cleared commit status, which only a writer can set; rule 96). Never comment text.
-function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
+# $ClearedOf answers when review cleared a PR's head (a time, or $true/$false where the time isn't known):
+# live, it's #700's Get-ReviewClearance (the mailbot-review/cleared commit status, which only a writer can
+# set; rule 96). $QaOf answers whether QA passed the head: live, Get-QaPass (mailbot-qa/passed, #762).
+# Never comment text.
+$QaStallMinutes = 20
+function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
         $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
@@ -259,9 +264,13 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
             $ejected = $false
         }
 
-        $cleared = [bool](& $ClearedOf $pr)
+        $clearance = & $ClearedOf $pr
+        $cleared = [bool]$clearance
+        $clearedAt = if ($clearance -is [datetime]) { $clearance.ToUniversalTime() } else { $null }
         $android = [bool]($pr.files.nodes | Where-Object { $_.path -like 'android/*' })
-        $qaDone = -not $android -or ($labels -contains 'qa-verified')
+        # QA's pass is its status on this head (#762); a label alone doesn't count.
+        $qaPassed = if ($QaOf) { [bool](& $QaOf $pr) } else { $false }
+        $qaDone = -not $android -or $qaPassed
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
 
         $waiting = if ($queued) { 'queue' }
@@ -274,11 +283,22 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf) {
             else { 'lead' }
         if ($waiting -eq 'lead') { $flags += 'READY-TO-QUEUE' }
 
+        # Rule 118 (#946): cleared and green, but QA hasn't passed this head for over $QaStallMinutes minutes,
+        # from whichever came later. Without a known clearance time, the green ci-ok alone starts it.
+        if ($waiting -eq 'QA') {
+            $greenAt = if ($ciOk -and $ciOk.completedAt) { ([datetime]$ciOk.completedAt).ToUniversalTime() } else { $null }
+            $since = @($clearedAt, $greenAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
+            if ($since) {
+                $waited = [int]($At - $since).TotalMinutes
+                if ($waited -gt $QaStallMinutes) { $flags += "QA-STALL ($waited min)" }
+            }
+        }
+
         $idle = [int]($At - ([datetime]$pr.updatedAt).ToUniversalTime()).TotalMinutes
         if ($idle -gt 60 -and $waiting -notin 'queue', 'owner (wip)') { $flags += 'IDLE' }
 
         if ($cleared) { $notes += 'cleared' }
-        if ($android) { $notes += if ($qaDone) { 'qa-verified' } else { 'needs QA' } }
+        if ($android) { $notes += if ($qaDone) { 'QA passed' } else { 'needs QA' } }
         $rows += [pscustomobject]@{
             PR = $pr.number
             Title = if ($pr.title.Length -gt 44) { $pr.title.Substring(0, 43) + '...' } else { $pr.title }
@@ -578,15 +598,22 @@ if ($Json) {
     $data = $raw | ConvertFrom-Json
 }
 $clearedOf = if ($Json) {
-    { param($pr) [bool]$pr.clearedAtHead }
+    # A fixture's clearance: its time when given (clearedAt), otherwise clearedAtHead's true or false.
+    { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } }
 } else {
     # The fleet's account, which sets review's status: MERGE_FLEET_ACCOUNT, or who gh is signed in as.
     $account = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { "$(Invoke-Gh @('api', 'user', '--jq', '.login'))".Trim() }
     # Without it no clearance can be checked (#830): stop rather than show every PR as uncleared.
     if (-not "$account".Trim()) { Write-Output "pr-sweep: can't tell the fleet's account (set MERGE_FLEET_ACCOUNT or sign gh in)."; exit 2 }
-    { param($pr) [bool](Get-ReviewClearance $Repo $pr.headRefOid $account) }.GetNewClosure()
+    { param($pr) Get-ReviewClearance $Repo $pr.headRefOid $account }.GetNewClosure()
 }
-$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf
+$qaOf = if ($Json) {
+    # A fixture's QA pass: qaPassedAtHead, or (older fixtures) the qa-verified or qa-light label.
+    { param($pr) [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 }
+} else {
+    { param($pr) [bool](Get-QaPass $Repo $pr.headRefOid $account) }.GetNewClosure()
+}
+$rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf
 $flagged = @($rows | Where-Object { $_.Flags })
 $stateOf = if ($Json) {
     { param($n) $v = $data.issueStates."$n"; if ($v) { "$v" } else { $null } }
