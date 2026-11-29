@@ -415,3 +415,7 @@ h4.admin-report-heading {
 .admin-rules-all[hidden] {
   display: none;
 }
+
+.admin-block {
+  display: block;
+}
