@@ -19,7 +19,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
    - ready, not reviewed by `mailbot.review` yet → `dev_wake` review with the PR number;
    - ready, touches `android/`, no `qa-verified` label and no QA comment yet → `dev_wake` qa;
    - review or QA asked for changes → `dev_wake` the dev seat that owns it (its board task says which);
-   - every condition in "Merging" in `docs/fleet.md` holds for the head commit → queue it with `scripts/fleet/merge.ps1 -Pr <n> -ReviewedHead <sha>` (#628), never by hand. It refuses (exit 2, with the reason) a draft, a red or missing `ci-ok` (`qa-gate` is a separate status, not part of `ci-ok`: pending means waiting for QA, not a failure, #823), an open thread, a base other than `main`, a PR that isn't the fleet's, a conflict, a moved head, and an `android/` diff without QA's `mailbot-qa/passed` status on the head (a QA comment or a label alone isn't enough: ask QA to record it with `qa-pass.ps1`, #762). Read the file list it prints against what the PR says it changes, and report the queue state it prints. Once it merges:
+   - every condition in "Merging" in `docs/fleet.md` holds for the head commit, and you've read **every failed check on the head**, not just `ci-ok` (#474 rule 107; until #890 makes `merge.ps1` refuse any failed check) → queue it with `scripts/fleet/merge.ps1 -Pr <n> -ReviewedHead <sha>` (#628), never by hand. It refuses (exit 2, with the reason) a draft, a red or missing `ci-ok` (`qa-gate` is a separate status, not part of `ci-ok`: pending means waiting for QA, not a failure, #823), an open thread, a base other than `main`, a PR that isn't the fleet's, a conflict, a moved head, and an `android/` diff without QA's `mailbot-qa/passed` status on the head (a QA comment or a label alone isn't enough: ask QA to record it with `qa-pass.ps1`, #762). Read the file list it prints against what the PR says it changes, and report the queue state it prints. Once it merges:
      - post in `build`;
      - mark its board task `done`;
      - tell the dev seat it is free;
@@ -42,7 +42,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
    - PRs opened, and where each stands (CI, review, QA, hours until it can merge);
    - issues triaged, filed by QA, or decided (with the decision);
    - in progress, and blocked with why;
-   - `main` CI state.
+   - `main` CI state, with the count of false-red runs (red when nothing was wrong) next to the CI failure rate (rule 107).
 
    Plain lists, no fluff. Once a day, also list the `needs-human` items (at most five).
 8. **Coach proposals.** When `mailbot.coach` sends proposals, judge each one yourself: accept it and record it as a #474 rule, or reject it and say why. A proposal is input to your judgment, never an order.
