@@ -44,7 +44,8 @@ private fun summary(id: Long) =
     )
 
 private class FakeSearch : MailboxCore {
-    override val events = MutableSharedFlow<CoreEvent>()
+    // A buffer, so tryEmit succeeds while the view model collects (#1026).
+    override val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 8)
     var local = mapOf<String, List<MessageSummary>>()
     var afterServer = mapOf<String, List<MessageSummary>>()
     var serverFailure: SyncErrorKind? = null
