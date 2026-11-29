@@ -48,3 +48,32 @@ fn removing_the_newest_account_never_hands_its_id_to_the_next() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn a_signed_out_scope_is_kept_until_the_account_signs_in_again() -> R {
+    // #766: per scope, the first rejection's time kept, cleared all at once, gone with the account.
+    use mailcrane_store::{SignInMethod, SignInScope};
+    let store = Store::open_in_memory()?;
+    let id = store.insert_account(&account("ann@example.org"))?;
+    assert!(store.sign_in_needed(id)?.is_empty());
+    assert!(store.set_sign_in_needed(id, SignInScope::Sending, SignInMethod::Password, 100)?);
+    assert!(store.set_sign_in_needed(id, SignInScope::Receiving, SignInMethod::Password, 200)?);
+    assert!(store.set_sign_in_needed(id, SignInScope::Sending, SignInMethod::Password, 300)?);
+    let needed = store.sign_in_needed(id)?;
+    assert_eq!(
+        needed
+            .iter()
+            .map(|n| (n.scope, n.since))
+            .collect::<Vec<_>>(),
+        [(SignInScope::Receiving, 200), (SignInScope::Sending, 100)],
+        "receiving first; the first rejection's time is kept"
+    );
+    assert!(store.needs_sign_in_for(id, SignInScope::Sending)?);
+    assert!(!store.needs_sign_in_for(id, SignInScope::Rules)?);
+    store.clear_sign_in_needed(id)?;
+    assert!(store.sign_in_needed(id)?.is_empty());
+    store.set_sign_in_needed(id, SignInScope::Rules, SignInMethod::OAuth, 400)?;
+    store.delete_account(id)?;
+    assert!(!store.set_sign_in_needed(id, SignInScope::Rules, SignInMethod::OAuth, 500)?);
+    Ok(())
+}

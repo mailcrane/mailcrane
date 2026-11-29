@@ -33,6 +33,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_snooze_copy_uid.sql"),
     include_str!("../migrations/0026_account_ids_never_reused.sql"),
     include_str!("../migrations/0027_ids_never_reused.sql"),
+    include_str!("../migrations/0028_sign_in_needed.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -774,7 +775,9 @@ mod tests {
         conn.pragma_update(None, "max_page_count", pages + 2)?;
         let result = run(&mut conn, MIGRATIONS);
         assert!(matches!(result, Err(StoreError::DiskFull)), "{result:?}");
-        assert_eq!(user_version(&conn)?, i64::try_from(MIGRATIONS.len())? - 1);
+        // Still at v26, the version before the id rebuild.
+        let v26 = i64::try_from(before("-- Message, folder, conversation")?.len())?;
+        assert_eq!(user_version(&conn)?, v26);
         let count: i64 = conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
         assert_eq!(count, 300);
         let keys_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
