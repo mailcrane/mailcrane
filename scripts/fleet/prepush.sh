@@ -11,8 +11,31 @@
 # that the three pins match. It is downloaded once from Maven Central into a
 # per-user cache and checked against its SHA-256 before every run.
 #
+# First it refuses the push while the branch's newest CI run is still queued
+# (#1051, rule 130): a re-push cancels that run and queues a new one.
+# MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for.
+#
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
 set -eu
+
+# Rule 130 (#1051): one read of the branch's newest CI run. A run that can't be
+# read (no gh, no network, a detached HEAD) never blocks the push.
+if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
+    gh_cmd=${PREPUSH_GH:-gh}
+    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    if [ -n "$branch" ] && [ "$branch" != HEAD ] && command -v "$gh_cmd" >/dev/null 2>&1; then
+        last=$("$gh_cmd" run list --repo mailcrane/mailcrane --workflow ci.yml --branch "$branch" --limit 1             --json status,url --jq '.[0] | "\(.status) \(.url)"' 2>/dev/null || true)
+        case "${last%% *}" in
+            queued | pending | waiting | requested)
+                echo "prepush: refused (rule 130): $branch's last CI run is still ${last%% *}: ${last#* }"
+                echo "  Pushing now would cancel it and queue a new one. Push once it has started, or, for a fix review asked for, use MAILCRANE_PREPUSH_FORCE=1."
+                exit 1
+                ;;
+        esac
+    fi
+else
+    echo "prepush: the queued-run check is skipped (MAILCRANE_PREPUSH_FORCE=1)."
+fi
 
 KTLINT_VERSION=1.5.0
 KTLINT_SHA256=a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d
