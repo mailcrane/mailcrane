@@ -676,7 +676,9 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
     let read = f.store.pending_ops(f.account)?;
     // Undo of `a` after replay read the queue, before it claimed the action.
     assert_eq!(f.store.cancel_queued(a.message_id)?, Some(f.inbox));
-    assert_eq!(f.store.claim_op(op)?, Some(vec![b]), "only b is sent");
+    assert_eq!(f.store.claim_op(op, 0)?, Some(vec![b]), "only b is sent");
+    // A second replay that read the same queue can't claim it too (#875 review).
+    assert_eq!(f.store.claim_op(op, 0)?, None, "claimed once");
     assert_eq!(
         f.store.cancel_queued(b.message_id)?,
         None,
@@ -694,14 +696,14 @@ fn a_claimed_action_is_too_late_to_undo_and_one_undone_first_is_not_sent() -> R 
         .queue_op(f.account, OpKind::Flag, f.inbox, None, &[c], 110)?
         .ok_or("queued")?;
     assert_eq!(f.store.cancel_queued(c.message_id)?, Some(f.inbox));
-    assert_eq!(f.store.claim_op(flag)?, None);
+    assert_eq!(f.store.claim_op(flag, 0)?, None);
 
     // An opposite action queued after the claim is a new action, not a cancel.
     let flag = f
         .store
         .queue_op(f.account, OpKind::Flag, f.inbox, None, &[c], 120)?
         .ok_or("queued")?;
-    assert!(f.store.claim_op(flag)?.is_some());
+    assert!(f.store.claim_op(flag, 0)?.is_some());
     f.store
         .queue_op(f.account, OpKind::Unflag, f.inbox, None, &[c], 121)?;
     let kinds: Vec<OpKind> = f

@@ -257,7 +257,7 @@ impl<'a> JmapSyncer<'a> {
             }
             // Claimed before it is sent, as on IMAP (#655): undone meanwhile,
             // nothing to send; otherwise its messages as they are now.
-            let Some(messages) = self.store.claim_op(op.id)? else {
+            let Some(messages) = self.store.claim_op(op.id, op.attempts)? else {
                 continue;
             };
             let op = &mailcrane_store::PendingOp {
@@ -376,13 +376,20 @@ impl<'a> JmapSyncer<'a> {
             // would be #448 again). Only the server's state isn't applied
             // to it, so the later op's local result survives until its own
             // replay settles it (lead's decision on #451).
+            // The queue as it is now, not as `pending_ops` read it: a later op
+            // undone meanwhile no longer counts, and one queued since does
+            // (#875 review).
+            let later: Vec<MessageId> = self
+                .store
+                .pending_ops(self.account)?
+                .into_iter()
+                .filter(|o| o.id.0 > op.id.0)
+                .flat_map(|o| o.messages.into_iter().map(|m| m.message_id))
+                .collect();
             let later_op = |email: &String| {
-                rows.iter().filter(|(e, _)| e == email).any(|(_, m)| {
-                    ops.get(index.saturating_add(1)..)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|o| o.messages.iter().any(|om| om.message_id == *m))
-                })
+                rows.iter()
+                    .filter(|(e, _)| e == email)
+                    .any(|(_, m)| later.contains(m))
             };
             let result = match result {
                 Ok((mut refused, unanswered)) if !unanswered.is_empty() => {
@@ -533,6 +540,13 @@ impl<'a> JmapSyncer<'a> {
                     });
                 }
             }
+        }
+        // Stopped early: what is queued now, not the snapshot's count, which
+        // still holds ops undone meanwhile; the app schedules the next try on it
+        // (#875 review).
+        if report.remaining > 0 {
+            report.remaining =
+                usize::try_from(self.store.count_pending_ops(self.account)?).unwrap_or(usize::MAX);
         }
         Ok(report)
     }

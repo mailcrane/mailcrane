@@ -85,7 +85,8 @@ pub struct PendingOp {
     pub dest_folder_id: Option<FolderId>,
     /// Progress through a multi-command action; 0 at the start.
     pub step: u8,
-    /// Failed attempts so far.
+    /// Attempts so far: each send counts one when it starts (#655), so
+    /// this includes one that may still be in progress or was cut short.
     pub attempts: u32,
     /// Unix seconds before which it isn't tried again.
     pub next_attempt_at: i64,
@@ -752,15 +753,19 @@ impl Store {
     /// may have taken some out after [`Store::pending_ops`] read it, or
     /// `None` when it is gone: undone meanwhile, so nothing is sent.
     ///
+    /// Only while its attempts are still `attempts`, the count that was read:
+    /// of two replays running at once, only one claims it and sends it
+    /// (#875 review); the other gets `None` too.
+    ///
     /// A failure after the claim is deferred with the attempts read before
     /// it plus one, which is the claimed value, so it isn't counted twice.
     /// A crash between the claim and the send leaves it counted as one
     /// attempt: it is replayed as usual, and Undo says too late for it.
-    pub fn claim_op(&self, op: OpId) -> Result<Option<Vec<OpMessage>>, StoreError> {
+    pub fn claim_op(&self, op: OpId, attempts: u32) -> Result<Option<Vec<OpMessage>>, StoreError> {
         let tx = self.write_tx()?;
         let claimed = tx.execute(
-            "UPDATE pending_ops SET attempts = attempts + 1 WHERE id = ?1",
-            params![op.0],
+            "UPDATE pending_ops SET attempts = attempts + 1 WHERE id = ?1 AND attempts = ?2",
+            params![op.0, attempts],
         )?;
         if claimed == 0 {
             return Ok(None);

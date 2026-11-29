@@ -69,7 +69,8 @@ pub async fn replay(
         // rather than reverting a change the server is making (#655). Undone
         // since `pending_ops` read it: nothing to send. Its messages as they
         // are now, as an Undo may have taken some out.
-        let Some(messages) = store.claim_op(op.id)? else {
+        // Also `None` when another replay claimed it first (#875 review).
+        let Some(messages) = store.claim_op(op.id, op.attempts)? else {
             continue;
         };
         let op = &PendingOp {
@@ -137,6 +138,12 @@ pub async fn replay(
                 });
             }
         }
+    }
+    // Stopped early: what is queued now, not the snapshot's count, which
+    // still holds ops undone meanwhile; the app schedules the next try on it
+    // (#875 review).
+    if report.remaining > 0 {
+        report.remaining = usize::try_from(store.count_pending_ops(account)?).unwrap_or(usize::MAX);
     }
     Ok(report)
 }

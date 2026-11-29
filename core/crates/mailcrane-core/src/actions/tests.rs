@@ -1246,7 +1246,10 @@ async fn an_undo_while_the_move_is_being_sent_is_too_late() {
     let mut session = connect(&imap).await;
     let replaying = replay(&s.store, &mut session, &events, s.account, NOW + 3600);
     let undoing = async {
-        hold.reached().await;
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
         let undone = undo(&s.store, id, &events).expect("runs");
         hold.release();
         undone
@@ -1285,7 +1288,10 @@ async fn a_bulk_undo_while_the_move_is_being_sent_is_too_late() {
     let mut session = connect(&imap).await;
     let replaying = replay(&s.store, &mut session, &events, s.account, NOW + 3600);
     let undoing = async {
-        hold.reached().await;
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
         let report = undo_bulk(&s.store, &applied.messages, &events).expect("runs");
         hold.release();
         report
@@ -1329,7 +1335,10 @@ async fn an_opposite_action_while_one_is_being_sent_is_queued_not_cancelled() {
     let mut session = connect(&imap).await;
     let replaying = replay(&s.store, &mut session, &events, s.account, NOW + 3600);
     let flagging = async {
-        hold.reached().await;
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
         act(&s, 1, Action::Flag, &events);
         hold.release();
     };

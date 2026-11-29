@@ -1462,7 +1462,10 @@ async fn an_undo_while_the_change_is_being_sent_is_too_late() {
     apply_action(&s.store, &[m2], Action::Delete, 0, &NoListener).expect("delete");
     let replaying = j.replay_actions(0);
     let undoing = async {
-        hold.reached().await;
+        // A guard: a command text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held command");
         let undone = undo(&s.store, m2, &NoListener).expect("runs");
         hold.release();
         undone
