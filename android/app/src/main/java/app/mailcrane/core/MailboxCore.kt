@@ -262,16 +262,8 @@ class UniffiMailboxCore(
             listMessages(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
-    override suspend fun movedCopy(messageId: Long): Long? =
-        withContext(io) { app.mailcrane.core.movedCopy(dbPath, messageId) }
-
-    override suspend fun refreshFolder(folderId: Long) {
-        try {
-            syncFolder(folderId)
-        } catch (e: SyncFailure) {
-            // The next sync removes the row instead.
-        }
-    }
+    override suspend fun fetchBodyFollowing(messageId: Long): Long =
+        withContext(io) { engine.fetchBodyFollowing(messageId) }
 
     override suspend fun syncFolder(folderId: Long) {
         withContext(io) { engine.syncFolder(folderId) }

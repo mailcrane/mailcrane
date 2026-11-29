@@ -133,3 +133,35 @@ fn another_accounts_copy_and_a_missing_message_id_arent_followed() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn a_copy_deleted_here_or_another_in_the_same_folder_isnt_preferred() -> R {
+    // #962 review: a hidden row (deleted or moved here, still queued) is never followed, and a duplicate in the
+    // gone row's own folder (also stale) comes after a copy elsewhere.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account("alice@example.org"))?;
+    let inbox = store.upsert_folder(&folder(account, "INBOX", Some(FolderRole::Inbox)))?;
+    let archive = store.upsert_folder(&folder(account, "Archive", Some(FolderRole::Archive)))?;
+    let work = store.upsert_folder(&folder(account, "Work", None))?;
+    let gone = store.upsert_message_header(&header(inbox, 1, Some(ID), BOB, 100))?;
+    let deleted_here = store.upsert_message_header(&header(work, 2, Some(ID), BOB, 100))?;
+    store.set_message_hidden(deleted_here, true)?;
+    assert_eq!(
+        store.moved_copy(gone)?,
+        None,
+        "the hidden copy isn't followed"
+    );
+    let duplicate = store.upsert_message_header(&header(inbox, 3, Some(ID), BOB, 100))?;
+    assert_eq!(
+        store.moved_copy(gone)?,
+        Some(duplicate),
+        "only the duplicate is left"
+    );
+    let in_archive = store.upsert_message_header(&header(archive, 4, Some(ID), BOB, 100))?;
+    assert_eq!(
+        store.moved_copy(gone)?,
+        Some(in_archive),
+        "elsewhere before the same folder"
+    );
+    Ok(())
+}

@@ -33,7 +33,7 @@ pub enum SyncErrorKind {
     Timeout,
     /// The local database failed.
     Storage,
-    /// The folder does not exist (any more).
+    /// The folder, or the account, does not exist (any more).
     NotFound,
     /// The message is gone: moved or deleted on the server, or no longer
     /// stored here (#748). Not a folder problem.

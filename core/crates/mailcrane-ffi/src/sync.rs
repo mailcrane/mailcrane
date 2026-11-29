@@ -45,7 +45,7 @@ pub enum SyncErrorKind {
     Timeout,
     /// The local database failed.
     Storage,
-    /// The folder does not exist (any more).
+    /// The folder, or the account, does not exist (any more).
     NotFound,
     /// The message was moved or deleted on the server, or is no longer
     /// stored here (#748): say so, and look for where it went.
@@ -328,6 +328,45 @@ impl SyncEngine {
             })
         })?;
         Ok(u32::try_from(stored).unwrap_or(u32::MAX))
+    }
+
+    /// [`SyncEngine::fetch_body`], following a move (#748): when the message is
+    /// gone from the server but a copy with its Message-ID, From and Date is
+    /// stored in another folder of its account, that copy's body is fetched
+    /// and its id returned, for the app to show. The copy is looked up
+    /// before anything refreshes the folder (#962 review: the refresh deletes
+    /// the stale row the lookup reads). With no copy, the folder is refreshed
+    /// so the stale row goes, and `MessageGone` comes back.
+    pub fn fetch_body_following(&self, message_id: i64) -> Result<i64, SyncFailure> {
+        let gone = match self.fetch_body(message_id) {
+            Ok(()) => return Ok(message_id),
+            Err(SyncFailure::Failed {
+                kind: SyncErrorKind::MessageGone,
+            }) => SyncFailure::Failed {
+                kind: SyncErrorKind::MessageGone,
+            },
+            Err(other) => return Err(other),
+        };
+        let store = self.open_store()?;
+        let copy = store
+            .moved_copy(MessageId(message_id))
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+        let folder = store
+            .get_message_header(MessageId(message_id))
+            .ok()
+            .flatten()
+            .map(|h| h.details.folder_id);
+        drop(store);
+        if let Some(copy) = copy {
+            self.fetch_body(copy.0)?;
+            return Ok(copy.0);
+        }
+        // Simply gone: refresh its folder so the stale row goes. Best effort;
+        // the next sync does it otherwise.
+        if let Some(folder) = folder {
+            let _ = self.sync_folder(folder.0);
+        }
+        Err(gone)
     }
 
     /// Downloads the message body once and keeps it for offline reading.

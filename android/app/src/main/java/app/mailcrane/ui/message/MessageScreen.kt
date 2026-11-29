@@ -343,12 +343,12 @@ fun MessageContent(
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(stringResource(errorText(state.kind)))
-                            // Moved or deleted: retrying can't bring it back (#748).
+                            // Moved or deleted (#748): Back first; Retry stays, as a server hiccup can look the
+                            // same (#962 review).
                             if (state.kind == SyncErrorKind.MESSAGE_GONE) {
                                 TextButton(onClick = onBack) { Text(stringResource(R.string.message_gone_back)) }
-                            } else {
-                                TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
                             }
+                            TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
                         }
                     }
                 is MessageState.Ready ->

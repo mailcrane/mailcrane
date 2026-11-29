@@ -290,16 +290,9 @@ class MessageViewModel
                     try {
                         var message = core.getMessage(messageId, remoteAllowed)
                         if (message.body is MessageBody.NotDownloaded) {
-                            try {
-                                core.fetchBody(messageId)
-                            } catch (e: SyncFailure.Failed) {
-                                // Gone from the server: a search hit or notification for a message moved since
-                                // (#748). Refresh its folder so the row goes, then look for where it went.
-                                if (e.kind == SyncErrorKind.MESSAGE_GONE) {
-                                    viewModelScope.launch { core.refreshFolder(message.folderId) }
-                                }
-                                throw e
-                            }
+                            // Moved on the server since it was indexed: the core opens the copy where it went,
+                            // and this shows it (#748).
+                            messageId = core.fetchBodyFollowing(messageId)
                             message = core.getMessage(messageId, remoteAllowed)
                         }
                         _state.value =
@@ -313,29 +306,9 @@ class MessageViewModel
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
                         }
                     } catch (e: SyncFailure.Failed) {
-                        val moved =
-                            if (e.kind == SyncErrorKind.MESSAGE_GONE) followedMove() else null
-                        if (moved != null) {
-                            messageId = moved
-                            load()
-                        } else {
-                            _state.value = MessageState.Failed(e.kind)
-                        }
+                        _state.value = MessageState.Failed(e.kind)
                     }
                 }
-        }
-
-        /** Where the message moved, once per opening (#748); null when it's simply gone. */
-        private var moveFollowed = false
-
-        private suspend fun followedMove(): Long? {
-            if (moveFollowed) return null
-            moveFollowed = true
-            return try {
-                core.movedCopy(messageId)?.takeIf { it != messageId }
-            } catch (e: SyncFailure) {
-                null
-            }
         }
 
         /** The user tapped "Load remote images". Applies to this message only. */

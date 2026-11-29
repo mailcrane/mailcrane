@@ -156,16 +156,19 @@ private class FakeMessageCore(
         downloaded = true
     }
 
-    /** Where the opened message moved, for [movedCopy] (#748); null when it's simply gone. */
+    /** Where the opened message moved, as the core's follow finds it (#748); null when it's simply gone. */
     var movedTo: Long? = null
 
-    override suspend fun movedCopy(messageId: Long): Long? {
-        calls += "movedCopy"
-        return movedTo
-    }
+    /** How often the view model asked the core to fetch with a move followed. */
+    var followed = 0
 
-    override suspend fun refreshFolder(folderId: Long) {
-        calls += "refresh"
+    override suspend fun fetchBodyFollowing(messageId: Long): Long {
+        followed++
+        if (messageId == ID && fetchFailure == SyncErrorKind.MESSAGE_GONE) {
+            movedTo?.let { return it }
+        }
+        fetchBody(messageId)
+        return messageId
     }
 
     override suspend fun markRead(messageId: Long) {
@@ -319,14 +322,13 @@ class MessageViewModelTest {
     @Test
     fun a_message_moved_on_the_server_opens_where_it_went() =
         runTest {
-            // #748: a search hit whose message was moved: its folder is refreshed and the copy opens.
+            // #748: a search hit whose message was moved: the core's follow opens the copy.
             val core = FakeMessageCore(downloaded = false)
             core.fetchFailure = SyncErrorKind.MESSAGE_GONE
             core.movedTo = 8
             val vm = messageViewModel(core)
             assertTrue(vm.state.value is MessageState.Ready)
-            assertTrue("refresh" in core.calls)
-            assertTrue("movedCopy" in core.calls)
+            assertEquals(1, core.followed)
         }
 
     @Test
@@ -336,7 +338,6 @@ class MessageViewModelTest {
             core.fetchFailure = SyncErrorKind.MESSAGE_GONE
             val vm = messageViewModel(core)
             assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
-            assertTrue("refresh" in core.calls)
             assertEquals(R.string.sync_error_message_gone, errorText(SyncErrorKind.MESSAGE_GONE))
         }
 

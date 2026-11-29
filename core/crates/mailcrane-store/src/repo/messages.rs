@@ -96,9 +96,11 @@ impl Store {
     /// The same message elsewhere in its account after it moved (#748): a
     /// row with the same `Message-ID`, and the same From address and Date
     /// (a `Message-ID` is sender-written, so it alone could open someone
-    /// else's message). Trash and Spam only when nothing else matches; then
-    /// Inbox, then Archive, then the rest, oldest row first. `None` when the
-    /// row has no `Message-ID` or nothing matches.
+    /// else's message), not hidden (deleted or moved here, still queued).
+    /// Another copy in the same folder last, then Trash and Spam only when
+    /// nothing else matches; then Inbox, then Archive, then the rest, oldest
+    /// row first. `None` when the row has no `Message-ID`, is no longer
+    /// stored, or nothing matches.
     pub fn moved_copy(&self, gone: MessageId) -> Result<Option<MessageId>, StoreError> {
         Ok(self
             .conn
@@ -108,9 +110,10 @@ impl Store {
                  JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
                  JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
                  WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
-                   AND m.deleted = 0 AND m.date = g.date \
+                   AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date \
                    AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
-                 ORDER BY CASE WHEN f.role IN ('trash', 'spam') THEN 1 ELSE 0 END, \
+                 ORDER BY CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
+                          CASE WHEN f.role IN ('trash', 'spam') THEN 1 ELSE 0 END, \
                           CASE f.role WHEN 'inbox' THEN 0 WHEN 'archive' THEN 1 ELSE 2 END, \
                           m.id \
                  LIMIT 1",

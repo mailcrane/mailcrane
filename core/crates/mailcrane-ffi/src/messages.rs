@@ -481,18 +481,6 @@ fn not_found() -> SyncFailure {
     }
 }
 
-/// Where a message that's gone moved to in its account (#748): the same
-/// `Message-ID`, From address and Date in another folder, so opening it can
-/// follow the move. `None` when there's no such copy.
-#[uniffi::export]
-pub fn moved_copy(db_path: String, message_id: i64) -> Result<Option<i64>, SyncFailure> {
-    let store = Store::open(&db_path).map_err(|_| storage())?;
-    Ok(store
-        .moved_copy(MessageId(message_id))
-        .map_err(|_| storage())?
-        .map(|m| m.0))
-}
-
 /// Percent-encodes everything except RFC 3986 unreserved characters, so a
 /// content id is one safe path segment.
 fn percent_encode(text: &str) -> String {

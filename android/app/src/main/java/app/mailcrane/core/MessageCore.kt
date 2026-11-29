@@ -60,13 +60,14 @@ interface MessageCore {
     suspend fun unsnooze(messageId: Long)
 
     /**
-     * Where a message that's gone moved to in its account (#748): the same Message-ID, From and Date in
-     * another folder, or null. @throws SyncFailure
+     * [fetchBody], following a move (#748): when the message is gone from the server but a copy is stored in
+     * another folder of its account, that copy's body is fetched and its id returned, to show instead. The core
+     * decides (AGENTS.md §9). @throws SyncFailure, MESSAGE_GONE when it's simply gone
      */
-    suspend fun movedCopy(messageId: Long): Long? = null
-
-    /** Refreshes [folderId] from the server, so a gone message's row goes (#748). Failures are ignored. */
-    suspend fun refreshFolder(folderId: Long) {}
+    suspend fun fetchBodyFollowing(messageId: Long): Long {
+        fetchBody(messageId)
+        return messageId
+    }
 
     /** The message's snooze, or null if it isn't snoozed. @throws SnoozeFailure */
     suspend fun snoozeInfo(messageId: Long): SnoozeInfo?
