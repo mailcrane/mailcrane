@@ -292,7 +292,8 @@ Within 3 minutes the lead checks that the seat checked in (`dev_sync_status`). I
 - **under 50 GB free:** a `DISK LOW` row, with the GB a sweep would reclaim. It counts as a flag;
 - **under 30 GB:** it also starts `disk-sweep.ps1 -Apply` through `heavy.ps1` by itself. The sweep waits for the heavy-job slot, so it never deletes during a build, and a second one doesn't start while the first is still waiting or running;
 - **under 10 GB:** it also prints `DISK CRITICAL`. The lead then tells the maintainer at once with an urgent `dev_notify_human` and pauses big builds (a script can't call Synapse).
-`-NoDisk` skips the check. `scripts/fleet/disk-watch.test.ps1` covers it with a fake free-space value.
+Also, `heavy.ps1` refuses a heavy job at once (exit 3, "disk: X GB free, run disk-sweep") while the drive has under 10 GB free, as a build would fail half-way; `disk-sweep.ps1` itself always runs.
+`-NoDisk` skips the check. `scripts/fleet/disk-watch.test.ps1` covers it with a fake free-space value, and `test-heavy.ps1` covers heavy's refusal.
 
 ## Known gaps
 
