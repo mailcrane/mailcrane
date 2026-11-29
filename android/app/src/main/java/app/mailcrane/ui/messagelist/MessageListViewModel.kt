@@ -105,6 +105,7 @@ class MessageListViewModel
         settings: AppSettings,
         @Assisted private val folderId: Long,
         private val clock: UndoClock,
+        private val handOff: UndoHandOff = UndoHandOff(),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -154,6 +155,18 @@ class MessageListViewModel
             _undoOffer.update { current ->
                 if (current == null || current.offeredAt <= offer.offeredAt) offer else current
             }
+        }
+
+        /** Undo offers a closed conversation handed to the list (#815). */
+        val handedOffers: StateFlow<UndoOffer?> = handOff.pending
+
+        /** Notices for swipes that completed after their conversation closed (#815). */
+        val handedNotices: Flow<Int> = handOff.notices
+
+        /** The list on screen takes a handed offer. */
+        fun takeHanded(offer: UndoOffer) {
+            takeOffer(offer)
+            handOff.taken(offer)
         }
 
         /** The screen is done with [offer]; a newer offer made meanwhile stays. */

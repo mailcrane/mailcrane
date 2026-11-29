@@ -68,11 +68,15 @@ internal class FakeThreadCore : MailboxCore {
         return if (threadId == THREAD) thread else emptyList()
     }
 
+    /** When set, a swipe's core call waits for it, as a slow one would (#815). */
+    var swipeGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     override suspend fun swipeAction(
         messageId: Long,
         action: MessageAction,
         undoable: Boolean,
     ) {
+        swipeGate?.await()
         actionFailure?.let { throw it }
         swiped += Triple(messageId, action, undoable)
         if (deleteRemoves && action == MessageAction.Delete) {

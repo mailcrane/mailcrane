@@ -7,13 +7,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.messagelist.TestUndoClock
+import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.theme.MailcraneTheme
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -37,9 +44,9 @@ class ConversationUndoHandOffTest {
                 thread = listOf(threadMessage(1))
                 deleteRemoves = true
             }
-        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), handOff)
         var closed = false
-        var handed: UndoOffer? = null
         compose.setContent {
             MailcraneTheme {
                 ConversationScreen(
@@ -47,7 +54,6 @@ class ConversationUndoHandOffTest {
                     title = "Lunch",
                     onBack = { closed = true },
                     onOpenMessage = {},
-                    onUndoHandOff = { handed = it },
                     viewModel = vm,
                 )
             }
@@ -56,7 +62,7 @@ class ConversationUndoHandOffTest {
         compose.runOnIdle { vm.swipe(threadMessage(1), SwipeAction.DELETE) }
         compose.waitForIdle()
         assertTrue("the empty conversation closed", closed)
-        assertEquals("its Undo went to the list", UndoOffer(1, SwipeAction.DELETE, 0), handed)
+        assertEquals("its Undo went to the list", UndoOffer(1, SwipeAction.DELETE, 0), handOff.pending.value)
         assertNull("and isn't left for the next opening", vm.undo.value.offer)
     }
 
@@ -64,9 +70,9 @@ class ConversationUndoHandOffTest {
     @Test
     fun leavingByBackHandsTheUndoToTheList() {
         val core = FakeThreadCore().apply { deleteRemoves = true }
-        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), handOff)
         var shown by mutableStateOf(true)
-        var handed: UndoOffer? = null
         compose.setContent {
             MailcraneTheme {
                 if (shown) {
@@ -75,7 +81,6 @@ class ConversationUndoHandOffTest {
                         title = "Lunch",
                         onBack = {},
                         onOpenMessage = {},
-                        onUndoHandOff = { handed = it },
                         viewModel = vm,
                     )
                 }
@@ -84,10 +89,10 @@ class ConversationUndoHandOffTest {
         compose.waitForIdle()
         compose.runOnIdle { vm.swipe(threadMessage(1), SwipeAction.DELETE) }
         compose.waitForIdle()
-        assertNull("still open (message 2 is left), so not handed yet", handed)
+        assertNull("still open (message 2 is left), so not handed yet", handOff.pending.value)
         shown = false
         compose.waitForIdle()
-        assertEquals(UndoOffer(1, SwipeAction.DELETE, 0), handed)
+        assertEquals(UndoOffer(1, SwipeAction.DELETE, 0), handOff.pending.value)
         assertNull("not left for the next opening", vm.undo.value.offer)
     }
 
@@ -96,9 +101,9 @@ class ConversationUndoHandOffTest {
     fun aMessageOpenedOverTheConversationKeepsItsUndo() {
         val core = FakeThreadCore().apply { deleteRemoves = true }
         val clock = TestUndoClock()
-        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, clock)
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, clock, handOff)
         var shown by mutableStateOf(true)
-        var handed: UndoOffer? = null
         compose.setContent {
             MailcraneTheme {
                 if (shown) {
@@ -107,7 +112,6 @@ class ConversationUndoHandOffTest {
                         title = "Lunch",
                         onBack = {},
                         onOpenMessage = {},
-                        onUndoHandOff = { handed = it },
                         // A message covers it: the conversation is still open.
                         closing = { false },
                         viewModel = vm,
@@ -121,14 +125,70 @@ class ConversationUndoHandOffTest {
         clock.now = 1_000
         shown = false
         compose.waitForIdle()
-        assertNull("not handed to the list", handed)
+        assertNull("not handed to the list", handOff.pending.value)
         val offer = vm.undo.value.offer
         assertEquals("kept for the return", UndoOffer(1, SwipeAction.DELETE, 0), offer)
         clock.now = 3_000
         assertEquals("shown again for what is left", UNDO_WINDOW_MS - 3_000, vm.undoTimeLeft(checkNotNull(offer)))
         shown = true
         compose.waitForIdle()
-        assertNull("still not handed", handed)
+        assertNull("still not handed", handOff.pending.value)
         compose.onNodeWithText("Undo").assertIsDisplayed()
+    }
+
+    /** #815: Back while the swipe is still in flight: its Undo reaches the list when it completes, not the conversation. */
+    @Test
+    fun aSwipeStillInFlightWhenTheConversationClosesHandsItsUndoOver() {
+        val gate = CompletableDeferred<Unit>()
+        val core = FakeThreadCore().apply { swipeGate = gate }
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), handOff)
+        var shown by mutableStateOf(true)
+        compose.setContent {
+            MailcraneTheme {
+                if (shown) {
+                    ConversationScreen(
+                        threadId = THREAD,
+                        title = "Lunch",
+                        onBack = {},
+                        onOpenMessage = {},
+                        viewModel = vm,
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { vm.swipe(threadMessage(1), SwipeAction.DELETE) }
+        shown = false
+        compose.waitForIdle()
+        assertNull("nothing yet: the call hasn't returned", handOff.pending.value)
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(UndoOffer(1, SwipeAction.DELETE, 0), handOff.pending.value)
+        assertNull("not left for the next opening", vm.undo.value.offer)
+    }
+
+    /** #815: a swipe completing after its window, or refused, after the close: no Undo; a refusal is said. */
+    @Test
+    fun aLateOrRefusedSwipeAfterTheCloseOffersNoUndoAndARefusalIsSaid() {
+        val gate = CompletableDeferred<Unit>()
+        val core = FakeThreadCore().apply { swipeGate = gate }
+        val clock = TestUndoClock()
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, clock, handOff)
+        vm.close()
+        vm.swipe(threadMessage(1), SwipeAction.DELETE)
+        clock.now = UNDO_WINDOW_MS
+        gate.complete(Unit)
+        compose.waitForIdle()
+        assertNull("past its window", handOff.pending.value)
+        // A refusal after the close is said through the list (the conversation's notices are gone with it).
+        core.swipeGate = null
+        core.actionFailure = ActionFailure.NoArchiveFolder()
+        vm.swipe(threadMessage(2), SwipeAction.DELETE)
+        compose.waitForIdle()
+        val notice = runBlocking { withTimeoutOrNull(1_000) { handOff.notices.first() } }
+        assertNotNull("the refusal reaches the list", notice)
+        assertNull(handOff.pending.value)
     }
 }

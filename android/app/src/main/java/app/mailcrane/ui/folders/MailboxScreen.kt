@@ -53,7 +53,6 @@ import app.mailcrane.ui.mailLayoutFor
 import app.mailcrane.ui.mailShortcuts
 import app.mailcrane.ui.message.MessageScreen
 import app.mailcrane.ui.messagelist.MessageListScreen
-import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.search.SearchScreen
 import kotlinx.coroutines.Job
@@ -148,7 +147,6 @@ fun MailboxScreen(
             var openThread by
                 NavLog.logged(rememberSaveable { mutableStateOf<Pair<Long, String>?>(null) }, "thread") { it?.first }
             // An Undo a conversation handed over as it closed, for the list to show (#571).
-            var handedUndo by remember { mutableStateOf<UndoOffer?>(null) }
             if (showManageFolders) {
                 BackHandler { showManageFolders = false }
                 ManageFoldersScreen(
@@ -311,7 +309,6 @@ fun MailboxScreen(
                             openMessage = it
                         },
                         onShownMessages = { threadOrder = it },
-                        onUndoHandOff = { handedUndo = it },
                         closing = { openThread == null || openMessage == null },
                     )
                     return
@@ -419,7 +416,6 @@ fun MailboxScreen(
                                 openMessage = it
                             },
                             onShownMessages = { threadOrder = it },
-                            onUndoHandOff = { handedUndo = it },
                             closing = { openThread == null || openMessage == null },
                         )
                     else ->
@@ -480,8 +476,6 @@ fun MailboxScreen(
                                 notice = notice,
                                 onNoticeShown = onNoticeShown,
                                 onShownMessages = { listOrder = it },
-                                handedUndo = handedUndo,
-                                onHandedUndoShown = { handedUndo = null },
                             )
                         }
                 }
