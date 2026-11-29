@@ -43,6 +43,8 @@ OUTPUT = ROOT / "static" / "admin-data.json"
 SCHEMA_FILE = ROOT / "data" / "admin-schema.json"
 # The website build's sparse checkout of main (privacy policy and screenshot goldens).
 MAIN_CHECKOUT = ROOT / ".policy"
+# The paths of main that the site is built from (build_privacy.py, export_screens.py).
+MAIN_PATHS = ("docs/privacy.md", "android/app/src/test/screenshots")
 SCHEMA_VERSION = 1
 
 RULES_ISSUE = 474
@@ -320,11 +322,11 @@ def reports(get: Get, fleet: str, now: datetime, dropped: Dropped) -> list[dict]
 
 def input_hash(data: dict) -> str:
     """A hash of everything but the build's own fields, for the skip check (#845)."""
-    content = {k: v for k, v in data.items() if k not in ("generated_at", "website_sha", "main_sha", "input_hash")}
+    content = {k: v for k, v in data.items() if k not in ("generated_at", "website_sha", "main_inputs", "input_hash")}
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def build(get: Get, now: datetime, fleet: str, website_sha: str | None, main_sha: str | None = None) -> dict:
+def build(get: Get, now: datetime, fleet: str, website_sha: str | None, main_inputs: str | None = None) -> dict:
     """The admin data. A section that fails is null and named in `errors`; the rest still builds."""
     dropped = Dropped()
     errors: list[str] = []
@@ -351,7 +353,7 @@ def build(get: Get, now: datetime, fleet: str, website_sha: str | None, main_sha
     data["errors"] = errors
     data["generated_at"] = iso(now)
     data["website_sha"] = website_sha if website_sha and re.fullmatch(r"[0-9a-f]{40}", website_sha) else None
-    data["main_sha"] = main_sha if main_sha and re.fullmatch(r"[0-9a-f]{40}", main_sha) else None
+    data["main_inputs"] = main_inputs if main_inputs and re.fullmatch(r"[0-9a-f]{64}", main_inputs) else None
     data["input_hash"] = input_hash(data)
     return data
 
@@ -433,13 +435,14 @@ def should_skip(fresh: object, deployed: object) -> bool:
     commit and the same /admin inputs.
 
     The website commit matters because GitHub replaces a pending run in a concurrency group with a
-    newer one, so a data_only run can stand in for a dropped push deploy (#845). The main commit
-    matters because a push to main that changes only the screenshot goldens or the privacy policy
-    reaches the site only through a data_only run (#865 review).
+    newer one, so a data_only run can stand in for a dropped push deploy (#845). main's inputs matter
+    because a push to main that changes only the screenshot goldens or the privacy policy reaches the
+    site only through a data_only run (#865 review). They're the object ids of those paths, not main's
+    commit, which changes on every merge and would make every such run deploy (#868 review).
     """
     if not isinstance(fresh, dict) or not isinstance(deployed, dict):
         return False
-    keys = ("website_sha", "main_sha", "input_hash")
+    keys = ("website_sha", "main_inputs", "input_hash")
     return all(fresh.get(key) for key in keys) and all(deployed.get(key) == fresh[key] for key in keys)
 
 
@@ -457,22 +460,34 @@ def skip_check(url: str, output: Path = OUTPUT) -> bool:
     return skip
 
 
-def checkout_head(folder: Path = MAIN_CHECKOUT) -> str | None:
-    """The commit of the build's checkout of main; None when there is none (a local build)."""
+def main_inputs(folder: Path = MAIN_CHECKOUT) -> str | None:
+    """A hash of the git object ids of MAIN_PATHS in the build's checkout of main.
+
+    It changes only when the privacy policy or a screenshot golden changes. None when there is no
+    checkout (a local build) or a path is missing, so the run never skips.
+    """
     try:
         done = subprocess.run(
-            ["git", "-C", str(folder), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20, check=False
+            ["git", "-C", str(folder), "rev-parse", *(f"HEAD:{path}" for path in MAIN_PATHS)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    sha = done.stdout.strip()
-    return sha if done.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+    ids = done.stdout.split()
+    if done.returncode != 0 or len(ids) != len(MAIN_PATHS):
+        return None
+    if not all(re.fullmatch(r"[0-9a-f]{40,64}", object_id) for object_id in ids):
+        return None
+    return hashlib.sha256(" ".join(ids).encode()).hexdigest()
 
 
 def main(output: Path = OUTPUT) -> int:
     now = datetime.now(timezone.utc)
     fleet = os.environ.get("FLEET_ACCOUNT", "").strip()
-    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), checkout_head())
+    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs())
     problems = check(data, load_schema())
     if problems:
         # Never publish a field outside the allow-list: write only the error.
