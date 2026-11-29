@@ -76,6 +76,14 @@ For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
 
+.PARAMETER NoDisk
+Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
+.worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
+heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer.
+
+.PARAMETER DiskFreeGB
+For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
+
 .PARAMETER NoBoard
 Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
 and board-gap tables, which need it: `seats` and `boardGaps` are empty, not every seat shown idle.
@@ -92,6 +100,9 @@ param(
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoBus,
+    # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
+    [switch] $NoDisk,
+    [double] $DiskFreeGB = -1,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach'),
     [string] $ProcessFile,
     [string] $SeatStateFile
@@ -1034,6 +1045,14 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
     $busOut | ForEach-Object { Write-Output $_ }
     $busDown = $busCode -ne 0
 }
+# The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
+$diskLow = $false
+if (-not $NoDisk -and -not $env:GITHUB_ACTIONS -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table'))) {
+    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
+    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
+    $diskLow = $LASTEXITCODE -eq 1
+    $diskOut | ForEach-Object { Write-Output $_ }
+}
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
 exit 0
