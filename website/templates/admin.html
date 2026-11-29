@@ -8,6 +8,7 @@
     <meta name="robots" content="noindex,nofollow">
     <link rel="stylesheet" href="{{ get_url(path='css/admin.css', cachebust=true) }}">
     <script src="{{ get_url(path='js/admin.js', cachebust=true) }}" defer></script>
+    <script src="{{ get_url(path='js/admin-data.js', cachebust=true) }}" defer></script>
 {% endblock head_extra %}
 {% block content %}
 <main class="page-wrap section-wrap admin" id="main">
@@ -20,6 +21,22 @@
     <button class="button button-small button-outline" id="admin-refresh" type="button">Refresh</button>
   </div>
   <p class="admin-error" id="admin-error" role="alert" hidden></p>
+
+  {#- #689: from /admin-data.json, which the website build generates from an
+      allow-list of public fields (scripts/update_admin.py). -#}
+  <section class="admin-card admin-card-first" aria-labelledby="admin-needs-title">
+    <h2 id="admin-needs-title">Needs a person</h2>
+    <div id="admin-needs"><noscript><p class="admin-empty">This page needs JavaScript.</p></noscript><p class="admin-empty">Loading…</p></div>
+  </section>
+
+  <section class="admin-cards" id="admin-cards" aria-label="Summary">
+    <p class="admin-empty">Loading…</p>
+  </section>
+
+  <section class="admin-card" aria-labelledby="admin-throughput-title">
+    <h2 id="admin-throughput-title">Throughput</h2>
+    <div id="admin-throughput"><p class="admin-empty">Loading…</p></div>
+  </section>
 
   <section class="admin-card" aria-labelledby="admin-reports-title">
     <h2 id="admin-reports-title">Reports</h2>
@@ -52,6 +69,11 @@
   <section class="admin-card" aria-labelledby="admin-release-title">
     <h2 id="admin-release-title">Release workflow</h2>
     <div id="admin-release"><p class="admin-empty">Loading…</p></div>
+  </section>
+
+  <section class="admin-card" aria-labelledby="admin-rules-title">
+    <h2 id="admin-rules-title">Rules</h2>
+    <div id="admin-rules"><p class="admin-empty">Loading…</p></div>
   </section>
 
   <section class="admin-card" aria-labelledby="admin-issues-title">

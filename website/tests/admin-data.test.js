@@ -1,0 +1,247 @@
+// DOM test for static/js/admin-data.js (#689), with a tiny local DOM shim
+// instead of jsdom (a new dependency is the maintainer's call). Run by
+// tests/test_admin_page.py, or directly: node --test tests/admin-data.test.js
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert");
+const path = require("node:path");
+
+// ---------- The shim: just what admin-data.js uses ----------
+
+class Element {
+  constructor(tag, ns) {
+    this.tagName = tag;
+    this.namespaceURI = ns || "http://www.w3.org/1999/xhtml";
+    this.children = [];
+    this.attributes = {};
+    this.listeners = {};
+    this.className = "";
+    this.hidden = false;
+    this.value = "";
+    this._text = "";
+  }
+  set textContent(value) {
+    this.children = [];
+    this._text = String(value);
+  }
+  get textContent() {
+    return this._text + this.children.map((c) => c.textContent).join("");
+  }
+  set innerHTML(_value) {
+    throw new Error("innerHTML must never be used");
+  }
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+  getAttribute(name) {
+    return this.attributes[name];
+  }
+  append(...nodes) {
+    nodes.forEach((n) => this.children.push(n));
+  }
+  replaceChildren(...nodes) {
+    this._text = "";
+    this.children = [...nodes];
+  }
+  addEventListener(type, handler) {
+    (this.listeners[type] = this.listeners[type] || []).push(handler);
+  }
+  fire(type) {
+    (this.listeners[type] || []).forEach((h) => h({ type }));
+  }
+  *walk() {
+    yield this;
+    for (const child of this.children) yield* child.walk();
+  }
+  findAll(predicate) {
+    return [...this.walk()].filter(predicate);
+  }
+}
+
+function makeDocument(ids) {
+  const roots = Object.fromEntries(ids.map((id) => [id, new Element("div")]));
+  return {
+    roots,
+    createElement: (tag) => new Element(tag),
+    createElementNS: (ns, tag) => new Element(tag, ns),
+    getElementById: (id) => roots[id] || null,
+  };
+}
+
+const AdminData = require(path.join(__dirname, "..", "static", "js", "admin-data.js"));
+
+const NOW = Date.parse("2026-11-29T12:00:00Z");
+const XSS = "<img src=x onerror=alert(1)>";
+
+function fixture() {
+  return {
+    schema: 1,
+    needs_human: [
+      { number: 11, title: XSS, kind: "pr", label: "needs-decision", since: "2026-11-29T09:00:00Z" },
+      { number: 10, title: "Pick the app name", kind: "issue", label: "needs-human", since: "2026-11-27T12:00:00Z" },
+    ],
+    needs_lead: [],
+    merged: {
+      today: 2,
+      hours_today: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      days: [
+        { date: "2026-11-23", count: 0 },
+        { date: "2026-11-24", count: 5 },
+        { date: "2026-11-25", count: 3 },
+        { date: "2026-11-26", count: 1 },
+        { date: "2026-11-27", count: 0 },
+        { date: "2026-11-28", count: 4 },
+        { date: "2026-11-29", count: 2 },
+      ],
+      open_to_merge_minutes: { median: 90, p90: 600, count: 3 },
+    },
+    ci: {
+      runs: 3,
+      failure_rate: 0.333,
+      median_minutes: 20,
+      main_latest: { sha: "b".repeat(40), conclusion: "failure", at: "2026-11-29T11:30:00Z", first_failed_step: "test: cargo test" },
+    },
+    rules: [
+      { number: 105, title: "Dequeue to hold back a queued PR", date: "2026-11-29T04:20:49Z" },
+      ...Array.from({ length: 14 }, (_, i) => ({ number: 104 - i, title: `Rule ${104 - i}`, date: null })),
+    ],
+    reports: [],
+    dropped: 1,
+    errors: [],
+    generated_at: "2026-11-29T11:54:00Z",
+    website_sha: "a".repeat(40),
+    main_inputs: null,
+    input_hash: "0".repeat(64),
+  };
+}
+
+const IDS = ["admin-needs", "admin-cards", "admin-throughput", "admin-rules"];
+
+function rendered(data, now = NOW) {
+  const doc = makeDocument(IDS);
+  AdminData.render(doc, data, now);
+  return doc;
+}
+
+test("a hostile title is shown as text, never as an element", () => {
+  const doc = rendered(fixture());
+  const needs = doc.roots["admin-needs"];
+  assert.ok(needs.textContent.includes(XSS));
+  for (const root of Object.values(doc.roots)) {
+    assert.strictEqual(root.findAll((e) => e.tagName === "img").length, 0);
+  }
+});
+
+test("links are built only from validated numbers", () => {
+  const data = fixture();
+  data.needs_human.push({ number: "javascript:alert(1)", title: "bad", kind: "pr", label: "needs-human", since: null });
+  const doc = rendered(data);
+  const links = doc.roots["admin-needs"].findAll((e) => e.tagName === "a").map((a) => a.href);
+  assert.deepStrictEqual(links, [
+    "https://github.com/mailcrane/mailcrane/pull/11",
+    "https://github.com/mailcrane/mailcrane/issues/10",
+  ]);
+});
+
+test("needs rows: newest first, 5 shown, the rest behind a toggle", () => {
+  const data = fixture();
+  data.needs_human = Array.from({ length: 8 }, (_, i) => ({
+    number: 100 + i, title: `Item ${i}`, kind: "issue", label: "needs-human",
+    since: new Date(NOW - (i + 1) * 3600000).toISOString().replace(".000", ""),
+  })).reverse(); // oldest first, as the data file has them
+  const root = rendered(data).roots["admin-needs"];
+  const lists = root.findAll((e) => e.tagName === "ul");
+  const items = lists[0].children;
+  assert.strictEqual(items[0].textContent.includes("#100"), true); // newest: 1 h
+  assert.deepStrictEqual(items.map((li) => li.hidden), [false, false, false, false, false, true, true, true]);
+  const toggle = root.findAll((e) => e.tagName === "button")[0];
+  assert.strictEqual(toggle.textContent, "Show 3 more");
+  toggle.fire("click");
+  assert.ok(items.every((li) => !li.hidden));
+  assert.strictEqual(toggle.textContent, "Show fewer");
+  toggle.fire("click");
+  assert.strictEqual(items[7].hidden, true);
+});
+
+test("needs rows show the label's age, and empty groups say so", () => {
+  const text = rendered(fixture()).roots["admin-needs"].textContent;
+  assert.ok(text.includes("3 h"), text);
+  assert.ok(text.includes("2 days"), text);
+  assert.ok(text.includes("Nothing waits for the lead."));
+  assert.ok(text.includes("#852"));
+});
+
+test("cards: merges, latency, CI with the failed step, data age", () => {
+  const text = rendered(fixture()).roots["admin-cards"].textContent;
+  assert.ok(text.includes("Merged today2"), text);
+  assert.ok(text.includes("median 90 min"), text);
+  assert.ok(text.includes("p90 10.0 h"), text);
+  assert.ok(text.includes("33 % failed of 3 runs"), text);
+  assert.ok(text.includes("failing test: cargo test"), text);
+  assert.ok(text.includes("6 min old"), text);
+  assert.ok(text.includes("1 item(s) hidden"), text);
+});
+
+test("the data age turns amber after 30 minutes and red after 60", () => {
+  // The data-age card is the last card.
+  const tones = (minutes) => {
+    const cards = rendered(fixture(), Date.parse("2026-11-29T11:54:00Z") + minutes * 60000).roots["admin-cards"].children;
+    return cards[cards.length - 1].className;
+  };
+  assert.strictEqual(tones(10), "admin-stat-card");
+  assert.strictEqual(tones(45), "admin-stat-card admin-stat-warn");
+  assert.strictEqual(tones(90), "admin-stat-card admin-stat-fail");
+});
+
+test("errors from the build are listed", () => {
+  const data = fixture();
+  data.errors = ["ci: RuntimeError"];
+  data.ci = null;
+  const text = rendered(data).roots["admin-cards"].textContent;
+  assert.ok(text.includes("Error: ci: RuntimeError"));
+});
+
+test("charts are SVG with a text summary", () => {
+  const doc = rendered(fixture());
+  const svgs = [...Object.values(doc.roots)].flatMap((r) => r.findAll((e) => e.tagName === "svg"));
+  assert.strictEqual(svgs.length, 2);
+  assert.ok(svgs.every((s) => s.namespaceURI === "http://www.w3.org/2000/svg"));
+  assert.ok(svgs[0].getAttribute("aria-label").includes("2026-11-24: 5"));
+  assert.strictEqual(svgs[1].findAll((e) => e.tagName === "rect").length, 24);
+});
+
+test("rules: the latest 10, then all with a search", () => {
+  const root = rendered(fixture()).roots["admin-rules"];
+  const [latest, toggle, all] = root.children;
+  assert.strictEqual(latest.children.length, 10);
+  assert.ok(latest.textContent.startsWith("105. Dequeue"));
+  assert.strictEqual(all.hidden, true);
+  toggle.fire("click");
+  assert.strictEqual(all.hidden, false);
+  const [search, count, list] = all.children;
+  assert.strictEqual(list.children.length, 15);
+  search.value = "dequeue queued";
+  search.fire("input");
+  assert.strictEqual(list.children.length, 1);
+  assert.strictEqual(count.textContent, "1 of 15 rules");
+});
+
+test("missing sections say they aren't available", () => {
+  const data = fixture();
+  data.rules = null;
+  data.merged = null;
+  data.needs_human = null;
+  const doc = rendered(data);
+  assert.ok(doc.roots["admin-rules"].textContent.includes("Not available"));
+  assert.ok(doc.roots["admin-throughput"].textContent.includes("Not available"));
+  assert.ok(doc.roots["admin-needs"].textContent.includes("Not available"));
+});
+
+test("a failed load shows an error instead of throwing", async () => {
+  const doc = makeDocument(IDS);
+  await AdminData.load(doc, async () => ({ ok: false, status: 404 }));
+  assert.ok(doc.roots["admin-cards"].textContent.includes("HTTP 404"));
+  await AdminData.load(doc, async () => ({ ok: true, json: async () => null }));
+  assert.ok(doc.roots["admin-cards"].textContent.includes("couldn't be loaded"));
+});

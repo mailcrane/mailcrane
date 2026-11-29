@@ -334,3 +334,84 @@ h4.admin-report-heading {
 .admin-sha code {
   font-size: 0.8rem;
 }
+
+/* #689: the sections built from /admin-data.json (js/admin-data.js). */
+.admin-subhead {
+  margin: 14px 0 6px;
+  font-size: 0.95rem;
+}
+
+.admin-subhead:first-child {
+  margin-top: 0;
+}
+
+.admin-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 18px;
+}
+
+@media (min-width: 720px) {
+  .admin-cards {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.admin-stat-card {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.admin-stat-warn {
+  border-color: var(--peach);
+}
+
+.admin-stat-fail {
+  border-color: var(--peach);
+  background: var(--peach-pale);
+}
+
+.admin-stat-title {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.admin-stat-value {
+  margin: 2px 0 6px;
+  font-size: 1.3rem;
+  font-weight: 700;
+}
+
+.admin-stat-card .admin-meta p {
+  margin: 2px 0 0;
+}
+
+.admin-bars {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  fill: var(--blue);
+}
+
+.admin-search {
+  width: 100%;
+  margin: 10px 0 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+/* .admin-row sets display: grid, which would beat the browser's [hidden] style (#689). */
+.admin-row[hidden],
+.admin-rules-all[hidden] {
+  display: none;
+}
