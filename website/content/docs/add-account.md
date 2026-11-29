@@ -5,7 +5,7 @@ template = "page.html"
 weight = 2
 +++
 
-Open the app and tap **Add account**. If you already have an account, open **Settings → Add account**.
+Open the app and tap **Add account**. If you already have an account, open **Settings → Add account**. [Settings](@/docs/settings.md) explains where everything else in Settings is.
 
 ## Automatic setup
 
