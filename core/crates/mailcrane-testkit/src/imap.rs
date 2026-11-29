@@ -951,6 +951,7 @@ async fn handle_imap_command(
         _ => format!("{tag} BAD unknown command\r\n"),
     };
     let response: Vec<u8> = uid_reply.unwrap_or_else(|| text_response.into_bytes());
+    let response = mailbox.spoil_flags(response).await;
     if faults.contains(&Fault::DropMidResponse) {
         if let Some(split) = response.len().checked_div(2) {
             stream

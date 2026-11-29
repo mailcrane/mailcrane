@@ -18,6 +18,7 @@ use std::time::Duration;
 const USER: &str = "alice@example.org";
 const PASSWORD: &str = "s3cret-value";
 const INBOX: &str = "INBOX";
+const FLAGGED: &str = r"\Flagged";
 
 /// Each strategy, the quirk that forces it, and what it reports.
 const STRATEGIES: [(Option<Quirk>, Strategy); 3] = [
@@ -847,12 +848,25 @@ async fn a_held_back_flag_change_is_applied_once_the_queued_action_is_gone() {
                     four.flags.flagged,
                     "the free one applies, {quirk:?} {nomodseq}"
                 );
-                // Below the held change: the old modseq, or none once a NOMODSEQ
-                // compare ran (never one the server hasn't vouched for, #659 review).
+                // #971: the cursor no longer waits for the held change, which is owed a
+                // re-read instead. It follows the server (none after a NOMODSEQ compare) and
+                // is never one the server hasn't vouched for (#659 review).
                 let saved = stored_modseq(&store, folder);
+                let server = mailbox
+                    .highest_modseq(INBOX)
+                    .await
+                    .and_then(|m| i64::try_from(m).ok());
                 assert!(
-                    saved == before || (nomodseq && saved.is_none()),
-                    "the modseq stays below the held change, {quirk:?} {nomodseq} round {round}: {saved:?}"
+                    saved == server || saved.is_none(),
+                    "the modseq follows the server, {quirk:?} {nomodseq} round {round}: {saved:?} vs {server:?}"
+                );
+                assert!(
+                    saved.is_none() || saved != before || before == server,
+                    "it moved on, {quirk:?} {nomodseq} round {round}"
+                );
+                assert!(
+                    store.owes_flags(id).expect("owed"),
+                    "the held message is owed, {quirk:?} {nomodseq} round {round}"
                 );
             }
 
@@ -1007,6 +1021,9 @@ enum Step {
     UndoDuringReplay(u8),
     Sync,
     ResetModseq,
+    /// #971: the next FETCH response carrying this stored message's flags can't be read, with
+    /// its UID kept (`true`) or left out (`false`); then a sync.
+    Unreadable(usize, bool),
 }
 
 const LOCAL_ACTIONS: [crate::actions::Action; 4] = [
@@ -1025,6 +1042,7 @@ fn step() -> impl proptest::strategy::Strategy<Value = Step> {
         1 => (0u8..24).prop_map(Step::UndoDuringReplay),
         2 => Just(Step::Sync),
         1 => Just(Step::ResetModseq),
+        1 => (any::<usize>(), any::<bool>()).prop_map(|(i, k)| Step::Unreadable(i, k)),
     ]
 }
 
@@ -1091,6 +1109,15 @@ async fn run_held(quirk: Option<Quirk>, steps: &[Step]) -> (Vec<RemoteFlags>, Ve
             // HIGHESTMODSEQ is still below the stored one. A change made between syncs and then
             // wiped by a reset that lands on the stored value can't be seen by any client
             // (RFC 7162 §3.1 relies on mod-sequences never going back), so it isn't generated.
+            Step::Unreadable(i, keep_uid) => {
+                let uids = store.list_uids(folder).expect("uids");
+                if let Some(uid) = uids.get(i.checked_rem(uids.len()).unwrap_or(0)).copied() {
+                    imap.mailbox().unreadable_flags_once(uid, *keep_uid).await;
+                }
+                sync_changes(&store, &mut session, &events, account, folder).await;
+                // Only within this sync: a message that didn't change sent no response to spoil.
+                imap.mailbox().disarm_unreadable().await;
+            }
             Step::ResetModseq => {
                 sync_changes(&store, &mut session, &events, account, folder).await;
                 imap.mailbox().reset_modseq(INBOX).await;
@@ -1136,6 +1163,110 @@ async fn a_flag_held_back_across_a_modseq_reset_is_not_lost() {
     for (quirk, _) in STRATEGIES {
         let (store, server) = run_held(quirk, &steps).await;
         assert_eq!(store, server, "{quirk:?}");
+    }
+}
+
+/// #971: an unreadable FETCH response for a stored message is owed a re-read, so a mod-sequence
+/// reset landing on the stored value can't hide the change it carried. Before, the old modseq was
+/// kept and the server was trusted to send the change again, which a reset prevents (RFC 7162
+/// §3.1.2.1).
+#[tokio::test]
+async fn a_skipped_response_survives_a_modseq_reset() {
+    for (quirk, strategy) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        // Mod-sequences start again at 1, and the sync follows them down.
+        mailbox.reset_modseq(INBOX).await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        mailbox.add_flag(INBOX, 2, "\\Flagged").await;
+        mailbox.unreadable_flags_once(2, true).await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        mailbox.reset_modseq(INBOX).await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{strategy:?}: the skipped change reached the store"
+        );
+        assert!(
+            store.flags_owed_ready(folder).expect("owed").is_empty(),
+            "{strategy:?}: paid"
+        );
+    }
+}
+
+/// #971, tricky input: a skipped message that is still owed (an action is queued on it) and then
+/// expunged on the server. The debt goes with the message (`ON DELETE CASCADE`): nothing is
+/// fetched for it again and again.
+#[tokio::test]
+async fn a_skipped_message_expunged_before_its_debt_is_paid_leaves_no_debt() {
+    for (quirk, strategy) in STRATEGIES {
+        let imap = fake(5, quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        let id = message_id(&store, folder, 2);
+        crate::actions::apply_action(
+            &store,
+            &[id],
+            crate::actions::Action::MarkRead,
+            ACTION_NOW,
+            &events,
+        )
+        .expect("applies");
+        mailbox.add_flag(INBOX, 2, FLAGGED).await;
+        mailbox.unreadable_flags_once(2, true).await;
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        mailbox.disarm_unreadable().await;
+        assert!(
+            store.owes_flags(id).expect("owed"),
+            "{strategy:?}: owed while queued"
+        );
+        mailbox.expunge(INBOX, 2).await;
+        assert!(crate::actions::undo(&store, id, &events).expect("undo"));
+        sync_changes(&store, &mut session, &events, account, folder).await;
+        assert!(
+            !store.owes_flags(id).expect("owed"),
+            "{strategy:?}: no debt left"
+        );
+        assert!(store.flags_owed_ready(folder).expect("ready").is_empty());
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{strategy:?}"
+        );
+    }
+}
+
+/// #971: a response without a UID could be any message, so nothing can be owed: no modseq is
+/// stored, and the next sync compares everything.
+#[tokio::test]
+async fn a_skip_without_a_uid_stores_no_modseq_and_the_next_sync_compares() {
+    for (quirk, strategy) in &STRATEGIES[..2] {
+        let imap = fake(5, *quirk, &[]).await;
+        let mailbox = imap.mailbox();
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        mailbox.add_flag(INBOX, 2, "\\Flagged").await;
+        mailbox.unreadable_flags_once(2, false).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, *strategy);
+        assert_eq!(stored_modseq(&store, folder), None, "{strategy:?}");
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Compare, "{strategy:?}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{strategy:?}"
+        );
     }
 }
 

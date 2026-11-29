@@ -1,0 +1,1 @@
+A flag change carried by a FETCH response that couldn't be read is no longer lost when the server resets its change counter: it is re-read instead, and the sync no longer waits behind changes held for queued actions.

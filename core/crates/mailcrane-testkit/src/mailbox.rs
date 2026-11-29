@@ -79,6 +79,9 @@ pub struct Mailbox {
 #[derive(Debug)]
 struct MailboxInner {
     folders: HashMap<String, Folder>,
+    /// Armed by [`Mailbox::unreadable_flags_once`]: (UID, whether the broken
+    /// response keeps its UID).
+    unreadable: Vec<(u32, bool)>,
 }
 
 impl Mailbox {
@@ -88,7 +91,10 @@ impl Mailbox {
             map.insert((*name).to_string(), Folder::new(raws.clone()));
         }
         Self {
-            inner: Arc::new(Mutex::new(MailboxInner { folders: map })),
+            inner: Arc::new(Mutex::new(MailboxInner {
+                folders: map,
+                unreadable: Vec::new(),
+            })),
             uidvalidity: Arc::new(AtomicU32::new(1)),
             notify: Arc::new(Notify::new()),
         }
@@ -240,6 +246,51 @@ impl Mailbox {
         if let Some(target) = inner.folders.get_mut(folder) {
             target.nomodseq = nomodseq;
         }
+    }
+
+    /// The next `FETCH` response that carries `uid`'s flags (a `UID FETCH`
+    /// or a QRESYNC `SELECT`) can't be read, once (#971). With `keep_uid`,
+    /// its `FLAGS` item is broken, so the client knows which message it lost
+    /// (`FetchMalformed { uid: Some(uid) }`); without, the `UID` item is left
+    /// out, so it could be any message (a `None` skip). The server's state is
+    /// unchanged.
+    pub async fn unreadable_flags_once(&self, uid: u32, keep_uid: bool) {
+        self.inner.lock().await.unreadable.push((uid, keep_uid));
+    }
+
+    /// Forgets every armed [`Self::unreadable_flags_once`] that hasn't fired.
+    pub async fn disarm_unreadable(&self) {
+        self.inner.lock().await.unreadable.clear();
+    }
+
+    /// Applies an armed [`Self::unreadable_flags_once`] to a reply about to be
+    /// written: the first line with that UID's flags is broken, and the arm is
+    /// used up.
+    pub(crate) async fn spoil_flags(&self, reply: Vec<u8>) -> Vec<u8> {
+        let mut inner = self.inner.lock().await;
+        if inner.unreadable.is_empty() {
+            return reply;
+        }
+        let Ok(mut text) = String::from_utf8(reply.clone()) else {
+            return reply;
+        };
+        let mut used = Vec::new();
+        for (i, (uid, keep_uid)) in inner.unreadable.iter().enumerate() {
+            let needle = format!("FETCH (UID {uid} FLAGS (");
+            if let Some(at) = text.find(&needle) {
+                let broken = if *keep_uid {
+                    format!("FETCH (UID {uid} FLAGS ((")
+                } else {
+                    "FETCH (FLAGS (".to_string()
+                };
+                text.replace_range(at..at + needle.len(), &broken);
+                used.push(i);
+            }
+        }
+        for i in used.into_iter().rev() {
+            inner.unreadable.remove(i);
+        }
+        text.into_bytes()
     }
 
     /// Forgets every mod-sequence, as a server that lost its database

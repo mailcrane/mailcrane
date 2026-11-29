@@ -52,6 +52,15 @@ impl Store {
         Ok(())
     }
 
+    /// Whether `message` is owed a re-read of its flags, queued action or not.
+    pub fn owes_flags(&self, message: MessageId) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
+            params![message.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The owed messages of `folder` that no queued action holds any more,
     /// with their UIDs: ready to have their flags read again.
     pub fn flags_owed_ready(&self, folder: FolderId) -> Result<Vec<(MessageId, u32)>, StoreError> {
