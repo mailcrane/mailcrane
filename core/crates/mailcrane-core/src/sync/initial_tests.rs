@@ -989,3 +989,19 @@ async fn only_an_explicit_login_rejection_asks_to_sign_in_again() {
         SyncErrorKind::LoginDisabled
     );
 }
+
+#[test]
+fn jmap_401_asks_to_sign_in_again_and_403_is_the_providers() {
+    // #766: HTTP 401 rejected the credentials; 403 knows the account but won't let it in; the
+    // network and 5xx stay temporary.
+    use mailcrane_jmap::JmapError as J;
+    assert_eq!(
+        SyncError::from(J::Unauthorized).kind(),
+        SyncErrorKind::SignInAgain
+    );
+    assert_eq!(
+        SyncError::from(J::Forbidden).kind(),
+        SyncErrorKind::AccountRefused
+    );
+    assert_eq!(SyncError::from(J::Network).kind(), SyncErrorKind::Network);
+}
