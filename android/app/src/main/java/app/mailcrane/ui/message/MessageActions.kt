@@ -26,6 +26,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderIcon
 import app.mailcrane.ui.folders.folderName
 
@@ -140,7 +141,7 @@ internal fun MoveDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.message_move_title)) },
         text = {
-            LazyColumn {
+            LazyColumn(flingBehavior = tapThroughFling()) {
                 items(items = folders, key = { it.id }) { folder ->
                     ListItem(
                         leadingContent = { Icon(painterResource(folderIcon(folder.role)), contentDescription = null) },

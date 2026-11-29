@@ -8,13 +8,16 @@ import androidx.compose.foundation.gestures.FlingBehavior
 import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
- * How slow a fling may get before it ends (#905). Below this it moves under about a pixel a frame: it looks
- * stopped, and the next tap should open the row under it.
+ * How slow a fling may get before it ends (#905): about 6 mm/s, or 2 px a frame on a density-3 screen at 60 Hz
+ * (under a pixel a frame only at about 1.5x). Slow enough to look stopped, so the next tap should open the row
+ * under it; tune it on a high-density device, where the cut is the most visible.
  */
 internal val FLING_STOP_SPEED = 40.dp
 
@@ -41,24 +44,34 @@ internal class TapThroughFling(
     private val stopSpeed: Float,
 ) : FlingBehavior {
     override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
-        if (abs(initialVelocity) <= stopSpeed) return 0f
+        // Too slow to fling: handed on unconsumed, to overscroll or a nested-scroll parent, as the default does.
+        if (abs(initialVelocity) <= stopSpeed) return initialVelocity
         var left = initialVelocity
         var last = 0f
-        AnimationState(initialValue = 0f, initialVelocity = initialVelocity).animateDecay(decay) {
-            val delta = value - last
-            val consumed = scrollBy(delta)
-            last = value
-            left = velocity
-            when {
-                // Hit an end: what's left goes to the overscroll effect, as the default does.
-                abs(delta - consumed) > 0.5f -> cancelAnimation()
-                // Looks stopped: end it, with nothing left over.
-                abs(velocity) < stopSpeed -> {
-                    left = 0f
-                    cancelAnimation()
+        // At scale 1 whatever the system's animator scale: with "Remove animations" on, a decay at scale 0
+        // jumps to its end in one frame. Compose's own fling does the same (#924 review).
+        withContext(FullSpeed) {
+            AnimationState(initialValue = 0f, initialVelocity = initialVelocity).animateDecay(decay) {
+                val delta = value - last
+                val consumed = scrollBy(delta)
+                last = value
+                left = velocity
+                when {
+                    // Hit an end: what's left goes to the overscroll effect, as the default does.
+                    abs(delta - consumed) > 0.5f -> cancelAnimation()
+                    // Looks stopped: end it, with nothing left over.
+                    abs(velocity) < stopSpeed -> {
+                        left = 0f
+                        cancelAnimation()
+                    }
                 }
             }
         }
         return left
     }
+}
+
+/** Animations at full speed, whatever the system's animator duration scale. */
+private object FullSpeed : MotionDurationScale {
+    override val scaleFactor: Float = 1f
 }
