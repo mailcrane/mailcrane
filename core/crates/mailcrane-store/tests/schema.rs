@@ -26,7 +26,10 @@ fn every_table_and_index_exists() -> R {
             "attachments",
             "correspondents",
             "drafts",
+            // Held-back flag changes owed a re-read (#708).
+            "flags_owed",
             "folders",
+            "held_syncs",
             // JMAP (M3-04).
             "jmap_emails",
             "jmap_mailboxes",
@@ -100,7 +103,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 28);
+    assert_eq!(store.schema_version()?, 29);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -111,7 +114,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 28);
+    assert_eq!(store.schema_version()?, 29);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
  * thread.
  */
 interface LiveUpdatesEngine {
-    /** Every account's id, or none if the database cannot be read. */
+    /** Every account's id, or, when they can't be read, the ones read last (#792). */
     fun accountIds(): List<Long>
 
     /** Starts live updates for [accountId]; returns whether they are running. */

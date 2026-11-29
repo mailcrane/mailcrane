@@ -214,6 +214,7 @@ impl Store {
         let tx = self.write_tx()?;
         let mut changed = 0usize;
         let mut held_back = 0usize;
+        let mut held_ids = Vec::new();
         {
             let mut delete =
                 tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
@@ -229,7 +230,7 @@ impl Store {
             // back as it was before the op, away from the server's, and only a
             // change asked for again brings the server's flags (#659 oracle).
             let mut held = tx.prepare(&format!(
-                "SELECT count(*) FROM messages WHERE folder_id = ?1 AND uid = ?2 \
+                "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2 \
                  AND {HAS_QUEUED_OP}"
             ))?;
             // A folder with nothing queued holds nothing back: skip the count (#659 review).
@@ -240,8 +241,11 @@ impl Store {
             )?;
             for f in flags {
                 if folder_has_ops {
-                    let n: i64 = held.query_row(params![folder.0, f.uid], |r| r.get(0))?;
-                    held_back = held_back.saturating_add(usize::try_from(n).unwrap_or(0));
+                    let ids = held.query_map(params![folder.0, f.uid], |r| r.get(0))?;
+                    for id in ids {
+                        held_ids.push(MessageId(id?));
+                        held_back = held_back.saturating_add(1);
+                    }
                 }
                 changed = changed.saturating_add(update.execute(params![
                     folder.0,
@@ -256,7 +260,11 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(RemoteApplied { changed, held_back })
+        Ok(RemoteApplied {
+            changed,
+            held_back,
+            held_ids,
+        })
     }
 
     /// Returns the header, or `None` if it doesn't exist.

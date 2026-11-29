@@ -26,6 +26,7 @@
 name: Debug latest
 
 on:
+  # zizmor: ignore[dangerous-triggers] only a passed CI run of a push to main in this repository; nothing is checked out or run, only that run's APK artifact is published (see above).
   workflow_run:
     workflows: [CI]
     types: [completed]

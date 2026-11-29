@@ -291,6 +291,7 @@ class ComposeViewModel
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        // Only hides the From picker (#792): the draft keeps its account.
                         emptyList()
                     }
                 val before = _state.value.fromAccountId

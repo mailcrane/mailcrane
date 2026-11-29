@@ -1,4 +1,4 @@
--- Schema v28: accounts the server signed out (#766). When a server rejects
+-- Schema v29: accounts the server signed out (#766). When a server rejects
 -- an account's credentials explicitly (IMAP [AUTHENTICATIONFAILED] or
 -- [EXPIRED], SMTP 535, JMAP 401, a refused OAuth refresh), the core records
 -- it here, per scope: receiving (sync, IDLE), sending (SMTP, the outbox) or
