@@ -40,7 +40,8 @@ private fun SemanticsNode.all(): List<SemanticsNode> = listOf(this) + children.f
  * - every clickable control has a label (text, content description or state);
  * - every clickable control's touch area is at least [MIN_TOUCH] in both directions;
  * - there is at least one heading, unless [needsHeading] is false;
- * - no text is cut off vertically (its layout overflows its height), which large font sizes cause.
+ * - no text is cut off vertically (its layout overflows its height), which large font sizes cause;
+ * - no line breaks inside a word ([brokenWords]), which a squeezed layout causes at large text (#995, #728).
  */
 fun ComposeContentTestRule.assertAccessible(
     screen: String,
@@ -70,6 +71,9 @@ fun ComposeContentTestRule.assertAccessible(
         val layouts = mutableListOf<TextLayoutResult>()
         c.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
         if (layouts.any { it.didOverflowHeight }) problems += "text cut off: ${node.describe()}"
+        for (broken in layouts.flatMap(::brokenWords)) {
+            problems += "word broken across lines: \"$broken\" in ${node.describe()}"
+        }
     }
     if (needsHeading && nodes.none { it.config.contains(SemanticsProperties.Heading) }) {
         problems += "no heading on the screen"
@@ -77,4 +81,33 @@ fun ComposeContentTestRule.assertAccessible(
     if (problems.isNotEmpty()) {
         throw AssertionError("$screen has accessibility problems:\n" + problems.joinToString("\n") { "  - $it" })
     }
+}
+
+/** A token this long, or address- or URL-like, may break anywhere: it can't fit a narrow line anyway. */
+private const val LONG_TOKEN = 18
+
+private fun mayBreakAnywhere(token: String) = token.length > LONG_TOKEN || token.any { it in "/@.:_" }
+
+/**
+ * The words of [layout] broken across lines (#995, #728): every line but the last must end at whitespace, a
+ * hyphen or a soft hyphen, unless the word it cuts may break anywhere ([mayBreakAnywhere]: a long address or
+ * link). Each found as the cut word with `|` where it breaks.
+ */
+internal fun brokenWords(layout: TextLayoutResult): List<String> {
+    val text = layout.layoutInput.text.text
+    val found = mutableListOf<String>()
+    for (line in 0 until layout.lineCount - 1) {
+        val end = layout.getLineEnd(line)
+        if (end <= 0 || end >= text.length) continue
+        val before = text[end - 1]
+        val after = text[end]
+        if (before.isWhitespace() || after.isWhitespace() || before == '-' || before == '­') continue
+        var start = end
+        while (start > 0 && !text[start - 1].isWhitespace()) start--
+        var stop = end
+        while (stop < text.length && !text[stop].isWhitespace()) stop++
+        val word = text.substring(start, stop)
+        if (!mayBreakAnywhere(word)) found += text.substring(start, end) + "|" + text.substring(end, stop)
+    }
+    return found
 }

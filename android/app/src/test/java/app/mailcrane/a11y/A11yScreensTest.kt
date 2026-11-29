@@ -113,6 +113,8 @@ class A11yScreensTest {
         for (scale in listOf(1f, 2f)) {
             fontScale = scale
             compose.waitForIdle()
+            // Checked: this loop rendered each scale but never asserted anything (since #329, found by #995).
+            compose.assertAccessible("$screen at ${scale}x")
         }
     }
 
@@ -139,6 +141,36 @@ class A11yScreensTest {
             run {
                 MessageContent(
                     state = MessageState.Ready(detail, remoteAllowed = false),
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                    folders = folders,
+                )
+            }
+        }
+
+    /** #995: the remote-images banner and the reply bar wrap between words at large text. */
+    @Test
+    fun messageWithTheRemoteImagesBanner() =
+        checkAtBothScales("message with the remote-images banner") {
+            run {
+                MessageContent(
+                    state =
+                        MessageState.Ready(
+                            detail.copy(
+                                body =
+                                    MessageBody.Html(
+                                        html = "<p>Hello</p>",
+                                        remoteBlocked = 2u,
+                                        trackersRemoved = 0u,
+                                        trackers = emptyList(),
+                                        links = emptyList(),
+                                    ),
+                            ),
+                            remoteAllowed = false,
+                        ),
                     onBack = {},
                     onRetry = {},
                     onLoadRemoteImages = {},
@@ -176,6 +208,7 @@ class A11yScreensTest {
             for (scale in listOf(1f, 2f)) {
                 fontScale = scale
                 compose.waitForIdle()
+                compose.assertAccessible("settings group $each at ${scale}x")
             }
         }
     }

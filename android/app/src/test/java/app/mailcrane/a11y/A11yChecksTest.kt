@@ -4,8 +4,12 @@ import android.app.Application
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -26,6 +30,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /** [assertAccessible] catches each kind of problem it claims to, so a passing screen means something. */
+@OptIn(ExperimentalLayoutApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class A11yChecksTest {
@@ -80,5 +85,46 @@ class A11yChecksTest {
         val found = problems()
         assertTrue(found, found.contains("text cut off"))
         assertTrue(found, found.contains("no heading"))
+    }
+
+    // #995: no line break inside a word.
+
+    @Test
+    fun aWordSqueezedIntoANarrowColumnIsCaught() {
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Row(Modifier.width(120.dp)) {
+                    Text("Remote images are hidden", fontSize = 32.sp, modifier = Modifier.weight(1f))
+                    Text("Load remote images", fontSize = 32.sp)
+                }
+            }
+        }
+        assertTrue(problems().contains("word broken across lines"))
+    }
+
+    @Test
+    fun textThatWrapsBetweenWordsPasses() {
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                FlowRow(Modifier.width(200.dp)) {
+                    Text("Remote images are hidden", fontSize = 16.sp)
+                    Text("Load remote images", fontSize = 16.sp)
+                }
+            }
+        }
+        compose.assertAccessible("wrapped")
+    }
+
+    @Test
+    fun anAddressTooLongForTheLineMayBreak() {
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Text("averylongaddress@example.org", fontSize = 24.sp, modifier = Modifier.width(80.dp))
+            }
+        }
+        compose.assertAccessible("address")
     }
 }
