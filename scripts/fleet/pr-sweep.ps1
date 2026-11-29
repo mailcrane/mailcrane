@@ -43,6 +43,10 @@ table (default): the tables above, for people. json: one JSON object on stdout a
 `generatedAt`, `repo`, `prs` (the PR rows), `issues`, `decisions`, `seats` and `boardGaps`, for the
 website's /admin board (#689), so its stage and flag rules are this script's and nowhere else.
 
+.PARAMETER NoBus
+Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
+it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
+
 .PARAMETER NoBoard
 Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
 and board-gap tables, which need it: `seats` and `boardGaps` are empty, not every seat shown idle.
@@ -55,7 +59,9 @@ param(
     [string] $Json,
     [datetime] $Now = [datetime]::UtcNow,
     [ValidateSet('table', 'json')] [string] $Out = 'table',
-    [switch] $NoBoard
+    [switch] $NoBoard,
+    # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
+    [switch] $NoBus
 )
 $ErrorActionPreference = 'Stop'
 $gh = if ($env:PR_SWEEP_GH) { $env:PR_SWEEP_GH } else { 'gh' }
@@ -541,6 +547,14 @@ if ($decisions.Count -gt 0) {
     $decisions | Format-Table -AutoSize -Wrap Item, Age, Seat, Title, Flag | Out-String -Width 220 | Write-Output
     $decisions | Where-Object { $_.Alert } | ForEach-Object { Write-Output $_.Alert }
 }
+# The Synapse bus (#883): up, restarted (post the alert line it prints), or down.
+$busDown = $false
+if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
+    $busOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bus-watchdog.ps1')
+    $busCode = $LASTEXITCODE
+    $busOut | ForEach-Object { Write-Output $_ }
+    $busDown = $busCode -ne 0
+}
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0) { exit 1 }
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown) { exit 1 }
 exit 0
