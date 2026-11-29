@@ -1,5 +1,7 @@
-# Keeps the project board's Status and Seat current (#753), so nobody runs
-# project-sync.ps1 by hand and the lead's sweep sees which seats are idle.
+# Keeps both project boards current (#753, #1015), so nobody runs
+# project-sync.ps1 by hand and the lead's sweep sees which seats are idle: each
+# item on its board (the app board, or "Mailcrane fleet" for pipeline work), with
+# its Status and Seat, and Done once it's closed or merged (docs/board.md).
 #
 # It runs scripts/fleet/board-sync.ps1 from main, which reconciles the whole
 # board from GitHub's own state: a PR's draft, ready and QA labels give its
@@ -39,7 +41,9 @@ jobs:
   sync:
     if: github.repository == 'mailcrane/mailcrane'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Writes are paced (board-sync.ps1 -WritePauseMs) so a big move, like the first run after #1015,
+    # doesn't trip GitHub's secondary limit; a run that times out carries on where the next one starts.
+    timeout-minutes: 20
     permissions:
       contents: read
     env:

@@ -185,11 +185,34 @@ items(first: 100__AFTER__) {
         }
       }
 '@
-$boardPart = "  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
+$boardPart = "  organization(login: `$o) {`n    fleetBoards: projectsV2(first: 20, query: `"Mailcrane fleet`") { nodes { number title closed } }`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
 # Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
 $query = $query.Replace('__BOARD__', $(if ($NoBoard) { '' } else { $boardPart }))
+# A page of another board by its number (the fleet board), with an optional cursor.
+$numberedBoardQuery = "query(`$o: String!, `$pn: Int!, `$after: String) {`n  organization(login: `$o) {`n    projectV2(number: `$pn) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
 # One further page of the board, after a cursor.
 $boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
+
+# The fleet board's items, every page (#1015): pipeline work moved off project 1, and the seat and
+# board-gap signals read both boards. $FetchPage takes the board's number and a cursor ('' for the first
+# page) and returns that page's `items` (pageInfo and nodes), or $null. Its items join $Data's project
+# items, so the rest of the sweep reads one list. No fleet board (by title, board-route.ps1): nothing.
+function Add-FleetBoardItems($Data, [scriptblock] $FetchPage, [int] $MaxPages = 20) {
+    $org = $Data.data.organization
+    if (-not $org -or -not $org.projectV2) { return }
+    $fleet = @($org.fleetBoards.nodes | Where-Object { $_ -and $_.title -eq $FleetBoardTitle -and -not $_.closed }) | Select-Object -First 1
+    if (-not $fleet) { return }
+    $all = @($org.projectV2.items.nodes)
+    $cursor = ''
+    for ($i = 0; $i -lt $MaxPages; $i++) {
+        $page = & $FetchPage ([int]$fleet.number) $cursor
+        if (-not $page) { break }
+        $all += @($page.nodes)
+        if (-not $page.pageInfo -or -not $page.pageInfo.hasNextPage -or -not $page.pageInfo.endCursor) { break }
+        $cursor = "$($page.pageInfo.endCursor)"
+    }
+    $org.projectV2.items.nodes = $all
+}
 
 # Appends the board's further pages to $Data's items. $FetchPage takes a cursor and returns that page's
 # `items` object (pageInfo and nodes), or $null when it can't be read. Pure but for $FetchPage, so the
@@ -823,6 +846,7 @@ function Get-MigrationClashes($Data) {
 }
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'board-route.ps1')
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -846,6 +870,17 @@ if ($Json) {
             $pageFile = [IO.Path]::GetTempFileName()
             [IO.File]::WriteAllText($pageFile, $boardPageQuery)
             try { $pageRaw = Invoke-Gh @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-f', "after=$After") }
+            finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
+            if (-not $pageRaw) { return $null }
+            ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
+        }
+        Add-FleetBoardItems $data {
+            param($Number, $After)
+            $pageFile = [IO.Path]::GetTempFileName()
+            [IO.File]::WriteAllText($pageFile, $numberedBoardQuery)
+            $vars = @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-F', "pn=$Number")
+            if ($After) { $vars += @('-f', "after=$After") }
+            try { $pageRaw = Invoke-Gh $vars }
             finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
             if (-not $pageRaw) { return $null }
             ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
