@@ -869,4 +869,37 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="search_syn_filters">filters</string>
     <string name="search_syn_password">password</string>
     <string name="search_syn_log_in">sign in, log in, login</string>
+    <!-- Account page (#772 part 3) -->
+    <string name="account_page_status">%1$s · %2$s</string>
+    <string name="account_page_status_signed_in">Signed in</string>
+    <string name="account_page_status_sign_in_again">Sign in again</string>
+    <string name="account_page_protocol_imap">IMAP</string>
+    <string name="account_page_protocol_jmap">JMAP</string>
+    <string name="account_page_sign_in_header">Sign-in</string>
+    <string name="account_page_sign_in_google">Signs in with Google</string>
+    <string name="account_page_sign_in_password">Signs in with a password</string>
+    <string name="account_page_update_password">Update password</string>
+    <string name="account_page_update_password_later">Changing the password here isn’t available yet.</string>
+    <string name="account_page_notifications_header">Notifications</string>
+    <string name="account_page_notifications_summary">Sound, vibration and how they show, in your phone’s settings</string>
+    <string name="account_page_rules_header">Rules</string>
+    <plurals name="account_page_rules_count">
+        <item quantity="one">%1$d rule</item>
+        <item quantity="other">%1$d rules</item>
+    </plurals>
+    <string name="account_page_rules_unknown">See this account’s rules</string>
+    <string name="account_page_server_header">Server settings</string>
+    <string name="account_page_server_summary">The servers this account connects to</string>
+    <string name="account_page_server_read_only">These are the settings the account was added with. They can’t be changed here.</string>
+    <string name="account_page_server_incoming_imap">Incoming mail (IMAP)</string>
+    <string name="account_page_server_incoming_jmap">Mail server (JMAP)</string>
+    <string name="account_page_server_outgoing">Outgoing mail (SMTP)</string>
+    <string name="account_page_server_host">Server</string>
+    <string name="account_page_server_port">Port</string>
+    <string name="account_page_server_security">Security</string>
+    <string name="account_page_server_username">Username</string>
+    <string name="account_page_security_tls">SSL/TLS</string>
+    <string name="account_page_security_starttls">STARTTLS</string>
+    <string name="account_page_server_failed">Couldn’t read this account’s server settings.</string>
+    <string name="account_page_details_failed">Couldn’t read how this account signs in.</string>
 </resources>

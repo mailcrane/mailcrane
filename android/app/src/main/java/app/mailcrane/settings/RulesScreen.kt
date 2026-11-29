@@ -1,5 +1,6 @@
 package app.mailcrane.settings
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -454,6 +455,8 @@ fun RulesScreen(
     LaunchedEffect(state.folders) { editing = editing?.withoutVirtualTargets(state.folders) }
     val draft = editing
     if (draft != null) {
+        // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
+        BackHandler { editing = null }
         RuleEditor(
             draft = draft,
             folders = state.folders,
