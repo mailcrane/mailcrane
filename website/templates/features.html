@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
 {% set features = load_data(path="data/features.json") %}
+{#- Screenshots: the hand-placed ones, plus the app's screenshot goldens that scripts/export_screens.py copies (#710). -#}
 {% set screens = load_data(path="data/screens.json") %}
+{% set goldens = load_data(path="data/golden-screens.json") %}
 <main class="page-wrap section-wrap page-wide" id="main">
   <p class="eyebrow">Features</p>
   <h1 class="page-title">Everything you need. <span>Nothing watching you.</span></h1>
@@ -43,16 +45,16 @@
             {% if item.screens %}
             <ul class="feature-shots">
               {% for file in item.screens %}
-              {% for screen in screens %}{% if screen.file == file %}
+              {% for list in [screens, goldens] %}{% for screen in list %}{% if screen.file == file %}
               <li>
                 <figure>
                   <div class="phone-frame phone-{{ screen.theme }}">
-                    <img src="{{ get_url(path='screens/' ~ screen.file) }}" alt="{{ screen.alt }}" width="1080" height="2400" loading="lazy" decoding="async">
+                    <img src="{{ get_url(path='screens/' ~ screen.file) }}" alt="{{ screen.alt }}" width="{{ screen.width | default(value=1080) }}" height="{{ screen.height | default(value=2400) }}" loading="lazy" decoding="async">
                   </div>
                   <figcaption>{{ screen.caption }}{% if screen.theme == "dark" %} <span class="theme-tag">Dark</span>{% endif %}</figcaption>
                 </figure>
               </li>
-              {% endif %}{% endfor %}
+              {% endif %}{% endfor %}{% endfor %}
               {% endfor %}
             </ul>
             {% else %}
