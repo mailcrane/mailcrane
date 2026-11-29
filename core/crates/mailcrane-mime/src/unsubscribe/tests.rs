@@ -85,6 +85,14 @@ fn dkim_results() {
     assert!(
         dkim_pass_domains("mx.example.org; dkim=none (dkim=pass header.d=example.net)").is_empty()
     );
+    // Nor can a `;` inside a quoted, sender-written value (#1032): it isn't a result separator.
+    assert_eq!(
+        dkim_pass_domains(
+            "mx.example.org; spf=pass smtp.mailfrom=\"x; dkim=pass header.d=bank.example \
+             \"@evil.example; dkim=pass header.d=evil.example"
+        ),
+        ["evil.example"]
+    );
 }
 
 #[test]

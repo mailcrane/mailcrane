@@ -42,6 +42,11 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'merge' -and $args[2] -eq '20') {
     Write-Error -Message 'GraphQL: refusing to allow a GitHub App to create or update workflow without workflows permission'
     exit 1
 }
+if ($args[0] -eq 'pr' -and $args[1] -eq 'view' -and (Test-Path (Join-Path $d "ratelimit-$($args[2])"))) {
+    # Write-Error, not [Console]::Error: merge.ps1 runs this fake in-process, where only the error
+    # stream reaches gh-call's 2> capture.
+    Write-Error -Message 'HTTP 429: API rate limit exceeded (https://api.github.com/graphql)'; exit 1
+}
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { Get-Content -Raw (Join-Path $d "pr-$($args[2]).json"); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/statuses') {
     $f = Join-Path $d "status-$($Matches[1]).json"
@@ -205,6 +210,18 @@ try {
     $code = $LASTEXITCODE
     $env:MERGE_FLEET_ACCOUNT = 'fleet-account'
     Check ($code -eq 2 -and -not (Test-Path $changes) -and $out -match 'MERGE_FLEET_ACCOUNT is empty') "no fleet account: nothing queued (got $code):`n$out"
+
+    # #1019, rule 128: GitHub's rate limit stops merge.ps1 on the first PR (exit 3); auto-queue stops there.
+    Set-Content -LiteralPath (Join-Path $dir 'ratelimit-1') -Value 'x'
+    $env:FLEET_GH_RATE_WAIT_SECONDS = '0'
+    Remove-Item -LiteralPath $changes -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script) -join "`n"
+    $code = $LASTEXITCODE
+    Remove-Item Env:\FLEET_GH_RATE_WAIT_SECONDS
+    Remove-Item -LiteralPath (Join-Path $dir 'ratelimit-1')
+    $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
+    Check ($code -eq 0 -and $out -match "auto-queue: rate-limited::GitHub's rate limit stopped merge.ps1 on #1") "a rate-limited merge.ps1 (exit 3) is reported (exit $code):`n$out"
+    Check (@($lines | Where-Object { $_ -match '^pr merge' }).Count -eq 0 -and $out -notmatch 'auto-queue: #7 ') "and no later PR is tried that run (changes: $($lines -join ' | '))"
 } finally {
     Remove-Item Env:\AUTO_QUEUE_GH, Env:\MERGE_PS1_GH, Env:\MERGE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

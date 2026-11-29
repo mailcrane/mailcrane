@@ -63,7 +63,8 @@ function Exit-Error([string] $Why) {
 # gh, with its output as text; $null when it failed.
 # gh, with one retry on an HTTP 5xx and its status printed on any failure (gh-call.ps1, #960).
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
-function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
+# -Once: no 5xx retry, for a comment, which a retry could post twice.
+function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 
 # Free text goes to gh through a file, never as an argument: Windows PowerShell 5.1 doesn't escape
 # embedded double quotes for native programs, so a body with " was split (#811).
@@ -154,7 +155,7 @@ if ($DryRun) {
     exit 0
 }
 $file = New-BodyFile $body
-$posted = $null -ne (Invoke-Gh @('issue', 'comment', "$Issue", '--repo', $Repo, '--body-file', $file))
+$posted = $null -ne (Invoke-Gh @('issue', 'comment', "$Issue", '--repo', $Repo, '--body-file', $file) -Once)
 Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
 if (-not $posted) {
     Exit-Error "the closing comment couldn't be posted, so #$Issue stays open"

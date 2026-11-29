@@ -187,7 +187,12 @@ jobs:
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
                 .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
-                .github/workflows/* | .github/actions/*) workflows=true; other=true ;;
+                # Only ci.yml and its actions mean every job (#1031): another workflow file is
+                # fleet work, linted here and checked by zizmor in security.yml.
+                .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
+                .github/workflows/*) fleet_files=true ;;
+                # CI's own helper scripts (pr_checks.py and the like); their tests run in lint.
+                scripts/*.py) fleet_files=true ;;
                 */*) other=true ;;
                 *.md) ;;
                 *) other=true ;;
@@ -270,6 +275,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      # Only to start the QA gate when it adds needs-qa (#1045); no build code runs in this job.
+      actions: write
     steps:
       # main's rules, not the PR's (see the top of this file).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -278,6 +285,7 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - name: Label by path
+        id: label
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -324,6 +332,10 @@ jobs:
           fi
           want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" | paste -sd, -)"
           echo "labels: ${want:-none}"
+          # Whether this run newly adds needs-qa: then the next step starts the QA gate (#1045). A PR
+          # that already had it gets the gate from its own pushes (qa-gate.yml's synchronize trigger).
+          had_qa=false
+          if gh_retry api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx 'needs-qa'; then had_qa=true; fi
           [ -z "$want" ] && exit 0
           # qa-light never stays beside needs-qa: it would let the change past qa-gate.
           if printf '%s' "$want" | grep -q 'needs-qa'; then
@@ -331,6 +343,27 @@ jobs:
           else
             gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want"
           fi
+          # Only once the label is really on the PR: the gate reads the labels, and started after a
+          # failed edit it would post success for a head that needs QA.
+          if printf '%s' "$want" | grep -q 'needs-qa' && [ "$had_qa" = false ]; then
+            echo "qa_added=true" >> "$GITHUB_OUTPUT"
+          fi
+      # Starts the QA gate when this run newly added needs-qa (#1045), instead of the gate running after
+      # every CI run. The label raises no event (the workflow token added it); a dispatch does run.
+      - name: Start the QA gate
+        if: steps.label.outputs.qa_added == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          for try in 1 2; do
+            if gh workflow run qa-gate.yml --repo "$REPO" -f pr="$PR"; then echo "QA gate started for #$PR"; exit 0; fi
+            echo "::warning title=QA gate::couldn't start it for #$PR (try $try)"
+            [ "$try" = 1 ] && sleep 10
+          done
+          exit 1
 
   lint:
     needs: changes

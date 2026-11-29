@@ -1,0 +1,1 @@
+CI uses fewer runners: other workflow files and CI's helper scripts no longer start the full build, Maestro leaves the merge queue, and board sync runs every 15 minutes instead of on every event (#1031, part 1).

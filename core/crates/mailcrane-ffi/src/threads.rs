@@ -27,6 +27,10 @@ pub struct ThreadSummary {
     /// The colour flags of its messages here, each once (#262).
     #[uniffi(default = [])]
     pub colour_flags: Vec<crate::actions::ColourFlag>,
+    /// The colour flags every one of its messages here has (#944 review): the
+    /// ones ticked when it is selected.
+    #[uniffi(default = [])]
+    pub colour_flags_on_all: Vec<crate::actions::ColourFlag>,
 }
 
 /// Most rows returned at once.
@@ -66,6 +70,7 @@ pub fn list_threads(
             is_flagged: t.is_flagged,
             newest_message_id: t.newest_message_id.0,
             colour_flags: crate::actions::ColourFlag::union_of(&t.keywords_json),
+            colour_flags_on_all: crate::actions::ColourFlag::on_every(&t.keywords_json),
         })
         .collect())
 }

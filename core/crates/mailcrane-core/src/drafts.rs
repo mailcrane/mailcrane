@@ -20,6 +20,10 @@ use mailcrane_store::{
     ServerCopy, Store, StoreError,
 };
 
+mod fields;
+pub(crate) use fields::{attachments_in, text_fields_of_compose};
+pub use fields::{compose_of_fields, fields_of_compose};
+
 use crate::actions::backoff_secs;
 use crate::compose::reply::format_entry;
 use crate::sync::SyncError;
@@ -84,7 +88,9 @@ pub fn save_draft(
     }
 }
 
-/// The compose fields of a parsed message, for a draft from the server.
+/// The compose fields of a parsed message, for a draft from the server: its
+/// attachments too (#975). A server copy has only HTML for its formatting,
+/// which isn't read back, so it opens as plain text.
 fn fields_of(raw: &[u8]) -> DraftFields {
     let parsed = parse_message(raw).unwrap_or_default();
     DraftFields {
@@ -96,6 +102,9 @@ fn fields_of(raw: &[u8]) -> DraftFields {
         body: parsed.text_plain.unwrap_or_default(),
         in_reply_to: parsed.in_reply_to.first().cloned(),
         references: parsed.references,
+        rich_json: None,
+        forward_of: None,
+        attachments: attachments_in(raw),
     }
 }
 
@@ -147,11 +156,11 @@ pub fn open_draft(store: &Store, message: MessageId, now: i64) -> Result<DraftId
 /// server copy is removed through the action queue, so that works offline
 /// too.
 pub fn delete_draft(store: &Store, id: DraftId, now: i64) -> Result<(), DraftError> {
-    let draft = store.get_draft(id)?.ok_or(DraftError::NotFound)?;
+    let account = store.draft_account(id)?.ok_or(DraftError::NotFound)?;
     if let Some(copy) = store.delete_draft(id)? {
         let local = store.message_at(copy.folder, copy.uid)?;
         store.queue_op(
-            draft.account_id,
+            account,
             OpKind::Expunge,
             copy.folder,
             None,
@@ -213,8 +222,13 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         references: f.references.clone(),
         message_id: Some(draft.message_id_header.clone()),
         is_draft: true,
+        // The text and its formatting, but not the files (#989 review): a copy
+        // with them could pass a server's APPEND limit and then never sync, and
+        // every autosave would upload them again. They stay in the local draft
+        // (and a forward's originals join when it's sent), so another device
+        // opening this copy gets the text and formatting only.
         attachments: Vec::new(),
-        rich: None,
+        rich: f.rich_json.as_deref().and_then(fields::rich_from_json),
     })
     // Too large or unbuildable: no retry will help.
     .map_err(|_| ChangeError::Refused { transient: false })
@@ -251,7 +265,11 @@ pub async fn upload_drafts(
             report.remaining = report.remaining.saturating_add(1);
             continue;
         }
-        match upload_one(store, session, draft, folder, &raw_name, now).await {
+        // One draft's files in memory at a time: the list has none (#989 review).
+        let Some(draft) = store.get_draft(draft.id)? else {
+            continue;
+        };
+        match upload_one(store, session, &draft, folder, &raw_name, now).await {
             Ok(conflicts) => {
                 report.uploaded = report.uploaded.saturating_add(1);
                 report.conflicts = report.conflicts.saturating_add(conflicts);

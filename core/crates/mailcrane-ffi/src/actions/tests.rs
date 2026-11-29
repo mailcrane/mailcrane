@@ -327,6 +327,71 @@ mod bulk {
         assert_eq!(f.visible(f.a_inbox), 0);
     }
 
+    /// Rule 123: each read path carries colour flags, set on the server
+    /// (queued, shown at once) or kept on this device: list rows,
+    /// conversation rows (any message's and every message's) and the
+    /// message view.
+    #[test]
+    fn every_read_path_carries_colour_flags() {
+        use mailcrane_store::{ColourLabel, OpMessage};
+        let f = fixture();
+        let (a1, a2) = (f.a[0], f.a[1]);
+        f.engine
+            .apply_action(
+                vec![a1],
+                MessageAction::ColourFlag {
+                    label: ColourFlag::Work,
+                    on: true,
+                },
+            )
+            .expect("set");
+        let store = Store::open(&f.path).expect("store");
+        store
+            .set_local_colour(
+                f.a_inbox,
+                &[OpMessage {
+                    message_id: mailcrane_store::MessageId(a1),
+                    uid: 1,
+                }],
+                ColourLabel::Later,
+                true,
+            )
+            .expect("kept");
+        store
+            .set_local_colour(
+                f.a_inbox,
+                &[OpMessage {
+                    message_id: mailcrane_store::MessageId(a2),
+                    uid: 2,
+                }],
+                ColourLabel::Work,
+                true,
+            )
+            .expect("kept");
+        drop(store);
+        let rows =
+            crate::messages::list_messages(f.path.clone(), f.a_inbox.0, 0, 10).expect("rows");
+        let row = |id: i64| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .expect("row")
+                .colour_flags
+                .clone()
+        };
+        assert_eq!(row(a1), [ColourFlag::Work, ColourFlag::Later]);
+        assert_eq!(row(a2), [ColourFlag::Work]);
+        let threads =
+            crate::threads::list_threads(f.path.clone(), f.a_inbox.0, 0, 50).expect("threads");
+        let pair = threads
+            .iter()
+            .find(|t| t.message_count == 2)
+            .expect("the conversation");
+        assert_eq!(pair.colour_flags, [ColourFlag::Work, ColourFlag::Later]);
+        assert_eq!(pair.colour_flags_on_all, [ColourFlag::Work]);
+        let detail = crate::messages::get_message(f.path.clone(), a1, false).expect("detail");
+        assert_eq!(detail.colour_flags, [ColourFlag::Work, ColourFlag::Later]);
+    }
+
     #[test]
     fn a_conversation_row_stands_for_its_messages_in_that_folder() {
         let f = fixture();

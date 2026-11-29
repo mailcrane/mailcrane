@@ -80,10 +80,10 @@ Actions → Release → **Run workflow** on `main`, approve the sign job, and ch
 
 ## Version numbers
 
-Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v0.1.0`, `v0.1.0-rc.1`. In `android/app/build.gradle.kts`:
+Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v0.1.0`, `v1.0.0-alpha.1`, `v0.1.0-rc.1`. In `android/app/build.gradle.kts`:
 
 - `versionName` is the tag without the `v` (`0.1.0-rc.1`).
-- `versionCode` is `MAJOR × 10000 + MINOR × 100 + PATCH` (`v1.2.3` → `10203`), so MINOR and PATCH stay below 100. A pre-release and its final release share a `versionCode`, so install a release candidate only on test devices: Android won't replace it with the final build of the same code. Use a new PATCH if a candidate went to real users.
+- `versionCode` is `MAJOR × 1000000 + MINOR × 10000 + PATCH × 100 + STAGE`, so MINOR and PATCH stay below 100. STAGE is N for `alpha.N` (N 1–39), 40 + N for `beta.N` (1–29), 70 + N for `rc.N` (1–28) and 99 for the release: `v1.0.0-alpha.2` → `1000002`, `v1.0.0-rc.1` → `1000071`, `v1.0.0` → `1000099`. Every tag gets its own code, in release order, so phones take each alpha, beta or candidate as an update, and the release replaces them. `cargo xtask release-check` refuses any other pre-release suffix.
 
 `cargo xtask release-check v0.1.0` checks both locally. A tag with Gradle values that don't match fails at once, before the long build.
 

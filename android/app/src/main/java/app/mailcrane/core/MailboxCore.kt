@@ -82,6 +82,12 @@ interface MailboxCore {
     /** Undo for [bulkAction]: puts back the messages whose action hasn't reached the server. @throws ActionFailure */
     suspend fun undoBulk(messageIds: List<Long>): BulkUndo = BulkUndo(0u, 0u)
 
+    /** Accounts whose "colours are kept on this phone" notice isn't shown yet (#262). @throws ActionFailure */
+    suspend fun pendingColourNotices(): List<Long> = emptyList()
+
+    /** That account's notice was shown. @throws ActionFailure */
+    suspend fun colourNoticeShown(accountId: Long) {}
+
     /** How many messages in [selection] a Delete would delete for good (asked before deleting). @throws ActionFailure */
     suspend fun countDeletedForGood(selection: BulkSelection): Int = 0
 
@@ -129,6 +135,12 @@ interface MailboxCore {
     fun searchWithAccount(
         query: String,
         account: String?,
+    ): String = query
+
+    /** [query] limited to messages with colour flag [label] (#262), or any with null. */
+    fun searchWithLabel(
+        query: String,
+        label: ColourFlag?,
     ): String = query
 
     /**
@@ -186,7 +198,7 @@ interface MailboxCore {
 const val UNIFIED_FOLDER_ID = -1L
 
 /** A query with no filters. */
-val NO_FILTERS = SearchFilters(emptyList(), false, false, false, null, null, null)
+val NO_FILTERS = SearchFilters(emptyList(), false, false, false, null, null, null, null)
 
 /** How long Undo is offered after archiving or deleting with a swipe. */
 const val UNDO_WINDOW_MS = 5_000L
@@ -262,7 +274,7 @@ class UniffiMailboxCore(
             listMessages(dbPath, folderId, offset.coerceAtLeast(0).toUInt(), limit.coerceAtLeast(0).toUInt())
         }
 
-    override suspend fun fetchBodyFollowing(messageId: Long): Long =
+    override suspend fun fetchBodyFollowing(messageId: Long): FollowedBody =
         withContext(io) { engine.fetchBodyFollowing(messageId) }
 
     override suspend fun syncFolder(folderId: Long) {
@@ -369,6 +381,10 @@ class UniffiMailboxCore(
 
     override suspend fun undoBulk(messageIds: List<Long>): BulkUndo =
         withContext(io) { engine.undoBulkAction(messageIds) }
+
+    override suspend fun pendingColourNotices(): List<Long> = withContext(io) { engine.pendingColourNotices() }
+
+    override suspend fun colourNoticeShown(accountId: Long) = withContext(io) { engine.colourNoticeShown(accountId) }
 
     override suspend fun countDeletedForGood(selection: BulkSelection): Int =
         withContext(io) { engine.countDeletedForGood(selection) }.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt()
@@ -512,6 +528,11 @@ class UniffiMailboxCore(
         query: String,
         account: String?,
     ): String = app.mailcrane.core.searchWithAccount(query, account)
+
+    override fun searchWithLabel(
+        query: String,
+        label: ColourFlag?,
+    ): String = app.mailcrane.core.searchWithLabel(query, label)
 
     // Replays outlive the screen that started them (an archived message's screen closes at once).
     private val background = CoroutineScope(SupervisorJob() + io)

@@ -76,6 +76,14 @@ For the tests: a Win32_Process-shaped JSON list, as seat-memory.ps1 takes (and -
 Don't run bus-watchdog.ps1 (#883). Without it, a table sweep on this machine checks the Synapse bus, restarts
 it once when it's down, and prints a BUS row; it's never run with -Json, -Out json or in GitHub Actions.
 
+.PARAMETER NoDisk
+Don't run disk-watch.ps1 (#1067). Without it, a table sweep on this machine checks the free space on the
+.worktrees drive: under 50 GB a DISK LOW row (a flag), under 30 GB it also starts disk-sweep -Apply through
+heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass to the maintainer.
+
+.PARAMETER DiskFreeGB
+For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
+
 .PARAMETER NoBoard
 Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
 and board-gap tables, which need it: `seats` and `boardGaps` are empty, not every seat shown idle.
@@ -92,6 +100,9 @@ param(
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoBus,
+    # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
+    [switch] $NoDisk,
+    [double] $DiskFreeGB = -1,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach'),
     [string] $ProcessFile,
     [string] $SeatStateFile
@@ -185,11 +196,34 @@ items(first: 100__AFTER__) {
         }
       }
 '@
-$boardPart = "  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
+$boardPart = "  organization(login: `$o) {`n    fleetBoards: projectsV2(first: 20, query: `"Mailcrane fleet`") { nodes { number title closed } }`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ''))`n    }`n  }"
 # Without the board (#689's website build reads this with GITHUB_TOKEN, which can't see the project).
 $query = $query.Replace('__BOARD__', $(if ($NoBoard) { '' } else { $boardPart }))
+# A page of another board by its number (the fleet board), with an optional cursor.
+$numberedBoardQuery = "query(`$o: String!, `$pn: Int!, `$after: String) {`n  organization(login: `$o) {`n    projectV2(number: `$pn) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
 # One further page of the board, after a cursor.
 $boardPageQuery = "query(`$o: String!, `$after: String!) {`n  organization(login: `$o) {`n    projectV2(number: 1) {`n      $($boardItems.Replace('__AFTER__', ', after: $after'))`n    }`n  }`n}"
+
+# The fleet board's items, every page (#1015): pipeline work moved off project 1, and the seat and
+# board-gap signals read both boards. $FetchPage takes the board's number and a cursor ('' for the first
+# page) and returns that page's `items` (pageInfo and nodes), or $null. Its items join $Data's project
+# items, so the rest of the sweep reads one list. No fleet board (by title, board-route.ps1): nothing.
+function Add-FleetBoardItems($Data, [scriptblock] $FetchPage, [int] $MaxPages = 20) {
+    $org = $Data.data.organization
+    if (-not $org -or -not $org.projectV2) { return }
+    $fleet = @($org.fleetBoards.nodes | Where-Object { $_ -and $_.title -eq $FleetBoardTitle -and -not $_.closed }) | Select-Object -First 1
+    if (-not $fleet) { return }
+    $all = @($org.projectV2.items.nodes)
+    $cursor = ''
+    for ($i = 0; $i -lt $MaxPages; $i++) {
+        $page = & $FetchPage ([int]$fleet.number) $cursor
+        if (-not $page) { break }
+        $all += @($page.nodes)
+        if (-not $page.pageInfo -or -not $page.pageInfo.hasNextPage -or -not $page.pageInfo.endCursor) { break }
+        $cursor = "$($page.pageInfo.endCursor)"
+    }
+    $org.projectV2.items.nodes = $all
+}
 
 # Appends the board's further pages to $Data's items. $FetchPage takes a cursor and returns that page's
 # `items` object (pageInfo and nodes), or $null when it can't be read. Pure but for $FetchPage, so the
@@ -823,6 +857,7 @@ function Get-MigrationClashes($Data) {
 }
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'board-route.ps1')
 
 if ($env:PR_SWEEP_LIB) { return }
 
@@ -846,6 +881,17 @@ if ($Json) {
             $pageFile = [IO.Path]::GetTempFileName()
             [IO.File]::WriteAllText($pageFile, $boardPageQuery)
             try { $pageRaw = Invoke-Gh @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-f', "after=$After") }
+            finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
+            if (-not $pageRaw) { return $null }
+            ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
+        }
+        Add-FleetBoardItems $data {
+            param($Number, $After)
+            $pageFile = [IO.Path]::GetTempFileName()
+            [IO.File]::WriteAllText($pageFile, $numberedBoardQuery)
+            $vars = @('api', 'graphql', '-F', "query=@$pageFile", '-f', "o=$owner", '-F', "pn=$Number")
+            if ($After) { $vars += @('-f', "after=$After") }
+            try { $pageRaw = Invoke-Gh $vars }
             finally { Remove-Item -Force -LiteralPath $pageFile -ErrorAction SilentlyContinue }
             if (-not $pageRaw) { return $null }
             ($pageRaw | ConvertFrom-Json).data.organization.projectV2.items
@@ -999,6 +1045,18 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
     $busOut | ForEach-Object { Write-Output $_ }
     $busDown = $busCode -ne 0
 }
+# The disk (#1067): DISK LOW under 50 GB, a sweep started by itself under 30 GB, DISK CRITICAL under 10 GB.
+$diskLow = $false
+# -DiskFreeGB (the tests) runs it anywhere, CI included; otherwise only a table sweep on this machine.
+if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
+    $diskArgs = @(if ($DiskFreeGB -ge 0) { '-FreeGB', "$DiskFreeGB" })
+    $diskOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'disk-watch.ps1') @diskArgs
+    $diskCode = $LASTEXITCODE
+    $diskOut | ForEach-Object { Write-Output $_ }
+    # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
+    if ($diskCode -eq 10) { $diskLow = $true }
+    elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
+}
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
 exit 0

@@ -8,9 +8,9 @@ use crate::messages::{marker_color, marker_colors, MessageSummary};
 use crate::sync::{failed, SyncEngine, SyncFailure};
 use mailcrane_core::events;
 use mailcrane_core::search::{
-    format_day, local_search, local_search_all, parse_query, with_filter, Filter,
+    format_day, label_key, local_search, local_search_all, parse_query, with_filter, Filter,
 };
-use mailcrane_store::{AccountId, FolderId, Store};
+use mailcrane_store::{AccountId, ColourLabel, FolderId, Store};
 
 /// Most results returned at once.
 const MAX_RESULTS: u32 = 500;
@@ -121,6 +121,9 @@ pub struct SearchFilters {
     pub before_day: Option<i64>,
     /// `account:`.
     pub account: Option<String>,
+    /// The first `label:` colour flag (#262), for the chip.
+    #[uniffi(default = None)]
+    pub label: Option<crate::actions::ColourFlag>,
 }
 
 /// The filters `query` uses. Never fails.
@@ -135,6 +138,11 @@ pub fn search_filters(query: String) -> SearchFilters {
         after_day: q.after.map(|s| s.div_euclid(86_400)),
         before_day: q.before.map(|s| s.div_euclid(86_400)),
         account: q.account,
+        label: q
+            .labels
+            .first()
+            .copied()
+            .map(crate::actions::ColourFlag::from),
     }
 }
 
@@ -181,6 +189,17 @@ pub fn search_with_account(query: String, account: Option<String>) -> String {
     with_filter(&query, Filter::Account, account.as_deref())
 }
 
+/// `query` limited to messages with colour flag `label` (#262), or without
+/// any `label:` term with `None`. One at a time, as the chip sets it.
+#[uniffi::export]
+pub fn search_with_label(query: String, label: Option<crate::actions::ColourFlag>) -> String {
+    with_filter(
+        &query,
+        Filter::Label,
+        label.map(|l| label_key(ColourLabel::from(l))),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +226,7 @@ mod tests {
                 after_day: Some(20_757),
                 before_day: Some(20_788),
                 account: Some("ann@example.net".into()),
+                label: None,
             }
         );
         let q = search_with_flag(q, SearchFlag::Unread, false);
@@ -218,5 +238,19 @@ mod tests {
             search_with_dates("x".into(), Some(i64::MAX), Some(-1)),
             "x before:1969-12-31"
         );
+    }
+
+    #[test]
+    fn the_colour_chip_reads_and_edits_label_terms() {
+        // #262: `label:work` is read back for the chip, and the chip swaps it.
+        use crate::actions::ColourFlag;
+        assert_eq!(
+            search_filters("lunch label:work".into()).label,
+            Some(ColourFlag::Work)
+        );
+        let q = search_with_label("lunch label:work".into(), Some(ColourFlag::Later));
+        assert_eq!(q, "lunch label:later");
+        assert_eq!(search_with_label(q, None), "lunch");
+        assert_eq!(search_filters("label:pony".into()).label, None);
     }
 }

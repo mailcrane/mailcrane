@@ -1,15 +1,21 @@
 <#
 .SYNOPSIS
-Tests board-sync.ps1 (#753) against a fake `gh` serving a recorded board and repository, and recording
-every mutation.
+Tests board-sync.ps1 (#753, #1015) against a fake `gh` serving a recorded repository and two boards,
+and recording every write.
 
 .DESCRIPTION
 Status: a draft -> In progress; ready -> In review; needs-qa -> QA; needs-qa with qa-verified -> In
 review; an issue labelled agent-ready -> Ready; an issue a fleet PR closes follows that PR; a Status set
 by hand on an issue is left alone; a wrong Status on a PR is repaired. Seat: a fleet PR's Owner: line ->
 that seat; the same line on an outsider's PR -> human; an unknown seat -> ignored and logged; a body
-edited by someone else -> ignored. A PR not on the board yet is added. Nothing is written when nothing
-differs, or in a dry run.
+edited by someone else -> ignored.
+
+Two boards (#1015): a PR that touches only pipeline files goes on the fleet board; an area:ci issue on
+the app board is moved (added to the fleet board with its Status, removed from the app board); a merged
+PR and a closed issue get Done; a closed area:ci item on the app board is moved and set Done; an open
+item marked Done goes back to Ready or Backlog; without a fleet board, everything stays on the app
+board. Get-ItemBoard's rules on their own. Nothing is written when nothing differs, or in a dry run, and
+a refused write warns once and exits 0.
 
 .EXAMPLE
 scripts/fleet/board-sync.test.ps1
@@ -23,105 +29,232 @@ function Check([bool] $Ok, [string] $What) {
     if (-not $Ok) { Write-Host "FAIL: $What" -ForegroundColor Red; $script:failed++ }
 }
 
+# Routing on its own (board-route.ps1).
+. (Join-Path $PSScriptRoot 'board-route.ps1')
+Check ((Get-ItemBoard @('fleet') @('scripts/fleet/merge.ps1', 'docs/changelog.d/1.internal.md')) -eq 'fleet') 'a PR touching only fleet scripts (and a fragment) -> fleet'
+Check ((Get-ItemBoard @('fleet') @('.github/workflows/ci.yml', 'docs/fleet.md', '.claude/agents/mailcrane-dev.md', 'scripts/pr_checks.py')) -eq 'fleet') 'workflows, fleet.md, roles and CI helper scripts -> fleet'
+Check ((Get-ItemBoard @('fleet') @('scripts/fleet/merge.ps1', 'core/src/lib.rs')) -eq 'app') 'a PR touching app code too -> app'
+Check ((Get-ItemBoard @('fleet', 'area:ci', 'area:core') @('core/src/lib.rs', '.github/workflows/ci.yml')) -eq 'fleet') 'area:ci decides first, even with app files (no area:ci item on the app board)'
+Check ((Get-ItemBoard @('fleet') @('docs/changelog.d/1.fix.md')) -eq 'app') 'only a fragment -> by labels: app'
+Check ((Get-ItemBoard @('area:ci', 'agent-ready')) -eq 'fleet') 'an area:ci issue -> fleet'
+Check ((Get-ItemBoard @('area:android')) -eq 'app') 'an area:android issue -> app'
+Check ((Get-ItemBoard @('fleet', 'area:docs') $null 'Fold the note into docs/fleet.md') -eq 'fleet') 'a fleet docs issue about docs/fleet.md -> fleet'
+Check ((Get-ItemBoard @('fleet', 'area:docs') $null 'The user guide for colour flags') -eq 'app') 'a user-docs issue -> app'
+Check ((Get-ItemBoard @('fleet') @('website/content/docs/faq.md')) -eq 'app') 'the website -> app'
+# The alpha path stays on the app board, even with area:ci (the lead: the app board is what ships).
+Check ((Get-ItemBoard @('area:ci', 'm6')) -eq 'app') 'a milestone label (m6) keeps area:ci on the app board'
+Check ((Get-ItemBoard @('area:ci') @('.github/workflows/release.yml')) -eq 'app') 'a PR touching release.yml -> app'
+Check ((Get-ItemBoard @('area:ci') $null '' $true) -eq 'app') 'on the alpha path (#917 or a release item) -> app'
+$alphaSet = Get-AlphaNumbers "- [ ] **#70 Release builds signed.**`n- [ ] #905 Drawer`n- [x] #895 done`nsee #12abc"
+Check ($alphaSet.ContainsKey(905) -and $alphaSet.ContainsKey(895) -and $alphaSet.ContainsKey(70) -and $alphaSet.ContainsKey(1017) -and $alphaSet.ContainsKey(1018) -and -not $alphaSet.ContainsKey(12)) 'the checklist''s numbers and the release items are the alpha path (#12abc is not a reference)'
+
 $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $d = $env:FAKE_DIR
 $q = ''
 foreach ($a in $args) { if ($a -match '^query=@(.+)$') { $q = Get-Content -Raw $Matches[1] } }
-$vars = ($args | Where-Object { $_ -match '^[a-z]=' }) -join ' '
+# The mutation's variables only (query=@file is the query itself).
+$vars = ($args | Where-Object { $_ -match '^(p|c|i|f|o|after)=' }) -join ' '
 if ($env:FAKE_FAIL_WRITES -and $q -match 'mutation') { exit 1 }
 if ($q -match 'addProjectV2ItemById') {
     Add-Content (Join-Path $d 'writes.txt') "add $vars"
     $c = ($args | Where-Object { $_ -match '^c=' } | Select-Object -First 1).Substring(2)
     '{"data":{"addProjectV2ItemById":{"item":{"id":"NEW-' + $c + '"}}}}'; exit 0
 }
+if ($q -match 'deleteProjectV2Item') { Add-Content (Join-Path $d 'writes.txt') "delete $vars"; '{}'; exit 0 }
 if ($q -match 'updateProjectV2ItemFieldValue') { Add-Content (Join-Path $d 'writes.txt') "set $vars"; '{}'; exit 0 }
+if ($q -match 'node\(id: \$p\)') {
+    $p = ($args | Where-Object { $_ -match '^p=' } | Select-Object -First 1).Substring(2)
+    Get-Content -Raw (Join-Path $d "items-$p.json"); exit 0
+}
 if ($q) { Get-Content -Raw (Join-Path $d 'data.json'); exit 0 }
 exit 1
 '@
 
 function Labels([string[]] $L) { @{ nodes = @($L | ForEach-Object { @{ name = $_ } }) } }
-function Pr([int] $N, [bool] $Draft = $false, [string[]] $L = @('fleet'), [string] $Body = '', [string] $Author = 'fleet-account', [string] $Editor = $null) {
-    @{ id = "PR$N"; number = $N; isDraft = $Draft; body = $Body; author = @{ login = $Author }
-        editor = $(if ($Editor) { @{ login = $Editor } } else { $null }); labels = (Labels $L) }
+function Files([string[]] $F) { @{ nodes = @($F | ForEach-Object { @{ path = $_ } }) } }
+function Pr([int] $N, [bool] $Draft = $false, [string[]] $L = @('fleet'), [string] $Body = '', [string] $Author = 'fleet-account', [string] $Editor = $null,
+    [string[]] $F = @('core/src/lib.rs'), [string] $State = 'OPEN') {
+    @{ id = "PR$N"; number = $N; state = $State; isDraft = $Draft; body = $Body; author = @{ login = $Author }
+        editor = $(if ($Editor) { @{ login = $Editor } } else { $null }); labels = (Labels $L); files = (Files $F) }
 }
-function Issue([int] $N, [string[]] $L = @()) { @{ id = "I$N"; number = $N; labels = (Labels $L) } }
-function Item([int] $N, [string] $Status, [string] $Seat) {
+function Issue([int] $N, [string[]] $L = @(), [string] $State = 'OPEN', [string] $Body = '') { @{ id = "I$N"; number = $N; state = $State; body = $Body; labels = (Labels $L) } }
+function Item([string] $Board, $Content, [string] $Status, [string] $Seat) {
     $v = @()
     if ($Status) { $v += @{ name = $Status; field = @{ name = 'Status' } } }
     if ($Seat) { $v += @{ name = $Seat; field = @{ name = 'Seat' } } }
-    @{ id = "ITEM$N"; content = @{ number = $N }; fieldValues = @{ nodes = $v } }
+    @{ id = "$Board-ITEM$($Content.number)"; content = $Content; fieldValues = @{ nodes = $v } }
 }
-$statusOpts = 'Backlog', 'Ready', 'In progress', 'In review', 'QA', 'Done' | ForEach-Object { @{ id = "S-$_"; name = $_ } }
-$seatOpts = 'dev1', 'dev2', 'dev3', 'review', 'qa', 'lead', 'windows', 'human' | ForEach-Object { @{ id = "T-$_"; name = $_ } }
-$data = @{
-    data = @{
-        repository = @{
-            pullRequests = @{ nodes = @(
-                    (Pr 1 -Draft $true -Body "Closes #101`n`nOwner: mailbot.dev2"),          # draft, dev2; closes #101
-                    (Pr 2 -Body 'Owner: mailbot.dev3'),                                       # ready, already right on the board
-                    (Pr 3 -L @('fleet', 'needs-qa') -Body 'Owner: mailbot.dev1'),             # waiting for QA
-                    (Pr 4 -L @('fleet', 'needs-qa', 'qa-verified') -Body 'Owner: mailbot.dev1'),  # QA done
-                    (Pr 5 -L @() -Body 'Owner: mailbot.dev2' -Author 'an-outsider'),               # outsider's PR (no fleet label)
-                    (Pr 6 -L @('fleet') -Body 'Owner: mailbot.dev2' -Author 'a-person'),      # a person's fleet-labelled PR
-                    (Pr 7 -Body 'Owner: mailbot.nobody'),                                     # unknown seat
-                    (Pr 8 -Body 'Owner: mailbot.dev3' -Editor 'an-outsider'),                 # body edited by someone else
-                    (Pr 9 -Body 'Owner: mailbot.dev1')) }                                     # wrong Status on the board: repaired
-            issues = @{ nodes = @(
-                    (Issue 101),                         # follows #1
-                    (Issue 102 @('agent-ready')),        # Ready
-                    (Issue 103 @('agent-ready')),        # set by hand to In progress: left alone
-                    (Issue 104)) }                       # on the board with no Status: Backlog
-        }
-        organization = @{ projectV2 = @{
-                id = 'PROJ'
-                fields = @{ nodes = @(@{ id = 'F-Status'; name = 'Status'; options = $statusOpts }, @{ id = 'F-Seat'; name = 'Seat'; options = $seatOpts }) }
-                items = @{ nodes = @(
-                        (Item 2 'In review' 'dev3'),
-                        (Item 3 'In review' ''),
-                        (Item 9 'Done' 'dev1'),
-                        (Item 103 'In progress' 'dev1'),
-                        (Item 104 '' '')) }
-            } }
-    }
+function Board([string] $Id, [int] $Number, [string] $Title) {
+    $statusOpts = 'Backlog', 'Ready', 'In progress', 'In review', 'QA', 'Done' | ForEach-Object { @{ id = "$Id-S-$_"; name = $_ } }
+    $seatOpts = 'dev1', 'dev2', 'dev3', 'review', 'qa', 'lead', 'windows', 'human', 'docs' | ForEach-Object { @{ id = "$Id-T-$_"; name = $_ } }
+    @{ id = $Id; number = $Number; title = $Title; closed = $false
+        fields = @{ nodes = @(@{ id = "$Id-F-Status"; name = 'Status'; options = $statusOpts }, @{ id = "$Id-F-Seat"; name = 'Seat'; options = $seatOpts }) } }
 }
-$data | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $dir 'data.json')
+function Write-Items([string] $Id, [object[]] $Items) {
+    @{ data = @{ node = @{ items = @{ pageInfo = @{ hasNextPage = $false; endCursor = $null }; nodes = @($Items) } } } } |
+        ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $dir "items-$Id.json")
+}
+
+$pr2 = Pr 2 -Body 'Owner: mailbot.dev3'
+$pr3 = Pr 3 -L @('fleet', 'needs-qa') -Body 'Owner: mailbot.dev1'
+$pr9 = Pr 9 -Body 'Owner: mailbot.dev1'
+$i103 = Issue 103 @('agent-ready')
+$i104 = Issue 104
+$i105 = Issue 105 @('area:ci') -Body 'A fleet script fix'
+$pr30 = Pr 30 -State 'MERGED' -F @('core/src/x.rs')
+$i31 = Issue 31 @('area:android') -State 'CLOSED'
+$i32 = Issue 32 @('area:ci') -State 'CLOSED'
+$i106 = Issue 106 @('agent-ready')
+$i107 = Issue 107
+$i108 = Issue 108 @('area:ci', 'agent-ready')
+$i109 = Issue 109 @('area:ci') -Body 'half moved'
+$other102 = @{ id = 'OTHER102'; number = 102; state = 'CLOSED'; body = ''; repository = @{ nameWithOwner = 'mailcrane/other' }; labels = (Labels @()) }
+$repo = @{
+    pullRequests = @{ nodes = @(
+            (Pr 1 -Draft $true -Body "Closes #101`n`nOwner: mailbot.dev2"),          # draft, dev2; closes #101
+            $pr2,                                                                     # ready, already right on the board
+            $pr3,                                                                     # waiting for QA
+            (Pr 4 -L @('fleet', 'needs-qa', 'qa-verified') -Body 'Owner: mailbot.dev1'),  # QA done
+            (Pr 5 -L @() -Body 'Owner: mailbot.dev2' -Author 'an-outsider'),               # outsider's PR (no fleet label)
+            (Pr 6 -L @('fleet') -Body 'Owner: mailbot.dev2' -Author 'a-person'),      # a person's fleet-labelled PR
+            (Pr 7 -Body 'Owner: mailbot.nobody'),                                     # unknown seat
+            (Pr 8 -Body 'Owner: mailbot.dev3' -Editor 'an-outsider'),                 # body edited by someone else
+            $pr9,                                                                     # wrong Status on the board: repaired
+            (Pr 20 -Body 'Owner: mailbot.docs' -F @('scripts/fleet/merge.ps1', 'docs/changelog.d/20.internal.md')),  # pipeline only: fleet board
+            (Pr 21 -Body "Closes #108`nOwner: mailbot.dev3" -F @('.github/workflows/ci.yml'))) }  # closes an alpha item: app board
+    alphaChecklist = @{ body = "- [ ] #108 signing in CI`n- [ ] #905 drawer" }
+    issues = @{ nodes = @(
+            (Issue 101),                         # follows #1
+            (Issue 102 @('agent-ready')),        # Ready
+            $i103,                               # set by hand to In progress: left alone
+            $i104,                               # on the board with no Status: Backlog
+            $i105,                               # area:ci on the app board, by hand In progress: moved, Status kept
+            $i106,                               # open, marked Done, agent-ready: back to Ready
+            $i107,                               # open, marked Done: back to Backlog
+            $i108,                               # area:ci but on the alpha checklist: stays on the app board
+            $i109) }                             # half moved: on both boards, the new item empty
+}
+$appItems = @(
+    (Item 'APP' $pr2 'In review' 'dev3'),
+    (Item 'APP' $pr3 'In review' ''),
+    (Item 'APP' $pr9 'Done' 'dev1'),
+    (Item 'APP' $i103 'In progress' 'dev1'),
+    (Item 'APP' $i104 '' ''),
+    (Item 'APP' $i105 'In progress' 'docs'),
+    (Item 'APP' $pr30 'In review' 'dev1'),      # merged: Done
+    (Item 'APP' $i31 'Ready' ''),               # closed: Done
+    (Item 'APP' $i32 'Ready' ''),               # closed area:ci on the app board: moved and Done
+    (Item 'APP' $i106 'Done' ''),
+    (Item 'APP' $i107 'Done' ''),
+    (Item 'APP' $i108 'Ready' ''),
+    (Item 'APP' $i109 'In progress' 'dev3'),
+    (Item 'APP' $other102 'Ready' ''))        # another repository's #102: never touched
+function Write-Data([bool] $WithFleet) {
+    # The app board by number; the fleet board from a title search, which can return look-alikes.
+    $fleet = @((Board 'OLD' 9 'Mailcrane fleet old'))
+    if ($WithFleet) { $fleet += (Board 'FLEET' 2 'Mailcrane fleet') }
+    @{ data = @{ repository = $repo; organization = @{ appBoard = (Board 'APP' 1 'Mailcrane'); fleetBoards = @{ nodes = $fleet } } } } |
+        ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $dir 'data.json')
+}
+Write-Items 'APP' $appItems
+$fleetStart = @((Item 'FLEET' $i109 '' ''))
+Write-Items 'FLEET' $fleetStart
+Write-Data $true
 
 $env:BOARD_SYNC_GH = $fake
 $env:FAKE_DIR = $dir
-try {
-    $writes = Join-Path $dir 'writes.txt'
+$writes = Join-Path $dir 'writes.txt'
+function Invoke-Sync([string[]] $Extra = @()) {
     Remove-Item -LiteralPath $writes -ErrorAction SilentlyContinue
-    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account) -join "`n"
-    $code = $LASTEXITCODE
-    $w = if (Test-Path $writes) { @(Get-Content $writes) } else { @() }
-    function Wrote([string] $Item, [string] $Field, [string] $Option) { @($w | Where-Object { $_ -match "^set p=PROJ i=$Item f=$Field o=$([regex]::Escape($Option))$" }).Count -eq 1 }
+    $o = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account -WritePauseMs 0 @Extra) -join "`n"
+    $script:code = $LASTEXITCODE
+    $script:w = if (Test-Path $writes) { @(Get-Content $writes) } else { @() }
+    return $o
+}
+function Wrote([string] $Board, [string] $Item, [string] $Field, [string] $Option) {
+    $letter = if ($Field -eq 'Seat') { 'T' } else { 'S' }
+    @($w | Where-Object { $_ -match "^set p=$Board i=$Item f=$Board-F-$Field o=$Board-$letter-$([regex]::Escape($Option))$" }).Count -eq 1
+}
+try {
+    $out = Invoke-Sync
     Check ($code -eq 0) "exit 0 (got $code):`n$out"
-    Check (@($w | Where-Object { $_ -eq 'add p=PROJ c=PR1' }).Count -eq 1) 'a PR not on the board is added'
-    Check ((Wrote 'NEW-PR1' 'F-Status' 'S-In progress') -and (Wrote 'NEW-PR1' 'F-Seat' 'T-dev2')) 'a draft fleet PR -> In progress, Seat from its Owner: line'
-    Check (-not ($w -match 'i=ITEM2 ')) 'an item already right is not written'
-    Check ((Wrote 'ITEM3' 'F-Status' 'S-QA') -and (Wrote 'ITEM3' 'F-Seat' 'T-dev1')) 'needs-qa without a QA label -> QA'
-    Check ($out -match '#4 -> Status In review') 'needs-qa with qa-verified -> In review'
+    # Status and Seat, as before.
+    Check (@($w | Where-Object { $_ -eq 'add p=APP c=PR1' }).Count -eq 1) 'a PR not on the board is added'
+    Check ((Wrote 'APP' 'NEW-PR1' 'Status' 'In progress') -and (Wrote 'APP' 'NEW-PR1' 'Seat' 'dev2')) 'a draft fleet PR -> In progress, Seat from its Owner: line'
+    Check (-not ($w -match 'i=APP-ITEM2 ')) 'an item already right is not written'
+    Check ((Wrote 'APP' 'APP-ITEM3' 'Status' 'QA') -and (Wrote 'APP' 'APP-ITEM3' 'Seat' 'dev1')) 'needs-qa without a QA label -> QA'
+    Check ($out -match '#4 -> Status In review on the app board') 'needs-qa with qa-verified -> In review'
     Check (-not ($out -match '#5 ')) "a PR without the fleet label isn't touched"
-    Check ($out -match '#6 -> Status In review, Seat human') "a person's PR -> Seat human, whatever its Owner: line"
-    Check ($out -match "#7 -> Status In review \(PR: In review; seat: Owner: mailbot.nobody isn't a Seat option: ignored\)") 'an unknown seat is ignored and logged'
-    Check ($out -match '#8 -> Status In review \(PR: In review; seat: body last edited by an-outsider') 'a body edited by someone else: Owner line ignored'
-    Check ((Wrote 'ITEM9' 'F-Status' 'S-In review') -and -not ($w -match 'i=ITEM9 f=F-Seat')) 'a wrong Status set by hand on a PR is repaired'
-    Check ($out -match '#101 -> Status In progress, Seat dev2 \(issue: follows #1\)') 'an issue follows the fleet PR that closes it'
-    Check ($out -match '#102 -> Status Ready \(issue: agent-ready\)') 'an agent-ready issue -> Ready'
+    Check ($out -match '#6 -> Seat human on the app board') "a person's PR -> Seat human, whatever its Owner: line"
+    Check ($out -match "#7 -> Status In review on the app board \(PR: In review; seat: Owner: mailbot.nobody isn't a Seat option: ignored\)") 'an unknown seat is ignored and logged'
+    Check ($out -match '#8 -> Status In review on the app board \(PR: In review; seat: body last edited by an-outsider') 'a body edited by someone else: Owner line ignored'
+    Check ((Wrote 'APP' 'APP-ITEM9' 'Status' 'In review') -and -not ($w -match 'i=APP-ITEM9 f=APP-F-Seat')) 'a wrong Status set by hand on a PR is repaired'
+    Check ($out -match '#101 -> Status In progress on the app board \(issue: follows #1\)' -and $out -match '#101 -> Seat dev2') 'an issue follows the fleet PR that closes it'
+    Check ($out -match '#102 -> Status Ready on the app board \(issue: agent-ready\)') 'an agent-ready issue -> Ready'
     Check (-not ($out -match '#103 ')) 'a Status set by hand on an issue is left alone'
     Check ($out -match '#104 -> Status Backlog') 'an issue with no Status -> Backlog'
+    # Two boards (#1015).
+    Check (@($w | Where-Object { $_ -eq 'add p=FLEET c=PR20' }).Count -eq 1 -and -not ($w -match 'add p=APP c=PR20') -and (Wrote 'FLEET' 'NEW-PR20' 'Seat' 'docs')) 'a pipeline-only PR goes on the fleet board, with its Seat'
+    Check (@($w | Where-Object { $_ -eq 'add p=FLEET c=I105' }).Count -eq 1 -and @($w | Where-Object { $_ -eq 'delete p=APP i=APP-ITEM105' }).Count -eq 1) 'an area:ci issue on the app board is moved to the fleet board'
+    Check ((Wrote 'FLEET' 'NEW-I105' 'Status' 'In progress') -and (Wrote 'FLEET' 'NEW-I105' 'Seat' 'docs')) 'a moved item keeps its Status (set by hand) and Seat'
+    Check ((Wrote 'APP' 'APP-ITEM30' 'Status' 'Done')) 'a merged PR -> Done'
+    Check ((Wrote 'APP' 'APP-ITEM31' 'Status' 'Done')) 'a closed issue -> Done'
+    Check (@($w | Where-Object { $_ -eq 'add p=FLEET c=I32' }).Count -eq 1 -and @($w | Where-Object { $_ -eq 'delete p=APP i=APP-ITEM32' }).Count -eq 1 -and (Wrote 'FLEET' 'NEW-I32' 'Status' 'Done')) 'a closed area:ci item on the app board is moved and set Done'
+    Check ((Wrote 'APP' 'APP-ITEM106' 'Status' 'Ready')) 'an open agent-ready item marked Done goes back to Ready'
+    # #108 follows the open PR that closes it (#21), on the app board: no move, no delete.
+    Check (-not ($w -contains 'add p=FLEET c=I108') -and -not ($w -contains 'delete p=APP i=APP-ITEM108') -and (Wrote 'APP' 'APP-ITEM108' 'Status' 'In review')) 'an area:ci issue on the alpha checklist stays on the app board'
+    Check (($w -contains 'add p=APP c=PR21') -and -not ($w -contains 'add p=FLEET c=PR21')) 'a pipeline PR that closes an alpha item goes on the app board'
+    # A move a capped run left half done: the values come from the old board, and the delete is last.
+    Check ((Wrote 'FLEET' 'FLEET-ITEM109' 'Status' 'In progress') -and (Wrote 'FLEET' 'FLEET-ITEM109' 'Seat' 'dev3')) 'a half-finished move keeps the old board''s Status and Seat'
+    $i109Writes = @($w | Where-Object { $_ -match 'ITEM109' })
+    Check ($i109Writes.Count -eq 3 -and $i109Writes[-1] -eq 'delete p=APP i=APP-ITEM109') "the old board's item is deleted last (got $($i109Writes -join ' | '))"
+    Check (-not ($w -match 'OTHER102') -and -not ($out -match '#102 -> .*Done')) "another repository's item with the same number is left alone"
+    Check ((Wrote 'APP' 'APP-ITEM107' 'Status' 'Backlog') -and $out -match '#107 -> Status Backlog on the app board \(open but marked Done\)') 'an open item marked Done goes back to Backlog'
+
+    # The second run, on what the first wrote, has nothing left to do for the moved items.
+    Write-Items 'APP' @($appItems | Where-Object { $_.content.number -notin 105, 32, 109 })
+    Write-Items 'FLEET' @((Item 'FLEET' $i105 'In progress' 'docs'), (Item 'FLEET' $i32 'Done' ''), (Item 'FLEET' $i109 'In progress' 'dev3'))
+    $out = Invoke-Sync
+    Check (-not ($out -match '#105 ') -and -not ($out -match '#32 ')) "items already on the right board with the right fields aren't touched again:`n$out"
+
+    # Without a fleet board, everything stays on the app board.
+    Write-Data $false
+    Write-Items 'APP' $appItems
+    $out = Invoke-Sync
+    Check (-not ($w -match 'FLEET') -and -not ($w -match '^delete') -and $out -match "no 'Mailcrane fleet' project yet") 'no fleet board: nothing moved, nothing deleted'
+    Check ((Wrote 'APP' 'APP-ITEM32' 'Status' 'Done')) 'no fleet board: closed items still get Done'
+    Write-Data $true
+    Write-Items 'FLEET' $fleetStart
+
+    # #1038 review: an event run (BOARD_SYNC_ITEM) handles only its item and the issues its PR closes.
+    $env:BOARD_SYNC_ITEM = '1'
+    $out = Invoke-Sync
+    Remove-Item Env:BOARD_SYNC_ITEM
+    $nums = @($w | ForEach-Object { if ($_ -match 'c=(?:PR|I)(\d+)') { $Matches[1] } elseif ($_ -match 'ITEM(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+    Check ((($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $out -match 'an event run for #1: only #1, #101') "an event run writes only its PR and the issue it closes (got $($nums -join ','))"
+
+    # A field the new board has no option for: the old board's item isn't deleted, so nothing is lost.
+    $noDocs = (Board 'FLEET' 2 'Mailcrane fleet')
+    $noDocs.fields.nodes[1].options = @($noDocs.fields.nodes[1].options | Where-Object { $_.name -ne 'docs' })
+    @{ data = @{ repository = $repo; organization = @{ appBoard = (Board 'APP' 1 'Mailcrane'); fleetBoards = @{ nodes = @($noDocs) } } } } |
+        ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 (Join-Path $dir 'data.json')
+    $out = Invoke-Sync
+    Check (($w -contains 'add p=FLEET c=I105') -and -not ($w -contains 'delete p=APP i=APP-ITEM105') -and $out -match '#105 stays on the app board too') "a move whose Seat can't be set keeps the old item (writes for 105: $(@($w | Where-Object { $_ -match '105' }) -join ' | '))"
+    Write-Data $true
 
     # Without Projects write (#753), the first refused write warns once and the run passes.
     $env:FAKE_FAIL_WRITES = '1'
-    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account) -join "`n"
-    $code = $LASTEXITCODE
+    $out = Invoke-Sync
     Remove-Item Env:\FAKE_FAIL_WRITES
     Check ($code -eq 0 -and @($out -split "`n" | Where-Object { $_ -match '^::warning::' }).Count -eq 1 -and $out -match 'see #753') "a refused write warns once and exits 0 (exit $code)"
 
-    Remove-Item -LiteralPath $writes -ErrorAction SilentlyContinue
-    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -FleetAccount fleet-account -DryRun) -join "`n"
-    Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA') "a dry run says what it would do and writes nothing:`n$out"
+    # Rule 128: at most -MaxWrites writes a run; the rest waits for the next run.
+    $out = Invoke-Sync @('-MaxWrites', '3')
+    Check (@($w).Count -eq 3 -and $out -match '3 writes this run \(rule 128\)' -and $out -match '3 written, up to \d+ left for the next run') "at most -MaxWrites writes a run, and the last line says how many are left (got $(@($w).Count))"
+
+    $out = Invoke-Sync @('-DryRun')
+    Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA' -and $out -match 'planned \(dry run: none written\)') "a dry run says what it would do and writes nothing:`n$out"
 } finally {
     Remove-Item Env:\BOARD_SYNC_GH, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

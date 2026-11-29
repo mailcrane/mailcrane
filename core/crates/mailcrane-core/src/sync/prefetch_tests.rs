@@ -231,6 +231,7 @@ async fn batches_save_whole_bodies_without_marking_anything_seen() {
             unread: false,
             flagged: false,
             has_attachment: false,
+            labels: Vec::new(),
             after: None,
             before: None,
             limit: 10,

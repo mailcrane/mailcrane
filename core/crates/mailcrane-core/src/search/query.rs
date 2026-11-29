@@ -1,6 +1,8 @@
 //! Parsing a search query. Never fails: anything it doesn't understand is
 //! searched as words.
 
+use mailcrane_store::ColourLabel;
+
 /// A parsed query.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchQuery {
@@ -28,6 +30,36 @@ pub struct SearchQuery {
     pub folder: Option<String>,
     /// `account:<address or name>` (M4-21).
     pub account: Option<String>,
+    /// `label:<colour>` (#262): each must be set, on the server or kept on
+    /// this device.
+    pub labels: Vec<ColourLabel>,
+}
+
+/// The colour flag `value` names (#262): its English name (`important`,
+/// `work`, `personal`, `todo` or `to-do`, `later`) or its keyword
+/// (`$label2`), ignoring case. Localised names aren't read: the chip writes
+/// the English one.
+pub fn label_named(value: &str) -> Option<ColourLabel> {
+    let v = value.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "important" => Some(ColourLabel::Important),
+        "work" => Some(ColourLabel::Work),
+        "personal" => Some(ColourLabel::Personal),
+        "todo" | "to-do" | "to_do" => Some(ColourLabel::ToDo),
+        "later" => Some(ColourLabel::Later),
+        other => ColourLabel::from_keyword(other),
+    }
+}
+
+/// The English name `label:` takes for `label`, as the chips write it.
+pub fn label_key(label: ColourLabel) -> &'static str {
+    match label {
+        ColourLabel::Important => "important",
+        ColourLabel::Work => "work",
+        ColourLabel::Personal => "personal",
+        ColourLabel::ToDo => "todo",
+        ColourLabel::Later => "later",
+    }
 }
 
 impl SearchQuery {
@@ -150,6 +182,8 @@ pub enum Filter {
     Before,
     /// `account:<value>`.
     Account,
+    /// `label:<colour>` (#262): one at a time from the chip.
+    Label,
 }
 
 impl Filter {
@@ -163,10 +197,13 @@ impl Filter {
             Filter::After => ("after", None),
             Filter::Before => ("before", None),
             Filter::Account => ("account", None),
+            Filter::Label => ("label", None),
         }
     }
 
     /// Whether `token` is this filter (an empty `from:` being typed counts).
+    /// For `label:`, only a colour flag: a typed `label:pony` is the user's
+    /// word and stays (#1055 self-review).
     fn matches(self, token: &str) -> bool {
         let Some((key, value)) = token.split_once(':') else {
             return false;
@@ -174,6 +211,7 @@ impl Filter {
         let (want_key, want_value) = self.key_value();
         key.eq_ignore_ascii_case(want_key)
             && want_value.is_none_or(|w| value.trim().eq_ignore_ascii_case(w))
+            && (self != Filter::Label || label_named(value).is_some())
     }
 }
 
@@ -250,6 +288,15 @@ pub fn parse_query(text: &str) -> SearchQuery {
                 q.account = Some(v.to_owned());
                 true
             }
+            ("label", v) => match label_named(v) {
+                Some(label) => {
+                    if !q.labels.contains(&label) {
+                        q.labels.push(label);
+                    }
+                    true
+                }
+                None => false,
+            },
             ("has", v) if v.eq_ignore_ascii_case("attachment") => {
                 q.has_attachment = true;
                 true
@@ -401,5 +448,28 @@ mod tests {
         assert_eq!(parse_date("2026-13-01"), None);
         assert_eq!(parse_date("2026-1-1"), Some(1_767_225_600));
         assert_eq!(parse_date("20261101"), None);
+    }
+
+    #[test]
+    fn colour_labels_are_understood_by_name_or_keyword() {
+        // #262: English names, either spelling of To do, and the keyword itself.
+        let q = parse_query("label:Work label:to-do label:$label5 label:work lunch");
+        assert_eq!(
+            q.labels,
+            [ColourLabel::Work, ColourLabel::ToDo, ColourLabel::Later]
+        );
+        assert_eq!(q.words, ["lunch"]);
+        // Not a colour: a plain word, never an error.
+        assert_eq!(parse_query("label:pony").words, ["label:pony"]);
+        assert!(parse_query("label:pony").labels.is_empty());
+        // The chip adds and removes it.
+        let text = with_filter("lunch", Filter::Label, Some(label_key(ColourLabel::ToDo)));
+        assert_eq!(text, "lunch label:todo");
+        assert_eq!(with_filter(&text, Filter::Label, None), "lunch");
+        // A typed word that isn't a colour stays when the chip changes.
+        assert_eq!(
+            with_filter("label:pony report", Filter::Label, Some("work")),
+            "label:pony report label:work"
+        );
     }
 }

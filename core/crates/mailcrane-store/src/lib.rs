@@ -21,7 +21,10 @@ macro_rules! snoozed_folder_sql {
              AND NOT EXISTS (SELECT 1 FROM folders o WHERE o.account_id = i.account_id \
                  AND o.id <> i.id \
                  AND substr(o.remote_name, 1, length(i.remote_name) + 1) \
-                     <> i.remote_name || substr(i.delimiter, 1, 1)) \
+                     <> i.remote_name || substr(i.delimiter, 1, 1) \
+                 AND ((o.role IS NOT NULL AND o.role <> 'inbox') \
+                     OR NOT EXISTS (SELECT 1 FROM folders r WHERE r.account_id = i.account_id \
+                         AND r.id <> i.id AND r.role IS NOT NULL AND r.role <> 'inbox'))) \
              ORDER BY c.remote_name LIMIT 1)))"
     };
 }
@@ -51,11 +54,12 @@ pub use repo::NewMail;
 pub use repo::PushSubscriptionRow;
 pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
 pub use repo::{
-    CancelReport, ColourLabel, Correspondent, Draft, DraftFields, DraftId, DroppedOp,
-    HalfDoneMessage, HalfDoneOp, NewOp, NewOutboxMessage, NewRule, OpId, OpKind, OpMessage,
-    OutboxId, OutboxMessage, OutboxState, PendingOp, QueuedOps, Rule, RuleAction, RuleCondition,
-    RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy, ServerCopy, SignatureSetting,
-    ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT, MAX_SIGNATURE_BYTES,
+    CancelReport, ColourLabel, Correspondent, Draft, DraftAttachment, DraftFields, DraftId,
+    DroppedOp, HalfDoneMessage, HalfDoneOp, NewOp, NewOutboxMessage, NewRule, OpId, OpKind,
+    OpMessage, OutboxId, OutboxMessage, OutboxState, PendingOp, QueuedOps, Rule, RuleAction,
+    RuleCondition, RuleId, SaveSentCopy, ScheduleMode, SearchFilter, SentCopy, ServerCopy,
+    SignatureSetting, ThreadSummary, UnthreadedMessage, ACCOUNT_COLOR_COUNT,
+    MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES,
 };
 pub use repo::{JmapRow, JmapUpserted, Protocol};
 pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};

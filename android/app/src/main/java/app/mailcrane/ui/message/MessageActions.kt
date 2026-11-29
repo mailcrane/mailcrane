@@ -43,6 +43,8 @@ data class MessageActions(
     val onSnooze: (() -> Unit)? = null,
     /** "Create rule from this message"; null hides it. */
     val onCreateRule: (() -> Unit)? = null,
+    /** Opens the colour flags sheet (#262); null hides it. */
+    val onColourFlags: (() -> Unit)? = null,
 )
 
 /**
@@ -105,6 +107,16 @@ fun RowScope.MessageToolbarActions(
                     picking = true
                 },
             )
+            actions.onColourFlags?.let { open ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.colour_flags_action)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_mc_label), contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        open()
+                    },
+                )
+            }
             actions.onCreateRule?.let { create ->
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.rules_create_from_message)) },

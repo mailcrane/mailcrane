@@ -13,8 +13,19 @@
 //! attribute double-quoted), so the second stage can walk it with a small
 //! scanner to drop tracking pixels, block remote images and rewrite `cid:`
 //! images, which need a look at a whole `<img>` tag at once.
+//!
+//! **Threat model for trackers** (#1003, the lead's decision): the goal is to
+//! catch *tiny* tracking pixels, by size, visibility and known services, and
+//! remove them in both modes. Hiding a *large* remote image is not a goal: once
+//! the user allows remote content, any visible image reports an open just as
+//! well, so moving one out of view gains a tracker nothing. The CSS rules still
+//! drop what clips or pulls content out of reach cheaply (`overflow` only
+//! `visible`, no negative margins or indents), but layout tricks that only move
+//! a large image (`direction:rtl`, floats with huge widths, inherited spacing)
+//! are out of scope.
 
 mod colour;
+mod css_number;
 mod policy;
 mod visible;
 
@@ -522,12 +533,37 @@ fn filter_style(style: &str, is_img: bool) -> String {
             || keyword_allowed(&name, value)
             || (policy::COLOUR_ONLY_CSS_PROPERTIES.contains(&name.as_str()) && is_colour(value))
             || (is_img && hides_image(&name, value));
-        if allowed && css_value_is_safe(value) {
+        if allowed && !pulls_out_of_reach(&name, value) && css_value_is_safe(value) {
             let important = if important { " !important" } else { "" };
             out.push(format!("{name}:{value}{important}"));
         }
     }
     out.join(";")
+}
+
+/// Whether the declaration can move content left of or above the page's
+/// start, where no scrolling reaches it (#1003): a remote image there loads
+/// unseen without counting as a tracker. Content pushed right or down can be
+/// scrolled to, so only these go:
+///
+/// - any negative margin: small ones add up over nested boxes;
+/// - any negative `text-indent`;
+/// - a negative `letter-spacing` or `word-spacing`, except down to -0.2em,
+///   which is less than a letter or a space is wide, so each still moves the
+///   line forward and they can't add up to a backwards jump.
+fn pulls_out_of_reach(name: &str, value: &str) -> bool {
+    let negative = || {
+        css_number::dimensions(value)
+            .into_iter()
+            .filter(|d| d.value < 0.0)
+    };
+    match name {
+        _ if name.starts_with("margin") || name == "text-indent" => negative().next().is_some(),
+        "letter-spacing" | "word-spacing" => {
+            negative().any(|d| !(d.unit == "em" && d.value >= -0.2))
+        }
+        _ => false,
+    }
 }
 
 /// A value and whether it ended in one `!important` (`! important`, any
@@ -772,6 +808,33 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A CSS length of at most [`policy::TRACKER_MAX_PX`] pixels, in any unit
+/// (#1003 self-review: `max-width:0`, `width:0em` and `0.1in` shrink an image
+/// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
+/// phone.
+fn tiny_length(value: &str) -> bool {
+    let Some(d) = css_number::single(value) else {
+        return false;
+    };
+    let n = d.value;
+    let px = match d.unit.as_str() {
+        "" | "px" => n,
+        "pt" => n * 4.0 / 3.0,
+        "pc" => n * 16.0,
+        "in" => n * 96.0,
+        "cm" => n * 96.0 / 2.54,
+        "mm" => n * 96.0 / 25.4,
+        "q" => n * 96.0 / 101.6,
+        "em" | "rem" => n * 16.0,
+        "ex" | "ch" => n * 8.0,
+        "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
+        _ => return false,
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let max = policy::TRACKER_MAX_PX as f32;
+    px <= max
+}
+
 /// Parses `12`, `12px` (and nothing else) as pixels.
 fn parse_px(value: &str) -> Option<u32> {
     let v = value.trim().to_ascii_lowercase();
@@ -805,7 +868,10 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
     for (name, raw) in attrs {
         let value = unescape(raw);
         match *name {
-            "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
+            // `width="0.5"` too (#1013 review): an attribute's number is pixels.
+            "width" | "height" if tiny(&value) || tiny_length(&value) => {
+                return Some(TrackerKind::Tiny)
+            }
             "style" => {
                 for declaration in value.split(';') {
                     let Some((prop, val)) = declaration.split_once(':') else {
@@ -814,7 +880,24 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     let prop = prop.trim().to_ascii_lowercase();
                     // A kept `!important` mustn't hide a tracker (#967 self-review).
                     let (val, _) = split_important(val.trim());
-                    if matches!(prop.as_str(), "width" | "height") && tiny(val) {
+                    // Its own size in any unit, `max-` ones too (#1003 self-review), unless a
+                    // larger `min-` on that axis wins, or a `%` height that resolves to `auto` under an
+                    // auto-height parent (#1013 review).
+                    let axis = prop.trim_start_matches("max-");
+                    let held_open = value.split(';').any(|d| {
+                        d.split_once(':').is_some_and(|(p, v)| {
+                            p.trim().eq_ignore_ascii_case(&format!("min-{axis}"))
+                                && !tiny_length(split_important(v.trim()).0)
+                        })
+                    });
+                    let auto_height = axis == "height" && val.trim_end().ends_with('%');
+                    if matches!(
+                        prop.as_str(),
+                        "width" | "height" | "max-width" | "max-height"
+                    ) && tiny_length(val)
+                        && !held_open
+                        && !auto_height
+                    {
                         return Some(TrackerKind::Tiny);
                     }
                     if hides_image(&prop, val) {

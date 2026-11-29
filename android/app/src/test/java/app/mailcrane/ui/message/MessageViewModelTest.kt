@@ -4,7 +4,9 @@ import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AuthResult
 import app.mailcrane.core.AuthVerdict
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
+import app.mailcrane.core.FollowedBody
 import app.mailcrane.core.InlinePart
 import app.mailcrane.core.LinkCheck
 import app.mailcrane.core.LinkChecker
@@ -32,6 +34,7 @@ import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.errorText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -168,13 +171,21 @@ private class FakeMessageCore(
     /** Every id [getMessage] was asked for. */
     val gets = mutableListOf<Long>()
 
-    override suspend fun fetchBodyFollowing(messageId: Long): Long {
+    /** The moved copy's own download fails with this (#986). */
+    var copyFailure: SyncErrorKind? = null
+
+    override suspend fun fetchBodyFollowing(messageId: Long): FollowedBody {
         followed++
         if (messageId == ID && fetchFailure == SyncErrorKind.MESSAGE_GONE) {
-            movedTo?.let { return it }
+            movedTo?.let { copy ->
+                // Like the core: the copy's body is downloaded, or its id comes back with the failure.
+                copyFailure?.let { return FollowedBody(copy, it) }
+                fetchBody(copy)
+                return FollowedBody(copy, null)
+            }
         }
         fetchBody(messageId)
-        return messageId
+        return FollowedBody(messageId, null)
     }
 
     override suspend fun markRead(messageId: Long) {
@@ -230,9 +241,20 @@ private class FakeMessageCore(
         action: MessageAction,
     ) {
         assertEquals(ID, messageId)
+        holdNext?.let {
+            holdNext = null
+            it.await()
+        }
         actionFailure?.let { throw it }
+        if (action == refuse) throw ActionFailure.NotFound()
         actions += action
     }
+
+    /** The next action waits for this before it lands. */
+    var holdNext: CompletableDeferred<Unit>? = null
+
+    /** This action is refused. */
+    var refuse: MessageAction? = null
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -335,8 +357,28 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             assertTrue(vm.state.value is MessageState.Ready)
             assertEquals(1, core.followed)
-            // The copy is what's shown, not the gone original (#962 self-review).
+            // The copy is what's shown, not the gone original (#962 self-review), with its body (#986).
             assertEquals(8L, core.gets.last())
+            val ready = vm.state.value as MessageState.Ready
+            assertFalse(ready.message.body is MessageBody.NotDownloaded)
+        }
+
+    @Test
+    fun retry_after_the_moved_copy_failed_to_download_loads_the_copy() =
+        runTest {
+            // #986: the copy was found but its body failed offline; Retry must load the copy, whatever
+            // happened to the gone original's row meanwhile.
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 8
+            core.copyFailure = SyncErrorKind.NETWORK
+            val vm = messageViewModel(core)
+            assertEquals(MessageState.Failed(SyncErrorKind.NETWORK), vm.state.value)
+            core.copyFailure = null
+            val before = core.gets.size
+            vm.load()
+            assertTrue(vm.state.value is MessageState.Ready)
+            assertEquals(listOf(8L, 8L), core.gets.drop(before))
         }
 
     @Test
@@ -655,6 +697,42 @@ class MessageViewModelTest {
             vm.archive()
             assertEquals(MessageEffect.ActionRefused(ActionRefusal.NO_ARCHIVE_FOLDER), vm.effects.first())
             assertTrue(vm.state.value is MessageState.Ready)
+        }
+
+    @Test
+    fun quickColourTicksReachTheCoreInTheOrderTheyWereMade() =
+        runTest {
+            // #944 review: on then off at once; the first is slow. Without one-at-a-time, off lands first.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            val slow = CompletableDeferred<Unit>()
+            core.holdNext = slow
+            vm.setColourFlag(ColourFlag.WORK, on = true)
+            vm.setColourFlag(ColourFlag.WORK, on = false)
+            slow.complete(Unit)
+            runCurrent()
+            val on = MessageAction.ColourFlag(ColourFlag.WORK, true)
+            val off = MessageAction.ColourFlag(ColourFlag.WORK, false)
+            assertEquals(listOf(on, off), core.actions)
+            assertTrue(ready(vm).message.colourFlags.isEmpty())
+        }
+
+    @Test
+    fun aRefusedColourGoesBackAloneAndAnotherMadeMeanwhileStays() =
+        runTest {
+            // #944 review: Work is refused after Later was ticked; only Work goes back.
+            val core = FakeMessageCore()
+            val vm = messageViewModel(core)
+            val slow = CompletableDeferred<Unit>()
+            core.holdNext = slow
+            core.refuse = MessageAction.ColourFlag(ColourFlag.WORK, true)
+            vm.setColourFlag(ColourFlag.WORK, on = true)
+            vm.setColourFlag(ColourFlag.LATER, on = true)
+            assertEquals(listOf(ColourFlag.WORK, ColourFlag.LATER), ready(vm).message.colourFlags)
+            slow.complete(Unit)
+            runCurrent()
+            assertEquals(listOf(ColourFlag.LATER), ready(vm).message.colourFlags)
+            assertEquals(listOf(MessageAction.ColourFlag(ColourFlag.LATER, true)), core.actions)
         }
 
     @Test

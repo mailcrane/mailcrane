@@ -7,6 +7,7 @@ import app.mailcrane.core.ActionKind
 import app.mailcrane.core.BulkApplied
 import app.mailcrane.core.BulkSelection
 import app.mailcrane.core.BulkUndo
+import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderRole
 import app.mailcrane.core.FolderSummary
@@ -90,6 +91,17 @@ private class FakeMailbox(
     var threads: List<ThreadSummary> = emptyList()
     var unified: List<MessageSummary> = emptyList()
     var unifiedSyncs = 0
+
+    /** #262: accounts with a "colours are kept on this phone" notice still to show, and those shown. */
+    var pendingNotices: List<Long> = emptyList()
+    val noticesShown = mutableListOf<Long>()
+
+    override suspend fun pendingColourNotices(): List<Long> = pendingNotices
+
+    override suspend fun colourNoticeShown(accountId: Long) {
+        noticesShown += accountId
+        pendingNotices = pendingNotices - accountId
+    }
 
     override suspend fun listUnifiedInbox(
         offset: Int,
@@ -1071,6 +1083,73 @@ class MessageListViewModelTest {
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.swipeThread(swipedThread(), SwipeAction.ARCHIVE)
             assertEquals(R.string.bulk_already_archived, vm.notices.first())
+        }
+
+    @Test
+    fun aColourFlagOnTheSelectionIsOneBulkActionWithUndo() =
+        runTest {
+            // #262: ticked colours are those every selected row has; a pick sets it on all, with Undo.
+            val core = FakeMailbox(stored = 3)
+            core.messages =
+                listOf(
+                    summary(3).copy(colourFlags = listOf(ColourFlag.WORK, ColourFlag.TO_DO)),
+                    summary(2).copy(colourFlags = listOf(ColourFlag.WORK)),
+                    summary(1),
+                )
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.toggleMessage(3)
+            vm.toggleMessage(2)
+            assertEquals(setOf(ColourFlag.WORK), vm.state.value.selectedColourFlags)
+            vm.colourFlagSelection(ColourFlag.LATER, on = true)
+            val (_, action, undoable) = core.bulkCalls.single()
+            assertEquals(MessageAction.ColourFlag(ColourFlag.LATER, true), action)
+            assertTrue(undoable)
+            assertEquals(BulkUndoKind.COLOURED, vm.bulkOffer().kind)
+            assertFalse("selecting ends", vm.state.value.selecting)
+        }
+
+    @Test
+    fun theKeptOnThisPhoneNoticeIsMarkedShownOnlyOnceTheScreenShowedIt() =
+        runTest {
+            // #262: pending notices (from a background replay) are offered when a list opens; the account is
+            // marked shown only when the screen says it showed the snackbar (#944 review).
+            val core = FakeMailbox(stored = 1).apply { pendingNotices = listOf(7L) }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            assertTrue(vm.colourNotice.value)
+            assertTrue("not before it is shown", core.noticesShown.isEmpty())
+            val accounts = vm.colourNoticeAccounts()
+            assertEquals(listOf(7L), accounts)
+            vm.colourNoticeShown(accounts)
+            assertFalse(vm.colourNotice.value)
+            assertEquals(listOf(7L), core.noticesShown)
+            // Another list showed it meanwhile: re-read before showing, nothing left, the flag goes down.
+            core.pendingNotices = listOf(9L)
+            core.events.emit(CoreEvent.ColourFlagsLocalOnly(9L))
+            assertTrue(vm.colourNotice.value)
+            core.pendingNotices = emptyList()
+            assertTrue(vm.colourNoticeAccounts().isEmpty())
+            assertFalse(vm.colourNotice.value)
+            // A new one, as it happens.
+            core.pendingNotices = listOf(8L)
+            core.events.emit(CoreEvent.ColourFlagsLocalOnly(8L))
+            assertTrue(vm.colourNotice.value)
+        }
+
+    @Test
+    fun aSelectedConversationTicksTheColoursAllItsMessagesHave() =
+        runTest {
+            // #944 review: Work on every message is ticked (so a tap clears it); Later on only some isn't.
+            val core = FakeMailbox(stored = 3)
+            core.threads =
+                listOf(
+                    thread(4, count = 2u).copy(
+                        colourFlags = listOf(ColourFlag.WORK, ColourFlag.LATER),
+                        colourFlagsOnAll = listOf(ColourFlag.WORK),
+                    ),
+                )
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.toggleThread(4)
+            assertEquals(setOf(ColourFlag.WORK), vm.state.value.selectedColourFlags)
         }
 
     @Test
