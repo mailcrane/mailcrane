@@ -9,11 +9,14 @@
     pr_checks.py qa-passed STATUSES FLEET
                                        prints true when the newest mailbot-qa/passed status is success
                                        and was set by FLEET
+    pr_checks.py refs BODY LABELS     fails a fleet PR whose body names no issue: `Closes #n` (or Fixes,
+                                       Resolves), `Part of #n, remaining: ...` or `Part of #n, item N`,
+                                       or a `No issue: <reason>` line (#1075)
     pr_checks.py qa-stale PR_FILES PUSHED_FILES
                                        prints `stale` when a push changed the PR's own app code, so QA's
                                        labels no longer hold; `fresh` otherwise
 
-FILES is a file listing the changed paths, one per line. LABELS is a JSON array of the PR's current
+FILES is a file listing the changed paths, one per line. BODY is a file holding the PR's body. LABELS is a JSON array of the PR's current
 label names. CI calls these from .github/workflows/ci.yml and qa-gate.yml; the rules live here so they're tested
 (scripts/test_pr_checks.py, run by `cargo xtask ci`'s design step), not written in YAML.
 
@@ -22,6 +25,7 @@ Fragment names and types are checked separately by `release_notes.py check`.
 
 import fnmatch
 import json
+import re
 import sys
 
 # Labels a run may add. A PR's other labels (fleet, bug, ...) are never touched.
@@ -107,6 +111,38 @@ def fragment_problem(files, labels):
 
 QA_STATUS_CONTEXT = "mailbot-qa/passed"
 
+FLEET = "fleet"
+_CLOSES = re.compile(r"(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+(?:[\w.-]+/[\w.-]+)?#\d+\b")
+_PART_OF = re.compile(r"(?im)\bpart of\s*:?\s+(?:[\w.-]+/[\w.-]+)?#\d+\b([^\r\n]*)")
+_NO_ISSUE = re.compile(r"(?im)^\s*no issue\s*:\s*\S")
+
+
+def refs_problem(body, labels):
+    """Why this fleet PR fails the issue-reference check, or None (#1075).
+
+    A fleet PR's body says what it does for which issue, so the issue closes on merge or shows what's left:
+    `Closes #n` (or Fixes, Resolves); or `Part of #n` followed on its line by `remaining: <what's left>` (which
+    close-merged posts on the issue) or `item N` (a rule-51 checklist item it ticks); or, for the rare PR with
+    no issue, a `No issue: <reason>` line. Other PRs aren't checked.
+    """
+    if FLEET not in labels:
+        return None
+    body = body or ""
+    if _CLOSES.search(body) or _NO_ISSUE.search(body):
+        return None
+    for rest in _PART_OF.findall(body):
+        if re.search(r"(?i)\bremaining\s*:\s*\S", rest) or re.search(r"(?i)\bitems?\s+\d", rest):
+            return None
+    if _PART_OF.search(body):
+        return (
+            "This fleet PR says 'Part of #n' but not what's left. Write 'Part of #n, remaining: <what's left>' "
+            "(posted on the issue when this merges) or 'Part of #n, item N' for a checklist item (#1075)."
+        )
+    return (
+        "This fleet PR names no issue. Add 'Closes #n', or 'Part of #n, remaining: <what's left>', or a "
+        "'No issue: <reason>' line (#1075)."
+    )
+
 
 def qa_passed(statuses, fleet_account):
     """Whether QA passed a commit (#762): its newest mailbot-qa/passed status is success and was set by
@@ -181,6 +217,10 @@ def main(argv=None):
         return 0
     if command == "fragment" and len(rest) == 2:
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))
+    elif command == "refs" and len(rest) == 2:
+        with open(rest[0], encoding="utf-8") as f:
+            body = f.read()
+        problem = refs_problem(body, set(json.loads(rest[1])))
     elif command == "qa-passed" and len(rest) == 2:
         # qa-passed STATUSES_JSON FLEET_ACCOUNT: prints true or false.
         with open(rest[0], encoding="utf-8") as f:

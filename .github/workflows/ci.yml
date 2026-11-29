@@ -261,6 +261,20 @@ jobs:
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$labels"
 
+      # A fleet PR names its issue (#1075): Closes #n, Part of #n with what's
+      # left, or a No issue line. The body is read now, as data, never run;
+      # qa-gate.yml re-runs a failed run when the body is edited.
+      - name: A fleet PR names its issue
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
+          gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+          python3 scripts/pr_checks.py refs "$RUNNER_TEMP/body.md" "$labels"
+
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
   # security. Plain pull_request, never pull_request_target, and only for
   # this repository's branches: a fork's token can't label, and fork PRs are

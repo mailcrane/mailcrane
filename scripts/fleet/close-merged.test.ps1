@@ -40,7 +40,12 @@ if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
     '{"data":{"repository":{"issue":{"closedByPullRequestsReferences":{"nodes":[{"number":10,"mergedAt":"2026-11-29T09:00:00Z","baseRefName":"main","lastEditedAt":null,"author":{"login":"fleet-account"}}]}}}}}'
     exit 0
 }
-if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $($args[2])"; exit 0 }
+if ($args[0] -eq 'api' -and $args.Count -eq 2 -and $args[1] -match '^repos/.+/issues/(\d+)$') {
+    $f = Join-Path $d "issue-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
+    exit 1
+}
+if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $($args[2]) $($args[-1])"; exit 0 }
 if ($args[0] -eq 'api' -and $all -match 'PATCH') { Add-Content -LiteralPath $log -Value "close $all"; exit 0 }
 exit 1
 '@
@@ -67,7 +72,7 @@ try {
     $closed = @($lines | Where-Object { $_ -match 'issues/(\d+)' } | ForEach-Object { [regex]::Match($_, 'issues/(\d+)').Groups[1].Value })
     Check ($code -eq 0) "exit 0 (got $code):`n$out"
     Check (($closed -join ',') -eq '50,51') "only #50 and #51 close, once each (got '$($closed -join ',')'):`n$out"
-    Check (@($lines -match '^comment (50|51)$').Count -eq 2) 'each closed issue gets close-issue.ps1''s comment'
+    Check (@($lines -match '^comment (50|51) ').Count -eq 2) 'each closed issue gets close-issue.ps1''s comment'
     Check ($out -match '#10 \| close-issue: #50 closed as completed') "close-issue.ps1 did the closing:`n$out"
     Check (-not ($out -match '#11 ')) 'an unmerged PR closes nothing'
 
@@ -87,6 +92,25 @@ try {
     Remove-Item -LiteralPath (Join-Path $dir 'ratelimit')
     $views = if (Test-Path (Join-Path $dir 'views.txt')) { @(Get-Content (Join-Path $dir 'views.txt')) } else { @() }
     Check ($out -match "close-merged: rate-limited::GitHub's rate limit stopped close-issue.ps1 on #50" -and ($views -join ',') -eq 'view 50,view 50' -and -not (Test-Path $calls)) "a rate-limited close-issue (exit 3) stops close-merged before #51 (views: $($views -join ',')):`n$out"
+
+    # #1075: a fleet PR's "Part of #70, remaining: ..." is posted on #70, and "Part of #71, items 1 and 3" ticks
+    # those boxes; another author's PR changes nothing (rule 96).
+    @{ body = "Plan`n- [ ] first`n- [ ] second`n- [x] third`n- [ ] fourth" } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir 'issue-71.json')
+    Write-Pulls 'eeeeeee' @(@{ number = 12; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'fleet-account' }
+            body = "Part of #70, remaining: the Android half.`nPart of #71, items 1 and 4" })
+    Write-Pulls 'fffffff' @(@{ number = 13; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'someone' }
+            body = "Part of #72, remaining: whatever they say." })
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee fffffff') -join "`n"
+    $lines = if (Test-Path $calls) { @(Get-Content $calls) } else { @() }
+    Check ($LASTEXITCODE -eq 0) "Part of: exit 0:`n$out"
+    Check (@($lines | Where-Object { $_ -match '^comment 70 .*Remaining: the Android half\.' }).Count -eq 1) "what's left is posted on #70 (calls: $($lines -join ' | '))"
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check ($rawCalls -match '(?s)PATCH repos/mailcrane/mailcrane/issues/71 -f body=Plan.*\[x\] first.*\[ \] second.*\[x\] third.*\[x\] fourth') "items 1 and 4 of #71 are ticked, the rest left (calls: $rawCalls)"
+    Check (-not ($lines -match '72')) "another author's PR posts and ticks nothing"
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee' -DryRun) -join "`n"
+    Check (-not (Test-Path $calls) -and $out -match "would post what's left on #70" -and $out -match "would tick #71's items 1, 4") "a dry run only says what it would do:`n$out"
 } finally {
     Remove-Item Env:\CLOSE_MERGED_GH, Env:\CLOSE_ISSUE_GH, Env:\CLOSE_ISSUE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

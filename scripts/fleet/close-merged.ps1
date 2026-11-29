@@ -14,6 +14,11 @@ links set by hand in the sidebar close nothing. close-issue.ps1 decides the rest
 (the PR merged, the fleet's PR or a body unedited since the merge, rule 96), so this script can't
 close anything a person couldn't with close-issue.ps1.
 
+For "Part of #n" (#1075), only in a PR the fleet's account opened (rule 96): the text after
+"remaining:" on that line is posted on the issue, so what's left is on record, and "item N" (or
+"items 2 and 4") ticks those checklist boxes in the issue's body, counted from its first `- [ ]` line
+(rule 51's follow-up lists).
+
 A refusal is printed and isn't an error. Exit code: 0, or 1 when GitHub couldn't be read or
 close-issue.ps1 hit an error (#871: one item's refusal doesn't fail the run).
 
@@ -52,6 +57,71 @@ function Get-ClosedIssues([string] $Body) {
     return , $seen
 }
 
+# "Part of #n" references (#1075): the issue, the text after "remaining:" on that line, and the checklist
+# items it names ("item 3", "items 2 and 4").
+function Get-PartRefs([string] $Body) {
+    $repoRef = [regex]::Escape($Repo)
+    $refs = @()
+    foreach ($m in [regex]::Matches("$Body", "(?im)\bpart of\s*:?\s+(?:$repoRef)?#(\d+)\b([^\r\n]*)")) {
+        $rest = $m.Groups[2].Value
+        $remaining = if ($rest -match '(?i)\bremaining\s*:\s*(.+)$') { $Matches[1].Trim() } else { '' }
+        $items = @()
+        if ($rest -match '(?i)\bitems?\s+(\d+(?:\s*(?:,|and|&)\s*\d+)*)') {
+            $items = @([regex]::Matches($Matches[1], '\d+') | ForEach-Object { [int]$_.Value })
+        }
+        $refs += [pscustomobject]@{ Issue = [int]$m.Groups[1].Value; Remaining = $remaining; Items = $items }
+    }
+    return , $refs
+}
+
+# $Body with checklist items $Items (1-based, in body order) ticked.
+function Set-Ticked([string] $Body, [int[]] $Items) {
+    $lines = $Body -split "`n"
+    $k = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^(\s*[-*]\s+)\[( |x|X)\](.*)$') {
+            $k++
+            if ($Items -contains $k) { $lines[$i] = "$($Matches[1])[x]$($Matches[3])" }
+        }
+    }
+    return ($lines -join "`n")
+}
+
+# Posts what's left and ticks the items for a merged fleet PR's "Part of #n" lines (#1075). Errors add to
+# $script:errors; what it does is printed.
+function Update-PartOf($Pr) {
+    $fleet = "$env:CLOSE_ISSUE_FLEET_ACCOUNT"
+    if (-not $fleet -or "$($Pr.user.login)" -ne $fleet) { return }
+    foreach ($ref in (Get-PartRefs "$($Pr.body)")) {
+        $n = $ref.Issue
+        if ($ref.Remaining) {
+            $left = $ref.Remaining
+            if ($left.Length -gt 500) { $left = $left.Substring(0, 500) + '...' }
+            if ($DryRun) {
+                Write-Output "close-merged: #$($Pr.number) | would post what's left on #$n"
+            } elseif ($null -eq (Invoke-Gh @('issue', 'comment', "$n", '--repo', $Repo, '--body', "**auto-close:** #$($Pr.number) merged, part of this issue. Remaining: $left"))) {
+                Write-Output "close-merged: #$($Pr.number) | can't post what's left on #$n."; $script:errors++
+            } else {
+                Write-Output "close-merged: #$($Pr.number) | posted what's left on #$n"
+            }
+        }
+        if ($ref.Items.Count -gt 0) {
+            $raw = Invoke-Gh @('api', "repos/$Repo/issues/$n")
+            if ($null -eq $raw) { Write-Output "close-merged: #$($Pr.number) | can't read #$n to tick items."; $script:errors++; continue }
+            $body = "$(($raw | ConvertFrom-Json).body)"
+            $ticked = Set-Ticked $body $ref.Items
+            if ($ticked -eq $body) { Write-Output "close-merged: #$($Pr.number) | #$n's items $($ref.Items -join ', ') are ticked already or missing"; continue }
+            if ($DryRun) {
+                Write-Output "close-merged: #$($Pr.number) | would tick #$n's items $($ref.Items -join ', ')"
+            } elseif ($null -eq (Invoke-Gh @('api', '-X', 'PATCH', "repos/$Repo/issues/$n", '-f', "body=$ticked"))) {
+                Write-Output "close-merged: #$($Pr.number) | can't tick #$n's items."; $script:errors++
+            } else {
+                Write-Output "close-merged: #$($Pr.number) | ticked #$n's items $($ref.Items -join ', ')"
+            }
+        }
+    }
+}
+
 $errors = 0
 # Set when GitHub's rate limit stops close-issue.ps1 (exit 3): the loops stop (#1019).
 $stopped = $false
@@ -63,6 +133,7 @@ foreach ($commit in @($Sha -split '[\s,]+' | Where-Object { $_ })) {
     foreach ($pr in @($raw | ConvertFrom-Json)) {
         if (-not $pr -or -not $pr.merged_at -or $done -contains $pr.number) { continue }
         $done += $pr.number
+        Update-PartOf $pr
         $issues = Get-ClosedIssues "$($pr.body)"
         if ($issues.Count -eq 0) { Write-Output "close-merged: #$($pr.number) closes no issue."; continue }
         foreach ($n in $issues) {
