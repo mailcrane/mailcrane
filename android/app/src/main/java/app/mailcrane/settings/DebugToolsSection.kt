@@ -216,6 +216,7 @@ private fun ForgetBodiesItem(viewModel: DebugToolsViewModel) {
                     is ForgetBodiesState.Done ->
                         pluralStringResource(R.plurals.settings_forget_bodies_done, current.count, current.count)
                     ForgetBodiesState.Failed -> stringResource(R.string.settings_forget_bodies_failed)
+                    ForgetBodiesState.Working -> stringResource(R.string.settings_forget_bodies_working)
                     else -> stringResource(R.string.settings_forget_bodies_summary)
                 },
                 color =

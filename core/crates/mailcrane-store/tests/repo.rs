@@ -554,6 +554,25 @@ fn downloaded_bodies_can_be_forgotten_except_local_ones() -> R {
     for id in [a, b, c] {
         assert!(s.store_body(id, b"raw", 7)?);
     }
+    // #1056 review: the body's words leave the search index with it.
+    assert!(s.index_body_text(a, "zebracrossing")?);
+    let finds = |s: &Store| -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(s.search_messages(&SearchFilter {
+            account: Some(acc),
+            account_name: None,
+            folder: None,
+            folder_name: None,
+            fts: Some("zebracrossing".into()),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            after: None,
+            before: None,
+            limit: 10,
+        })?
+        .len())
+    };
+    assert_eq!(finds(&s)?, 1, "found by its body before");
     let state = |id| -> Result<BodyState, Box<dyn std::error::Error>> {
         Ok(s.get_message_header(id)?.ok_or("missing")?.body_state)
     };
@@ -564,6 +583,7 @@ fn downloaded_bodies_can_be_forgotten_except_local_ones() -> R {
     assert_eq!(state(a)?, BodyState::Fetched, "other folders keep theirs");
 
     assert_eq!(s.forget_downloaded_bodies(None)?, 1, "the rest");
+    assert_eq!(finds(&s)?, 0, "not found by words it no longer holds");
     assert_eq!(state(a)?, BodyState::None);
     assert!(s.get_body(a)?.is_none());
     assert_eq!(state(never)?, BodyState::None);

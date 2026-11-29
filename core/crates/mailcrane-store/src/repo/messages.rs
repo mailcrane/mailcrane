@@ -445,14 +445,20 @@ impl Store {
     /// downloaded" and its stored raw message is dropped, so the next open
     /// fetches it from the server again (and can find it gone or moved).
     /// Messages of local-only accounts are left alone: there is no server to
-    /// fetch them from. The snippet and attachment list stay. Returns how many
-    /// bodies were forgotten.
+    /// fetch them from. The body's words leave the search index; the snippet and
+    /// attachment list stay. Returns how many bodies were forgotten.
     pub fn forget_downloaded_bodies(&self, folder: Option<FolderId>) -> Result<usize, StoreError> {
         let tx = self.write_tx()?;
         let chosen = "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id              JOIN accounts a ON a.id = f.account_id              WHERE m.body_state = 'fetched' AND a.local_only = 0              AND (?1 IS NULL OR m.folder_id = ?1)";
         let folder = folder.map(|f| f.0);
         tx.execute(
             &format!("DELETE FROM message_bodies WHERE message_id IN ({chosen})"),
+            params![folder],
+        )?;
+        // The search index forgets the body's words too (#1056 review): a search
+        // must not still find a message by text it no longer holds.
+        tx.execute(
+            &format!("UPDATE messages_fts SET body_text = '' WHERE rowid IN ({chosen})"),
             params![folder],
         )?;
         let n = tx.execute(
