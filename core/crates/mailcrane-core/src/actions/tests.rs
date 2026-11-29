@@ -1364,3 +1364,41 @@ async fn an_opposite_action_while_one_is_being_sent_is_queued_not_cancelled() {
         .flags;
     assert!(local.flagged);
 }
+
+/// #579: archiving a message that is already in Archive is said by the core
+/// (`AlreadyArchived`), not decided by the app from the folder's role, and
+/// nothing is queued.
+#[tokio::test]
+async fn archiving_a_message_already_in_archive_is_already_archived() {
+    let imap = fake(&[], &[]).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(&s, 1, Action::Archive, &events);
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let archive = s.folder("Archive");
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_folder(archive).await.expect("sync");
+    }
+    session.logout().await;
+    let archived = s
+        .store
+        .list_messages(archive, 10, 0)
+        .expect("list")
+        .first()
+        .map(|m| m.id)
+        .expect("the archived copy");
+    let result = apply_action(&s.store, &[archived], Action::Archive, NOW, &events);
+    assert!(
+        matches!(result, Err(ActionError::AlreadyArchived)),
+        "{result:?}"
+    );
+    assert_eq!(s.store.count_pending_ops(s.account).expect("count"), 0);
+}

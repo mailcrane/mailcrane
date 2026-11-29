@@ -215,16 +215,20 @@ class ConversationViewModelTest {
             assertNull("the dialog closes", vm.moveTargets.value)
         }
 
-    /** Criterion 2: archive moves a message that isn't archived, and only then says "Archived". */
+    /**
+     * Criterion 2: archive moves a message that isn't archived, and only then says "Archived". An archived
+     * one is the core's to refuse (#579): its answer is said, with no "Archived" and no Undo.
+     */
     @Test
     fun archiveMovesAnInboxMessageAndLeavesAnArchivedOneAlone() =
         runTest {
             val core = FakeThreadCore()
             val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            core.actionFailure = ActionFailure.AlreadyArchived()
             vm.swipe(threadMessage(1, folder = ARCHIVE), SwipeAction.ARCHIVE)
             assertEquals(R.string.conversation_already_archived, vm.notices.first())
-            assertTrue("the core isn't asked", core.swiped.isEmpty())
             assertNull("no \"Archived\"", vm.undo.value.offer)
+            core.actionFailure = null
 
             vm.swipe(threadMessage(2), SwipeAction.ARCHIVE)
             assertEquals(listOf(Triple(2L, MessageAction.Archive, true)), core.swiped)

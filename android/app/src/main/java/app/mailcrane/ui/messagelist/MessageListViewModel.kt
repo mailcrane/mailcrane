@@ -66,6 +66,8 @@ data class MessageListState(
     val selectedThreads: Set<Long> = emptySet(),
     /** How many selected messages a Delete would delete for good, while asking first; 0 when not asking. */
     val confirmDeleteForGood: Int = 0,
+    /** The swiped conversation a "Delete for good?" is being asked about: its row stays swiped away (#579). */
+    val deleteForGoodThread: Long? = null,
 ) {
     /** Multi-select is on: taps toggle rows and the top bar shows the bulk actions. */
     val selecting: Boolean get() = selectedMessages.isNotEmpty() || selectedThreads.isNotEmpty()
@@ -422,22 +424,33 @@ class MessageListViewModel
          */
         private var pendingDelete: BulkSelection? = null
 
+        // A delete is being counted or asked about. Set before the count is awaited, so a second swipe in the
+        // meantime is dropped rather than asking twice or replacing the first (#579).
+        private var deleteAsked = false
+
         private fun requestDeleteOf(
             selection: BulkSelection,
             fromSelection: Boolean,
         ) {
+            if (deleteAsked) return
+            deleteAsked = true
+            if (!fromSelection) _state.update { it.copy(deleteForGoodThread = selection.threadIds.firstOrNull()) }
             viewModelScope.launch {
                 val forGood =
                     try {
                         core.countDeletedForGood(selection)
                     } catch (_: ActionFailure) {
+                        deleteDone()
                         _notices.send(R.string.action_not_applied)
                         return@launch
                     }
                 if (forGood > 0) {
                     pendingDelete = if (fromSelection) null else selection
                     _state.update { it.copy(confirmDeleteForGood = forGood) }
-                } else if (fromSelection) {
+                    return@launch
+                }
+                deleteDone()
+                if (fromSelection) {
                     runBulk(MessageAction.Delete, BulkUndoKind.DELETED)
                 } else {
                     runBulkOn(selection, MessageAction.Delete, BulkUndoKind.DELETED)
@@ -445,11 +458,17 @@ class MessageListViewModel
             }
         }
 
+        /** No delete is being asked about any more. */
+        private fun deleteDone() {
+            deleteAsked = false
+            pendingDelete = null
+            _state.update { it.copy(confirmDeleteForGood = 0, deleteForGoodThread = null) }
+        }
+
         /** "Delete for good" in the dialog: deletes with no Undo, since a permanent delete can't promise one. */
         fun confirmDeleteForGood() {
-            _state.update { it.copy(confirmDeleteForGood = 0) }
             val swiped = pendingDelete
-            pendingDelete = null
+            deleteDone()
             if (swiped != null) {
                 runBulkOn(swiped, MessageAction.Delete, undo = null)
             } else {
@@ -458,10 +477,7 @@ class MessageListViewModel
         }
 
         /** The dialog was dismissed: nothing is deleted and the selection stays. */
-        fun cancelDeleteForGood() {
-            pendingDelete = null
-            _state.update { it.copy(confirmDeleteForGood = 0) }
-        }
+        fun cancelDeleteForGood() = deleteDone()
 
         private fun currentSelection(): BulkSelection? {
             val current = _state.value
@@ -504,6 +520,8 @@ class MessageListViewModel
                     if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
                 } catch (e: ActionFailure.NoArchiveFolder) {
                     _notices.send(R.string.action_no_archive_folder)
+                } catch (e: ActionFailure.AlreadyArchived) {
+                    _notices.send(R.string.bulk_already_archived)
                 } catch (e: ActionFailure.MixedAccounts) {
                     _notices.send(R.string.bulk_move_one_account)
                 } catch (e: ActionFailure.Waking) {
@@ -563,7 +581,7 @@ class MessageListViewModel
                 SwipeAction.ARCHIVE -> runBulkOn(selection, MessageAction.Archive, BulkUndoKind.ARCHIVED)
                 // One "Delete for good?" at a time: a second swiped delete while one waits is dropped, and its row
                 // comes back (#560 review).
-                SwipeAction.DELETE -> if (pendingDelete == null) requestDeleteOf(selection, fromSelection = false)
+                SwipeAction.DELETE -> requestDeleteOf(selection, fromSelection = false)
                 SwipeAction.READ_UNREAD ->
                     runBulkOn(
                         selection,

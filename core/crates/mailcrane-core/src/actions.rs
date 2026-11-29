@@ -59,6 +59,11 @@ pub enum ActionError {
     /// The account has no Archive folder, so there is nowhere to archive to.
     #[error("the account has no Archive folder")]
     NoArchiveFolder,
+    /// Archive of messages already in Archive, or in Gmail's All Mail: there
+    /// is nothing to do, and the app says so (#579; decided here, not in the
+    /// app, per AGENTS.md §9).
+    #[error("already archived")]
+    AlreadyArchived,
     /// The messages are in different folders. Act on one folder at a time.
     #[error("the messages are in different folders")]
     MixedFolders,
@@ -223,6 +228,12 @@ fn plan(
         Action::Flag => (OpKind::Flag, None),
         Action::Unflag => (OpKind::Unflag, None),
         Action::Archive => {
+            if matches!(
+                folder.details.role,
+                Some(FolderRole::Archive | FolderRole::All)
+            ) {
+                return Err(ActionError::AlreadyArchived);
+            }
             // Gmail has no Archive folder: archiving removes the Inbox label,
             // which a move to All Mail (`\All`, RFC 6154) does (M3-02).
             let archive = match role_folder(FolderRole::Archive)? {
