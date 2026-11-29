@@ -132,3 +132,28 @@ fn one_click_in_the_postfix_layout_needs_the_accounts_authserv_id() {
     let other = options_from_raw_with(m.as_bytes(), Some("mx1.example.org")).expect("options");
     assert_eq!(other.one_click, None);
 }
+
+/// #1057: core gives the IDN conversion, so an IDN mailto comes out as A-labels that compose
+/// accepts; one compose would mark red is not offered, and the web link stays.
+#[test]
+fn mailto_targets_reach_compose_valid() {
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:unsub@bücher.example>",
+        None,
+    ))
+    .expect("options");
+    let target = o.mailto.expect("mailto");
+    assert_eq!(target.address, "unsub@xn--bcher-kva.example");
+    assert!(mailcrane_mime::check_addr_spec(&target.address).is_ok());
+    let o = options_from_raw(&raw(
+        None,
+        "news@example.net",
+        "<mailto:unsub..x@example.net>, <https://example.net/u/1>",
+        None,
+    ))
+    .expect("options");
+    assert_eq!(o.mailto, None, "not offered");
+    assert_eq!(o.web.as_deref(), Some("https://example.net/u/1"));
+}

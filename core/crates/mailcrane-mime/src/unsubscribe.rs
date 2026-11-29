@@ -37,8 +37,23 @@ impl ListUnsubscribe {
 }
 
 /// Parses `List-Unsubscribe` and `List-Unsubscribe-Post`. Never fails:
-/// anything that isn't a usable `https:` or `mailto:` URI is skipped.
+/// anything that isn't a usable `https:` or `mailto:` URI is skipped. A
+/// non-ASCII (IDN) domain in a `mailto:` is dropped, since this crate has no
+/// IDNA; [`parse_list_unsubscribe_with`] takes a conversion.
 pub fn parse_list_unsubscribe(header: &str, post: Option<&str>) -> ListUnsubscribe {
+    parse_list_unsubscribe_with(header, post, |d| d.is_ascii().then(|| d.to_owned()))
+}
+
+/// [`parse_list_unsubscribe`], with `to_ascii` turning a `mailto:` domain
+/// into its ASCII form (IDNA A-labels, RFC 5891); `None` drops the target.
+/// Every [`MailtoTarget::address`] returned passes the same check the compose
+/// screen uses ([`crate::address::check_addr_spec`], #1057), so an
+/// unsubscribe email never opens with an address marked invalid.
+pub fn parse_list_unsubscribe_with(
+    header: &str,
+    post: Option<&str>,
+    to_ascii: impl Fn(&str) -> Option<String>,
+) -> ListUnsubscribe {
     let mut out = ListUnsubscribe::default();
     // RFC 2369 §2: angle-bracketed URIs, comma-separated; whitespace
     // (including folding) inside the brackets is ignored.
@@ -60,7 +75,7 @@ pub fn parse_list_unsubscribe(header: &str, post: Option<&str>) -> ListUnsubscri
                 out.https.push(uri);
             }
         } else if lower.starts_with("mailto:") {
-            if let Some(target) = parse_mailto(&uri[7..]) {
+            if let Some(target) = parse_mailto(&uri[7..], &to_ascii) {
                 out.mailto.push(target);
             }
         }
@@ -81,39 +96,47 @@ fn is_plausible_https(uri: &str) -> bool {
     !authority.is_empty() && !authority.contains('@') && !uri.contains(['"', '<', '>', '\\'])
 }
 
-fn parse_mailto(rest: &str) -> Option<MailtoTarget> {
+fn parse_mailto(rest: &str, to_ascii: &impl Fn(&str) -> Option<String>) -> Option<MailtoTarget> {
     let (addr, query) = match rest.split_once('?') {
         Some((a, q)) => (a, Some(q)),
         None => (rest, None),
     };
-    let address = percent_decode(addr)?;
-    let address = address.trim();
-    // One plain address only: no lists, no display names.
-    let (local, domain) = address.split_once('@')?;
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || address.contains([',', ';', ' ', '<', '>', '"', '(', ')'])
-    {
-        return None;
-    }
-    let mut target = MailtoTarget {
-        address: address.to_owned(),
-        subject: None,
-        body: None,
-    };
+    let mut path = percent_decode(addr)?;
+    let mut subject = None;
+    let mut body = None;
     for pair in query.unwrap_or_default().split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
         let value = percent_decode(value).map(|v| clean(&v));
         match key.to_ascii_lowercase().as_str() {
-            "subject" => target.subject = value.filter(|v| !v.is_empty()),
-            "body" => target.body = value.filter(|v| !v.is_empty()),
+            "subject" => subject = value.filter(|v| !v.is_empty()),
+            "body" => body = value.filter(|v| !v.is_empty()),
+            // RFC 6068 §2: the address may come in a `to=` hfield instead of
+            // the path (#1057).
+            "to" if path.trim().is_empty() => path = value.unwrap_or_default(),
             _ => {}
         }
     }
-    Some(target)
+    let address = normalize_address(path.trim(), to_ascii)?;
+    Some(MailtoTarget {
+        address,
+        subject,
+        body,
+    })
+}
+
+/// One plain address, as the compose screen will accept it (#1057): the
+/// domain in ASCII (`to_ascii`), without a trailing dot, and the whole
+/// address passing [`crate::address::check_addr_spec`]. `None` otherwise (a
+/// list, a display name, an empty atom, a domain literal, a non-ASCII local
+/// part with nothing to send it with): the caller then offers the other ways.
+fn normalize_address(address: &str, to_ascii: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let (local, domain) = address.rsplit_once('@')?;
+    let domain = to_ascii(domain.trim_end_matches('.'))?;
+    let address = format!("{local}@{}", domain.to_ascii_lowercase());
+    crate::address::check_addr_spec(&address).ok()?;
+    Some(address)
 }
 
 /// Drops control characters other than line breaks, and caps the length.
