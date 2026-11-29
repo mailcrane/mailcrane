@@ -22,7 +22,7 @@ use pgp::composed::{
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::ser::Serialize;
-use pgp::types::{Password, S2kParams, SecretParams, StringToKey};
+use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey};
 use zeroize::Zeroizing;
 
 pub use info::KeyInfo;
@@ -79,6 +79,9 @@ pub enum KeyError {
         /// What isn't supported, in a few words.
         what: &'static str,
     },
+    /// Two copies to merge are of different keys.
+    #[error("the two copies are of different keys")]
+    DifferentKey,
     /// A user id for a new key is empty, too long, or holds a control character.
     #[error("the user id isn't usable")]
     BadUserId,
@@ -252,11 +255,9 @@ pub fn unlock(key: ParsedKey, passphrase: Option<&[u8]>) -> Result<SecretKeyMate
     secret
         .primary_key
         .remove_password(&password)
-        .map_err(|_| KeyError::WrongPassphrase)?;
+        .map_err(unlock_error)?;
     for sub in &mut secret.secret_subkeys {
-        sub.key
-            .remove_password(&password)
-            .map_err(|_| KeyError::WrongPassphrase)?;
+        sub.key.remove_password(&password).map_err(unlock_error)?;
     }
     let bytes = Zeroizing::new(secret.to_bytes().map_err(|_| KeyError::Operation)?);
     Ok(SecretKeyMaterial {
@@ -316,6 +317,76 @@ pub fn public_key_info(public_key: &[u8]) -> Result<KeyInfo, KeyError> {
     KeyInfo::from_public(&key)
 }
 
+/// Merges a newly received copy of a key into the stored one (both binary
+/// transferable public keys of the same primary key) and returns the merged
+/// key, binary.
+///
+/// It's a union: every signature, user id and subkey of either copy is kept,
+/// so an older or stripped copy (from an attachment, an Autocrypt header or a
+/// keyserver) can never erase a revocation, a renewed expiry or a subkey
+/// already stored (#824 review). Which of them count is decided when they're
+/// read, by [`KeyInfo`]'s verification, so a signature someone appended
+/// without the key holder's key is kept but has no effect.
+pub fn merge_public(stored: &[u8], incoming: &[u8]) -> Result<Vec<u8>, KeyError> {
+    for input in [stored, incoming] {
+        if input.len() > MAX_INPUT_BYTES {
+            return Err(KeyError::TooLarge {
+                max: MAX_INPUT_BYTES,
+            });
+        }
+    }
+    let mut merged =
+        SignedPublicKey::from_bytes(Cursor::new(stored)).map_err(|_| KeyError::Malformed)?;
+    let new =
+        SignedPublicKey::from_bytes(Cursor::new(incoming)).map_err(|_| KeyError::Malformed)?;
+    if merged.primary_key.fingerprint() != new.primary_key.fingerprint() {
+        return Err(KeyError::DifferentKey);
+    }
+    fn add_all<T: PartialEq>(into: &mut Vec<T>, from: Vec<T>) {
+        for item in from {
+            if !into.contains(&item) {
+                into.push(item);
+            }
+        }
+    }
+    add_all(
+        &mut merged.details.revocation_signatures,
+        new.details.revocation_signatures,
+    );
+    add_all(
+        &mut merged.details.direct_signatures,
+        new.details.direct_signatures,
+    );
+    for user in new.details.users {
+        match merged.details.users.iter_mut().find(|u| u.id == user.id) {
+            Some(known) => add_all(&mut known.signatures, user.signatures),
+            None => merged.details.users.push(user),
+        }
+    }
+    for attr in new.details.user_attributes {
+        match merged
+            .details
+            .user_attributes
+            .iter_mut()
+            .find(|a| a.attr == attr.attr)
+        {
+            Some(known) => add_all(&mut known.signatures, attr.signatures),
+            None => merged.details.user_attributes.push(attr),
+        }
+    }
+    for sub in new.public_subkeys {
+        match merged
+            .public_subkeys
+            .iter_mut()
+            .find(|s| s.key.fingerprint() == sub.key.fingerprint())
+        {
+            Some(known) => add_all(&mut known.signatures, sub.signatures),
+            None => merged.public_subkeys.push(sub),
+        }
+    }
+    merged.to_bytes().map_err(|_| KeyError::Operation)
+}
+
 /// Checks a detached signature (binary) over `data` against the primary key
 /// of `public_key` (binary).
 pub fn verify_detached(public_key: &[u8], data: &[u8], signature: &[u8]) -> Result<(), KeyError> {
@@ -358,6 +429,18 @@ fn secret_state(key: &SignedSecretKey) -> SecretState {
     state
 }
 
+/// A failed unlock: a protection this version can't open (an S2K or cipher
+/// rPGP doesn't support) is `Unsupported`, so nobody keeps retyping a right
+/// passphrase (#824 review); anything else is a wrong passphrase.
+fn unlock_error(e: pgp::errors::Error) -> KeyError {
+    match e {
+        pgp::errors::Error::Unsupported { .. } => KeyError::Unsupported {
+            what: "the protection on this secret key",
+        },
+        _ => KeyError::WrongPassphrase,
+    }
+}
+
 /// GnuPG's stubs use the private S2K type 101 ("gnu-dummy").
 fn is_stub(params: &S2kParams) -> bool {
     match params {
@@ -370,21 +453,28 @@ fn is_stub(params: &S2kParams) -> bool {
 }
 
 /// Skips any text before an armor header, so a key pasted with a line or
-/// two of explanation above it still parses. Binary input is left alone.
+/// two of explanation above it still parses, and a leading UTF-8 byte order
+/// mark (which Windows editors write to `.asc` files). The text above counts
+/// as text when it's valid UTF-8 and the header starts a line, whatever its
+/// first byte (#824 review: "Мой ключ:" starts with a high-bit byte). Binary
+/// input is left alone: a binary packet is almost never valid UTF-8 up to a
+/// line that begins with an armor header.
 fn skip_to_armor(input: &[u8]) -> &[u8] {
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
     const HEADER: &[u8] = b"-----BEGIN PGP ";
-    match input.windows(HEADER.len()).position(|w| w == HEADER) {
-        Some(at) if looks_like_text(input.get(..at).unwrap_or_default()) => {
+    let input = input.strip_prefix(BOM).unwrap_or(input);
+    let at = input
+        .windows(HEADER.len())
+        .enumerate()
+        .filter(|(_, w)| *w == HEADER)
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || input.get(at - 1) == Some(&b'\n'));
+    match at {
+        Some(at) if std::str::from_utf8(input.get(..at).unwrap_or_default()).is_ok() => {
             input.get(at..).unwrap_or(input)
         }
         _ => input,
     }
-}
-
-fn looks_like_text(prefix: &[u8]) -> bool {
-    // A binary OpenPGP packet starts with a byte that has its high bit set;
-    // text before an armor header doesn't.
-    prefix.first().is_none_or(|b| b & 0x80 == 0)
 }
 
 #[cfg(test)]

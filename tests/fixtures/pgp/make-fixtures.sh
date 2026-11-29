@@ -68,6 +68,13 @@ g --armor --export "$ZOE" > zoe-unicode.pub.asc
 # 7. A keyring: two public keys in one armor block.
 g --armor --export "$ALICE" "$CAROL" > keyring-two.pub.asc
 
+# 8. A key that doesn't expire whose only encryption subkey has (#824
+#    review): both made in 2020, the subkey with a one-day expiry.
+g --faked-system-time 20200101T000000 --passphrase '' --quick-gen-key 'Frank Example <frank@example.org>' ed25519 sign,cert never
+FRANK=$(fpr frank@example.org)
+g --faked-system-time 20200101T000000 --passphrase '' --quick-add-key "$FRANK" cv25519 encr 1d
+g --armor --export "$FRANK" > frank-expired-subkey.pub.asc
+
 {
   echo "alice $ALICE"
   echo "bob $BOB"
@@ -75,6 +82,7 @@ g --armor --export "$ALICE" "$CAROL" > keyring-two.pub.asc
   echo "dave $DAVE"
   echo "erin $ERIN"
   echo "zoe $ZOE"
+  echo "frank $FRANK"
 } > fingerprints.txt
 
 gpg --version | head -1 > gpg-version.txt

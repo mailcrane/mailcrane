@@ -335,3 +335,140 @@ proptest::proptest! {
         }
     }
 }
+
+fn public_fixture(name: &str) -> SignedPublicKey {
+    let (key, _) = SignedPublicKey::from_armor_single(Cursor::new(fixture(name))).unwrap();
+    key
+}
+
+#[test]
+fn an_expired_encryption_subkey_does_not_count() {
+    // #824 review: Frank's key never expires, but its only encryption
+    // subkey expired a day after it was made in 2020.
+    let key = public_fixture("frank-expired-subkey.pub.asc");
+    let now = KeyInfo::from_public(&key).unwrap();
+    assert_eq!(now.expires_at, None);
+    assert!(!now.can_encrypt, "an expired subkey can't be encrypted to");
+    // While it was valid (2020-01-01 12:00 UTC), it could.
+    assert!(
+        KeyInfo::from_public_at(&key, 1_577_880_000)
+            .unwrap()
+            .can_encrypt
+    );
+}
+
+#[test]
+fn a_key_with_no_valid_self_signature_is_unusable() {
+    // #824 review: with no self-signature the key says nothing about its
+    // use, so it can't sign or encrypt (not "anything its algorithm can").
+    let mut key = public_fixture("alice.pub.asc");
+    assert!(KeyInfo::from_public(&key).unwrap().can_encrypt);
+    for user in &mut key.details.users {
+        user.signatures.clear();
+    }
+    key.details.direct_signatures.clear();
+    let info = KeyInfo::from_public(&key).unwrap();
+    assert!(!info.can_sign && !info.can_encrypt);
+    assert!(info.user_ids.is_empty());
+}
+
+#[test]
+fn a_v6_keys_flags_come_from_its_direct_key_signature() {
+    // #824 review: rPGP's v6 keys carry key flags only in the direct-key
+    // signature; their user id certifications have none.
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .version(pgp::types::KeyVersion::V6)
+        .key_type(KeyType::Ed25519)
+        .can_certify(true)
+        .can_sign(false)
+        .can_encrypt(EncryptionCaps::None)
+        .primary_user_id("Vera Example <vera@example.org>".to_owned());
+    let key = params.build().unwrap().generate(rand::rngs::OsRng).unwrap();
+    let public = key.to_public_key();
+    assert!(!public.details.direct_signatures.is_empty());
+    let info = KeyInfo::from_public(&public).unwrap();
+    assert_eq!(info.version, 6);
+    assert!(
+        !info.can_sign,
+        "the direct-key signature grants certification only"
+    );
+}
+
+#[test]
+fn an_armored_key_parses_after_a_bom_or_a_non_ascii_preamble() {
+    // #824 review: both used to take rPGP's binary path and fail.
+    let armored = fixture("alice.pub.asc");
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&armored);
+    assert_eq!(only(&with_bom).info().fingerprint, gpg_fingerprint("alice"));
+    for preamble in ["Мой ключ:\n", "Él dice: aquí está\r\n\r\n"] {
+        let mut input = preamble.as_bytes().to_vec();
+        input.extend_from_slice(&armored);
+        assert_eq!(
+            only(&input).info().fingerprint,
+            gpg_fingerprint("alice"),
+            "{preamble:?}"
+        );
+    }
+    // The binary form still parses as binary.
+    assert_eq!(
+        only(&fixture("alice.pub.gpg")).info().fingerprint,
+        gpg_fingerprint("alice")
+    );
+}
+
+fn binary(key: &SignedPublicKey) -> Vec<u8> {
+    key.to_bytes().unwrap()
+}
+
+#[test]
+fn a_stripped_copy_never_erases_a_stored_revocation() {
+    // #824 review: revocations can be removed without any key, so a refresh
+    // must merge, never replace.
+    let revoked = public_fixture("erin-revoked.pub.asc");
+    let mut stripped = revoked.clone();
+    stripped.details.revocation_signatures.clear();
+    assert!(public_key_info(&binary(&revoked)).unwrap().revoked);
+    assert!(!public_key_info(&binary(&stripped)).unwrap().revoked);
+    for (stored, incoming) in [(&revoked, &stripped), (&stripped, &revoked)] {
+        let merged = merge_public(&binary(stored), &binary(incoming)).unwrap();
+        assert!(public_key_info(&merged).unwrap().revoked);
+    }
+}
+
+#[test]
+fn merging_keeps_every_subkey_and_user_id_once() {
+    let full = public_fixture("alice.pub.asc");
+    let mut no_subkeys = full.clone();
+    no_subkeys.public_subkeys.clear();
+    let merged = merge_public(&binary(&no_subkeys), &binary(&full)).unwrap();
+    let back = SignedPublicKey::from_bytes(Cursor::new(&merged)).unwrap();
+    assert_eq!(back.public_subkeys.len(), full.public_subkeys.len());
+    assert_eq!(back.details.users.len(), full.details.users.len());
+    // Merging a copy into itself changes nothing.
+    assert_eq!(
+        merge_public(&binary(&full), &binary(&full)).unwrap(),
+        binary(&full)
+    );
+}
+
+#[test]
+fn merging_two_different_keys_is_refused() {
+    let alice = binary(&public_fixture("alice.pub.asc"));
+    let carol = binary(&public_fixture("carol-sign-only.pub.asc"));
+    assert!(matches!(
+        merge_public(&alice, &carol),
+        Err(KeyError::DifferentKey)
+    ));
+}
+
+#[test]
+fn the_primary_user_id_is_named() {
+    let info = KeyInfo::from_public(&public_fixture("alice.pub.asc")).unwrap();
+    assert_eq!(info.primary_user_id, Some(0));
+    assert_eq!(info.user_ids[0], b"Alice Example <alice@example.org>");
+    let mut bare = public_fixture("alice.pub.asc");
+    bare.details.users.clear();
+    assert_eq!(KeyInfo::from_public(&bare).unwrap().primary_user_id, None);
+}

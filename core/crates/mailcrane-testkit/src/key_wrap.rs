@@ -96,6 +96,13 @@ impl KeyWrap for MemoryKeyWrap {
         Ok(())
     }
 
+    fn delete_key(&self, policy: WrapPolicy) -> Result<(), WrapError> {
+        let mut inner = self.inner.lock().map_err(|_| poisoned())?;
+        inner.keys.remove(&policy);
+        inner.invalidated.retain(|p| *p != policy);
+        Ok(())
+    }
+
     fn wrap(&self, policy: WrapPolicy, aad: &[u8], plaintext: &[u8]) -> Result<Wrapped, WrapError> {
         let key = self.key(policy)?;
         let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| WrapError::Failed {

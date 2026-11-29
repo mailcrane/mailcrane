@@ -39,7 +39,8 @@ pub struct PgpKeyRow {
     pub key_version: u8,
     /// The transferable public key, binary (not armored).
     pub public_key: Vec<u8>,
-    /// The primary user id, as stored in the key, if it has one.
+    /// A display copy of the primary user id (`KeyInfo::primary_user_id`), converted to UTF-8
+    /// lossily: old keys may hold other bytes. The key's own bytes in `public_key` stay exact.
     pub primary_user_id: Option<String>,
     /// The key's creation time, unix seconds.
     pub created_at: i64,
@@ -81,7 +82,9 @@ fn row(r: &Row<'_>) -> rusqlite::Result<PgpKeyRow> {
 
 impl Store {
     /// Adds a key, or updates the public part of one already stored (a refreshed copy: new user ids
-    /// or subkeys). An update keeps the stored account when `row.account` is `None`, and keeps any
+    /// or subkeys). For a key already stored, `row.public_key` must be the stored copy merged with
+    /// the new one (`mailcrane_pgp::merge_public`), never the new copy alone: a stale or stripped
+    /// copy would erase a revocation or a renewed expiry (#824 review). An update keeps the stored account when `row.account` is `None`, and keeps any
     /// wrapped private part: `row.wrapped` is ignored here, set it with
     /// [`Store::set_pgp_wrapped_private`].
     pub fn upsert_pgp_public_key(&self, row: &PgpKeyRow) -> Result<(), StoreError> {

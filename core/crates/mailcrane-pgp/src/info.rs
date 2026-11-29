@@ -7,7 +7,7 @@
 use std::fmt;
 
 use pgp::composed::SignedPublicKey;
-use pgp::packet::{KeyFlags, Signature, SignatureType};
+use pgp::packet::{KeyFlags, Signature, SignatureType, SubpacketData};
 use pgp::types::{KeyDetails, Tag};
 
 use crate::KeyError;
@@ -25,6 +25,9 @@ pub struct KeyInfo {
     /// The user ids with a valid, unrevoked self-certification, byte-exact
     /// and in the key's order. They're data from outside (AGENTS.md §4).
     pub user_ids: Vec<Vec<u8>>,
+    /// Which of `user_ids` is the primary one: flagged primary in its newest
+    /// certification, else the newest certified; `None` with no user id.
+    pub primary_user_id: Option<usize>,
     /// When the primary key was created, in seconds since the Unix epoch.
     pub created_at: i64,
     /// When the primary key expires, in seconds since the Unix epoch, from
@@ -45,6 +48,7 @@ impl fmt::Debug for KeyInfo {
             .field("fingerprint", &self.fingerprint)
             .field("version", &self.version)
             .field("user_ids", &self.user_ids.len())
+            .field("primary_user_id", &self.primary_user_id)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("revoked", &self.revoked)
@@ -56,6 +60,15 @@ impl fmt::Debug for KeyInfo {
 
 impl KeyInfo {
     pub(crate) fn from_public(key: &SignedPublicKey) -> Result<Self, KeyError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        Self::from_public_at(key, now)
+    }
+
+    /// As [`KeyInfo::from_public`], judging subkey expiry at `now` (seconds
+    /// since the Unix epoch).
+    pub(crate) fn from_public_at(key: &SignedPublicKey, now: i64) -> Result<Self, KeyError> {
         let primary = &key.primary_key;
         let version = u8::from(primary.version());
         if version != 4 && version != 6 {
@@ -67,8 +80,9 @@ impl KeyInfo {
 
         let mut user_ids = Vec::new();
         // The newest valid self-certification of any user id, the primary
-        // one first, gives the key's flags and expiry.
+        // one first.
         let mut newest_cert: Option<(bool, u32, &Signature)> = None;
+        let mut primary_user_id = None;
         for user in &key.details.users {
             let latest = user
                 .signatures
@@ -86,27 +100,48 @@ impl KeyInfo {
             let candidate = (latest.is_primary(), created(latest), latest);
             if newest_cert.is_none_or(|(p, t, _)| (candidate.0, candidate.1) > (p, t)) {
                 newest_cert = Some(candidate);
+                primary_user_id = Some(user_ids.len() - 1);
             }
         }
-        let self_sig = newest_cert.map(|(_, _, sig)| sig);
+        let cert = newest_cert.map(|(_, _, sig)| sig);
+        // The newest valid direct-key signature (type 0x1F). A v6 key keeps its
+        // flags and expiry there (RFC 9580 §5.2.3.10, §11.1), and a v4 key may.
+        let direct = key
+            .details
+            .direct_signatures
+            .iter()
+            .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok())
+            .max_by_key(|sig| created(sig));
+        // A key with no valid self-signature at all says nothing about itself:
+        // it's unusable, not unrestricted (#824 review).
+        let self_signed = direct.is_some() || cert.is_some();
 
-        let expires_at = self_sig
+        // Each property from the direct-key signature when it has it, else from
+        // the primary user id's certification.
+        let expires_at = direct
             .and_then(Signature::key_expiration_time)
+            .or_else(|| cert.and_then(Signature::key_expiration_time))
             .map(|d| d.as_secs())
             .filter(|secs| *secs > 0)
             .map(|secs| created_at.saturating_add(i64::from(secs)));
+        let primary_flags = direct
+            .and_then(key_flags)
+            .or_else(|| cert.and_then(key_flags));
 
         let revoked = key.details.revocation_signatures.iter().any(|sig| {
             sig.typ() == Some(SignatureType::KeyRevocation) && sig.verify_key(primary).is_ok()
         });
 
         let algorithm = primary.algorithm();
-        let primary_flags = self_sig.map(Signature::key_flags);
-        let mut can_sign = allows(primary_flags.as_ref(), Use::Sign) && algorithm.can_sign();
+        let mut can_sign =
+            self_signed && allows(primary_flags.as_ref(), Use::Sign) && algorithm.can_sign();
         let mut can_encrypt =
-            allows(primary_flags.as_ref(), Use::Encrypt) && algorithm.can_encrypt();
+            self_signed && allows(primary_flags.as_ref(), Use::Encrypt) && algorithm.can_encrypt();
 
         for sub in &key.public_subkeys {
+            if !self_signed {
+                break;
+            }
             let latest = sub
                 .signatures
                 .iter()
@@ -116,10 +151,27 @@ impl KeyInfo {
             if binding.typ() != Some(SignatureType::SubkeyBinding) {
                 continue; // revoked
             }
-            let flags = binding.key_flags();
+            // An expired subkey is retired: GnuPG gives subkeys their own
+            // expiry, counted from the subkey's creation (#824 review).
+            let sub_created = i64::from(sub.key.created_at().as_secs());
+            let expired = binding
+                .key_expiration_time()
+                .map(|d| d.as_secs())
+                .filter(|secs| *secs > 0)
+                .is_some_and(|secs| sub_created.saturating_add(i64::from(secs)) <= now);
+            if expired {
+                continue;
+            }
+            let flags = key_flags(binding);
             let sub_alg = sub.key.algorithm();
-            can_sign |= allows(Some(&flags), Use::Sign) && sub_alg.can_sign();
-            can_encrypt |= allows(Some(&flags), Use::Encrypt) && sub_alg.can_encrypt();
+            // A signing subkey counts only with its back-signature (0x19, made
+            // by the subkey, embedded in the binding; RFC 9580 §5.2.1), so
+            // nobody can bind someone else's signing subkey to their key.
+            let back_signed = binding
+                .embedded_signature()
+                .is_some_and(|back| back.verify_primary_key_binding(&sub.key, primary).is_ok());
+            can_sign |= back_signed && allows(flags.as_ref(), Use::Sign) && sub_alg.can_sign();
+            can_encrypt |= allows(flags.as_ref(), Use::Encrypt) && sub_alg.can_encrypt();
         }
 
         Ok(Self {
@@ -127,6 +179,7 @@ impl KeyInfo {
             key_id: hex_upper(primary.legacy_key_id().as_ref()),
             version,
             user_ids,
+            primary_user_id,
             created_at,
             expires_at,
             revoked,
@@ -142,15 +195,28 @@ enum Use {
     Encrypt,
 }
 
+/// The key flags subpacket in a signature's hashed area, if it has one. Not
+/// `Signature::key_flags`, which returns the same empty flags for "no
+/// subpacket" and "a subpacket granting nothing".
+fn key_flags(sig: &Signature) -> Option<KeyFlags> {
+    sig.config()?
+        .hashed_subpackets()
+        .find_map(|p| match &p.data {
+            SubpacketData::KeyFlags(flags) => Some(flags.clone()),
+            _ => None,
+        })
+}
+
 /// Whether key flags allow a use. A signature without a key flags subpacket
-/// allows whatever the algorithm can do (RFC 9580 §5.2.3.29).
+/// allows whatever the algorithm can do (RFC 9580 §5.2.3.29); one with an
+/// empty subpacket allows nothing.
 fn allows(flags: Option<&KeyFlags>, usage: Use) -> bool {
     match flags {
-        Some(f) if *f != KeyFlags::default() => match usage {
+        Some(f) => match usage {
             Use::Sign => f.sign(),
             Use::Encrypt => f.encrypt_comms() || f.encrypt_storage(),
         },
-        _ => true,
+        None => true,
     }
 }
 

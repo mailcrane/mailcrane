@@ -106,6 +106,11 @@ pub trait KeyWrap: Send + Sync {
     /// that already exists is left as it is.
     fn create_key(&self, policy: WrapPolicy) -> Result<(), WrapError>;
 
+    /// Deletes the policy's key, whether it's usable, invalidated or missing (a missing key is
+    /// `Ok`). Whatever it wrapped can never be unwrapped again, so it's called only once nothing is
+    /// wrapped under it (see [`wrap_secret`]).
+    fn delete_key(&self, policy: WrapPolicy) -> Result<(), WrapError>;
+
     /// Encrypts `plaintext` with the policy's key and `aad`; the platform picks a fresh random nonce.
     /// A missing key is `Err(WrapError::Invalidated)`: this never makes one.
     fn wrap(&self, policy: WrapPolicy, aad: &[u8], plaintext: &[u8]) -> Result<Wrapped, WrapError>;
@@ -139,7 +144,9 @@ pub fn aad(label: &str, version: u8, id: &[u8]) -> Option<Vec<u8>> {
 ///
 /// The policy's key is made only when it's missing **and** no blob under it exists
 /// (`wrapped_rows_exist`); a key missing while blobs exist is [`WrapError::Invalidated`], never a new
-/// key, which would orphan those blobs for good (ADR 0010).
+/// key, which would orphan those blobs for good (ADR 0010). An invalidated key (the screen lock was
+/// removed, say) is deleted and made again once no blob under it is left, so "remove unusable secret
+/// keys" really does free the policy (#824 review).
 pub fn wrap_secret(
     kw: &dyn KeyWrap,
     policy: WrapPolicy,
@@ -148,10 +155,17 @@ pub fn wrap_secret(
     plaintext: &[u8],
     wrapped_rows_exist: bool,
 ) -> Result<Wrapped, WrapError> {
-    match kw.key_state(policy)? {
-        KeyState::Present => {}
-        KeyState::Missing if wrapped_rows_exist => return Err(WrapError::Invalidated),
-        KeyState::Missing => kw.create_key(policy)?,
+    match kw.key_state(policy) {
+        Ok(KeyState::Present) => {}
+        Ok(KeyState::Missing) | Err(WrapError::Invalidated) if wrapped_rows_exist => {
+            return Err(WrapError::Invalidated)
+        }
+        Ok(KeyState::Missing) => kw.create_key(policy)?,
+        Err(WrapError::Invalidated) => {
+            kw.delete_key(policy)?;
+            kw.create_key(policy)?;
+        }
+        Err(e) => return Err(e),
     }
     let aad = aad(label, FORMAT_VERSION, id).ok_or_else(|| WrapError::Failed {
         reason: "aad too long".into(),

@@ -111,3 +111,30 @@ proptest! {
         prop_assert!(unwrap_secret(&kw, WrapPolicy::Plain, LABEL, &a, &w).is_ok());
     }
 }
+
+#[test]
+fn an_invalidated_key_is_made_again_once_nothing_is_wrapped_under_it() {
+    // #824 review: "remove unusable secret keys" must free the policy.
+    let kw = MemoryKeyWrap::new();
+    let old = wrap_secret(&kw, WrapPolicy::ScreenLock, LABEL, FPR, SECRET, false).unwrap();
+    kw.invalidate(WrapPolicy::ScreenLock);
+    // Rows still wrapped under it: never a new key.
+    assert_eq!(
+        wrap_secret(&kw, WrapPolicy::ScreenLock, LABEL, FPR, SECRET, true),
+        Err(WrapError::Invalidated)
+    );
+    assert_eq!(kw.creates(), 1);
+    // Once they're removed: a fresh key, and the old blob stays unreadable.
+    let new = wrap_secret(&kw, WrapPolicy::ScreenLock, LABEL, FPR, SECRET, false).unwrap();
+    assert_eq!(kw.creates(), 2);
+    assert_eq!(
+        unwrap_secret(&kw, WrapPolicy::ScreenLock, LABEL, FPR, &new)
+            .unwrap()
+            .as_slice(),
+        SECRET
+    );
+    assert_eq!(
+        unwrap_secret(&kw, WrapPolicy::ScreenLock, LABEL, FPR, &old),
+        Err(WrapError::Mismatch)
+    );
+}
