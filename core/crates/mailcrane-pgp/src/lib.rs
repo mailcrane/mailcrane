@@ -1,0 +1,391 @@
+//! OpenPGP keys for Mailcrane, on bytes only (ADR 0010).
+//!
+//! This crate parses, generates, unlocks and exports OpenPGP keys with rPGP.
+//! It knows nothing about the database, `SecretStore` or any platform: the
+//! core stores what it returns and wraps secret key material at rest.
+//!
+//! Every input is treated as hostile (AGENTS.md §3): sizes are checked before
+//! parsing, nothing here panics on bad bytes, and errors never carry key
+//! material, passphrases or user ids.
+
+#![forbid(unsafe_code)]
+
+mod info;
+
+use std::fmt;
+use std::io::Cursor;
+
+use pgp::composed::{
+    ArmorOptions, Deserializable, EncryptionCaps, KeyType, PublicOrSecret, SecretKeyParamsBuilder,
+    SignedPublicKey, SignedSecretKey, SubkeyParamsBuilder,
+};
+use pgp::crypto::ecc_curve::ECCCurve;
+use pgp::crypto::hash::HashAlgorithm;
+use pgp::ser::Serialize;
+use pgp::types::{Password, S2kParams, SecretParams, StringToKey};
+use zeroize::Zeroizing;
+
+pub use info::KeyInfo;
+
+/// The largest input [`parse_keys`] accepts, checked before parsing.
+pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+
+/// The most keys one input may hold.
+pub const MAX_KEYS: usize = 100;
+
+/// The longest user id [`generate`] accepts, in bytes.
+pub const MAX_USER_ID_BYTES: usize = 4096;
+
+/// Why a key couldn't be parsed, generated, unlocked or used.
+///
+/// No variant carries key material, a passphrase, a user id or rPGP's own
+/// error text (which can quote packet contents).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyError {
+    /// The input is larger than [`MAX_INPUT_BYTES`].
+    #[error("the input is larger than {max} bytes")]
+    TooLarge {
+        /// The limit.
+        max: usize,
+    },
+    /// The input holds more than [`MAX_KEYS`] keys.
+    #[error("the input holds more than {max} keys")]
+    TooManyKeys {
+        /// The limit.
+        max: usize,
+    },
+    /// The input holds no OpenPGP key (it's empty, or another kind of block).
+    #[error("no OpenPGP key found")]
+    NoKeys,
+    /// The key data is malformed.
+    #[error("the key data is malformed")]
+    Malformed,
+    /// The key needs its passphrase to be unlocked.
+    #[error("the key is protected with a passphrase")]
+    PassphraseRequired,
+    /// The passphrase is wrong.
+    #[error("the passphrase is wrong")]
+    WrongPassphrase,
+    /// The key has no secret part.
+    #[error("the key has no secret part")]
+    NoSecret,
+    /// Part of the secret key is a stub without key material, as GnuPG's
+    /// `--export-secret-subkeys` writes (S2K type 101, "gnu-dummy").
+    #[error("part of the secret key is missing (a GnuPG stub)")]
+    StubbedSecret,
+    /// Something this version doesn't support.
+    #[error("not supported: {what}")]
+    Unsupported {
+        /// What isn't supported, in a few words.
+        what: &'static str,
+    },
+    /// A user id for a new key is empty, too long, or holds a control character.
+    #[error("the user id isn't usable")]
+    BadUserId,
+    /// Generating a key failed.
+    #[error("generating the key failed")]
+    Generate,
+    /// Signing or serialising failed.
+    #[error("the key operation failed")]
+    Operation,
+}
+
+/// What a parsed key holds of its secret part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretState {
+    /// A public key only.
+    None,
+    /// A secret key, not protected with a passphrase.
+    Unlocked,
+    /// A secret key protected with a passphrase.
+    Locked,
+    /// A secret key with parts that are GnuPG stubs (no key material).
+    Stubbed,
+}
+
+/// A key from [`parse_keys`]: public, or secret and possibly still locked.
+pub struct ParsedKey {
+    key: PublicOrSecret,
+    info: KeyInfo,
+    secret: SecretState,
+}
+
+impl ParsedKey {
+    /// What the key's verified self-signatures say about it.
+    pub fn info(&self) -> &KeyInfo {
+        &self.info
+    }
+
+    /// What it holds of its secret part.
+    pub fn secret_state(&self) -> SecretState {
+        self.secret
+    }
+
+    /// The transferable public key, in binary form (no secret material).
+    pub fn public_key_bytes(&self) -> Result<Vec<u8>, KeyError> {
+        let public = match &self.key {
+            PublicOrSecret::Public(k) => k.clone(),
+            PublicOrSecret::Secret(k) => k.to_public_key(),
+        };
+        public.to_bytes().map_err(|_| KeyError::Operation)
+    }
+}
+
+impl fmt::Debug for ParsedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedKey")
+            .field("fingerprint", &self.info.fingerprint)
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An unlocked secret key: the transferable secret key without passphrase
+/// protection, as bytes that are zeroed when dropped.
+///
+/// Its `Debug` prints only the fingerprint. It has no `Clone`, `Display` or
+/// `Serialize`, so it can't be copied or written out by accident.
+pub struct SecretKeyMaterial {
+    bytes: Zeroizing<Vec<u8>>,
+    info: KeyInfo,
+}
+
+impl SecretKeyMaterial {
+    /// What the key's verified self-signatures say about it.
+    pub fn info(&self) -> &KeyInfo {
+        &self.info
+    }
+
+    /// The unlocked transferable secret key, for wrapping at rest. Use the
+    /// bytes straight away; don't copy them into anything that outlives the call.
+    pub fn expose(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Rebuild from bytes that [`SecretKeyMaterial::expose`] returned (after
+    /// unwrapping them). The key is parsed again, so its info is fresh.
+    pub fn from_unwrapped(bytes: Zeroizing<Vec<u8>>) -> Result<Self, KeyError> {
+        let key = parse_secret(&bytes)?;
+        if secret_state(&key) != SecretState::Unlocked {
+            return Err(KeyError::Malformed);
+        }
+        let info = KeyInfo::from_public(&key.to_public_key())?;
+        Ok(Self { bytes, info })
+    }
+
+    /// The transferable public key, in binary form.
+    pub fn public_key_bytes(&self) -> Result<Vec<u8>, KeyError> {
+        parse_secret(&self.bytes)?
+            .to_public_key()
+            .to_bytes()
+            .map_err(|_| KeyError::Operation)
+    }
+
+    /// A detached signature over `data` by the primary key (SHA-256), in
+    /// binary form. Used to check that a stored key still works.
+    pub fn sign_detached(&self, data: &[u8]) -> Result<Vec<u8>, KeyError> {
+        let key = parse_secret(&self.bytes)?;
+        let sig = pgp::composed::DetachedSignature::sign_binary_data(
+            rand::rngs::OsRng,
+            &key.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            data,
+        )
+        .map_err(|_| KeyError::Operation)?;
+        sig.to_bytes().map_err(|_| KeyError::Operation)
+    }
+}
+
+impl fmt::Debug for SecretKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretKeyMaterial")
+            .field("fingerprint", &self.info.fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parses one or more keys, armored or binary, public or secret.
+///
+/// The input is refused before parsing if it's larger than
+/// [`MAX_INPUT_BYTES`], and parsing stops past [`MAX_KEYS`] keys. Text before
+/// the armor header, CRLF line endings and a missing armor checksum are
+/// accepted; anything that isn't a key block, or holds no key, is an error.
+pub fn parse_keys(input: &[u8]) -> Result<Vec<ParsedKey>, KeyError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(KeyError::TooLarge {
+            max: MAX_INPUT_BYTES,
+        });
+    }
+    let input = skip_to_armor(input);
+    let (iter, _headers) =
+        PublicOrSecret::from_reader_many(Cursor::new(input)).map_err(|_| KeyError::Malformed)?;
+    let mut keys = Vec::new();
+    for item in iter {
+        if keys.len() >= MAX_KEYS {
+            return Err(KeyError::TooManyKeys { max: MAX_KEYS });
+        }
+        let key = item.map_err(|_| KeyError::Malformed)?;
+        keys.push(parsed(key)?);
+    }
+    if keys.is_empty() {
+        return Err(KeyError::NoKeys);
+    }
+    Ok(keys)
+}
+
+/// Unlocks a parsed secret key with its passphrase (or none, for a key that
+/// isn't protected), giving the unlocked material to wrap at rest.
+///
+/// The passphrase is only read here, and the caller drops it afterwards.
+pub fn unlock(key: ParsedKey, passphrase: Option<&[u8]>) -> Result<SecretKeyMaterial, KeyError> {
+    let mut secret = match key.key {
+        PublicOrSecret::Secret(k) => k,
+        PublicOrSecret::Public(_) => return Err(KeyError::NoSecret),
+    };
+    match key.secret {
+        SecretState::Stubbed => return Err(KeyError::StubbedSecret),
+        SecretState::Locked if passphrase.is_none() => return Err(KeyError::PassphraseRequired),
+        _ => {}
+    }
+    let password = passphrase.map_or_else(Password::empty, Password::from);
+    secret
+        .primary_key
+        .remove_password(&password)
+        .map_err(|_| KeyError::WrongPassphrase)?;
+    for sub in &mut secret.secret_subkeys {
+        sub.key
+            .remove_password(&password)
+            .map_err(|_| KeyError::WrongPassphrase)?;
+    }
+    let bytes = Zeroizing::new(secret.to_bytes().map_err(|_| KeyError::Operation)?);
+    Ok(SecretKeyMaterial {
+        bytes,
+        info: key.info,
+    })
+}
+
+/// Generates a new key for `user_id`: an Ed25519 primary key for signing and
+/// certifying, with a Cv25519 encryption subkey, OpenPGP v4, never expiring.
+///
+/// The user id is data (AGENTS.md §4), but it must be non-empty, at most
+/// [`MAX_USER_ID_BYTES`] long and free of control characters.
+pub fn generate(user_id: &str) -> Result<SecretKeyMaterial, KeyError> {
+    if user_id.is_empty()
+        || user_id.len() > MAX_USER_ID_BYTES
+        || user_id.chars().any(char::is_control)
+    {
+        return Err(KeyError::BadUserId);
+    }
+    let mut encrypt = SubkeyParamsBuilder::default();
+    encrypt
+        .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+        .can_sign(false)
+        .can_encrypt(EncryptionCaps::All)
+        .can_authenticate(false);
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .can_encrypt(EncryptionCaps::None)
+        .primary_user_id(user_id.to_owned())
+        .subkeys(vec![encrypt.build().map_err(|_| KeyError::Generate)?]);
+    let key = params
+        .build()
+        .map_err(|_| KeyError::Generate)?
+        .generate(rand::rngs::OsRng)
+        .map_err(|_| KeyError::Generate)?;
+    let info = KeyInfo::from_public(&key.to_public_key())?;
+    let bytes = Zeroizing::new(key.to_bytes().map_err(|_| KeyError::Operation)?);
+    Ok(SecretKeyMaterial { bytes, info })
+}
+
+/// The transferable public key in `public_key` (binary), ASCII-armored.
+pub fn public_armored(public_key: &[u8]) -> Result<String, KeyError> {
+    SignedPublicKey::from_bytes(Cursor::new(public_key))
+        .map_err(|_| KeyError::Malformed)?
+        .to_armored_string(ArmorOptions::default())
+        .map_err(|_| KeyError::Operation)
+}
+
+/// What the verified self-signatures of a binary transferable public key say.
+pub fn public_key_info(public_key: &[u8]) -> Result<KeyInfo, KeyError> {
+    let key =
+        SignedPublicKey::from_bytes(Cursor::new(public_key)).map_err(|_| KeyError::Malformed)?;
+    KeyInfo::from_public(&key)
+}
+
+/// Checks a detached signature (binary) over `data` against the primary key
+/// of `public_key` (binary).
+pub fn verify_detached(public_key: &[u8], data: &[u8], signature: &[u8]) -> Result<(), KeyError> {
+    let key =
+        SignedPublicKey::from_bytes(Cursor::new(public_key)).map_err(|_| KeyError::Malformed)?;
+    let sig = pgp::composed::DetachedSignature::from_bytes(Cursor::new(signature))
+        .map_err(|_| KeyError::Malformed)?;
+    sig.verify(&key.primary_key, data)
+        .map_err(|_| KeyError::Operation)
+}
+
+fn parsed(key: PublicOrSecret) -> Result<ParsedKey, KeyError> {
+    let (info, secret) = match &key {
+        PublicOrSecret::Public(k) => (KeyInfo::from_public(k)?, SecretState::None),
+        PublicOrSecret::Secret(k) => (KeyInfo::from_public(&k.to_public_key())?, secret_state(k)),
+    };
+    Ok(ParsedKey { key, info, secret })
+}
+
+fn parse_secret(bytes: &[u8]) -> Result<SignedSecretKey, KeyError> {
+    SignedSecretKey::from_bytes(Cursor::new(bytes)).map_err(|_| KeyError::Malformed)
+}
+
+/// How a secret key's parts are protected: any stub wins, then any passphrase.
+fn secret_state(key: &SignedSecretKey) -> SecretState {
+    let parts = std::iter::once(key.primary_key.secret_params())
+        .chain(key.secret_subkeys.iter().map(|s| s.key.secret_params()));
+    let mut state = SecretState::Unlocked;
+    for params in parts {
+        match params {
+            SecretParams::Plain(_) => {}
+            SecretParams::Encrypted(enc) => {
+                if is_stub(enc.string_to_key_params()) {
+                    return SecretState::Stubbed;
+                }
+                state = SecretState::Locked;
+            }
+        }
+    }
+    state
+}
+
+/// GnuPG's stubs use the private S2K type 101 ("gnu-dummy").
+fn is_stub(params: &S2kParams) -> bool {
+    match params {
+        S2kParams::Cfb { s2k, .. } | S2kParams::MalleableCfb { s2k, .. } => {
+            matches!(s2k, StringToKey::Private { .. })
+        }
+        S2kParams::Aead { s2k, .. } => matches!(s2k, StringToKey::Private { .. }),
+        _ => false,
+    }
+}
+
+/// Skips any text before an armor header, so a key pasted with a line or
+/// two of explanation above it still parses. Binary input is left alone.
+fn skip_to_armor(input: &[u8]) -> &[u8] {
+    const HEADER: &[u8] = b"-----BEGIN PGP ";
+    match input.windows(HEADER.len()).position(|w| w == HEADER) {
+        Some(at) if looks_like_text(input.get(..at).unwrap_or_default()) => {
+            input.get(at..).unwrap_or(input)
+        }
+        _ => input,
+    }
+}
+
+fn looks_like_text(prefix: &[u8]) -> bool {
+    // A binary OpenPGP packet starts with a byte that has its high bit set;
+    // text before an armor header doesn't.
+    prefix.first().is_none_or(|b| b & 0x80 == 0)
+}
+
+#[cfg(test)]
+mod tests;

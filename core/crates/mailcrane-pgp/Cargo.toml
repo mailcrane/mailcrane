@@ -1,0 +1,24 @@
+[package]
+name = "mailcrane-pgp"
+description = "OpenPGP keys and messages, on bytes only (rPGP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# No default features: the bzip2 one pulls in a licence (bzip2-1.0.6) that
+# isn't on deny.toml's allow list. BZip2-compressed messages (RFC 9580
+# §9.4, algorithm 3) are refused with a typed error instead (ADR 0010).
+pgp = { version = "0.21.1", default-features = false }
+# rPGP 0.21 takes rand 0.8 RNGs (OsRng), already in the tree through it.
+rand = "0.8.6"
+thiserror = "2.0.21"
+zeroize = "1"
+
+[dev-dependencies]
+proptest = "1.12.0"
