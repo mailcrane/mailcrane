@@ -109,6 +109,7 @@ pub fn enqueue(
                 envelope_to: built.envelope.to,
                 message_id_header: built.message_id,
                 fields: DraftFields {
+                    priority: crate::convert_priority(draft.priority),
                     to: draft.to.clone(),
                     cc: draft.cc.clone(),
                     bcc: draft.bcc.clone(),
@@ -364,7 +365,7 @@ pub async fn recover_interrupted(
 /// (recipients, subject, body, thread headers). `None` if it's too late.
 pub fn cancel_pending(store: &Store, id: OutboxId) -> Result<Option<ComposeDraft>, StoreError> {
     Ok(store.take_queued_outbox(id)?.map(|m| ComposeDraft {
-        priority: Default::default(),
+        priority: crate::mime_priority(m.fields.priority),
         account_id: m.account_id,
         to: m.fields.to,
         cc: m.fields.cc,

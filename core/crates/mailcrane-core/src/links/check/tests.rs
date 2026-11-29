@@ -274,6 +274,11 @@ fn mismatched_text_variants() {
         "https://192.0.2.1/",
         "https://example.co.uk/",
         "\u{00A0}example.com\u{00A0}",
+        // Every host-like word counts since #976, not only text that is one whole.
+        "example.com is our partner",
+        "Click https://example.com now",
+        "(example.com)",
+        "pay\u{200B}example.com",
     ] {
         assert!(has_mismatch(&warns(href, Some(text))), "{text:?}");
     }
@@ -282,8 +287,8 @@ fn mismatched_text_variants() {
         "https://login.example.net/other",
         "WWW.EXAMPLE.NET",
         "Log in to your account",
-        "example.com is our partner",
-        "Click https://example.com now",
+        "Visit example.net or login.example.net",
+        "Write to help@example.com",
         "invoice.pdf",
         "1.2.3",
         "...",

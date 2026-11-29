@@ -10,7 +10,6 @@ pub mod prefetch;
 pub mod push;
 mod search;
 
-pub(crate) use incremental::uid_runs;
 pub use incremental::{Strategy, SyncReport};
 pub use initial::{log_failure, FailureLog, FolderSyncer, SyncConfig, SyncError};
 pub use jmap::JmapSyncer;

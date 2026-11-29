@@ -35,6 +35,11 @@ ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, 
 ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
 all unmerged).
 
+MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
+so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
+main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
+re-review. Each row names the PRs and the order they should take.
+
 Exit code: 0 with no flags, 1 when any row has one, 2 when GitHub can't be read. With -Out json it's 0
 whenever GitHub could be read: the flags are in the JSON, and a build step that reads it shouldn't fail.
 
@@ -110,7 +115,7 @@ query($o: String!, $n: String!) {
         number title body isDraft headRefOid baseRefName mergeable mergeStateStatus updatedAt
         author { login } editor { login }
         labels(first: 30) { nodes { name } }
-        files(first: 100) { nodes { path } }
+        files(first: 100) { nodes { path changeType } }
         mergeQueueEntry { state position }
         timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
           nodes {
@@ -150,6 +155,8 @@ query($o: String!, $n: String!) {
         }
       }
     }
+    # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
+    mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
     readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes { number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } } }
     }
@@ -760,6 +767,61 @@ function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $
     return , $out.ToArray()
 }
 
+# MIGRATION CLASH (#992, rule 126): open PRs' new store migrations against main's and each other's, as
+# one plan, so following one row can't cause another clash. The unbroken run of numbers after main's
+# highest stays as it is (for a number added more than once, the oldest PR's first file keeps it); every
+# other new file (a duplicate, a number already on main, or one past a gap) takes the next free number
+# after that run, in PR order. One row per file to renumber: Number (its own, 4 digits), PRs, Detail.
+# Added, renamed and copied files count (a fixture without changeType counts as added); drafts count too.
+# When main's migrations can't be read, nothing is checked: a missing list isn't evidence of a clash.
+$MigrationDir = 'core/crates/mailcrane-store/migrations/'
+function Get-MigrationNumber([string] $Name) {
+    if ($Name -match '^(\d+)_[^/]*\.sql$') { return [int]$Matches[1] }
+    return $null
+}
+function Get-MigrationClashes($Data) {
+    $repo = $Data.data.repository
+    $onMain = @(@($repo.mainMigrations.entries) | ForEach-Object { Get-MigrationNumber "$($_.name)" } | Where-Object { $null -ne $_ })
+    if ($onMain.Count -eq 0) { return , @() }
+    # An int: Measure-Object gives a double, and 33.0 isn't the hashtable key 33.
+    $highest = [int]($onMain | Measure-Object -Maximum).Maximum
+    $adds = @(@(foreach ($pr in @($repo.pullRequests.nodes)) {
+            foreach ($f in @($pr.files.nodes)) {
+                $path = "$($f.path)"
+                if (-not $path.StartsWith($MigrationDir)) { continue }
+                if ("$($f.changeType)" -and "$($f.changeType)" -notin 'ADDED', 'RENAMED', 'COPIED') { continue }
+                $file = $path.Substring($MigrationDir.Length)
+                $n = Get-MigrationNumber $file
+                if ($null -ne $n) { [pscustomobject]@{ Pr = [int]$pr.number; Number = [int]$n; File = $file } }
+            }
+        }) | Sort-Object Number, Pr, File)
+    $rows = @()
+    if ($adds.Count -eq 0) { return , $rows }
+    $fmt = { param($n) '{0:D4}' -f [int]$n }
+    # The run that stays: highest+1, highest+2, ... while some file has that number.
+    $keeper = @{}
+    $next = $highest + 1
+    while ($true) {
+        $first = @($adds | Where-Object { $_.Number -eq $next }) | Select-Object -First 1
+        if (-not $first) { break }
+        $keeper[$next] = $first
+        $next++
+    }
+    $movers = @($adds | Where-Object { -not ($keeper.ContainsKey($_.Number) -and [object]::ReferenceEquals($keeper[$_.Number], $_)) } | Sort-Object Pr, Number, File)
+    foreach ($m in $movers) {
+        $why = if ($m.Number -le $highest) { "already on main (its highest is $(& $fmt $highest))" }
+            elseif ($keeper.ContainsKey($m.Number)) {
+                $k = $keeper[$m.Number]
+                if ($k.Pr -eq $m.Pr) { "added twice in #$($m.Pr) ($($k.File) keeps it)" } else { "also added by #$($k.Pr), the older PR, which keeps it" }
+            }
+            else { "after a gap: main's highest is $(& $fmt $highest) and nothing open adds $(& $fmt ($next))" }
+        $prs = if ($keeper.ContainsKey($m.Number) -and $keeper[$m.Number].Pr -ne $m.Pr) { "#$($keeper[$m.Number].Pr), #$($m.Pr)" } else { "#$($m.Pr)" }
+        $rows += [pscustomobject]@{ Number = (& $fmt $m.Number); PRs = $prs; Detail = "$($m.File) in #$($m.Pr): $why. Renumber it to $(& $fmt $next), merged after the PRs holding the numbers before it." }
+        $next++
+    }
+    return , $rows
+}
+
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 
 if ($env:PR_SWEEP_LIB) { return }
@@ -827,6 +889,7 @@ $signals = if ($NoBoard) { @{ Busy = @{}; Unattributed = @() } } else { Get-Seat
 $atWork = $signals.Busy
 $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
+$clashes = Get-MigrationClashes $data
 $stale = @($decisions | Where-Object { $_.Flag })
 
 # Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
@@ -892,6 +955,7 @@ if ($Out -eq 'json') {
         seats       = @($seatRows)
         boardGaps   = @($gaps)
         seatsOffline = @($offline)
+        migrationClashes = @($clashes)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
 }
@@ -899,6 +963,10 @@ if ($Out -eq 'json') {
 $rows | Format-Table -AutoSize -Wrap PR, Title, Merge, CI, Notes, Waiting, Idle, Flags | Out-String -Width 220 | Write-Output
 if ($issues.Count -gt 0) {
     $issues | Format-Table -AutoSize Issue, Flag, Detail | Out-String -Width 220 | Write-Output
+}
+if ($clashes.Count -gt 0) {
+    Write-Output 'MIGRATION CLASH (store migrations apply in order; rule 126):'
+    $clashes | Format-Table -AutoSize -Wrap Number, PRs, Detail | Out-String -Width 220 | Write-Output
 }
 if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).
@@ -931,6 +999,6 @@ if (-not $NoBus -and -not $Json -and -not $env:GITHUB_ACTIONS) {
     $busOut | ForEach-Object { Write-Output $_ }
     $busDown = $busCode -ne 0
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $offline.Count -gt 0) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
 exit 0
