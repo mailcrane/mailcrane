@@ -810,3 +810,37 @@ fn undoing_a_colour_keeps_the_copy_kept_on_this_phone() -> R {
     assert!(local(&f.store)?.contains("$label5"), "the kept copy stays");
     Ok(())
 }
+
+/// #944 review: undoing the clearing of a colour kept on this phone puts the
+/// kept copy back, or the next flag sync would lose it.
+#[test]
+fn undoing_a_clear_puts_back_the_copy_kept_on_this_phone() -> R {
+    use mailcrane_store::ColourLabel;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    let local = |store: &Store| -> Result<String, StoreError> {
+        Ok(store
+            .get_message_header(m.message_id)?
+            .ok_or("exists")
+            .map_err(|_| StoreError::Corrupt { column: "test" })?
+            .local_keywords_json)
+    };
+    f.store
+        .set_local_colour(f.inbox, &[m], ColourLabel::Later, true)?;
+    f.store.note_local_colour(f.account)?;
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(ColourLabel::Later),
+        f.inbox,
+        None,
+        &[m],
+        100,
+    )?;
+    assert!(!local(&f.store)?.contains("$label5"), "cleared at once");
+    assert!(f.store.cancel_queued(m.message_id)?.is_some(), "undone");
+    assert!(
+        local(&f.store)?.contains("$label5"),
+        "the kept copy is back"
+    );
+    Ok(())
+}

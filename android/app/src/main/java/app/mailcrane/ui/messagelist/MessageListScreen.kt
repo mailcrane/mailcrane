@@ -264,8 +264,9 @@ fun MessageListScreen(
         if (colourNotice) {
             val accounts = viewModel.colourNoticeAccounts()
             if (accounts.isNotEmpty()) {
-                snackbar.showSnackbar(keptHere)
+                // Marked as it appears (#944 review): leaving while it shows doesn't bring it back.
                 viewModel.colourNoticeShown(accounts)
+                snackbar.showSnackbar(keptHere)
             }
         }
     }

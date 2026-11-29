@@ -1134,14 +1134,20 @@ class MessageListViewModelTest {
         }
 
     @Test
-    fun aSelectedConversationTicksNoColour() =
+    fun aSelectedConversationTicksTheColoursAllItsMessagesHave() =
         runTest {
-            // #944 review: a conversation's colours are its messages' union, so none is "on every message".
+            // #944 review: Work on every message is ticked (so a tap clears it); Later on only some isn't.
             val core = FakeMailbox(stored = 3)
-            core.threads = listOf(thread(4, count = 2u).copy(colourFlags = listOf(ColourFlag.WORK)))
+            core.threads =
+                listOf(
+                    thread(4, count = 2u).copy(
+                        colourFlags = listOf(ColourFlag.WORK, ColourFlag.LATER),
+                        colourFlagsOnAll = listOf(ColourFlag.WORK),
+                    ),
+                )
             val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
             vm.toggleThread(4)
-            assertEquals(emptySet<ColourFlag>(), vm.state.value.selectedColourFlags)
+            assertEquals(setOf(ColourFlag.WORK), vm.state.value.selectedColourFlags)
         }
 
     @Test

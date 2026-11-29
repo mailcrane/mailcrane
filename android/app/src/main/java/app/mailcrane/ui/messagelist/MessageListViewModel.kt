@@ -89,14 +89,14 @@ data class MessageListState(
                 threads.filter { it.threadId in selectedThreads }.all { it.isFlagged }
 
     /**
-     * The colour flags every selected row has, ticked in the selection's sheet (#262). A conversation's
-     * colours are the union of its messages', so it never counts as having one for all of them: with one
-     * selected, nothing is ticked, and a pick sets the colour on every message.
+     * The colour flags every selected row has, ticked in the selection's sheet (#262): a ticked one clears,
+     * an unticked one sets. A conversation counts the colours every one of its messages has (#944 review).
      */
     val selectedColourFlags: Set<ColourFlag>
         get() {
-            if (threads.any { it.threadId in selectedThreads }) return emptySet()
-            val rows = messages.filter { it.id in selectedMessages }.map { it.colourFlags.toSet() }
+            val rows =
+                messages.filter { it.id in selectedMessages }.map { it.colourFlags.toSet() } +
+                    threads.filter { it.threadId in selectedThreads }.map { it.colourFlagsOnAll.toSet() }
             return rows.reduceOrNull { all, row -> all intersect row }.orEmpty()
         }
 
@@ -742,14 +742,18 @@ class MessageListViewModel
             viewModelScope.launch { checkColourNotices() }
         }
 
+        // Accounts whose "shown" couldn't be saved: not raised again from this list (#944 review), or a failing
+        // write would show the notice over and over.
+        private val unsaved = mutableSetOf<Long>()
+
         private suspend fun checkColourNotices() {
             val pending =
                 try {
                     core.pendingColourNotices()
-                } catch (_: Exception) {
+                } catch (_: ActionFailure) {
                     return
                 }
-            if (pending.isNotEmpty()) _colourNotice.value = true
+            if (pending.any { it !in unsaved }) _colourNotice.value = true
         }
 
         /**
@@ -759,23 +763,24 @@ class MessageListViewModel
         suspend fun colourNoticeAccounts(): List<Long> {
             val pending =
                 try {
-                    core.pendingColourNotices()
-                } catch (_: Exception) {
+                    core.pendingColourNotices().filter { it !in unsaved }
+                } catch (_: ActionFailure) {
                     emptyList()
                 }
             if (pending.isEmpty()) _colourNotice.value = false
             return pending
         }
 
-        /** The screen showed the notice for [accounts]: exactly those are marked shown, not any added since. */
+        /** The notice for [accounts] is on screen: exactly those are marked shown, not any added since. */
         fun colourNoticeShown(accounts: List<Long>) {
             _colourNotice.value = false
             viewModelScope.launch {
                 for (account in accounts) {
                     try {
                         core.colourNoticeShown(account)
-                    } catch (_: Exception) {
-                        // Shown again next time: better twice than never.
+                    } catch (_: ActionFailure) {
+                        // Shown again by the next list: better twice than never, but not again from this one.
+                        unsaved += account
                     }
                 }
                 // One that arrived while it was on screen: shown next.
