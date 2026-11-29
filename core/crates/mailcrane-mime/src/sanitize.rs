@@ -360,6 +360,17 @@ fn filter_attribute<'a>(
 /// declarations that hide it are also kept so the second stage can see them
 /// (the image is then removed).
 fn filter_style(style: &str, is_img: bool) -> String {
+    // A box with its own size and scrolling overflow clips what's inside
+    // (`height:0;overflow:auto` hides a remote image as `overflow:hidden`
+    // would, #1003), so on a sized element overflow stays visible.
+    let sized = style.split(';').any(|d| {
+        d.split_once(':').is_some_and(|(n, _)| {
+            matches!(
+                n.trim().to_ascii_lowercase().as_str(),
+                "height" | "max-height" | "width" | "max-width"
+            )
+        })
+    });
     let mut out: Vec<String> = Vec::new();
     for declaration in style.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -377,12 +388,42 @@ fn filter_style(style: &str, is_img: bool) -> String {
             || keyword_allowed(&name, value)
             || (policy::COLOUR_ONLY_CSS_PROPERTIES.contains(&name.as_str()) && is_colour(value))
             || (is_img && hides_image(&name, value));
-        if allowed && css_value_is_safe(value) {
+        let clips = sized && name.starts_with("overflow") && name != "overflow-wrap";
+        let pushes_away = name.starts_with("margin") && margin_too_negative(value);
+        if allowed && !clips && !pushes_away && css_value_is_safe(value) {
             let important = if important { " !important" } else { "" };
             out.push(format!("{name}:{value}{important}"));
         }
     }
     out.join(";")
+}
+
+/// A margin pulling its box far enough to move it out of sight (#1003): any
+/// value below -20px (or -15pt), -1em/rem/ex/ch, or -2%, and any negative
+/// value in another unit (`-1in`, `-50vw`). Small negative margins, which
+/// layouts use to close a gap, stay.
+fn margin_too_negative(value: &str) -> bool {
+    value.split_whitespace().any(|part| {
+        let Some(number) = part.strip_prefix('-') else {
+            return false;
+        };
+        let split = number
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(number.len());
+        let (n, unit) = number.split_at(split);
+        let Ok(n) = n.parse::<f32>() else {
+            // Not a number after the minus: not a length this understands.
+            return true;
+        };
+        match unit.to_ascii_lowercase().as_str() {
+            "" => n > 0.0,
+            "px" => n > 20.0,
+            "pt" => n > 15.0,
+            "em" | "rem" | "ex" | "ch" => n > 1.0,
+            "%" => n > 2.0,
+            _ => n > 0.0,
+        }
+    })
 }
 
 /// A value and whether it ended in one `!important` (`! important`, any

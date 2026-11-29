@@ -804,3 +804,55 @@ fn a_wrapper_cant_hide_a_remote_image_from_the_tracker_check() {
         );
     }
 }
+
+#[test]
+fn a_sized_scrolling_box_or_a_far_margin_cant_hide_a_remote_image() {
+    // #1003: `overflow:auto|scroll` clips on a box with its own size, as `overflow:hidden` would, and a far negative
+    // margin moves a box out of sight. Neither is kept, so the image shows (or is counted, if tiny).
+    let cases = [
+        ("overflow:auto;height:0", "overflow"),
+        ("overflow-y:scroll;max-height:0", "overflow"),
+        ("overflow-x:auto;width:0", "overflow"),
+        ("max-width:1px;overflow:scroll", "overflow"),
+        ("margin-left:-9999px", "margin"),
+        ("margin:0 0 0 -100em", "margin"),
+        ("margin-top:-50%", "margin"),
+        ("margin-left:-5in", "margin"),
+    ];
+    for (wrapper, dropped) in cases {
+        let out = run(
+            &format!("<div style=\"{wrapper}\"><img src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\"></div>"),
+            true,
+        );
+        let style = out
+            .html
+            .split("<div")
+            .nth(1)
+            .and_then(|d| d.split('>').next())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!style.contains(dropped), "{wrapper}: {}", out.html);
+    }
+    // On an image too: pushed out of sight, it isn't kept that way.
+    let out = run("<img style=\"margin-left:-9999px\" src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">", true);
+    assert!(!out.html.contains("margin"), "{}", out.html);
+}
+
+#[test]
+fn ordinary_overflow_and_small_negative_margins_stay() {
+    // #1003: what layouts need is kept: scrolling where nothing sets a size, and the small negative margins
+    // that close a gap.
+    for style in [
+        "overflow-x:auto",
+        "overflow-y:scroll",
+        "overflow-wrap:break-word;width:100px",
+        "margin-left:-1px",
+        "margin:0 -10px",
+        "margin-top:-0.5em",
+        "margin-left:-1%",
+        "margin:0 auto",
+    ] {
+        let out = run(&format!("<div style=\"{style}\">x</div>"), false);
+        assert!(out.html.contains(style), "{style}: {}", out.html);
+    }
+}
