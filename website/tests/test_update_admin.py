@@ -253,7 +253,9 @@ class UpdateAdminTest(unittest.TestCase):
 
     def test_safe_text(self) -> None:
         self.assertTrue(admin.is_safe_text("merged #803 at a4b608d, 2 h under 40 GB"))
-        for bad in ("a@b.co", "github_pat_" + "x" * 30, "AKIA" + "A" * 16, "see msg-4411"):
+        for bad in ("a@b.co", "github_pat_" + "x" * 30, "AKIA" + "A" * 16, "see msg-4411",
+                    "AIza" + "B" * 35, "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+                    "-----BEGIN OPENSSH PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----"):
             self.assertFalse(admin.is_safe_text(bad), bad)
 
 

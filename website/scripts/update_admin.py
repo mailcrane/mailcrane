@@ -57,7 +57,9 @@ NEEDS_MAX = 25
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 TOKEN = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}"
-    r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})"
+    # Any private key armor, PGP's included ("-----BEGIN PGP PRIVATE KEY BLOCK-----").
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY"
 )
 SYNAPSE_ID = re.compile(r"\bmsg-\d{3,}\b")
 
