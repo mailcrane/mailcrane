@@ -27,7 +27,8 @@ item belongs on; it's added there and removed from the other. Closed issues and 
 get Done on their board (the project's built-in "closed -> Done" workflow isn't relied on: 137 closed
 items had stayed in Ready or In review by 29 Nov). An open item marked Done goes back to Ready or
 Backlog. Both boards are read in full, every page. Without a fleet board, everything stays on the app
-board. Writes are paced (-WritePauseMs).
+board. Writes follow rule 128: at least 1.1 s apart, at most -MaxWrites (150) a run, and the first refused
+write stops the run (a secondary-limit refusal included), so a big move spreads over several runs.
 
 Every decision is printed. Exit code: 0, or 1 when the board has no option for a value. When the
 project can't be read or a write is refused (the token lacks Projects write, #753), it warns once and
@@ -49,9 +50,11 @@ param(
     [string] $FleetAccount = $env:FLEET_ACCOUNT,
     # Say what would change without writing.
     [switch] $DryRun,
-    # A pause between writes, so a big move (the first run after #1015) doesn't trip GitHub's
-    # secondary rate limit on the shared account.
-    [int] $WritePauseMs = 800
+    # Rule 128 (#1019): writes at least 1 s apart (1.1 s keeps under 60 a minute), and at most
+    # -MaxWrites a run: the workflow runs every 30 minutes, so 150 keeps it under 300 an hour. A big move
+    # (the first run after #1015) spreads over runs by itself: each run carries on from the boards' state.
+    [int] $WritePauseMs = 1100,
+    [int] $MaxWrites = 150
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 
@@ -341,6 +344,10 @@ foreach ($a in $plan) {
     $text = switch ($a.Kind) { 'add' { "add to the $($a.Board) board" } 'delete' { "remove from the $($a.Board) board" } default { "$($a.Field) $($a.Value) on the $($a.Board) board" } }
     Write-Output "board-sync: #$($a.Number) -> $text ($($a.Why))"
     if ($DryRun) { continue }
+    if ($writes -ge $MaxWrites) {
+        Write-Output "board-sync: $MaxWrites writes this run (rule 128): the rest waits for the next run."
+        break
+    }
     # GitHub's secondary limit trips on bursts of writes from one account (17:20 on 29 Nov): a pause.
     if ($writes -gt 0 -and $WritePauseMs -gt 0) { Start-Sleep -Milliseconds $WritePauseMs }
     $writes++

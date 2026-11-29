@@ -207,6 +207,10 @@ try {
     Remove-Item Env:\FAKE_FAIL_WRITES
     Check ($code -eq 0 -and @($out -split "`n" | Where-Object { $_ -match '^::warning::' }).Count -eq 1 -and $out -match 'see #753') "a refused write warns once and exits 0 (exit $code)"
 
+    # Rule 128: at most -MaxWrites writes a run; the rest waits for the next run.
+    $out = Invoke-Sync @('-MaxWrites', '3')
+    Check (@($w).Count -eq 3 -and $out -match '3 writes this run \(rule 128\)') "at most -MaxWrites writes a run (got $(@($w).Count))"
+
     $out = Invoke-Sync @('-DryRun')
     Check (-not (Test-Path $writes) -and $out -match '#3 -> Status QA' -and $out -match 'dry run: none written') "a dry run says what it would do and writes nothing:`n$out"
 } finally {
