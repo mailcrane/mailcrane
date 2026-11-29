@@ -308,6 +308,31 @@ try {
     Remove-Item -Force -LiteralPath $fixtureFile -ErrorAction SilentlyContinue
 }
 
+# #951 (rule 120): ready to queue but outside the merge queue for over 10 minutes is UNQUEUED.
+function Ready-Pr([int] $N, [string] $ClearedAt, [string] $GreenAt, [string[]] $Files = @('core/src/lib.rs'), [string] $QaAt = '', [bool] $Queued = $false, [string[]] $Labels = @('fleet')) {
+    $p = New-Pr $N -Files $Files -Labels $Labels -Cleared $true -ClearedAt $ClearedAt -Checks @(
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'SUCCESS'; detailsUrl = 'https://github.com/o/n/actions/runs/1/job/2'; completedAt = $GreenAt })
+    if ($QaAt) { $p.qaPassedAt = $QaAt }
+    if ($Queued) { $p.mergeQueueEntry = @{ state = 'QUEUED' } }
+    $p
+}
+$unqData = @{ data = @{ repository = @{ pullRequests = @{ nodes = @(
+                    (Ready-Pr 970 '2026-11-29T12:10:00Z' '2026-11-29T12:12:00Z'),                       # ready 18 min: UNQUEUED
+                    (Ready-Pr 971 '2026-11-29T12:25:00Z' '2026-11-29T12:20:00Z'),                       # ready 5 min: not yet
+                    (Ready-Pr 972 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' -Queued $true),         # in the queue: fine
+                    (Ready-Pr 973 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' -Labels @('fleet', 'wip')), # held: not ready
+                    (Ready-Pr 974 '2026-11-29T12:00:00Z' '2026-11-29T12:00:00Z' @('android/a.kt') '2026-11-29T12:24:00Z')  # QA passed 6 min ago
+                ) } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+$clearOf = { param($pr) if ($pr.clearedAt) { [datetime]$pr.clearedAt } else { [bool]$pr.clearedAtHead } }
+$qaTimeOf = { param($pr) if ($pr.qaPassedAt) { [datetime]$pr.qaPassedAt } else { [bool]$pr.qaPassedAtHead } }
+$unqRows = Get-SweepRows $unqData $stallNow $clearOf $qaTimeOf
+function UnqRow([int] $N) { $unqRows | Where-Object { $_.PR -eq $N } }
+Check ((UnqRow 970).Flags -match 'UNQUEUED \(18 min\)') "ready 18 min outside the queue is UNQUEUED (got '$((UnqRow 970).Flags)')"
+Check ((UnqRow 971).Flags -notmatch 'UNQUEUED') 'ready 5 min is not yet'
+Check ((UnqRow 972).Flags -notmatch 'UNQUEUED') 'a queued PR is not UNQUEUED'
+Check ((UnqRow 973).Flags -notmatch 'UNQUEUED') 'a wip PR is not UNQUEUED'
+Check ((UnqRow 974).Flags -notmatch 'UNQUEUED' -and (UnqRow 974).Waiting -eq 'lead') "an android PR counts from QA's pass, not its clearance (got '$((UnqRow 974).Flags)')"
+
 # #951: seat-memory's state file from git's common directory (that path once lost its backslash).
 Check ((Get-SeatStateFile 'C:/Users/x/mailcrane/.git') -eq 'C:\Users\x\mailcrane\.worktrees\seat-memory.json') "the state file sits in the main checkout's .worktrees (got '$(Get-SeatStateFile 'C:/Users/x/mailcrane/.git')')"
 Check ((Get-SeatStateFile '') -eq '') 'no repository, no state file'

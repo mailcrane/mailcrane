@@ -18,7 +18,8 @@ Each row has:
 Flags: CONFLICT, CI-FAIL (with the step), NO-CI (the head has had no CI for over 5 minutes),
 QUEUE-EJECTED, QA-STALL (a cleared, green android/ PR with no QA pass on its head for over 20 minutes,
 from the later of the clearance and the green ci-ok; rule 118, #946), IDLE (over 60 minutes with no
-activity, while waiting on someone), and READY-TO-QUEUE
+activity, while waiting on someone), READY-TO-QUEUE, and UNQUEUED (ready to queue for over 10 minutes but
+not in the merge queue: a stuck auto-queue or a lapsed app token; #951, rule 120)
 (cleared at the head, green, QA done or not needed, not queued).
 
 Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing them at work (rule 114,
@@ -219,6 +220,7 @@ function Get-PushedAt($Pr) {
 # set; rule 96). $QaOf answers whether QA passed the head: live, Get-QaPass (mailbot-qa/passed, #762).
 # Never comment text.
 $QaStallMinutes = 20
+$UnqueuedMinutes = 10
 function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptblock] $QaOf = $null) {
     $rows = @()
     foreach ($pr in $Data.data.repository.pullRequests.nodes) {
@@ -269,7 +271,10 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $clearedAt = if ($clearance -is [datetime]) { $clearance.ToUniversalTime() } else { $null }
         $android = [bool]($pr.files.nodes | Where-Object { $_.path -like 'android/*' })
         # QA's pass is its status on this head (#762); a label alone doesn't count.
-        $qaPassed = if ($QaOf) { [bool](& $QaOf $pr) } else { $false }
+        # $QaOf may answer with the pass's time (Get-QaPass's At, or a fixture's), which UNQUEUED counts from.
+        $qa = if ($QaOf) { & $QaOf $pr } else { $null }
+        $qaPassed = [bool]$qa
+        $qaAt = if ($qa -is [datetime]) { $qa.ToUniversalTime() } elseif ($qa -is [hashtable] -and $qa.At) { ([datetime]$qa.At).ToUniversalTime() } else { $null }
         $qaDone = -not $android -or $qaPassed
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
 
@@ -282,11 +287,21 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             elseif (-not $qaDone) { 'QA' }
             else { 'lead' }
         if ($waiting -eq 'lead') { $flags += 'READY-TO-QUEUE' }
+        $greenAt = if ($ciOk -and $ciOk.completedAt) { ([datetime]$ciOk.completedAt).ToUniversalTime() } else { $null }
+
+        # #951 (rule 120): ready to queue (cleared, green, QA done, not draft or held) but still outside the
+        # merge queue over $UnqueuedMinutes minutes after the last of those came true.
+        if ($waiting -eq 'lead') {
+            $readySince = @($clearedAt, $greenAt, $qaAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
+            if ($readySince) {
+                $waitedQueue = [int]($At - $readySince).TotalMinutes
+                if ($waitedQueue -gt $UnqueuedMinutes) { $flags += "UNQUEUED ($waitedQueue min)" }
+            }
+        }
 
         # Rule 118 (#946): cleared and green, but QA hasn't passed this head for over $QaStallMinutes minutes,
         # from whichever came later. Without a known clearance time, the green ci-ok alone starts it.
         if ($waiting -eq 'QA') {
-            $greenAt = if ($ciOk -and $ciOk.completedAt) { ([datetime]$ciOk.completedAt).ToUniversalTime() } else { $null }
             $since = @($clearedAt, $greenAt | Where-Object { $_ }) | Sort-Object | Select-Object -Last 1
             if ($since) {
                 $waited = [int]($At - $since).TotalMinutes
@@ -609,9 +624,9 @@ $clearedOf = if ($Json) {
 }
 $qaOf = if ($Json) {
     # A fixture's QA pass: qaPassedAtHead, or (older fixtures) the qa-verified or qa-light label.
-    { param($pr) [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 }
+    { param($pr) if ($pr.qaPassedAt) { [datetime]$pr.qaPassedAt } else { [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 } }
 } else {
-    { param($pr) [bool](Get-QaPass $Repo $pr.headRefOid $account) }.GetNewClosure()
+    { param($pr) Get-QaPass $Repo $pr.headRefOid $account }.GetNewClosure()
 }
 $rows = Get-SweepRows $data $Now.ToUniversalTime() $clearedOf $qaOf
 $flagged = @($rows | Where-Object { $_.Flags })
