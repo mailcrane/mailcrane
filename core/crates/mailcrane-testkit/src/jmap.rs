@@ -635,13 +635,25 @@ fn email_json(e: &Stored) -> Value {
         .iter()
         .map(|k| (k.clone(), Value::Bool(true)))
         .collect();
+    // `header:Name:asText` (RFC 8621 §4.1.2.3): the value, or null when absent (#264).
+    let as_text = |name: &str| {
+        let v = header(&e.raw, name);
+        if v.is_empty() {
+            Value::Null
+        } else {
+            Value::String(v)
+        }
+    };
     json!({
         "id": e.id, "blobId": e.blob_id, "threadId": format!("t-{}", e.id),
         "mailboxIds": mailboxes, "keywords": keywords,
         "size": e.raw.len(), "receivedAt": e.received_at, "sentAt": e.received_at,
         "messageId": [format!("{}@example.org", e.id)], "inReplyTo": null, "references": null,
         "from": [{"name": null, "email": e.from}], "to": [], "cc": [],
-        "subject": e.subject, "hasAttachment": false, "preview": ""
+        "subject": e.subject, "hasAttachment": false, "preview": "",
+        "header:X-Priority:asText": as_text("X-Priority"),
+        "header:Importance:asText": as_text("Importance"),
+        "header:Priority:asText": as_text("Priority")
     })
 }
 

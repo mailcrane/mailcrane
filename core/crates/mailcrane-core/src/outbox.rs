@@ -364,6 +364,7 @@ pub async fn recover_interrupted(
 /// (recipients, subject, body, thread headers). `None` if it's too late.
 pub fn cancel_pending(store: &Store, id: OutboxId) -> Result<Option<ComposeDraft>, StoreError> {
     Ok(store.take_queued_outbox(id)?.map(|m| ComposeDraft {
+        priority: Default::default(),
         account_id: m.account_id,
         to: m.fields.to,
         cc: m.fields.cc,

@@ -51,6 +51,9 @@ pub struct ComposeDraft {
     /// Rich text (M2-09): sent as plain text plus HTML; `body_text` then
     /// holds the plain version for drafts.
     pub rich: Option<mailcrane_mime::richtext::RichDoc>,
+    /// The priority to send it with (#264): High or Low write `X-Priority`
+    /// and `Importance`; Normal writes nothing.
+    pub priority: mailcrane_mime::Priority,
 }
 
 /// Which recipient field an entry is in.
@@ -305,6 +308,7 @@ pub fn build_for_sending(store: &Store, draft: &ComposeDraft) -> Result<BuiltMes
         .unwrap_or_default();
     let message_id = mailcrane_mime::new_message_id(domain).map_err(|_| SendError::Internal)?;
     let raw = build_message(&OutgoingMessage {
+        priority: draft.priority,
         from,
         to: recipients.to,
         cc: recipients.cc,
@@ -644,6 +648,7 @@ mod tests {
     fn draft(to: &[&str], cc: &[&str], bcc: &[&str]) -> ComposeDraft {
         let v = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect();
         ComposeDraft {
+            priority: Default::default(),
             account_id: AccountId(1),
             to: v(to),
             cc: v(cc),

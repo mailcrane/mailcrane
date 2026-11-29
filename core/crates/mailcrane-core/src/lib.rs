@@ -40,6 +40,15 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// The store's form of a priority mailcrane-mime parsed (#264).
+pub(crate) fn convert_priority(p: mailcrane_mime::Priority) -> mailcrane_store::Priority {
+    match p {
+        mailcrane_mime::Priority::High => mailcrane_store::Priority::High,
+        mailcrane_mime::Priority::Normal => mailcrane_store::Priority::Normal,
+        mailcrane_mime::Priority::Low => mailcrane_store::Priority::Low,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

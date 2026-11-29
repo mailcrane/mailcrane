@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.Density
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
+import app.mailcrane.core.Priority
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -44,6 +45,7 @@ class FabClearanceUiTest {
 
     private fun message(id: Long) =
         MessageSummary(
+            priority = Priority.NORMAL,
             id = id,
             fromName = "Sender $id",
             fromAddr = "sender$id@example.org",

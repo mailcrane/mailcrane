@@ -1772,18 +1772,20 @@ async fn handle_uid_text(
                 }
                 out.extend_from_slice(&line);
                 if items.contains("HEADER.FIELDS") {
-                    let fields = header_fields(
-                        &message.raw,
-                        &[
-                            "REFERENCES",
-                            "IN-REPLY-TO",
-                            "LIST-UNSUBSCRIBE",
-                            "LIST-UNSUBSCRIBE-POST",
-                            "LIST-ID",
-                        ],
-                    );
+                    // The fields the client asked for, as a real server answers (RFC 9051 §6.4.5).
+                    let wanted: Vec<&str> = items
+                        .split_once("HEADER.FIELDS (")
+                        .and_then(|(_, rest)| rest.split_once(')'))
+                        .map(|(names, _)| names.split_whitespace().collect())
+                        .unwrap_or_default();
+                    let fields = header_fields(&message.raw, &wanted);
                     out.extend_from_slice(
-                        format!(" BODY[HEADER.FIELDS (REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID)] {{{}}}\r\n", fields.len()).as_bytes(),
+                        format!(
+                            " BODY[HEADER.FIELDS ({})] {{{}}}\r\n",
+                            wanted.join(" "),
+                            fields.len()
+                        )
+                        .as_bytes(),
                     );
                     out.extend_from_slice(&fields);
                 }
