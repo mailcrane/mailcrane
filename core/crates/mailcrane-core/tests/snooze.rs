@@ -1532,6 +1532,38 @@ async fn on_a_courier_style_server_snoozed_is_created_under_inbox() {
     );
 }
 
+/// #1002: a Cyrus- or Courier-style server that also lists another namespace (`user.bob.Shared`,
+/// RFC 2342 §5). The personal folders (Sent, by its special-use attribute) are all under `INBOX.`,
+/// so the `INBOX.Snoozed` the snooze creates is found, and snoozing works.
+#[tokio::test]
+async fn with_a_shared_namespace_in_the_list_snoozed_is_still_found() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .namespace("INBOX.", '.')
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .folder("INBOX.Sent", vec![])
+        .special_use("INBOX.Sent", "\\Sent")
+        .folder("user.bob.Shared", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    let message = visible(&store, inbox)[0];
+    snooze(&store, &[message], WAKE, &Quiet).expect("snooze");
+    let report = run_sync(&imap, &store, account, NOW).await;
+    assert_eq!(report.snoozed, 1, "{report:?}");
+    assert!(imap.mailbox().messages("INBOX").await.is_empty());
+    assert_eq!(imap.mailbox().messages("INBOX.Snoozed").await.len(), 1);
+    let snoozed = folder(&store, account, "INBOX.Snoozed");
+    assert_eq!(
+        store.snoozed_folder_ids(account).expect("ids"),
+        vec![snoozed],
+        "the store's rule agrees"
+    );
+}
+
 /// #940 review: on a Dovecot-style account (namespace "") a user's own `INBOX/Snoozed` isn't
 /// Mailcrane's: the snooze makes a top-level `Snoozed`, and the user's folder is left alone.
 #[tokio::test]
