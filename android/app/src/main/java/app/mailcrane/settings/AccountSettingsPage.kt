@@ -420,6 +420,8 @@ internal fun openNotificationSettings(
         Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
             .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            // Works from any context, not only an Activity's (#776: the test's application context threw).
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
