@@ -271,7 +271,8 @@ private fun AccountPageScope.AccountRows(
         // Closes once a sign-in finishes after it opened, even across a recreation (#1150).
         OnSignedIn(signIn, account.id) {
             updatingPassword = false
-            onChanged()
+            // When the page shows the Sign in again banner, it re-reads the accounts for this sign-in (#1153 review).
+            if (!account.needsSignIn) onChanged()
         }
         UpdatePasswordDialog(
             account = account,

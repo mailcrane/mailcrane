@@ -269,7 +269,9 @@ class SignInAgainViewModel
             // Another screen's sign-in, or another account's banner (#740 review).
             if (owner != ownerFor(account)) return
             when (result) {
-                OAuthResult.Returned -> {}
+                // Back from the browser, the code is being exchanged: checking from here, so the button is gone and a
+                // second tap can't start a new sign-in that would drop this approved one (#1153 review).
+                OAuthResult.Returned -> _step.value = SignInAgainStep.CHECKING
                 is OAuthResult.Failed -> {
                     forAccount = null
                     _step.value = SignInAgainStep.FAILED

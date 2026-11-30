@@ -140,11 +140,11 @@ object OAuthSignIn {
     @Synchronized
     internal fun report(
         result: OAuthResult,
-        forAttempt: Long = attempt,
-        forOwner: String? = owner,
+        forAttempt: Long,
+        forOwner: String?,
     ) {
         if (forAttempt != attempt) {
-            Log.i(TAG, "a result for an older sign-in was dropped")
+            Log.i(TAG, "a result for a sign-in that isn't the current one was dropped")
             return
         }
         val current = pendingFlow.value
@@ -157,6 +157,13 @@ object OAuthSignIn {
         }
         pendingFlow.value = PendingOAuth(forAttempt, forOwner, result, clock())
     }
+
+    /** [report] for [forAttempt] with the current owner, read under the same lock. */
+    @Synchronized
+    internal fun report(
+        result: OAuthResult,
+        forAttempt: Long,
+    ) = report(result, forAttempt, owner)
 
     /**
      * The pending result for [attempt] and [owner], taken so no other screen acts on it: null when there's none
@@ -197,21 +204,26 @@ object OAuthSignIn {
             } catch (_: OAuthFailure) {
                 return null
             }
-        val attempt = begin(owner, url.getQueryParameter("state"))
-        return try {
+        // Begun only once a browser opened, so a failed open doesn't drop another sign-in's held result (#1153 review).
+        if (!open(context, url)) return null
+        return begin(owner, url.getQueryParameter("state"))
+    }
+
+    private fun open(
+        context: Context,
+        url: Uri,
+    ): Boolean =
+        try {
             CustomTabsIntent.Builder().build().launchUrl(context, url)
-            attempt
+            true
         } catch (_: ActivityNotFoundException) {
             try {
-                context.startActivity(
-                    Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-                attempt
+                context.startActivity(Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
             } catch (_: ActivityNotFoundException) {
-                null
+                false
             }
         }
-    }
 
     /** Whether [uri] is a redirect to us at all (the core checks the rest, `state` first). */
     fun isRedirect(uri: Uri?): Boolean =

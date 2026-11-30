@@ -217,6 +217,26 @@ class SignInAgainTest {
     }
 
     @Test
+    fun aSecondTapAfterTheBrowserReturnedDoesNotDropTheApprovedSignIn() {
+        // #1153 review: once back from the browser the banner is checking, so a second tap can't start a new sign-in
+        // (which would bump the attempt and drop the first, approved result); the first still finishes.
+        OAuthSignIn.clock = { 0L }
+        val core = SignInAgainCore()
+        val vm = viewModel(core)
+        vm.start(7)
+        val attempt = OAuthSignIn.begin(vm.ownerFor(7))
+        vm.started(attempt)
+        OAuthSignIn.report(OAuthResult.Returned, attempt)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(SignInAgainStep.CHECKING, vm.step.value)
+        assertNull("the second tap is refused", vm.start(7))
+        OAuthSignIn.report(OAuthResult.SignedIn("signin-1"), attempt)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(listOf("signin-1" to 7L), core.calls)
+        assertEquals(SignInAgainStep.IDLE, vm.step.value)
+    }
+
+    @Test
     fun eachScreenActsOnceOnASignInFinishedAfterItAppeared() {
         // #1150 self-review: the banner and the Update password dialog share a view model; both act on a new
         // sign-in, once each, and neither replays one that finished before it appeared.
