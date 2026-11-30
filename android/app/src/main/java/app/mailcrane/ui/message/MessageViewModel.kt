@@ -195,12 +195,19 @@ class MessageViewModel
         @Assisted private val openedId: Long,
     ) : ViewModel() {
         // Where a follow found the opened message (#1120): the copy it opened, or where it went. Kept in the
-        // saved state, so a re-created view model (a configuration change) shows the same, and the gone original
-        // is never followed again: its stale row is gone by then (#1026), and a second follow would say only
-        // "moved or deleted". Keyed by the opened id.
+        // saved state, and shown at once on every later load (a rotation, a theme or font change, Retry, a
+        // re-created view model): by then the gone original's stale row is usually gone (#1026), and the core
+        // says only "moved or deleted" for it. A load that finds it again replaces it; one that finds nothing
+        // keeps it. Keyed by the opened id.
         private val copyKey = "follow-$openedId-copy"
         private val kindKey = "follow-$openedId-kind"
         private val movedToKey = "follow-$openedId-movedTo"
+
+        /** Forgets where it went: the message opened, or a follow said something new. */
+        private fun forgetWhereItWent() {
+            saved.remove<String>(kindKey)
+            saved.remove<Long>(movedToKey)
+        }
 
         /** The saved failure of a follow, when it found where the message went. */
         private fun savedFailure(): MessageState.Failed? {
@@ -213,7 +220,7 @@ class MessageViewModel
          * it for inline images (#962 self-review).
          */
         @Volatile
-        private var messageId: Long = saved.get<Long>("follow-$openedId-copy") ?: openedId
+        private var messageId: Long = saved.get<Long>(copyKey) ?: openedId
             set(value) {
                 field = value
                 _shownId.value = value
@@ -298,9 +305,8 @@ class MessageViewModel
         private val colourOrder = Mutex()
 
         init {
-            // A follow already found where it went (#1120): shown as it was, with no second follow.
-            val known = savedFailure()
-            if (known != null) _state.value = known else load()
+            // Shows where a follow found it before, at once (#1120), and checks again.
+            load()
             viewModelScope.launch {
                 // A provider server name was saved or cleared: read the sender check again at once.
                 senderTrust.version.drop(1).collect { refresh() }
@@ -356,7 +362,10 @@ class MessageViewModel
         /** Loads the message, downloading the body first if needed. Also the retry after a failure. */
         fun load() {
             loading?.cancel()
-            _state.value = MessageState.Loading
+            // Where it went, when a follow found that out: shown while this load checks again, never a spinner
+            // in place of its Go to button (#1120).
+            val known = savedFailure()
+            _state.value = known ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
                     try {
@@ -383,20 +392,22 @@ class MessageViewModel
                                         // so where it went before still stands (#1120).
                                         known
                                     } else {
-                                        // Where it went, when the core found that out (#979), kept (#1120).
+                                        // Where it went, when the core found that out (#979), kept (#1120); any
+                                        // other failure (the copy's body, offline) replaces what was kept.
                                         if (followed.movedTo != null) {
                                             saved[kindKey] = kind.name
                                             saved[movedToKey] = followed.movedTo
+                                        } else {
+                                            forgetWhereItWent()
                                         }
                                         MessageState.Failed(kind, followed.movedTo)
                                     }
                                 return@launch
                             }
-                            // The copy opened: no failure to keep.
-                            saved.remove<String>(kindKey)
-                            saved.remove<Long>(movedToKey)
                             message = core.getMessage(messageId, remoteAllowed)
                         }
+                        // It opened (the copy, or the message itself after all): nothing to keep.
+                        forgetWhereItWent()
                         _state.value =
                             MessageState.Ready(
                                 message,
@@ -408,7 +419,9 @@ class MessageViewModel
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
                         }
                     } catch (e: SyncFailure.Failed) {
-                        _state.value = MessageState.Failed(e.kind)
+                        // The gone original's row was dropped (#1026): where a follow found it still stands (#1120).
+                        _state.value =
+                            known?.takeIf { e.kind == SyncErrorKind.MESSAGE_GONE } ?: MessageState.Failed(e.kind)
                     }
                 }
         }
