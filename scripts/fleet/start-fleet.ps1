@@ -241,6 +241,11 @@ function Add-SeatPermissions($Settings, [string] $ListFile) {
     }
     if (-not $Settings.PSObject.Properties['permissions']) {
         $Settings | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{})
+    } elseif ($null -eq $Settings.permissions) {
+        # "permissions": null holds nothing: the list goes into a new one (#1179 review).
+        $Settings.permissions = [pscustomobject]@{}
+    } elseif ($Settings.permissions -isnot [pscustomobject]) {
+        Stop-Fleet "the settings' `"permissions`" is not an object; fix .claude/settings.json and start again"
     }
     $permissions = $Settings.permissions
     foreach ($kind in 'allow', 'ask', 'deny') {

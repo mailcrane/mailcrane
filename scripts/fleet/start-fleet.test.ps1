@@ -211,12 +211,12 @@ Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -a
 # #420: the seats' pre-approved commands, merged into a seat worktree's settings.
 $listFile = Join-Path $PSScriptRoot 'seat-permissions.json'
 $lists = Get-Content -Raw -Encoding UTF8 $listFile | ConvertFrom-Json
-$wt = [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @('Bash(npm test)', 'Bash(git status*)'); deny = @('Bash(curl *)') }; hooks = [pscustomobject]@{} }
+$wt = [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @('Bash(npm test)', 'Bash(git status *)'); deny = @('Bash(curl *)') }; hooks = [pscustomobject]@{} }
 Add-SeatPermissions $wt $listFile
 $allow = @($wt.permissions.allow)
 $deny = @($wt.permissions.deny)
 Check ($allow[0] -eq 'Bash(npm test)' -and $deny[0] -eq 'Bash(curl *)') "what the settings had stays, first (got $($allow[0]) / $($deny[0]))"
-Check (@($allow | Where-Object { $_ -eq 'Bash(git status*)' }).Count -eq 1) 'a pattern the settings already had is not added again'
+Check (@($allow | Where-Object { $_ -eq 'Bash(git status *)' }).Count -eq 1) 'a pattern the settings already had is not added again'
 Check (($allow -contains 'Bash(gh pr view *)') -and ($deny -contains 'Bash(gh pr merge *)')) 'the lists are added'
 Check (($allow -contains 'PowerShell(gh pr view *)') -and ($deny -contains 'PowerShell(git push --force *)')) 'each Bash rule is mirrored as a PowerShell rule'
 Check (-not ($deny -contains 'PowerShell(~/.ssh/**)') -and ($deny -contains 'Read(~/.ssh/**)')) 'a Read rule is not mirrored'
@@ -228,6 +228,12 @@ Check (($wt | ConvertTo-Json -Depth 8) -eq $before) 'a second run changes nothin
 $bare = [pscustomobject]@{}
 Add-SeatPermissions $bare $listFile
 Check (@($bare.permissions.allow).Count -eq @($lists.allow).Count * 2 -and @($bare.permissions.deny).Count -gt 0) 'settings without permissions get both lists'
+$nulled = [pscustomobject]@{ permissions = $null }
+Add-SeatPermissions $nulled $listFile
+Check (@($nulled.permissions.allow).Count -eq @($lists.allow).Count * 2) '"permissions": null gets both lists, not an error'
+$cmd = "`$env:START_FLEET_LIB = '1'; . '$sf'; Add-SeatPermissions ([pscustomobject]@{ permissions = 'x' }) '$listFile'"
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -Command $cmd 6>&1 | ForEach-Object { "$_" }
+Check ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'not an object') "permissions that isn't an object stops the fleet with a message (got ${LASTEXITCODE}: $($out -join ' / '))"
 $none = [pscustomobject]@{}
 Add-SeatPermissions $none (Join-Path $tmp 'missing.json') 3>$null
 Check (-not $none.PSObject.Properties['permissions']) 'no list file: nothing added'
@@ -289,10 +295,10 @@ foreach ($c in $dangerous) { Check ((Get-Verdict $c 'PowerShell') -eq 'deny') "d
 $routine = @(
     'gh pr create --draft --label fleet --title x --body-file b.md', 'gh pr view 1', 'gh pr checks 1176',
     'gh issue view 420 --json assignees', 'gh issue comment 420 --body x', 'gh run view 1 --log-failed',
-    'git status', 'git status -s', 'git diff --stat origin/main...HEAD', 'git log --oneline -1', 'git fetch origin',
-    'git add -A', 'git commit -m "fix: x"', 'git commit -q -F msg.txt', 'git switch -c 420-x origin/main',
-    'git merge origin/main', 'git push -u origin 420-seat-permissions', 'git push',
-    'cargo fmt --all', 'cargo check -p mailcrane-store', 'zola build', 'lychee --offline docs',
+    'git status', 'git status -s', 'git diff', 'git diff --stat origin/main...HEAD', 'git log --oneline -1',
+    'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git switch -c 420-x origin/main',
+    'git switch --detach origin/main', 'git merge origin/main',
+    'cargo fmt --all', 'zola build', 'zola check', 'lychee --offline docs',
     'adb devices', 'adb shell dumpsys window'
 )
 foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (got $(Get-Verdict $c))" }
@@ -305,16 +311,39 @@ foreach ($c in $asked) {
     Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
     Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell too: $c"
 }
-# Free text that only mentions a token or a flag is not refused (#420 self-review).
+# Free text that only mentions a token or a flag is asked, not refused (#420 self-review); commits always ask now.
 foreach ($c in 'git commit -m "fix: refresh_token expiry"', 'git commit -m "fix: oauth/tokens.rs keeps the scope"') {
-    Check ((Get-Verdict $c) -eq 'allow') "not refused: $c (got $(Get-Verdict $c))"
-    Check ((Get-Verdict $c 'PowerShell') -eq 'allow') "not refused in PowerShell: $c (got $(Get-Verdict $c 'PowerShell'))"
+    Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
+    Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell: $c (got $(Get-Verdict $c 'PowerShell'))"
+}
+# #1179 review: git takes abbreviated long options, grouped short flags and refspecs, so no prefix rule on push,
+# commit or fetch is safe. None of these may be pre-approved; each must ask or be refused.
+$bypasses = @(
+    "git fetch --upload-pack=x .", 'git fetch --upload="" .', 'git fetch --upload=x .', 'git fetch --rec=x .',
+    'git fetch --exe=x .', 'git fetch origin --upload=x', 'git push --delet origin x', 'git push origin --delet x',
+    'git push origin --mirro', 'git push origin x --prun', 'git commit --no-veri -m x', 'git commit -m x --no-veri',
+    'git commit -an -m x', 'git commit -m x -an', 'git push -fq origin x', 'git push origin x -fq',
+    'git push origin x -dq', 'git push origin HEAD:refs/tags/vX', 'git push origin HEAD:refs/tags/v1.2.3',
+    'git push --tags', 'git push origin HEAD:main', 'git push -u origin x', 'git push',
+    'git merge origin/main --no-verify', 'git merge -s ours origin/main', 'git merge origin/main -s ours',
+    'git switch --disc main', 'git switch main --f', 'git diff --ext -p', 'git log -p --ext',
+    'git difftool --extcmd=x', 'cargo check --config build.rustc-wrapper=x', 'zola build -o C:/x --force',
+    'cargo fmtx'
+)
+foreach ($c in $bypasses) {
+    foreach ($tool in 'Bash', 'PowerShell') {
+        $v = Get-Verdict $c $tool
+        Check ($v -ne 'allow') "not pre-approved ($tool): $c (got $v)"
+    }
+}
+foreach ($c in "git fetch --upload-pack=x .", 'git switch --disc main', 'git switch main --f', 'git diff --ext -p') {
+    Check ((Get-Verdict $c) -eq 'deny') "refused: $c (got $(Get-Verdict $c))"
 }
 # Combined short flags and other forms outside the narrowed allow list ask.
 foreach ($c in 'git commit -anm x', 'git push -uf origin x', 'git push --all') {
     Check ((Get-Verdict $c) -eq 'ask') "not pre-approved: $c (got $(Get-Verdict $c))"
 }
-foreach ($c in 'adb shell dumpsys window windows', 'adb devices -l', 'git checkout -- x', 'gh api repos/x', 'cargo test') {
+foreach ($c in 'adb shell dumpsys window windows', 'adb devices -l', 'git checkout -- x', 'gh api repos/x', 'cargo test', 'cargo check -p mailcrane-store', 'git commit -q -F msg.txt') {
     Check ((Get-Verdict $c) -eq 'ask') "still asks: $c (got $(Get-Verdict $c))"
 }
 
