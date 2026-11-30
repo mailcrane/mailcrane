@@ -34,6 +34,7 @@ Set-Content -LiteralPath $env:FAKE_LOG -Value ''   # one log for every run, chec
 
 $full = @'
 **mailbot.spec:**
+<!-- mailcrane:spec -->
 
 ## Goal
 x
@@ -86,11 +87,11 @@ Check ($r.Code -eq 1 -and $r.Out -match 'QA recipe') 'an area:android spec witho
 
 $r = Lint (Issue 'outsider' @() @((Comment 'outsider' $full)))
 Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a spec by another account is ignored: "no spec found"'
-$r = Lint (Issue 'imitate' @() @((Comment 'fleet-account' $full), (Comment 'outsider' '**mailbot.spec:** nothing here')))
+$r = Lint (Issue 'imitate' @() @((Comment 'fleet-account' $full), (Comment 'outsider' "**mailbot.spec:**`n<!-- mailcrane:spec -->`nnothing here")))
 Check ($r.Code -eq 0) 'an outsider''s later imitation does not replace the fleet account''s spec'
 
 $plain = (@('Goal:', 'Files', '**Acceptance criteria**', '__Tricky inputs__:', 'WHO CAN FORGE OR REPLAY THIS INPUT, and so on', '### test oracle', 'Test steps:', '**Emulator:** no') -join "`n")
-$r = Lint (Issue 'styles' @() @((Comment 'fleet-account' "**mailbot.spec:**`n$plain")))
+$r = Lint (Issue 'styles' @() @((Comment 'fleet-account' "**mailbot.spec:**`n<!-- mailcrane:spec -->`n$plain")))
 Check ($r.Code -eq 0) "headings match with or without ##, bold, underscores, a trailing colon, any case (got: $($r.Out))"
 
 $older = $full.Replace('## Files', '## Something else')
@@ -98,7 +99,7 @@ $r = Lint (Issue 'latest' @() @((Comment 'fleet-account' $full), (Comment 'fleet
 Check ($r.Code -eq 1 -and $r.Out -match 'Files') 'the latest spec comment is the one checked'
 
 $r = Lint (Issue 'nospec' @() @((Comment 'fleet-account' 'just a note')))
-Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a comment without the prefix is not a spec'
+Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a comment without the marker is not a spec'
 
 # the issue body counts only when the fleet account wrote it
 $r = Lint (Issue 'bodyok' @() @() $full 'fleet-account')
@@ -107,10 +108,34 @@ $r = Lint (Issue 'bodyout' @() @() $full 'outsider')
 Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a spec-looking body by another account is ignored'
 
 # the openings the other fleet scripts accept
-$r = Lint (Issue 'open1' @() @((Comment 'fleet-account' ($full -replace '^\*\*mailbot.spec:\*\*', '**mailbot.spec: spec.**'))))
+$r = Lint (Issue 'open1' @() @((Comment 'fleet-account' ($full -replace '^\*\*mailbot.spec:\*\*?
+<!-- mailcrane:spec -->', '**mailbot.spec: spec.**'))))
 Check ($r.Code -eq 0) 'a comment opening "**mailbot.spec: spec" is a spec'
-$r = Lint (Issue 'open2' @() @((Comment 'fleet-account' ("Plan.`n<!-- mailcrane:spec -->`n" + ($full -replace '^\*\*mailbot.spec:\*\*', '')))))
-Check ($r.Code -eq 0) 'a comment holding the mailcrane:spec marker is a spec'
+$r = Lint (Issue 'open2' @() @((Comment 'fleet-account' ($full -replace '^\*\*mailbot.spec:\*\*', '**mailbot.lead:**'))))
+Check ($r.Code -eq 0) 'the lead''s own **mailbot.lead:** opening plus the marker line is a spec'
+
+# Review's blocking cases: notes after the spec, and the marker only quoted
+$r = Lint (Issue 'note' @() @((Comment 'fleet-account' $full), (Comment 'fleet-account' '**mailbot.spec:** drift: #12 merged since; Goal still holds.')))
+Check ($r.Code -eq 0) 'a later note opening **mailbot.spec:** without the marker does not replace the spec'
+$r = Lint (Issue 'quote' @() @((Comment 'fleet-account' $full), (Comment 'fleet-account' '**mailbot.spec:** the line <!-- mailcrane:spec --> marks a spec.')))
+Check ($r.Code -eq 0) 'a sentence that only quotes the marker does not replace the spec'
+$r = Lint (Issue 'noprefix' @() @((Comment 'fleet-account' ($full -replace '<!-- mailcrane:spec -->', '')))) 
+Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'the opening **mailbot.spec:** alone is not a spec'
+
+# -Labels, closing ##, ~~~ fences, quoted and listed text
+function LintL([string] $File, [string] $Labels) {
+    $env:FAKE_ISSUE = $File
+    $out = & powershell -NoProfile -File $script -Issue 5 -Labels $Labels 2>&1
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = "$($out -join "`n")" }
+}
+$r = LintL (Issue 'lbl' @() @((Comment 'fleet-account' $full))) 'area:android'
+Check ($r.Code -eq 1 -and $r.Out -match 'QA recipe') '-Labels adds the headings those labels need'
+$r = Lint (Issue 'closing' @() @((Comment 'fleet-account' ($full.Replace('## Goal', '## Goal ##')))))
+Check ($r.Code -eq 0) 'a closing ## after a heading is fine'
+$r = Lint (Issue 'tilde' @() @((Comment 'fleet-account' ($full.Replace('## Emulator', "~~~`n## Emulator`n~~~")))))
+Check ($r.Code -eq 1 -and $r.Out -match 'Emulator') 'a ~~~ fence hides its lines'
+$r = Lint (Issue 'quoted' @() @((Comment 'fleet-account' ($full.Replace('## Emulator', '> Emulator: quoted')))))
+Check ($r.Code -eq 1 -and $r.Out -match 'Emulator') 'quoted text is not a heading'
 
 # prose and code fences are not headings
 $prose = $full.Replace('## Files', 'Files that must not change are listed later.').Replace('## Emulator', "``````

@@ -1,6 +1,6 @@
 # Spec template
 
-Every spec is one issue comment that starts with `**mailbot.spec:**`, written by the spec seat or, when it isn't running, by the lead. Other scripts also accept `**mailbot.spec: spec` or the `<!-- mailcrane:spec -->` marker, and so does the lint. `scripts/fleet/spec-lint.ps1 -Issue <n>` checks that the headings are there (#732). It checks the shape only. The lead still reads the spec.
+Every spec is one issue comment by the fleet account, written by the spec seat or, when it isn't running, by the lead. It opens with the writer's own seat name, like every comment (`**mailbot.spec:**` or `**mailbot.lead:**`), and holds the line `<!-- mailcrane:spec -->` on a line of its own. The marker, not the opening, makes it a spec: the lint, pr-sweep's SPECCED-UNLABELLED and label-ready all use the rule in `scripts/fleet/spec-text.ps1`. A later note without the marker (a drift note, a question) doesn't replace the spec. `scripts/fleet/spec-lint.ps1 -Issue <n>` checks that the headings are there (#732). It checks the shape only. The lead still reads the spec.
 
 Use each heading below, as `##`, bold or a plain line. Keep each section short. Write "none" when a section has nothing to say, so a missing heading always means a forgotten one.
 

@@ -706,7 +706,7 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
 
 # The marker spec puts in a finished spec comment (#1076); the older form, a comment opening with
 # "**mailbot.spec: spec", counts too.
-$SpecMarker = '<!-- mailcrane:spec -->'
+. (Join-Path $PSScriptRoot 'spec-text.ps1')   # $SpecMarker and Test-SpecText
 
 # Rows for issues and board tasks the lifecycle has dropped (#1076). Rule 96: only data that needs write
 # access counts, so a spec comment counts only from $Fleet (the fleet's account) and a PR names an issue only
@@ -731,7 +731,7 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
         if ($labels -contains 'agent-ready' -or (& $isHeld $labels)) { continue }
         $spec = @($issue.comments.nodes | Where-Object {
                 $body = "$($_.body)"
-                $Fleet -and "$($_.author.login)" -eq $Fleet -and ($body.Contains($SpecMarker) -or $body.StartsWith('**mailbot.spec: spec'))
+                $Fleet -and "$($_.author.login)" -eq $Fleet -and (Test-SpecText $body)
             } | Sort-Object { [datetime]$_.createdAt } | Select-Object -Last 1)
         if ($spec.Count -eq 0) { continue }
         $hours = ($At - ([datetime]$spec[0].createdAt).ToUniversalTime()).TotalHours
