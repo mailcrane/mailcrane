@@ -49,7 +49,7 @@ function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
         [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = 'Self-review: done (2 findings, 2 fixed)',
-        [object[]] $Others = @(), [object[]] $CiRuns = $null, [switch] $RawBody)
+        [object[]] $Others = @(), [object[]] $CiRuns = $null, [switch] $RawBody, [int] $ChangedFiles = -1)
     # merge.ps1 refuses a body that names no issue (#1075): fixtures that aren't about that get a No issue line.
     if (-not $RawBody -and $Body -notmatch '(?i)(closes|fixes|resolves|part of|no issue)') { $Body = "$Body`nNo issue: a test fixture" }
     [pscustomobject]@{
@@ -61,7 +61,7 @@ function New-Pr {
         statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }) + $(if ($CiRuns) { $CiRuns } else { @(
                     @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
                     @{ name = $Checks; conclusion = 'SUCCESS' }) }) + $Others
-        mergeable = $Mergeable; body = $Body
+        mergeable = $Mergeable; body = $Body; changedFiles = $(if ($ChangedFiles -ge 0) { $ChangedFiles } else { @($Files).Count })
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
@@ -118,6 +118,10 @@ try {
     Test-Merge 'Closes only in a comment' (New-Pr -RawBody -Body "<!-- Closes #1 -->`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'
     Test-Merge 'Part of with what''s left' (New-Pr -RawBody -Body "Part of #748, remaining: the Android half.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'No issue with a reason' (New-Pr -RawBody -Body "No issue: a docs note.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # #1111: a 100-file list may hide android/ files, so it needs QA too, as the queue gate counts it.
+    Test-Merge 'a cut-short file list without QA' (New-Pr -Files @(1..100 | ForEach-Object { "core/f$_.rs" }) -ChangedFiles 150) 2 'file list is cut short \(100 of 150\)'
+    # #1116 review: exactly 100 files isn't cut short, and website PRs keep their own rule.
+    Test-Merge 'exactly 100 files' (New-Pr -Files @(1..100 | ForEach-Object { "core/f$_.rs" })) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body "Depends on #97`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #97, not merged'
     Test-Merge 'dependencies all done' (New-Pr -Body "Depends on #98 & #96`nSelf-review: done (0 findings, 0 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'

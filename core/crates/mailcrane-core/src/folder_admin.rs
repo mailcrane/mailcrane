@@ -218,6 +218,13 @@ pub fn is_system_folder(folders: &[Folder], f: &Folder) -> bool {
         || crate::folder_match::is_snoozed(folders, f)
 }
 
+/// Whether a folder can be created under `f` (#461): not a virtual folder
+/// such as Gmail's Starred. The one place this is decided: `find_parent`
+/// refuses by it, and the FFI hands it to the apps (#502).
+pub fn can_hold_subfolders(f: &Folder) -> bool {
+    f.details.virtual_role.is_none()
+}
+
 /// Whether `f` may be renamed, moved or deleted (apart from the subfolder
 /// rule for deleting): not a standard folder and holding none.
 pub fn can_change(folders: &[Folder], f: &Folder) -> bool {
@@ -241,7 +248,7 @@ fn find(folders: &[Folder], id: FolderId) -> Result<&Folder, FolderAdminError> {
 /// subfolders, so it's refused (#461) and drops out of the move picker.
 fn find_parent(folders: &[Folder], id: FolderId) -> Result<&Folder, FolderAdminError> {
     let parent = find(folders, id)?;
-    if parent.details.virtual_role.is_some() {
+    if !can_hold_subfolders(parent) {
         return Err(FolderAdminError::NotAParent);
     }
     Ok(parent)

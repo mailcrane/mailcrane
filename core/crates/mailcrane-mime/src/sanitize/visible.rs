@@ -13,7 +13,8 @@
 //! - letters collapsed by `letter-spacing` at or below -3px or -0.3em;
 //! - a first line pushed out by `text-indent` at or beyond 100px or 5em;
 //! - content moved out of sight by `vertical-align` or a negative margin of
-//!   100px or 5em or more.
+//!   100px or 5em or more, or pushed right by a left margin past
+//!   `MAX_REACHABLE_PX` (#1114), where nobody scrolls.
 //!
 //! Whitespace has a lower bar, since a space the reader can't see joins the
 //! words on either side. It is also dropped in a font under 8px, under any
@@ -244,11 +245,17 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
         _ => None,
     };
     keyword.or_else(|| {
-        parse_len(v).map(|l| match l {
-            Len::Px(p) => FontSize::Px(p),
-            Len::Em(e) => FontSize::Times(e),
-            Len::Percent(p) => FontSize::Times(p / 100.0),
-        })
+        // A negative size is invalid: a browser drops it and keeps the inherited
+        // size (#1114). `-0` is 0, which is valid.
+        parse_len(v)
+            .map(|l| match l {
+                Len::Px(p) => FontSize::Px(p),
+                Len::Em(e) => FontSize::Times(e),
+                Len::Percent(p) => FontSize::Times(p / 100.0),
+            })
+            .filter(|s| match s {
+                FontSize::Px(n) | FontSize::Times(n) => *n >= 0.0,
+            })
     })
 }
 
@@ -513,6 +520,12 @@ impl Visibility {
                     .iter()
                     .flatten()
                     .any(|m| m.px(font_px) < 0.0 && m.far(font_px))
+                // A left margin past reach pushes the element's own text right, where nobody
+                // scrolls (#1114); a right margin moves only what follows it (left-to-right text,
+                // #1118 review).
+                || f
+                    .margin_left
+                    .is_some_and(|m| m.px(font_px) > super::policy::MAX_REACHABLE_PX)
         });
         let collapsed = letter.is_some_and(|l| l.px(font_px) <= -3.0 || l.em(font_px) <= -0.3);
         let hidden = font_px < TINY_FONT_PX
@@ -734,6 +747,34 @@ mod tests {
         );
     }
 
+    /// #1114: text pushed past reach to the right counts as hidden; a negative font size is invalid,
+    /// so the text keeps its inherited size and shows.
+    #[test]
+    fn far_right_text_is_hidden_and_a_negative_font_size_is_ignored() {
+        assert_eq!(visible(&[("span", "margin-left:20000px")], "x"), "");
+        assert_eq!(visible(&[("span", "margin-left:9999px")], "x"), "x");
+        // #1118 review: a right margin moves what follows, not the element's own text.
+        assert_eq!(visible(&[("span", "margin-right:20000px")], "x"), "x");
+        assert_eq!(
+            visible(&[("span", "margin-right:-9999px")], "x"),
+            "",
+            "far left still hides"
+        );
+        for size in ["-5px", "-5%", "-1em"] {
+            assert_eq!(
+                visible(&[("span", &format!("font-size:{size}"))], "x"),
+                "x",
+                "{size}"
+            );
+        }
+        assert_eq!(visible(&[("span", "font-size:-0px")], "x"), "", "-0 is 0");
+        assert_eq!(
+            visible(&[("span", "font:-5px a")], "x"),
+            "x",
+            "the shorthand too"
+        );
+    }
+
     /// #1100 review: `<font size>` by HTML's legacy font size rules.
     #[test]
     fn font_size_attributes_follow_html() {
@@ -772,9 +813,8 @@ mod tests {
         assert_eq!(parse_font_size("1\u{2003}%"), None);
         assert_eq!(parse_font_size("1\u{a0}%"), None);
         assert_eq!(parse_font_size("1%"), Some(FontSize::Times(0.01)));
-        // Invalid for font-size in a browser, but kept as before (it hides
-        // less than nothing, and the old branch read it the same way).
-        assert_eq!(parse_font_size("-5%"), Some(FontSize::Times(-0.05)));
+        // #1114: invalid for font-size, so no size (#1096 kept it as Times(-0.05)).
+        assert_eq!(parse_font_size("-5%"), None);
         assert_eq!(parse_font_size("\t1px\n"), Some(FontSize::Px(1.0)));
         assert_eq!(parse_len("\u{a0}1px"), None);
         assert_eq!(font_shorthand_size("0\u{a0}/0 a"), None);

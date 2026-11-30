@@ -7,8 +7,10 @@ The lead's merge step, run automatically by .github/workflows/auto-queue.yml. Fo
 fleet PR (into main or website) it checks, in order:
 
 1. it has the `fleet` label, and no `wip` or `hold`;
-2. it isn't already in the merge queue or set to auto-merge (nothing to do; queueing again would only
-   repeat the request);
+2. it isn't already in the merge queue or set to auto-merge. One that is, on a head newer than the arm, is
+   re-checked (#1111): without review's clearance (and QA's pass for android/) on that head, auto-merge goes
+   off and it leaves the queue, with one note. One armed on its current head (by hand, or merge.ps1) is left
+   alone, as before;
 3. review cleared its current head: the commit status `mailbot-review/cleared` is success on that SHA,
    set by the fleet's account. That status is the only clearance: it needs write access, so nobody
    outside can fake one on this public repository, and it belongs to the commit, so it can't go stale
@@ -63,9 +65,11 @@ query($o: String!, $n: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, labels: ["fleet"], first: 100) {
       nodes {
-        number baseRefName headRefOid isDraft
+        id number baseRefName headRefOid isDraft
         labels(first: 30) { nodes { name } }
-        mergeQueueEntry { state }
+        files(first: 100) { totalCount nodes { path } }
+        commits(last: 1) { nodes { commit { committedDate } } }
+        mergeQueueEntry { state enqueuedAt }
         autoMergeRequest { enabledAt }
         timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
           nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } }
@@ -111,6 +115,94 @@ function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
     Add-Comment $Number "**auto-queue:** cleared at $($Head.Substring(0, 7)), but not queued: $Reason It's tried again on every run; this note isn't repeated for this head (#871).`n`n$marker"
 }
 
+# Why a PR that's queued or armed for auto-merge mustn't stay so, or $null (#1111): review's clearance and,
+# for an android/ diff, QA's pass must be on its current head, as merge.ps1 checked them on the head it
+# queued. A later head (a merge of main) keeps auto-merge armed; this re-checks it every run, as a backstop
+# for the head-moved job, and ci-ok's queue gate is the last word. A file list of 100 may be cut short, so
+# it counts as touching android/.
+# Returns $null when it's covered, the reason when it isn't, or '?' when the statuses can't be read (a
+# GitHub hiccup is never a reason to disarm). One read of the head's statuses serves both checks, with the
+# rules of review-clearance.ps1's helpers: the newest status of each context decides, success by the fleet's
+# account.
+function Get-ArmedProblem($Pr) {
+    $short = "$($Pr.headRefOid)".Substring(0, 7)
+    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$($Pr.headRefOid)/statuses?per_page=100")
+    if ($null -eq $raw) { return '?' }
+    # Enumerated: Windows PowerShell's ConvertFrom-Json hands a JSON array over as one object.
+    $statuses = @(($raw | ConvertFrom-Json) | ForEach-Object { $_ })
+    $passed = {
+        param([string] $Context)
+        $s = @($statuses | Where-Object { $_.context -eq $Context }) | Select-Object -First 1
+        $s -and $s.state -eq 'success' -and "$($s.creator.login)" -eq "$account".Trim()
+    }
+    if (-not (& $passed $ReviewStatusContext)) { return "review hasn't cleared its head $short" }
+    $paths = @($Pr.files.nodes | ForEach-Object { "$($_.path)" })
+    # A list cut short (more files than listed) may hide android/ ones, as merge.ps1 counts it; never into
+    # website, whose own rule keeps a PR to website/ and changelog fragments.
+    $cutShort = $Pr.baseRefName -ne 'website' -and [int]$Pr.files.totalCount -gt $paths.Count
+    $android = $cutShort -or @($paths | Where-Object { $_ -like 'android/*' }).Count -gt 0
+    if ($android -and -not (& $passed $QaStatusContext)) { return "QA hasn't passed its head $short" }
+    return $null
+}
+
+# Takes a PR out of auto-merge and the queue, with one note per head (#1111). The note's marker only stops a
+# repeat (rule 96).
+# One PR's failure is that PR's (#871): a warning, not a red run. The note says only what was done.
+function Clear-Armed($Pr, [string] $Why) {
+    $n = $Pr.number
+    $done = @()
+    if ($Pr.autoMergeRequest) {
+        if ($null -eq (Invoke-Gh @('pr', 'merge', "$n", '--repo', $Repo, '--disable-auto'))) {
+            Write-Output "::warning title=auto-queue: #$n::can't turn auto-merge off (#1111)."
+        } else { $done += 'auto-merge is off' }
+    }
+    if ($Pr.mergeQueueEntry) {
+        $mutation = 'mutation($id: ID!) { dequeuePullRequest(input: { id: $id }) { clientMutationId } }'
+        if ($null -eq (Invoke-Gh @('api', 'graphql', '-f', "query=$mutation", '-f', "id=$($Pr.id)"))) {
+            Write-Output "::warning title=auto-queue: #$n::can't take it out of the merge queue (#1111)."
+        } else { $done += "it's out of the queue" }
+    }
+    if ($done.Count -eq 0) { return }
+    $marker = "<!-- $DisarmMarker $($Pr.headRefOid) -->"
+    $raw = Invoke-Gh @('pr', 'view', "$n", '--repo', $Repo, '--json', 'comments')
+    if ($null -eq $raw) { return }
+    # One note per head, whichever of the two wrote it (the head-moved job's marker counts too).
+    $other = "<!-- $HeadMovedMarker $($Pr.headRefOid) -->"
+    if (@((($raw | ConvertFrom-Json).comments) | Where-Object { "$($_.body)".Contains($marker) -or "$($_.body)".Contains($other) }).Count -gt 0) { return }
+    Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so $($done -join ' and ') until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
+}
+
+# The markers of auto-queue's own dequeues (this script's and the head-moved job's): the removal `$At` was
+# auto-queue's own when one of their notes for this head was posted within two minutes of it, by a bot (the
+# app or github-actions) or the fleet's account (#1111). Anyone else's comment, or an old note, never counts
+# (rule 96): a later real ejection of the same head is still one.
+$DisarmMarker = 'auto-queue-disarmed'
+$HeadMovedMarker = 'auto-queue-head-moved'
+function Test-OwnDequeue([int] $Number, [string] $Head, [datetime] $At) {
+    $raw = Invoke-Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'comments')
+    if ($null -eq $raw) { return $false }
+    foreach ($c in @(($raw | ConvertFrom-Json).comments)) {
+        $body = "$($c.body)"
+        if (-not ($body.Contains("<!-- $DisarmMarker $Head -->") -or $body.Contains("<!-- $HeadMovedMarker $Head -->"))) { continue }
+        $login = "$($c.author.login)"
+        if (-not ($login -eq 'github-actions' -or $login -match '\[bot\]$' -or $login -match '^app/' -or $login -eq "$account".Trim())) { continue }
+        if (-not $c.createdAt) { continue }
+        $gap = ([datetime]$c.createdAt).ToUniversalTime() - $At
+        if ([math]::Abs($gap.TotalMinutes) -le 2) { return $true }
+    }
+    return $false
+}
+
+# Whether the PR's head is newer than its arm or queue entry: a push after merge.ps1 queued it (#1111). One
+# armed on its current head (by hand, or merge.ps1) is left alone: the maintainer and the fleet share one
+# account, so the arm's author can't tell them apart. Unknown times count as newer.
+function Test-MovedSinceArmed($Pr) {
+    $armed = if ($Pr.autoMergeRequest.enabledAt) { $Pr.autoMergeRequest.enabledAt } else { $Pr.mergeQueueEntry.enqueuedAt }
+    $committed = @($Pr.commits.nodes)[0].commit.committedDate
+    if (-not $armed -or -not $committed) { return $true }
+    return ([datetime]$committed).ToUniversalTime() -gt ([datetime]$armed).ToUniversalTime()
+}
+
 $errors = 0
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
 $notQueued = New-Object System.Collections.Generic.List[string]
@@ -120,9 +212,18 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $short = "$($pr.headRefOid)".Substring(0, 7)
     $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
     if ($labels -notcontains 'fleet') { Write-Output "auto-queue: #$n skipped: no fleet label."; continue }
+    if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
+        # Re-checked on its current head, not skipped, held or not (#1111).
+        if (-not (Test-MovedSinceArmed $pr)) { Write-Output "auto-queue: #$n skipped: already queued (armed on this head)."; continue }
+        $why = Get-ArmedProblem $pr
+        if (-not $why) { Write-Output "auto-queue: #$n skipped: already queued."; continue }
+        if ($why -eq '?') { Write-Output "auto-queue: #$n skipped: queued, and its head's statuses can't be read this run."; continue }
+        Write-Output "auto-queue: #$n disarmed: $why."
+        if (-not $DryRun) { Clear-Armed $pr $why }
+        continue
+    }
     $hold = @($labels | Where-Object { $_ -in 'wip', 'hold' })
     if ($hold.Count -gt 0) { Write-Output "auto-queue: #$n skipped: labelled $($hold -join ', ')."; continue }
-    if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) { Write-Output "auto-queue: #$n skipped: already queued."; continue }
     # A draft can't be queued; it isn't worth a status lookup.
     if ($pr.isDraft) { continue }
 
@@ -142,7 +243,9 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $notEjections = @('manual', 'merged')
     $removed = @($pr.timelineItems.nodes | Where-Object { $_.createdAt -and "$($_.reason)" -notin $notEjections } |
             Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
-    if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt) {
+    # auto-queue's own dequeue of this head (a re-check, or the head-moved job) isn't an ejection (#1111).
+    if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt -and
+        -not (Test-OwnDequeue $n "$($pr.headRefOid)" ([datetime]$removed.createdAt).ToUniversalTime())) {
         Write-Output "auto-queue: #$n skipped: the merge queue removed it ($($removed.reason)) after review cleared $short; it needs a fix and a new clearance."
         # The label still on means this is the first run to see it: take it off and post the one note.
         if (-not $DryRun -and $labels -contains 'review-cleared') {
