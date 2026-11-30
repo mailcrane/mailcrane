@@ -120,6 +120,10 @@ class UndoSendRotationTest {
 
     @Test
     fun anUndoTappedInTheRotationsFrameStillTakesTheMessageBackOnce() {
+        // The core answers after the rotation. Removing the views below unregisters the old screen's saved state, which
+        // a real rotation saves first, so a result applied there before it would be lost with it.
+        val gate = CompletableDeferred<ComposeDraft?>()
+        core = FakeUndoCore(waiting, newDraftId = 42, gate = gate)
         start()
         val click =
             compose
@@ -134,6 +138,8 @@ class UndoSendRotationTest {
             activity.findViewById<ViewGroup>(android.R.id.content).removeAllViews()
         }
         rotate()
+        compose.runOnIdle { gate.complete(waiting) }
+        compose.waitForIdle()
         assertEquals("taken back exactly once", listOf(7L), core.cancelled)
         compose.onNodeWithText("Draft 42").assertExists()
     }
