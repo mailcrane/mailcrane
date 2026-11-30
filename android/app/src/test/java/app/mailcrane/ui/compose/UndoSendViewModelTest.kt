@@ -32,7 +32,7 @@ internal class FakeUndoCore(
     val waiting: ComposeDraft?,
     private val newDraftId: Long = 31,
     private val gate: CompletableDeferred<ComposeDraft?>? = null,
-    private val failure: Exception? = null,
+    var failure: Exception? = null,
 ) : ComposeCore {
     /** The drafts Undo made. */
     val saved = mutableListOf<ComposeDraft>()
@@ -173,6 +173,20 @@ class UndoSendViewModelTest {
             vm.undo(77, 1)
             assertEquals(listOf(UndoResult.Failed(1)), vm.results.value)
             assertEquals("no draft made", emptyList<ComposeDraft>(), core.saved)
+        }
+
+    /** #1151 review: the message is still queued after a failed Undo, so a second tap tries again. */
+    @Test
+    fun aFailedUndoCanBeTriedAgain() =
+        runTest {
+            val core = FakeUndoCore(waiting, failure = OutboxFailure.Storage())
+            val vm = UndoSendViewModel(core)
+            vm.undo(77, 1)
+            vm.resultShown()
+            core.failure = null
+            vm.undo(77, 1)
+            assertEquals(listOf(UndoResult.Draft(1, 31)), vm.results.value)
+            assertEquals(listOf(waiting), core.saved)
         }
 
     /** #1135: the tap's click and the snackbar's coroutine both ask; the message is taken back once. */

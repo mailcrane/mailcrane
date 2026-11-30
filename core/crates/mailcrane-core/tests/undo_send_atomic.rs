@@ -1,4 +1,4 @@
-﻿//! #1151: Undo send and outbox Edit take a message out of the outbox and save
+//! #1151: Undo send and outbox Edit take a message out of the outbox and save
 //! it as a draft in one store transaction. A failure at any step leaves the
 //! message in the outbox as it was (still queued, so it will be sent) and no
 //! draft; it is never in neither place, nor in both.

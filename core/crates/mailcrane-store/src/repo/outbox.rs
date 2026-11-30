@@ -567,11 +567,11 @@ impl Store {
         now: i64,
         draft: impl FnOnce(&OutboxMessage) -> Result<(DraftFields, String), E>,
     ) -> Result<Option<DraftId>, E> {
-        // Dropped without a commit on every early return, which rolls back.
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(StoreError::from)?;
+        // BEGIN IMMEDIATE: a deferred transaction that reads and then
+        // deletes fails at once with SQLITE_BUSY if the sender wrote in
+        // between, and the message would go out (#1151 review). Dropped
+        // without a commit on every early return, which rolls back.
+        let tx = self.write_tx()?;
         let Some(message) = self.get_outbox(id)? else {
             return Ok(None);
         };

@@ -207,4 +207,9 @@ internal class RecentKeys<T>(
         if (keys.size > size) keys.removeFirst()
         return true
     }
+
+    /** Forgets [key], so the next [add] of it is true again: for an Undo that failed and may be tried again. */
+    fun remove(key: T) {
+        keys.remove(key)
+    }
 }

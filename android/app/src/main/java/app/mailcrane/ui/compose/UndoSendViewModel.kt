@@ -76,6 +76,8 @@ class UndoSendViewModel
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
+                        // Nothing changed and the message is still queued, so another tap may try again (#1151 review).
+                        undone.remove(outboxId)
                         UndoResult.Failed(accountId)
                     }
                 _results.update { it + result }
