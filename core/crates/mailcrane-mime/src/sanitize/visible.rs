@@ -33,7 +33,7 @@
 //! fails if the allow-list gains one that's in neither list.
 
 use super::colour::{parse_colour, Rgba};
-use super::css_number::{components, is_css_space, trim_css, Component, Dimension};
+use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
 use super::{invisible_in_link_text, split_important};
 
 /// Elements that never have content or a closing tag.
@@ -160,11 +160,13 @@ enum Len {
 
 impl Len {
     fn px(self, font_px: f32) -> f32 {
-        match self {
+        // Saturated: a clamped `f32::MAX` length mustn't become infinite or
+        // NaN here (#1105).
+        saturate(match self {
             Self::Px(p) => p,
             Self::Em(e) => e * font_px,
             Self::Percent(p) => p * 4.0,
-        }
+        })
     }
 
     fn em(self, font_px: f32) -> f32 {
@@ -192,7 +194,7 @@ fn parse_len(v: &str) -> Option<Len> {
 /// The length a number and unit stand for: the one unit table (#1095).
 fn len_of(d: &Dimension) -> Option<Len> {
     let n = d.value;
-    match d.unit.as_str() {
+    let len = match d.unit.as_str() {
         "" if n == 0.0 => Some(Len::Px(0.0)),
         "%" => Some(Len::Percent(n)),
         "px" => Some(Len::Px(n)),
@@ -208,7 +210,13 @@ fn len_of(d: &Dimension) -> Option<Len> {
         // A phone's viewport: 1vw or 1vh is about 4px.
         "vw" | "vh" | "vmin" | "vmax" => Some(Len::Px(n * 4.0)),
         _ => None,
-    }
+    };
+    // A clamped number times a unit's factor stays finite (#1105).
+    len.map(|l| match l {
+        Len::Px(p) => Len::Px(saturate(p)),
+        Len::Em(e) => Len::Em(saturate(e)),
+        Len::Percent(p) => Len::Percent(saturate(p)),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -615,7 +623,8 @@ mod tests {
             ("calc(0px)", None),
             ("", None),
             ("\u{660}px", None),
-            (&digits, None),
+            // #1105: too large for f32 is clamped, not dropped.
+            (&digits, Some(Len::Px(f32::MAX))),
             ("-100px", Some(Len::Px(-100.0))),
             ("-99.9px", Some(Len::Px(-99.9))),
             ("5em", Some(Len::Em(5.0))),
@@ -705,6 +714,24 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(margin_sides(input), *want, "{input:?}");
         }
+    }
+
+    /// #1105: a huge negative length is far away, and stays finite through every unit.
+    #[test]
+    fn huge_lengths_stay_finite_and_count_as_far() {
+        for v in ["-1e39px", "-1e39vw", "-1e39in", "-1e39%", "-1e39em"] {
+            let len = parse_len(v).expect("a length");
+            assert!(len.px(DEFAULT_FONT_PX).is_finite(), "{v}");
+            assert!(len.far(DEFAULT_FONT_PX), "{v}");
+        }
+        assert_eq!(parse_len("-1e39vw"), Some(Len::Px(-f32::MAX)));
+        assert_eq!(visible(&[("span", "text-indent:-1e39px")], "x"), "");
+        assert_eq!(visible(&[("span", "letter-spacing:-1e39px")], "x"), "");
+        assert_eq!(
+            visible(&[("span", "margin-left:-1e-999px")], "x"),
+            "x",
+            "-0 isn't negative"
+        );
     }
 
     /// #1100 review: `<font size>` by HTML's legacy font size rules.

@@ -67,6 +67,25 @@ pub fn load_test_mail(
     })
 }
 
+/// "Forget downloaded bodies" (#1054), **debug builds only**, for QA: every
+/// message (of `folder_id`, or of every folder when `None`) goes back to
+/// "not downloaded" and its stored body is dropped, so the next open fetches
+/// it again and can find it gone or moved (the #748 recipes). Local-only
+/// accounts keep theirs. Returns how many were forgotten. Blocking.
+#[uniffi::export]
+pub fn forget_downloaded_bodies(
+    db_path: String,
+    folder_id: Option<i64>,
+) -> Result<u32, SyncFailure> {
+    let store = Store::open(&db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
+    let n = store
+        .forget_downloaded_bodies(folder_id.map(mailcrane_store::FolderId))
+        .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+    // A count only.
+    tracing::info!(forgotten = n, "downloaded bodies forgotten");
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

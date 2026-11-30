@@ -11,6 +11,7 @@
 //! - Bodies are the email's blob, downloaded once (RFC 8620 §6.2).
 
 use super::convert::jmap_header_row;
+use super::follow::{same_message, Located};
 use super::initial::{save_body, SyncConfig, SyncError};
 use crate::events::{AccountId, CoreEvent, EventListener, FolderId};
 use crate::folder_admin::{CreatePlan, FolderAdminError, RenamePlan};
@@ -709,6 +710,105 @@ impl<'a> JmapSyncer<'a> {
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });
         }
         Ok(stored)
+    }
+
+    /// The emails with `message_id` other than `own` (a lagging replica can
+    /// still list the gone email itself), with their mailboxes.
+    async fn emails_with_message_id(
+        &self,
+        message_id: &str,
+        own: Option<&str>,
+    ) -> Result<Vec<JmapEmail>, SyncError> {
+        let ids: Vec<String> = mailcrane_jmap::query_by_message_id(
+            &self.session,
+            &self.auth,
+            &self.config,
+            message_id,
+        )
+        .await?
+        .into_iter()
+        .filter(|id| Some(id.as_str()) != own)
+        .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.get_in_batches(&ids).await?)
+    }
+
+    /// Looks for `gone`'s message on the server by its `Message-ID` (#979),
+    /// account-wide, by [`super::follow`]'s rules. Writes nothing: found in
+    /// Inbox, Archive or All Mail, it's [`Located::Syncable`], since the
+    /// folder's normal sync places it as `Email/changes` reports it (or its
+    /// first sync stores it). Trash and Spam are only named.
+    pub async fn find_moved(&mut self, gone: MessageId) -> Result<Located, SyncError> {
+        let Some(header) = self.store.get_message_header(gone)? else {
+            return Ok(Located::NotFound);
+        };
+        let Some(message_id) = header
+            .details
+            .message_id_header
+            .as_deref()
+            .map(|m| {
+                m.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_owned()
+            })
+            .filter(|m| !m.is_empty())
+        else {
+            return Ok(Located::NotFound);
+        };
+        // A lagging replica can still list the gone email itself: not a copy.
+        let own = self.store.jmap_row(gone)?.map(|r| r.email_id);
+        // One query covers every mailbox, so its answer is the whole truth; a
+        // stored copy in Trash or Spam (which may be stale) names the folder
+        // only when the server can't be asked (#1107 review).
+        let emails = match self
+            .emails_with_message_id(&message_id, own.as_deref())
+            .await
+        {
+            Ok(emails) => emails,
+            Err(e) => {
+                return match self.store.copy_in_bin(gone)? {
+                    Some((folder, role)) => Ok(Located::Bin(folder, role)),
+                    None => Err(e),
+                };
+            }
+        };
+        let mut folders: Vec<(FolderId, String, Option<FolderRole>)> = Vec::new();
+        for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
+            let role = self.store.get_folder(folder)?.and_then(|f| f.details.role);
+            folders.push((folder, mailbox, role));
+        }
+        let matching = |folder: FolderId, mailbox: &str| {
+            emails
+                .iter()
+                .find(|e| {
+                    e.mailbox_ids.iter().any(|m| m == mailbox)
+                        && same_message(&header, &jmap_header_row(folder, e))
+                })
+                .cloned()
+        };
+        for role in [FolderRole::Inbox, FolderRole::Archive, FolderRole::All] {
+            let targets: Vec<(FolderId, String)> = folders
+                .iter()
+                .filter(|(f, _, r)| *r == Some(role) && *f != header.details.folder_id)
+                .map(|(f, m, _)| (*f, m.clone()))
+                .collect();
+            for (folder, mailbox) in targets {
+                if matching(folder, &mailbox).is_some() {
+                    return Ok(Located::Syncable(folder));
+                }
+            }
+        }
+        for role in [FolderRole::Trash, FolderRole::Spam] {
+            for (folder, mailbox, r) in &folders {
+                if *r == Some(role) && matching(*folder, mailbox).is_some() {
+                    return Ok(Located::Bin(*folder, role));
+                }
+            }
+        }
+        Ok(Located::NotFound)
     }
 
     /// `Email/changes` from `since` until the server has no more (RFC 8620

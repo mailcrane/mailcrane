@@ -13,6 +13,9 @@ pub(crate) enum JmapAccess {
     Writer,
     /// Opening a message (#472): writes only that body, beside a sync.
     Open,
+    /// Looking for a moved message on the side of an open (#979): as `Open`,
+    /// but a failure isn't reported to the app (#1107 review).
+    Lookup,
 }
 
 impl SyncEngine {
@@ -38,6 +41,15 @@ impl SyncEngine {
         job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
     ) -> Option<Result<T, SyncFailure>> {
         self.run_jmap_as(account, JmapAccess::Open, job)
+    }
+
+    /// [`Self::run_jmap_open`] whose failures the app isn't told about.
+    pub(crate) fn run_jmap_lookup<T: Send>(
+        &self,
+        account: AccountId,
+        job: impl for<'a> FnOnce(&'a mut JmapSyncer<'_>) -> SyncFuture<'a, T> + Send,
+    ) -> Option<Result<T, SyncFailure>> {
+        self.run_jmap_as(account, JmapAccess::Lookup, job)
     }
 
     fn run_jmap_as<T: Send>(
@@ -73,7 +85,13 @@ impl SyncEngine {
     ) -> Result<T, SyncFailure> {
         let lock = self.account_lock(account);
         let _guard = (access == JmapAccess::Writer).then(|| lock.lock());
-        let report = |kind| self.report(account, kind);
+        let report = |kind| {
+            if access == JmapAccess::Lookup {
+                failed(kind)
+            } else {
+                self.report(account, kind)
+            }
+        };
         let auth = jmap_auth(store, account).map_err(report)?;
         let mut config = ClientConfig::default();
         if let Some(der) = self.extra_root_cert() {

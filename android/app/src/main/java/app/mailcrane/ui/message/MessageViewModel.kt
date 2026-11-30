@@ -166,6 +166,11 @@ sealed interface MessageState {
 
     data class Failed(
         val kind: SyncErrorKind,
+        /**
+         * With [SyncErrorKind.MESSAGE_MOVED], [SyncErrorKind.MESSAGE_IN_TRASH] or [SyncErrorKind.MESSAGE_IN_SPAM]:
+         * the folder it's in now, which the screen names and offers to open (#979).
+         */
+        val movedTo: Long? = null,
     ) : MessageState
 }
 
@@ -343,12 +348,16 @@ class MessageViewModel
                             // and this shows it (#748).
                             val followed = core.fetchBodyFollowing(messageId)
                             // Folders where the core found a row gone: their sync, in the background, confirms that and
-                            // drops the stale rows from lists and search (#1026). The core decides which; opening never
-                            // syncs or writes.
+                            // drops the stale rows from lists and search (#1026). The core decides which; the open path
+                            // never deletes a row.
                             followed.staleFolders.forEach(folderRefresher::refreshSoon)
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
-                            followed.failure?.let { throw SyncFailure.Failed(it) }
+                            followed.failure?.let { kind ->
+                                // Where it went, when the core found that out (#979).
+                                _state.value = MessageState.Failed(kind, followed.movedTo)
+                                return@launch
+                            }
                             message = core.getMessage(messageId, remoteAllowed)
                         }
                         _state.value =

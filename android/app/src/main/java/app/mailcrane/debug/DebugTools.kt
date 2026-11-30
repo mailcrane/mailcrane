@@ -14,6 +14,14 @@ interface DebugTools {
      * connects to a server. Returns how many messages its inbox now holds; throws on failure.
      */
     suspend fun loadFixtures(): Int
+
+    /**
+     * "Forget downloaded bodies" (#1054), for QA: every message of a real account goes back to "not
+     * downloaded" and its stored body is dropped, so the next open fetches it from the server again.
+     * The Fixtures account keeps its own. Returns how many were forgotten; throws on failure. Does
+     * nothing where there are no debug tools.
+     */
+    suspend fun forgetBodies(): Int = 0
 }
 
 /** Release builds: no debug tools. */

@@ -17,15 +17,22 @@ import org.junit.Before
 import org.junit.Test
 
 private class FakeDebugTools(
+    private val forgot: suspend () -> Int = { 0 },
     private val result: suspend () -> Int,
 ) : DebugTools {
     var calls = 0
+    var forgets = 0
 
     override val available: Boolean = true
 
     override suspend fun loadFixtures(): Int {
         calls++
         return result()
+    }
+
+    override suspend fun forgetBodies(): Int {
+        forgets++
+        return forgot()
     }
 }
 
@@ -62,6 +69,46 @@ class DebugToolsViewModelTest {
             assertEquals(TestMailState.Loaded(96), vm.state.value)
             assertEquals(1, tools.calls)
             assertEquals(1, refreshed)
+        }
+
+    /** #1054: release builds can't reach it; the tool does nothing there. */
+    @Test
+    fun releaseBuildsCantForgetBodies() =
+        runTest {
+            val vm = DebugToolsViewModel(NoDebugTools)
+            vm.askToForgetBodies()
+            assertEquals(ForgetBodiesState.Idle, vm.forget.value)
+            vm.forgetBodies()
+            assertEquals(ForgetBodiesState.Idle, vm.forget.value)
+            assertEquals(0, NoDebugTools.forgetBodies())
+        }
+
+    /** #1054: it asks first; cancelling forgets nothing, confirming reports the count. */
+    @Test
+    fun forgettingBodiesAsksFirstThenReportsTheCount() =
+        runTest {
+            val tools = FakeDebugTools(forgot = { 12 }, result = { 0 })
+            val vm = DebugToolsViewModel(tools)
+            vm.forgetBodies()
+            assertEquals("never without the dialog", 0, tools.forgets)
+            vm.askToForgetBodies()
+            assertEquals(ForgetBodiesState.Confirming, vm.forget.value)
+            vm.cancelForgetBodies()
+            assertEquals(ForgetBodiesState.Idle, vm.forget.value)
+            assertEquals(0, tools.forgets)
+            vm.askToForgetBodies()
+            vm.forgetBodies()
+            assertEquals(ForgetBodiesState.Done(12), vm.forget.value)
+            assertEquals(1, tools.forgets)
+        }
+
+    @Test
+    fun aFailedForgetIsShown() =
+        runTest {
+            val vm = DebugToolsViewModel(FakeDebugTools(forgot = { throw IllegalStateException("db") }, result = { 0 }))
+            vm.askToForgetBodies()
+            vm.forgetBodies()
+            assertEquals(ForgetBodiesState.Failed, vm.forget.value)
         }
 
     @Test
