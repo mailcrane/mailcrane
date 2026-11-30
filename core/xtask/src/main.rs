@@ -329,11 +329,66 @@ fn summarise(results: &[(&'static str, Outcome)], strict: bool) -> ExitCode {
         };
         say(format_args!("  {name:<10} {label}{detail}"));
     }
+    let annotate = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
+    for line in failure_lines(results, strict, annotate) {
+        say(line);
+    }
     if bad {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// What a failed run prints after the table (#1206): with `annotate` (on
+/// GitHub Actions), one `::error` annotation per failed check, which the run
+/// page shows at the top; then always one `XTASK FAILED: a, b` line naming the
+/// failed checks, which retro.ps1 reads instead of guessing from the table.
+/// Nothing when every check passed.
+fn failure_lines(results: &[(&'static str, Outcome)], strict: bool, annotate: bool) -> Vec<String> {
+    let failed: Vec<(&str, String)> = results
+        .iter()
+        .filter_map(|(name, outcome)| match outcome {
+            Outcome::Passed => None,
+            Outcome::Failed(why) => Some((*name, why.clone())),
+            Outcome::Skipped(why) if strict => {
+                Some((*name, format!("skipped in --strict mode ({why})")))
+            }
+            Outcome::Skipped(_) => None,
+        })
+        .collect();
+    if failed.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if annotate {
+        for (name, why) in &failed {
+            // Workflow-command escaping: `%`, CR and LF everywhere; `:` and `,`
+            // too inside a property such as `title`.
+            let title = escape_annotation(&format!("xtask ci: {name}"), true);
+            let message = escape_annotation(why, false);
+            lines.push(format!("::error title={title}::{message}"));
+        }
+    }
+    let names: Vec<&str> = failed.iter().map(|(name, _)| *name).collect();
+    lines.push(format!("XTASK FAILED: {}", names.join(", ")));
+    lines
+}
+
+/// Escapes text for a GitHub Actions workflow command.
+fn escape_annotation(text: &str, property: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ':' if property => out.push_str("%3A"),
+            ',' if property => out.push_str("%2C"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- helpers
@@ -1119,6 +1174,75 @@ mod tests {
         // Main or release Kotlin calling the FFI function.
         let src = m("MainScreen.kt", "loadTestMail(path, listOf<FixtureFile>())");
         assert!(check_release_guard(&[ffi_manifest()], &g, &src).is_err());
+    }
+
+    #[test]
+    fn a_failed_check_is_named_in_an_annotation_and_the_last_line() {
+        let results = [
+            ("fmt", Outcome::Passed),
+            ("test", Outcome::Failed("`cargo test` failed".into())),
+            (
+                "android-apk",
+                Outcome::Failed("50% done\nthen: a, b".into()),
+            ),
+        ];
+        assert_eq!(
+            failure_lines(&results, false, true),
+            [
+                "::error title=xtask ci%3A test::`cargo test` failed",
+                "::error title=xtask ci%3A android-apk::50%25 done%0Athen: a, b",
+                "XTASK FAILED: test, android-apk",
+            ]
+        );
+    }
+
+    #[test]
+    fn off_github_only_the_last_line_is_printed() {
+        let results = [("lint", Outcome::Failed("`cargo clippy` failed".into()))];
+        assert_eq!(
+            failure_lines(&results, false, false),
+            ["XTASK FAILED: lint"]
+        );
+    }
+
+    #[test]
+    fn a_skip_fails_only_in_strict_mode() {
+        let results = [
+            ("design", Outcome::Passed),
+            (
+                "deny",
+                Outcome::Skipped("cargo-deny is not installed".into()),
+            ),
+        ];
+        assert!(failure_lines(&results, false, true).is_empty());
+        assert_eq!(
+            failure_lines(&results, true, true),
+            [
+                "::error title=xtask ci%3A deny::skipped in --strict mode (cargo-deny is not installed)",
+                "XTASK FAILED: deny",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_check_can_be_named() {
+        // One failing result per check and Android part: each shows in its
+        // annotation and in the last line, in order.
+        let names: Vec<&'static str> = CI_STEPS
+            .iter()
+            .map(|s| s.name)
+            .chain(ANDROID_PARTS.iter().map(|p| p.name))
+            .collect();
+        for name in &names {
+            let lines = failure_lines(&[(name, Outcome::Failed("broke".into()))], false, true);
+            assert_eq!(
+                lines,
+                [
+                    format!("::error title=xtask ci%3A {name}::broke"),
+                    format!("XTASK FAILED: {name}"),
+                ]
+            );
+        }
     }
 
     fn parse(args: &[&str]) -> Result<Options, Error> {
