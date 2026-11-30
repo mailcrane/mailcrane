@@ -38,6 +38,7 @@ fn store_with_message() -> Result<(Store, AccountId, OutboxId), StoreError> {
             not_before: NOW + 10,
             scheduled: false,
             draft_message_id: None,
+            draft_server_copy: None,
         },
         NOW,
     )?;

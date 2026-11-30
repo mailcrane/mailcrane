@@ -5,7 +5,7 @@
 //! message.
 
 use super::narrow;
-use crate::{AccountId, DraftFields, DraftId, Store, StoreError};
+use crate::{AccountId, DraftFields, DraftId, FolderId, ServerCopy, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Row};
 
 /// Row id of an outbox message.
@@ -177,6 +177,8 @@ pub struct NewOutboxMessage {
     pub scheduled: bool,
     /// The Message-ID of the draft it was sent from, if any (#1042).
     pub draft_message_id: Option<String>,
+    /// That draft's uploaded copy, if it had one (#1042).
+    pub draft_server_copy: Option<ServerCopy>,
 }
 
 /// A message in the outbox.
@@ -205,6 +207,8 @@ pub struct OutboxMessage {
     /// The Message-ID of the draft it was sent from, if any: Undo restores
     /// that draft (#1042).
     pub draft_message_id: Option<String>,
+    /// That draft's uploaded copy, if it had one: Undo gives it back (#1042).
+    pub draft_server_copy: Option<ServerCopy>,
 }
 
 fn lines(entries: &[String]) -> String {
@@ -226,7 +230,8 @@ fn split(text: &str) -> Vec<String> {
 const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_header, \
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
-    copy_attempts, schedule_mode, priority, rich_json, draft_message_id";
+    copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
+    draft_server_uid";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -264,6 +269,13 @@ fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
         copy_attempts: narrow(r.get(22)?, "copy_attempts")?,
         schedule_mode: ScheduleMode::parse(&r.get::<_, String>(23)?)?,
         draft_message_id: r.get(26)?,
+        draft_server_copy: match (r.get::<_, Option<i64>>(27)?, r.get::<_, Option<i64>>(28)?) {
+            (Some(folder), Some(uid)) => Some(ServerCopy {
+                folder: FolderId(folder),
+                uid: narrow(uid, "draft_server_uid")?,
+            }),
+            _ => None,
+        },
     })
 }
 
@@ -276,9 +288,9 @@ impl Store {
             "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
              to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
              next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
-             draft_message_id) \
+             draft_message_id, draft_server_folder_id, draft_server_uid) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19)",
+             ?18, ?19, ?20, ?21)",
             params![
                 m.account_id.0,
                 m.raw,
@@ -298,7 +310,9 @@ impl Store {
                 if m.scheduled { "pending" } else { "none" },
                 f.priority.as_str(),
                 f.rich_json,
-                m.draft_message_id
+                m.draft_message_id,
+                m.draft_server_copy.map(|c| c.folder.0),
+                m.draft_server_copy.map(|c| c.uid)
             ],
         )?;
         Ok(OutboxId(self.conn.last_insert_rowid()))
@@ -618,9 +632,23 @@ impl Store {
             }
             _ => None,
         };
-        let message_id_header = kept.unwrap_or(&message_id_header);
-        let draft_id =
-            super::drafts::insert_draft(&tx, message.account_id, &fields, message_id_header, now)?;
+        let draft_id = super::drafts::insert_draft(
+            &tx,
+            message.account_id,
+            &fields,
+            kept.unwrap_or(&message_id_header),
+            now,
+        )?;
+        // The same draft gets its server copy back, so its next upload keeps a
+        // version another device saved under that Message-ID as a conflict
+        // draft, rather than deleting it as a stale copy of ours.
+        if let (Some(_), Some(copy)) = (kept, message.draft_server_copy) {
+            tx.execute(
+                "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3 WHERE id = ?1",
+                params![draft_id.0, copy.folder.0, copy.uid],
+            )
+            .map_err(StoreError::from)?;
+        }
         tx.commit().map_err(StoreError::from)?;
         Ok(Some(draft_id))
     }

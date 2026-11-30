@@ -105,7 +105,8 @@ pub fn enqueue(
 /// [`enqueue`] for a message sent from saved draft `from` (if any): the
 /// outbox keeps that draft's Message-ID, so Undo restores the same draft
 /// and its next upload replaces the draft's server copy instead of adding
-/// a second one (#1042). A draft that no longer exists is ignored.
+/// a second one (#1042). A draft that no longer exists, or belongs to
+/// another account, is ignored.
 pub fn enqueue_from_draft(
     store: &Store,
     draft: &ComposeDraft,
@@ -114,10 +115,14 @@ pub fn enqueue_from_draft(
     now: i64,
 ) -> Result<OutboxId, SendError> {
     let built = build_for_sending(store, draft)?;
-    let draft_message_id = match from {
-        Some(id) => store.draft_message_id(id).map_err(|_| SendError::Storage)?,
+    // Kept only for a draft of the account it is sent from: a draft whose
+    // account was switched in compose is sent as a new message, so Undo
+    // gives it a fresh Message-ID and the old account's copy stays alone.
+    let origin = match from {
+        Some(id) => store.draft_origin(id).map_err(|_| SendError::Storage)?,
         None => None,
-    };
+    }
+    .filter(|o| o.account_id == draft.account_id);
     store
         .insert_outbox(
             &NewOutboxMessage {
@@ -131,7 +136,8 @@ pub fn enqueue_from_draft(
                 fields: crate::drafts::text_fields_of_compose(draft),
                 not_before,
                 scheduled: false,
-                draft_message_id,
+                draft_message_id: origin.as_ref().map(|o| o.message_id.clone()),
+                draft_server_copy: origin.and_then(|o| o.server_copy),
             },
             now,
         )

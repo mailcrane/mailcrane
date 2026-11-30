@@ -164,6 +164,7 @@ fn sending_counts_every_recipient() {
                 not_before: 0,
                 scheduled: false,
                 draft_message_id: None,
+                draft_server_copy: None,
             },
             NOW,
         )

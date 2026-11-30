@@ -24,7 +24,8 @@ mod trusted_images;
 
 pub use contacts::Correspondent;
 pub use drafts::{
-    Draft, DraftAttachment, DraftFields, DraftId, ServerCopy, MAX_DRAFT_ATTACHMENT_BYTES,
+    Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, ServerCopy,
+    MAX_DRAFT_ATTACHMENT_BYTES,
 };
 pub use jmap::{JmapRow, JmapUpserted, Protocol};
 pub use notify::NewMail;
