@@ -165,6 +165,42 @@ fn write_attachments(
     Ok(())
 }
 
+/// Writes a new dirty draft inside `tx`, which the caller commits: on its
+/// own ([`Store::create_draft`]) or with the outbox row it replaces
+/// ([`Store::outbox_to_draft`], #1151).
+pub(crate) fn insert_draft(
+    tx: &rusqlite::Transaction<'_>,
+    account: AccountId,
+    fields: &DraftFields,
+    message_id_header: &str,
+    now: i64,
+) -> Result<DraftId, StoreError> {
+    tx.execute(
+        "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
+         in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
+         priority, rich_json, forward_of) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
+        params![
+            account.0,
+            join_lines(&fields.to),
+            join_lines(&fields.cc),
+            join_lines(&fields.bcc),
+            fields.subject,
+            fields.body,
+            fields.in_reply_to,
+            fields.references.join(" "),
+            message_id_header,
+            now,
+            fields.priority.as_str(),
+            fields.rich_json,
+            fields.forward_of.map(|m| m.0)
+        ],
+    )?;
+    let id = DraftId(tx.last_insert_rowid());
+    write_attachments(tx, id, &fields.attachments[..fitting(&fields.attachments)])?;
+    Ok(id)
+}
+
 /// Where an uploaded copy of a draft is on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerCopy {
@@ -200,29 +236,7 @@ impl Store {
         now: i64,
     ) -> Result<DraftId, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO drafts (account_id, to_list, cc_list, bcc_list, subject, body, \
-             in_reply_to, references_list, message_id_header, next_attempt_at, updated_at, \
-             priority, rich_json, forward_of) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
-            params![
-                account.0,
-                join_lines(&fields.to),
-                join_lines(&fields.cc),
-                join_lines(&fields.bcc),
-                fields.subject,
-                fields.body,
-                fields.in_reply_to,
-                fields.references.join(" "),
-                message_id_header,
-                now,
-                fields.priority.as_str(),
-                fields.rich_json,
-                fields.forward_of.map(|m| m.0)
-            ],
-        )?;
-        let id = DraftId(tx.last_insert_rowid());
-        write_attachments(&tx, id, &fields.attachments[..fitting(&fields.attachments)])?;
+        let id = insert_draft(&tx, account, fields, message_id_header, now)?;
         tx.commit()?;
         Ok(id)
     }

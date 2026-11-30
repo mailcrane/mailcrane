@@ -354,20 +354,38 @@ pub async fn recover_interrupted(
 }
 
 /// Undo send (M4-08): takes message `id` back out of the outbox if it
-/// hasn't started sending, and returns the draft exactly as it was
-/// (recipients, subject, body, thread headers). `None` if it's too late.
-pub fn cancel_pending(store: &Store, id: OutboxId) -> Result<Option<ComposeDraft>, StoreError> {
-    Ok(store
-        .take_queued_outbox(id)?
-        .map(|m| crate::drafts::compose_of_fields(m.account_id, fields_with_attachments(m))))
+/// hasn't started sending, and saves it as a new draft exactly as it was
+/// (recipients, subject, body, thread headers, attachments). `None` if it's
+/// too late. Both happen or neither does (#1151): on an error the message
+/// is still queued, and will be sent.
+pub fn undo_send(store: &Store, id: OutboxId, now: i64) -> Result<Option<DraftId>, OutboxError> {
+    to_draft(store, id, true, now)
+}
+
+/// Turns outbox message `id` into a new draft with a fresh Message-ID (the
+/// new version is a new message), in one store transaction (#1151).
+fn to_draft(
+    store: &Store,
+    id: OutboxId,
+    only_if_queued: bool,
+    now: i64,
+) -> Result<Option<DraftId>, OutboxError> {
+    store.outbox_to_draft(id, only_if_queued, now, |message| {
+        let message_id =
+            crate::drafts::fresh_message_id(store, message.account_id).map_err(|e| match e {
+                crate::drafts::DraftError::Store(s) => OutboxError::Store(s),
+                _ => OutboxError::NotFound,
+            })?;
+        Ok((fields_with_attachments(message), message_id))
+    })
 }
 
 /// An outbox message's fields with its attachments, taken back out of the
 /// built message (#975). A forward's original attachments are among them.
-fn fields_with_attachments(m: mailcrane_store::OutboxMessage) -> DraftFields {
+fn fields_with_attachments(m: &mailcrane_store::OutboxMessage) -> DraftFields {
     DraftFields {
         attachments: crate::drafts::attachments_in(&m.raw),
-        ..m.fields
+        ..m.fields.clone()
     }
 }
 
@@ -400,15 +418,9 @@ pub fn delete(store: &Store, id: OutboxId) -> Result<OutboxMessage, OutboxError>
 
 /// Takes a message out of the outbox and makes it a draft again, to edit
 /// and send anew. Returns the draft.
+///
+/// Both happen or neither does (#1151): on an error the message stays in
+/// the outbox as it was.
 pub fn edit(store: &Store, id: OutboxId, now: i64) -> Result<DraftId, OutboxError> {
-    let message = store.take_outbox(id)?.ok_or(OutboxError::NotFound)?;
-    // A fresh Message-ID: the new version is a new message.
-    let account = message.account_id;
-    let fields = fields_with_attachments(message);
-    let draft_id =
-        crate::drafts::save_draft(store, account, None, &fields, now).map_err(|e| match e {
-            crate::drafts::DraftError::Store(s) => OutboxError::Store(s),
-            _ => OutboxError::NotFound,
-        })?;
-    Ok(draft_id)
+    to_draft(store, id, false, now)?.ok_or(OutboxError::NotFound)
 }
