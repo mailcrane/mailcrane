@@ -270,13 +270,16 @@ function Merge-BoardPages($Data, [scriptblock] $FetchPage, [int] $MaxPages = 19)
 }
 
 # The first failed step of the run behind a check, as "job > step", or $null (#681).
-function Get-FirstFailedStep([string] $DetailsUrl) {
+# The failed step of the job named $JobName in the run $DetailsUrl links to (any build job's when no name is
+# given; never a helper job's, #1125).
+function Get-FirstFailedStep([string] $DetailsUrl, [string] $JobName = '') {
     if ($Json) { return $null }
     if ($DetailsUrl -notmatch '/actions/runs/(\d+)') { return $null }
     # Filtered here, not with --jq: Windows PowerShell mangles the quotes in a jq argument.
     $raw = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])/jobs?filter=latest")
     if (-not $raw) { return $null }
     foreach ($job in ($raw | ConvertFrom-Json).jobs) {
+        if ($JobName) { if ("$($job.name)" -ne $JobName) { continue } } elseif ("$($job.name)" -in $CiHelperJobs) { continue }
         foreach ($step in $job.steps) {
             if ($step.conclusion -eq 'failure') { return "$($job.name) > $($step.name)" }
         }
@@ -336,15 +339,19 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
                 $runChecks = @($checks | Where-Object { "$($_.detailsUrl)" -match '/actions/runs/(\d+)' -and "$($ciOk.detailsUrl)" -match "/actions/runs/$($Matches[1])/" })
                 # No check of ci-ok's own run found: judge by ci-ok alone, never by older runs' checks.
                 if ($runChecks.Count -eq 0) { $runChecks = @($ciOk) }
-                $outcome = Get-CiRunOutcome "$($ciOk.conclusion)".ToLowerInvariant() $runChecks
+                # The newest check per job name (a re-run lists the earlier attempt's checks too), as merge.ps1 does.
+                $runChecks = @($runChecks | Group-Object { "$($_.name)" } | ForEach-Object { Select-NewestRun @($_.Group) })
+                # The jobs decide, not ci-ok's conclusion: it runs with if: always(), so a cancelled run's ci-ok
+                # ends FAILURE (review, #1125).
+                $outcome = Get-CiRunOutcome '' $runChecks
                 if ($outcome -eq 'cancelled') {
                     $ci = 'cancelled'
                     $flags += 'CI-CANCELLED'
                 } else {
                     $ci = 'red'
                     # In brackets first: the helper returns its list as one object, which Where-Object would see whole.
-                    $failedJob = @((Select-CiFailedJobs "$($ciOk.conclusion)".ToLowerInvariant() $runChecks)) | Where-Object { "$($_.name)" -ne 'ci-ok' } | Select-Object -First 1
-                    $step = Get-FirstFailedStep "$(if ($failedJob) { $failedJob.detailsUrl } else { $ciOk.detailsUrl })"
+                    $failedJob = @((Select-CiFailedJobs '' $runChecks)) | Where-Object { "$($_.name)" -ne 'ci-ok' } | Select-Object -First 1
+                    $step = if ($failedJob) { Get-FirstFailedStep "$($failedJob.detailsUrl)" "$($failedJob.name)" } else { Get-FirstFailedStep "$($ciOk.detailsUrl)" }
                     if (-not $step -and $failedJob) { $step = "$($failedJob.name)" }
                     $flags += if ($step) { "CI-FAIL ($step)" } else { 'CI-FAIL' }
                 }
@@ -964,6 +971,7 @@ if ($Report) {
         $sinceOverride = $parsed
     }
     $diskGB = $null
+    $pipelineNote = ''
     if ($Json) {
         $rep = $data.report
         $comments = @($rep.comments); $merged = @($rep.merged); $runs = @($rep.runs); $checklist = "$($rep.checklist)"
@@ -997,7 +1005,10 @@ if ($Report) {
             $jobsRaw = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($r.databaseId)/jobs?filter=latest&per_page=100")
             if ($jobsRaw) { $r | Add-Member -NotePropertyName jobs -NotePropertyValue @(($jobsRaw | ConvertFrom-Json).jobs) -Force }
         }
-        if ($needJobs.Count -gt 100) { Write-Warning "pr-sweep: read the jobs of 100 of $($needJobs.Count) unsuccessful runs; the rest count by their own conclusion." }
+        if ($needJobs.Count -gt 100) {
+            $pipelineNote = "jobs read for 100 of $($needJobs.Count) unsuccessful runs; the rest count by their own conclusion"
+            Write-Warning "pr-sweep: $pipelineNote."
+        }
         $bugFields = 'number,title,state,stateReason,createdAt,closedAt,labels'
         $openBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'open', '--limit', '500', '--json', $bugFields)
         $closedBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'closed', '--search', "closed:>=$sinceIso", '--limit', '500', '--json', $bugFields)
@@ -1067,7 +1078,7 @@ if ($Report) {
         Merged = $mergedIn.Count; MergedList = $mergedIn; Alpha = $alpha
         Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $windowEnd); Times = (Get-MergeTimes $mergedIn)
         Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })) }))
-        Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB
+        Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB; PipelineNote = $pipelineNote
         NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
     }
     # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.

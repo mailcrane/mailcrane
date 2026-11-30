@@ -83,21 +83,23 @@ $prs = @(
         @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T17:05:00Z'; reason = 'merge_conflict' }
     ) -Pushed '2026-11-28T18:00:00Z')
 )
-# #1119: fast-fail cancelled the run after android-test failed; and a run cancelled with nothing failed.
+# #1119: fast-fail cancelled the run after android-test failed; and a run cancelled with nothing failed. ci-ok
+# ends FAILURE in both, as it does in this workflow (if: always()), so the other jobs decide (#1125 review).
 $prs += (New-Pr 1201 -Checks @(
         @{ name = 'android-test'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/1' },
         @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/2' },
-        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/3' }))
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/3' }))
 $prs += (New-Pr 1202 -Checks @(
         @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/78/job/1' },
-        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/78/job/2' }))
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/78/job/2' }))
 $prs += (New-Pr 1203 -Checks @(
         @{ name = 'android-test'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/79/job/1' },
         @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/79/job/2' },
-        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/79/job/3' }))
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/79/job/3' }))
 $prs += (New-Pr 1204 -Checks @(
         @{ name = 'label'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/1' },
-        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/2' }))
+        @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/4' },
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/80/job/2' }))
 $data = @{ data = @{ repository = @{ pullRequests = @{ nodes = $prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
 $rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 }
 function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }

@@ -40,6 +40,8 @@ $ffJobs = @(@{ name = 'android-test'; conclusion = 'failure' }, @{ name = 'lint'
 $picked = Select-CiFailedJobs 'cancelled' $ffJobs
 Check ((@($picked | ForEach-Object { $_.name }) -join ',') -eq 'android-test') "a fast-fail-cancelled run's failed job is read for its cause (got $(@($picked | ForEach-Object { $_.name }) -join ','))"
 Check ((Select-CiFailedJobs 'cancelled' @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' })).Count -eq 0) 'a run cancelled with nothing failed adds no cause'
+$withFlake = Select-CiFailedJobs 'failure' @([pscustomobject]@{ name = 'android-test'; conclusion = 'failure' }, [pscustomobject]@{ name = 'label'; conclusion = 'failure' }) -IncludeHelpers
+Check ((@($withFlake | ForEach-Object { $_.name }) -join ',') -eq 'android-test,label') "retro still counts the labeller's flake next to a build failure (#960)"
 $alone = Select-CiFailedJobs 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })
 Check ((@($alone | ForEach-Object { $_.name }) -join ',') -eq 'ci-ok') 'ci-ok failing alone is still read, as before'
 

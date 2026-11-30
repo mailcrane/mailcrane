@@ -154,7 +154,9 @@ $jp = Get-PipelineFigures $jobRuns
 Check ($jp.Passed -eq 1 -and $jp.Failed -eq 1 -and $jp.Cancelled -eq 1 -and $jp.PassPct -eq 50) "G6 (#1119): a fast-fail-cancelled run with a failed job counts as failed, a plain cancel as wasted (got $($jp.Passed)/$($jp.Failed)/$($jp.Cancelled), $($jp.PassPct)%)"
 
 Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'label'; conclusion = 'failure' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'cancelled' })) -eq 'cancelled') "#1119: a failed helper job (the labeller) doesn't make a cancelled run a failure"
-Check ((Get-CiRunOutcome 'action_required' @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' })) -eq 'action_required') "#1119: a cancelled sibling doesn't turn another conclusion into 'cancelled'"
+Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })) -eq 'cancelled') "#1119: ci-ok ending FAILURE after a cancel (if: always()) with only cancelled build jobs is a cancel"
+Check ((Get-CiRunOutcome 'failure' @([pscustomobject]@{ name = 'label'; conclusion = 'failure' }, [pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'success' })) -eq 'success') "#1119: a labeller failure alone isn't a CI failure, though the run's own conclusion is failure"
+Check ((Get-CiRunOutcome 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })) -eq 'failure') "#1119: ci-ok failing alone, with nothing cancelled, is still a failure"
 
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'

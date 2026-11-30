@@ -232,7 +232,7 @@ function Format-OwnerReport([string] $Edition, [datetime] $Since, [datetime] $At
     $out.Add("- Bugs: **$($b.Found) found, $($b.Fixed) fixed, $($b.Open) open**$(Format-Trend $b.Open $p.bugsOpen) $OwnerDot **serious open: $(@($b.Serious).Count)**$(Format-Target (@($b.Serious).Count -eq 0))$names")
     $pl = $f.Pipeline
     if ($null -ne $pl.PassPct) {
-        $out.Add("- Test runs passed: **$($pl.PassPct)%**$(Format-Trend $pl.PassPct $p.passPct)$(Format-Target ($pl.PassPct -ge 95)) $OwnerDot wasted runs: **$($pl.WastedPct)%**$(Format-Trend $pl.WastedPct $p.wastedPct)$(Format-Target ($pl.WastedPct -lt 10)) ($($pl.Cancelled) cancelled of $($pl.Finished))")
+        $out.Add("- Test runs passed: **$($pl.PassPct)%**$(Format-Trend $pl.PassPct $p.passPct)$(Format-Target ($pl.PassPct -ge 95)) $OwnerDot wasted runs: **$($pl.WastedPct)%**$(Format-Trend $pl.WastedPct $p.wastedPct)$(Format-Target ($pl.WastedPct -lt 10)) ($($pl.Cancelled) cancelled of $($pl.Finished)$(if ($f.PSObject.Properties['PipelineNote'] -and $f.PipelineNote) { "; $($f.PipelineNote)" }))")
     } else {
         $out.Add('- Test runs: none finished in this window.')
     }

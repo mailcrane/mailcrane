@@ -18,25 +18,38 @@ $CiFailedConclusions = @('failure', 'timed_out', 'startup_failure')
 # auto-ready can fail without the code being wrong, so their failure never makes a run a CI failure.
 $CiHelperJobs = @('ci-ok', 'label', 'fast-fail', 'auto-ready')
 
-# The build jobs that failed (not the helper jobs above). When none did but the run itself failed (ci-ok
-# failing alone), the run's failed or cancelled jobs, ci-ok included, so a cause is still shown.
-function Select-CiFailedJobs([string] $RunConclusion, $Jobs) {
+# The build jobs that failed (not the helper jobs above). When none did, ci-ok if it failed alone (it fails
+# when a job it needs failed or was cancelled), so a cause is still shown; never a helper job's failure alone
+# (review, #1125). -IncludeHelpers adds the failed helper jobs (not ci-ok), for retro's flake count (#960).
+function Select-CiFailedJobs([string] $RunConclusion, $Jobs, [switch] $IncludeHelpers) {
     $jobs = @($Jobs | Where-Object { $_ })
     $real = @($jobs | Where-Object { "$($_.name)" -notin $CiHelperJobs -and "$($_.conclusion)" -in $CiFailedConclusions })
-    if ($real.Count -gt 0) { return , $real }
-    if ($RunConclusion -in $CiFailedConclusions) {
-        return , @($jobs | Where-Object { "$($_.conclusion)" -in @($CiFailedConclusions + 'cancelled') })
-    }
+    $helpers = @($jobs | Where-Object { "$($_.name)" -in $CiHelperJobs -and "$($_.name)" -ne 'ci-ok' -and "$($_.conclusion)" -in $CiFailedConclusions })
+    if ($real.Count -gt 0) { if ($IncludeHelpers) { return , @($real + $helpers) } else { return , $real } }
+    $ciOk = @($jobs | Where-Object { "$($_.name)" -eq 'ci-ok' -and "$($_.conclusion)" -in $CiFailedConclusions })
+    # ci-ok failing because its jobs were cancelled is a cancel, not a failure: only count it when nothing was.
+    $cancelled = @($jobs | Where-Object { "$($_.name)" -notin $CiHelperJobs -and "$($_.conclusion)" -eq 'cancelled' })
+    if ($ciOk.Count -gt 0 -and $cancelled.Count -eq 0) { if ($IncludeHelpers) { return , @($ciOk + $helpers) } else { return , $ciOk } }
+    if ($IncludeHelpers) { return , $helpers }
     return , @()
 }
 
-# 'failure', 'cancelled', 'success', or the run's own conclusion (skipped, neutral, empty while running).
+# A run's outcome: 'failure', 'cancelled', 'success', or the run's own conclusion (skipped, neutral, empty
+# while running). With jobs, they decide: a build job failed, or ci-ok failed alone, is a failure; a build job
+# cancelled with none failed is a cancel, whatever ci-ok says (it runs with if: always(), so after a cancel it
+# ends FAILURE); a helper job failing alone (the labeller's 5xx) isn't a failure. With no jobs, the run's own
+# conclusion decides.
 function Get-CiRunOutcome([string] $RunConclusion, $Jobs) {
-    if ((Select-CiFailedJobs $RunConclusion $Jobs).Count -gt 0) { return 'failure' }
-    if ($RunConclusion -in $CiFailedConclusions) { return 'failure' }
-    # Cancelled only when the run was (or gave no conclusion and a job was): an ACTION_REQUIRED or STALE ci-ok
-    # with a cancelled sibling stays what it is.
-    if ($RunConclusion -eq 'cancelled' -or (-not $RunConclusion -and @($Jobs | Where-Object { $_ -and "$($_.conclusion)" -eq 'cancelled' }).Count -gt 0)) { return 'cancelled' }
-    if ($RunConclusion -eq 'success') { return 'success' }
-    return "$RunConclusion".ToLowerInvariant()
+    $jobs = @($Jobs | Where-Object { $_ })
+    $run = "$RunConclusion".ToLowerInvariant()
+    if ($jobs.Count -eq 0) {
+        if ($run -in $CiFailedConclusions) { return 'failure' }
+        return $run
+    }
+    if ((Select-CiFailedJobs $run $jobs).Count -gt 0) { return 'failure' }
+    if (@($jobs | Where-Object { "$($_.name)" -notin $CiHelperJobs -and "$($_.conclusion)" -eq 'cancelled' }).Count -gt 0) { return 'cancelled' }
+    if ($run -eq 'cancelled') { return 'cancelled' }
+    # Nothing that counts failed (a helper job alone, at most): the run's build passed.
+    if ($run -in $CiFailedConclusions) { return 'success' }
+    return $run
 }
