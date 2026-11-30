@@ -410,3 +410,99 @@ class QaPassedTests(unittest.TestCase):
 
     def test_other_contexts_are_ignored(self):
         self.assertFalse(pr_checks.qa_passed([self.status(context="mailbot-review/cleared")], "fleet-account"))
+
+
+class QueueGateTests(unittest.TestCase):
+    """#1111: a queued fleet PR merges only with review's clearance, and for android/ QA's pass, on its
+    current head, set by the fleet's account."""
+
+    HEAD = "b" * 40
+
+    def pr(self, labels=("fleet",), files=("core/src/lib.rs",)):
+        return {
+            "headRefOid": self.HEAD,
+            "labels": [{"name": n} for n in labels],
+            "files": [{"path": p} for p in files],
+        }
+
+    def status(self, context, state="success", login="fleet-account"):
+        return {"context": context, "state": state, "creator": {"login": login}}
+
+    REVIEW = "mailbot-review/cleared"
+    QA = "mailbot-qa/passed"
+
+    def gate(self, pr, statuses, fleet="fleet-account"):
+        return pr_checks.queue_gate_problem(7, pr, statuses, fleet)
+
+    def test_a_covered_core_pr_passes(self):
+        self.assertIsNone(self.gate(self.pr(), [self.status(self.REVIEW)]))
+
+    def test_clearance_only_on_the_old_head_is_refused(self):
+        # The statuses are the current head's: none there.
+        problem = self.gate(self.pr(), [])
+        self.assertIn("#7: the queued head bbbbbbb has no review clearance", problem)
+        self.assertIn("rule 100", problem)
+
+    def test_an_android_pr_needs_qa_on_this_head(self):
+        pr = self.pr(files=("android/app/src/main/A.kt",))
+        self.assertIn("no QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+        self.assertIsNone(self.gate(pr, [self.status(self.QA), self.status(self.REVIEW)]))
+
+    def test_both_missing_are_named(self):
+        pr = self.pr(files=("android/x.kt",))
+        self.assertIn("review clearance / QA pass", self.gate(pr, []))
+
+    def test_a_list_cut_short_may_hide_android(self):
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 150
+        self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_exactly_100_files_isnt_cut_short(self):
+        # #1116 review: the same rule as merge.ps1, or such a PR would be queued and ejected in turn.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 100
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_a_status_set_by_someone_else_doesnt_count(self):
+        problem = self.gate(self.pr(), [self.status(self.REVIEW, login="github-actions[bot]")])
+        self.assertIn("review clearance", problem)
+
+    def test_a_later_failure_takes_the_clearance_back(self):
+        statuses = [self.status(self.REVIEW, state="failure"), self.status(self.REVIEW)]
+        self.assertIn("review clearance", self.gate(self.pr(), statuses))
+
+    def test_a_pr_without_the_fleet_label_isnt_checked(self):
+        self.assertIsNone(self.gate(self.pr(labels=("security",), files=("android/x.kt",)), []))
+
+    def test_taking_the_label_off_doesnt_skip_a_fleet_authors_pr(self):
+        # #1115 review: merge.ps1 decides by author, so the gate does too.
+        pr = self.pr(labels=())
+        pr["author"] = {"login": "fleet-account"}
+        self.assertIn("review clearance", self.gate(pr, []))
+
+    def test_renovate_is_gated_like_merge_ps1_takes_it(self):
+        pr = self.pr(labels=("dependencies",))
+        pr["author"] = {"login": "app/renovate"}
+        self.assertIn("review clearance", self.gate(pr, []))
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_no_fleet_account_fails_closed_naming_the_variable(self):
+        problem = self.gate(self.pr(), [self.status(self.REVIEW)], fleet="")
+        self.assertIn("FLEET_ACCOUNT", problem)
+        self.assertIn("fails closed", problem)
+
+    def test_the_command_line_fails_on_a_problem(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            pr_path = os.path.join(d, "pr.json")
+            st_path = os.path.join(d, "statuses.json")
+            with open(pr_path, "w", encoding="utf-8") as f:
+                json.dump(self.pr(), f)
+            with open(st_path, "w", encoding="utf-8") as f:
+                json.dump([], f)
+            self.assertEqual(pr_checks.main(["queue-gate", "7", pr_path, st_path, "fleet-account"]), 1)
+            with open(st_path, "w", encoding="utf-8") as f:
+                json.dump([self.status(self.REVIEW)], f)
+            self.assertEqual(pr_checks.main(["queue-gate", "7", pr_path, st_path, "fleet-account"]), 0)
