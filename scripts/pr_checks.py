@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Mechanical pull request checks for CI (#606).
 
-    pr_checks.py labels FILES          the labels a PR's changed files call for, one per line
+    pr_checks.py labels FILES [--entries ENTRIES] [--contents DIR] [--labels LABELS] [--reason OUT]
+                                       the labels a PR's changed files call for, one per line. An
+                                       android/ change is qa-light only for tests, or logic with its own
+                                       JVM test (#1080): ENTRIES are `status<TAB>path` lines, DIR holds
+                                       the head contents qa-candidates named, `force-qa` in LABELS keeps
+                                       it needs-qa, and OUT gets the `label: reason` line
+    pr_checks.py qa-candidates ENTRIES the main-source Kotlin files whose head contents `labels` needs
     pr_checks.py fragment FILES LABELS fails if code changed with no changelog fragment
     pr_checks.py qa-gate LABELS [PASSED]
                                        fails while the PR waits for QA; PASSED (true/false) is whether
@@ -48,6 +54,7 @@ Fragment names and types are checked separately by `release_notes.py check`.
 
 import fnmatch
 import json
+import os
 import re
 import sys
 
@@ -85,22 +92,134 @@ def _is_docs(path):
     )
 
 
-def labels_for(files):
+FORCE_QA = "force-qa"
+
+# QA-1 (#1080): an Android change is qa-light only when it's logic covered by a JVM test.
+# Always needs-qa by path, before any content is read: resources, the manifest, navigation,
+# notifications, widgets, and the two security-sensitive viewers.
+ALWAYS_QA_PATTERNS = [
+    "android/**/res/**",
+    "android/**/AndroidManifest.xml",
+    "android/**/navigation/**",
+    "android/**/notification*/**",
+    "android/**/notify/**",
+    "android/**/widget*/**",
+]
+# The files that hold SafeWebView and MessageScreen. A test checks each still exists, so a move can't
+# silently drop it from this list.
+SENSITIVE_ANDROID_FILES = [
+    "android/app/src/main/java/app/mailcrane/ui/message/MessageScreen.kt",
+    "android/app/src/main/java/app/mailcrane/ui/message/SafeWebView.kt",
+]
+# A main-source Kotlin file is UI when its head contents match this (only matched, never run or printed).
+UI_CODE = re.compile(
+    r"@Composable|import\s+androidx\.compose\.|stringResource\(|painterResource\("
+    r"|\bR\.(?:string|drawable|layout|dimen|color|plurals)\b"
+)
+# More main-source Kotlin files than this: needs-qa without reading them (fail safe, and few API calls).
+MAX_CLASSIFIED_FILES = 30
+
+
+def _is_android_main_kotlin(path):
+    return path.startswith("android/") and "/src/main/" in path and path.endswith(".kt")
+
+
+def _is_jvm_test_for(test_path, stem):
+    """Whether `test_path` is a JVM unit test named for `stem` (`<Stem>Test.kt` or `<Stem>*Test.kt`
+    under src/test/). An instrumented test under src/androidTest/ isn't one."""
+    if not (test_path.startswith("android/") and "/src/test/" in test_path):
+        return False
+    name = test_path.rsplit("/", 1)[-1]
+    return name.startswith(stem) and name.endswith("Test.kt")
+
+
+def qa_candidates(entries):
+    """The main-source Kotlin files whose head contents the classifier needs, or [] when the path rules
+    already decide (`entries` are (status, path) pairs from the PR's files: added, modified, removed,
+    renamed...). CI fetches only these."""
+    android = [(s, p) for s, p in entries if p.startswith("android/")]
+    if not android or all(_is_android_test(p) for _, p in android):
+        return []
+    if _path_verdict(android) is not None:
+        return []
+    return sorted({p for _, p in android if _is_android_main_kotlin(p)})
+
+
+def _path_verdict(android):
+    """needs-qa's reason when the paths alone decide it, else None."""
+    for status, path in android:
+        if _is_android_test(path):
+            continue
+        if path in SENSITIVE_ANDROID_FILES:
+            return f"`{_shown(path)}` is a security-sensitive viewer"
+        if any(_match(path, p) for p in ALWAYS_QA_PATTERNS):
+            return f"`{_shown(path)}` is a resource, the manifest, navigation, a notification or a widget"
+        if not _is_android_main_kotlin(path):
+            return f"`{_shown(path)}` isn't main-source Kotlin"
+        if status in ("removed", "renamed"):
+            return f"`{_shown(path)}` was {status}"
+    main = {p for _, p in android if _is_android_main_kotlin(p)}
+    if len(main) > MAX_CLASSIFIED_FILES:
+        return f"{len(main)} main-source Kotlin files changed (more than {MAX_CLASSIFIED_FILES})"
+    return None
+
+
+def _shown(path):
+    # A path goes into a PR comment inside backticks: no backtick, newline or angle bracket from it.
+    return re.sub(r"[`<>\r\n]", "", path)
+
+
+def qa_verdict(entries, contents=None, force_qa=False):
+    """(label, reason) for the Android part of a PR, or (None, None) without one.
+
+    `entries` are (status, path) pairs; `contents` maps a main-source Kotlin path to its head text, or to
+    None when the fetch failed. `qa-light` only when every changed file is a test, or every changed
+    non-test file is main-source Kotlin with no UI code and its own JVM test (`<Stem>Test.kt` or
+    `<Stem>*Test.kt`) added or changed in the PR. Anything else, or `force-qa`, is `needs-qa`.
+    """
+    contents = contents or {}
+    entries = [(s or "modified", p) for s, p in entries if p]
+    android = [(s, p) for s, p in entries if p.startswith("android/")]
+    if not android:
+        return None, None
+    if all(_is_android_test(p) for _, p in android):
+        return QA_LIGHT, "only Android tests changed"
+    if force_qa:
+        return NEEDS_QA, f"the `{FORCE_QA}` label is on"
+    reason = _path_verdict(android)
+    if reason:
+        return NEEDS_QA, reason
+    tests = [p for s, p in android if s != "removed" and _is_android_test(p)]
+    covered = []
+    for path in sorted({p for _, p in android if _is_android_main_kotlin(p)}):
+        text = contents.get(path)
+        if text is None:
+            return NEEDS_QA, f"`{_shown(path)}` couldn't be read"
+        if UI_CODE.search(text):
+            return NEEDS_QA, f"`{_shown(path)}` has UI code (Compose or a resource)"
+        stem = path.rsplit("/", 1)[-1][: -len(".kt")]
+        mine = sorted(t.rsplit("/", 1)[-1] for t in tests if _is_jvm_test_for(t, stem))
+        if not mine:
+            return NEEDS_QA, f"`{_shown(path)}` has no `{_shown(stem)}Test.kt` (or `{_shown(stem)}*Test.kt`) changed under src/test/"
+        covered.append(f"`{_shown(stem)}.kt` covered by `{_shown(mine[0])}`")
+    return QA_LIGHT, "logic only; " + ", ".join(covered)
+
+
+def labels_for(files, entries=None, contents=None, force_qa=False):
     """The labels these changed files call for.
 
-    `needs-qa` when anything under android/ outside its tests changed; `qa-light` when only android
-    tests did (never both, so qa-light can't let a UI change through the gate); an `area:` label per
-    part of the tree; `security` for credential and TLS code.
+    `needs-qa` or `qa-light` for an android/ change, from `qa_verdict` (never both, so qa-light can't let
+    a UI change through the gate); an `area:` label per part of the tree; `security` for credential and
+    TLS code. Without `entries` every file counts as modified, and without `contents` no main-source
+    Kotlin file can be read, so only a tests-only change is light.
     """
     files = [f for f in files if f]
     labels = set()
     android = [f for f in files if f.startswith("android/")]
     if android:
         labels.add("area:android")
-        if any(not _is_android_test(f) for f in android):
-            labels.add(NEEDS_QA)
-        else:
-            labels.add(QA_LIGHT)
+        qa, _ = qa_verdict(entries if entries is not None else [("modified", f) for f in files], contents, force_qa)
+        labels.add(qa)
     if any(f.startswith("core/") for f in files):
         labels.add("area:core")
     if any(_is_docs(f) for f in files):
@@ -606,6 +725,35 @@ def _read_files(path):
         return [line.strip() for line in f]
 
 
+def _read_entries(path):
+    """`status<TAB>path` lines (the pulls/<n>/files API's status and filename) as pairs."""
+    entries = []
+    for line in _read_files(path):
+        if "\t" in line:
+            status, name = line.split("\t", 1)
+            entries.append((status.strip(), name.strip()))
+        elif line:
+            entries.append(("modified", line))
+    return entries
+
+
+def _read_contents(directory):
+    """Head contents fetched by CI: `manifest` lists `<n><TAB>path`, and `<n>` holds that file's text.
+    A listed path with no `<n>` file failed to fetch (None: needs-qa)."""
+    contents = {}
+    manifest = os.path.join(directory, "manifest")
+    if not os.path.exists(manifest):
+        return contents
+    for n, path in _read_entries(manifest):
+        body = os.path.join(directory, n) if n.isdigit() else None
+        if body and os.path.exists(body):
+            with open(body, encoding="utf-8", errors="replace") as f:
+                contents[path] = f.read()
+        else:
+            contents[path] = None
+    return contents
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -618,9 +766,26 @@ def main(argv=None):
             print(__doc__, file=sys.stderr)
             return 2
     command, rest = argv[0], argv[1:]
-    if command == "labels" and len(rest) == 1:
-        for label in sorted(labels_for(_read_files(rest[0]))):
+    if command == "labels" and rest and len(rest) % 2 == 1:
+        options = dict(zip(rest[1::2], rest[2::2]))
+        if set(options) - {"--entries", "--contents", "--labels", "--reason"}:
+            print(__doc__, file=sys.stderr)
+            return 2
+        files = _read_files(rest[0])
+        entries = _read_entries(options["--entries"]) if "--entries" in options else None
+        contents = _read_contents(options["--contents"]) if "--contents" in options else None
+        current = set(json.loads(options.get("--labels", "[]")))
+        force = FORCE_QA in current
+        for label in sorted(labels_for(files, entries, contents, force)):
             print(label)
+        if "--reason" in options:
+            label, reason = qa_verdict(entries if entries is not None else [("modified", f) for f in files], contents, force)
+            with open(options["--reason"], "w", encoding="utf-8") as f:
+                f.write(f"{label}: {reason}\n" if label else "")
+        return 0
+    if command == "qa-candidates" and len(rest) == 1:
+        for path in qa_candidates(_read_entries(rest[0])):
+            print(path)
         return 0
     if command == "fragment" and len(rest) == 2:
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))

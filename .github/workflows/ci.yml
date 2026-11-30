@@ -360,7 +360,10 @@ jobs:
             "$RUNNER_TEMP/main-migrations.txt" "$RUNNER_TEMP/open-prs.json"
 
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
-  # security. Plain pull_request, never pull_request_target, and only for
+  # security. An android/ change is qa-light when it's only tests, or logic
+  # with its own JVM test (#1080): the head contents of its main-source Kotlin
+  # files are fetched as data and only matched by main's pr_checks.py, never
+  # run or printed. Plain pull_request, never pull_request_target, and only for
   # this repository's branches: a fork's token can't label, and fork PRs are
   # labelled by hand.
   label:
@@ -388,6 +391,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
           ACTION: ${{ github.event.action }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
@@ -412,7 +416,8 @@ jobs:
             echo "main has no scripts/pr_checks.py yet: nothing to label"
             exit 0
           fi
-          gh_retry api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/files.txt"
+          gh_retry api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[] | "\(.status)\t\(.filename)"' > "$RUNNER_TEMP/entries.txt"
+          cut -f2- "$RUNNER_TEMP/entries.txt" > "$RUNNER_TEMP/files.txt"
           # A push that changes the PR's own app code makes QA's verdict stale:
           # its labels go, and the PR waits for QA again. A merge of main keeps them.
           if [ "$ACTION" = synchronize ]; then
@@ -428,16 +433,37 @@ jobs:
               done
             fi
           fi
-          want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" | paste -sd, -)"
+          # The head contents of the main-source Kotlin files the classifier needs (#1080): none when
+          # the paths already decide, at most 30. A failed fetch leaves no body, which is needs-qa.
+          contents="$RUNNER_TEMP/contents"
+          mkdir -p "$contents"
+          : > "$contents/manifest"
+          python3 scripts/pr_checks.py qa-candidates "$RUNNER_TEMP/entries.txt" > "$RUNNER_TEMP/candidates.txt"
+          n=0
+          while IFS= read -r path; do
+            n=$((n + 1))
+            printf '%s\t%s\n' "$n" "$path" >> "$contents/manifest"
+            enc="$(jq -rn --arg p "$path" '$p | split("/") | map(@uri) | join("/")')"
+            gh_retry api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/$enc?ref=$HEAD" \
+              > "$contents/$n" || rm -f "$contents/$n"
+          done < "$RUNNER_TEMP/candidates.txt"
+          current="$(gh_retry api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
+          want="$(python3 scripts/pr_checks.py labels "$RUNNER_TEMP/files.txt" --entries "$RUNNER_TEMP/entries.txt" \
+            --contents "$contents" --labels "$current" --reason "$RUNNER_TEMP/qa-reason.txt" | paste -sd, -)"
           echo "labels: ${want:-none}"
-          # Whether this run newly adds needs-qa: then the next step starts the QA gate (#1045). A PR
-          # that already had it gets the gate from its own pushes (qa-gate.yml's synchronize trigger).
+          # Whether this run newly adds needs-qa, or takes it off: then the next step starts the QA gate
+          # (#1045). A PR that already had it gets the gate from its own pushes (qa-gate.yml's
+          # synchronize trigger), but that run may read the labels before this edit.
           had_qa=false
-          if gh_retry api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx 'needs-qa'; then had_qa=true; fi
+          if printf '%s' "$current" | jq -e 'index("needs-qa")' >/dev/null; then had_qa=true; fi
           [ -z "$want" ] && exit 0
-          # qa-light never stays beside needs-qa: it would let the change past qa-gate.
+          # qa-light never stays beside needs-qa: it would let the change past qa-gate. A PR that no
+          # longer needs a device check (its test arrived, its UI change went) loses needs-qa; force-qa
+          # keeps it, since the classifier never answers qa-light with force-qa on.
           if printf '%s' "$want" | grep -q 'needs-qa'; then
             gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want" --remove-label qa-light
+          elif printf '%s' "$want" | grep -q 'qa-light' && [ "$had_qa" = true ]; then
+            gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want" --remove-label needs-qa
           else
             gh_retry pr edit "$PR" --repo "$REPO" --add-label "$want"
           fi
@@ -445,9 +471,31 @@ jobs:
           # failed edit it would post success for a head that needs QA.
           if printf '%s' "$want" | grep -q 'needs-qa' && [ "$had_qa" = false ]; then
             echo "qa_added=true" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$want" | grep -q 'qa-light' && [ "$had_qa" = true ]; then
+            echo "qa_added=true" >> "$GITHUB_OUTPUT"
           fi
-      # Starts the QA gate when this run newly added needs-qa (#1045), instead of the gate running after
-      # every CI run. The label raises no event (the workflow token added it); a dispatch does run.
+          # The verdict's reason, once per change of verdict (#1080): a comment marked with it, so a
+          # push that keeps the same verdict posts nothing. The reason's paths come from the PR's own
+          # file list, inside backticks with no backtick or angle bracket.
+          reason="$(cat "$RUNNER_TEMP/qa-reason.txt")"
+          if [ -n "$reason" ]; then
+            key="$(printf '%s' "$reason" | sha256sum | cut -c1-16)"
+            marker="<!-- qa-classifier $key -->"
+            # The newest verdict comment's key (--paginate runs the filter per page, so take the last line).
+            last="$(gh_retry api "repos/$REPO/issues/$PR/comments" --paginate \
+              --jq '.[] | select(.user.login == "github-actions[bot]") | .body | capture("<!-- qa-classifier (?<k>[0-9a-f]+) -->").k' \
+              | tail -n 1)" || last=""
+            if [ "$last" = "$key" ]; then
+              echo "QA verdict unchanged: $reason"
+            else
+              printf '**QA classifier (#1080):** %s\n\nA `force-qa` label keeps it needs-qa. QA still records its pass on each head with `qa-pass.ps1` (`-Level light` for qa-light).\n\n%s\n' \
+                "$reason" "$marker" > "$RUNNER_TEMP/qa-comment.md"
+              gh_retry pr comment "$PR" --repo "$REPO" --body-file "$RUNNER_TEMP/qa-comment.md" || echo "::warning::couldn't post the QA verdict's reason"
+            fi
+          fi
+      # Starts the QA gate when this run newly added needs-qa or took it off (#1045, #1080), instead of
+      # the gate running after every CI run. The label raises no event (the workflow token added it); a
+      # dispatch does run.
       - name: Start the QA gate
         if: steps.label.outputs.qa_added == 'true'
         env:

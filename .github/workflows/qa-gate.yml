@@ -27,7 +27,8 @@
 # through the API as data and nothing from it runs, so pull_request_target and
 # workflow_dispatch are safe here. A dispatched pr is checked (digits only, an
 # open PR) and passed through env, never into a script. The tokens write commit
-# statuses and re-run CI's own failed jobs, nothing else: no contents, no labels.
+# statuses and re-run CI's own failed jobs; only the force-qa job (#1080) edits
+# labels, swapping qa-light for needs-qa. No contents.
 name: QA gate
 
 on:
@@ -140,3 +141,36 @@ jobs:
           if [ -z "$run" ]; then echo "CI on $head isn't failed: nothing to re-run"; exit 0; fi
           gh run rerun "$run" --failed --repo "$REPO"
           echo "re-ran the failed jobs of CI run $run"
+
+  force-qa:
+    # Review or the lead overrule CI's classifier (#1080): `force-qa` takes qa-light off, puts needs-qa
+    # on, and starts the gate again, since a label added with the workflow token raises no event. CI's
+    # labeller never answers qa-light while force-qa is on. Taking force-qa off changes nothing until
+    # the next push, when the labeller decides again. Its own job, outside the gate's concurrency group.
+    if: >-
+      github.repository == 'mailcrane/mailcrane' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'force-qa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Only to swap qa-light for needs-qa, and to start this workflow's gate for the PR.
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Swap qa-light for needs-qa and start the gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          gh pr edit "$PR" --repo "$REPO" --add-label needs-qa --remove-label qa-light
+          echo "#$PR: force-qa, so needs-qa (and no qa-light)"
+          for try in 1 2; do
+            if gh workflow run qa-gate.yml --repo "$REPO" -f pr="$PR"; then echo "QA gate started for #$PR"; exit 0; fi
+            echo "::warning title=QA gate::couldn't start it for #$PR (try $try)"
+            [ "$try" = 1 ] && sleep 10
+          done
+          exit 1

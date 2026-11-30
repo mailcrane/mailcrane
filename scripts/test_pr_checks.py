@@ -51,6 +51,173 @@ class LabelTests(unittest.TestCase):
         self.assertNotIn("area:docs", pr_checks.labels_for(["docs/dev-mail.md"]))
 
 
+MAIN = "android/app/src/main/java/app/mailcrane/ui/settings/"
+TEST = "android/app/src/test/java/app/mailcrane/ui/settings/"
+LOGIC = "package app.mailcrane.ui.settings\n\nclass SettingsViewModel {\n    fun toggle(on: Boolean) = !on\n}\n"
+
+
+class QaClassifierTests(unittest.TestCase):
+    """QA-1 (#1080): logic-only Android changes with their own JVM test are qa-light."""
+
+    def verdict(self, entries, contents=None, force=False):
+        return pr_checks.qa_verdict(entries, contents, force)
+
+    def test_a_view_model_and_its_test_is_light_with_the_reason(self):
+        label, reason = self.verdict(
+            [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")],
+            {MAIN + "SettingsViewModel.kt": LOGIC},
+        )
+        self.assertEqual(label, "qa-light")
+        self.assertEqual(reason, "logic only; `SettingsViewModel.kt` covered by `SettingsViewModelTest.kt`")
+
+    def test_a_stem_prefixed_test_counts_but_an_unrelated_one_doesnt(self):
+        main = [("modified", MAIN + "SettingsViewModel.kt")]
+        contents = {MAIN + "SettingsViewModel.kt": LOGIC}
+        self.assertEqual(self.verdict(main + [("added", TEST + "SettingsViewModelUndoTest.kt")], contents)[0], "qa-light")
+        label, reason = self.verdict(main + [("modified", TEST + "AccountViewModelTest.kt")], contents)
+        self.assertEqual(label, "needs-qa")
+        self.assertIn("SettingsViewModelTest.kt", reason)
+
+    def test_the_same_change_without_a_test_needs_qa(self):
+        label, reason = self.verdict([("modified", MAIN + "SettingsViewModel.kt")], {MAIN + "SettingsViewModel.kt": LOGIC})
+        self.assertEqual(label, "needs-qa")
+        self.assertIn("has no `SettingsViewModelTest.kt`", reason)
+
+    def test_every_changed_main_file_needs_its_own_test(self):
+        entries = [
+            ("modified", MAIN + "SettingsViewModel.kt"),
+            ("modified", MAIN + "SettingsStore.kt"),
+            ("modified", TEST + "SettingsViewModelTest.kt"),
+        ]
+        contents = {MAIN + "SettingsViewModel.kt": LOGIC, MAIN + "SettingsStore.kt": "class SettingsStore\n"}
+        label, reason = self.verdict(entries, contents)
+        self.assertEqual(label, "needs-qa")
+        self.assertIn("SettingsStore.kt", reason)
+
+    def test_ui_code_in_the_file_needs_qa(self):
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")]
+        for ui in (
+            "@Preview\n@Composable\nfun P() {}\n",
+            "import androidx.compose.runtime.State\n",
+            "val t = stringResource(R.string.x)\n",
+            "val i = painterResource(id)\n",
+            "context.getString(R.string.title)\n",
+            "val d = R.dimen.gap\n",
+            "val p = R.plurals.n\n",
+        ):
+            label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC + ui})
+            self.assertEqual(label, "needs-qa", ui)
+            self.assertIn("has UI code", reason)
+
+    def test_an_instrumented_test_alone_isnt_a_jvm_test(self):
+        label, _ = self.verdict(
+            [
+                ("modified", MAIN + "SettingsViewModel.kt"),
+                ("modified", "android/app/src/androidTest/java/app/mailcrane/SettingsViewModelTest.kt"),
+            ],
+            {MAIN + "SettingsViewModel.kt": LOGIC},
+        )
+        self.assertEqual(label, "needs-qa")
+
+    def test_resources_manifest_and_sensitive_paths_need_qa_without_reading(self):
+        for path in (
+            "android/app/src/main/res/values/strings.xml",
+            "android/app/src/main/res/drawable/ic_x.xml",
+            "android/app/src/main/AndroidManifest.xml",
+            "android/app/src/main/java/app/mailcrane/ui/message/MessageScreen.kt",
+            "android/app/src/main/java/app/mailcrane/ui/message/SafeWebView.kt",
+            "android/app/src/main/java/app/mailcrane/notify/MailNotifier.kt",
+            "android/app/src/main/java/app/mailcrane/widget/InboxWidget.kt",
+            "android/app/src/main/java/app/mailcrane/navigation/Routes.kt",
+            "android/app/build.gradle.kts",
+            "android/app/src/debug/java/app/mailcrane/DebugOnly.kt",
+        ):
+            entries = [("modified", path), ("modified", TEST + "AnythingTest.kt")]
+            self.assertEqual(self.verdict(entries, {path: LOGIC})[0], "needs-qa", path)
+            self.assertEqual(pr_checks.qa_candidates(entries), [], path)
+
+    def test_the_sensitive_files_still_exist(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for path in pr_checks.SENSITIVE_ANDROID_FILES:
+            self.assertTrue(os.path.isfile(os.path.join(root, path)), f"{path} moved: update SENSITIVE_ANDROID_FILES")
+
+    def test_force_qa_is_never_light(self):
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")]
+        label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC}, force=True)
+        self.assertEqual(label, "needs-qa")
+        self.assertIn("force-qa", reason)
+        self.assertIn("needs-qa", pr_checks.labels_for([p for _, p in entries], entries, {MAIN + "SettingsViewModel.kt": LOGIC}, True))
+
+    def test_a_deleted_or_renamed_main_file_needs_qa_and_an_unread_one_too(self):
+        test = ("modified", TEST + "SettingsViewModelTest.kt")
+        for status in ("removed", "renamed"):
+            self.assertEqual(self.verdict([(status, MAIN + "SettingsViewModel.kt"), test], {})[0], "needs-qa", status)
+        # Not fetched, or the fetch failed (a 404 too): never light.
+        self.assertEqual(self.verdict([("modified", MAIN + "SettingsViewModel.kt"), test], {})[0], "needs-qa")
+        label, reason = self.verdict([("modified", MAIN + "SettingsViewModel.kt"), test], {MAIN + "SettingsViewModel.kt": None})
+        self.assertEqual(label, "needs-qa")
+        self.assertIn("couldn't be read", reason)
+
+    def test_a_deleted_test_doesnt_cover(self):
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("removed", TEST + "SettingsViewModelTest.kt")]
+        self.assertEqual(self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC})[0], "needs-qa")
+
+    def test_more_than_thirty_files_need_qa_without_fetching(self):
+        entries = [("modified", f"{MAIN}Logic{n}.kt") for n in range(31)]
+        entries += [("modified", f"{TEST}Logic{n}Test.kt") for n in range(31)]
+        contents = {p: LOGIC for s, p in entries}
+        self.assertEqual(self.verdict(entries, contents)[0], "needs-qa")
+        self.assertEqual(pr_checks.qa_candidates(entries), [])
+        self.assertEqual(len(pr_checks.qa_candidates(entries[1:31] + entries[32:])), 30)
+
+    def test_tests_only_stays_light_and_no_android_is_no_verdict(self):
+        self.assertEqual(self.verdict([("modified", TEST + "XTest.kt")])[0], "qa-light")
+        self.assertEqual(self.verdict([("modified", "core/crates/x/src/lib.rs")]), (None, None))
+
+    def test_a_path_in_the_reason_cant_break_out_of_its_backticks(self):
+        _, reason = self.verdict([("modified", MAIN + "Odd`<b>\nName.kt")], {})
+        self.assertNotIn("<b>", reason)
+        self.assertEqual(reason.count("`"), 2)
+
+    def test_the_command_reads_entries_contents_and_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = os.path.join(tmp, "files.txt")
+            entries = os.path.join(tmp, "entries.txt")
+            contents = os.path.join(tmp, "contents")
+            reason = os.path.join(tmp, "reason.txt")
+            os.mkdir(contents)
+            paths = [MAIN + "SettingsViewModel.kt", TEST + "SettingsViewModelTest.kt"]
+            with open(files, "w", encoding="utf-8") as f:
+                f.write("\n".join(paths) + "\n")
+            with open(entries, "w", encoding="utf-8") as f:
+                f.write("".join(f"modified\t{p}\n" for p in paths))
+            with open(os.path.join(contents, "manifest"), "w", encoding="utf-8") as f:
+                f.write(f"1\t{paths[0]}\n")
+            with open(os.path.join(contents, "1"), "w", encoding="utf-8") as f:
+                f.write(LOGIC)
+            self.assertEqual(self.run_main(["qa-candidates", entries]), [paths[0]])
+            out = self.run_main(["labels", files, "--entries", entries, "--contents", contents, "--labels", '["fleet"]', "--reason", reason])
+            self.assertEqual(out, ["area:android", "qa-light"])
+            with open(reason, encoding="utf-8") as f:
+                self.assertTrue(f.read().startswith("qa-light: logic only; "))
+            out = self.run_main(["labels", files, "--entries", entries, "--contents", contents, "--labels", '["force-qa"]'])
+            self.assertIn("needs-qa", out)
+            # A listed file that failed to fetch has no body: needs-qa.
+            os.remove(os.path.join(contents, "1"))
+            self.assertIn("needs-qa", self.run_main(["labels", files, "--entries", entries, "--contents", contents]))
+            # The old one-argument form still works: no contents, so needs-qa.
+            self.assertIn("needs-qa", self.run_main(["labels", files]))
+
+    def run_main(self, argv):
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(pr_checks.main(argv), 0)
+        return buf.getvalue().split()
+
+
 class FragmentTests(unittest.TestCase):
     def test_code_without_a_fragment_fails_with_a_clear_message(self):
         problem = pr_checks.fragment_problem(["core/crates/mailcrane-store/src/lib.rs"], set())
