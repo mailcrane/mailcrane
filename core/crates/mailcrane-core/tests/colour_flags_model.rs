@@ -6,9 +6,12 @@
 //!
 //! - **I1** a colour the user set is shown until the user clears it, an Undo or refusal takes it
 //!   back, or another client changes it;
-//! - **I2** a sync never drops a copy kept on this device (dropping one on proof is #1129, which
-//!   brings back spec's P1–P4 and the liveness invariant I4);
-//! - **I3** an upgrade keeps every copy;
+//! - **I2** a copy kept on this device disappears in a sync only on proof: the server holds the
+//!   label for good on every row of that copy (P1, P4), the connection that kept it has ended
+//!   (P2), and nothing is queued or owed for those rows (P3);
+//! - **I3** an upgrade keeps every copy (I2 then covers every later drop);
+//! - **I4** liveness: after two later full syncs, a copy the server holds for good on every row is
+//!   gone, and a remote clear then shows;
 //! - **I5** Undo or a refusal of a clear restores exactly where the label was (#1053).
 //!
 //! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
@@ -23,7 +26,7 @@ use mailcrane_core::flags::{header_has, ColourLabel};
 use mailcrane_core::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, FolderId, MessageId, NewAccount, Security, Store};
-use mailcrane_testkit::{FakeImap, Quirk};
+use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -73,6 +76,8 @@ enum Step {
     RemoteSet(usize, usize),
     RemoteClear(usize, usize),
     Restart,
+    /// 31 minutes pass: the server's autologout ends every half-open session (#1129).
+    AdvanceTime,
 }
 
 impl Step {
@@ -89,6 +94,7 @@ impl Step {
             Step::RemoteSet(..) => "RemoteSet",
             Step::RemoteClear(..) => "RemoteClear",
             Step::Restart => "Restart",
+            Step::AdvanceTime => "AdvanceTime",
         }
     }
 }
@@ -109,6 +115,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (row.clone(), label.clone()).prop_map(|(r, l)| Step::RemoteSet(r, l)),
         1 => (row, label).prop_map(|(r, l)| Step::RemoteClear(r, l)),
         1 => Just(Step::Restart),
+        1 => Just(Step::AdvanceTime),
     ]
 }
 
@@ -122,6 +129,9 @@ struct Case {
     mode: u8,
     /// Start from schema 37 after this many steps.
     upgrade_at: Option<usize>,
+    /// The server refuses a flags read in Archive (#1129 item 1): a reconcile of INBOX that
+    /// switched there for a shared copy gets an error after the switch.
+    refuse_archive_reads: bool,
     steps: Vec<Step>,
 }
 
@@ -131,15 +141,19 @@ fn case() -> impl Strategy<Value = Case> {
         any::<bool>(),
         0u8..3,
         prop::option::weighted(0.25, 0usize..10),
+        prop::bool::weighted(0.25),
         prop::collection::vec(step(), 1..40),
     )
-        .prop_map(|(session_only, bump, mode, upgrade_at, steps)| Case {
-            session_only,
-            bump,
-            mode,
-            upgrade_at,
-            steps,
-        })
+        .prop_map(
+            |(session_only, bump, mode, upgrade_at, refuse_archive_reads, steps)| Case {
+                session_only,
+                bump,
+                mode,
+                upgrade_at,
+                refuse_archive_reads,
+                steps,
+            },
+        )
 }
 
 /// One pending op, as the store holds it.
@@ -172,7 +186,17 @@ struct Harness {
     conns: [Option<Session>; 2],
     /// One read connection to the database, kept open (WAL lets it read beside the store).
     db: Option<rusqlite::Connection>,
+    /// How far the model's clock is ahead of the real one (#1129).
+    ahead: Duration,
+    /// Connections that logged out cleanly: the server ended their session.
+    logged_out: BTreeSet<i64>,
+    /// Connections dropped without LOGOUT, with the model's clock at the drop: half-open on the
+    /// server until its autologout, at least 30 minutes later (RFC 9051 §5.4).
+    dropped_at: BTreeMap<i64, Duration>,
 }
+
+/// What [`Step::AdvanceTime`] moves the clock by: past the server's autologout.
+const ADVANCE: Duration = Duration::from_secs(31 * 60);
 
 fn db_path(dir: &Path) -> PathBuf {
     dir.join("m.db")
@@ -199,12 +223,20 @@ impl Harness {
                 ],
             )
             .folder("Archive", vec![raw(Some("shared@example.org"), "Shared")]);
+        if case.refuse_archive_reads {
+            builder = builder.fault(Fault::RefuseCommand {
+                folder: Some("Archive".into()),
+                text: "FETCH 1 (UID FLAGS)".into(),
+            });
+        }
         builder = match case.mode {
             1 => builder.quirk(Quirk::NoQresync),
             2 => builder.quirk(Quirk::NoCondstore),
             _ => builder,
         };
         let imap = builder.start().await.expect("imap");
+        // A drop without LOGOUT leaves the session half-open until AdvanceTime (#1129).
+        imap.mailbox().set_half_open_on_drop(true).await;
         for (i, folder) in FOLDERS.iter().enumerate() {
             imap.mailbox()
                 .set_session_only(folder, case.session_only[i])
@@ -267,6 +299,9 @@ impl Harness {
             folders,
             ids,
             conns: [None, None],
+            ahead: Duration::ZERO,
+            logged_out: BTreeSet::new(),
+            dropped_at: BTreeMap::new(),
         }
     }
 
@@ -301,21 +336,31 @@ impl Harness {
         .expect("rows")
     }
 
-    /// The copy kept on this device for `row`'s group, and the connection that kept it.
+    fn owed(&self, row: usize) -> bool {
+        self.db()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
+                [self.ids[row].0],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// The copy kept on this device for `row`'s group, and the connection that kept this label.
     fn kept(&self, row: usize, label: usize) -> (bool, Option<i64>) {
         let db = self.db();
         let keyword = LABELS[label].keyword();
         let (json, session): (String, Option<i64>) = if row < 2 {
             db.query_row(
-                "SELECT keywords_json, kept_session FROM local_colours WHERE message_id_header = 'shared@example.org'",
-                [],
+                "SELECT keywords_json, json_extract(kept_sessions_json, '$.\"' || lower(?1) || '\"')                  FROM local_colours WHERE message_id_header = 'shared@example.org'",
+                [keyword],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or_else(|_| ("[]".into(), None))
         } else {
             db.query_row(
-                "SELECT local_keywords_json, local_kept_session FROM messages WHERE id = ?1",
-                [self.ids[row].0],
+                "SELECT local_keywords_json,                  json_extract(local_kept_sessions_json, '$.\"' || lower(?2) || '\"')                  FROM messages WHERE id = ?1",
+                rusqlite::params![self.ids[row].0, keyword],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or_else(|_| ("[]".into(), None))
@@ -345,14 +390,62 @@ impl Harness {
         header_has(&header, LABELS[label])
     }
 
+    async fn server_has(&self, row: usize, label: usize) -> bool {
+        let (f, uid) = ROWS[row];
+        self.imap
+            .mailbox()
+            .permanent_flags(FOLDERS[f], uid)
+            .await
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(LABELS[label].keyword()))
+    }
+
+    /// Whether the server has surely ended the session that kept a copy (#1129's P2): `None`
+    /// is a copy from before 0038, kept by an earlier run of the app.
+    fn ended(&self, kept: Option<i64>) -> bool {
+        let earlier = || mailcrane_imap::earlier_run_ended(std::time::Instant::now() + self.ahead);
+        let Some(k) = kept else {
+            return earlier();
+        };
+        if self.logged_out.contains(&k) {
+            return true;
+        }
+        if let Some(at) = self.dropped_at.get(&k) {
+            return self.ahead.saturating_sub(*at) >= mailcrane_imap::SERVER_AUTOLOGOUT;
+        }
+        let open = self
+            .conns
+            .iter()
+            .flatten()
+            .any(|s| i64::try_from(s.id()).ok() == Some(k));
+        !open && earlier()
+    }
+
+    /// The model's clock moves past the server's autologout, which ends every half-open session.
+    async fn advance_time(&mut self) {
+        self.ahead += ADVANCE;
+        for session in self.conns.iter_mut().flatten() {
+            session.set_clock_ahead(self.ahead);
+        }
+        self.imap.mailbox().server_autologout().await;
+    }
+
     async fn open(&mut self, c: usize) {
         if self.conns[c].is_none() {
-            self.conns[c] = Some(connect(&self.imap).await);
+            let mut session = connect(&self.imap).await;
+            session.set_clock_ahead(self.ahead);
+            self.conns[c] = Some(session);
         }
     }
 
     async fn close(&mut self, c: usize, drop_it: bool) {
         if let Some(session) = self.conns[c].take() {
+            let id = i64::try_from(session.id()).unwrap_or(i64::MAX);
+            if drop_it {
+                self.dropped_at.insert(id, self.ahead);
+            } else {
+                self.logged_out.insert(id);
+            }
             if drop_it {
                 drop(session);
             } else {
@@ -371,7 +464,11 @@ impl Harness {
             self.folders[f],
         );
         let session = self.conns[c].as_mut().expect("open");
-        let mut syncer = FolderSyncer::new(store, session, &Quiet, account, SyncConfig::default());
+        let config = SyncConfig {
+            session_clock_ahead: self.ahead,
+            ..SyncConfig::default()
+        };
+        let mut syncer = FolderSyncer::new(store, session, &Quiet, account, config);
         // A sync can fail on a fault; the invariants still hold.
         let _ = syncer.sync_changes(folder).await;
     }
@@ -387,11 +484,12 @@ impl Harness {
         {
             let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
             db.execute_batch(
-                "UPDATE local_colours SET kept_session = NULL;
-                 UPDATE messages SET local_kept_session = NULL;
-                 ALTER TABLE messages DROP COLUMN local_kept_session;
-                 ALTER TABLE local_colours DROP COLUMN kept_session;
+                "ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
+                 ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
                  ALTER TABLE pending_op_messages DROP COLUMN in_mirror;
+                 ALTER TABLE outbox DROP COLUMN draft_message_id;
+                 ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
+                 ALTER TABLE outbox DROP COLUMN draft_server_uid;
                  PRAGMA user_version = 37;",
             )
             .expect("back to v37");
@@ -411,11 +509,10 @@ async fn wait_closed(imap: &FakeImap, open: usize) {
     }
 }
 
-static KINDS: std::sync::Mutex<BTreeMap<&'static str, usize>> =
-    std::sync::Mutex::new(BTreeMap::new());
 static CASES: AtomicUsize = AtomicUsize::new(0);
 
 async fn run_case(case: Case) -> Result<(), TestCaseError> {
+    let refuse_archive_reads = case.refuse_archive_reads;
     let mut h = Harness::new(&case).await;
     // The user's last action per (row, label) still in force: Some(on), or None when an Undo,
     // a refusal, a sibling's change or another client made it uncertain.
@@ -446,13 +543,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 &after,
                 "I3: the upgrade keeps every copy kept on this device"
             );
-            *KINDS
-                .lock()
-                .expect("kinds")
-                .entry("UpgradeFrom37")
-                .or_default() += 1;
         }
-        *KINDS.lock().expect("kinds").entry(step.kind()).or_default() += 1;
         let kept_before: Vec<(usize, usize, bool, Option<i64>)> = (0..3)
             .flat_map(|r| (0..2).map(move |l| (r, l)))
             .map(|(r, l)| {
@@ -512,7 +603,10 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                             // was made, "the kept copy as it was" isn't defined per clear: this
                             // Undo brings the shared copy back (#1027's inherited `kept_here`),
                             // showing on the sibling the user cleared until that clear replays.
-                            // Pre-existing on main; #1129 fixes it and runs this check un-narrowed.
+                            // Pre-existing on main and kept as is by the lead's decision on #1129
+                            // (restoring loses nothing; not restoring would lose the colour the
+                            // user brought back): a per-row override of the shared copy, its own
+                            // follow-up issue, is what lets this check run un-narrowed.
                             if !before.sibling_clear && !sibling_clear_queued(&h, r, l) {
                                 prop_assert_eq!(
                                     h.kept(r, l).0,
@@ -568,6 +662,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                     intent.remove(&(r, label));
                 }
             }
+            Step::AdvanceTime => h.advance_time().await,
             Step::Restart => {
                 for c in 0..2 {
                     h.close(c, true).await;
@@ -577,12 +672,48 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
             }
         }
 
-        // I2: a sync never drops a copy kept on this device (#1129 brings the drop on proof).
+        // I2: a copy that disappeared in a sync is gone only on proof.
         if let Step::Sync(..) = step {
-            for (r, l, was, _) in &kept_before {
-                prop_assert!(
-                    !(*was && !h.kept(*r, *l).0),
-                    "I2: step {i} {step:?} dropped label {l} of row {r}'s copy kept on this device"
+            for (r, l, was, session) in &kept_before {
+                if *was && !h.kept(*r, *l).0 {
+                    for g in group(*r) {
+                        prop_assert!(
+                            h.server_has(g, *l).await,
+                            "I2/P1+P4: step {i} {step:?} dropped label {l} of row {r}'s copy, but the server doesn't hold it for good on row {g}"
+                        );
+                        let queued = h.ops().iter().any(|o| {
+                            o.message == h.ids[g].0
+                                && o.keyword
+                                    .as_deref()
+                                    .is_some_and(|k| k.eq_ignore_ascii_case(LABELS[*l].keyword()))
+                        });
+                        prop_assert!(!queued, "I2/P3: step {i} {step:?} dropped label {l} of row {r}'s copy with an op queued on row {g}");
+                    }
+                    prop_assert!(
+                        h.ended(*session),
+                        "I2/P2: step {i} {step:?} dropped label {l} of row {r}'s copy before the server surely ended the session that kept it ({session:?}): open, or dropped under 30 minutes ago"
+                    );
+                }
+            }
+        }
+        // I6 (#1129): no message is ever stored under another folder: every stored row is a
+        // message of that folder on the server, with its own subject.
+        for (f, folder) in FOLDERS.iter().enumerate() {
+            let rows = h.store().list_messages(h.folders[f], 50, 0).expect("list");
+            for row in rows {
+                let want = ROWS
+                    .iter()
+                    .position(|(rf, uid)| *rf == f && *uid == row.details.uid)
+                    .map(|i| if i == 2 { "Alone" } else { "Shared" });
+                prop_assert_eq!(
+                    Some(row.details.subject.as_str()),
+                    want,
+                    "I6: after step {} {:?}, {} holds UID {} ({:?}), not its own message",
+                    i,
+                    step,
+                    folder,
+                    row.details.uid,
+                    row.details.subject
                 );
             }
         }
@@ -597,6 +728,39 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
         }
     }
 
+    // I4: two later full syncs drop a copy the server holds for good on every row of it, with
+    // nothing queued or owed; a remote clear then shows.
+    for c in 0..2 {
+        h.close(c, false).await;
+    }
+    // Past the autologout of every session dropped during the case (#1129).
+    h.advance_time().await;
+    for round in 0..2 {
+        h.open(0).await;
+        for f in 0..FOLDERS.len() {
+            h.sync(0, f).await;
+        }
+        if round == 0 {
+            h.close(0, false).await;
+        }
+    }
+    for row in [0usize, 2] {
+        for l in 0..LABELS.len() {
+            if !h.kept(row, l).0 {
+                continue;
+            }
+            // A copy with a row in Archive can't be read there when the server refuses it.
+            if refuse_archive_reads && group(row).into_iter().any(|g| ROWS[g].0 == 1) {
+                continue;
+            }
+            let mut proven = true;
+            for g in group(row) {
+                let queued = h.ops().iter().any(|o| o.message == h.ids[g].0);
+                proven &= h.server_has(g, l).await && !queued && !h.owed(g);
+            }
+            prop_assert!(!proven, "I4: row {row}'s copy of label {l} is still kept after two later syncs, though the server holds it for good");
+        }
+    }
     for c in 0..2 {
         h.close(c, false).await;
     }
@@ -620,19 +784,43 @@ proptest! {
     }
 }
 
-/// Every step kind occurred over the run (#1112 acceptance): a generator that never produces an
-/// upgrade or a dropped connection is noticed. Runs after the property in the same binary, in
-/// whatever order the harness picks, so it only reports when the property ran first.
+/// The generator produces every step kind and an upgrade from v37 (#1112 acceptance, #1129 review
+/// nit 6): 256 cases drawn with a fixed seed, independent of the property's own run and its
+/// order, must include each one, so a generator that stops producing one fails here.
 #[test]
-fn zz_every_step_kind_occurred() {
-    let kinds = KINDS.lock().expect("kinds").clone();
-    if CASES.load(Ordering::Relaxed) == 0 {
-        return;
+fn the_generator_produces_every_step_kind() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let mut kinds: BTreeSet<&'static str> = BTreeSet::new();
+    for _ in 0..256 {
+        let case = case().new_tree(&mut runner).expect("a case").current();
+        if case.upgrade_at.is_some() {
+            kinds.insert("UpgradeFrom37");
+        }
+        kinds.extend(case.steps.iter().map(Step::kind));
     }
-    println!(
-        "colour_flags_model: {} cases; steps {kinds:?}",
-        CASES.load(Ordering::Relaxed)
-    );
+    let all = [
+        "LocalSet",
+        "LocalClear",
+        "Undo",
+        "Replay",
+        "Open",
+        "Close",
+        "Drop",
+        "Sync",
+        "RemoteSet",
+        "RemoteClear",
+        "Restart",
+        "AdvanceTime",
+        "UpgradeFrom37",
+    ];
+    for kind in all {
+        assert!(
+            kinds.contains(kind),
+            "the generator never produced {kind}: {kinds:?}"
+        );
+    }
 }
 
 fn run_fixed(case: Case) -> Result<(), TestCaseError> {
@@ -654,6 +842,7 @@ fn review_1_an_upgrade_keeps_a_copy_the_server_forgot() {
         bump: false,
         mode: 0,
         upgrade_at: Some(4),
+        refuse_archive_reads: false,
         // The keeping connection's own sync reads the session keyword and stores the MODSEQ; the
         // server then forgets it without a bump, so the later sync reads nothing new.
         steps: vec![
@@ -679,6 +868,7 @@ fn review_3_one_rows_proof_doesnt_drop_the_shared_copy() {
         bump: false,
         mode: 0,
         upgrade_at: None,
+        refuse_archive_reads: false,
         steps: vec![
             Step::LocalSet(1, 0),
             Step::Replay(0, false),
@@ -703,6 +893,7 @@ fn a_set_after_a_clear_is_sent_so_the_users_last_action_wins() {
         bump: false,
         mode: 0,
         upgrade_at: None,
+        refuse_archive_reads: false,
         steps: vec![
             Step::LocalSet(1, 1),
             Step::Replay(0, false),

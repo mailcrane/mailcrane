@@ -113,6 +113,9 @@ Check (($r.Log -split "`n" | Where-Object { $_ -match 'shell reboot -p' }).Count
 # 2b. a failed capture leaves no stale image, and one bad PR doesn't stop the rest
 $stale = Join-Path $dir 'root/1/message-dark.png'
 Set-Content -LiteralPath $stale -Value 'old head'
+$staleThree = Join-Path $dir 'root/3/inbox-light.png'
+New-Item -ItemType Directory -Force (Split-Path $staleThree) | Out-Null
+Set-Content -LiteralPath $staleThree -Value 'old head'
 $env:FAKE_FAIL_SHOT = 'message-dark'
 $r = Run @('-Pr', '3,1,4', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
 Remove-Item Env:FAKE_FAIL_SHOT
@@ -120,6 +123,7 @@ Check (-not (Test-Path $stale)) 'a failed dark capture leaves no image from an e
 Check (Test-Path (Join-Path $dir 'root/1/message-light.png')) 'the other modes of that PR are still taken'
 Check ($r.Out -match '#1 .*PROBLEMS: .*message dark \(screencap failed\)') 'the summary says which capture failed'
 Check ($r.Out -match '#3: SKIPPED, head not readable') 'a PR whose head can''t be read is skipped'
+Check (-not (Test-Path $staleThree)) 'a PR skipped as unreadable keeps no screenshot from an earlier head'
 Check ($r.Out -match '#4 \(ccccccc.*SKIPPED, no CI APK') 'the PR after the bad ones is still handled'
 Check ($r.Code -ne 0) 'a run with a problem exits non-zero'
 
@@ -145,6 +149,14 @@ Set-Content -LiteralPath $bad -Value '{"emulators":[{"name":"l","port":5555,"loc
 $r = Run @('-Pr', '1', '-Config', $bad)
 Check ($r.Code -ne 0 -and $r.Out -match 'even console port') 'a local emulator on an odd port is refused'
 
+# 4b. the real emulator list is vm1 alone (VM 104 is gone), and the delete-for-good flow maps to the files it uses
+$realCfg = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'qa-emulators.json') -Raw | ConvertFrom-Json
+Check (@($realCfg.emulators).Count -eq 1 -and $realCfg.emulators[0].name -eq 'vm1') 'qa-emulators.json lists vm1 only'
+$realScreens = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../android/maestro/screens.json') -Raw | ConvertFrom-Json
+foreach ($f in 'MessageListScreen.kt', 'MessageListViewModel.kt', 'SelectionBar.kt', 'ThreadRow.kt') {
+    $rule = @($realScreens.paths | Where-Object { $_.match -like "*/$f" })
+    Check ($rule.Count -eq 1 -and @($rule[0].flows) -contains 'delete-for-good') "$f maps to the delete-for-good flow"
+}
 # 5. a dry run runs nothing
 $r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
 Check ($r.Code -eq 0 -and $r.Out -match "head $sha1" -and $r.Out -match 'screencap -> qa-artifacts/1/message-dark.png') 'the dry run shows the head and the screenshot set'

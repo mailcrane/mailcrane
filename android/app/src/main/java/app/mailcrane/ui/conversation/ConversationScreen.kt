@@ -48,7 +48,9 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.UndoSnackbarHost
@@ -74,8 +76,6 @@ import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -83,7 +83,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -118,8 +117,11 @@ class ConversationViewModel
          */
         val loadFailed: StateFlow<Boolean> = _loadFailed.asStateFlow()
 
-        // Before init: a failing first read sends a notice (#781).
-        private val _notices = Channel<Int>(Channel.BUFFERED)
+        /**
+         * One-off messages from swipes and failed reads, as string resources, held until shown (#1149). Before init:
+         * a failing first read sends a notice (#781).
+         */
+        val notices = PendingEvents<Int>()
 
         /**
          * The swipe settings (right, left): a conversation's messages swipe as list rows do (#552). `null` until
@@ -141,9 +143,6 @@ class ConversationViewModel
 
         // Set when the screen really closed (#815): what completes after that goes to the list.
         private var closed = false
-
-        /** One-off messages from swipes and failed reads, as string resources. */
-        val notices: Flow<Int> = _notices.receiveAsFlow()
 
         private val _moveTargets = MutableStateFlow<Pair<Long, List<FolderSummary>>?>(null)
 
@@ -233,7 +232,7 @@ class ConversationViewModel
                         message.id to
                         foldersOf(message.accountId).filter { it.takesMoves && it.id != message.folderId }
                 } catch (_: SyncFailure) {
-                    _notices.send(R.string.action_not_applied)
+                    notices.post(R.string.action_not_applied)
                 }
             }
         }
@@ -275,7 +274,7 @@ class ConversationViewModel
                     } catch (_: ActionFailure) {
                         false
                     }
-                if (!undone) _notices.send(R.string.swipe_undo_too_late)
+                if (!undone) notices.post(R.string.swipe_undo_too_late)
             }
         }
 
@@ -309,7 +308,7 @@ class ConversationViewModel
                         offerAccount = if (refused == null && undoable) accountId else it.offerAccount,
                     )
                 }
-                if (refused != null) _notices.send(refused)
+                if (refused != null) notices.post(refused)
             }
         }
 
@@ -326,7 +325,7 @@ class ConversationViewModel
                 // Said once per run of failures, not once per read while a sync keeps the database busy, so the
                 // notices never queue up ahead of an Undo (#798 review).
                 if (!_loadFailed.value) {
-                    _notices.send(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
+                    notices.post(if (e is SyncFailure.Failed) errorText(e.kind) else R.string.sync_error_storage)
                 }
                 _loadFailed.value = true
             }
@@ -389,9 +388,8 @@ fun ConversationScreen(
     LaunchedEffect(list) { list?.let { messages -> shown(messages.map { it.id }) } }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    LaunchedEffect(viewModel) {
-        viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
-    }
+    // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
+    CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
     // The newest offer only, for what is left of its own window: one left over from an earlier visit past
     // its window isn't shown (#572 review), and a same-frame Undo tap is never lost (#656, #679).
     LaunchedEffect(viewModel) {

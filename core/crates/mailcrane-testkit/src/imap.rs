@@ -938,7 +938,10 @@ async fn handle_imap_command(
             format!("* NAMESPACE {personal} NIL NIL\r\n{tag} OK NAMESPACE completed\r\n")
         }
         "NOOP" => "* 0 RECENT\r\n".to_string() + &format!("{tag} OK NOOP completed\r\n"),
-        "LOGOUT" => format!("{tag} OK LOGOUT completed\r\n"),
+        "LOGOUT" => {
+            mailbox.connection_logged_out(state.id).await;
+            format!("{tag} OK LOGOUT completed\r\n")
+        }
         "APPEND" => {
             // `APPEND <folder> [(<flags>)] {LITERAL}` (RFC 9051 §6.3.12).
             let folder = parts

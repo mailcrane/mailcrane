@@ -227,12 +227,24 @@ try {
     Write-Data $true
     Write-Items 'FLEET' $fleetStart
 
-    # #1038 review: an event run (BOARD_SYNC_ITEM) handles only its item and the issues its PR closes.
+    # #1038 review: a run for one item (BOARD_SYNC_ITEM, now by hand only: #1203) handles only it and the issues its PR closes.
     $env:BOARD_SYNC_ITEM = '1'
     $out = Invoke-Sync
     Remove-Item Env:BOARD_SYNC_ITEM
     $nums = @($w | ForEach-Object { if ($_ -match 'c=(?:PR|I)(\d+)') { $Matches[1] } elseif ($_ -match 'ITEM(\d+)') { $Matches[1] } } | Sort-Object -Unique)
-    Check ((($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $out -match 'an event run for #1: only #1, #101') "an event run writes only its PR and the issue it closes (got $($nums -join ','))"
+    Check ((($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $out -match 'a run for #1: only #1, #101') "a run for one item writes only its PR and the issue it closes (got $($nums -join ','))"
+
+    # #1203 review: an event run (BOARD_SYNC_FIRST) plans the whole board but writes its own PR and the issue
+    # it closes first, so a small -MaxWrites isn't spent elsewhere. k = the writes those two need.
+    $k = $w.Count
+    $out = Invoke-Sync @('-MaxWrites', "$k")
+    $plain = @($w | ForEach-Object { if ($_ -match 'c=(?:PR|I)(\d+)') { $Matches[1] } elseif ($_ -match 'ITEM(\d+)') { $Matches[1] } })
+    Check ((($plain | Where-Object { $_ -notin '1', '101' }).Count -gt 0)) "the fixture puts other writes before #1's in plan order (got $($plain -join ','))"
+    $env:BOARD_SYNC_FIRST = '1'
+    $out = Invoke-Sync @('-MaxWrites', "$k")
+    Remove-Item Env:BOARD_SYNC_FIRST
+    $nums = @($w | ForEach-Object { if ($_ -match 'c=(?:PR|I)(\d+)') { $Matches[1] } elseif ($_ -match 'ITEM(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+    Check ($w.Count -eq $k -and (($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $nums -contains '101' -and $out -match '#1, #101 first') "with $k writes, an event run for #1 writes #1 and #101 first (got $($nums -join ',')):`n$out"
 
     # A field the new board has no option for: the old board's item isn't deleted, so nothing is lost.
     $noDocs = (Board 'FLEET' 2 'Mailcrane fleet')

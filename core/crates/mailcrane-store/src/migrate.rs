@@ -44,6 +44,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0036_trusted_image_senders.sql"),
     include_str!("../migrations/0037_op_kept_copy.sql"),
     include_str!("../migrations/0038_colour_origin_and_session.sql"),
+    include_str!("../migrations/0039_kept_session_per_label.sql"),
     include_str!("../migrations/0040_outbox_draft_message_id.sql"),
 ];
 
@@ -358,7 +359,8 @@ mod tests {
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
-        // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053, #1023).
+        // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
+        // per-copy session columns are dropped again), 0040's (#1042).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(", rich_json TEXT, forward_of INTEGER", "")
@@ -378,8 +380,12 @@ mod tests {
                 ", in_mirror INTEGER NOT NULL DEFAULT 1 CHECK (in_mirror IN (0, 1))",
                 "",
             )
-            .replace(", kept_session INTEGER", "")
-            .replace(", local_kept_session INTEGER", "");
+            .replace(", kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
+            .replace(", local_kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
+            .replace(
+                ", draft_message_id TEXT, draft_server_folder_id INTEGER, draft_server_uid INTEGER",
+                "",
+            );
         for name in [
             "messages",
             "folders",

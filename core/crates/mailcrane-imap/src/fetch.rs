@@ -198,6 +198,38 @@ impl Session {
         self.selected.as_ref().map(|(_, info)| *info)
     }
 
+    /// The raw name of the folder selected now, or `None` when no folder is selected (#1129).
+    /// No command is sent.
+    pub fn selected_folder(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    /// Runs `work` with `other` selected, then selects again the folder that was selected
+    /// before, on every exit, `Ok` or `Err` (#1129). `work` gets what `other`'s `SELECT`
+    /// reported. If selecting the folder back fails, no folder counts as selected and this
+    /// returns an error (`work`'s own error first), so a caller never carries on believing it's
+    /// still in its folder. With nothing selected before, nothing is selected back.
+    pub async fn in_folder<T, E: From<ImapError>>(
+        &mut self,
+        other: &str,
+        work: impl AsyncFnOnce(&mut Session, SelectInfo) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let before = self.selected.as_ref().map(|(name, _)| name.clone());
+        let result = match self.select(other).await {
+            Ok(info) => work(self, info).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Some(before) = before {
+            if self.selected_folder() != Some(before.as_str()) {
+                if let Err(e) = self.select(&before).await {
+                    self.selected = None;
+                    return result.and(Err(e.into()));
+                }
+            }
+        }
+        result
+    }
+
     /// Like [`Session::select`], but when `raw_name` is already the selected
     /// folder of this session, returns what its `SELECT` reported without
     /// sending anything. For a reused connection that opens messages one

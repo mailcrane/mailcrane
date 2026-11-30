@@ -1721,11 +1721,13 @@ fn kept_here(s: &Setup) -> String {
         .local_keywords_json
 }
 
-/// #1112: a colour kept on this device "just in case" (no `\*`, RFC 9051 §7.1) stays, and keeps
-/// showing, when the server forgets the keyword with the session that stored it. (Dropping the
-/// copy once the server proves it keeps the keyword is #1129.)
+/// #1023, #1112: a colour kept on this device "just in case" (no `\*`, RFC 9051 §7.1) stays while
+/// the server only keeps it for a session: the same connection proves nothing, and once that
+/// connection ends the server forgets it, so a later sync doesn't drop the copy. When the keyword
+/// is on the server for good (another client stored it), a sync on a later connection reads it
+/// itself and drops the copy; a clear in another client then shows here.
 #[tokio::test]
-async fn a_kept_colour_stays_when_the_server_forgets_it_with_the_session() {
+async fn a_kept_colour_is_dropped_only_when_a_later_session_reads_it_for_good() {
     use crate::flags::{header_has, ColourLabel};
     let imap = FakeImap::builder()
         .user(USER, PASSWORD)
@@ -1753,15 +1755,421 @@ async fn a_kept_colour_stays_when_the_server_forgets_it_with_the_session() {
         },
         &events,
     );
-    replay_now(&imap, &s, &events, NOW + 3600).await;
+    let mut session = connect(&imap).await;
+    replay(&s.store, &mut session, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay");
     assert!(
         kept_here(&s).contains("$label2"),
         "kept on this device (#1000)"
     );
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_changes(s.inbox).await.expect("sync");
+    }
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "the same connection proves nothing"
+    );
+    session.logout().await;
+
+    // The server forgot it with the session: a later sync keeps the copy.
     sync_one(&imap, &s, &events, s.inbox).await;
     assert!(
         kept_here(&s).contains("$label2"),
         "the server forgot it: kept here"
     );
     assert!(header_has(&row(&s), ColourLabel::Work), "still shown");
+
+    // Another client stores it for good: a later connection reads it, and the copy goes.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", true)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        !kept_here(&s).contains("$label2"),
+        "proven, so dropped with its notice"
+    );
+    assert!(
+        header_has(&row(&s), ColourLabel::Work),
+        "shown from the server"
+    );
+
+    // A clear in another client then shows here.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", false)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        !header_has(&row(&s), ColourLabel::Work),
+        "a remote clear shows here"
+    );
+}
+
+/// #1129 item 1 (data corruption): the reconcile selects another folder to read a shared kept
+/// copy's flags there, and the server refuses that FETCH. The sync of INBOX must not go on in the
+/// other folder: INBOX's rows stay exactly INBOX's messages, no Archive message is stored as an
+/// INBOX row, and the session is left on INBOX (or fails) for IDLE.
+#[tokio::test]
+async fn a_refused_fetch_in_another_folder_never_files_its_messages_here() {
+    use crate::flags::ColourLabel;
+    let msg = |id: &str, subject: &str| {
+        format!(
+            "From: bob@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}@example.org>\r\n\r\nBody\r\n"
+        )
+        .into_bytes()
+    };
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![msg("shared", "Shared"), msg("i2", "Inbox 2")])
+        .folder(
+            "Archive",
+            vec![
+                msg("a1", "Archive 1"),
+                msg("a2", "Archive 2"),
+                msg("shared", "Shared"),
+                msg("a4", "Archive 4"),
+            ],
+        )
+        .quirk(Quirk::SessionOnlyKeywords)
+        // The reconcile's read of the shared copy in Archive (UID 3) is refused.
+        .fault(Fault::RefuseCommand {
+            folder: Some("Archive".into()),
+            text: "FETCH 3 (UID FLAGS)".into(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let archive = s.folder("Archive");
+    let events = Events::default();
+    sync_one(&imap, &s, &events, archive).await;
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "kept on this device, so a candidate"
+    );
+
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        // It may fail (the refused read), but never misfile.
+        let _ = syncer.sync_folder(s.inbox).await;
+    }
+    let subjects: std::collections::BTreeSet<String> = s
+        .store
+        .list_messages(s.inbox, 50, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect();
+    assert_eq!(
+        subjects,
+        ["Inbox 2", "Shared"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        "INBOX holds exactly INBOX's messages"
+    );
+    assert!(
+        session.selected_folder().is_none_or(|f| f == "INBOX"),
+        "left on INBOX or on nothing, never on Archive: {:?}",
+        session.selected_folder()
+    );
+    session.logout().await;
+}
+
+/// #1154 review 2: the reconcile reads a shared copy in Archive and selects INBOX again. Mail
+/// delivered to INBOX meanwhile shows in that SELECT, after the sync read INBOX's changes, and
+/// IDLE only reports what comes after it starts: the same sync stores it.
+#[tokio::test]
+async fn mail_delivered_during_the_reconcile_is_synced_at_once() {
+    use crate::flags::ColourLabel;
+    let msg = |id: &str, subject: &str| {
+        format!(
+            "From: bob@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}@example.org>\r\n\r\nBody\r\n"
+        )
+        .into_bytes()
+    };
+    let hold = mailcrane_testkit::Hold::new();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![msg("shared", "Shared"), msg("i2", "Inbox 2")])
+        .folder(
+            "Archive",
+            vec![
+                msg("a1", "Archive 1"),
+                msg("a2", "Archive 2"),
+                msg("shared", "Shared"),
+            ],
+        )
+        .quirk(Quirk::SessionOnlyKeywords)
+        // The reconcile's read of the shared copy in Archive (UID 3).
+        .fault(Fault::HoldOnce {
+            text: "FETCH 3 (UID FLAGS)".into(),
+            hold: hold.clone(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let archive = s.folder("Archive");
+    let events = Events::default();
+    let limit = std::time::Duration::from_secs(30);
+    tokio::time::timeout(limit, sync_one(&imap, &s, &events, archive))
+        .await
+        .expect("archive synced");
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    tokio::time::timeout(limit, replay_now(&imap, &s, &events, NOW + 3600))
+        .await
+        .expect("replayed");
+    assert!(kept_here(&s).contains("$label2"), "a candidate");
+
+    let mut session = connect(&imap).await;
+    let syncing = async {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_changes(s.inbox).await.expect("sync");
+    };
+    let delivering = async {
+        hold.reached().await;
+        imap.mailbox().deliver("INBOX", msg("late", "Late")).await;
+        hold.release();
+    };
+    tokio::time::timeout(limit, async { tokio::join!(syncing, delivering) })
+        .await
+        .expect("the reconcile reads Archive's copy, and the sync ends");
+    let subjects: std::collections::BTreeSet<String> = s
+        .store
+        .list_messages(s.inbox, 50, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect();
+    assert!(
+        subjects.contains("Late"),
+        "stored by this sync, not at the IDLE restart: {subjects:?}"
+    );
+    session.logout().await;
+}
+
+/// Syncs `folder` on a new connection, judging keeping sessions `ahead` of the clock (#1129).
+async fn sync_one_ahead(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    folder: FolderId,
+    ahead: std::time::Duration,
+) {
+    let mut session = connect(imap).await;
+    {
+        let config = SyncConfig {
+            session_clock_ahead: ahead,
+            ..SyncConfig::default()
+        };
+        let mut syncer = FolderSyncer::new(&s.store, &mut session, events, s.account, config);
+        syncer.sync_folder(folder).await.expect("sync");
+    }
+    session.logout().await;
+}
+
+/// #1129 item 3: a connection that drops without LOGOUT isn't an ended server session. The
+/// server keeps its session-only keyword until its autologout (at least 30 minutes, RFC 9051
+/// §5.4), so a new connection reading the keyword back proves nothing, and the kept copy stays.
+/// Once 30 minutes have passed and the server has forgotten it, the copy still stays (not proven);
+/// stored for good by another client, it then goes.
+#[tokio::test]
+async fn a_dropped_connection_proves_nothing_for_30_minutes() {
+    use crate::flags::{header_has, ColourLabel};
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    imap.mailbox().set_half_open_on_drop(true).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    {
+        // Kept on a connection that then drops (a network switch): no LOGOUT.
+        let mut session = connect(&imap).await;
+        replay(&s.store, &mut session, &events, s.account, NOW + 3600)
+            .await
+            .expect("replay");
+        drop(session);
+    }
+    // Let the fake notice the drop.
+    for _ in 0..50 {
+        if imap.mailbox().half_open_sessions().await == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(imap.mailbox().half_open_sessions().await, 1);
+    let thirty = mailcrane_imap::SERVER_AUTOLOGOUT;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "the half-open session still holds it: no proof"
+    );
+    // Thirty minutes on, the server's autologout has forgotten it: still not proven.
+    imap.mailbox().server_autologout().await;
+    sync_one_ahead(&imap, &s, &events, s.inbox, thirty).await;
+    assert!(kept_here(&s).contains("$label2"), "forgotten: kept here");
+    // Stored for good by another client: now it goes.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", true)
+        .await;
+    sync_one_ahead(&imap, &s, &events, s.inbox, thirty).await;
+    assert!(
+        !kept_here(&s).contains("$label2"),
+        "proven after 30 minutes"
+    );
+    let row = s
+        .store
+        .list_messages(s.inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.uid == 1)
+        .expect("message");
+    assert!(header_has(&row, ColourLabel::Work), "shown from the server");
+}
+
+/// #1129 item 2: two colours kept on two connections each keep their own. B (still open) keeps
+/// Personal, A keeps Work and logs out. A sync on a third connection may drop Work (A ended, the
+/// server holds it for good) but never Personal, whose keeping connection B is still open.
+#[tokio::test]
+async fn two_labels_kept_on_two_sessions_each_keep_their_own() {
+    use crate::flags::ColourLabel;
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let colour = |label| Action::ColourFlag { label, on: true };
+    act(&s, 1, colour(ColourLabel::Personal), &events);
+    let mut b = connect(&imap).await;
+    replay(&s.store, &mut b, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay on B");
+    act(&s, 1, colour(ColourLabel::Work), &events);
+    let mut a = connect(&imap).await;
+    replay(&s.store, &mut a, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay on A");
+    a.logout().await;
+    // Work is on the server for good now; Personal only for B's session.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", true)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    let kept = kept_here(&s);
+    assert!(!kept.contains("$label2"), "Work: A ended, proven, dropped");
+    assert!(
+        kept.contains("$label3"),
+        "Personal: B is open, so kept: {kept}"
+    );
+    b.logout().await;
+    // B ended: the server forgot Personal; the copy is what shows it.
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(kept_here(&s).contains("$label3"), "never lost");
+}
+
+/// #1129 review nit 5: on a server that keeps the keyword for a session only, a kept copy can't
+/// be proven, so it isn't asked about again on every sync: two syncs on one connection, with no
+/// session ending between them, read its flags once; after another connection logs out, again.
+#[tokio::test]
+async fn an_unprovable_copy_is_asked_about_again_only_after_a_session_ends() {
+    use crate::flags::ColourLabel;
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    // Only command names are recorded: count each sync's UID FETCHes. With QRESYNC on and
+    // nothing changed, a sync sends none of its own, so any is the reconcile's read.
+    let fetches = |cmds: &[String]| cmds.iter().filter(|c| c.as_str() == "UID FETCH").count();
+    let mut session = connect(&imap).await;
+    let sync = async |session: &mut mailcrane_imap::Session| {
+        let before = fetches(&imap.received_commands().await);
+        let mut syncer =
+            FolderSyncer::new(&s.store, session, &events, s.account, SyncConfig::default());
+        syncer.sync_changes(s.inbox).await.expect("sync");
+        fetches(&imap.received_commands().await) - before
+    };
+    sync(&mut session).await;
+    sync(&mut session).await;
+    assert_eq!(
+        sync(&mut session).await,
+        0,
+        "no session ended: not asked again"
+    );
+    // Another connection logs out: a new ended session, so it's asked again.
+    connect(&imap).await.logout().await;
+    assert_eq!(sync(&mut session).await, 1, "asked again");
+    assert!(kept_here(&s).contains("$label2"), "still kept");
+    session.logout().await;
 }

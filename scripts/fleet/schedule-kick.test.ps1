@@ -3,7 +3,7 @@
 Tests schedule-kick.ps1 (#1166) with a fake gh: each workflow's run list comes from a JSON file, and each
 dispatch is logged instead of run. Nothing reaches GitHub.
 
-- board-sync: success 40 min ago dispatches; 5 min ago doesn't; a run in progress with a success 3 h ago
+- board-sync: only schedule and dispatch runs count, not PR or issue event runs (#1203); success 40 min ago dispatches; 5 min ago doesn't; a run in progress with a success 3 h ago
   doesn't (over an hour in flight is a STUCK row); no runs at all dispatches; a newest completed run that
   failed is never dispatched, only a FAILING row; a cancelled run is neither a success nor in flight; an
   unreadable list is a WARNING row and no dispatch; a dispatch gh refuses is a WARNING row.
@@ -30,7 +30,10 @@ if (`$args[0] -eq 'run' -and `$args[1] -eq 'list') {
     if (-not (Test-Path -LiteralPath `$file)) { '[]'; exit 0 }
     `$text = Get-Content -Raw -LiteralPath `$file
     if (`$text.Trim() -eq 'FAIL') { exit 1 }
-    `$text; exit 0
+    # --limit, as gh does: the newest N (the files list newest first).
+    `$limit = [int]`$args[[array]::IndexOf(`$args, '--limit') + 1]
+    `$all = @((`$text | ConvertFrom-Json) | ForEach-Object { `$_ })
+    ConvertTo-Json -InputObject @(`$all | Select-Object -First `$limit) -Depth 5; exit 0
 }
 if (`$args[0] -eq 'workflow' -and `$args[1] -eq 'run') {
     if (Test-Path -LiteralPath (Join-Path `$dir "refuse-`$(`$args[2])")) { exit 1 }
@@ -41,10 +44,10 @@ exit 1
 "@
 
 $now = [datetime]::Parse('2026-11-30T10:00:00Z').ToUniversalTime()
-function Run([string] $Status, [string] $Conclusion, [double] $MinutesAgo, [double] $Took = 1) {
+function Run([string] $Status, [string] $Conclusion, [double] $MinutesAgo, [double] $Took = 1, [string] $Event = 'schedule') {
     $created = $now.AddMinutes(-$MinutesAgo)
     [pscustomobject]@{
-        status = $Status; conclusion = $Conclusion
+        status = $Status; conclusion = $Conclusion; event = $Event
         createdAt = $created.ToString('yyyy-MM-ddTHH:mm:ssZ')
         updatedAt = $created.AddMinutes($Took).ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
@@ -83,6 +86,20 @@ try {
     Check ((Board $r) -eq 1 -and $r.Out -match 'BOARD-SYNC dispatched \(last success 40 min ago\)') "40 min: one dispatch and its row (got $(Board $r)): $($r.Out)"
     Check ($r.Dispatched -match '--ref main' -and $r.Code -eq 0) "the dispatch is --ref main, exit 0 (got $($r.Code)): $($r.Dispatched)"
     Check ($r.Dispatched.Count -eq 1) "fresh advisories and nightly aren't dispatched (got $($r.Dispatched -join '; '))"
+
+    # #1203: an event run's success 5 min ago doesn't make board-sync fresh; only schedule and dispatch runs
+    # count, so the stale schedule success 40 min ago dispatches.
+    Reset-All; Set-Runs 'board-sync.yml' @((Run 'completed' 'success' 5 -Event 'pull_request_target'), (Run 'completed' 'success' 7 -Event 'issues'), (Run 'completed' 'success' 41))
+    $r = Invoke-Kick
+    Check ((Board $r) -eq 1 -and $r.Out -match 'last success 40 min ago') "event runs don't count (got $(Board $r)): $($r.Out)"
+    # Board-sync's list is read 100 deep, so 20 event runs can't hide the schedule runs.
+    Reset-All; Set-Runs 'board-sync.yml' (@(1..25 | ForEach-Object { Run 'completed' 'success' $_ -Event 'pull_request_target' }) + @(Run 'completed' 'success' 26))
+    $r = Invoke-Kick
+    Check ((Board $r) -eq 0) "a schedule success behind 25 event runs is still seen (got $(Board $r)): $($r.Out)"
+    # A dispatched run counts like a scheduled one.
+    Reset-All; Set-Runs 'board-sync.yml' @((Run 'completed' 'success' 5 -Event 'workflow_dispatch'))
+    $r = Invoke-Kick
+    Check ((Board $r) -eq 0) "a dispatched success 5 min ago is fresh (got $(Board $r)): $($r.Out)"
 
     # Success 5 min ago: nothing, and no row.
     Reset-All; Set-Runs 'board-sync.yml' @((Run 'completed' 'success' 5))

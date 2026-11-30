@@ -15,7 +15,7 @@ A script decides, the same way every time (`scripts/fleet/board-route.ps1`):
 
 ## Nothing to do by hand
 
-The boards keep themselves up to date. `.github/workflows/board-sync.yml` runs on every issue and pull request change, and every 30 minutes:
+The boards keep themselves up to date. `.github/workflows/board-sync.yml` runs every 15 minutes, and when a pull request is merged, closed, reopened, marked ready or turned back into a draft, or an issue is closed or reopened (#1203). A run started by one of those changes writes that item first and stops after 5 writes; the rest waits for the next scheduled run. It:
 
 - puts each issue and pull request on its board, and takes it off the other one;
 - sets its **Status** and **Seat** (below);

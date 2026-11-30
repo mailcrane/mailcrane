@@ -1193,6 +1193,95 @@ fn a_clears_origin_survives_a_restart() -> R {
     Ok(())
 }
 
+/// #1112 at the store: the copies a sync may prove (P3 left to the store), each listing every row
+/// it shows on (P4) and the connection that kept it (P2, for the caller); a malformed keyword list
+/// on one row breaks neither the candidates nor a clear (review 7); dropping one clears every row.
+#[test]
+fn kept_colour_candidates_and_their_drop() -> R {
+    use mailcrane_store::ColourLabel::{Personal, Work};
+    let f = fixture(Store::open_in_memory()?)?;
+    let [shared, headerless, busy] = [f.messages[0], f.messages[1], f.messages[2]];
+    // A second copy of `shared` in the archive, with the same Message-ID.
+    let mut copy = header(f.archive, 7);
+    copy.message_id_header = header(f.inbox, shared.uid).message_id_header;
+    let copy_id = f.store.upsert_message_header(&copy)?;
+    let mut h = header(f.inbox, headerless.uid);
+    h.message_id_header = None;
+    f.store.upsert_message_header(&h)?;
+    f.store
+        .set_local_colour_in_session(f.inbox, &[shared], Work, true, 7)?;
+    f.store
+        .set_local_colour(f.inbox, &[headerless], Work, true)?; // before 0038: no session
+    f.store
+        .set_local_colour_in_session(f.inbox, &[busy], Personal, true, 9)?;
+    // P3: a clear of Personal queued on `busy`, so it isn't a candidate.
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Personal),
+        f.inbox,
+        None,
+        &[busy],
+        100,
+    )?;
+    f.store
+        .set_local_colour_in_session(f.inbox, &[busy], Personal, true, 9)?;
+    // Review 7: a malformed list on another row.
+    let mut broken = header(f.inbox, 9);
+    broken.keywords_json = "not json [".into();
+    let broken_id = f.store.upsert_message_header(&broken)?;
+
+    let candidates = f.store.kept_colour_candidates(f.inbox)?;
+    let shared_c = candidates
+        .iter()
+        .find(|c| c.header.is_some())
+        .ok_or("the shared copy")?;
+    assert_eq!(shared_c.label, Work);
+    assert_eq!(shared_c.kept_session, Some(7));
+    let mut rows: Vec<_> = shared_c.rows.iter().map(|r| r.message_id).collect();
+    rows.sort();
+    let mut want = vec![shared.message_id, copy_id];
+    want.sort();
+    assert_eq!(rows, want, "both copies, in both folders (P4)");
+    let alone = candidates
+        .iter()
+        .find(|c| c.header.is_none())
+        .ok_or("the headerless copy")?;
+    assert_eq!((alone.kept_session, alone.rows.len()), (None, 1));
+    assert!(
+        !candidates.iter().any(|c| c.label == Personal),
+        "a copy with an op queued for its label isn't a candidate (P3)"
+    );
+    // A clear on the malformed row still queues.
+    let broken_m = OpMessage {
+        message_id: broken_id,
+        uid: 9,
+    };
+    assert!(f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::RemoveKeyword(Work),
+            f.inbox,
+            None,
+            &[broken_m],
+            101
+        )?
+        .is_some());
+
+    assert!(
+        f.store.drop_kept_colour(shared_c)?,
+        "nothing changed since: dropped"
+    );
+    assert!(!kept(&f.store, shared.message_id)?.contains("$label2"));
+    assert!(
+        !kept(&f.store, copy_id)?.contains("$label2"),
+        "every row of the shared copy"
+    );
+    assert!(f.store.drop_kept_colour(alone)?);
+    assert!(!kept(&f.store, headerless.message_id)?.contains("$label2"));
+    Ok(())
+}
+
 /// Whether `message` shows colour `label`: in the server mirror or kept on this device.
 fn shows(
     store: &Store,
@@ -1210,4 +1299,212 @@ fn shows(
             .local_keywords_json
             .to_ascii_lowercase()
             .contains(&keyword))
+}
+
+/// #1129 item 2: the connection that kept a colour is recorded per colour, so keeping a second
+/// colour on another connection leaves the first colour's as it was, on a shared copy and on a
+/// row without a Message-ID alike.
+#[test]
+fn each_labels_keeping_session_is_its_own() -> R {
+    use mailcrane_store::ColourLabel::{Personal, Work};
+    let f = fixture(Store::open_in_memory()?)?;
+    let [shared, headerless] = [f.messages[0], f.messages[1]];
+    let mut h = header(f.inbox, headerless.uid);
+    h.message_id_header = None;
+    f.store.upsert_message_header(&h)?;
+    for m in [shared, headerless] {
+        f.store
+            .set_local_colour_in_session(f.inbox, &[m], Work, true, 7)?;
+        f.store
+            .set_local_colour_in_session(f.inbox, &[m], Personal, true, 9)?;
+    }
+    let sessions = |label| -> Result<Vec<(bool, Option<i64>)>, mailcrane_store::StoreError> {
+        let c = f.store.kept_colour_candidates(f.inbox)?;
+        Ok(c.iter()
+            .filter(|c| c.label == label)
+            .map(|c| (c.header.is_some(), c.kept_session))
+            .collect())
+    };
+    let mut work = sessions(Work)?;
+    work.sort();
+    assert_eq!(
+        work,
+        [(false, Some(7)), (true, Some(7))],
+        "Work's own connection"
+    );
+    let mut personal = sessions(Personal)?;
+    personal.sort();
+    assert_eq!(personal, [(false, Some(9)), (true, Some(9))]);
+    Ok(())
+}
+
+/// #1129 item 2: an Undo or a refusal that puts a kept copy back leaves its keeping connection as
+/// it was: an Undo is never proof the copy was kept again.
+#[test]
+fn undo_keeps_each_labels_keeping_session() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    f.store
+        .set_local_colour_in_session(f.inbox, &[m], Work, true, 7)?;
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Work),
+        f.inbox,
+        None,
+        &[m],
+        100,
+    )?;
+    assert!(f.store.cancel_queued(m.message_id)?.is_some(), "Undo");
+    let refused = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::RemoveKeyword(Work),
+            f.inbox,
+            None,
+            &[m],
+            101,
+        )?
+        .ok_or("queued")?;
+    f.store.fail_op(refused)?;
+    let c = f.store.kept_colour_candidates(f.inbox)?;
+    assert_eq!(
+        c.iter()
+            .map(|c| (c.label, c.kept_session))
+            .collect::<Vec<_>>(),
+        [(Work, Some(7))],
+        "back, with the connection that kept it"
+    );
+    Ok(())
+}
+
+/// #1129 item 4: the drop checks, in its own transaction, that nothing changed since the
+/// candidate was read: the colour kept again on another connection, or an op queued for it,
+/// and it skips; then a fresh read drops it.
+#[test]
+fn drop_rechecks_the_keeping_session() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    f.store
+        .set_local_colour_in_session(f.inbox, &[m], Work, true, 7)?;
+    let stale = f
+        .store
+        .kept_colour_candidates(f.inbox)?
+        .pop()
+        .ok_or("candidate")?;
+    // A replay on another open connection keeps it again in the meantime.
+    f.store
+        .set_local_colour_in_session(f.inbox, &[m], Work, true, 8)?;
+    assert!(
+        !f.store.drop_kept_colour(&stale)?,
+        "the session changed: skipped"
+    );
+    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+
+    let fresh = f
+        .store
+        .kept_colour_candidates(f.inbox)?
+        .pop()
+        .ok_or("candidate")?;
+    assert_eq!(fresh.kept_session, Some(8));
+    // The user queues a set in the meantime (P3).
+    f.store.queue_op(
+        f.account,
+        OpKind::AddKeyword(Work),
+        f.inbox,
+        None,
+        &[m],
+        100,
+    )?;
+    assert!(!f.store.drop_kept_colour(&fresh)?, "an op queued: skipped");
+    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+    Ok(())
+}
+
+/// #1154 review 3: a copy that shows up in another folder between the read and the drop wasn't
+/// read, so the drop skips; a fresh read lists it.
+#[test]
+fn drop_rechecks_the_copys_rows() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    f.store
+        .set_local_colour_in_session(f.inbox, &[m], Work, true, 7)?;
+    let stale = f
+        .store
+        .kept_colour_candidates(f.inbox)?
+        .pop()
+        .ok_or("candidate")?;
+    assert_eq!(stale.rows.len(), 1);
+    // A sync of the archive stores a copy with the same Message-ID in the meantime.
+    let mut copy = header(f.archive, 7);
+    copy.message_id_header = header(f.inbox, m.uid).message_id_header;
+    f.store.upsert_message_header(&copy)?;
+    assert!(
+        !f.store.drop_kept_colour(&stale)?,
+        "a row nobody read: skipped"
+    );
+    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+    let fresh = f
+        .store
+        .kept_colour_candidates(f.inbox)?
+        .pop()
+        .ok_or("candidate")?;
+    assert_eq!(fresh.rows.len(), 2, "both copies, to be read");
+    assert!(f.store.drop_kept_colour(&fresh)?);
+    Ok(())
+}
+
+/// #1129 item 2, migration 0039: a copy's one recorded session (0038) goes to every colour it
+/// holds; a copy with none stays without.
+#[test]
+fn migration_0039_gives_each_colour_its_copys_session() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    {
+        let f = fixture(Store::open(&path)?)?;
+        let [a, b] = [f.messages[0], f.messages[1]];
+        f.store
+            .set_local_colour(f.inbox, &[a], mailcrane_store::ColourLabel::Work, true)?;
+        f.store
+            .set_local_colour(f.inbox, &[a], mailcrane_store::ColourLabel::Later, true)?;
+        f.store
+            .set_local_colour(f.inbox, &[b], mailcrane_store::ColourLabel::Work, true)?;
+    }
+    {
+        // Back to schema 38: one session per copy, 7 for `a`'s, none for `b`'s.
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
+             ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
+             ALTER TABLE local_colours ADD COLUMN kept_session INTEGER;
+             ALTER TABLE messages ADD COLUMN local_kept_session INTEGER;
+             PRAGMA user_version = 38;",
+        )?;
+        db.execute(
+            "UPDATE local_colours SET kept_session = 7 WHERE keywords_json LIKE '%label5%'",
+            [],
+        )?;
+    }
+    let store = Store::open(&path)?;
+    drop(store);
+    let db = rusqlite::Connection::open(&path)?;
+    let read = |like: &str| -> rusqlite::Result<(Option<i64>, Option<i64>, String)> {
+        db.query_row(
+            "SELECT json_extract(kept_sessions_json, '$.\"$label2\"'),              json_extract(kept_sessions_json, '$.\"$label5\"'), kept_sessions_json              FROM local_colours WHERE keywords_json LIKE ?1",
+            [like],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+    };
+    let (work, later, _) = read("%label5%")?;
+    assert_eq!(
+        (work, later),
+        (Some(7), Some(7)),
+        "each colour gets the copy's session"
+    );
+    let (_, _, none) = read("[\"$label2\"]")?;
+    assert_eq!(none, "{}", "no session stays none");
+    Ok(())
 }

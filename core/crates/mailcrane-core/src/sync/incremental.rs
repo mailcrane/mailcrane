@@ -26,8 +26,8 @@ use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
 use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
-use mailcrane_store::{RemoteApplied, RemoteFlags};
-use std::collections::HashSet;
+use mailcrane_store::{RemoteApplied, RemoteFlags, Store};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How a folder was brought up to date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,32 @@ fn to_rows(fetched: &FetchedFlags, high: u32) -> Vec<RemoteFlags> {
         .collect()
 }
 
+/// What a `SELECT` says that a sync must catch up with: new mail (`EXISTS`,
+/// `UIDNEXT`), other changes (`HIGHESTMODSEQ`) or renumbering (`UIDVALIDITY`).
+fn state(info: mailcrane_imap::SelectInfo) -> (u32, u32, u32, Option<u64>) {
+    (
+        info.uidvalidity,
+        info.uidnext,
+        info.exists,
+        info.highestmodseq,
+    )
+}
+
+/// Whether a `SELECT`'s answer shows changes after the stored sync state
+/// (#1154 review): another `UIDVALIDITY` or `UIDNEXT`, or a higher
+/// `HIGHESTMODSEQ` when both are known.
+pub(super) fn moved_on(
+    info: &mailcrane_imap::SelectInfo,
+    stored: &mailcrane_store::NewFolder,
+) -> bool {
+    let uidvalidity = stored.uidvalidity.and_then(|v| u32::try_from(v).ok());
+    let uidnext = stored.uidnext.and_then(|v| u32::try_from(v).ok());
+    let modseq = stored.highestmodseq.and_then(|v| u64::try_from(v).ok());
+    uidvalidity != Some(info.uidvalidity)
+        || uidnext != Some(info.uidnext)
+        || matches!((info.highestmodseq, modseq), (Some(now), Some(then)) if now > then)
+}
+
 fn log_skipped(fetched: &FetchedFlags) {
     for uid in &fetched.skipped {
         // Only the UID is logged, never what the server sent.
@@ -119,8 +145,144 @@ impl FolderSyncer<'_> {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
                 Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
             }
+            let before = self.session.selected_info();
+            self.reconcile_kept_colours(folder).await;
+            // #1154 review: a shared copy's other folder is read through `in_folder`,
+            // which selects this one again. That SELECT can report mail that came after
+            // the changes above were read, so the folder is synced once more then.
+            let after = self.session.selected_info();
+            // An error here is the sync's own (what the first pass stored stands), so the
+            // caller sees a broken connection at once.
+            if after.is_some() && after.map(state) != before.map(state) {
+                let again = self.sync_strategy(folder).await?;
+                report.new = report.new.saturating_add(again.new);
+                report.changed = report.changed.saturating_add(again.changed);
+            }
         }
         Ok(report)
+    }
+
+    /// Drops the colours kept on this device that the server proved it keeps
+    /// for good (#1023, #1112). Best effort: a copy left now is looked at again
+    /// on the next sync.
+    pub(super) async fn reconcile_kept_colours(&mut self, folder: FolderId) {
+        if let Err(e) = self.reconcile_kept_colours_inner(folder).await {
+            tracing::warn!(folder = folder.0, error = %e, "kept colours not reconciled yet");
+        }
+    }
+
+    /// The proof (#1112, spec on #1023), for each copy a sync of `folder` may prove:
+    /// - P2: the connection that kept it has ended (an unknown one, from before 0038, counts as
+    ///   ended, but is never proof by itself);
+    /// - P3: nothing is queued or owed for it (left out by the store);
+    /// - P1 and P4: this connection's own `UID FETCH (FLAGS)` of every row of the copy, here and
+    ///   in the other folders a shared copy is in, lists the label. The mirror is never proof: an
+    ///   add writes it before the server answers.
+    async fn reconcile_kept_colours_inner(&mut self, folder: FolderId) -> Result<(), SyncError> {
+        let me = self.session.id();
+        // P2, as #1129 corrects it: the server has surely ended the session that kept the copy
+        // (a clean LOGOUT, or 30 minutes after a drop: RFC 9051 §5.4), never this one.
+        let now = std::time::Instant::now() + self.config.session_clock_ahead;
+        // #1129 nit 5: a copy not proven is tried again only once another session has ended
+        // since its last try, so a server without `\*` isn't asked on every sync and IDLE wake.
+        let epoch = mailcrane_imap::sessions_ended(now);
+        let candidates: Vec<_> = self
+            .store
+            .kept_colour_candidates(folder)?
+            .into_iter()
+            .filter(|c| unproven_at(self.store, c) != Some(epoch))
+            .filter(|c| match c.kept_session {
+                // Kept before 0038: by an earlier run of the app.
+                None => mailcrane_imap::earlier_run_ended(now),
+                Some(k) => {
+                    let k = u64::try_from(k).unwrap_or(u64::MAX);
+                    k != me && mailcrane_imap::session_ended(k, now)
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut wanted: BTreeMap<FolderId, Vec<u32>> = BTreeMap::new();
+        for c in &candidates {
+            for row in &c.rows {
+                wanted.entry(row.folder).or_default().push(row.uid);
+            }
+        }
+        // The flags this connection reads now, by (folder, UID). This folder first, while it's
+        // selected; another folder is selected only for a shared copy's other rows, through
+        // `in_folder`, which selects this one again on every exit, error or not (#1129), so the
+        // sync that called this never goes on in another folder.
+        let mut read: HashMap<(FolderId, u32), Vec<String>> = HashMap::new();
+        // Folders renumbered since they were stored (#1154 review 6): nothing was read there, and
+        // their next sync makes the rows readable, so a copy with a row there isn't backed off.
+        // A folder that's gone or refuses SELECT is backed off like any unproven copy, until
+        // another session ends, rather than selected on every sync (round 3).
+        let mut unread: HashSet<FolderId> = HashSet::new();
+        let order: Vec<FolderId> = std::iter::once(folder)
+            .chain(wanted.keys().copied().filter(|f| *f != folder))
+            .collect();
+        for f in order {
+            let Some(uids) = wanted.get(&f) else { continue };
+            let mut uids = uids.clone();
+            uids.sort_unstable();
+            uids.dedup();
+            if f == folder {
+                for (uid, flags) in read_flags(self.session, &uids).await? {
+                    read.insert((f, uid), flags);
+                }
+                continue;
+            }
+            let Some(row) = self.store.get_folder(f)? else {
+                continue;
+            };
+            let stored = row.details.uidvalidity.and_then(|v| u32::try_from(v).ok());
+            let fetched = self
+                .session
+                .in_folder(&row.details.remote_name, async |s, info| {
+                    // Renumbered since: its UIDs mean other messages, so nothing there proves
+                    // anything.
+                    if Some(info.uidvalidity) != stored {
+                        return Ok::<_, SyncError>(None);
+                    }
+                    read_flags(s, &uids).await.map(Some)
+                })
+                .await;
+            let fetched = match fetched {
+                Ok(fetched) => fetched,
+                // Back in this folder (in_folder came back): that folder's rows stay unread, so
+                // no copy with a row there is proven now, and the others go on.
+                Err(e) if self.check_selected(folder).is_ok() => {
+                    tracing::warn!(folder = f.0, error = %e, "kept colours not read there now");
+                    continue;
+                }
+                // Not back: nothing more runs on this session.
+                Err(e) => return Err(e),
+            };
+            let Some(fetched) = fetched else {
+                unread.insert(f);
+                continue;
+            };
+            for (uid, flags) in fetched {
+                read.insert((f, uid), flags);
+            }
+        }
+        for c in &candidates {
+            let proven = c.rows.iter().all(|row| {
+                read.get(&(row.folder, row.uid)).is_some_and(|flags| {
+                    flags
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(c.label.keyword()))
+                })
+            });
+            if proven {
+                // Skipped if anything changed since it was read (#1129 item 4).
+                self.store.drop_kept_colour(c)?;
+            } else if !c.rows.iter().any(|row| unread.contains(&row.folder)) {
+                note_unproven(self.store, c, epoch);
+            }
+        }
+        Ok(())
     }
 
     /// Re-reads the flags of `folder`'s owed messages that nothing is queued
@@ -491,6 +653,7 @@ impl FolderSyncer<'_> {
         if expunged.is_empty() && rows.is_empty() {
             return Ok(RemoteApplied::default());
         }
+        self.check_selected(folder)?;
         let applied = self.store.apply_remote_changes(folder, expunged, rows)?;
         let changed = applied.changed;
         if applied.held_back > 0 {
@@ -573,4 +736,63 @@ pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Reads the flags of exactly `uids` in the folder selected now, OWED_PER_FETCH at a time.
+async fn read_flags(
+    session: &mut mailcrane_imap::Session,
+    uids: &[u32],
+) -> Result<Vec<(u32, Vec<String>)>, SyncError> {
+    let mut out = Vec::new();
+    for chunk in uids.chunks(OWED_PER_FETCH) {
+        let fetched = session.uid_fetch_flags_of(chunk).await?;
+        out.extend(fetched.updates.into_iter().map(|u| (u.uid, u.flags)));
+    }
+    Ok(out)
+}
+
+/// A kept copy, as the back-off knows it: the database (by [`Store::cache_scope`], so two
+/// stores never mix: #1154 review 5; an in-memory store's scope is its own, a file's is its
+/// path), account, Message-ID or row, label (#1129 nit 5).
+type CopyKey = (String, i64, String, &'static str);
+
+/// The copies a reconcile couldn't prove, with [`mailcrane_imap::sessions_ended`] at the time.
+/// In memory only: after a restart every copy is tried once more.
+static UNPROVEN: std::sync::Mutex<Vec<(CopyKey, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// At most this many copies are remembered; the oldest go first.
+const UNPROVEN_MAX: usize = 4096;
+
+fn copy_key(store: &Store, c: &mailcrane_store::KeptCandidate) -> CopyKey {
+    let id = match &c.header {
+        Some(h) => format!("h:{h}"),
+        None => format!("m:{}", c.rows.first().map_or(0, |r| r.message_id.0)),
+    };
+    (
+        store.cache_scope().to_owned(),
+        c.account.0,
+        id,
+        c.label.keyword(),
+    )
+}
+
+fn unproven_at(store: &Store, c: &mailcrane_store::KeptCandidate) -> Option<usize> {
+    let key = copy_key(store, c);
+    UNPROVEN
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, e)| *e)
+}
+
+fn note_unproven(store: &Store, c: &mailcrane_store::KeptCandidate, epoch: usize) {
+    let key = copy_key(store, c);
+    if let Ok(mut all) = UNPROVEN.lock() {
+        all.retain(|(k, _)| *k != key);
+        if all.len() >= UNPROVEN_MAX {
+            all.remove(0);
+        }
+        all.push((key, epoch));
+    }
 }

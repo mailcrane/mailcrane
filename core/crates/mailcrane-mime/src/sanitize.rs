@@ -26,6 +26,7 @@
 
 mod colour;
 mod css_number;
+mod hidden;
 mod policy;
 mod visible;
 
@@ -34,6 +35,8 @@ const MAX_NESTING: usize = 1024;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use ammonia::Builder;
 
@@ -153,6 +156,9 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
         .collect();
 
     let prefix_for_filter = cid_prefix.clone();
+    // Set when any style could undo `visibility:hidden` below it (#1188).
+    let unhides = Arc::new(AtomicBool::new(false));
+    let unhides_in_filter = Arc::clone(&unhides);
     let cleaned = Builder::empty()
         .tags(tags)
         .clean_content_tags(clean_content)
@@ -163,11 +169,16 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
         .link_rel(Some("noopener noreferrer"))
         .strip_comments(true)
         .attribute_filter(move |element, attribute, value| {
+            if attribute == "style" && hidden::may_unhide(value) {
+                unhides_in_filter.store(true, Ordering::Relaxed);
+            }
             filter_attribute(element, attribute, value, prefix_for_filter.as_deref())
         })
         .clean(html.as_unsanitised_str())
         .to_string();
 
+    // Hidden subtrees go before the image stage, so nothing in them loads (#1188).
+    let cleaned = hidden::drop_hidden(&cleaned, !unhides.load(Ordering::Relaxed));
     let mut counts = Counts::default();
     let html = process_images(&cleaned, opts, cid_prefix.as_deref(), &mut counts);
     // The HTML parser drops a leading byte-order mark but can leave one behind
@@ -506,7 +517,16 @@ fn filter_attribute<'a>(
         }
         (_, "style") => {
             let filtered = filter_style(value, element == "img");
-            (!filtered.is_empty()).then_some(Cow::Owned(filtered))
+            // Content its sender hid is marked here and removed after
+            // cleaning, never shown (#1188); the mark keeps the filtered
+            // style in case it stays.
+            let mark = match hidden::hides_element(element, value) {
+                hidden::Hiding::No => "",
+                hidden::Hiding::Yes => hidden::HIDDEN_MARK,
+                hidden::Hiding::Visibility => hidden::VISIBILITY_MARK,
+            };
+            (!filtered.is_empty() || !mark.is_empty())
+                .then(|| Cow::Owned(format!("{mark}{filtered}")))
         }
         _ => Some(Cow::Borrowed(value)),
     }
@@ -1086,6 +1106,21 @@ fn squash_cid(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_css_filter_still_strips_hiding_styles() {
+        // #1188 removes hidden elements before this runs, so the integration
+        // tests no longer reach it with these; pin it here (#958, #967).
+        for style in [
+            "display:none",
+            "overflow:hidden",
+            "visibility:hidden",
+            "opacity:0",
+            "mso-hide:all",
+        ] {
+            assert_eq!(filter_style(style, false), "", "{style}");
+        }
+    }
     use proptest::prelude::*;
 
     fn opts(allow_remote_content: bool) -> SanitizeOptions {

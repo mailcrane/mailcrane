@@ -1,0 +1,53 @@
+# The qa-gate listener for QA's own status (#866, #1199). A `status` event can't be filtered at the
+# trigger, so every commit status in the repository (mailbot-review/cleared, every mailbot-qa/*,
+# ci-ok, external checks) raises a run of whatever workflow listens. Here those runs land with every
+# job skipped, and qa-gate.yml's history shows only real gate runs (#1045).
+#
+# Only the fleet account's mailbot-qa/passed starts the job (checked at job level from the event's
+# sender, so any other status takes no runner). The event names a commit, not a PR, so the job looks
+# up the open PR whose head it is and dispatches qa-gate.yml for it. A commit that is no open PR's
+# head does nothing. It checks out nothing and runs nothing from the PR; the sha is checked as hex and
+# passed through env.
+name: QA gate from status
+
+on:
+  status: # zizmor: ignore[dangerous-triggers] filtered to the fleet account's mailbot-qa/passed; nothing from the PR is checked out or run
+
+permissions: {}
+
+jobs:
+  from-status:
+    # QA's mailbot-qa/passed (#866): find the PR whose head it is and dispatch the gate for it. Only a
+    # status from the fleet account starts it, in any state: the gate itself decides whether it is still
+    # a pass, so a pass QA takes back re-runs it too. `==` ignores case on strings; the gate's own check
+    # (pr_checks.py) compares the login exactly and fails closed. A head that exists only on a fork may
+    # not be listed by the commits API: the fleet opens same-repository branches, so that isn't handled.
+    if: >-
+      github.repository == 'mailcrane/mailcrane' &&
+      github.event.context == 'mailbot-qa/passed' &&
+      vars.FLEET_ACCOUNT != '' &&
+      github.event.sender.login == vars.FLEET_ACCOUNT
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Only to dispatch qa-gate.yml for one PR.
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Dispatch qa-gate for the PR whose head QA passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          STATUS_SHA: ${{ github.event.sha }}
+        run: |
+          set -eu
+          case "$STATUS_SHA" in
+            "" | *[!0-9a-f]*) echo "::error title=qa-gate::the status event's sha isn't hex"; exit 1 ;;
+          esac
+          prs="$(gh api "repos/$REPO/commits/$STATUS_SHA/pulls" \
+            --jq ".[] | select(.state == \"open\" and .head.sha == \"$STATUS_SHA\") | .number")"
+          if [ -z "$prs" ]; then echo "$STATUS_SHA is no open PR's head: nothing to do"; exit 0; fi
+          for pr in $prs; do
+            gh workflow run qa-gate.yml --repo "$REPO" --ref main -f pr="$pr"
+            echo "dispatched qa-gate for #$pr"
+          done

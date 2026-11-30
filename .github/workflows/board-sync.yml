@@ -14,7 +14,9 @@
 # (scripts/fleet/schedule-kick.ps1, #1166).
 #
 # It checks out main, never a PR's branch, and runs nothing from a PR: PR data is
-# read through the API as data. It runs on a schedule and by hand only (#1031).
+# read through the API as data, and no event field reaches a run: line. That is
+# why pull_request_target is safe here (#1203): it gives the app's secret to
+# fork PRs' events too, but nothing from the PR is checked out or run.
 #
 # Token: the roadmap GitHub App's (#599), minted only in this job with Projects
 # write (organisation) and read access to the repository; the action masks it
@@ -23,25 +25,40 @@
 # from the repository variable FLEET_ACCOUNT.
 name: Board sync
 
-# Every 15 minutes and by hand, no longer on each issue and PR event (#1031): events
-# started about 130 runs an hour, 120 of them cancelled in this one concurrency
-# group, competing with CI for runners. Each run reconciles the whole board, so
-# nothing waits more than 15 minutes.
+# On the state changes the board shows (#1203): a PR merged or closed, reopened,
+# marked ready or turned back into a draft, and an issue closed or reopened.
+# GitHub skipped every scheduled run on 30 Nov from 10:05, so merges waited for
+# pr-sweep's kick. Not on every issue and PR event (#1031): opened, edited,
+# labeled and synchronize started about 130 runs an hour. Labels (needs-qa) and
+# new items still wait for the cron, the backstop, or schedule-kick.
 on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] main's script only; nothing from the PR is checked out or run
+    types: [closed, reopened, ready_for_review, converted_to_draft]
+  issues:
+    types: [closed, reopened]
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions: {}
 
-# One run at a time: each run reconciles everything, so a queued one is enough.
+# One run at a time in each of two groups: each run reconciles everything, so a
+# queued one is enough. GitHub keeps one run going and one queued per group,
+# and a newer run replaces the queued one, so five merges in a minute make at
+# most two runs. Event runs have their own group (#1203 review), so one never
+# replaces a queued cron or schedule-kick run, which carries a big move on with
+# its larger write cap. Not keyed by the PR or issue: that would run every
+# event at once. So an event run can overlap a cron run: a short burst of at
+# most 5 more writes, and both write the same idempotent values.
 concurrency:
-  group: board-sync
+  group: board-sync-${{ (github.event_name == 'pull_request_target' || github.event_name == 'issues') && 'events' || 'all' }}
   cancel-in-progress: false
 
 jobs:
   sync:
-    if: github.repository == 'mailcrane/mailcrane'
+    # Not for a fork's PR (#1203 review): its close and reopen events would start
+    # runs nobody limits; the cron picks those up.
+    if: github.repository == 'mailcrane/mailcrane' && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     # Writes are paced (board-sync.ps1 -WritePauseMs) so a big move, like the first run after #1015,
     # doesn't trip GitHub's secondary limit; a run that times out carries on where the next one starts.
@@ -89,6 +106,14 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
-          # An event run handles only its issue or PR (rule 128); a scheduled or hand run, the whole boards.
-          BOARD_SYNC_ITEM: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
-        run: scripts/fleet/board-sync.ps1
+          # An event run writes its own PR or issue (and the issues that PR closes) first, so its 5
+          # writes go to the merge or close that started it (#1203 review). A number only: not a filter.
+          BOARD_SYNC_FIRST: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
+        # Every run reconciles the whole boards, an event run too (#1203): a queued run that a newer
+        # event replaced would lose its own item. Only fields that differ are written, so an event run
+        # usually writes one to three (a merge: the PR and its issue to Done), and it stops at 5. The
+        # cron's runs stop at 60: 4 an hour make at most 240 writes, which leaves rule 128's 300 an hour
+        # room for a dozen event runs that hit their cap. Bigger work waits for the cron.
+        run: |
+          $max = if ($env:GITHUB_EVENT_NAME -in @('pull_request_target', 'issues')) { 5 } else { 60 }
+          scripts/fleet/board-sync.ps1 -MaxWrites $max
