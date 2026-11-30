@@ -34,6 +34,12 @@ interface DebugTools {
     fun setComposeLoadHold(on: Boolean) {}
 }
 
+/**
+ * How long the compose load hold lasts when it's on (#453): long enough to look and to hear TalkBack, short of the
+ * 30 s load timeout. The debug tools hold for it, and the switch's description shows it.
+ */
+const val COMPOSE_LOAD_HOLD_MS = 5_000L
+
 /** Release builds: no debug tools. */
 object NoDebugTools : DebugTools {
     override val available: Boolean = false

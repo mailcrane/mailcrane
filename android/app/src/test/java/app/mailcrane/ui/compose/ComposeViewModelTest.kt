@@ -566,17 +566,25 @@ class ComposeViewModelTest {
         scheduler.advanceTimeBy(200)
         scheduler.runCurrent()
         assertFalse("loaded after the hold", vm.state.value.loadingContent)
+        // The draft really arrived: the flag clears on a failed load too.
+        assertEquals("Held", vm.state.value.subject)
+        assertEquals(null, vm.state.value.error)
     }
 
     @Test
     fun releaseBuildsNeverHold() {
-        // #453: NoDebugTools, what release builds bind, holds for 0 and ignores being turned on.
+        // #453: NoDebugTools, what release builds bind (release DebugToolsModule), holds for 0 and ignores being
+        // turned on; a view model given it loads at once.
         NoDebugTools.setComposeLoadHold(true)
         assertEquals(0L, NoDebugTools.composeLoadHoldMs)
         val core = FakeCore()
         core.drafts[50] = ComposeDraft(1, listOf("bob@example.net"), emptyList(), emptyList(), "Now", "Body")
-        val vm = ComposeViewModel(core, FakeAppSettings()).apply { start(1, draft = DraftRequest(draftId = 50)) }
+        val vm =
+            ComposeViewModel(core, FakeAppSettings(), debugTools = NoDebugTools).apply {
+                start(1, draft = DraftRequest(draftId = 50))
+            }
         assertFalse(vm.state.value.loadingContent)
+        assertEquals("Now", vm.state.value.subject)
     }
 
     @Test

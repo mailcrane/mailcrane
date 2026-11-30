@@ -27,6 +27,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
+import app.mailcrane.debug.COMPOSE_LOAD_HOLD_MS
 import app.mailcrane.debug.DebugTools
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -228,8 +229,9 @@ private fun HoldComposeLoadsItem(viewModel: DebugToolsViewModel) {
     ListItem(
         headlineContent = { Text(stringResource(R.string.settings_hold_compose_loads)) },
         supportingContent = {
+            val seconds = (COMPOSE_LOAD_HOLD_MS / 1_000).toInt()
             Text(
-                stringResource(R.string.settings_hold_compose_loads_summary),
+                pluralStringResource(R.plurals.settings_hold_compose_loads_summary, seconds, seconds),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         },
