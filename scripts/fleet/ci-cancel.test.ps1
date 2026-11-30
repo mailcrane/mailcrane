@@ -40,8 +40,7 @@ foreach ($job in $builds) {
     Check ($sibling -match "(?m)^    if: failure\(\) && needs\.$([regex]::Escape($job))\.result == 'failure' && github\.event_name != 'push'\s*$") "cancel-on-$job runs only when $job itself failed, never on a push"
     Check ($sibling -match '(?m)^      actions: write\s*$') "cancel-on-$job may cancel the run"
     Check ($sibling -notmatch 'actions/checkout' -and $sibling -notmatch 'cargo|gradle|pwsh -File') "cancel-on-$job checks out and runs nothing of the PR's"
-    Check ($sibling -match '(?s)::error title=Failed: .*?gh run cancel "\$RUN" --repo "\$REPO" \|\|\s*
-\s*echo "::warning::') "cancel-on-$job says it before cancelling (the cancel stops it), and a fork's refusal is a warning"
+    Check ($sibling -match '(?s)::error title=Failed: .*?gh run cancel "\$RUN" --repo "\$REPO" \|\|\s*echo "::warning::') "cancel-on-$job says it before cancelling (the cancel stops it), and a fork's refusal is a warning"
 }
 # No permissions map repeats a key: GitHub rejects the whole workflow then, and CI doesn't run at all
 # (#1108 self-review).

@@ -696,11 +696,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: lint::lint failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::lint failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: lint::lint failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   cancel-on-test:
     needs: test
@@ -717,11 +716,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: test::test failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::test failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: test::test failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   cancel-on-android-lint:
     needs: android-lint
@@ -738,11 +736,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: android-lint::android-lint failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::android-lint failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: android-lint::android-lint failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   cancel-on-android-test:
     needs: android-test
@@ -759,11 +756,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: android-test::android-test failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::android-test failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: android-test::android-test failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   cancel-on-android-apk:
     needs: android-apk
@@ -780,11 +776,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: android-apk::android-apk failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::android-apk failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: android-apk::android-apk failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   cancel-on-windows:
     needs: windows
@@ -801,11 +796,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: windows::windows failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::windows failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: windows::windows failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   cancel-on-fleet:
     needs: fleet
@@ -822,11 +816,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          if gh run cancel "$RUN" --repo "$REPO"; then
-            echo "::error title=Failed: fleet::fleet failed; the rest of the run was cancelled to save time"
-          else
-            echo "::warning::fleet failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
-          fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: fleet::fleet failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   ci-ok:
     if: always()
