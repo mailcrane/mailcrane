@@ -12,22 +12,28 @@
     pr_checks.py qa-stale PR_FILES PUSHED_FILES
                                        prints `stale` when a push changed the PR's own app code, so QA's
                                        labels no longer hold; `fresh` otherwise
-    pr_checks.py [--warn] rule123 DIFF BODY LABELS
-                                       fails if the diff adds a `pub` field or `pub enum` variant in
-                                       store, core or ffi and the body has no `## Paths (rule 123)` table
-                                       (#1077, fleet rule 123), unless labelled no-new-field
-    pr_checks.py [--warn] fixture FILES BODY LABELS
-                                       fails if mailcrane-mime's MIME code changed with no fixture under
-                                       tests/fixtures/mime/, unless labelled no-fixture with a
-                                       `No fixture: <reason>` line in the body (#1077)
-    pr_checks.py migration-clash PR FILES MAIN_MIGRATIONS OPEN_PRS
-                                       fails if another open PR, opened earlier (a lower number), adds a
-                                       migration with a number this PR adds too (#1077, rule 126)
+    pr_checks.py [--warn] path-table STATUS BODY SPEC_PATHS DIFF LABELS AUTHOR
+                                       fails when fleet rule 123 needs a 'Path coverage' table (an added
+                                       store migration; a closed issue whose spec lists paths; a new pub
+                                       field or variant in store, core or ffi, waived by no-new-field)
+                                       and the body has none naming a test (#1077)
+    pr_checks.py [--warn] fixture STATUS LABELS BODY
+                                       fails if mailcrane-mime's code (not the sanitiser) changed with no
+                                       fixture added or changed under tests/fixtures/, unless labelled
+                                       no-fixture with a 'No fixture: <reason>' line (#1077)
+    pr_checks.py closes BODY           the issues the body closes, one per line (at most 4)
+    pr_checks.py spec-paths COMMENTS FLEET
+                                       prints true when spec's comment (by FLEET) on a closed issue
+                                       carries the '**Paths (rule 123)**' marker
+    pr_checks.py migration-clash PR STATUS MAIN_MIGRATIONS OPEN_PRS
+                                       fails if an older open PR adds a migration number this PR adds
+                                       (#1077, rule 126); warns when the open-PR list was cut short
 
 --warn prints the problem as a warning annotation and passes (a new check's first day).
-DIFF is `git diff --unified=100000` output (whole files, so a field's struct is known). BODY is a
-file with the PR's description. MAIN_MIGRATIONS lists main's migration files, one per line.
-OPEN_PRS is `gh pr list --json number,files` output.
+STATUS is `git diff --name-status --no-renames` output. DIFF is `git diff --unified=100000` output
+(whole files, so a field's struct is known). BODY is a file with the PR's description; it's only
+matched, never run or printed. COMMENTS is a JSON array of issue comments. MAIN_MIGRATIONS lists
+main's migration files, one per line. OPEN_PRS is {"complete": bool, "prs": [{number, added}]}.
 
 FILES is a file listing the changed paths, one per line. LABELS is a JSON array of the PR's current
 label names. CI calls these from .github/workflows/ci.yml and qa-gate.yml; the rules live here so they're tested
@@ -124,7 +130,8 @@ def fragment_problem(files, labels):
 
 NO_NEW_FIELD = "no-new-field"
 NO_FIXTURE = "no-fixture"
-RULE_123_HEADING = "## Paths (rule 123)"
+SPEC_PATHS_MARKER = "**Paths (rule 123)**"
+RERUN_HINT = "A body edit starts no CI run: edit the description, then `gh run rerun <run id> --failed`."
 
 # Where a new field must be carried through every path (fleet rule 123).
 RULE_123_DIRS = (
@@ -133,10 +140,18 @@ RULE_123_DIRS = (
     "core/crates/mailcrane-ffi/src/",
 )
 MIGRATIONS_DIR = "core/crates/mailcrane-store/migrations/"
+# auto-ready's docs-only paths (ci.yml), so the two exemptions agree.
+_DOCS_ONLY = re.compile(r"^(docs/|website/|\.claude/agents/|[^/]+\.md$)")
+_NOT_A_TEST = {"", "-", "todo", "n/a", "?"}
 
 
 def _is_rust_test(path):
     return "/tests/" in path or path.endswith(("/tests.rs", "_tests.rs"))
+
+
+def _strip_comments(body):
+    """The body without HTML comments (the template's), as auto-ready reads it."""
+    return re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
 
 
 def _code_part(line):
@@ -172,7 +187,7 @@ def new_fields(diff):
     found = []
     path = None
     kind, depth, new_item = None, 0, False
-    for raw in diff.splitlines():
+    for raw in (diff or "").splitlines():
         if raw.startswith("+++ "):
             name = raw[4:].strip()
             name = name[2:] if name.startswith("b/") else name
@@ -203,111 +218,185 @@ def new_fields(diff):
     return found
 
 
-def _has_paths_table(body):
-    """The body has the rule-123 heading with a Markdown table of at least one row under it."""
-    lines = (body or "").splitlines()
-    try:
-        start = next(i for i, l in enumerate(lines) if l.strip().lower() == RULE_123_HEADING.lower())
-    except StopIteration:
+def _cells(row):
+    cells = [c.strip() for c in row.strip().split("|")]
+    if cells and cells[0] == "":
+        cells = cells[1:]
+    if cells and cells[-1] == "":
+        cells = cells[:-1]
+    return cells
+
+
+def has_path_table(body):
+    """The body (HTML comments dropped) has a `Path coverage` heading (any level; `Paths (rule 123)`
+    too) and, under it, a Markdown table with a data row whose last cell names a test."""
+    lines = _strip_comments(body).splitlines()
+    heading = re.compile(r"^\s*#{1,6}\s+.*(path coverage|paths \(rule 123\))", re.I)
+    start = next((i for i, l in enumerate(lines) if heading.match(l)), None)
+    if start is None:
         return False
-    rows, past_rule = 0, False
+    past_rule = False
     for line in lines[start + 1:]:
         t = line.strip()
         if t.startswith("#"):
             break
         if not t.startswith("|"):
             continue
-        if re.fullmatch(r"\|?(\s*:?-+:?\s*\|)+\s*:?-*:?\s*\|?", t):
+        if re.fullmatch(r"\|?(\s*:?-+:?\s*\|)+\s*(:?-+:?)?\s*\|?", t):
             past_rule = True
         elif past_rule:
-            rows += 1
-    return rows > 0
+            cells = _cells(t)
+            if cells and cells[-1].strip("` ").lower() not in _NOT_A_TEST:
+                return True
+    return False
 
 
-def rule123_problem(diff, body, labels):
-    """Why this PR fails the rule-123 check, or None."""
-    if NO_NEW_FIELD in labels:
+def _parse_status(lines):
+    """`git diff --name-status` lines as (status letter, path) pairs."""
+    out = []
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0]:
+            out.append((parts[0][0], parts[-1]))
+    return out
+
+
+def is_exempt(paths, author):
+    """auto-ready's self-review exemption: Renovate's PRs, and docs-only PRs (gh lists at most 100
+    files, so a list that long may be cut short and doesn't count as docs-only)."""
+    paths = [p for p in paths if p]
+    if author == "app/renovate":
+        return True
+    return 0 < len(paths) < 100 and all(_DOCS_ONLY.match(p) for p in paths)
+
+
+def closing_issues(body):
+    """The issues the body closes (`Closes|Fixes|Resolves #n`), at most 4, comments dropped."""
+    found = []
+    for n in re.findall(r"(?im)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", _strip_comments(body)):
+        if n not in found:
+            found.append(n)
+    return found[:4]
+
+
+def spec_lists_paths(comments, fleet):
+    """Whether one of these issue comments is spec's, by the fleet account, with the
+    `**Paths (rule 123)**` marker. Anyone else's comment never counts: the repository is public."""
+    if not fleet:
+        return False
+    for c in comments or []:
+        login = ((c.get("user") or {}).get("login")) or ""
+        body = c.get("body") or ""
+        if login != fleet or not body.lstrip().startswith("**mailbot.spec"):
+            continue
+        if any(l.lstrip().startswith(SPEC_PATHS_MARKER) for l in body.splitlines()):
+            return True
+    return False
+
+
+def path_table_problem(status, body, spec_paths, diff="", labels=(), author=""):
+    """Why this PR fails the rule-123 path-table check, or None (#1077). Required when the PR adds a
+    store migration, closes an issue whose spec lists paths, or adds a `pub` field or `pub enum`
+    variant to an existing item in store, core or ffi (unless labelled no-new-field: that trigger is
+    a heuristic). Satisfied by a `Path coverage` table naming a test."""
+    files = _parse_status(status)
+    if is_exempt([p for _, p in files], author):
         return None
-    fields = new_fields(diff)
-    if not fields or _has_paths_table(body):
+    triggers = []
+    migrations = [p for st, p in files if st == "A" and p.startswith(MIGRATIONS_DIR)]
+    if migrations:
+        triggers.append(f"it adds a store migration ({migrations[0]})")
+    if spec_paths:
+        triggers.append("an issue it closes has spec's '**Paths (rule 123)**' list")
+    if NO_NEW_FIELD not in labels:
+        fields = new_fields(diff)
+        if fields:
+            path, line = fields[0]
+            more = f" and {len(fields) - 1} more" if len(fields) > 1 else ""
+            triggers.append(f"it adds a field or variant ({path}: `{line}`{more})")
+    if not triggers or has_path_table(body):
         return None
-    path, line = fields[0]
-    more = f" (and {len(fields) - 1} more)" if len(fields) > 1 else ""
+    waiver = f" (for the field trigger only: label it '{NO_NEW_FIELD}' if nothing new is carried)" if all(
+        t.startswith("it adds a field") for t in triggers
+    ) else ""
     return (
-        f"This PR adds a new field or variant ({path}: `{line}`{more}). Fleet rule 123: list every "
-        f"path that must carry it, and the test covering each, under a '{RULE_123_HEADING}' heading "
-        f"as a table with at least one row, or label the PR '{NO_NEW_FIELD}' if nothing new is carried."
+        f"Fleet rule 123: {'; '.join(triggers)}, so the description needs a 'Path coverage' heading "
+        "with a table of every path that must carry it, the last column naming the test that covers "
+        f"it (not empty, -, TODO, n/a or ?){waiver}. {RERUN_HINT}"
     )
 
 
 def _is_mime_code(path):
     return (
         path.startswith("core/crates/mailcrane-mime/src/")
-        and path.endswith(".rs")
         and not _is_rust_test(path)
-        and not path.startswith(("core/crates/mailcrane-mime/src/sanitize/",))
+        and not path.startswith("core/crates/mailcrane-mime/src/sanitize/")
         and path != "core/crates/mailcrane-mime/src/sanitize.rs"
     )
 
 
-def fixture_problem(files, body, labels):
-    """Why this PR fails the MIME fixture check, or None (#1077). The sanitiser (HTML and CSS) is
-    not MIME, so it's left out."""
-    files = [f for f in files if f]
-    code = [f for f in files if _is_mime_code(f)]
-    if not code or any(f.startswith("tests/fixtures/mime/") for f in files):
+def fixture_problem(status, labels, body):
+    """Why this PR fails the MIME fixture check, or None (#1077, AGENTS.md §7). The sanitiser (HTML
+    and CSS) isn't MIME, so it's left out (the lead's call). A deleted fixture isn't a fixture."""
+    files = _parse_status(status)
+    code = [p for _, p in files if _is_mime_code(p)]
+    if not code:
+        return None
+    if any(st in ("A", "M", "R", "C") and p.startswith("tests/fixtures/") for st, p in files):
         return None
     reason = any(
-        l.strip().lower().startswith("no fixture:") and l.strip()[len("no fixture:"):].strip()
-        for l in (body or "").splitlines()
+        l.strip().lower().startswith("no fixture:") and len(l.strip()[len("no fixture:"):].strip()) >= 10
+        for l in _strip_comments(body).splitlines()
     )
     if NO_FIXTURE in labels and reason:
         return None
     if NO_FIXTURE in labels:
-        return f"The PR is labelled '{NO_FIXTURE}' but its description has no 'No fixture: <reason>' line."
+        return f"The PR is labelled '{NO_FIXTURE}' but its description has no 'No fixture: <reason>' line (at least 10 characters). {RERUN_HINT}"
+    if reason:
+        return f"The description gives a 'No fixture:' reason, but the PR isn't labelled '{NO_FIXTURE}': a label (a writer's act) waives the fixture, the body alone doesn't."
     return (
         f"This PR changes MIME code ({code[0]}{' and more' if len(code) > 1 else ''}) with no fixture "
-        f"under tests/fixtures/mime/ (AGENTS.md: a fixture for every MIME change). Add one, or label "
-        f"the PR '{NO_FIXTURE}' and add a line 'No fixture: <reason>' to its description."
+        f"added or changed under tests/fixtures/ (AGENTS.md §7). Add one, or label the PR '{NO_FIXTURE}' "
+        "and add a line 'No fixture: <reason>' to its description."
     )
 
 
 _MIGRATION = re.compile(r"^" + re.escape(MIGRATIONS_DIR) + r"(\d{4})_[^/]*\.sql$")
 
 
-def _migration_numbers(paths, main):
-    """The numbers of the migrations in `paths` that aren't on main."""
+def _numbers(paths):
     out = set()
     for p in paths:
         m = _MIGRATION.match(p or "")
-        if m and p not in main:
+        if m:
             out.add(int(m.group(1)))
     return out
 
 
-def migration_clash(pr, files, main_migrations, open_prs):
-    """Why this PR fails the migration-clash check, or None (#1077). Only the later PR (the higher
-    number, which took the number second) fails; the earlier one keeps it (fleet rule 126)."""
-    main = {p for p in main_migrations if p}
-    mine = _migration_numbers(files, main)
+def migration_clash_problem(pr, added, others, main_migrations=()):
+    """Why this PR fails the migration-clash check, or None (#1077, rule 126). pr-sweep's plan, so the
+    two never disagree: when open PRs add the same number, the oldest (lowest number) keeps it and
+    only the younger ones fail. `added` is this PR's added migration paths; `others` is
+    [{number, added}] for every other open PR, drafts included. A clash with main isn't checked here:
+    check_migrations.py (#685) fails it."""
+    mine = _numbers(added)
     if not mine:
         return None
-    taken = {int(m.group(1)) for m in map(_MIGRATION.match, main) if m}
+    taken = set(mine) | _numbers(main_migrations)
     clashes = []
-    for other in open_prs:
+    for other in others or []:
         number = other.get("number")
-        paths = [f.get("path", "") for f in other.get("files") or []]
-        theirs = _migration_numbers(paths, main)
+        theirs = _numbers(other.get("added") or [])
         taken |= theirs
-        if number is not None and number != pr and number < pr:
+        if isinstance(number, int) and number < pr:
             clashes += [(n, number) for n in sorted(mine & theirs)]
     if not clashes:
         return None
-    free = max(taken | mine) + 1
-    n, other = clashes[0]
+    n, older = min(clashes)
     return (
-        f"Migration {n:04d} is also added by #{other}, opened earlier, which keeps the number "
-        f"(fleet rule 126). Renumber this PR's migration to {free:04d}, the next free number."
+        f"#{older} already uses {n:04d} (it's the older PR, so it keeps the number; fleet rule 126). "
+        f"Take the next free number, {max(taken) + 1:04d} (pr-sweep's MIGRATION CLASH row gives it too). "
+        "A push to the older PR doesn't re-run this one, so pr-sweep's row stays the live view."
     )
 
 
@@ -398,14 +487,33 @@ def main(argv=None):
         return 0
     if command == "fragment" and len(rest) == 2:
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))
-    elif command == "rule123" and len(rest) == 3:
-        problem = rule123_problem(_read_text(rest[0]), _read_text(rest[1]), set(json.loads(rest[2])))
+    elif command == "path-table" and len(rest) == 6:
+        problem = path_table_problem(
+            _read_files(rest[0]),
+            _read_text(rest[1]),
+            rest[2] == "true",
+            _read_text(rest[3]),
+            set(json.loads(rest[4])),
+            rest[5],
+        )
     elif command == "fixture" and len(rest) == 3:
-        problem = fixture_problem(_read_files(rest[0]), _read_text(rest[1]), set(json.loads(rest[2])))
+        problem = fixture_problem(_read_files(rest[0]), set(json.loads(rest[1])), _read_text(rest[2]))
+    elif command == "closes" and len(rest) == 1:
+        for n in closing_issues(_read_text(rest[0])):
+            print(n)
+        return 0
+    elif command == "spec-paths" and len(rest) == 2:
+        with open(rest[0], encoding="utf-8") as f:
+            comments = json.load(f)
+        print("true" if spec_lists_paths(comments, rest[1]) else "false")
+        return 0
     elif command == "migration-clash" and len(rest) == 4:
         with open(rest[3], encoding="utf-8") as f:
-            open_prs = json.load(f)
-        problem = migration_clash(int(rest[0]), _read_files(rest[1]), _read_files(rest[2]), open_prs)
+            listing = json.load(f)
+        added = [p for st, p in _parse_status(_read_files(rest[1])) if st == "A"]
+        problem = migration_clash_problem(int(rest[0]), added, listing.get("prs") or [], _read_files(rest[2]))
+        if not problem and not listing.get("complete", True):
+            print("::warning::The open-PR list was cut short (over 100 PRs or 100 files), so a clash with an older PR may be missed; pr-sweep's MIGRATION CLASH row is the live view.")
     elif command == "qa-passed" and len(rest) == 2:
         # qa-passed STATUSES_JSON FLEET_ACCOUNT: prints true or false.
         with open(rest[0], encoding="utf-8") as f:

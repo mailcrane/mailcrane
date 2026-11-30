@@ -261,10 +261,61 @@ jobs:
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$labels"
 
-      # Mechanical checks for review's most common misses (#1077). What they read: the PR's
-      # labels and description as they are now, its whole-file diff in store/core/ffi, main's
-      # migrations, and every open PR's files.
+      # Mechanical checks for review's most common misses (#1077). What they read, at run time (so a
+      # re-run after a body edit or a label sees it): the PR's labels, author and description, its
+      # changed files with their status, its whole-file diff in store/core/ffi, and spec's comments on
+      # the issues it closes. The description and comments are only matched, never run or printed.
       - name: Inputs for review's checks
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -eu
+          base="$(git rev-parse HEAD^1)"
+          gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]' > "$RUNNER_TEMP/labels.json"
+          gh pr view "$PR" --repo "$REPO" --json author --jq .author.login > "$RUNNER_TEMP/author.txt"
+          gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+          git diff --name-status --no-renames "$base" HEAD > "$RUNNER_TEMP/status.txt"
+          git diff --unified=100000 --no-renames "$base" HEAD -- \
+            core/crates/mailcrane-store/src core/crates/mailcrane-core/src core/crates/mailcrane-ffi/src \
+            > "$RUNNER_TEMP/rule123.diff"
+          git ls-tree --name-only "$base" core/crates/mailcrane-store/migrations/ > "$RUNNER_TEMP/main-migrations.txt"
+          # Spec's comments on the issues this PR closes (at most 4), for its '**Paths (rule 123)**' list.
+          echo '[]' > "$RUNNER_TEMP/comments.json"
+          for n in $(python3 scripts/pr_checks.py closes "$RUNNER_TEMP/body.md"); do
+            gh api --paginate "repos/$REPO/issues/$n/comments" --jq '.[] | {user: {login: .user.login}, body}' \
+              >> "$RUNNER_TEMP/comments.jsonl" || true
+          done
+          if [ -s "$RUNNER_TEMP/comments.jsonl" ]; then jq -s . "$RUNNER_TEMP/comments.jsonl" > "$RUNNER_TEMP/comments.json"; fi
+          python3 scripts/pr_checks.py spec-paths "$RUNNER_TEMP/comments.json" "${FLEET_ACCOUNT:-}" > "$RUNNER_TEMP/spec-paths.txt"
+
+      # Fleet rule 123: an added store migration, a closed issue whose spec lists paths, or a new pub
+      # field or variant in store, core or ffi needs a 'Path coverage' table naming a test per path
+      # (no-new-field waives only the field trigger). A warning for its first day (from 30 Nov 2026);
+      # then drop --warn.
+      - name: Rule 123 has its path table
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/pr_checks.py --warn path-table "$RUNNER_TEMP/status.txt" "$RUNNER_TEMP/body.md" \
+            "$(cat "$RUNNER_TEMP/spec-paths.txt")" "$RUNNER_TEMP/rule123.diff" \
+            "$(cat "$RUNNER_TEMP/labels.json")" "$(cat "$RUNNER_TEMP/author.txt")"
+
+      # AGENTS.md §7: a MIME change (not the sanitiser) adds or changes a fixture under tests/fixtures/,
+      # or carries the no-fixture label and a 'No fixture: <reason>' line. A warning for its first day
+      # (from 30 Nov 2026); then drop --warn.
+      - name: A MIME change has a fixture
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/pr_checks.py --warn fixture "$RUNNER_TEMP/status.txt" \
+            "$(cat "$RUNNER_TEMP/labels.json")" "$RUNNER_TEMP/body.md"
+
+      # Rule 126: of two open PRs adding the same migration number, the younger fails early (pr-sweep's
+      # MIGRATION CLASH plan; a clash with main is check_migrations.py's). Only for a PR that adds a
+      # migration; one GraphQL call (100 PRs with 100 files each; past that it warns, never fails).
+      - name: No older open PR has this migration number
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -272,41 +323,23 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -eu
-          base="$(git rev-parse HEAD^1)"
-          gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]' > "$RUNNER_TEMP/labels.json"
-          gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
-          git diff --unified=100000 --no-renames "$base" HEAD -- \
-            core/crates/mailcrane-store/src core/crates/mailcrane-core/src core/crates/mailcrane-ffi/src \
-            > "$RUNNER_TEMP/rule123.diff"
-          git ls-tree --name-only "$base" core/crates/mailcrane-store/migrations/ > "$RUNNER_TEMP/main-migrations.txt"
-          gh pr list --repo "$REPO" --state open --limit 200 --json number,files > "$RUNNER_TEMP/open-prs.json"
-
-      # A new `pub` field or `pub enum` variant in store, core or ffi needs the PR's
-      # "## Paths (rule 123)" table, or the no-new-field label (fleet rule 123). A warning for
-      # its first day (from 30 Nov 2026); then drop --warn.
-      - name: A new field lists its paths (rule 123)
-        if: github.event_name == 'pull_request'
-        run: |
-          python3 scripts/pr_checks.py --warn rule123 "$RUNNER_TEMP/rule123.diff" "$RUNNER_TEMP/body.md" \
-            "$(cat "$RUNNER_TEMP/labels.json")"
-
-      # A MIME change needs a fixture in tests/fixtures/mime/, or the no-fixture label and a
-      # "No fixture: <reason>" line. The sanitiser isn't MIME. A warning for its first day (from
-      # 30 Nov 2026); then drop --warn.
-      - name: A MIME change has a fixture
-        if: github.event_name == 'pull_request'
-        run: |
-          python3 scripts/pr_checks.py --warn fixture "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/body.md" \
-            "$(cat "$RUNNER_TEMP/labels.json")"
-
-      # Two open PRs adding the same migration number (three clashes on 29 Nov): the later PR
-      # (the higher number) fails and is told the next free number; the earlier keeps it (rule 126).
-      - name: No other open PR has this migration number
-        if: github.event_name == 'pull_request'
-        env:
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          python3 scripts/pr_checks.py migration-clash "$PR" "$RUNNER_TEMP/changed.txt" \
+          if ! grep -qE '^A[[:space:]]+core/crates/mailcrane-store/migrations/' "$RUNNER_TEMP/status.txt"; then
+            echo "this PR adds no migration: nothing to check"
+            exit 0
+          fi
+          gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { number files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } } }
+                }
+              }
+            }' --jq '.data.repository.pullRequests as $p | {
+              complete: (($p.pageInfo.hasNextPage | not) and ([$p.nodes[].files.pageInfo.hasNextPage] | all(. == false))),
+              prs: [$p.nodes[] | {number, added: [.files.nodes[] | select(.changeType == "ADDED" or .changeType == "RENAMED" or .changeType == "COPIED") | .path]}]
+            }' > "$RUNNER_TEMP/open-prs.json"
+          python3 scripts/pr_checks.py migration-clash "$PR" "$RUNNER_TEMP/status.txt" \
             "$RUNNER_TEMP/main-migrations.txt" "$RUNNER_TEMP/open-prs.json"
 
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,

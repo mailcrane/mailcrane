@@ -25,6 +25,18 @@ Self-review: done (<n> findings, <m> fixed)
 - [ ] Tested against a real provider: <!-- provider name only, never account details -->
 - [ ] UI change: screenshots attached (light, dark, large text)
 
+## Path coverage
+
+<!-- Fleet rule 123 (#1077). Required, and checked by CI, when the PR adds a store migration, closes an
+     issue whose spec lists "**Paths (rule 123)**", or adds a pub field or pub enum variant to an existing
+     type in store, core or ffi (the no-new-field label waives only that last one). One row per path that
+     must carry the new field, the last column naming the test that covers it. Delete the section otherwise.
+
+| path | test |
+|---|---|
+| drafts save/get | drafts::tests::priority_round_trips |
+-->
+
 ## QA recipe
 
 <!-- Only for a change under android/; delete this section otherwise. QA follows it step by step (#633), so

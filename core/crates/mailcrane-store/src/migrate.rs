@@ -942,4 +942,86 @@ mod tests {
         );
         Ok(())
     }
+
+    /// The folder's migrations against an array of their contents (#1077): numbered exactly
+    /// `1..=N` with no gap, as many entries as files, and entry `i` byte for byte the file numbered
+    /// `i + 1`. Files that aren't `.sql` are ignored. check_migrations.py (#685) checks numbers and
+    /// edits in CI; this catches a file left out of `MIGRATIONS` or pointing at the wrong one.
+    fn check_migrations(dir: &std::path::Path, migrations: &[&str]) -> Result<(), String> {
+        let mut files: Vec<(u32, std::path::PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let number = name
+                .split('_')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .ok_or_else(|| format!("{name}: no number"))?;
+            files.push((number, path));
+        }
+        files.sort();
+        for (i, (number, path)) in files.iter().enumerate() {
+            let want = u32::try_from(i + 1).map_err(|e| e.to_string())?;
+            if *number != want {
+                return Err(format!(
+                    "a gap: expected {want:04}, found {number:04} ({})",
+                    path.display()
+                ));
+            }
+        }
+        if files.len() != migrations.len() {
+            return Err(format!(
+                "{} migration files but {} entries in MIGRATIONS",
+                files.len(),
+                migrations.len()
+            ));
+        }
+        for (i, ((_, path), sql)) in files.iter().zip(migrations).enumerate() {
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            if text != *sql {
+                return Err(format!("MIGRATIONS[{i}] isn't {}", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_migrations_folder_and_the_array_agree() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        assert_eq!(check_migrations(&dir, MIGRATIONS), Ok(()));
+    }
+
+    #[test]
+    fn a_gap_a_missing_entry_and_a_wrong_entry_are_caught() -> R {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text);
+        write("0001_a.sql", "a")?;
+        write("0002_b.sql", "b")?;
+        write("README.md", "not a migration")?;
+        assert_eq!(
+            check_migrations(dir.path(), &["a", "b"]),
+            Ok(()),
+            "a non-.sql file is ignored"
+        );
+        let missing = check_migrations(dir.path(), &["a"])
+            .err()
+            .unwrap_or_default();
+        assert!(missing.contains("2 migration files but 1"), "{missing}");
+        let wrong = check_migrations(dir.path(), &["a", "a"])
+            .err()
+            .unwrap_or_default();
+        assert!(wrong.contains("MIGRATIONS[1]"), "{wrong}");
+        write("0004_d.sql", "d")?;
+        let gap = check_migrations(dir.path(), &["a", "b", "d"])
+            .err()
+            .unwrap_or_default();
+        assert!(gap.contains("expected 0003, found 0004"), "{gap}");
+        Ok(())
+    }
 }

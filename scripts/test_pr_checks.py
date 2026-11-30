@@ -110,25 +110,31 @@ class MainTests(unittest.TestCase):
 
     def test_the_new_commands_and_warn(self):
         d = tempfile.mkdtemp()
+
         def put(name, text):
             path = os.path.join(d, name)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             return path
-        diff = put("diff.txt", STRUCT_DIFF)
-        body = put("body.md", "")
-        files = put("files.txt", "core/crates/mailcrane-mime/src/auth.rs\n")
+
         m = "core/crates/mailcrane-store/migrations/"
+        status = put("status.txt", "A\t" + m + "0037_b.sql\nM\tcore/crates/mailcrane-mime/src/auth.rs\n")
+        body = put("body.md", "Closes #5\n")
+        diff = put("diff.txt", "")
         main = put("main.txt", m + "0036_a.sql\n")
-        mine = put("mine.txt", m + "0037_b.sql\n")
-        prs = put("prs.json", json.dumps([{"number": 1, "files": [{"path": m + "0037_c.sql"}]}]))
-        self.assertEqual(self.run_main("rule123", diff, body, "[]"), 1)
-        self.assertEqual(self.run_main("--warn", "rule123", diff, body, "[]"), 0, "a warning only")
-        self.assertEqual(self.run_main("rule123", diff, body, json.dumps(["no-new-field"])), 0)
-        self.assertEqual(self.run_main("fixture", files, body, "[]"), 1)
-        self.assertEqual(self.run_main("--warn", "fixture", files, body, "[]"), 0)
-        self.assertEqual(self.run_main("migration-clash", "2", mine, main, prs), 1)
-        self.assertEqual(self.run_main("migration-clash", "1", mine, main, prs), 0)
+        prs = put("prs.json", json.dumps({"complete": True, "prs": [{"number": 1, "added": [m + "0037_c.sql"]}]}))
+        cut = put("cut.json", json.dumps({"complete": False, "prs": []}))
+        comments = put("comments.json", json.dumps([]))
+        self.assertEqual(self.run_main("path-table", status, body, "false", diff, "[]", "someone"), 1)
+        self.assertEqual(self.run_main("--warn", "path-table", status, body, "false", diff, "[]", "x"), 0)
+        self.assertEqual(self.run_main("fixture", status, "[]", body), 1)
+        self.assertEqual(self.run_main("--warn", "fixture", status, "[]", body), 0)
+        self.assertEqual(self.run_main("closes", body), 0)
+        self.assertEqual(self.run_main("spec-paths", comments, "fleet"), 0)
+        self.assertEqual(self.run_main("migration-clash", "2", status, main, prs), 1)
+        self.assertEqual(self.run_main("migration-clash", "1", status, main, prs), 0)
+        self.assertEqual(self.run_main("migration-clash", "2", status, main, cut), 0, "a cut list only warns")
+
 
 
 STRUCT_DIFF = """diff --git a/core/crates/mailcrane-store/src/model.rs b/core/crates/mailcrane-store/src/model.rs
@@ -156,14 +162,14 @@ STRUCT_DIFF = """diff --git a/core/crates/mailcrane-store/src/model.rs b/core/cr
 +}
 """
 
+MIG = "core/crates/mailcrane-store/migrations/"
+TABLE = "## Path coverage (rule 123)\n\n| path | test |\n|---|---|\n| drafts save/get | drafts::tests::priority_round_trips |\n"
 
-class Rule123Tests(unittest.TestCase):
-    TABLE = "## Paths (rule 123)\n\n| path | test |\n|---|---|\n| drafts save | t1 |\n"
 
+class NewFieldTests(unittest.TestCase):
     def test_new_pub_fields_and_variants_on_existing_items_are_found(self):
-        found = pr_checks.new_fields(STRUCT_DIFF)
         self.assertEqual(
-            found,
+            pr_checks.new_fields(STRUCT_DIFF),
             [
                 ("core/crates/mailcrane-store/src/model.rs", "pub priority: Priority,"),
                 ("core/crates/mailcrane-store/src/model.rs", "Snoozed { until: i64 },"),
@@ -190,76 +196,119 @@ class Rule123Tests(unittest.TestCase):
         )
         self.assertEqual(len(pr_checks.new_fields(diff)), 1)
 
-    def test_the_check_wants_a_table_with_a_row_or_the_label(self):
-        self.assertIn("rule 123", pr_checks.rule123_problem(STRUCT_DIFF, "", set()))
-        self.assertIsNone(pr_checks.rule123_problem(STRUCT_DIFF, "Intro\n\n" + self.TABLE, set()))
-        self.assertIsNone(pr_checks.rule123_problem(STRUCT_DIFF, "", {"no-new-field"}))
-        header_only = "## Paths (rule 123)\n\n| path | test |\n|---|---|\n\n## Next\n| a | b |\n"
-        self.assertIsNotNone(pr_checks.rule123_problem(STRUCT_DIFF, header_only, set()), "no row")
-        self.assertIsNotNone(
-            pr_checks.rule123_problem(STRUCT_DIFF, "## Paths\n" + self.TABLE[20:], set()),
-            "another heading",
+
+class PathTableTests(unittest.TestCase):
+    MIGRATION = ["A\t" + MIG + "0037_x.sql", "M\tcore/crates/mailcrane-store/src/repo.rs"]
+
+    def problem(self, status=None, body="", spec=False, diff="", labels=(), author=""):
+        return pr_checks.path_table_problem(
+            self.MIGRATION if status is None else status, body, spec, diff, set(labels), author
         )
-        self.assertIsNone(pr_checks.rule123_problem("", "", set()), "nothing new")
+
+    def test_the_spec_table(self):
+        self.assertIn("store migration", self.problem(), "migration added, no section")
+        header_only = "## Path coverage\n\n| path | test |\n|---|---|\n"
+        self.assertIsNotNone(self.problem(body=header_only), "only the header and separator")
+        for empty in ("TODO", "-", "", "n/a", "?", "`TODO`"):
+            body = f"## Path coverage\n\n| path | test |\n|---|---|\n| send | {empty} |\n"
+            self.assertIsNotNone(self.problem(body=body), f"last cell {empty!r}")
+        self.assertIsNone(self.problem(body=TABLE), "a row naming a test")
+        self.assertIsNone(self.problem(body=TABLE.replace("## Path", "### Path")), "### heading")
+        self.assertIsNotNone(self.problem(body="<!--\n" + TABLE + "-->\n"), "only inside a comment")
+        for st in ("M", "D"):
+            self.assertIsNone(self.problem(status=[f"{st}\t{MIG}0003_x.sql"]), f"a migration {st}")
+        self.assertIn("spec", self.problem(status=["M\tcore/x.rs"], spec=True), "spec_paths, no migration")
+        self.assertIsNone(self.problem(status=["A\t" + MIG + "0037_x.sql", "M\tdocs/a.md"][1:], spec=True))
+
+    def test_docs_only_and_renovate_are_exempt(self):
+        self.assertIsNone(self.problem(status=["M\tdocs/fleet.md", "A\tREADME.md"], spec=True))
+        self.assertIsNone(self.problem(author="app/renovate"))
+        many = ["M\tdocs/x%d.md" % k for k in range(100)]
+        self.assertIsNotNone(self.problem(status=many, spec=True), "100 files may be cut short")
+
+    def test_the_field_trigger_and_its_label(self):
+        status = ["M\tcore/crates/mailcrane-store/src/model.rs"]
+        self.assertIn("field or variant", self.problem(status=status, diff=STRUCT_DIFF))
+        self.assertIn("no-new-field", self.problem(status=status, diff=STRUCT_DIFF))
+        self.assertIsNone(self.problem(status=status, diff=STRUCT_DIFF, labels=["no-new-field"]))
+        self.assertIsNone(self.problem(status=status, diff=STRUCT_DIFF, body=TABLE))
+        # The label waives only the field heuristic, never a migration.
+        self.assertIsNotNone(self.problem(labels=["no-new-field"]))
+
+    def test_the_problem_says_how_to_rerun(self):
+        self.assertIn("gh run rerun", self.problem())
+
+
+class SpecPathsTests(unittest.TestCase):
+    def test_closing_issues(self):
+        body = "Closes #12\nFixes #13, resolves #14\n<!-- Closes #99 -->\nCloses #15\nCloses #16\nCloses #12"
+        self.assertEqual(pr_checks.closing_issues(body), ["12", "13", "14", "15"])
+
+    def test_only_the_fleet_accounts_spec_comment_counts(self):
+        spec = {"user": {"login": "fleet"}, "body": "**mailbot.spec: spec.**\n\n**Paths (rule 123)**\n- drafts"}
+        self.assertTrue(pr_checks.spec_lists_paths([spec], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([dict(spec, user={"login": "someone"})], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([dict(spec, body="**mailbot.lead:** **Paths (rule 123)**")], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([dict(spec, body="**mailbot.spec:** no marker")], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([spec], ""), "no fleet account: nothing counts")
 
 
 class FixtureTests(unittest.TestCase):
-    MIME = "core/crates/mailcrane-mime/src/auth.rs"
+    SRC = "M\tcore/crates/mailcrane-mime/src/auth.rs"
 
-    def test_a_mime_change_needs_a_fixture(self):
-        self.assertIn("fixture", pr_checks.fixture_problem([self.MIME], "", set()))
+    def test_the_spec_cases(self):
+        self.assertIsNone(pr_checks.fixture_problem(["M\tcore/crates/mailcrane-mime/tests/parse.rs"], set(), ""))
+        self.assertIsNone(pr_checks.fixture_problem([self.SRC, "A\ttests/fixtures/mime/x.eml"], set(), ""))
+        self.assertIsNone(pr_checks.fixture_problem([self.SRC, "M\ttests/fixtures/mime/y.eml"], set(), ""))
+        self.assertIn("fixture", pr_checks.fixture_problem([self.SRC, "D\ttests/fixtures/mime/x.eml"], set(), ""))
+        self.assertIn("No fixture", pr_checks.fixture_problem([self.SRC], {"no-fixture"}, ""))
+        self.assertIn("No fixture", pr_checks.fixture_problem([self.SRC], {"no-fixture"}, "No fixture: short"))
+        self.assertIn("isn't labelled", pr_checks.fixture_problem([self.SRC], set(), "No fixture: a long enough reason"))
         self.assertIsNone(
-            pr_checks.fixture_problem([self.MIME, "tests/fixtures/mime/auth-x.eml"], "", set())
+            pr_checks.fixture_problem(
+                [self.SRC],
+                {"no-fixture"},
+                "No fixture: refactor, no behaviour change; the oracle is the parser-equivalence test",
+            )
         )
 
-    def test_the_label_needs_a_reason_in_the_body(self):
-        self.assertIn("No fixture", pr_checks.fixture_problem([self.MIME], "", {"no-fixture"}))
-        self.assertIn(
-            "No fixture", pr_checks.fixture_problem([self.MIME], "No fixture:   ", {"no-fixture"})
-        )
-        self.assertIsNone(
-            pr_checks.fixture_problem([self.MIME], "x\nNo fixture: a doc comment only\n", {"no-fixture"})
-        )
-
-    def test_the_sanitiser_tests_and_other_crates_dont_count(self):
+    def test_the_sanitiser_and_other_crates_dont_count(self):
         for path in (
             "core/crates/mailcrane-mime/src/sanitize.rs",
             "core/crates/mailcrane-mime/src/sanitize/visible.rs",
             "core/crates/mailcrane-mime/src/auth/tests.rs",
-            "core/crates/mailcrane-mime/tests/sanitize.rs",
             "core/crates/mailcrane-core/src/phishing.rs",
-            "",
         ):
-            self.assertIsNone(pr_checks.fixture_problem([path], "", set()), path)
+            self.assertIsNone(pr_checks.fixture_problem(["M\t" + path], set(), ""), path)
 
 
 class MigrationClashTests(unittest.TestCase):
-    M = "core/crates/mailcrane-store/migrations/"
-    MAIN = [M + "0035_draft_attachments.sql", M + "0036_trusted_image_senders.sql"]
+    MAIN = [MIG + "0035_draft_attachments.sql", MIG + "0036_trusted_image_senders.sql"]
 
-    def prs(self, *pairs):
-        return [{"number": n, "files": [{"path": self.M + f} for f in files]} for n, files in pairs]
-
-    def test_only_the_later_pr_fails_and_is_told_the_next_free_number(self):
-        open_prs = self.prs((1027, ["0037_colour.sql"]), (1040, ["0037_other.sql"]), (1050, ["0038_x.sql"]))
-        later = pr_checks.migration_clash(1040, [self.M + "0037_other.sql"], self.MAIN, open_prs)
-        self.assertIn("#1027", later)
+    def test_the_younger_pr_fails_and_is_told_the_next_free_number(self):
+        others = [{"number": 1027, "added": [MIG + "0037_colour.sql"]}, {"number": 1050, "added": [MIG + "0038_x.sql"]}]
+        later = pr_checks.migration_clash_problem(1040, [MIG + "0037_other.sql"], others, self.MAIN)
+        self.assertIn("#1027 already uses 0037", later)
         self.assertIn("0039", later, "after main's 0036 and the open PRs' 0037 and 0038")
-        self.assertIsNone(
-            pr_checks.migration_clash(1027, [self.M + "0037_colour.sql"], self.MAIN, open_prs),
-            "the earlier PR keeps its number",
-        )
+        older = [{"number": 1040, "added": [MIG + "0037_other.sql"]}]
+        self.assertIsNone(pr_checks.migration_clash_problem(1027, [MIG + "0037_colour.sql"], older, self.MAIN))
+
+    def test_29_novembers_clash_replayed(self):
+        # #950 and #978 both added 0033 on 29 Nov: the younger, #978, fails; #950 passes.
+        a950 = [MIG + "0033_draft_priority.sql"]
+        a978 = [MIG + "0033_trusted_image_senders.sql"]
+        self.assertIn("#950 already uses 0033", pr_checks.migration_clash_problem(978, a978, [{"number": 950, "added": a950}]))
+        self.assertIsNone(pr_checks.migration_clash_problem(950, a950, [{"number": 978, "added": a978}]))
 
     def test_no_clash_cases(self):
-        open_prs = self.prs((1027, ["0037_colour.sql"]))
-        self.assertIsNone(pr_checks.migration_clash(1040, ["core/x.rs"], self.MAIN, open_prs))
-        self.assertIsNone(pr_checks.migration_clash(1040, [self.M + "0038_y.sql"], self.MAIN, open_prs))
-        # A PR whose list still shows a migration main already has (a stale base) isn't a clash.
-        stale = self.prs((900, ["0036_trusted_image_senders.sql"]))
+        others = [{"number": 1027, "added": [MIG + "0037_colour.sql"]}]
+        self.assertIsNone(pr_checks.migration_clash_problem(1040, [], others), "adds no migration")
+        self.assertIsNone(pr_checks.migration_clash_problem(1040, [MIG + "0038_y.sql"], others), "different numbers")
+        self.assertIsNone(pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], []), "no other PR")
         self.assertIsNone(
-            pr_checks.migration_clash(1040, [self.M + "0036_trusted_image_senders.sql"], self.MAIN, stale)
+            pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], [{"number": 1027, "added": []}]),
+            "the other PR only modifies an old migration (not listed as added)",
         )
-        self.assertIsNone(pr_checks.migration_clash(1040, [self.M + "0037_a.sql"], self.MAIN, []))
 
 
 if __name__ == "__main__":
