@@ -1,5 +1,7 @@
 """Tests for scripts/pr_checks.py (#606). Run by `cargo xtask ci`'s design step."""
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -8,6 +10,19 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pr_checks  # noqa: E402
+
+
+def run_quiet(argv):
+    """pr_checks.main(argv) with its output captured, as (exit code, stdout).
+
+    A failing check prints a GitHub Actions `::error::` annotation, which is right for a real check but
+    turns into a red error in the CI log when a self-test does it on purpose (#1011: dev1 chased two such
+    errors inside a passing step). The tests read the annotation here instead, so a passing run shows none.
+    """
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = pr_checks.main(list(argv))
+    return code, out.getvalue()
 
 
 class LabelTests(unittest.TestCase):
@@ -78,7 +93,8 @@ class QaGateTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def run_main(self, *argv):
-        return pr_checks.main(list(argv))
+        code, self.last_output = run_quiet(argv)
+        return code
 
     def test_a_push_to_the_prs_app_code_makes_qa_stale(self):
         pr = ["android/app/src/main/kotlin/a/Inbox.kt", "android/app/src/test/kotlin/a/InboxTest.kt"]
@@ -99,11 +115,16 @@ class MainTests(unittest.TestCase):
             files = f.name
         try:
             self.assertEqual(self.run_main("fragment", files, json.dumps([])), 1)
+            # A real failing check still annotates: the line is there, only kept out of the log.
+            self.assertTrue(self.last_output.startswith("::error::"), self.last_output)
+            self.assertIn("changelog fragment", self.last_output)
             self.assertEqual(self.run_main("fragment", files, json.dumps(["no-changelog"])), 0)
+            self.assertNotIn("::error::", self.last_output)
             self.assertEqual(self.run_main("labels", files), 0)
         finally:
             os.unlink(files)
         self.assertEqual(self.run_main("qa-gate", json.dumps(["needs-qa"])), 1)
+        self.assertIn("::error::Waiting for QA", self.last_output)
         self.assertEqual(self.run_main("qa-gate", json.dumps(["needs-qa", "qa-verified"])), 0)
         self.assertEqual(self.run_main("nonsense"), 2)
         self.assertEqual(self.run_main("--warn"), 2)
@@ -368,10 +389,6 @@ class MigrationClashTests(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class QaStatusGateTests(unittest.TestCase):
     """#762: with QA's per-commit status given, the labels don't decide."""
 
@@ -385,8 +402,8 @@ class QaStatusGateTests(unittest.TestCase):
         self.assertIsNone(pr_checks.qa_gate_problem({"area:core"}, qa_passed=False))
 
     def test_the_command_takes_the_status(self):
-        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa", "qa-light"]', "false"]), 1)
-        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa"]', "true"]), 0)
+        self.assertEqual(run_quiet(["qa-gate", '["needs-qa", "qa-light"]', "false"])[0], 1)
+        self.assertEqual(run_quiet(["qa-gate", '["needs-qa"]', "true"])[0], 0)
 
 
 class QaPassedTests(unittest.TestCase):
@@ -502,7 +519,13 @@ class QueueGateTests(unittest.TestCase):
                 json.dump(self.pr(), f)
             with open(st_path, "w", encoding="utf-8") as f:
                 json.dump([], f)
-            self.assertEqual(pr_checks.main(["queue-gate", "7", pr_path, st_path, "fleet-account"]), 1)
+            code, out = run_quiet(["queue-gate", "7", pr_path, st_path, "fleet-account"])
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("::error::"), out)
             with open(st_path, "w", encoding="utf-8") as f:
                 json.dump([self.status(self.REVIEW)], f)
-            self.assertEqual(pr_checks.main(["queue-gate", "7", pr_path, st_path, "fleet-account"]), 0)
+            self.assertEqual(run_quiet(["queue-gate", "7", pr_path, st_path, "fleet-account"])[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
