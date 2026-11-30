@@ -63,6 +63,7 @@ private class FakeSendCore : ComposeCore {
     override suspend fun enqueueWithDelay(
         draft: ComposeDraft,
         delaySeconds: Int,
+        draftId: Long?,
     ): Long {
         hold?.await()
         if (refuse) throw SendFailure.AccountNotFound()

@@ -267,8 +267,8 @@ line two
     fn undo_send_keeps_every_compose_field() {
         let (_dir, path, account) = setup();
         let draft = full(account);
-        let outbox =
-            crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 30).expect("queued");
+        let outbox = crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 30, None)
+            .expect("queued");
         let crate::outbox::UndoSendOutcome::Draft { draft_id } =
             crate::outbox::undo_send(path.clone(), outbox).expect("undo")
         else {
@@ -287,8 +287,8 @@ line two
     fn editing_an_outbox_message_keeps_every_compose_field() {
         let (_dir, path, account) = setup();
         let draft = full(account);
-        let outbox =
-            crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 3_600).expect("queued");
+        let outbox = crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 3_600, None)
+            .expect("queued");
         let id = crate::outbox::edit_outbox(path.clone(), outbox).expect("edit");
         assert_eq!(get_draft(path, id).expect("read"), draft);
     }

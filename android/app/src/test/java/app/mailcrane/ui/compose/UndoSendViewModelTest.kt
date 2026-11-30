@@ -75,6 +75,7 @@ internal class FakeUndoCore(
     override suspend fun enqueueWithDelay(
         draft: ComposeDraft,
         delaySeconds: Int,
+        draftId: Long?,
     ): Long = 0
 
     override suspend fun listAccounts() = emptyList<AccountSummary>()

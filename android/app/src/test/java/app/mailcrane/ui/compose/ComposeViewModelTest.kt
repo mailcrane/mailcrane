@@ -157,13 +157,16 @@ class ComposeViewModelTest {
         }
 
         val delayed = mutableListOf<Pair<ComposeDraft, Int>>()
+        val delayedFrom = mutableListOf<Long?>()
 
         override suspend fun enqueueWithDelay(
             draft: ComposeDraft,
             delaySeconds: Int,
+            draftId: Long?,
         ): Long {
             onEnqueue()
             delayed += draft to delaySeconds
+            delayedFrom += draftId
             return 77
         }
 
@@ -1316,6 +1319,36 @@ class ComposeViewModelTest {
         assertEquals(ComposeResult.Undoable(77, 10, sentAt = 1_000), vm.state.value.result)
         assertEquals(10, core.delayed.single().second)
         assertNull("not sent directly", core.sent)
+    }
+
+    @Test
+    fun undoSendFromASavedDraftTellsTheOutboxWhichDraftItWas() {
+        // #1042: core keeps the draft's Message-ID, so Undo restores the same draft and its server copy is
+        // replaced, not doubled. Without a saved draft there is none to pass.
+        val core = FakeCore()
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Plans",
+                "Hi",
+                priority = Priority.NORMAL,
+            )
+        val vm =
+            ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10)).apply {
+                start(1, draft = DraftRequest(draftId = 50))
+            }
+        vm.send()
+        assertEquals(listOf<Long?>(50), core.delayedFrom)
+        assertEquals(listOf(50L), core.deleted)
+
+        val fresh = FakeCore()
+        val other = ComposeViewModel(fresh, FakeAppSettings(undoSendSeconds = 10)).apply { start(1) }
+        other.onRecipientInput(RecipientField.TO, "bob@example.net")
+        other.send()
+        assertEquals(listOf<Long?>(null), fresh.delayedFrom)
     }
 
     @Test

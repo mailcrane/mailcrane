@@ -97,6 +97,7 @@ private class FakeOutboxCore : ComposeCore {
     override suspend fun enqueueWithDelay(
         draft: ComposeDraft,
         delaySeconds: Int,
+        draftId: Long?,
     ): Long = 0
 
     override suspend fun scheduleMessage(

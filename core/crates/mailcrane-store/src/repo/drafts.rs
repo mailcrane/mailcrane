@@ -314,6 +314,12 @@ impl Store {
         Ok(draft)
     }
 
+    /// The draft's Message-ID (without angle brackets), if it exists, without
+    /// reading its files.
+    pub fn draft_message_id(&self, id: DraftId) -> Result<Option<String>, StoreError> {
+        Ok(self.draft_row(id)?.map(|d| d.message_id_header))
+    }
+
     /// The account a draft belongs to, if it exists (without reading its files).
     pub fn draft_account(&self, id: DraftId) -> Result<Option<AccountId>, StoreError> {
         Ok(self.draft_row(id)?.map(|d| d.account_id))
