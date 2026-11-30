@@ -1,0 +1,1 @@
+merge.ps1 and pr_checks.py's self-review check refuses when scripts/fleet/self-review.pattern is missing or empty, as auto-ready does, and merge.ps1 reads the pattern case-sensitively like the other two (#1223).
