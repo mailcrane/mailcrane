@@ -452,9 +452,16 @@ class QueueGateTests(unittest.TestCase):
         pr = self.pr(files=("android/x.kt",))
         self.assertIn("review clearance / QA pass", self.gate(pr, []))
 
-    def test_a_list_of_100_files_may_hide_android(self):
+    def test_a_list_cut_short_may_hide_android(self):
         pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 150
         self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_exactly_100_files_isnt_cut_short(self):
+        # #1116 review: the same rule as merge.ps1, or such a PR would be queued and ejected in turn.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 100
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
 
     def test_a_status_set_by_someone_else_doesnt_count(self):
         problem = self.gate(self.pr(), [self.status(self.REVIEW, login="github-actions[bot]")])

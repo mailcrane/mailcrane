@@ -511,19 +511,18 @@ def qa_passed(statuses, fleet_account):
     return _status_success(statuses, QA_STATUS_CONTEXT, fleet_account)
 
 
-# `gh pr view --json files` lists at most this many: a list that long may be cut short (#1111).
-FILES_LISTED_AT_MOST = 100
 
 
 def queue_gate_problem(number, pr, statuses, fleet_account):
     """Why a PR in the merge queue mustn't merge, or None (#1111, rule 100). `pr` is `gh pr view --json
-    labels,files,headRefOid`; `statuses` are its head's (`GET /commits/<head>/statuses`, newest first).
+    author,labels,files,changedFiles,headRefOid`; `statuses` are its head's (`GET /commits/<head>/statuses`, newest first).
 
     `merge.ps1` checks review's clearance and QA's pass on the head it queues, but a later head (a merge
     of main) keeps auto-merge armed, and nothing checked it again before it merged (#1088, #1056 on 30
     Nov). ci-ok runs this on the merge group, the one place GitHub can't skip. A fleet PR needs review's
     `mailbot-review/cleared` on its current head, set by the fleet's account, and with any `android/`
-    file QA's `mailbot-qa/passed` too. A file list that may be cut short counts as touching android/.
+    file QA's `mailbot-qa/passed` too. A file list cut short (`changedFiles` above the files listed, gh
+    lists at most 100) counts as touching android/, as merge.ps1 and auto-queue count it (#1116 review).
     Fleet PRs are those with the `fleet` label or by the fleet's account or Renovate, as merge.ps1 takes
     them by author, so taking the label off doesn't skip the gate (#1115 review). The maintainer's own
     unlabelled PRs are theirs. Fails closed with no fleet account.
@@ -540,7 +539,8 @@ def queue_gate_problem(number, pr, statuses, fleet_account):
         )
     head = str(pr.get("headRefOid") or "")
     files = [f.get("path", "") for f in pr.get("files") or []]
-    android = len(files) >= FILES_LISTED_AT_MOST or any(p.startswith("android/") for p in files)
+    cut_short = int(pr.get("changedFiles") or 0) > len(files)
+    android = cut_short or any(p.startswith("android/") for p in files)
     missing = []
     if not _status_success(statuses, REVIEW_STATUS_CONTEXT, fleet_account):
         missing.append("review clearance")
