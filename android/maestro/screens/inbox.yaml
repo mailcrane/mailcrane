@@ -1,0 +1,9 @@
+# Leaves the debug app on the Fixtures inbox, loaded (#1082): qa-batch.ps1 screenshots it in light, dark and 2.0x.
+appId: app.mailcrane.debug
+---
+- runFlow: ../common/start-with-test-mail.yaml
+# The list is on screen only once the Inbox title is; a screenshot before that catches a spinner.
+- extendedWaitUntil:
+    visible: ".*Inbox.*"
+    timeout: 30000
+- waitForAnimationToEnd
