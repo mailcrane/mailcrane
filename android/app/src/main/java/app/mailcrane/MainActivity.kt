@@ -5,11 +5,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -29,9 +31,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.contacts.LocalContactPhotos
+import app.mailcrane.contacts.NoContactPhotos
+import app.mailcrane.core.CoreLog
 import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
 import app.mailcrane.security.LockUi
+import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
 import app.mailcrane.ui.MailHome
@@ -41,6 +46,7 @@ import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
 import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
+import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
@@ -48,6 +54,7 @@ import app.mailcrane.ui.theme.LocalMailboxDensity
 import app.mailcrane.ui.theme.MailcraneTheme
 import app.mailcrane.ui.theme.ThemeViewModel
 import app.mailcrane.ui.theme.applySystemBarStyle
+import app.mailcrane.ui.theme.holdFirstFrameUntil
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
 import app.mailcrane.widget.EXTRA_OPEN_INBOX
@@ -66,6 +73,9 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var appLock: AppLock
 
     @Inject lateinit var settings: app.mailcrane.settings.AppSettings
+
+    /** The stored appearance, density and contact photos; the first frame waits for them (#1142). */
+    private val themeModel: ThemeViewModel by viewModels()
 
     /** A message to open, from a widget tap (M4-11): (account, message). */
     private var openRequest by mutableStateOf<Pair<Long, Long>?>(null)
@@ -141,11 +151,20 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+        // The launch window stays up until the stored appearance is read, so a cold start never draws a frame in
+        // the system theme or dynamic colour before the user's own (#1142). At most a second: then the defaults.
+        // Read here, not lazily on the first frame, so its stored values start loading now.
+        val theme = themeModel
+        findViewById<android.view.View>(android.R.id.content).holdFirstFrameUntil(
+            ready = { theme.ready.value },
+            onTimeout = { Log.w(CoreLog.TAG, "appearance not read within 1 s; first frame drawn with defaults") },
+        )
         setContent {
-            val themeModel: ThemeViewModel = hiltViewModel()
-            val appearance by themeModel.appearance.collectAsStateWithLifecycle()
-            val density by themeModel.mailboxDensity.collectAsStateWithLifecycle()
-            val contactPhotos by themeModel.contactPhotos.collectAsStateWithLifecycle()
+            // Null only when the first frame stopped waiting: then today's defaults (#1142).
+            val appearance = themeModel.appearance.collectAsStateWithLifecycle().value ?: Appearance()
+            val density =
+                themeModel.mailboxDensity.collectAsStateWithLifecycle().value ?: MailboxDensity.COMFORTABLE
+            val contactPhotos = themeModel.contactPhotos.collectAsStateWithLifecycle().value ?: NoContactPhotos
             val dark =
                 when (appearance.mode) {
                     ThemeMode.SYSTEM -> isSystemInDarkTheme()
