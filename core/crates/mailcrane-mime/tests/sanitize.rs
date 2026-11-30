@@ -1035,8 +1035,11 @@ fn the_css_tokenizer_fixture_reads_as_a_browser_does() -> R {
 fn a_huge_negative_offset_is_dropped() {
     for style in [
         "margin-left:-1e39px",
+        "margin-top:-1e39px",
+        "margin-right:-1e39px",
         "text-indent:-1e39px",
         "letter-spacing:-1e39px",
+        "word-spacing:-1e39px",
         "margin:0 -1e39px",
     ] {
         let out = run(&format!("<p style=\"{style}\">x</p>"), false);
@@ -1046,12 +1049,43 @@ fn a_huge_negative_offset_is_dropped() {
         let out = run(&format!("<p style=\"{style}\">x</p>"), false);
         assert!(out.html.contains(style), "{style} kept: {}", out.html);
     }
-    // A huge size isn't tiny.
+    // A huge size isn't tiny, and neither is a negative one, which a browser ignores (#1109 review).
+    for style in ["width:1e39px", "width:-1e39px", "width:-5px"] {
+        let out = run(
+            &format!("<img style=\"{style}\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">"),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{style}: {}", out.html);
+    }
+    // A negative `min-` doesn't hold a tiny image open: it's ignored, so the pixel is still a tracker.
     let out = run(
-        "<img style=\"width:1e39px\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">",
+        "<img style=\"width:1px;min-width:-1e39px\" src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">",
         true,
     );
-    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+    assert_eq!(out.trackers_removed, 1, "{}", out.html);
+}
+
+/// #1109 review: a huge hue (`1e39turn`, `1e39rad`) is still a colour, so white-on-white link text
+/// written with it counts as hidden.
+#[test]
+fn a_huge_hue_is_still_a_colour_for_the_link_check() {
+    for hue in ["1e39turn", "1e39rad"] {
+        let out = run(
+            &format!("<a href=\"https://example.org/\"><span style=\"color:hsl({hue},0%,100%)\">hidden</span></a>"),
+            false,
+        );
+        let text = out
+            .links
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            text,
+            format!("{}hidden", mailcrane_mime::LINK_TEXT_PARTS),
+            "{hue}: {}",
+            out.html
+        );
+    }
 }
 
 /// #1105: `opacity:0%` and negative opacity hide an image as `opacity:0` does: the style is kept and

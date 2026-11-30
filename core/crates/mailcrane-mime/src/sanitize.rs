@@ -821,10 +821,10 @@ fn percent_decode(s: &str) -> String {
 /// (#1003 self-review: `max-width:0`, `width:0em` and `0.1in` shrink an image
 /// as surely as `width:1px`). Relative units use a 16px font and a 400px-wide
 /// phone.
-fn tiny_length(value: &str) -> bool {
-    let Some(d) = css_number::single(value) else {
-        return false;
-    };
+/// A style size in pixels (any CSS length unit, a viewport-sized `%`), or
+/// `None` for anything else. Finite for a clamped number (#1105).
+fn css_size_px(value: &str) -> Option<f32> {
+    let d = css_number::single(value)?;
     let n = d.value;
     let px = match d.unit.as_str() {
         "" | "px" => n,
@@ -837,13 +837,18 @@ fn tiny_length(value: &str) -> bool {
         "em" | "rem" => n * 16.0,
         "ex" | "ch" => n * 8.0,
         "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
-        _ => return false,
+        _ => return None,
     };
-    // Finite for a clamped number (#1105).
-    let px = css_number::saturate(px);
+    Some(css_number::saturate(px))
+}
+
+/// A style size at or below the tracker limit. A negative size is invalid in
+/// CSS, so a browser ignores it and the image keeps its own size: not tiny
+/// (#1109 review: `width:-1e39px` isn't a tracker).
+fn tiny_length(value: &str) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
-    px <= max
+    css_size_px(value).is_some_and(|px| (0.0..=max).contains(&px))
 }
 
 /// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
@@ -915,10 +920,13 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     // larger `min-` on that axis wins, or a `%` height that resolves to `auto` under an
                     // auto-height parent (#1013 review).
                     let axis = prop.trim_start_matches("max-");
+                    // A `min-` holds it open unless it's a tiny size, or a negative one, which a
+                    // browser ignores (#1109 review: `min-width:-1e39px` doesn't hold it open).
                     let held_open = value.split(';').any(|d| {
                         d.split_once(':').is_some_and(|(p, v)| {
                             p.trim().eq_ignore_ascii_case(&format!("min-{axis}"))
-                                && !tiny_length(split_important(v.trim()).0)
+                                && css_size_px(split_important(v.trim()).0)
+                                    .is_none_or(|px| px > max)
                         })
                     });
                     let auto_height = axis == "height" && val.trim_end().ends_with('%');

@@ -68,8 +68,9 @@ pub(super) fn trim_css(value: &str) -> &str {
 /// The components of `value`, separated by CSS whitespace or by nothing at
 /// all where the tokenizer starts a new one (`0-9999px` is `0` and
 /// `-9999px`; #1095). `delims` are the one-character delimiters the caller
-/// accepts. Anything else (a function, a string, another delimiter, a number
-/// too large for `f32`) gives `None`: a browser would drop the declaration.
+/// accepts. Anything else (a function, a string, another delimiter) gives
+/// `None`: a browser would drop the declaration. A number too large for `f32`
+/// is clamped to `±f32::MAX` and one too small is 0 (#1105).
 /// One pass over the bytes.
 pub(super) fn components(value: &str, delims: &[char]) -> Option<Vec<Component>> {
     let b = value.as_bytes();
@@ -153,7 +154,8 @@ fn starts_number(b: &[u8], i: usize) -> bool {
     }
 }
 
-/// The number starting at `i`: its end, and its value if it's finite.
+/// The number starting at `i`: its end, and its value, clamped to `±f32::MAX`
+/// (and 0 for underflow) when it doesn't fit (#1105).
 fn number(v: &str, i: usize) -> (usize, Option<f32>) {
     let b = v.as_bytes();
     let mut end = i;

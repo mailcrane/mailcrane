@@ -194,7 +194,11 @@ fn parse_hsl(a: &str) -> Option<Rgba> {
     };
     let s = percent(a.get(1)?)?;
     let l = percent(a.get(2)?)?;
-    let h = degrees.rem_euclid(360.0) / 60.0;
+    // A clamped hue (#1105) times a turn's or a radian's factor stays finite, so
+    // rem_euclid gives no NaN, which would make every channel NaN and the colour
+    // unlike any other (#1109 review).
+    let h = super::css_number::saturate(degrees).rem_euclid(360.0) / 60.0;
+    let h = if h.is_finite() { h } else { 0.0 };
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
     let (r, g, b) = match h {
@@ -398,6 +402,11 @@ mod tests {
         // #1105: a number too large for f32 clamps, as in a browser: white.
         assert_eq!(parse_colour("rgb(1e39,1e39,1e39)"), Some(Rgba::WHITE));
         assert_eq!(parse_colour("rgb(-1e39 -1e39 -1e39)"), Some(Rgba::BLACK));
+        // #1109 review: a huge hue in any unit stays a colour: saturation 0 is grey, here white.
+        for hue in ["1e39turn", "1e39rad", "1e39grad", "-1e39deg", "1e39"] {
+            let c = parse_colour(&format!("hsl({hue},0%,100%)")).expect(hue);
+            assert!(c.looks_like(Rgba::WHITE), "{hue}: {c:?}");
+        }
         assert_eq!(parse_colour("rgba(255, 255, 255, 1)"), Some(Rgba::WHITE));
         assert_eq!(parse_colour("hsl(0 0%-0%)"), Some(Rgba::BLACK));
         assert_eq!(parse_colour("rgb(0\t0\n0)"), Some(Rgba::BLACK));
