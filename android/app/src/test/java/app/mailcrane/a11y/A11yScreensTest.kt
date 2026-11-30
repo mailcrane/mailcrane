@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
@@ -318,6 +319,40 @@ class A11yScreensTest {
         assertTrue("more than two lines: ${layout.lineCount}", layout.lineCount > 2)
         assertFalse("not ellipsized", layout.isLineEllipsized(layout.lineCount - 1))
         assertFalse("not cut off", layout.didOverflowHeight)
+    }
+
+    /**
+     * #1106 QA round 2: with text typed in a condition, the field kept narrowing to 96 dp and its floating "Contains"
+     * label broke mid-word at 2.0. The label is merged into the field, so the screen check above can't see it.
+     */
+    @Test
+    fun aConditionsLabelStaysWholeWithTextInIt() {
+        show {
+            Box(Modifier.width(320.dp)) {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "abcd")),
+                            actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                        ),
+                    folders = folders,
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+        fontScale = 2f
+        compose.waitForIdle()
+        val labels = compose.onAllNodesWithText("Contains", useUnmergedTree = true).fetchSemanticsNodes()
+        assertTrue("the floating label is shown", labels.isNotEmpty())
+        for (label in labels) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            label.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+            assertEquals("no word broken", emptyList<String>(), layouts.flatMap(::brokenWords))
+            assertEquals("on one line", 1, layouts.single().lineCount)
+        }
     }
 
     /** #1084: a top bar's title isn't cut off at 2.0 (MailcraneTopBar grows with the font). */

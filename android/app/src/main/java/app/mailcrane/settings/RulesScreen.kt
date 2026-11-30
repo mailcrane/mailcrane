@@ -785,8 +785,8 @@ internal fun RuleEditor(
                             // An intrinsic width the weight then widens: Material's 280 dp default would make
                             // FlowRow put it on its own line at normal size (#1048 review). It is at least its
                             // label's, so at large text the field takes its own line rather than breaking the
-                            // label mid-word ("Cont/ains", #1106 QA).
-                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel, empty = c.text.isEmpty())),
+                            // label mid-word ("Cont/ains", #1106 QA), with text in it or not.
+                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel)),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
@@ -960,19 +960,16 @@ private val FIELD_LABEL_PADDING = 16.dp
 private val FIELD_LABEL_SLACK = 4.dp
 
 /**
- * A condition field's width: 96 dp, or, while the field is [empty] and shows its [label] full size, the label's width
- * at the current font size if wider. With text in it the label floats small and 96 dp is enough.
+ * A condition field's width: 96 dp, or its [label]'s full-size width at the current font size if wider. The same with
+ * text in the field: its floating label is smaller, but a field that narrowed as text was typed would still break
+ * that label at large text ("Contai/ns", #1106 QA round 2) and move the row under the user's finger.
  */
 @Composable
-private fun fieldWidthFor(
-    label: String,
-    empty: Boolean,
-): Dp {
+private fun fieldWidthFor(label: String): Dp {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.bodyLarge
     val density = LocalDensity.current
-    return remember(label, empty, style, density, measurer) {
-        if (!empty) return@remember 96.dp
+    return remember(label, style, density, measurer) {
         val measured =
             measurer
                 .measure(label, style, maxLines = 1)
