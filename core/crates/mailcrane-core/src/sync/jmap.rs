@@ -719,12 +719,16 @@ impl<'a> JmapSyncer<'a> {
         message_id: &str,
         own: Option<&str>,
     ) -> Result<Vec<JmapEmail>, SyncError> {
-        let ids: Vec<String> =
-            mailcrane_jmap::query_by_message_id(&self.session, &self.auth, &self.config, message_id)
-                .await?
-                .into_iter()
-                .filter(|id| Some(id.as_str()) != own)
-                .collect();
+        let ids: Vec<String> = mailcrane_jmap::query_by_message_id(
+            &self.session,
+            &self.auth,
+            &self.config,
+            message_id,
+        )
+        .await?
+        .into_iter()
+        .filter(|id| Some(id.as_str()) != own)
+        .collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -759,7 +763,10 @@ impl<'a> JmapSyncer<'a> {
         // One query covers every mailbox, so its answer is the whole truth; a
         // stored copy in Trash or Spam (which may be stale) names the folder
         // only when the server can't be asked (#1107 review).
-        let emails = match self.emails_with_message_id(&message_id, own.as_deref()).await {
+        let emails = match self
+            .emails_with_message_id(&message_id, own.as_deref())
+            .await
+        {
             Ok(emails) => emails,
             Err(e) => {
                 return match self.store.copy_in_bin(gone)? {
