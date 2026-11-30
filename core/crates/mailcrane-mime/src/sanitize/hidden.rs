@@ -8,24 +8,50 @@
 //! whose inline style hides it is removed, with everything inside it, before
 //! the CSS filter runs: it's never unhidden, and a removed image loads nothing.
 //!
-//! In ammonia's attribute filter, such an element's `style` becomes
-//! [`HIDDEN_MARK`], a value with no `:` that [`super::filter_style`] never
-//! produces, so message HTML can't forge it. The second stage
-//! ([`drop_hidden`]) then removes each marked element and its subtree from the
-//! canonical output, before the image stage, so nothing inside it is fetched,
-//! blocked or counted. A tag that isn't on the allow-list never reaches the
-//! attribute filter (ammonia keeps only its content), so it isn't seen.
+//! In ammonia's attribute filter, such an element's `style` becomes a mark
+//! ([`HIDDEN_MARK`] or [`VISIBILITY_MARK`]) followed by the filtered style.
+//! [`super::filter_style`] only ever produces allow-listed declarations, so
+//! message HTML can't forge a mark. The second stage ([`drop_hidden`]) then
+//! removes each marked element and its subtree from the canonical output,
+//! before the image stage, so nothing inside it is fetched, blocked or counted.
+//! A tag that isn't on the allow-list never reaches the attribute filter
+//! (ammonia keeps only its content), so it isn't seen (#1190).
+//!
+//! `visibility:hidden` is the one hiding style a descendant can undo
+//! (`visibility:visible`). So an element hidden only that way is removed only
+//! when no style in the whole message sets `visibility` to anything else;
+//! otherwise it keeps its filtered style, as before.
 //!
 //! **Fail safe:** anything this can't read (a value it can't parse, a display
 //! it doesn't know) counts as not hidden, which is the behaviour from before.
-//! An `<img>` is never marked: its own hiding styles go to the tracker check.
+//! If the second stage can't read the output, it keeps every element and only
+//! takes the marks off. An `<img>` is never marked: its own hiding styles go to
+//! the tracker check. `mso-hide:all` alone isn't hiding: only Outlook reads it
+//! (a bulletproof button's HTML link carries it, for every other client), and
+//! a real preheader pairs it with `display:none`.
+
+use std::collections::HashMap;
 
 use super::css_number::single;
 use super::{parse_tag, split_important};
 
-/// The `style` value that marks a hidden element. It has no `:`, so no
-/// filtered style can equal it.
-pub(super) const HIDDEN_MARK: &str = "mailcrane-hidden";
+/// The start of the `style` value of an element that's certainly hidden; its
+/// filtered style follows. No allow-listed property starts like this.
+pub(super) const HIDDEN_MARK: &str = "mailcrane-hidden ";
+
+/// The same, for an element hidden only by `visibility`.
+pub(super) const VISIBILITY_MARK: &str = "mailcrane-hidden-v ";
+
+/// How an inline style hides its element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hiding {
+    /// It doesn't, or this can't tell (fail safe).
+    No,
+    /// Certainly, with all its content.
+    Yes,
+    /// By `visibility`, which a descendant can undo.
+    Visibility,
+}
 
 /// Elements whose default box is a block, so a zero `height` or `width` with
 /// clipped overflow hides them (#1188). Inline elements and table parts take
@@ -77,9 +103,10 @@ const LENGTH_UNITS: &[&str] = &[
 ];
 
 /// The declarations of one inline style, the winning value per property:
-/// the last one, unless an earlier one is `!important` and it isn't.
-fn declarations(style: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String, bool)> = Vec::new();
+/// the last one, unless an earlier one is `!important` and it isn't. One
+/// lookup per declaration, so a huge style costs linear time.
+fn declarations(style: &str) -> HashMap<String, (String, bool)> {
+    let mut out: HashMap<String, (String, bool)> = HashMap::new();
     for declaration in style.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
@@ -90,13 +117,11 @@ fn declarations(style: &str) -> Vec<(String, String)> {
         if name.is_empty() || value.is_empty() {
             continue;
         }
-        match out.iter_mut().find(|(n, _, _)| *n == name) {
-            Some(slot) if important || !slot.2 => *slot = (name, value, important),
-            Some(_) => {}
-            None => out.push((name, value, important)),
+        if !matches!(out.get(&name), Some((_, true)) if !important) {
+            out.insert(name, (value, important));
         }
     }
-    out.into_iter().map(|(n, v, _)| (n, v)).collect()
+    out
 }
 
 /// Whether `value` is a zero length. `None` when it can't be read.
@@ -108,42 +133,45 @@ fn zero_length(value: &str) -> Option<bool> {
     Some(d.value == 0.0)
 }
 
-/// Whether an element with this inline style is hidden, with all its content.
+/// How an element with this inline style is hidden, with all its content.
 /// Only what certainly hides it counts; anything unreadable doesn't (fail safe).
-pub(super) fn hides_element(element: &str, style: &str) -> bool {
+pub(super) fn hides_element(element: &str, style: &str) -> Hiding {
     if element.eq_ignore_ascii_case("img") {
-        return false;
+        return Hiding::No;
     }
     let decls = declarations(style);
-    let get = |name: &str| {
-        decls
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-    };
+    let get = |name: &str| decls.get(name).map(|(v, _)| v.as_str());
     if get("display") == Some("none") {
-        return true;
-    }
-    // A descendant can set `visibility:visible` again, but the CSS filter strips
-    // `visibility` everywhere, so in this output it could only be unhidden.
-    if matches!(get("visibility"), Some("hidden" | "collapse")) {
-        return true;
-    }
-    // Outlook's own way to hide a preheader.
-    if get("mso-hide") == Some("all") {
-        return true;
+        return Hiding::Yes;
     }
     // A browser takes a percentage and clamps below 0 to 0 (#1105).
     if get("opacity")
         .and_then(single)
         .is_some_and(|d| (d.unit.is_empty() || d.unit == "%") && d.value <= 0.0)
     {
-        return true;
+        return Hiding::Yes;
     }
-    collapsed_box(element, get("display"), &get)
+    if collapsed_box(element, get("display"), &get) {
+        return Hiding::Yes;
+    }
+    if matches!(get("visibility"), Some("hidden" | "collapse")) {
+        return Hiding::Visibility;
+    }
+    Hiding::No
 }
 
-/// A block box held at zero height (or width) whose overflow is clipped.
+/// Whether this inline style could make content visible inside an element
+/// hidden by `visibility`: any `visibility` but `hidden` or `collapse`, or a
+/// property name with a CSS escape, which this doesn't read (fail safe).
+pub(super) fn may_unhide(style: &str) -> bool {
+    declarations(style).iter().any(|(name, (value, _))| {
+        name.contains('\\')
+            || (name == "visibility" && !matches!(value.as_str(), "hidden" | "collapse"))
+    })
+}
+
+/// A block box held at zero height (or width) whose overflow is clipped, with
+/// no padding on that axis.
 fn collapsed_box<'a>(
     element: &str,
     display: Option<&str>,
@@ -172,24 +200,69 @@ fn collapsed_box<'a>(
         y = Some(v);
     }
     let clipped = |v: Option<&str>| matches!(v, Some("hidden" | "clip"));
-    let axis = |size: &str, max: &str, min: &str| {
-        // A minimum above zero wins over both; an unreadable one counts as above.
-        let min_zero = match get(min) {
-            None => true,
-            Some(v) => zero_length(v) == Some(true),
-        };
-        let zero = |p: &str| get(p).and_then(zero_length) == Some(true);
-        min_zero && (zero(size) || zero(max))
+    // Absent, or certainly zero; anything else (unreadable too) isn't.
+    let none_or_zero = |p: &str| match get(p) {
+        None => true,
+        Some(v) => zero_length(v) == Some(true),
     };
-    (clipped(y) && axis("height", "max-height", "min-height"))
-        || (clipped(x) && axis("width", "max-width", "min-width"))
+    // Overflow is clipped at the padding edge, so padding keeps content in
+    // sight (the responsive `height:0;padding-bottom:56%` box). The shorthand
+    // must be zero on every side.
+    let no_padding = get("padding").is_none_or(|v| {
+        v.split_whitespace()
+            .all(|side| zero_length(side) == Some(true))
+    });
+    let zero = |p: &str| get(p).and_then(zero_length) == Some(true);
+    // A minimum above zero wins over both the size and the maximum.
+    let axis = |size: &str, max: &str, min: &str, pad: [&str; 2]| {
+        none_or_zero(min) && pad.iter().all(|p| none_or_zero(p)) && (zero(size) || zero(max))
+    };
+    let height = || {
+        axis(
+            "height",
+            "max-height",
+            "min-height",
+            ["padding-top", "padding-bottom"],
+        )
+    };
+    let width = || {
+        axis(
+            "width",
+            "max-width",
+            "min-width",
+            ["padding-left", "padding-right"],
+        )
+    };
+    no_padding && ((clipped(y) && height()) || (clipped(x) && width()))
 }
 
-/// Removes every element marked [`HIDDEN_MARK`], with its whole subtree,
-/// from ammonia's canonical output: well formed, every non-void element
-/// closed, and `<` escaped in text.
-pub(super) fn drop_hidden(html: &str) -> String {
-    if !html.contains(HIDDEN_MARK) {
+/// Which mark a tag carries, with its raw `style` value and the filtered style
+/// after the mark.
+fn mark_of<'a>(attrs: &[(&str, &'a str)]) -> Option<(Hiding, &'a str, &'a str)> {
+    let (_, raw) = attrs.iter().find(|(name, _)| *name == "style")?;
+    if let Some(rest) = raw.strip_prefix(VISIBILITY_MARK) {
+        return Some((Hiding::Visibility, raw, rest));
+    }
+    raw.strip_prefix(HIDDEN_MARK)
+        .map(|rest| (Hiding::Yes, *raw, rest))
+}
+
+/// The tag with its mark taken off: the filtered style, or no `style`.
+fn unmarked(whole: &str, raw: &str, rest: &str) -> String {
+    let kept = if rest.is_empty() {
+        String::new()
+    } else {
+        format!(" style=\"{rest}\"")
+    };
+    whole.replacen(&format!(" style=\"{raw}\""), &kept, 1)
+}
+
+/// Removes every marked element, with its whole subtree, from ammonia's
+/// canonical output: well formed, every non-void element closed, and `<`
+/// escaped in text. Elements marked for `visibility` only go when
+/// `drop_visibility`; otherwise they lose the mark and keep their style.
+pub(super) fn drop_hidden(html: &str, drop_visibility: bool) -> String {
+    if !html.contains(HIDDEN_MARK.trim_end()) {
         return html.to_owned();
     }
     let mut out = String::with_capacity(html.len());
@@ -214,31 +287,56 @@ pub(super) fn drop_hidden(html: &str) -> String {
             continue;
         }
         let Some(tag) = parse_tag(html, lt) else {
-            if skipping == 0 {
-                out.push('<');
-            }
-            pos = lt.saturating_add(1);
-            continue;
+            // Every `<` in ammonia's output starts a tag; one this can't read
+            // would throw the count off, so keep everything (fail safe).
+            return unmark_all(html);
         };
         let whole = html.get(lt..tag.end).unwrap_or_default();
         pos = tag.end;
         let void = VOID_TAGS.iter().any(|v| tag.name.eq_ignore_ascii_case(v));
-        let marked = tag
-            .attrs
-            .iter()
-            .any(|(name, raw)| *name == "style" && *raw == HIDDEN_MARK);
-        if skipping > 0 || marked {
+        let mark = mark_of(&tag.attrs);
+        let drop = match mark {
+            Some((Hiding::Visibility, ..)) => drop_visibility,
+            Some(_) => true,
+            None => false,
+        };
+        if skipping > 0 || drop {
             if !void {
                 skipping = skipping.saturating_add(1);
             }
             continue;
         }
-        out.push_str(whole);
+        match mark {
+            Some((_, raw, rest)) => out.push_str(&unmarked(whole, raw, rest)),
+            None => out.push_str(whole),
+        }
     }
     if skipping > 0 {
-        // Unbalanced, which ammonia's output never is: keep everything (fail
-        // safe). The marks left behind are styles a browser ignores.
-        return html.to_owned();
+        // Unbalanced, which ammonia's output never is: keep everything.
+        return unmark_all(html);
+    }
+    out.push_str(html.get(pos..).unwrap_or_default());
+    out
+}
+
+/// Every element kept, with the marks taken off: the output from before #1188.
+fn unmark_all(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0;
+    while let Some(rel) = html.get(pos..).and_then(|rest| rest.find('<')) {
+        let lt = pos.saturating_add(rel);
+        out.push_str(html.get(pos..lt).unwrap_or_default());
+        let Some(tag) = parse_tag(html, lt) else {
+            out.push('<');
+            pos = lt.saturating_add(1);
+            continue;
+        };
+        let whole = html.get(lt..tag.end).unwrap_or_default();
+        pos = tag.end;
+        match mark_of(&tag.attrs) {
+            Some((_, raw, rest)) => out.push_str(&unmarked(whole, raw, rest)),
+            None => out.push_str(whole),
+        }
     }
     out.push_str(html.get(pos..).unwrap_or_default());
     out
@@ -251,30 +349,70 @@ mod tests {
     #[test]
     fn an_image_is_never_marked() {
         // Its own hiding styles go to the tracker check instead.
-        assert!(!hides_element("img", "display:none"));
-        assert!(!hides_element("IMG", "visibility:hidden"));
-        assert!(hides_element("div", "display:none"));
+        assert_eq!(hides_element("img", "display:none"), Hiding::No);
+        assert_eq!(hides_element("IMG", "visibility:hidden"), Hiding::No);
+        assert_eq!(hides_element("div", "display:none"), Hiding::Yes);
+        assert_eq!(
+            hides_element("div", "visibility:hidden"),
+            Hiding::Visibility
+        );
+    }
+
+    #[test]
+    fn only_another_visibility_may_unhide() {
+        assert!(may_unhide("visibility:visible"));
+        assert!(may_unhide("color:red;VISIBILITY: inherit"));
+        assert!(may_unhide("vis\\69 bility:visible"));
+        assert!(!may_unhide("visibility:hidden;overflow:visible"));
+        assert!(!may_unhide("color:red"));
+    }
+
+    #[test]
+    fn many_declarations_parse_in_linear_time() {
+        // #1188 self-review: one lookup per declaration, not a scan of the rest.
+        let style: String = (0..200_000).map(|i| format!("p{i}:x;")).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(hides_element("div", &style), Hiding::No);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
     fn drop_hidden_removes_the_whole_subtree_and_nothing_else() {
         let html = format!(
-            "<p>a</p><div style=\"{HIDDEN_MARK}\"><div><img src=\"x\"><br>b</div>c</div><p>d</p>"
+            "<p>a</p><div style=\"{HIDDEN_MARK}color:red\"><div><img src=\"x\"><br>b</div>c</div><p>d</p>"
         );
-        assert_eq!(drop_hidden(&html), "<p>a</p><p>d</p>");
+        assert_eq!(drop_hidden(&html, true), "<p>a</p><p>d</p>");
         // Two in a row, and a void one.
         let html = format!(
             "<span style=\"{HIDDEN_MARK}\">a</span><hr style=\"{HIDDEN_MARK}\"><span style=\"{HIDDEN_MARK}\">b</span>e"
         );
-        assert_eq!(drop_hidden(&html), "e");
+        assert_eq!(drop_hidden(&html, true), "e");
     }
 
     #[test]
-    fn drop_hidden_keeps_everything_without_a_mark_or_when_unbalanced() {
+    fn a_visibility_mark_goes_only_when_nothing_can_unhide() {
+        let html = format!(
+            "<div style=\"{VISIBILITY_MARK}color:red\">a</div><p style=\"{VISIBILITY_MARK}\">b</p>c"
+        );
+        assert_eq!(drop_hidden(&html, true), "c");
+        assert_eq!(
+            drop_hidden(&html, false),
+            "<div style=\"color:red\">a</div><p>b</p>c"
+        );
+    }
+
+    #[test]
+    fn drop_hidden_keeps_everything_when_it_cant_read_the_output() {
         let plain = "<p title=\"a<b\">x &lt; y</p>";
-        assert_eq!(drop_hidden(plain), plain);
-        // Fail safe: an unclosed subtree is never taken to the end of the message.
-        let open = format!("<div style=\"{HIDDEN_MARK}\">a<p>b</p>c");
-        assert_eq!(drop_hidden(&open), open);
+        assert_eq!(drop_hidden(plain, true), plain);
+        // Fail safe: an unclosed subtree is never taken to the end of the
+        // message; every element stays, without its mark.
+        let open = format!("<div style=\"{HIDDEN_MARK}color:red\">a<p>b</p>c");
+        assert_eq!(
+            drop_hidden(&open, true),
+            "<div style=\"color:red\">a<p>b</p>c"
+        );
+        let unreadable = format!("<div style=\"{HIDDEN_MARK}\">a<1>b</div>c");
+        assert_eq!(drop_hidden(&unreadable, true), "<div>a<1>b</div>c");
     }
 }

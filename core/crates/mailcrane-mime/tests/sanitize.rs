@@ -1227,7 +1227,7 @@ fn content_hidden_by_its_inline_style_is_removed_not_shown() {
         ("td", "display:none"),
         ("div", "visibility:hidden"),
         ("span", "visibility:collapse"),
-        ("div", "mso-hide:all"),
+        ("div", "display:none;mso-hide:all"),
         ("div", "opacity:0"),
         ("div", "opacity:0%"),
         ("div", "opacity:-1"),
@@ -1271,6 +1271,14 @@ fn content_is_kept_when_its_style_doesnt_certainly_hide_it() {
         ("div", "display:none-ish"),
         ("div", "visibility:visible"),
         ("div", "mso-hide:none"),
+        // Only Outlook reads it: a bulletproof button's HTML link carries it for every other client.
+        ("a", "mso-hide:all"),
+        ("div", "mso-hide:all"),
+        // Overflow clips at the padding edge: the responsive aspect-ratio box.
+        ("div", "height:0;padding-bottom:56.25%;overflow:hidden"),
+        ("div", "height:0;padding:10px 0;overflow:hidden"),
+        ("div", "width:0;padding-left:1em;overflow:hidden"),
+        ("div", "height:0;padding-top:calc(1px);overflow:hidden"),
         ("div", "opacity:0.5"),
         ("div", "opacity:abc"),
         ("div", "max-height:0"),
@@ -1297,6 +1305,49 @@ fn content_is_kept_when_its_style_doesnt_certainly_hide_it() {
             "{style}: {}",
             out.html
         );
+    }
+}
+
+#[test]
+fn visibility_hidden_stays_when_a_descendant_could_undo_it() {
+    // #1188 self-review: `visibility:visible` below shows content a browser shows; so the hidden element stays,
+    // with its filtered style, as before.
+    let out = run(
+        "<div style=\"visibility:hidden;color:red\">Hidden<p style=\"visibility:visible\">Your code is 1234</p></div>",
+        false,
+    );
+    assert!(out.html.contains("Your code is 1234"), "{}", out.html);
+    assert!(
+        out.html.contains("<div style=\"color:red\">"),
+        "{}",
+        out.html
+    );
+    assert!(!out.html.contains("mailcrane-hidden"), "{}", out.html);
+    // Anywhere in the message, not only below it (fail safe).
+    let out = run(
+        "<p style=\"visibility:hidden\">a</p><p style=\"visibility:inherit\">b</p>",
+        false,
+    );
+    assert!(out.html.contains(">a<"), "{}", out.html);
+    // Certain hiding still goes.
+    let out = run(
+        "<div style=\"display:none\">a<p style=\"visibility:visible\">b</p></div><p>c</p>",
+        false,
+    );
+    assert_eq!(out.html, "<p>c</p>");
+}
+
+#[test]
+fn a_second_pass_changes_nothing_after_hidden_content_goes() {
+    // #1188: the marks never reach the output, so sanitising again gives the same HTML.
+    for html in [
+        "<div style=\"display:none;color:red\">a</div><p style=\"color:red\">b</p>",
+        "<div style=\"visibility:hidden;color:red\">a<p style=\"visibility:visible\">b</p></div>",
+        "<span style=\"mailcrane-hidden color:red\">forged</span>",
+    ] {
+        let once = run(html, false).html;
+        assert!(!once.contains("mailcrane-hidden"), "{html}: {once}");
+        assert_eq!(run(&once, false).html, once, "{html}");
     }
 }
 
@@ -1344,10 +1395,17 @@ fn the_hidden_preheader_fixture_shows_only_its_main_table() -> R {
     // AGENTS.md section 7: a fixture for the MIME change (#1188).
     let body = layout_fixture("hidden-preheader.eml")?;
     let out = run(&body, false);
-    for hidden in ["PREHEADER-", "&zwnj;", "\u{200c}", "pre.gif"] {
+    for hidden in [
+        "PREHEADER-",
+        "&zwnj;",
+        "\u{200c}",
+        "pre.gif",
+        "mailcrane-hidden",
+    ] {
         assert!(!out.html.contains(hidden), "{hidden}: {}", out.html);
     }
     assert!(out.html.contains("MAIN-TEXT"), "{}", out.html);
+    // The button carries `mso-hide:all` for Outlook's sake; every other client shows it.
     assert!(out.html.contains("See all searches"), "{}", out.html);
     // Only the chart in the main table is blocked; the hidden pixel is gone, not counted.
     assert_eq!(out.remote_resources_blocked, 1);
