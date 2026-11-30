@@ -509,6 +509,7 @@ async fn wait_closed(imap: &FakeImap, open: usize) {
 static CASES: AtomicUsize = AtomicUsize::new(0);
 
 async fn run_case(case: Case) -> Result<(), TestCaseError> {
+    let refuse_archive_reads = case.refuse_archive_reads;
     let mut h = Harness::new(&case).await;
     // The user's last action per (row, label) still in force: Some(on), or None when an Undo,
     // a refusal, a sibling's change or another client made it uncertain.
@@ -743,6 +744,10 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
     for row in [0usize, 2] {
         for l in 0..LABELS.len() {
             if !h.kept(row, l).0 {
+                continue;
+            }
+            // A copy with a row in Archive can't be read there when the server refuses it.
+            if refuse_archive_reads && group(row).into_iter().any(|g| ROWS[g].0 == 1) {
                 continue;
             }
             let mut proven = true;

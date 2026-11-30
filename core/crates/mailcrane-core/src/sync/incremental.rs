@@ -204,7 +204,18 @@ impl FolderSyncer<'_> {
                     }
                     read_flags(s, &uids).await
                 })
-                .await?;
+                .await;
+            let fetched = match fetched {
+                Ok(fetched) => fetched,
+                // Back in this folder (in_folder came back): that folder's rows stay unread, so
+                // no copy with a row there is proven now, and the others go on.
+                Err(e) if self.check_selected(folder).is_ok() => {
+                    tracing::warn!(folder = f.0, error = %e, "kept colours not read there now");
+                    continue;
+                }
+                // Not back: nothing more runs on this session.
+                Err(e) => return Err(e),
+            };
             for (uid, flags) in fetched {
                 read.insert((f, uid), flags);
             }
