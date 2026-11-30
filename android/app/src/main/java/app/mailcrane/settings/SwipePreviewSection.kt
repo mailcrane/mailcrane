@@ -72,18 +72,9 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
         )
-        SwipeableRow(
-            right = swipe.right,
-            left = swipe.left,
-            a11yLabel = { swipeA11yLabel(it, sample) },
-            onSwipe = {},
-            onSwipeToward = { startToEnd -> picking = startToEnd },
-            directionLabel = { startToEnd ->
-                val action = resources.getString(swipeLabel(if (startToEnd) swipe.right else swipe.left))
-                val label = if (startToEnd) R.string.swipe_preview_right else R.string.swipe_preview_left
-                resources.getString(label, action)
-            },
-        ) {
+        val right = swipe.right
+        val left = swipe.left
+        val row: @Composable () -> Unit = {
             MessageRow(
                 message = sample,
                 now = now,
@@ -91,11 +82,31 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
                 modifier = Modifier.testTag(SWIPE_PREVIEW_TAG),
             )
         }
+        // Until both swipes are read, the sample doesn't swipe: no action shows before the stored one (#921).
+        if (right == null || left == null) {
+            row()
+            return@Column
+        }
+        SwipeableRow(
+            right = right,
+            left = left,
+            a11yLabel = { swipeA11yLabel(it, sample) },
+            onSwipe = {},
+            onSwipeToward = { startToEnd -> picking = startToEnd },
+            directionLabel = { startToEnd ->
+                val action = resources.getString(swipeLabel(if (startToEnd) right else left))
+                val label = if (startToEnd) R.string.swipe_preview_right else R.string.swipe_preview_left
+                resources.getString(label, action)
+            },
+            content = row,
+        )
     }
     picking?.let { startToEnd ->
+        // A picker restored after the process ended waits for the stored swipes, then shows again as the user left it.
+        val current = (if (startToEnd) swipe.right else swipe.left) ?: return@let
         SwipePicker(
             title = if (startToEnd) R.string.settings_swipe_right else R.string.settings_swipe_left,
-            current = if (startToEnd) swipe.right else swipe.left,
+            current = current,
             onPick = {
                 picking = null
                 if (startToEnd) swipe.onRightChange(it) else swipe.onLeftChange(it)

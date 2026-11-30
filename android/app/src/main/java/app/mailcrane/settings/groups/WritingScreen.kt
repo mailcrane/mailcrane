@@ -20,7 +20,8 @@ import app.mailcrane.settings.UNDO_SEND_CHOICES
 /** Writing (#774): "Undo send", how long a sent message waits so it can be taken back. */
 @Composable
 internal fun WritingScreen(
-    seconds: Int,
+    /** Null until read: no choice is selected and a tap picks nothing (#921). */
+    seconds: Int?,
     onChange: (Int) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -35,7 +36,7 @@ internal fun WritingScreen(
                             Modifier.selectable(
                                 selected = seconds == choice,
                                 role = Role.RadioButton,
-                                onClick = { onChange(choice) },
+                                onClick = { if (seconds != null) onChange(choice) },
                             ),
                     ) {
                         Text(undoSendLabel(choice))

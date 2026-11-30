@@ -28,14 +28,14 @@ class SettingsViewModelTest {
             val settings = FakeAppSettings()
             val vm = SettingsViewModel(settings)
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.cleanLinks.collect {} }
-            assertTrue(vm.cleanLinks.value)
+            assertEquals(true, vm.cleanLinks.value)
 
             vm.setCleanLinks(false)
-            assertFalse(vm.cleanLinks.value)
+            assertEquals(false, vm.cleanLinks.value)
             assertFalse(settings.cleanLinks.value)
 
             vm.setCleanLinks(true)
-            assertTrue(vm.cleanLinks.value)
+            assertEquals(true, vm.cleanLinks.value)
         }
 
     @Test
@@ -44,10 +44,10 @@ class SettingsViewModelTest {
             val settings = FakeAppSettings()
             val vm = SettingsViewModel(settings)
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.confirmLinks.collect {} }
-            assertTrue(vm.confirmLinks.value)
+            assertEquals(true, vm.confirmLinks.value)
 
             vm.setConfirmLinks(false)
-            assertFalse(vm.confirmLinks.value)
+            assertEquals(false, vm.confirmLinks.value)
             assertFalse(settings.confirmLinks.value)
         }
 
@@ -70,7 +70,7 @@ class SettingsViewModelTest {
             val settings = FakeAppSettings()
             val vm = SettingsViewModel(settings)
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.contactPhotos.collect {} }
-            assertFalse(vm.contactPhotos.value)
+            assertEquals(false, vm.contactPhotos.value)
             vm.setContactPhotos(true)
             assertTrue(settings.photos.value)
         }

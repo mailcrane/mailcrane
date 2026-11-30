@@ -38,15 +38,12 @@ class ReadingSettingsViewModel
     constructor(
         private val settings: AppSettings,
     ) : ViewModel() {
-        val markReadMode: StateFlow<MarkReadMode> =
-            settings.markReadMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MarkReadMode.ON_OPEN)
+        // Each is null until the settings file is read, so no choice shows before the stored one (#921, #581).
+        val markReadMode: StateFlow<MarkReadMode?> =
+            settings.markReadMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-        val afterMoveAction: StateFlow<AfterMoveAction> =
-            settings.afterMoveAction.stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                AfterMoveAction.LIST,
-            )
+        val afterMoveAction: StateFlow<AfterMoveAction?> =
+            settings.afterMoveAction.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setMarkReadMode(mode: MarkReadMode) {
             viewModelScope.launch { settings.setMarkReadMode(mode) }
@@ -66,9 +63,10 @@ fun ReadingSection(viewModel: ReadingSettingsViewModel = hiltViewModel()) {
 
 @Composable
 internal fun ReadingContent(
-    markRead: MarkReadMode,
+    /** Null until read, as [afterMove]: no choice is selected and a tap picks nothing (#921). */
+    markRead: MarkReadMode?,
     onMarkReadChange: (MarkReadMode) -> Unit,
-    afterMove: AfterMoveAction,
+    afterMove: AfterMoveAction?,
     onAfterMoveChange: (AfterMoveAction) -> Unit,
 ) {
     ChoiceGroup(
@@ -89,7 +87,7 @@ internal fun ReadingContent(
 private fun <T> ChoiceGroup(
     @StringRes title: Int,
     choices: List<Pair<T, String>>,
-    current: T,
+    current: T?,
     onChange: (T) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().selectableGroup()) {
@@ -106,7 +104,7 @@ private fun <T> ChoiceGroup(
                     Modifier.selectable(
                         selected = current == value,
                         role = Role.RadioButton,
-                        onClick = { onChange(value) },
+                        onClick = { if (current != null) onChange(value) },
                     ),
             ) {
                 Text(label)

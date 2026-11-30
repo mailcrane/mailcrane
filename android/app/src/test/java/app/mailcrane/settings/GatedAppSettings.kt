@@ -6,8 +6,9 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 
 /**
- * [FakeAppSettings] whose "Open the app on", "Mark as read", "After deleting or moving", the swipes and the link
- * settings emit nothing until [open], as DataStore before its first read on a cold start (#581, #654, #696).
+ * [FakeAppSettings] whose settings-screen values ("Open the app on", "Mark as read", "After deleting or moving", the
+ * swipes, the links, appearance, undo send, privacy, app lock, notifications and downloads) emit nothing until [open],
+ * as DataStore before its first read on a cold start (#581, #654, #696, #921).
  */
 class GatedAppSettings(
     val stored: FakeAppSettings = FakeAppSettings(),
@@ -32,4 +33,18 @@ class GatedAppSettings(
     override val swipeLeft: Flow<SwipeAction> = gated(stored.swipeLeft)
     override val cleanLinks: Flow<Boolean> = gated(stored.cleanLinks)
     override val confirmLinks: Flow<Boolean> = gated(stored.confirmLinks)
+    override val undoSendSeconds: Flow<Int> = gated(stored.undoSendSeconds)
+    override val themeMode: Flow<ThemeMode> = gated(stored.themeMode)
+    override val dynamicColor: Flow<Boolean> = gated(stored.dynamicColor)
+    override val darkMessageBodies: Flow<Boolean> = gated(stored.darkMessageBodies)
+    override val groupByConversation: Flow<Boolean> = gated(stored.groupByConversation)
+    override val mailboxDensity: Flow<MailboxDensity> = gated(stored.mailboxDensity)
+    override val contactPhotos: Flow<Boolean> = gated(stored.contactPhotos)
+    override val hideContentOutsideApp: Flow<Boolean> = gated(stored.hideContentOutsideApp)
+    override val appLockEnabled: Flow<Boolean> = gated(stored.appLockEnabled)
+    override val appLockTimeoutSeconds: Flow<Int> = gated(stored.appLockTimeoutSeconds)
+    override val appLockAllowScreenshots: Flow<Boolean> = gated(stored.appLockAllowScreenshots)
+    override val notificationsEnabled: Flow<Boolean> = gated(stored.notificationsEnabled)
+    override val alwaysOnSync: Flow<Boolean> = gated(stored.alwaysOnSync)
+    override val backgroundDownload: Flow<BackgroundDownloadSetting> = gated(stored.backgroundDownload)
 }
