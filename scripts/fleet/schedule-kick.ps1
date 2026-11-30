@@ -56,7 +56,8 @@ $jobs = @(
     # Stale = the cron period plus one more, so a run that is only late isn't doubled.
     # Only its cron and dispatched runs count (#1203): a run started by a PR or issue event writes at most 5,
     # so it doesn't stand in for the 60-write backstop, and frequent merges mustn't keep that from running.
-    [pscustomobject]@{ Workflow = 'board-sync.yml'; Name = 'BOARD-SYNC'; StaleMinutes = 35; GapMinutes = 10; StuckMinutes = 60; Daily = $false; CanDispatch = $true; Events = @('schedule', 'workflow_dispatch') },
+    # 100 runs, not 20, so a busy hour of event runs can't push every cron and dispatched run off the list.
+    [pscustomobject]@{ Workflow = 'board-sync.yml'; Name = 'BOARD-SYNC'; StaleMinutes = 35; GapMinutes = 10; StuckMinutes = 60; Daily = $false; CanDispatch = $true; Events = @('schedule', 'workflow_dispatch'); Limit = 100 },
     [pscustomobject]@{ Workflow = 'advisories.yml'; Name = 'ADVISORIES'; StaleMinutes = 120; GapMinutes = 30; StuckMinutes = 60; Daily = $false; CanDispatch = $true },
     # The nightly's cron is 02:30 UTC; 04:00 leaves it time to start. It publishes a pre-release, so it is
     # reported, never dispatched (AGENTS.md: publishing is the maintainer's call).
@@ -119,7 +120,7 @@ $script:flagged = 0
 foreach ($job in $jobs) {
     try {
       & {
-        $text = Invoke-GhCall $gh @('run', 'list', '--repo', $Repo, '--workflow', $job.Workflow, '--limit', '20',
+        $text = Invoke-GhCall $gh @('run', 'list', '--repo', $Repo, '--workflow', $job.Workflow, '--limit', "$(if ($job.PSObject.Properties['Limit']) { $job.Limit } else { 20 })",
             '--json', 'status,conclusion,createdAt,updatedAt,event')
         $runs = $null
         # Windows PowerShell's ConvertFrom-Json emits a JSON list as one object: the ForEach-Object unrolls it.

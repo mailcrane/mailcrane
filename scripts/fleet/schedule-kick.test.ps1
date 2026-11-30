@@ -30,7 +30,10 @@ if (`$args[0] -eq 'run' -and `$args[1] -eq 'list') {
     if (-not (Test-Path -LiteralPath `$file)) { '[]'; exit 0 }
     `$text = Get-Content -Raw -LiteralPath `$file
     if (`$text.Trim() -eq 'FAIL') { exit 1 }
-    `$text; exit 0
+    # --limit, as gh does: the newest N (the files list newest first).
+    `$limit = [int]`$args[[array]::IndexOf(`$args, '--limit') + 1]
+    `$all = @((`$text | ConvertFrom-Json) | ForEach-Object { `$_ })
+    ConvertTo-Json -InputObject @(`$all | Select-Object -First `$limit) -Depth 5; exit 0
 }
 if (`$args[0] -eq 'workflow' -and `$args[1] -eq 'run') {
     if (Test-Path -LiteralPath (Join-Path `$dir "refuse-`$(`$args[2])")) { exit 1 }
@@ -89,6 +92,10 @@ try {
     Reset-All; Set-Runs 'board-sync.yml' @((Run 'completed' 'success' 5 -Event 'pull_request_target'), (Run 'completed' 'success' 7 -Event 'issues'), (Run 'completed' 'success' 41))
     $r = Invoke-Kick
     Check ((Board $r) -eq 1 -and $r.Out -match 'last success 40 min ago') "event runs don't count (got $(Board $r)): $($r.Out)"
+    # Board-sync's list is read 100 deep, so 20 event runs can't hide the schedule runs.
+    Reset-All; Set-Runs 'board-sync.yml' (@(1..25 | ForEach-Object { Run 'completed' 'success' $_ -Event 'pull_request_target' }) + @(Run 'completed' 'success' 26))
+    $r = Invoke-Kick
+    Check ((Board $r) -eq 0) "a schedule success behind 25 event runs is still seen (got $(Board $r)): $($r.Out)"
     # A dispatched run counts like a scheduled one.
     Reset-All; Set-Runs 'board-sync.yml' @((Run 'completed' 'success' 5 -Event 'workflow_dispatch'))
     $r = Invoke-Kick
