@@ -3,6 +3,11 @@
 <resources>
     <string name="rules_gone">This rule was deleted, so your changes weren’t saved.</string>
     <string name="settings_forget_bodies">Forget downloaded bodies</string>
+    <string name="settings_hold_compose_loads">Hold compose loads</string>
+    <plurals name="settings_hold_compose_loads_summary">
+        <item quantity="one">Opening a draft, a reply or a forward waits %d second first, so its loading state can be checked. Off again when the app restarts. For testing.</item>
+        <item quantity="other">Opening a draft, a reply or a forward waits %d seconds first, so its loading state can be checked. Off again when the app restarts. For testing.</item>
+    </plurals>
     <string name="settings_forget_bodies_summary">Drops every downloaded message body of your real accounts, so the next open downloads it again. For testing. Turn off \"Download messages in the background\" first, or the next check downloads recent ones again. The Fixtures account keeps its own.</string>
     <string name="settings_forget_bodies_working">Forgetting downloaded bodies…</string>
     <string name="settings_forget_bodies_confirm_title">Forget downloaded bodies?</string>

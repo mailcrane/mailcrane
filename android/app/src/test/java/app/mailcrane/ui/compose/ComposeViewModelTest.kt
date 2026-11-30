@@ -24,11 +24,14 @@ import app.mailcrane.core.RichDoc
 import app.mailcrane.core.RichSpan
 import app.mailcrane.core.SendFailure
 import app.mailcrane.core.SendResult
+import app.mailcrane.debug.DebugTools
+import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.messagelist.TestUndoClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -536,6 +539,99 @@ class ComposeViewModelTest {
         reopened.confirmDiscard()
         assertEquals(ComposeResult.Closed, reopened.state.value.result)
         assertEquals(listOf(id), core.deleted)
+    }
+
+    @Test
+    fun aDebugHoldKeepsTheDraftLoadingForItsTime() {
+        // #453: with the debug hold on, the form stays locked (loading) for the hold, then the draft comes in.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val core = FakeCore()
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Held",
+                "Body",
+                priority = Priority.NORMAL,
+            )
+        val hold =
+            object : DebugTools {
+                override val available = true
+
+                override suspend fun loadFixtures() = 0
+
+                override val composeLoadHold = MutableStateFlow(5_000L)
+            }
+        val vm =
+            ComposeViewModel(core, FakeAppSettings(), debugTools = hold).apply {
+                start(1, draft = DraftRequest(draftId = 50))
+            }
+        assertTrue(vm.state.value.loadingContent)
+        scheduler.advanceTimeBy(4_900)
+        scheduler.runCurrent()
+        assertTrue("still held", vm.state.value.loadingContent)
+        scheduler.advanceTimeBy(200)
+        scheduler.runCurrent()
+        assertFalse("loaded after the hold", vm.state.value.loadingContent)
+        // The draft really arrived: the flag clears on a failed load too.
+        assertEquals("Held", vm.state.value.subject)
+        assertEquals(null, vm.state.value.error)
+    }
+
+    @Test
+    fun aDebugHoldKeepsAReplyLoadingForItsTime() {
+        // #1144 review: a reply's quote (and a forward, the same path) waits for the hold too.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val hold =
+            object : DebugTools {
+                override val available = true
+
+                override suspend fun loadFixtures() = 0
+
+                override val composeLoadHold = MutableStateFlow(5_000L)
+            }
+        val vm = ComposeViewModel(FakeCore(), FakeAppSettings(), debugTools = hold)
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        scheduler.advanceTimeBy(4_900)
+        scheduler.runCurrent()
+        assertTrue("still held", vm.state.value.loadingContent)
+        scheduler.advanceTimeBy(200)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.loadingContent)
+        assertTrue(
+            "the quote came in",
+            vm.state.value.body
+                .contains("Ana wrote:"),
+        )
+    }
+
+    @Test
+    fun releaseBuildsNeverHold() {
+        // #453: NoDebugTools, what release builds bind (release DebugToolsModule), holds for 0 and ignores being
+        // turned on; a view model given it loads at once.
+        NoDebugTools.setComposeLoadHold(true)
+        assertEquals(0L, NoDebugTools.composeLoadHoldMs)
+        val core = FakeCore()
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Now",
+                "Body",
+                priority = Priority.NORMAL,
+            )
+        val vm =
+            ComposeViewModel(core, FakeAppSettings(), debugTools = NoDebugTools).apply {
+                start(1, draft = DraftRequest(draftId = 50))
+            }
+        assertFalse(vm.state.value.loadingContent)
+        assertEquals("Now", vm.state.value.subject)
     }
 
     @Test

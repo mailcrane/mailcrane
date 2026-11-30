@@ -12,6 +12,9 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
@@ -37,6 +40,12 @@ class FixtureDebugTools
                 loadTestMail(databasePath(context), files).imported.toInt()
             }
 
+        override val composeLoadHold: StateFlow<Long> get() = hold.asStateFlow()
+
+        override fun setComposeLoadHold(on: Boolean) {
+            hold.value = if (on) COMPOSE_LOAD_HOLD_MS else 0
+        }
+
         override suspend fun forgetBodies(): Int =
             withContext(Dispatchers.IO) {
                 forgetDownloadedBodies(databasePath(context), null).toInt()
@@ -57,6 +66,14 @@ class FixtureDebugTools
                     out += FixtureFile(path.removePrefix("$FIXTURES_ROOT/"), bytes)
                 }
             }
+        }
+
+        companion object {
+            /**
+             * Process-wide: the binding makes an instance per user, and settings and compose must agree. In memory
+             * only, so it's off again after the app restarts (the switch's description says so).
+             */
+            private val hold = MutableStateFlow(0L)
         }
     }
 

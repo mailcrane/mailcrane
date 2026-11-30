@@ -1,5 +1,9 @@
 package app.mailcrane.debug
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
 /**
  * Developer tools that exist only in debug builds (#289). The debug source set binds the real
  * tools; release builds bind [NoDebugTools], so release code has nothing to call.
@@ -22,7 +26,30 @@ interface DebugTools {
      * nothing where there are no debug tools.
      */
     suspend fun forgetBodies(): Int = 0
+
+    /**
+     * How long compose holds back loading a saved draft, a reply's quote or a forward (#453), so QA can see and
+     * screenshot the locked form and hear its TalkBack announcement, which a local load is otherwise too fast to
+     * show. 0 where there are no debug tools: release builds never wait.
+     */
+    val composeLoadHoldMs: Long get() = composeLoadHold.value
+
+    /** [composeLoadHoldMs] as it changes, so every screen showing the switch agrees (#1144 review). */
+    val composeLoadHold: StateFlow<Long> get() = NO_HOLD
+
+    /** Turns that hold on or off (#453). Does nothing where there are no debug tools. */
+    fun setComposeLoadHold(on: Boolean) {}
 }
+
+/**
+ * How long the compose load hold lasts when it's on (#453): long enough to look and to hear TalkBack. It's waited
+ * before the load starts, so it doesn't count toward the load's own timeout. The debug tools hold for it, and the
+ * switch's description shows it.
+ */
+const val COMPOSE_LOAD_HOLD_MS = 5_000L
+
+/** No hold, where there are no debug tools. */
+private val NO_HOLD: StateFlow<Long> = MutableStateFlow(0L).asStateFlow()
 
 /** Release builds: no debug tools. */
 object NoDebugTools : DebugTools {
