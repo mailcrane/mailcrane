@@ -3,6 +3,7 @@ package app.mailcrane.ui.compose
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ComposeCore
+import app.mailcrane.ui.components.RecentKeys
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,15 +13,20 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/** What became of an Undo send. */
+/** What became of an Undo send asked for on [accountId]'s screen. */
 sealed interface UndoResult {
+    val accountId: Long
+
     /** The message was taken back and saved as draft [draftId]. */
     data class Draft(
+        override val accountId: Long,
         val draftId: Long,
     ) : UndoResult
 
     /** It had already started sending. */
-    data object TooLate : UndoResult
+    data class TooLate(
+        override val accountId: Long,
+    ) : UndoResult
 }
 
 /** Undo send: takes a waiting message back and saves it as a draft to reopen. */
@@ -41,11 +47,17 @@ class UndoSendViewModel
         /** The oldest of [results] has been applied. */
         fun resultShown() = _results.update { it.drop(1) }
 
-        // Main thread only. The tap's click and the snackbar's coroutine both ask; only the first runs (#1135).
-        private val undone = mutableSetOf<Long>()
+        // The tap's click and the snackbar's coroutine both ask; only the first runs (#1135).
+        private val undone = RecentKeys<Long>()
 
-        /** Takes back the message waiting as [outboxId], once however often it's asked; the result joins [results]. */
-        fun undo(outboxId: Long) {
+        /**
+         * Takes back the message waiting as [outboxId], sent from [accountId], once however often it's asked. The
+         * result joins [results] tagged with the account, since every account's screen shares this view model.
+         */
+        fun undo(
+            outboxId: Long,
+            accountId: Long,
+        ) {
             if (!undone.add(outboxId)) return
             viewModelScope.launch {
                 val draftId =
@@ -56,7 +68,8 @@ class UndoSendViewModel
                     } catch (_: Exception) {
                         null
                     }
-                val result = if (draftId != null) UndoResult.Draft(draftId) else UndoResult.TooLate
+                val result =
+                    if (draftId != null) UndoResult.Draft(accountId, draftId) else UndoResult.TooLate(accountId)
                 _results.update { it + result }
             }
         }

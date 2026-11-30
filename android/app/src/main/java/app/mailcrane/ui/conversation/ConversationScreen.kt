@@ -49,6 +49,7 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
@@ -155,7 +156,7 @@ class ConversationViewModel
         private var loading: Job? = null
 
         // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
-        private val undone = mutableSetOf<UndoOffer>()
+        private val undone = RecentKeys<UndoOffer>()
 
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).

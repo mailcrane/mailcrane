@@ -95,11 +95,12 @@ fun MailHome(
         notes = undoNotes,
         message = resources.getString(R.string.undo_send_sending),
         actionLabel = resources.getString(R.string.undo_send_undo),
-        onUndo = { undoer.undo(it.outboxId) },
+        onUndo = { undoer.undo(it.outboxId, accountId) },
     )
     // Applied to this composition's state, even for an Undo tapped before a rotation (#1135).
     UndoSendResults(
         undoer = undoer,
+        accountId = accountId,
         onDraft = {
             if (composing) {
                 // A second Undo while Compose has the first back open (#1113 review): swapping
@@ -216,7 +217,7 @@ fun MailHome(
         UndoSendSnackbarHost(
             snackbar = undoSnackbar,
             offer = undoable,
-            onUndo = { undoer.undo(it.outboxId) },
+            onUndo = { undoer.undo(it.outboxId, accountId) },
             modifier =
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -344,23 +345,29 @@ internal fun UndoSendSnackbarHost(
 
 /**
  * What became of each Undo send, applied by whichever composition is on screen when it comes: one started before a
- * rotation reaches the new screen's state, not the gone one's (#1135). A process death between the tap and the
- * result isn't covered: the core either reopened the draft (it's in Drafts) or the message went.
+ * rotation reaches the new screen's state, not the gone one's (#1135). Only [accountId]'s: another account's result
+ * (the user switched accounts before it came) is dropped, as before #1135, and its draft stays in that account's
+ * Drafts (#1147 review). A process death between the tap and the result isn't covered: the core either reopened
+ * the draft (it's in Drafts) or the message went.
  */
 @Composable
 internal fun UndoSendResults(
     undoer: UndoSendViewModel,
+    accountId: Long,
     onDraft: (Long) -> Unit,
     onTooLate: () -> Unit,
 ) {
     val draft by rememberUpdatedState(onDraft)
     val tooLate by rememberUpdatedState(onTooLate)
-    LaunchedEffect(undoer) {
+    LaunchedEffect(undoer, accountId) {
         undoer.results.collect { pending ->
             // Applied and marked in one go, with no suspension between: a rotation can't drop one half done.
-            when (val next = pending.firstOrNull() ?: return@collect) {
-                is UndoResult.Draft -> draft(next.draftId)
-                UndoResult.TooLate -> tooLate()
+            val next = pending.firstOrNull() ?: return@collect
+            if (next.accountId == accountId) {
+                when (next) {
+                    is UndoResult.Draft -> draft(next.draftId)
+                    is UndoResult.TooLate -> tooLate()
+                }
             }
             undoer.resultShown()
         }

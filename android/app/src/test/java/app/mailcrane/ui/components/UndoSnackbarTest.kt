@@ -12,6 +12,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,7 +45,9 @@ class UndoSnackbarTest {
                 followUndoOffers(
                     offers = offers,
                     timeLeft = { undoTimeLeft(it.at, scope.testScheduler.currentTime, WINDOW) },
-                    show = { offer, left -> snackbar.showUndo(offer.text, "Undo", left, offer) },
+                    show = { offer, left ->
+                        snackbar.showUndo(offer.text, "Undo", left, offer, clock = { scope.testScheduler.currentTime })
+                    },
                     onUndo = { undone += it },
                     onDone = {
                         done += it
@@ -136,7 +139,12 @@ class UndoSnackbarTest {
             assertEquals("ended once replaced", true, first.ended)
             val second = screen.snackbar.currentSnackbarData!!.visuals as UndoVisuals
             assertEquals(false, second.ended)
-            advanceTimeBy(WINDOW)
+            advanceTimeBy(WINDOW - 1)
+            assertTrue("a tap counts until its deadline", second.open)
+            advanceTimeBy(1)
+            // #1147 review: the timeout hasn't run yet (nothing due at WINDOW has), but a tap no longer counts.
+            assertEquals(false, second.ended)
+            assertEquals("closed at its deadline", false, second.open)
             runCurrent()
             assertEquals("ended when its window is over", true, second.ended)
             screen.job.cancel()
@@ -227,6 +235,17 @@ class UndoSnackbarTest {
             assertTrue(screen.undone.isEmpty())
             screen.job.cancel()
         }
+
+    @Test
+    fun recentKeysRunEachOnceAndKeepOnlyTheLastFew() {
+        val keys = RecentKeys<Int>(size = 2)
+        assertTrue(keys.add(1))
+        assertFalse("asked twice, run once", keys.add(1))
+        keys.add(2)
+        keys.add(3)
+        assertTrue("forgotten past its size", keys.add(1))
+        assertFalse(keys.add(3))
+    }
 
     @Test
     fun anUndoShownIsAlwaysOneTheCoreCanStillTakeBack() {

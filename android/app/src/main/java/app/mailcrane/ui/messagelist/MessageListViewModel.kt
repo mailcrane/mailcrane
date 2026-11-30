@@ -20,6 +20,7 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.folders.takesMoves
 import dagger.assisted.Assisted
@@ -213,7 +214,7 @@ class MessageListViewModel
         }
 
         // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
-        private val undone = mutableSetOf<ListUndoOffer>()
+        private val undone = RecentKeys<ListUndoOffer>()
 
         /**
          * The snackbar's Undo for [offer], run once however often it's asked: the tap's click asks first, so a

@@ -138,8 +138,8 @@ class UndoSendViewModelTest {
         runTest {
             val core = FakeUndoCore(waiting)
             val vm = UndoSendViewModel(core)
-            vm.undo(77)
-            assertEquals(listOf(UndoResult.Draft(31)), vm.results.value)
+            vm.undo(77, 1)
+            assertEquals(listOf(UndoResult.Draft(1, 31)), vm.results.value)
             assertEquals(listOf(waiting), core.saved)
             vm.resultShown()
             assertEquals("applied once", emptyList<UndoResult>(), vm.results.value)
@@ -149,8 +149,8 @@ class UndoSendViewModelTest {
     fun tooLateSaysSo() =
         runTest {
             val vm = UndoSendViewModel(FakeUndoCore(null))
-            vm.undo(77)
-            assertEquals(listOf(UndoResult.TooLate), vm.results.value)
+            vm.undo(77, 1)
+            assertEquals(listOf(UndoResult.TooLate(1)), vm.results.value)
         }
 
     /** #1135: the tap's click and the snackbar's coroutine both ask; the message is taken back once. */
@@ -159,11 +159,11 @@ class UndoSendViewModelTest {
         runTest {
             val core = FakeUndoCore(waiting)
             val vm = UndoSendViewModel(core)
-            vm.undo(77)
-            vm.undo(77)
+            vm.undo(77, 1)
+            vm.undo(77, 1)
             assertEquals(listOf(77L), core.cancelled)
-            assertEquals("one result only", listOf(UndoResult.Draft(31)), vm.results.value)
-            vm.undo(78)
+            assertEquals("one result only", listOf(UndoResult.Draft(1, 31)), vm.results.value)
+            vm.undo(78, 1)
             assertEquals("another send has its own Undo", listOf(77L, 78L), core.cancelled)
         }
 }

@@ -62,6 +62,8 @@ class UndoVisuals(
     override val message: String,
     override val actionLabel: String,
     val offer: Any,
+    private val endsAt: Long = Long.MAX_VALUE,
+    private val clock: () -> Long = { 0L },
 ) : SnackbarVisuals {
     override val withDismissAction: Boolean get() = false
     override val duration: SnackbarDuration get() = SnackbarDuration.Indefinite
@@ -72,20 +74,29 @@ class UndoVisuals(
      */
     var ended = false
         internal set
+
+    /**
+     * A tap still counts: not [ended], and its deadline ([endsAt] on [clock]) not reached. The deadline is checked
+     * too because [ended] is only set when the timed-out coroutine next runs, a frame after the window closed
+     * (#1147 review).
+     */
+    val open: Boolean get() = !ended && clock() < endsAt
 }
 
 /**
  * Shows [message] with an Undo action for [offer], for [timeLeftMs] at most; true if Undo was tapped. Nothing is
- * shown when no time is left.
+ * shown when no time is left. [clock] is the one the main thread's timeouts run on (`SystemClock.uptimeMillis`,
+ * as `Handler` delays do); tests pass their scheduler's.
  */
 suspend fun SnackbarHostState.showUndo(
     message: String,
     actionLabel: String,
     timeLeftMs: Long,
     offer: Any,
+    clock: () -> Long = SystemClock::uptimeMillis,
 ): Boolean {
     if (timeLeftMs <= 0) return false
-    val visuals = UndoVisuals(message, actionLabel, offer)
+    val visuals = UndoVisuals(message, actionLabel, offer, endsAt = clock() + timeLeftMs, clock = clock)
     val result =
         try {
             withTimeoutOrNull(timeLeftMs) { showSnackbar(visuals) }
@@ -121,7 +132,7 @@ fun UndoSnackbarHost(
                         colors = ButtonDefaults.textButtonColors(contentColor = SnackbarDefaults.actionColor),
                         onClick = {
                             // Not once its window is over: fading out after a newer offer replaced it, or timed out.
-                            if (!visuals.ended) tapped(visuals.offer)
+                            if (visuals.open) tapped(visuals.offer)
                             data.performAction()
                         },
                     ) { Text(visuals.actionLabel) }
@@ -177,4 +188,23 @@ fun SnackbarHostState.dismissShownUndo(): Boolean {
     (shown.visuals as? UndoVisuals)?.ended = true
     shown.dismiss()
     return true
+}
+
+/**
+ * Main thread only: the last [size] keys added, so an Undo asked twice for one offer (by its click, then by its
+ * snackbar's coroutine) runs once (#1135). Only the offer on screen can be asked twice, so a few are enough, and
+ * unlike a set it doesn't grow for the whole session (#1147 review).
+ */
+internal class RecentKeys<T>(
+    private val size: Int = 8,
+) {
+    private val keys = ArrayDeque<T>()
+
+    /** True if [key] wasn't among the last [size]; it's then kept, and the oldest dropped. */
+    fun add(key: T): Boolean {
+        if (key in keys) return false
+        keys.addLast(key)
+        if (keys.size > size) keys.removeFirst()
+        return true
+    }
 }

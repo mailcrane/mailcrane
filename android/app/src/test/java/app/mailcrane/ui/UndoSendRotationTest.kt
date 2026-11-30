@@ -45,6 +45,9 @@ class UndoSendRotationTest {
         ComposeDraft(1, listOf("bob@example.net"), emptyList(), emptyList(), "Oops", "Body", priority = Priority.NORMAL)
     private var core = FakeUndoCore(waiting, newDraftId = 42)
 
+    /** The account whose MailHome is on screen; every account's shares one UndoSendViewModel (#1147 review). */
+    private var account by mutableStateOf(1L)
+
     // One lambda for every setContent, as an activity's onCreate gives on each creation: the view model and saved
     // state are found again by the call site's key, which another lambda would change (PageViewModelsTest).
     private val content: @Composable () -> Unit = { Home() }
@@ -65,17 +68,18 @@ class UndoSendRotationTest {
             notes = notes,
             message = "Sending",
             actionLabel = "Undo",
-            onUndo = { undoer.undo(it.outboxId) },
+            onUndo = { undoer.undo(it.outboxId, account) },
             now = { 0 },
         )
         UndoSendResults(
             undoer = undoer,
+            accountId = account,
             onDraft = { opened = it },
             onTooLate = { notes.value += "Too late" },
         )
         Column {
             opened?.let { Text("Draft $it") }
-            UndoSendSnackbarHost(snackbar = snackbar, offer = offer, onUndo = { undoer.undo(it.outboxId) })
+            UndoSendSnackbarHost(snackbar = snackbar, offer = offer, onUndo = { undoer.undo(it.outboxId, account) })
         }
     }
 
@@ -142,6 +146,24 @@ class UndoSendRotationTest {
         compose.waitForIdle()
         assertEquals("taken back exactly once", listOf(7L), core.cancelled)
         compose.onNodeWithText("Draft 42").assertExists()
+    }
+
+    @Test
+    fun anUndoResultForAnotherAccountIsNotAppliedOnItsScreen() {
+        // #1147 review: send from account 1, tap Undo, switch to account 2 before the core answers.
+        val gate = CompletableDeferred<ComposeDraft?>()
+        core = FakeUndoCore(waiting, newDraftId = 42, gate = gate)
+        start()
+        compose.onNodeWithText("Undo").performClick()
+        compose.waitForIdle()
+        compose.runOnIdle { account = 2 }
+        compose.runOnIdle { gate.complete(waiting) }
+        compose.waitForIdle()
+        compose.onNodeWithText("Draft 42").assertDoesNotExist()
+        // Dropped, not kept for later: coming back to account 1 doesn't pop its draft open either (it's in Drafts).
+        compose.runOnIdle { account = 1 }
+        compose.waitForIdle()
+        compose.onNodeWithText("Draft 42").assertDoesNotExist()
     }
 
     @Test
