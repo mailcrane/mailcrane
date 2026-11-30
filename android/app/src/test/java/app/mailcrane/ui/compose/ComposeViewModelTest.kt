@@ -31,6 +31,7 @@ import app.mailcrane.ui.messagelist.TestUndoClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -562,7 +563,7 @@ class ComposeViewModelTest {
 
                 override suspend fun loadFixtures() = 0
 
-                override val composeLoadHoldMs = 5_000L
+                override val composeLoadHold = MutableStateFlow(5_000L)
             }
         val vm =
             ComposeViewModel(core, FakeAppSettings(), debugTools = hold).apply {
@@ -578,6 +579,34 @@ class ComposeViewModelTest {
         // The draft really arrived: the flag clears on a failed load too.
         assertEquals("Held", vm.state.value.subject)
         assertEquals(null, vm.state.value.error)
+    }
+
+    @Test
+    fun aDebugHoldKeepsAReplyLoadingForItsTime() {
+        // #1144 review: a reply's quote (and a forward, the same path) waits for the hold too.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val hold =
+            object : DebugTools {
+                override val available = true
+
+                override suspend fun loadFixtures() = 0
+
+                override val composeLoadHold = MutableStateFlow(5_000L)
+            }
+        val vm = ComposeViewModel(FakeCore(), FakeAppSettings(), debugTools = hold)
+        vm.start(1, ReplyRequest(42, ReplyKind.REPLY, "Ana wrote:"))
+        scheduler.advanceTimeBy(4_900)
+        scheduler.runCurrent()
+        assertTrue("still held", vm.state.value.loadingContent)
+        scheduler.advanceTimeBy(200)
+        scheduler.runCurrent()
+        assertFalse(vm.state.value.loadingContent)
+        assertTrue(
+            "the quote came in",
+            vm.state.value.body
+                .contains("Ana wrote:"),
+        )
     }
 
     @Test

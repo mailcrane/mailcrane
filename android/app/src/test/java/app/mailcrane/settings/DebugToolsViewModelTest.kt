@@ -5,6 +5,7 @@ import app.mailcrane.debug.NoDebugTools
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -126,15 +127,16 @@ class DebugToolsViewModelTest {
     fun holdComposeLoadsTurnsTheToolsHoldOnAndOff() {
         // #453: the switch reaches the tools, and shows what they say.
         class HoldTools : DebugTools {
-            var hold = 0L
+            val flow = MutableStateFlow(0L)
+            val hold get() = flow.value
             override val available = true
 
             override suspend fun loadFixtures() = 0
 
-            override val composeLoadHoldMs get() = hold
+            override val composeLoadHold get() = flow
 
             override fun setComposeLoadHold(on: Boolean) {
-                hold = if (on) 5_000L else 0L
+                flow.value = if (on) 5_000L else 0L
             }
         }
         val tools = HoldTools()
@@ -145,6 +147,11 @@ class DebugToolsViewModelTest {
         assertEquals(5_000L, tools.hold)
         vm.setHoldComposeLoads(false)
         assertFalse(vm.holdComposeLoads.value)
+        // A second screen's view model sees the same hold, turned on elsewhere (#1144 review).
+        val other = DebugToolsViewModel(tools)
+        tools.setComposeLoadHold(true)
+        assertTrue(other.holdComposeLoads.value)
+        assertTrue(vm.holdComposeLoads.value)
         // Release builds: nothing to turn on.
         val none = DebugToolsViewModel(NoDebugTools)
         none.setHoldComposeLoads(true)

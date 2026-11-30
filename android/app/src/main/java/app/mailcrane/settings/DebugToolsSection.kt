@@ -32,8 +32,11 @@ import app.mailcrane.debug.DebugTools
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -81,16 +84,14 @@ class DebugToolsViewModel
         private val _forget = MutableStateFlow<ForgetBodiesState>(ForgetBodiesState.Idle)
         val forget: StateFlow<ForgetBodiesState> = _forget.asStateFlow()
 
-        private val _holdComposeLoads = MutableStateFlow(tools.composeLoadHoldMs > 0)
-
-        /** Whether compose holds back draft and reply loads (#453). */
-        val holdComposeLoads: StateFlow<Boolean> = _holdComposeLoads.asStateFlow()
+        /** Whether compose holds back draft, reply and forward loads (#453), as the tools say now (#1144 review). */
+        val holdComposeLoads: StateFlow<Boolean> =
+            tools.composeLoadHold
+                .map { it > 0 }
+                .stateIn(viewModelScope, SharingStarted.Eagerly, tools.composeLoadHoldMs > 0)
 
         /** "Hold compose loads" turned on or off (#453). */
-        fun setHoldComposeLoads(on: Boolean) {
-            tools.setComposeLoadHold(on)
-            _holdComposeLoads.value = tools.composeLoadHoldMs > 0
-        }
+        fun setHoldComposeLoads(on: Boolean) = tools.setComposeLoadHold(on)
 
         /** "Forget downloaded bodies" tapped: asks first. */
         fun askToForgetBodies() {
@@ -222,7 +223,10 @@ fun DebugToolsSection(
     }
 }
 
-/** "Hold compose loads" (#453): opening a draft or a reply waits a few seconds, so its loading state can be checked. */
+/**
+ * "Hold compose loads" (#453): opening a draft, a reply or a forward waits a few seconds, so its loading state can
+ * be checked.
+ */
 @Composable
 private fun HoldComposeLoadsItem(viewModel: DebugToolsViewModel) {
     val on by viewModel.holdComposeLoads.collectAsStateWithLifecycle()
