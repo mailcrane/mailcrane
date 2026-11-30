@@ -112,7 +112,10 @@ pub fn direct_calls(source: &str) -> Vec<usize> {
     let code = without_comments(source);
     let mut lines = Vec::new();
     for (index, line) in code.lines().enumerate() {
-        let Some(name) = line.trim().strip_prefix("import androidx.compose.material3.") else {
+        let Some(name) = line
+            .trim()
+            .strip_prefix("import androidx.compose.material3.")
+        else {
             continue;
         };
         let name = name.split_whitespace().next().unwrap_or_default();
