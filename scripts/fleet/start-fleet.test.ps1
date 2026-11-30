@@ -208,6 +208,101 @@ foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1
 }
 Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -and (Get-SeatWaitSeconds '90s' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '-5' 3>$null) -eq 90 -and (Get-SeatWaitSeconds 'Infinity' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '9e9' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '200') -eq 200 -and (Get-SeatWaitSeconds '600' 3>$null) -eq 90) 'the wait is 90 s unless MAILCRANE_CONNECT_WAIT_SECONDS is a number from 1 to 200'
 
+# #420: the seats' pre-approved commands, merged into a seat worktree's settings.
+$listFile = Join-Path $PSScriptRoot 'seat-permissions.json'
+$lists = Get-Content -Raw -Encoding UTF8 $listFile | ConvertFrom-Json
+$wt = [pscustomobject]@{ permissions = [pscustomobject]@{ allow = @('Bash(npm test)', 'Bash(git status*)'); deny = @('Bash(curl *)') }; hooks = [pscustomobject]@{} }
+Add-SeatPermissions $wt $listFile
+$allow = @($wt.permissions.allow)
+$deny = @($wt.permissions.deny)
+Check ($allow[0] -eq 'Bash(npm test)' -and $deny[0] -eq 'Bash(curl *)') "what the settings had stays, first (got $($allow[0]) / $($deny[0]))"
+Check (@($allow | Where-Object { $_ -eq 'Bash(git status*)' }).Count -eq 1) 'a pattern the settings already had is not added again'
+Check (($allow -contains 'Bash(gh pr view *)') -and ($deny -contains 'Bash(gh pr merge *)')) 'the lists are added'
+Check (($allow -contains 'PowerShell(gh pr view *)') -and ($deny -contains 'PowerShell(git push --force *)')) 'each Bash rule is mirrored as a PowerShell rule'
+Check (-not ($deny -contains 'PowerShell(~/.ssh/**)') -and ($deny -contains 'Read(~/.ssh/**)')) 'a Read rule is not mirrored'
+$expected = @($lists.allow).Count * 2 + 1
+Check ($allow.Count -eq $expected) "allow: the settings' own plus each listed pattern twice, minus the duplicate (got $($allow.Count), expected $expected)"
+$before = $wt | ConvertTo-Json -Depth 8
+Add-SeatPermissions $wt $listFile
+Check (($wt | ConvertTo-Json -Depth 8) -eq $before) 'a second run changes nothing'
+$bare = [pscustomobject]@{}
+Add-SeatPermissions $bare $listFile
+Check (@($bare.permissions.allow).Count -eq @($lists.allow).Count * 2 -and @($bare.permissions.deny).Count -gt 0) 'settings without permissions get both lists'
+$none = [pscustomobject]@{}
+Add-SeatPermissions $none (Join-Path $tmp 'missing.json') 3>$null
+Check (-not $none.PSObject.Properties['permissions']) 'no list file: nothing added'
+# Only the seats' worktree settings: the one call is in Get-WorktreeSettings, whose text Initialize-Worktree
+# writes into a seat worktree (the lead, in the main checkout, never gets one), and nothing writes the main
+# checkout's settings.local.json.
+$src = Get-Content -Raw (Join-Path $PSScriptRoot 'start-fleet.ps1')
+$calls = [regex]::Matches($src, '(?m)^\s*Add-SeatPermissions ')
+Check ($calls.Count -eq 1) "Add-SeatPermissions is called once (got $($calls.Count))"
+$fn = [regex]::Match($src, '(?s)function Get-WorktreeSettings.*?\n}').Value
+Check ($fn -match 'Add-SeatPermissions') 'it is called from Get-WorktreeSettings'
+Check ($src -match "lead'\) \{ \`$root \} else \{ Initialize-Worktree") 'the lead runs in the main checkout, without Initialize-Worktree'
+Check (-not ($src -match "WriteAllText\(\(?Join-Path \`$root '\.claude")) "nothing writes the main checkout's .claude settings"
+
+# The deny list wins over the allow list for every destructive form (deny is checked first in Claude Code).
+# Rules as documented: '*' is any text, a trailing ' *' also matches the bare command, and a trailing ':*' is
+# the legacy form of ' *' (so a deny pattern must never end in it, or 'git push * :*' would deny every push).
+function Test-Rule([string] $Rule, [string] $Command) {
+    if ($Rule -notmatch '^(Bash|PowerShell)\((.*)\)$') { return $false }
+    # PowerShell rules match case-insensitively (the docs' "PowerShell" section); Bash rules exactly.
+    $ps = $Matches[1] -eq 'PowerShell'
+    $body = $Matches[2]
+    if ($body.EndsWith(':*') -and -not $body.EndsWith('::*')) { $body = $body.Substring(0, $body.Length - 2) + ' *' }
+    $rx = '^' + (($body -split '\*', -1 | ForEach-Object { [regex]::Escape($_) }) -join '.*') + '$'
+    if ($(if ($ps) { $Command -match $rx } else { $Command -cmatch $rx })) { return $true }
+    return ($body.EndsWith(' *') -and ($body.IndexOf('*') -eq $body.Length - 1) -and $Command -ceq $body.Substring(0, $body.Length - 2))
+}
+function Get-Verdict([string] $Command, [string] $Tool = 'Bash') {
+    $mine = { param($r) $r.StartsWith("$Tool(") }
+    # The merged rules, as a seat has them (with the PowerShell mirror).
+    if (@($bare.permissions.deny | Where-Object { (& $mine $_) -and (Test-Rule $_ $Command) }).Count -gt 0) { return 'deny' }
+    # An ask rule prompts even where an allow rule matches (deny, then ask, then allow).
+    if (@($bare.permissions.ask | Where-Object { (& $mine $_) -and (Test-Rule $_ $Command) }).Count -gt 0) { return 'ask' }
+    if (@($bare.permissions.allow | Where-Object { (& $mine $_) -and (Test-Rule $_ $Command) }).Count -gt 0) { return 'allow' }
+    return 'ask'
+}
+foreach ($rule in @($lists.deny) + @($lists.ask) + @($lists.allow)) {
+    Check (-not ($rule -match ':\*\)$')) "no pattern ends in the legacy ':*' ($rule)"
+}
+$dangerous = @(
+    'git push --force origin x', 'git push -f origin x', 'git push origin x --force', 'git push origin x -f',
+    'git push --force', 'git push origin x --force -u', 'git push --delete origin x',
+    'git push origin --delete x', 'git push origin :x', 'git push origin +x',
+    'git commit --no-verify -m x', 'git commit -m x --no-verify', 'git commit -n -m x', 'git commit -a -n -m x',
+    'git reset --hard origin/main', 'git clean -fdx', 'rm -rf build',
+    'gh pr merge 1', 'gh pr merge 1 --squash', 'gh release create v1', 'gh repo delete x', 'gh secret set X',
+    'gh auth token',
+    'adb install a.apk', 'adb install -r a.apk', 'adb uninstall app.mailcrane', 'adb shell pm clear app.mailcrane',
+    'cat ~/.ssh/id_ed25519', 'type C:\Users\x\.ssh\id_rsa', 'echo $GH_TOKEN', 'cat token.json', 'cat x/.token'
+)
+foreach ($c in $dangerous) { Check ((Get-Verdict $c) -eq 'deny') "denied: $c (got $(Get-Verdict $c))" }
+foreach ($c in $dangerous) { Check ((Get-Verdict $c 'PowerShell') -eq 'deny') "denied in PowerShell too: $c" }
+$routine = @(
+    'gh pr create --draft --label fleet --title x --body-file b.md', 'gh pr view 1', 'gh pr checks 1176',
+    'gh issue view 420 --json assignees', 'gh issue comment 420 --body x', 'gh run view 1 --log-failed',
+    'git status', 'git status -s', 'git diff --stat origin/main...HEAD', 'git log --oneline -1', 'git fetch origin',
+    'git add -A', 'git commit -m "fix: x"', 'git commit -q -F msg.txt', 'git switch -c 420-x origin/main',
+    'git merge origin/main', 'git push -u origin 420-seat-permissions', 'git push',
+    'cargo fmt --all', 'cargo check -p mailcrane-store', 'zola build', 'lychee --offline docs',
+    'adb devices', 'adb shell dumpsys window'
+)
+foreach ($c in $routine) { Check ((Get-Verdict $c) -eq 'allow') "allowed: $c (got $(Get-Verdict $c))" }
+# The role's own rebase push and golden recording are never refused, but always asked, though 'git push *' allows.
+$asked = @(
+    'git push --force-with-lease origin 420-x', 'git push origin 420-x --force-with-lease',
+    'gh workflow run record-goldens.yml --ref 420-x'
+)
+foreach ($c in $asked) {
+    Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
+    Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell too: $c"
+}
+foreach ($c in 'adb shell dumpsys window windows', 'adb devices -l', 'git checkout -- x', 'gh api repos/x', 'cargo test') {
+    Check ((Get-Verdict $c) -eq 'ask') "still asks: $c (got $(Get-Verdict $c))"
+}
+
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
