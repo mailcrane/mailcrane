@@ -227,7 +227,7 @@ try {
     Write-Data $true
     Write-Items 'FLEET' $fleetStart
 
-    # #1038 review: an event run (BOARD_SYNC_ITEM) handles only its item and the issues its PR closes.
+    # #1038 review: a run for one item (BOARD_SYNC_ITEM, now by hand only: #1203) handles only it and the issues its PR closes.
     $env:BOARD_SYNC_ITEM = '1'
     $out = Invoke-Sync
     Remove-Item Env:BOARD_SYNC_ITEM

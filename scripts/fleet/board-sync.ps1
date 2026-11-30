@@ -51,16 +51,17 @@ param(
     # Say what would change without writing.
     [switch] $DryRun,
     # Rule 128 (#1019): writes at least 1 s apart (1.1 s keeps under 60 a minute), and at most
-    # -MaxWrites a run: the workflow runs every 15 minutes (#1031), so 75 keeps it under 300 an hour. A big move
-    # (the first run after #1015) spreads over runs by itself: each run carries on from the boards' state.
+    # -MaxWrites a run: the workflow's cron runs every 15 minutes (#1031), so 75 keeps it under 300 an hour, and
+    # its event runs (a merge, a close, ready or draft: #1203) pass 25. A big move (the first run after #1015)
+    # spreads over runs by itself: each run carries on from the boards' state.
     [int] $WritePauseMs = 1100,
     [int] $MaxWrites = 75,
     # With -DryRun and no fleet board yet: plan as if an empty one existed, to see the first move
     # before board-setup.ps1 creates it.
     [switch] $PlanFleet,
-    # Only this item (and the issues its PR closes): the workflow passes the event's issue or PR in
-    # BOARD_SYNC_ITEM, so an event run makes a few writes, and only the scheduled runs (every 30 minutes,
-    # at most -MaxWrites each) do whole-board work: rule 128's 300 an hour holds (#1038 review).
+    # Only this item (and the issues its PR closes), from -Item or BOARD_SYNC_ITEM, for a run by hand. The
+    # workflow no longer passes it (#1203): its event runs share one queued concurrency group, where a newer
+    # event replaces the queued run, so a run for one item would drop the replaced run's item.
     [int] $Item = $(if ($env:BOARD_SYNC_ITEM -match '^\d+$') { [int]$env:BOARD_SYNC_ITEM } else { 0 })
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
