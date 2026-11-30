@@ -5,8 +5,10 @@ Closes #
 Owner: mailbot.<seat>
 <!-- Fleet PRs: the seat that opened it (dev1, dev2, dev3, docs...). The project board's Seat comes from this line (#753); people's PRs can drop it. -->
 Self-review: done (<n> findings, <m> fixed)
-<!-- Fleet PRs: once your /code-review of the whole diff has run and its fixes are committed, fill in the numbers,
-     for example "Self-review: done (4 findings, 4 fixed)", BEFORE you push those fixes: a body edit starts no CI run, so
+<!-- Fleet PRs: scripts read the line above (scripts/fleet/self-review.pattern; merge.ps1, auto-ready and the
+     self-review check), so keep it exactly in this form on a line of its own, and put remarks (kept findings, notes) on
+     the next line, never inside the brackets (#1200). Once your /code-review of the whole diff has run and its fixes
+     are committed, fill in the numbers, for example "Self-review: done (4 findings, 4 fixed)", BEFORE you push those fixes: a body edit starts no CI run, so
      auto-ready only sees the line on the next push's green ci-ok. Until the line has numbers, auto-ready keeps the PR a
      draft and merge.ps1 won't queue it (#981, rule 117). Push new code later? Review it again and update the line.
      Exempt: docs-only PRs (every file under docs/, website/, .claude/agents/ or a top-level *.md). -->

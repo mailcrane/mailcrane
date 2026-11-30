@@ -120,6 +120,42 @@ try {
     Test-Merge 'top-level .md files count as docs' (New-Pr -Body 'Closes #50' -Files @('README.md', 'docs/changelog.d/50.internal.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a line inside an HTML comment' (New-Pr -Body "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->") 2 "its body has no 'Self-review: done"
     Test-Merge 'docs and a script is not docs-only' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')) 2 "its body has no 'Self-review: done"
+    # #1200: merge.ps1 and pr_checks.py's self-review check (both reading self-review.pattern) agree on every sample.
+    $python = @(Get-Command python, python3 -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source }) | Select-Object -First 1
+    if (-not $python) { Write-Host 'FAIL: no python on PATH for the self-review agreement test' -ForegroundColor Red; $failed++ }
+    else {
+        $checks = Join-Path (Split-Path -Parent $PSScriptRoot) 'pr_checks.py'
+        $samples = @(
+            @{ Body = "Closes #50`nSelf-review: done (8 findings, 6 fixed)"; Ok = $true },
+            @{ Body = "Closes #50`r`n  Self-review: done (1 finding, 0 fixed)`r`nkept one: see below"; Ok = $true },
+            @{ Body = "Closes #50`nSelf-review:done(3 findings, 3 fixed)"; Ok = $true },
+            @{ Body = "Closes #50`nSelf-review: done (8 findings, 6 fixed, 1 kept)"; Ok = $false },
+            @{ Body = "Closes #50`nSelf-review: done (0 findings"; Ok = $false },
+            @{ Body = "Closes #50`nSelf-review: done (<n> findings, <m> fixed)"; Ok = $false },
+            @{ Body = "Closes #50`nNotes. Self-review: done (2 findings, 2 fixed)"; Ok = $false },
+            @{ Body = "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->"; Ok = $false },
+            @{ Body = "Closes #50`nSelf-review: done (2 findings, 2 fixed)`n<!-- remarks go below -->"; Ok = $true }
+        )
+        $files = Join-Path $dir 'sr-files.txt'
+        Set-Content -LiteralPath $files -Value 'core/src/lib.rs' -Encoding ascii
+        $labels = Join-Path $dir 'sr-labels.json'
+        Set-Content -LiteralPath $labels -Value '["fleet"]' -Encoding ascii
+        foreach ($s in $samples) {
+            $env:MERGE_PS1_GH = $fake; $env:FAKE_STATUSES = $cleared; $env:FAKE_DIR = $dir; $env:FAKE_THREADS = '0'
+            $env:FAKE_PR = New-Pr -RawBody -Body $s.Body
+            $env:FAKE_STATE = '{"state":"OPEN","mergeQueueEntry":null,"autoMergeRequest":null}'
+            $mergeOut = (& powershell -NoProfile -File $merge -Pr 7 -ReviewedHead abcdef1 -DryRun) -join "`n"
+            $mergeOk = $mergeOut -notmatch "its body has no 'Self-review: done"
+            $bodyFile = Join-Path $dir 'sr-body.md'
+            [IO.File]::WriteAllText($bodyFile, $s.Body)
+            $null = & $python $checks self-review $bodyFile false $labels $files fleet-account 2>&1
+            $checkOk = $LASTEXITCODE -eq 0
+            if ($mergeOk -ne $s.Ok -or $checkOk -ne $s.Ok) {
+                Write-Host "FAIL: self-review agreement on '$($s.Body -replace "`r?`n", '\n')': merge.ps1 ok=$mergeOk, pr_checks ok=$checkOk, want $($s.Ok)" -ForegroundColor Red
+                $failed++
+            }
+        }
+    }
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
     # #1075: the body names its issue, outside HTML comments.
     Test-Merge 'no issue named' (New-Pr -RawBody -Body "Tidies the parser.`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'

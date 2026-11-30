@@ -932,5 +932,66 @@ class QueueGateTests(unittest.TestCase):
             self.assertEqual(run_quiet(["queue-gate", "7", pr_path, st_path, "fleet-account"])[0], 0)
 
 
+class SelfReviewTests(unittest.TestCase):
+    """#1200: a ready fleet PR's body has the self-review line in the one form merge.ps1 reads."""
+
+    CODE = ["scripts/pr_checks.py"]
+
+    def problem(self, body, draft=False, labels=("fleet",), paths=None, author="level-98"):
+        return pr_checks.self_review_problem(body, draft, set(labels), paths or self.CODE, author)
+
+    def test_the_exact_form_passes(self):
+        self.assertIsNone(self.problem("Closes #1\nSelf-review: done (8 findings, 6 fixed)\n"))
+        self.assertIsNone(self.problem("  Self-review: done (1 finding, 0 fixed)\r\nkept one: see below"))
+
+    def test_remarks_inside_the_brackets_fail_and_say_where_they_go(self):
+        problem = self.problem("Self-review: done (8 findings, 6 fixed, 1 kept)")
+        self.assertIn("Self-review: done (<n> findings, <m> fixed)", problem)
+        self.assertIn("next line", problem)
+
+    def test_the_pattern_is_not_loosened(self):
+        bodies = (
+            "Self-review: done (0 findings",
+            "Self-review: done",
+            "Self-review: done (<n> findings, <m> fixed)",
+            "Notes. Self-review: done (2 findings, 2 fixed)",
+            "",
+            None,
+        )
+        for body in bodies:
+            self.assertIsNotNone(self.problem(body), body)
+
+    def test_a_line_in_an_html_comment_does_not_count(self):
+        self.assertIsNotNone(self.problem("<!--\nSelf-review: done (4 findings, 4 fixed)\n-->"))
+
+    def test_drafts_other_prs_and_exempt_ones_are_not_failed(self):
+        self.assertIsNone(self.problem("", draft=True))
+        self.assertIsNone(self.problem("", labels=()))
+        self.assertIsNone(self.problem("", paths=["docs/fleet.md", "README.md"]))
+        self.assertIsNone(self.problem("", author="app/renovate"))
+
+    def test_the_pattern_comes_from_the_shared_file(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet", "self-review.pattern")
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(pr_checks.self_review_pattern(), f.read().strip())
+
+    def test_the_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            body, files, labels = os.path.join(d, "body"), os.path.join(d, "files"), os.path.join(d, "labels")
+            with open(files, "w", encoding="utf-8") as f:
+                f.write("core/src/lib.rs\n")
+            with open(labels, "w", encoding="utf-8") as f:
+                f.write('["fleet", "other"]')
+            with open(body, "w", encoding="utf-8") as f:
+                f.write("Self-review: done (8 findings, 6 fixed, 1 kept)")
+            code, out = run_quiet(["self-review", body, "false", labels, files, "level-98"])
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("::error::"), out)
+            self.assertEqual(run_quiet(["self-review", body, "true", labels, files, "level-98"])[0], 0)
+            with open(body, "w", encoding="utf-8") as f:
+                f.write("Self-review: done (8 findings, 6 fixed)\n1 kept: the rename")
+            self.assertEqual(run_quiet(["self-review", body, "false", labels, files, "level-98"])[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
