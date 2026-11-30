@@ -216,8 +216,8 @@ class RulesViewModelTest {
     @Test
     fun aRuleDeletedMeanwhileSaysSoAndDoesntReopen() =
         runTest {
-            // #502: the core's Invalid on save is a rule that no longer exists, never "can't take messages".
-            val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
+            // #502: a rule that no longer exists says so, never "can't take messages", and has nothing to reopen.
+            val core = FakeRules().apply { saveFailure = RulesFailure.RuleGone() }
             val vm = RulesViewModel(core, FakeMailbox(), 7)
             val draft =
                 RuleDraft(
@@ -230,6 +230,38 @@ class RulesViewModelTest {
             assertEquals(R.string.rules_gone, vm.results.first().first)
             assertNull(vm.refusedDraft.value)
         }
+
+    @Test
+    fun aNewRuleTheCoreFindsIncompleteKeepsItsEdits() =
+        runTest {
+            // #502 self-review: the core's own check (its trim is wider than Kotlin's) is a generic failure, and
+            // the edits come back; a new rule can't have been deleted.
+            val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            val draft =
+                RuleDraft(
+                    name = "\u0085",
+                    conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                    actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                )
+            assertEquals(true, vm.save(draft))
+            assertEquals(R.string.rules_failed, vm.results.first().first)
+            assertEquals(draft, vm.refusedDraft.value)
+        }
+
+    @Test
+    fun aRefusedDraftWaitsWhileAnotherRuleIsOpen() {
+        // #502: the screen's guard. A refusal never replaces a rule opened since (or Add); it opens once the
+        // editor is closed, with a virtual target cleared against the folders known then.
+        val refused = RuleDraft(id = 1, name = "A", actions = listOf(ActionDraft(ActionKind.MOVE, 99)))
+        val other = RuleDraft(name = "B")
+        assertNull(refusedToReopen(other, refused, emptyList()))
+        assertEquals(refused, refusedToReopen(null, refused, emptyList()))
+        assertNull(refusedToReopen(null, null, emptyList()))
+        val starred =
+            FolderSummary(99, "Starred", FolderRole.STARRED, 0u, 0u, canTakeMoves = false, canHoldSubfolders = false)
+        assertEquals(null, refusedToReopen(null, refused, listOf(starred))?.actions?.single()?.folderId)
+    }
 
     @Test
     fun withoutServerRulesNothingIsMarked() {

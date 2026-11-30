@@ -39,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -271,9 +272,9 @@ class RulesViewModel
         private val _refusedDraft = MutableStateFlow<RuleDraft?>(null)
 
         /**
-         * A draft the core refused because a folder it moves mail to can't take messages (#465), for the screen
-         * to open again with the user's edits. Held here, not in a callback, so it outlives a configuration change
-         * and the screen can check nothing else was opened meanwhile (#502).
+         * A draft the core refused (a folder it moves mail to can't take messages, #465, or something it found
+         * missing), for the screen to open again with the user's edits. Held here, not in a callback, so it
+         * outlives a configuration change and waits while another rule is open (#502).
          */
         val refusedDraft: StateFlow<RuleDraft?> = _refusedDraft.asStateFlow()
 
@@ -347,21 +348,25 @@ class RulesViewModel
         }
 
         /**
-         * Runs [block], then re-reads the rules. [refused] is what to say when the core says `Invalid`. A move
-         * into a folder that can't take messages is said as such, and [onTargetRefused] runs then (#502).
+         * Runs [block], then re-reads the rules. [refused] is what to say when the core says `Invalid`, and
+         * [onRefused] runs then too. A move into a folder that can't take messages is said as such, and a rule
+         * deleted meanwhile too; [onRefused] runs for the first, not the second, whose rule is gone (#502).
          */
         private fun act(
             refused: Int = R.string.rules_failed,
-            onTargetRefused: () -> Unit = {},
+            onRefused: () -> Unit = {},
             block: suspend () -> Unit,
         ) {
             viewModelScope.launch {
                 try {
                     block()
                 } catch (_: RulesFailure.TargetCantTakeMessages) {
-                    onTargetRefused()
+                    onRefused()
                     _results.send(R.string.rules_target_refused to -1)
+                } catch (_: RulesFailure.RuleGone) {
+                    _results.send(R.string.rules_gone to -1)
                 } catch (_: RulesFailure.Invalid) {
+                    onRefused()
                     _results.send(refused to -1)
                 } catch (_: RulesFailure) {
                     _results.send(R.string.rules_failed to -1)
@@ -371,13 +376,14 @@ class RulesViewModel
         }
 
         /**
-         * Saves [draft]; returns false (nothing saved) when something is missing. A complete draft the core
-         * refuses for a move into a folder that can't take messages (#465) becomes [refusedDraft], so the editor
-         * can open again with the user's edits. One whose rule was deleted meanwhile says so instead (#502).
+         * Saves [draft]; returns false (nothing saved) when something is missing. A draft the core refuses (a
+         * move into a folder that can't take messages, #465, or something it finds missing) becomes
+         * [refusedDraft], so the editor can open again with the user's edits. One whose rule was deleted
+         * meanwhile says so, with nothing to reopen (#502).
          */
         fun save(draft: RuleDraft): Boolean {
             val input = draft.toInput(accountId) ?: return false
-            act(refused = R.string.rules_gone, onTargetRefused = { _refusedDraft.value = draft }) {
+            act(onRefused = { _refusedDraft.value = draft }) {
                 core.saveRule(draft.id, input)
             }
             return true
@@ -444,6 +450,17 @@ class RulesViewModel
     }
 
 /** The rules list (M4-09); [startWith] opens the editor at once (e.g. "Create rule from this message"). */
+
+/**
+ * The draft to open again after a refused save (#502): [refused], with any virtual move target cleared against
+ * the current [folders] (#465), but only while no editor is open ([editing] is null); otherwise null, and it waits.
+ */
+internal fun refusedToReopen(
+    editing: RuleDraft?,
+    refused: RuleDraft?,
+    folders: List<FolderSummary>,
+): RuleDraft? = if (editing == null) refused?.withoutVirtualTargets(folders) else null
+
 @Composable
 fun RulesScreen(
     accountId: Long,
@@ -473,14 +490,15 @@ fun RulesScreen(
     // Folders that arrive after the rule was opened (#465 review): a move into one that can't take messages
     // is cleared then too, so the editor never shows "Pick folder" while the draft still holds it.
     LaunchedEffect(state.folders) { editing = editing?.withoutVirtualTargets(state.folders) }
-    // A refused save opens the editor again with the user's edits, but only while it's still closed: a rule
-    // opened since, or Add, is never replaced by it (#502).
+    // A refused save opens the editor again with the user's edits, but never over a rule opened since, or Add:
+    // it waits until that editor closes (#502). One left over when the screen goes isn't shown later.
     val refused by viewModel.refusedDraft.collectAsStateWithLifecycle()
-    LaunchedEffect(refused) {
-        val again = refused ?: return@LaunchedEffect
-        if (editing == null) editing = again
+    LaunchedEffect(refused, editing == null) {
+        val reopen = refusedToReopen(editing, refused, state.folders) ?: return@LaunchedEffect
+        editing = reopen
         viewModel.refusedDraftShown()
     }
+    DisposableEffect(viewModel) { onDispose { viewModel.refusedDraftShown() } }
     val draft = editing
     if (draft != null) {
         // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
