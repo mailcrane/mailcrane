@@ -78,6 +78,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -797,9 +799,13 @@ private fun ReplyButton(
                     Text(text, modifier = Modifier.padding(start = REPLY_GAP))
                 }
             } else {
+                // Even alone, the label can be wider than the button (a very narrow bar, a long translation): its font
+                // then shrinks just enough to fit, rather than a word breaking ("Forwa / rd", #1127).
+                val maxPx = with(density) { maxWidth.roundToPx() }
+                val fitted = remember(text, style, measurer, maxPx) { fitOnOneLine(measurer, text, style, maxPx) }
                 Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    Text(text, textAlign = TextAlign.Center)
+                    Text(text, style = fitted, textAlign = TextAlign.Center)
                 }
             }
         }
@@ -946,6 +952,39 @@ internal fun stacksIcon(
     labelWidth: Dp,
     maxWidth: Dp,
 ): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
+
+/**
+ * [style], or a smaller copy of it, in which [text] fits on one line of [maxPx] (#1127): its own size when it already
+ * fits, so text is only made smaller when the alternative is a word broken across lines.
+ */
+internal fun fitOnOneLine(
+    measurer: TextMeasurer,
+    text: String,
+    style: TextStyle,
+    maxPx: Int,
+): TextStyle {
+    val width = measurer.measure(text, style, softWrap = false).size.width
+    if (width <= maxPx || maxPx <= 0 || !style.fontSize.isSp) return style
+    // Width grows about in step with the font size; a few smaller steps cover letter spacing and rounding.
+    var scale = maxPx.toFloat() / width
+    var fitted = style.scaledBy(scale)
+    repeat(FIT_STEPS) {
+        if (measurer.measure(text, fitted, softWrap = false).size.width <= maxPx) return fitted
+        scale *= FIT_STEP
+        fitted = style.scaledBy(scale)
+    }
+    return fitted
+}
+
+private fun TextStyle.scaledBy(scale: Float): TextStyle =
+    copy(
+        fontSize = fontSize * scale,
+        lineHeight = if (lineHeight.isSp) lineHeight * scale else lineHeight,
+        letterSpacing = if (letterSpacing.isSp) letterSpacing * scale else letterSpacing,
+    )
+
+private const val FIT_STEPS = 5
+private const val FIT_STEP = 0.95f
 
 /** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
 private const val MAX_DIRECT_BODY = 200

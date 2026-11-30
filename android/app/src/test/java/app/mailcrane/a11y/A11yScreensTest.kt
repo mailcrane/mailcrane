@@ -213,7 +213,8 @@ class A11yScreensTest {
     /**
      * #1050: in a bar so narrow that a label doesn't fit beside its icon, every reply button stacks its icon above the
      * label at 2.0. Shown first at 1.0, so a width measured at the old font scale and kept would show here (#1106
-     * review). Not run through [assertAccessible]: at 120 dp "Forward" itself is wider than the button.
+     * review). At 120 dp "Forward" alone is wider than its button at 2.0, so its font shrinks to fit rather than
+     * the word breaking (#1127), which [assertAccessible] checks.
      */
     @Test
     fun replyButtonsStackInAVeryNarrowBar() {
@@ -223,6 +224,7 @@ class A11yScreensTest {
         compose.waitForIdle()
         // Unmerged: each button merges its content, and a merged node keeps only the button's own tag.
         assertEquals(3, compose.onAllNodesWithTag(REPLY_STACKED, useUnmergedTree = true).fetchSemanticsNodes().size)
+        compose.assertAccessible("reply bar at 120 dp, 2.0x", needsHeading = false)
     }
 
     /** #995: the remote-images banner and the reply bar wrap between words at large text. */
