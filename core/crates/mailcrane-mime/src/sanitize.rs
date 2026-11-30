@@ -632,8 +632,11 @@ fn hides_image(name: &str, value: &str) -> bool {
     match name {
         "display" => v == "none",
         "visibility" => v == "hidden",
-        // The one CSS number reader (#1096): `0.` isn't a number.
-        "opacity" => css_number::single(&v).is_some_and(|d| d.unit.is_empty() && d.value == 0.0),
+        // The one CSS number reader (#1096): `0.` isn't a number. A browser
+        // takes a percentage and clamps below 0 to 0 (#1105): `0%`, `-1` and
+        // `-0.5%` hide it too.
+        "opacity" => css_number::single(&v)
+            .is_some_and(|d| (d.unit.is_empty() || d.unit == "%") && d.value <= 0.0),
         _ => false,
     }
 }
@@ -836,6 +839,8 @@ fn tiny_length(value: &str) -> bool {
         "%" | "vw" | "vh" | "vmin" | "vmax" => n * 4.0,
         _ => return false,
     };
+    // Finite for a clamped number (#1105).
+    let px = css_number::saturate(px);
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
     px <= max

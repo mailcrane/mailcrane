@@ -1026,3 +1026,48 @@ fn the_css_tokenizer_fixture_reads_as_a_browser_does() -> R {
     assert_eq!(text("https://example.org/size"), "size");
     Ok(())
 }
+
+/// #1105, the live gap: a negative offset too large for f32 used to be dropped by the tokenizer, so
+/// `pulls_out_of_reach` saw no negative and kept it; a browser clamps it to a huge offset. Now it's
+/// clamped and dropped like any negative margin. A huge positive offset (reachable by scrolling) and
+/// `-0` stay, as before.
+#[test]
+fn a_huge_negative_offset_is_dropped() {
+    for style in [
+        "margin-left:-1e39px",
+        "text-indent:-1e39px",
+        "letter-spacing:-1e39px",
+        "margin:0 -1e39px",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(!out.html.contains("1e39"), "{style}: {}", out.html);
+    }
+    for style in ["margin-left:1e39px", "margin-left:-1e-999px"] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(out.html.contains(style), "{style} kept: {}", out.html);
+    }
+    // A huge size isn't tiny.
+    let out = run(
+        "<img style=\"width:1e39px\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}
+
+/// #1105: `opacity:0%` and negative opacity hide an image as `opacity:0` does: the style is kept and
+/// the image is a hidden tracker. A tiny positive opacity isn't hiding.
+#[test]
+fn every_zero_or_negative_opacity_hides_an_image() {
+    for opacity in ["0", "0%", "-1", "-0.5%", "-1e39"] {
+        let out = run(
+            &format!("<img src=\"https://t.example.net/p.gif\" style=\"opacity:{opacity}\" width=\"600\" height=\"300\">"),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 1, "opacity:{opacity}: {}", out.html);
+    }
+    let out = run(
+        "<img src=\"https://img.example.net/p.gif\" style=\"opacity:0.1%\" width=\"600\" height=\"300\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}

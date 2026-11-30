@@ -395,6 +395,9 @@ mod tests {
             Some(0.5),
             "legacy alpha"
         );
+        // #1105: a number too large for f32 clamps, as in a browser: white.
+        assert_eq!(parse_colour("rgb(1e39,1e39,1e39)"), Some(Rgba::WHITE));
+        assert_eq!(parse_colour("rgb(-1e39 -1e39 -1e39)"), Some(Rgba::BLACK));
         assert_eq!(parse_colour("rgba(255, 255, 255, 1)"), Some(Rgba::WHITE));
         assert_eq!(parse_colour("hsl(0 0%-0%)"), Some(Rgba::BLACK));
         assert_eq!(parse_colour("rgb(0\t0\n0)"), Some(Rgba::BLACK));
