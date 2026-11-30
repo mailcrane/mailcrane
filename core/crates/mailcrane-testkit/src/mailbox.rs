@@ -373,9 +373,6 @@ impl Mailbox {
         }
     }
 
-    /// Adds (`add`) or removes `flag` on every message of `folder` whose UID
-    /// `selected` accepts, raising mod-sequences of messages that changed.
-    /// Returns false if the folder doesn't exist.
     /// Makes `folder` keep new keywords for the session only (#1112): no `\*`
     /// in its PERMANENTFLAGS, and a keyword a connection stores there is
     /// forgotten when that connection logs out or drops (RFC 9051 §7.1).
@@ -570,6 +567,9 @@ impl Mailbox {
         self.notify.notify_waiters();
     }
 
+    /// Adds (`add`) or removes `flag` on every message of `folder` whose UID
+    /// `selected` accepts, raising mod-sequences of messages that changed.
+    /// Returns false if the folder doesn't exist.
     pub async fn store_flag(
         &self,
         folder: &str,

@@ -493,8 +493,6 @@ async fn wait_closed(imap: &FakeImap, open: usize) {
     }
 }
 
-static KINDS: std::sync::Mutex<BTreeMap<&'static str, usize>> =
-    std::sync::Mutex::new(BTreeMap::new());
 static CASES: AtomicUsize = AtomicUsize::new(0);
 
 async fn run_case(case: Case) -> Result<(), TestCaseError> {
@@ -528,13 +526,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 &after,
                 "I3: the upgrade keeps every copy kept on this device"
             );
-            *KINDS
-                .lock()
-                .expect("kinds")
-                .entry("UpgradeFrom37")
-                .or_default() += 1;
         }
-        *KINDS.lock().expect("kinds").entry(step.kind()).or_default() += 1;
         let kept_before: Vec<(usize, usize, bool, Option<i64>)> = (0..3)
             .flat_map(|r| (0..2).map(move |l| (r, l)))
             .map(|(r, l)| {
@@ -747,19 +739,43 @@ proptest! {
     }
 }
 
-/// Every step kind occurred over the run (#1112 acceptance): a generator that never produces an
-/// upgrade or a dropped connection is noticed. Runs after the property in the same binary, in
-/// whatever order the harness picks, so it only reports when the property ran first.
+/// The generator produces every step kind and an upgrade from v37 (#1112 acceptance, #1129 review
+/// nit 6): 256 cases drawn with a fixed seed, independent of the property's own run and its
+/// order, must include each one, so a generator that stops producing one fails here.
 #[test]
-fn zz_every_step_kind_occurred() {
-    let kinds = KINDS.lock().expect("kinds").clone();
-    if CASES.load(Ordering::Relaxed) == 0 {
-        return;
+fn the_generator_produces_every_step_kind() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+    let mut runner = TestRunner::deterministic();
+    let mut kinds: BTreeSet<&'static str> = BTreeSet::new();
+    for _ in 0..256 {
+        let case = case().new_tree(&mut runner).expect("a case").current();
+        if case.upgrade_at.is_some() {
+            kinds.insert("UpgradeFrom37");
+        }
+        kinds.extend(case.steps.iter().map(Step::kind));
     }
-    println!(
-        "colour_flags_model: {} cases; steps {kinds:?}",
-        CASES.load(Ordering::Relaxed)
-    );
+    let all = [
+        "LocalSet",
+        "LocalClear",
+        "Undo",
+        "Replay",
+        "Open",
+        "Close",
+        "Drop",
+        "Sync",
+        "RemoteSet",
+        "RemoteClear",
+        "Restart",
+        "AdvanceTime",
+        "UpgradeFrom37",
+    ];
+    for kind in all {
+        assert!(
+            kinds.contains(kind),
+            "the generator never produced {kind}: {kinds:?}"
+        );
+    }
 }
 
 fn run_fixed(case: Case) -> Result<(), TestCaseError> {

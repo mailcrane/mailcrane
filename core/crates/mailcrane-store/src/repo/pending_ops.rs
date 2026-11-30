@@ -594,7 +594,7 @@ impl Store {
     /// [`Store::set_local_colour`] from replay, recording the connection that
     /// kept the copy (`session`, #1023): a sync on a later connection that
     /// still reads the keyword from the server drops the copy
-    /// ([`Store::reconcile_kept_colours`]).
+    /// (the core's reconcile, once the session that kept it has ended: #1129).
     pub fn set_local_colour_in_session(
         &self,
         folder: FolderId,

@@ -1318,7 +1318,7 @@ fn each_labels_keeping_session_is_its_own() -> R {
         f.store
             .set_local_colour_in_session(f.inbox, &[m], Personal, true, 9)?;
     }
-    let sessions = |label| -> Result<Vec<(bool, Option<i64>)>, Box<dyn std::error::Error>> {
+    let sessions = |label| -> Result<Vec<(bool, Option<i64>)>, mailcrane_store::StoreError> {
         let c = f.store.kept_colour_candidates(f.inbox)?;
         Ok(c.iter()
             .filter(|c| c.label == label)
