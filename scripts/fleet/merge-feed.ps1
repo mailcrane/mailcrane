@@ -51,7 +51,9 @@ function Exit-Error([string] $Why) {
 
 # git with arguments, its stdout as one string; $null when it failed.
 function Invoke-Git([string[]] $Arguments) {
-    $all = if ($RepoDir) { @('-C', $RepoDir) + $Arguments } else { $Arguments }
+    # Typed: an `if` would unwrap a one-element array to a string, and splatting a string
+    # breaks the call (`git version` exited 1, #1160).
+    [string[]] $all = if ($RepoDir) { @('-C', $RepoDir) + $Arguments } else { $Arguments }
     $out = & git @all 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     return (@($out) -join "`n")

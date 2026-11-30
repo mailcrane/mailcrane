@@ -193,6 +193,17 @@ try {
     $r = Run $rA ('0123456789abcdef0123456789abcdef01234567')
     Check ($r.Code -eq 2 -and $r.Out -match 'is gone' -and $r.Out -match 'full review') "R8 a reviewed commit that's gone is exit 2 (got: $($r.Out))"
 
+    # #1160: the real git, no version override and no -RepoDir (as -Pr runs it): a one-argument git call
+    # (`git version`) must work, so a clean rebase is UNEDITED, not "can't read git's version".
+    if (Test-Path Env:MERGE_CHECK_GIT_VERSION) { Remove-Item Env:MERGE_CHECK_GIT_VERSION }
+    Push-Location $repo
+    try {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $rA -ReviewedHead $rTwo -Main main 2>&1
+        $code = $LASTEXITCODE
+    } finally { Pop-Location }
+    $text = ($out | Out-String)
+    Check ($code -eq 0 -and $text -match 'rule 23: UNEDITED \(rebase onto') "R10 the real git without -RepoDir reads its version: a clean rebase is UNEDITED (got: $text)"
+
     # git older than 2.40 (the version check, mocked): exit 2, saying why.
     $env:MERGE_CHECK_GIT_VERSION = 'git version 2.39.2'
     $r = Run $rA $rTwo
