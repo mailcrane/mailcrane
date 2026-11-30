@@ -70,37 +70,34 @@ class SettingsViewModel
     constructor(
         private val settings: AppSettings,
     ) : ViewModel() {
-        val cleanLinks: StateFlow<Boolean> =
-            settings.cleanLinks.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+        // Each is null until the settings file is read, so no row shows a default as the user's (#921, #581).
+        val cleanLinks: StateFlow<Boolean?> =
+            settings.cleanLinks.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setCleanLinks(enabled: Boolean) {
             viewModelScope.launch { settings.setCleanLinks(enabled) }
         }
 
-        val confirmLinks: StateFlow<Boolean> =
-            settings.confirmLinks.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+        val confirmLinks: StateFlow<Boolean?> =
+            settings.confirmLinks.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setConfirmLinks(enabled: Boolean) {
             viewModelScope.launch { settings.setConfirmLinks(enabled) }
         }
 
-        val undoSendSeconds: StateFlow<Int> =
-            settings.undoSendSeconds.stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                DEFAULT_UNDO_SEND_SECONDS,
-            )
+        val undoSendSeconds: StateFlow<Int?> =
+            settings.undoSendSeconds.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setUndoSendSeconds(seconds: Int) {
             viewModelScope.launch { settings.setUndoSendSeconds(seconds) }
         }
 
-        val themeMode: StateFlow<ThemeMode> =
-            settings.themeMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ThemeMode.SYSTEM)
-        val dynamicColor: StateFlow<Boolean> =
-            settings.dynamicColor.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
-        val darkMessageBodies: StateFlow<Boolean> =
-            settings.darkMessageBodies.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+        val themeMode: StateFlow<ThemeMode?> =
+            settings.themeMode.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        val dynamicColor: StateFlow<Boolean?> =
+            settings.dynamicColor.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        val darkMessageBodies: StateFlow<Boolean?> =
+            settings.darkMessageBodies.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setThemeMode(mode: ThemeMode) {
             viewModelScope.launch { settings.setThemeMode(mode) }
@@ -110,33 +107,29 @@ class SettingsViewModel
             viewModelScope.launch { settings.setDynamicColor(enabled) }
         }
 
-        val hideContentOutsideApp: StateFlow<Boolean> =
-            settings.hideContentOutsideApp.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+        val hideContentOutsideApp: StateFlow<Boolean?> =
+            settings.hideContentOutsideApp.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setHideContentOutsideApp(hide: Boolean) {
             viewModelScope.launch { settings.setHideContentOutsideApp(hide) }
         }
 
-        val groupByConversation: StateFlow<Boolean> =
-            settings.groupByConversation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+        val groupByConversation: StateFlow<Boolean?> =
+            settings.groupByConversation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setGroupByConversation(enabled: Boolean) {
             viewModelScope.launch { settings.setGroupByConversation(enabled) }
         }
 
-        val mailboxDensity: StateFlow<MailboxDensity> =
-            settings.mailboxDensity.stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                MailboxDensity.COMFORTABLE,
-            )
+        val mailboxDensity: StateFlow<MailboxDensity?> =
+            settings.mailboxDensity.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setMailboxDensity(density: MailboxDensity) {
             viewModelScope.launch { settings.setMailboxDensity(density) }
         }
 
-        val contactPhotos: StateFlow<Boolean> =
-            settings.contactPhotos.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+        val contactPhotos: StateFlow<Boolean?> =
+            settings.contactPhotos.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setContactPhotos(enabled: Boolean) {
             viewModelScope.launch { settings.setContactPhotos(enabled) }
@@ -146,10 +139,10 @@ class SettingsViewModel
             viewModelScope.launch { settings.setDarkMessageBodies(enabled) }
         }
 
-        val swipeRight: StateFlow<SwipeAction> =
-            settings.swipeRight.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DEFAULT_SWIPE_RIGHT)
-        val swipeLeft: StateFlow<SwipeAction> =
-            settings.swipeLeft.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DEFAULT_SWIPE_LEFT)
+        val swipeRight: StateFlow<SwipeAction?> =
+            settings.swipeRight.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        val swipeLeft: StateFlow<SwipeAction?> =
+            settings.swipeLeft.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setSwipeRight(action: SwipeAction) {
             viewModelScope.launch { settings.setSwipeRight(action) }
@@ -272,7 +265,7 @@ fun SettingsScreen(
                         density = density,
                         onDensityChange = viewModel::setMailboxDensity,
                         // Shown as on only while the permission still allows it.
-                        contactPhotos = photosSetting && contactsAllowed,
+                        contactPhotos = photosSetting?.let { it && contactsAllowed },
                         onContactPhotosChange = { on ->
                             when {
                                 !on -> viewModel.setContactPhotos(false)
@@ -364,17 +357,18 @@ private const val HIGHLIGHT_CLEAR_MILLIS = 2_000L
 
 /** The values the top level shows under each group's name (#774). */
 data class SettingsStatus(
-    val grouped: Boolean = true,
-    val undoSendSeconds: Int = DEFAULT_UNDO_SEND_SECONDS,
-    val swipeRight: SwipeAction = DEFAULT_SWIPE_RIGHT,
-    val swipeLeft: SwipeAction = DEFAULT_SWIPE_LEFT,
-    val notificationsOn: Boolean = true,
+    // Each value is null until read, and its group then shows no status (#921).
+    val grouped: Boolean? = true,
+    val undoSendSeconds: Int? = DEFAULT_UNDO_SEND_SECONDS,
+    val swipeRight: SwipeAction? = DEFAULT_SWIPE_RIGHT,
+    val swipeLeft: SwipeAction? = DEFAULT_SWIPE_LEFT,
+    val notificationsOn: Boolean? = true,
     /** Whether Android lets the app notify; switched on but blocked reads as blocked, not On. */
     val notificationsAllowed: Boolean = true,
-    val theme: ThemeMode = ThemeMode.SYSTEM,
-    val density: MailboxDensity = MailboxDensity.COMFORTABLE,
-    val appLockOn: Boolean = false,
-    val backgroundDownload: BackgroundDownloadSetting = BackgroundDownloadSetting.WIFI_ONLY,
+    val theme: ThemeMode? = ThemeMode.SYSTEM,
+    val density: MailboxDensity? = MailboxDensity.COMFORTABLE,
+    val appLockOn: Boolean? = false,
+    val backgroundDownload: BackgroundDownloadSetting? = BackgroundDownloadSetting.WIFI_ONLY,
 )
 
 /**
@@ -455,56 +449,82 @@ fun SettingsContent(
 internal fun groupStatus(
     group: SettingsScreenId,
     s: SettingsStatus,
-): String =
-    when (group) {
+): String {
+    // Empty until the group's values are read, rather than a default as if it were the user's (#921).
+    val grouped = s.grouped
+    val undoSend = s.undoSendSeconds
+    val right = s.swipeRight
+    val left = s.swipeLeft
+    val notificationsOn = s.notificationsOn
+    val theme = s.theme
+    val density = s.density
+    val appLockOn = s.appLockOn
+    val backgroundDownload = s.backgroundDownload
+    return when (group) {
         SettingsScreenId.InboxAndReading ->
-            stringResource(if (s.grouped) R.string.settings_status_grouped else R.string.settings_status_not_grouped)
-        SettingsScreenId.Writing -> stringResource(R.string.settings_status_undo_send, undoSendLabel(s.undoSendSeconds))
+            when (grouped) {
+                null -> ""
+                true -> stringResource(R.string.settings_status_grouped)
+                false -> stringResource(R.string.settings_status_not_grouped)
+            }
+        SettingsScreenId.Writing ->
+            if (undoSend == null) "" else stringResource(R.string.settings_status_undo_send, undoSendLabel(undoSend))
         SettingsScreenId.SwipeActions ->
-            stringResource(
-                R.string.settings_status_swipe,
-                stringResource(swipeLabel(s.swipeRight)),
-                stringResource(swipeLabel(s.swipeLeft)),
-            )
+            if (right == null || left == null) {
+                ""
+            } else {
+                stringResource(
+                    R.string.settings_status_swipe,
+                    stringResource(swipeLabel(right)),
+                    stringResource(swipeLabel(left)),
+                )
+            }
         SettingsScreenId.Notifications ->
-            stringResource(
-                when {
-                    !s.notificationsOn -> R.string.settings_status_off
-                    s.notificationsAllowed -> R.string.settings_status_on
-                    else -> R.string.settings_status_blocked
-                },
-            )
+            when {
+                notificationsOn == null -> ""
+                !notificationsOn -> stringResource(R.string.settings_status_off)
+                s.notificationsAllowed -> stringResource(R.string.settings_status_on)
+                else -> stringResource(R.string.settings_status_blocked)
+            }
         SettingsScreenId.Appearance ->
-            stringResource(
-                R.string.settings_status_pair,
-                stringResource(THEME_CHOICES.first { it.first == s.theme }.second),
-                stringResource(DENSITY_CHOICES.first { it.first == s.density }.second),
-            )
+            if (theme == null || density == null) {
+                ""
+            } else {
+                stringResource(
+                    R.string.settings_status_pair,
+                    stringResource(THEME_CHOICES.first { it.first == theme }.second),
+                    stringResource(DENSITY_CHOICES.first { it.first == density }.second),
+                )
+            }
         SettingsScreenId.PrivacyAndSecurity ->
-            stringResource(
-                if (s.appLockOn) R.string.settings_status_app_lock_on else R.string.settings_status_app_lock_off,
-            )
-        SettingsScreenId.Advanced -> stringResource(backgroundDownloadLabel(s.backgroundDownload))
+            when (appLockOn) {
+                null -> ""
+                true -> stringResource(R.string.settings_status_app_lock_on)
+                false -> stringResource(R.string.settings_status_app_lock_off)
+            }
+        SettingsScreenId.Advanced ->
+            if (backgroundDownload == null) "" else stringResource(backgroundDownloadLabel(backgroundDownload))
         SettingsScreenId.Encryption,
         SettingsScreenId.Top,
         SettingsScreenId.About,
         SettingsScreenId.Account,
         -> ""
     }
+}
 
-/** The appearance settings and what changing them does. */
+/** The appearance settings and what changing them does. Each value is null until read (#921). */
 data class AppearanceSettings(
-    val mode: ThemeMode = ThemeMode.SYSTEM,
-    val dynamicColor: Boolean = true,
-    val darkMessageBodies: Boolean = false,
+    val mode: ThemeMode? = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean? = true,
+    val darkMessageBodies: Boolean? = false,
     val onModeChange: (ThemeMode) -> Unit = {},
     val onDynamicColorChange: (Boolean) -> Unit = {},
     val onDarkMessageBodiesChange: (Boolean) -> Unit = {},
-    val groupByConversation: Boolean = true,
+    val groupByConversation: Boolean? = true,
     val onGroupByConversationChange: (Boolean) -> Unit = {},
-    val density: MailboxDensity = MailboxDensity.COMFORTABLE,
+    val density: MailboxDensity? = MailboxDensity.COMFORTABLE,
     val onDensityChange: (MailboxDensity) -> Unit = {},
-    val contactPhotos: Boolean = false,
+    val contactPhotos: Boolean? = false,
     val onContactPhotosChange: (Boolean) -> Unit = {},
 )
 
@@ -519,27 +539,31 @@ internal fun SectionHeading(text: Int) {
     )
 }
 
-/** One switch as a whole row, for touch and TalkBack; the Switch itself stays silent. */
+/**
+ * One switch as a whole row, for touch and TalkBack; the Switch itself stays silent. [checked] is null until the
+ * setting is read: the row then shows no switch and a tap does nothing, so no default reads as the user's (#921).
+ */
 @Composable
 internal fun SwitchRow(
     title: Int,
     summary: Int,
-    checked: Boolean,
+    checked: Boolean?,
     onChange: (Boolean) -> Unit,
 ) {
     ListItem(
         supportingContent = { Text(stringResource(summary)) },
-        trailingContent = { Switch(checked = checked, onCheckedChange = null) },
-        modifier = Modifier.toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+        trailingContent = { checked?.let { Switch(checked = it, onCheckedChange = null) } },
+        modifier =
+            checked?.let { Modifier.toggleable(value = it, role = Role.Switch, onValueChange = onChange) } ?: Modifier,
     ) {
         Text(stringResource(title))
     }
 }
 
-/** The two swipe settings and what changing them does. */
+/** The two swipe settings and what changing them does. Each is null until read (#921). */
 data class SwipeSettings(
-    val right: SwipeAction = DEFAULT_SWIPE_RIGHT,
-    val left: SwipeAction = DEFAULT_SWIPE_LEFT,
+    val right: SwipeAction? = DEFAULT_SWIPE_RIGHT,
+    val left: SwipeAction? = DEFAULT_SWIPE_LEFT,
     val onRightChange: (SwipeAction) -> Unit = {},
     val onLeftChange: (SwipeAction) -> Unit = {},
 )

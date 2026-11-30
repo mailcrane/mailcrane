@@ -35,12 +35,9 @@ class AdvancedSettingsViewModel
     constructor(
         private val settings: AppSettings,
     ) : ViewModel() {
-        val backgroundDownload: StateFlow<BackgroundDownloadSetting> =
-            settings.backgroundDownload.stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                BackgroundDownloadSetting.WIFI_ONLY,
-            )
+        /** Null until the settings file is read, so no choice shows before the stored one (#921, #581). */
+        val backgroundDownload: StateFlow<BackgroundDownloadSetting?> =
+            settings.backgroundDownload.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setBackgroundDownload(setting: BackgroundDownloadSetting) {
             viewModelScope.launch { settings.setBackgroundDownload(setting) }
@@ -60,7 +57,8 @@ fun AdvancedSection(
 
 @Composable
 fun AdvancedContent(
-    backgroundDownload: BackgroundDownloadSetting,
+    /** Null until read: no choice is selected and a tap picks nothing (#921). */
+    backgroundDownload: BackgroundDownloadSetting?,
     showHeading: Boolean = true,
     // Last, so callers can pass it as a trailing lambda.
     onBackgroundDownloadChange: (BackgroundDownloadSetting) -> Unit,
@@ -88,7 +86,7 @@ fun AdvancedContent(
                         Modifier.selectable(
                             selected = backgroundDownload == choice,
                             role = Role.RadioButton,
-                            onClick = { onBackgroundDownloadChange(choice) },
+                            onClick = { if (backgroundDownload != null) onBackgroundDownloadChange(choice) },
                         ),
                 ) {
                     Text(stringResource(backgroundDownloadLabel(choice)))

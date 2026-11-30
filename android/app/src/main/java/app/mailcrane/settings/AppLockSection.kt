@@ -32,7 +32,6 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.security.APP_LOCK_TIMEOUT_CHOICES
 import app.mailcrane.security.AppLock
-import app.mailcrane.security.DEFAULT_APP_LOCK_TIMEOUT_SECONDS
 import app.mailcrane.security.DeviceAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
@@ -48,16 +47,13 @@ class AppLockSettingsViewModel
         private val settings: AppSettings,
         val appLock: AppLock,
     ) : ViewModel() {
-        val enabled: StateFlow<Boolean> =
-            settings.appLockEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
-        val timeoutSeconds: StateFlow<Int> =
-            settings.appLockTimeoutSeconds.stateIn(
-                viewModelScope,
-                SharingStarted.WhileSubscribed(5_000),
-                DEFAULT_APP_LOCK_TIMEOUT_SECONDS,
-            )
-        val allowScreenshots: StateFlow<Boolean> =
-            settings.appLockAllowScreenshots.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+        // Each is null until the settings file is read, so no row shows a default as the user's (#921, #581).
+        val enabled: StateFlow<Boolean?> =
+            settings.appLockEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        val timeoutSeconds: StateFlow<Int?> =
+            settings.appLockTimeoutSeconds.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        val allowScreenshots: StateFlow<Boolean?> =
+            settings.appLockAllowScreenshots.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         fun setEnabled(enabled: Boolean) {
             viewModelScope.launch { settings.setAppLockEnabled(enabled) }
@@ -121,12 +117,16 @@ fun AppLockSection(viewModel: AppLockSettingsViewModel = hiltViewModel()) {
                         },
                 )
             },
-            trailingContent = { Switch(checked = enabled, onCheckedChange = null) },
-            modifier = Modifier.toggleable(value = enabled, role = Role.Switch, onValueChange = { toggle(it) }),
+            // Null until read: no switch, and a tap does nothing (#921).
+            trailingContent = { enabled?.let { Switch(checked = it, onCheckedChange = null) } },
+            modifier =
+                enabled?.let { on ->
+                    Modifier.toggleable(value = on, role = Role.Switch, onValueChange = { toggle(it) })
+                } ?: Modifier,
         ) {
             Text(stringResource(R.string.app_lock_title))
         }
-        if (enabled) {
+        if (enabled == true) {
             Column(Modifier.fillMaxWidth().selectableGroup()) {
                 Text(
                     text = stringResource(R.string.app_lock_after),
@@ -140,20 +140,22 @@ fun AppLockSection(viewModel: AppLockSettingsViewModel = hiltViewModel()) {
                             Modifier.selectable(
                                 selected = timeout == choice,
                                 role = Role.RadioButton,
-                                onClick = { viewModel.setTimeoutSeconds(choice) },
+                                onClick = { if (timeout != null) viewModel.setTimeoutSeconds(choice) },
                             ),
                     ) { Text(lockAfterLabel(choice)) }
                 }
             }
             ListItem(
                 supportingContent = { Text(stringResource(R.string.app_lock_screenshots_summary)) },
-                trailingContent = { Switch(checked = screenshots, onCheckedChange = null) },
+                trailingContent = { screenshots?.let { Switch(checked = it, onCheckedChange = null) } },
                 modifier =
-                    Modifier.toggleable(
-                        value = screenshots,
-                        role = Role.Switch,
-                        onValueChange = viewModel::setAllowScreenshots,
-                    ),
+                    screenshots?.let { allowed ->
+                        Modifier.toggleable(
+                            value = allowed,
+                            role = Role.Switch,
+                            onValueChange = viewModel::setAllowScreenshots,
+                        )
+                    } ?: Modifier,
             ) {
                 Text(stringResource(R.string.app_lock_screenshots))
             }

@@ -48,7 +48,8 @@ internal fun AppearanceRows(a: AppearanceSettings) {
                         Modifier.selectable(
                             selected = a.mode == mode,
                             role = Role.RadioButton,
-                            onClick = { a.onModeChange(mode) },
+                            // Null until read: nothing is selected and a tap picks nothing (#921).
+                            onClick = { if (a.mode != null) a.onModeChange(mode) },
                         ),
                 ) {
                     Text(stringResource(label))
@@ -87,7 +88,7 @@ internal fun AppearanceRows(a: AppearanceSettings) {
                         Modifier.selectable(
                             selected = a.density == choice,
                             role = Role.RadioButton,
-                            onClick = { a.onDensityChange(choice) },
+                            onClick = { if (a.density != null) a.onDensityChange(choice) },
                         ),
                 ) {
                     Text(stringResource(label))

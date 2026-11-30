@@ -134,17 +134,20 @@ internal fun GroupScaffold(
     }
 }
 
-/** The app-wide settings the group screens show and change. */
+/**
+ * The app-wide settings the group screens show and change. Each value is null until the settings file is read: its
+ * row then shows no value and ignores a tap, so no default reads as the user's setting (#921, #581).
+ */
 data class GroupSettings(
     val appearance: AppearanceSettings = AppearanceSettings(),
     val swipe: SwipeSettings = SwipeSettings(),
-    val undoSendSeconds: Int = DEFAULT_UNDO_SEND_SECONDS,
+    val undoSendSeconds: Int? = DEFAULT_UNDO_SEND_SECONDS,
     val onUndoSendChange: (Int) -> Unit = {},
-    val cleanLinks: Boolean = true,
+    val cleanLinks: Boolean? = true,
     val onCleanLinksChange: (Boolean) -> Unit = {},
-    val confirmLinks: Boolean = true,
+    val confirmLinks: Boolean? = true,
     val onConfirmLinksChange: (Boolean) -> Unit = {},
-    val hideOutside: Boolean = false,
+    val hideOutside: Boolean? = false,
     val onHideOutsideChange: (Boolean) -> Unit = {},
 )
 

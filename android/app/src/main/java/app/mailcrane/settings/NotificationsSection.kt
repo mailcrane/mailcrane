@@ -52,10 +52,11 @@ class NotificationSettingsViewModel
         private val settings: AppSettings,
         private val notifier: MailNotifier,
     ) : ViewModel() {
-        val enabled: StateFlow<Boolean> =
-            settings.notificationsEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
-        val alwaysOn: StateFlow<Boolean> =
-            settings.alwaysOnSync.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+        // Each is null until the settings file is read, so no switch shows a default as the user's (#921, #581).
+        val enabled: StateFlow<Boolean?> =
+            settings.notificationsEnabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+        val alwaysOn: StateFlow<Boolean?> =
+            settings.alwaysOnSync.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
         /** Whether Android lets the app show notifications right now. */
         fun allowed(): Boolean = notifier.allowed()
@@ -102,8 +103,10 @@ fun NotificationsSection(
         viewModel.setEnabled(wanted)
     }
 
-    val on = enabled && allowed
-    val blocked = enabled && !allowed
+    // Null until read: the row shows no switch and a tap does nothing (#921).
+    val read = enabled != null
+    val on = enabled == true && allowed
+    val blocked = enabled == true && !allowed
     Column(Modifier.fillMaxWidth()) {
         if (showHeading) {
             Text(
@@ -132,25 +135,35 @@ fun NotificationsSection(
                         },
                 )
             },
-            trailingContent = { Switch(checked = on, onCheckedChange = null) },
-            modifier = Modifier.toggleable(value = on, role = Role.Switch, onValueChange = { toggle(it) }),
+            trailingContent = { if (read) Switch(checked = on, onCheckedChange = null) },
+            modifier =
+                if (read) {
+                    Modifier.toggleable(value = on, role = Role.Switch, onValueChange = { toggle(it) })
+                } else {
+                    Modifier
+                },
         ) {
             Text(stringResource(R.string.settings_notifications))
         }
-        if (enabled) {
+        if (enabled == true) {
+            val alwaysOnRead = alwaysOn != null
             ListItem(
                 supportingContent = { Text(stringResource(R.string.settings_always_on_summary)) },
-                trailingContent = { Switch(checked = alwaysOn, onCheckedChange = null) },
+                trailingContent = { if (alwaysOnRead) Switch(checked = alwaysOn == true, onCheckedChange = null) },
                 modifier =
-                    Modifier.toggleable(value = alwaysOn, role = Role.Switch, onValueChange = { turnOn ->
-                        viewModel.setAlwaysOn(turnOn)
-                        // Explain battery optimisation right when it matters.
-                        if (turnOn && !exempt) explaining = true
-                    }),
+                    if (alwaysOnRead) {
+                        Modifier.toggleable(value = alwaysOn == true, role = Role.Switch, onValueChange = { turnOn ->
+                            viewModel.setAlwaysOn(turnOn)
+                            // Explain battery optimisation right when it matters.
+                            if (turnOn && !exempt) explaining = true
+                        })
+                    } else {
+                        Modifier
+                    },
             ) {
                 Text(stringResource(R.string.settings_always_on))
             }
-            if (alwaysOn) BatteryRow(exempt = exempt, onClick = { explaining = true })
+            if (alwaysOn == true) BatteryRow(exempt = exempt, onClick = { explaining = true })
         }
     }
     if (explaining) {

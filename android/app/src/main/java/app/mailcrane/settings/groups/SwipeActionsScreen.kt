@@ -39,7 +39,8 @@ internal fun SwipeActionsScreen(
 @Composable
 private fun SwipeChoices(
     title: Int,
-    current: SwipeAction,
+    /** Null until read: no choice is selected and a tap picks nothing (#921). */
+    current: SwipeAction?,
     onChange: (SwipeAction) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().selectableGroup()) {
@@ -51,7 +52,7 @@ private fun SwipeChoices(
                     Modifier.selectable(
                         selected = current == action,
                         role = Role.RadioButton,
-                        onClick = { onChange(action) },
+                        onClick = { if (current != null) onChange(action) },
                     ),
             ) {
                 Text(stringResource(swipeLabel(action)))
