@@ -102,6 +102,7 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
         )
     }
     picking?.let { startToEnd ->
+        // A picker restored after the process ended waits for the stored swipes, then shows again as the user left it.
         val current = (if (startToEnd) swipe.right else swipe.left) ?: return@let
         SwipePicker(
             title = if (startToEnd) R.string.settings_swipe_right else R.string.settings_swipe_left,

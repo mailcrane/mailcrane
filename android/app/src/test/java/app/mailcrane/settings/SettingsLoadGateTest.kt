@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteractionCollection
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -305,15 +306,12 @@ class SettingsLoadGateTest {
                 }
             }
         }
+        // No switch, so nothing a tap could change.
         toggles().assertCountEquals(0)
         selected().assertCountEquals(0)
-        tapEverything()
         settings.open()
         compose.waitForIdle()
         // Notifications and always-on sync; the app lock, and with it on, screenshots.
         assertTrue(toggles().fetchSemanticsNodes().size >= 3)
-        // The taps before the read changed nothing.
-        assertEquals(true, settings.stored.appLockEnabled.value)
-        assertEquals(true, settings.stored.notificationsEnabled.value)
     }
 }

@@ -357,7 +357,8 @@ private const val HIGHLIGHT_CLEAR_MILLIS = 2_000L
 
 /** The values the top level shows under each group's name (#774). */
 data class SettingsStatus(
-    // Each value is null until read, and its group then shows no status (#921).
+    // The caller passes null for a value not yet read, and its group then shows no status (#921). The defaults are
+    // for previews and tests only.
     val grouped: Boolean? = true,
     val undoSendSeconds: Int? = DEFAULT_UNDO_SEND_SECONDS,
     val swipeRight: SwipeAction? = DEFAULT_SWIPE_RIGHT,
@@ -512,7 +513,10 @@ internal fun groupStatus(
     }
 }
 
-/** The appearance settings and what changing them does. Each value is null until read (#921). */
+/**
+ * The appearance settings and what changing them does. The caller passes null for a value not yet read (#921); the
+ * defaults are for previews and tests only.
+ */
 data class AppearanceSettings(
     val mode: ThemeMode? = ThemeMode.SYSTEM,
     val dynamicColor: Boolean? = true,
@@ -560,7 +564,7 @@ internal fun SwitchRow(
     }
 }
 
-/** The two swipe settings and what changing them does. Each is null until read (#921). */
+/** The two swipe settings and what changing them does; null for one not yet read (#921), the defaults for previews. */
 data class SwipeSettings(
     val right: SwipeAction? = DEFAULT_SWIPE_RIGHT,
     val left: SwipeAction? = DEFAULT_SWIPE_LEFT,
