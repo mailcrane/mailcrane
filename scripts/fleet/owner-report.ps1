@@ -14,6 +14,8 @@ the fleet's account counts (rule 96: who wrote it, not what it says).
 Everything here is pure, for owner-report.test.ps1; the live reads are in pr-sweep.ps1.
 #>
 
+. (Join-Path $PSScriptRoot 'ci-outcome.ps1')
+
 $OwnerReportTitle = '**Mailcrane progress'
 # Built from code points: Windows PowerShell reads a script without a BOM as ANSI, which would garble them.
 $OwnerUp = [string][char]0x2191; $OwnerDown = [string][char]0x2193; $OwnerFlat = [string][char]0x2192
@@ -144,12 +146,15 @@ function Get-MergeTimes($Merged) {
     return [pscustomobject]@{ Count = $mins.Count; Median = [math]::Round($median); P90 = [math]::Round((& $pick 0.9)) }
 }
 
-# G6: CI runs finished in the window: passed / (passed + failed), and wasted = cancelled / finished.
+# G6: CI runs finished in the window: passed / (passed + failed), and wasted = cancelled / finished. A run's
+# outcome comes from its jobs when it has them (ci-outcome.ps1, #1119): a run fast-fail cancelled after a job
+# failed is a failure, not waste.
 function Get-PipelineFigures($Runs) {
     $done = @($Runs | Where-Object { $_ -and "$($_.status)" -eq 'completed' })
-    $passed = @($done | Where-Object { "$($_.conclusion)" -eq 'success' }).Count
-    $failed = @($done | Where-Object { "$($_.conclusion)" -in 'failure', 'timed_out', 'startup_failure' }).Count
-    $cancelled = @($done | Where-Object { "$($_.conclusion)" -eq 'cancelled' }).Count
+    $outcomes = @($done | ForEach-Object { Get-CiRunOutcome "$($_.conclusion)" $_.jobs })
+    $passed = @($outcomes | Where-Object { $_ -eq 'success' }).Count
+    $failed = @($outcomes | Where-Object { $_ -eq 'failure' }).Count
+    $cancelled = @($outcomes | Where-Object { $_ -eq 'cancelled' }).Count
     $pass = if ($passed + $failed -gt 0) { [math]::Round(100.0 * $passed / ($passed + $failed)) } else { $null }
     $wasted = if ($done.Count -gt 0) { [math]::Round(100.0 * $cancelled / $done.Count) } else { $null }
     return [pscustomobject]@{ Passed = $passed; Failed = $failed; Cancelled = $cancelled; Finished = $done.Count; PassPct = $pass; WastedPct = $wasted }

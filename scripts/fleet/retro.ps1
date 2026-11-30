@@ -77,6 +77,9 @@ function Test-ReviewAsk([string] $Body, [string] $Login, [string] $Fleet) {
 }
 
 # Tests call Test-ReviewAsk directly (scripts/fleet/retro.test.ps1).
+# One definition of a failed CI run (#1119): a run fast-fail cancelled after a job failed counts.
+. (Join-Path $PSScriptRoot 'ci-outcome.ps1')
+
 if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Retro "'gh' is not on PATH." }
@@ -286,9 +289,10 @@ if (-not $NoCache -and (Test-Path $cacheFile)) {
     } catch { $cache = @{} }
 }
 
-# Failed jobs of each failed run (ci-ok only repeats the others' result, so it
-# counts only when it failed alone).
-$failedRuns = @($fleetRuns | Where-Object { $_.conclusion -in 'failure', 'timed_out' })
+# Failed jobs of each failed run (ci-ok only repeats the others' result, so it counts only when it failed
+# alone). Cancelled runs are read too: fast-fail cancels a run when a job fails (#1119), and those runs'
+# failed jobs are failures like any other. A cancelled run with no failed job adds nothing.
+$failedRuns = @($fleetRuns | Where-Object { $_.conclusion -in 'failure', 'timed_out', 'cancelled' })
 $jobCalls = @{}
 foreach ($run in $failedRuns) {
     if (-not $cache.ContainsKey("run:$($run.id)")) { $jobCalls["$($run.id)"] = @("repos/$Repo/actions/runs/$($run.id)/jobs?per_page=100") }
@@ -296,9 +300,8 @@ foreach ($run in $failedRuns) {
 $jobLists = Invoke-GhParallel $jobCalls
 foreach ($id in $jobLists.Keys) {
     if (-not $jobLists[$id]) { continue }
-    $jobs = @(($jobLists[$id] | ConvertFrom-Json).jobs | Where-Object { $_.conclusion -in 'failure', 'timed_out', 'cancelled' })
-    $real = @($jobs | Where-Object { $_.name -ne 'ci-ok' })
-    if ($real.Count -eq 0) { $real = $jobs }
+    $runConclusion = "$(@($failedRuns | Where-Object { "$($_.id)" -eq $id } | Select-Object -First 1).conclusion)"
+    $real = Select-CiFailedJobs $runConclusion @(($jobLists[$id] | ConvertFrom-Json).jobs)
     $cache["run:$id"] = @($real | ForEach-Object {
             [pscustomobject]@{
                 id = $_.id; name = $_.name; conclusion = $_.conclusion

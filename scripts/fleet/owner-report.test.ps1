@@ -145,6 +145,14 @@ $closedStates = [pscustomobject]@{ '70' = [pscustomobject]@{ state = 'CLOSED'; c
 $closedAlpha = Get-AlphaTally "- [ ] **Add the release signing key** (#70)`n- [ ] **Google sign-in client**" $closedStates
 Check ((@($closedAlpha.MaintainerOpen | ForEach-Object { $_.Title }) -join '|') -eq 'Google sign-in client') "G9: a maintainer line whose issue is closed isn't listed under Needs you"
 
+# #1119: a run fast-fail cancelled after a job failed is a failure, not waste; cancelled with nothing failed is waste.
+$jobRuns = @(
+    [pscustomobject]@{ status = 'completed'; conclusion = 'success' },
+    [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; jobs = @([pscustomobject]@{ name = 'android-test'; conclusion = 'failure' }, [pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'cancelled' }) },
+    [pscustomobject]@{ status = 'completed'; conclusion = 'cancelled'; jobs = @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'cancelled' }) })
+$jp = Get-PipelineFigures $jobRuns
+Check ($jp.Passed -eq 1 -and $jp.Failed -eq 1 -and $jp.Cancelled -eq 1 -and $jp.PassPct -eq 50) "G6 (#1119): a fast-fail-cancelled run with a failed job counts as failed, a plain cancel as wasted (got $($jp.Passed)/$($jp.Failed)/$($jp.Cancelled), $($jp.PassPct)%)"
+
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0

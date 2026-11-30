@@ -329,9 +329,21 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
             if ($ciOk.status -ne 'COMPLETED') { $ci = 'running' }
             elseif ($ciOk.conclusion -eq 'SUCCESS') { $ci = 'green' }
             else {
-                $ci = 'red'
-                $step = Get-FirstFailedStep "$($ciOk.detailsUrl)"
-                $flags += if ($step) { "CI-FAIL ($step)" } else { 'CI-FAIL' }
+                # #1119: a run fast-fail cancelled still failed if one of its jobs did; the flag names that job,
+                # not ci-ok. A run cancelled with no failed job (superseded, or by hand) is CI-CANCELLED.
+                $runChecks = @($checks | Where-Object { "$($_.detailsUrl)" -match '/actions/runs/(\d+)' -and "$($ciOk.detailsUrl)" -match "/actions/runs/$($Matches[1])/" })
+                if ($runChecks.Count -eq 0) { $runChecks = $checks }
+                $outcome = Get-CiRunOutcome "$($ciOk.conclusion)".ToLowerInvariant() $runChecks
+                if ($outcome -eq 'cancelled') {
+                    $ci = 'cancelled'
+                    $flags += 'CI-CANCELLED'
+                } else {
+                    $ci = 'red'
+                    $failedJob = @(Select-CiFailedJobs "$($ciOk.conclusion)".ToLowerInvariant() $runChecks | Where-Object { "$($_.name)" -ne 'ci-ok' }) | Select-Object -First 1
+                    $step = Get-FirstFailedStep "$(if ($failedJob) { $failedJob.detailsUrl } else { $ciOk.detailsUrl })"
+                    if (-not $step -and $failedJob) { $step = "$($failedJob.name)" }
+                    $flags += if ($step) { "CI-FAIL ($step)" } else { 'CI-FAIL' }
+                }
             }
         } elseif ($checks.Count -gt 0) {
             $ci = 'running'
@@ -366,7 +378,7 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
         $wip = $labels -contains 'wip' -or $labels -contains 'hold'
 
         $waiting = if ($queued) { 'queue' }
-            elseif ($conflict -or $ci -eq 'red' -or $ejected) { 'owner' }
+            elseif ($conflict -or $ci -in 'red', 'cancelled' -or $ejected) { 'owner' }
             elseif ($wip) { 'owner (wip)' }
             elseif ($ci -eq 'running' -or $ci -eq 'none') { if ($pr.isDraft) { 'CI (draft)' } else { 'CI' } }
             elseif ($pr.isDraft) { 'owner (draft)' }
@@ -763,8 +775,9 @@ function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
     $rows
 }
 
-# The owner report's figures and layout (#1070).
+# The owner report's figures and layout (#1070), and one definition of a failed CI run (#1119).
 . (Join-Path $PSScriptRoot 'owner-report.ps1')
+. (Join-Path $PSScriptRoot 'ci-outcome.ps1')
 
 # A JSON list from gh as separate items: Windows PowerShell's ConvertFrom-Json passes a whole array down
 # the pipeline as one object, so filters would see one item with array-valued fields.
@@ -966,8 +979,16 @@ if ($Report) {
         $sinceIso = Format-OwnerTime $start0 "yyyy-MM-dd'T'HH:mm:ss'Z'"
         $mergedRaw = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "merged:>=$sinceIso", '--limit', '300', '--json', 'number,title,mergedAt,createdAt,labels')
         $merged = ConvertFrom-JsonList $mergedRaw
-        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--created', ">=$((Format-OwnerTime $start0.AddHours(-6) "yyyy-MM-dd'T'HH:mm:ss'Z'"))", '--limit', '1000', '--json', 'status,conclusion,createdAt,updatedAt')
+        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--created', ">=$((Format-OwnerTime $start0.AddHours(-6) "yyyy-MM-dd'T'HH:mm:ss'Z'"))", '--limit', '1000', '--json', 'databaseId,status,conclusion,createdAt,updatedAt')
         $runs = ConvertFrom-JsonList $runsRaw
+        # #1119: the jobs of each run that didn't succeed, to tell a fast-fail cancel (a failed job) from waste.
+        # One read each, at most 100 a report; runs past that keep their own conclusion, and the report says so.
+        $needJobs = @($runs | Where-Object { "$($_.status)" -eq 'completed' -and "$($_.conclusion)" -in 'failure', 'timed_out', 'cancelled' })
+        foreach ($r in @($needJobs | Select-Object -First 100)) {
+            $jobsRaw = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($r.databaseId)/jobs?filter=latest&per_page=100")
+            if ($jobsRaw) { $r | Add-Member -NotePropertyName jobs -NotePropertyValue @(($jobsRaw | ConvertFrom-Json).jobs) -Force }
+        }
+        if ($needJobs.Count -gt 100) { Write-Warning "pr-sweep: read the jobs of 100 of $($needJobs.Count) unsuccessful runs; the rest count by their own conclusion." }
         $bugFields = 'number,title,state,stateReason,createdAt,closedAt,labels'
         $openBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'open', '--limit', '500', '--json', $bugFields)
         $closedBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'closed', '--search', "closed:>=$sinceIso", '--limit', '500', '--json', $bugFields)

@@ -83,6 +83,14 @@ $prs = @(
         @{ __typename = 'RemovedFromMergeQueueEvent'; createdAt = '2026-11-28T17:05:00Z'; reason = 'merge_conflict' }
     ) -Pushed '2026-11-28T18:00:00Z')
 )
+# #1119: fast-fail cancelled the run after android-test failed; and a run cancelled with nothing failed.
+$prs += (New-Pr 1201 -Checks @(
+        @{ name = 'android-test'; status = 'COMPLETED'; conclusion = 'FAILURE'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/1' },
+        @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/2' },
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/77/job/3' }))
+$prs += (New-Pr 1202 -Checks @(
+        @{ name = 'lint'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/78/job/1' },
+        @{ name = 'ci-ok'; status = 'COMPLETED'; conclusion = 'CANCELLED'; detailsUrl = 'https://github.com/o/n/actions/runs/78/job/2' }))
 $data = @{ data = @{ repository = @{ pullRequests = @{ nodes = $prs } } } } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
 $rows = Get-SweepRows $data $now { param($pr) [bool]$pr.clearedAtHead } { param($pr) [bool]$pr.qaPassedAtHead -or @($pr.labels.nodes | Where-Object { $_.name -in 'qa-verified', 'qa-light' }).Count -gt 0 }
 function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }
@@ -90,6 +98,8 @@ function Row([int] $N) { $rows | Where-Object { $_.PR -eq $N } }
 Check ((Row 619).Flags -match 'QUEUE-EJECTED \(merge_conflict at 17:29 UTC\)') "#619's ejection is flagged with its reason and time (got '$((Row 619).Flags)')"
 Check ((Row 619).Flags -notmatch 'READY-TO-QUEUE') 'an ejected PR is not also ready to queue'
 Check ((Row 679).Flags -match 'CI-FAIL' -and (Row 679).CI -eq 'red' -and (Row 679).Waiting -eq 'owner') "#679's red ci-ok is CI-FAIL, waiting on its owner (got '$((Row 679).Flags)')"
+Check ((Row 1201).CI -eq 'red' -and (Row 1201).Flags -match 'CI-FAIL \(android-test\)' -and (Row 1201).Waiting -eq 'owner') "#1119: a run fast-fail cancelled after android-test failed is CI-FAIL naming android-test (got CI '$((Row 1201).CI)', flags '$((Row 1201).Flags)')"
+Check ((Row 1202).CI -eq 'cancelled' -and (Row 1202).Flags -match 'CI-CANCELLED' -and (Row 1202).Flags -notmatch 'CI-FAIL' -and (Row 1202).Waiting -eq 'owner') "#1119: a run cancelled with no failed job is CI-CANCELLED, not CI-FAIL (got CI '$((Row 1202).CI)', flags '$((Row 1202).Flags)')"
 Check ((Row 572).Flags -match 'CONFLICT' -and (Row 572).Waiting -eq 'owner') 'a conflict is flagged, waiting on its owner'
 Check ((Row 543).Flags -match 'NO-CI') 'a head with no CI for 20 minutes is NO-CI'
 Check ((Row 671).Flags -match 'READY-TO-QUEUE' -and (Row 671).Waiting -eq 'lead') "a comment clearance at the head, green, makes #671 READY-TO-QUEUE (got '$((Row 671).Flags)')"

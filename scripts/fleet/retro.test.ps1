@@ -34,6 +34,15 @@ $cases = @(
 )
 Check (-not (Test-ReviewAsk '**mailbot.review:** Review of abc1234: 2 findings, please fix both.' $f '')) 'with no fleet account known, nothing counts as a request (#806)'
 
+# #1119: the jobs whose causes are read. A run fast-fail cancelled after android-test failed gives that job,
+# not the jobs fast-fail cancelled; a run cancelled with nothing failed gives none.
+$ffJobs = @(@{ name = 'android-test'; conclusion = 'failure' }, @{ name = 'lint'; conclusion = 'cancelled' }, @{ name = 'ci-ok'; conclusion = 'cancelled' }) | ForEach-Object { [pscustomobject]$_ }
+$picked = Select-CiFailedJobs 'cancelled' $ffJobs
+Check ((@($picked | ForEach-Object { $_.name }) -join ',') -eq 'android-test') "a fast-fail-cancelled run's failed job is read for its cause (got $(@($picked | ForEach-Object { $_.name }) -join ','))"
+Check ((Select-CiFailedJobs 'cancelled' @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' })).Count -eq 0) 'a run cancelled with nothing failed adds no cause'
+$alone = Select-CiFailedJobs 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })
+Check ((@($alone | ForEach-Object { $_.name }) -join ',') -eq 'ci-ok') 'ci-ok failing alone is still read, as before'
+
 foreach ($c in $cases) {
     Check ((Test-ReviewAsk $c.body $c.login $f) -eq $c.ask) $c.what
 }
