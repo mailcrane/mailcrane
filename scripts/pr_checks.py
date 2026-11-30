@@ -615,7 +615,7 @@ def is_exempt(paths, author):
 
 def self_review_pattern():
     """The self-review line (#981, rule 117), from the one file merge.ps1 and auto-ready read too
-    (#1200). Written so ERE (grep -E), Python and .NET read it the same way: no backslash
+    (#1200). Written so ERE (grep -E), Python and .NET read it the same way: a literal tab character (ERE reads backslash-t in brackets as two characters), no backslash
     classes and no POSIX ones. Read when asked, so the other commands don't need the file checked out."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet", "self-review.pattern")
     with open(path, encoding="utf-8") as f:

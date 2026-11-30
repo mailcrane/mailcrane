@@ -1,1 +1,1 @@
-^[ \t]*Self-review:[ \t]*done[ \t]*\([0-9]+ findings?, [0-9]+ fixed\)
+^[ 	]*Self-review:[ 	]*done[ 	]*\([0-9]+ findings?, [0-9]+ fixed\)
