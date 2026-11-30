@@ -29,14 +29,31 @@ if ($rest[0] -eq 'get-state') { 'device' }
 elseif ($rest -join ' ' -like 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE -eq $serial) { '' } else { '1' } }
 elseif ($rest -join ' ' -like 'shell getprop ro.boot.qemu') { '' }
 elseif ($rest[0] -eq 'install') { 'Success' }
-elseif ($rest[0] -eq 'pull') { Set-Content -LiteralPath $rest[2] -Value 'png' }
+elseif ($rest -join ' ' -like 'shell screencap*') { if ($env:FAKE_FAIL_SHOT -and $rest[3] -like "*$($env:FAKE_FAIL_SHOT)*") { exit 1 } }
+elseif ($rest[0] -eq 'pull') {
+    if ($env:FAKE_FAIL_SHOT -and $rest[1] -like "*$($env:FAKE_FAIL_SHOT)*") { exit 1 }
+    Set-Content -LiteralPath $rest[2] -Value 'png'
+}
 '@
+# The real tools write to stderr (adb's "daemon not running", gh's hints): each fake is a .cmd that does
+# too, then hands over to the .ps1. Windows PowerShell 5.1 under 'Stop' dies on that if the script lets it.
+foreach ($tool in 'adb', 'gh', 'maestro') {
+    Set-Content -LiteralPath (Join-Path $dir "$tool.cmd") -Encoding ascii -Value @"
+@echo off
+echo * $tool note on stderr 1>&2
+powershell -NoProfile -File "%~dp0$tool.ps1" %*
+exit /b %ERRORLEVEL%
+"@
+}
 Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
 $all = $args -join ' '
 if ($all -like 'pr view 1 *') { 'a' * 40 }
 elseif ($all -like 'pr view 2 *') { 'b' * 40 }
 elseif ($all -like 'pr diff 1 *') { 'android/app/src/main/java/app/mailcrane/ui/message/MessageScreen.kt' }
 elseif ($all -like 'pr diff 2 *') { 'docs/readme.md' }
+elseif ($all -like 'pr view 3 *') { exit 1 }
+elseif ($all -like 'pr view 4 *') { 'c' * 40 }
+elseif ($all -like 'pr diff 4 *') { 'docs/readme.md' }
 '@
 Set-Content -LiteralPath (Join-Path $dir 'maestro.ps1') -Encoding utf8 -Value @'
 Add-Content -LiteralPath $env:FAKE_LOG -Value ("maestro " + ($args -join ' '))
@@ -47,9 +64,9 @@ Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557
 $cfgTwo = Join-Path $dir 'two.json'
 Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5556},{"name":"vm2","port":5558},{"name":"off","port":5560,"enabled":false}]}'
 
-$env:QA_BATCH_ADB = Join-Path $dir 'adb.ps1'
-$env:QA_BATCH_GH = Join-Path $dir 'gh.ps1'
-$env:QA_BATCH_MAESTRO = Join-Path $dir 'maestro.ps1'
+$env:QA_BATCH_ADB = Join-Path $dir 'adb.cmd'
+$env:QA_BATCH_GH = Join-Path $dir 'gh.cmd'
+$env:QA_BATCH_MAESTRO = Join-Path $dir 'maestro.cmd'
 $env:QA_BATCH_ROOT = Join-Path $dir 'root'
 $env:FAKE_LOG = Join-Path $dir 'log.txt'
 
@@ -71,8 +88,10 @@ foreach ($m in 'light', 'dark', '2.0x') {
 Check (Test-Path (Join-Path $dir 'root/2/inbox-light.png')) 'a PR with no mapped path gets the inbox smoke screenshots'
 Check ($r.Log -match 'font_scale 2.0' -and $r.Log -match 'uimode night yes') 'the dark and 2.0x settings are applied'
 Check ($r.Log -match 'maestro --device 127.0.0.1:5557 test .*open-thread.yaml') 'PR 1 runs the mapped open-thread flow'
-Check (($r.Log -split "`n" | Where-Object { $_ -match 'emu kill' }).Count -eq 1) 'the emulator is killed once at the end'
-Check ($r.Log.TrimEnd() -match 'emu kill\s+adb disconnect \S+$') 'the kill is followed only by the disconnect'
+Check (-not ($r.Log -match 'emu kill')) 'a remote emulator never gets `emu kill` (needs an emulator-NNNN serial)'
+Check (($r.Log -split "`n" | Where-Object { $_ -match 'shell reboot -p' }).Count -eq 1) 'the remote emulator is powered off once at the end'
+Check ($r.Log.TrimEnd() -match 'reboot -p\s+adb disconnect \S+$') 'the power-off is followed only by the disconnect'
+Check ((Test-Path (Join-Path $dir 'root/batch-summary.txt'))) 'the summary file is written'
 Check ($r.Out -match "qa-pass.ps1 -Pr 1 -Sha $sha1") 'the summary names the qa-pass command on the exact head'
 Check (-not ($r.Log -match 'qa-pass')) 'the script never records a pass itself'
 
@@ -80,7 +99,26 @@ Check (-not ($r.Log -match 'qa-pass')) 'the script never records a pass itself'
 $r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
 Check ($r.Log -match '-s 127.0.0.1:5556 install' -and $r.Log -match '-s 127.0.0.1:5558 install') 'two PRs go to two emulators'
 Check (-not ($r.Log -match '127.0.0.1:5560')) 'a disabled emulator is never touched'
-Check (($r.Log -split "`n" | Where-Object { $_ -match 'emu kill' }).Count -eq 2) 'both emulators are killed'
+Check (($r.Log -split "`n" | Where-Object { $_ -match 'shell reboot -p' }).Count -eq 2) 'both emulators are powered off'
+
+# 2b. a failed capture leaves no stale image, and one bad PR doesn't stop the rest
+$stale = Join-Path $dir 'root/1/message-dark.png'
+Set-Content -LiteralPath $stale -Value 'old head'
+$env:FAKE_FAIL_SHOT = 'message-dark'
+$r = Run @('-Pr', '3,1,4', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+Remove-Item Env:FAKE_FAIL_SHOT
+Check (-not (Test-Path $stale)) 'a failed dark capture leaves no image from an earlier run'
+Check (Test-Path (Join-Path $dir 'root/1/message-light.png')) 'the other modes of that PR are still taken'
+Check ($r.Out -match '#1 .*PROBLEMS: .*message dark \(screencap failed\)') 'the summary says which capture failed'
+Check ($r.Out -match '#3: SKIPPED, head not readable') 'a PR whose head can''t be read is skipped'
+Check ($r.Out -match '#4 \(ccccccc.*SKIPPED, no CI APK') 'the PR after the bad ones is still handled'
+Check ($r.Code -ne 0) 'a run with a problem exits non-zero'
+
+# 2c. a local emulator that was already running is not killed
+$cfgLocal = Join-Path $dir 'local.json'
+Set-Content -LiteralPath $cfgLocal -Value '{"emulators":[{"name":"l1","port":5554,"local":true}]}'
+$r = Run @('-Pr', '1', '-Config', $cfgLocal, '-ApkDir', (Join-Path $dir 'apk'))
+Check ($r.Log -match 'emulator-5554 install' -and -not ($r.Log -match 'emu kill')) 'a local emulator the run did not boot is left running'
 
 # 3. a device that isn't an emulator stops everything before any change
 $env:FAKE_PHONE = '127.0.0.1:5557'
