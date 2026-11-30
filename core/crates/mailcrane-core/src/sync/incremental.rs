@@ -151,17 +151,12 @@ impl FolderSyncer<'_> {
             // which selects this one again. That SELECT can report mail that came after
             // the changes above were read, so the folder is synced once more then.
             let after = self.session.selected_info();
+            // An error here is the sync's own (what the first pass stored stands), so the
+            // caller sees a broken connection at once.
             if after.is_some() && after.map(state) != before.map(state) {
-                match self.sync_strategy(folder).await {
-                    Ok(again) => {
-                        report.new = report.new.saturating_add(again.new);
-                        report.changed = report.changed.saturating_add(again.changed);
-                    }
-                    // What the first pass stored stands; the next sync catches up.
-                    Err(e) => {
-                        tracing::warn!(folder = folder.0, error = %e, "folder not synced again yet")
-                    }
-                }
+                let again = self.sync_strategy(folder).await?;
+                report.new = report.new.saturating_add(again.new);
+                report.changed = report.changed.saturating_add(again.changed);
             }
         }
         Ok(report)
@@ -219,8 +214,10 @@ impl FolderSyncer<'_> {
         // `in_folder`, which selects this one again on every exit, error or not (#1129), so the
         // sync that called this never goes on in another folder.
         let mut read: HashMap<(FolderId, u32), Vec<String>> = HashMap::new();
-        // Folders whose flags weren't read now (#1154 review 6): a copy with a row there isn't
-        // disproven, so it isn't backed off either.
+        // Folders renumbered since they were stored (#1154 review 6): nothing was read there, and
+        // their next sync makes the rows readable, so a copy with a row there isn't backed off.
+        // A folder that's gone or refuses SELECT is backed off like any unproven copy, until
+        // another session ends, rather than selected on every sync (round 3).
         let mut unread: HashSet<FolderId> = HashSet::new();
         let order: Vec<FolderId> = std::iter::once(folder)
             .chain(wanted.keys().copied().filter(|f| *f != folder))
@@ -237,7 +234,6 @@ impl FolderSyncer<'_> {
                 continue;
             }
             let Some(row) = self.store.get_folder(f)? else {
-                unread.insert(f);
                 continue;
             };
             let stored = row.details.uidvalidity.and_then(|v| u32::try_from(v).ok());
@@ -247,9 +243,9 @@ impl FolderSyncer<'_> {
                     // Renumbered since: its UIDs mean other messages, so nothing there proves
                     // anything.
                     if Some(info.uidvalidity) != stored {
-                        return Ok::<_, SyncError>(Vec::new());
+                        return Ok::<_, SyncError>(None);
                     }
-                    read_flags(s, &uids).await
+                    read_flags(s, &uids).await.map(Some)
                 })
                 .await;
             let fetched = match fetched {
@@ -258,11 +254,14 @@ impl FolderSyncer<'_> {
                 // no copy with a row there is proven now, and the others go on.
                 Err(e) if self.check_selected(folder).is_ok() => {
                     tracing::warn!(folder = f.0, error = %e, "kept colours not read there now");
-                    unread.insert(f);
                     continue;
                 }
                 // Not back: nothing more runs on this session.
                 Err(e) => return Err(e),
+            };
+            let Some(fetched) = fetched else {
+                unread.insert(f);
+                continue;
             };
             for (uid, flags) in fetched {
                 read.insert((f, uid), flags);
@@ -753,8 +752,8 @@ async fn read_flags(
 }
 
 /// A kept copy, as the back-off knows it: the database (by [`Store::cache_scope`], so two
-/// stores never mix, and a store dropped and another opened at its address doesn't inherit its
-/// entries: #1154 review 5), account, Message-ID or row, label (#1129 nit 5).
+/// stores never mix: #1154 review 5; an in-memory store's scope is its own, a file's is its
+/// path), account, Message-ID or row, label (#1129 nit 5).
 type CopyKey = (String, i64, String, &'static str);
 
 /// The copies a reconcile couldn't prove, with [`mailcrane_imap::sessions_ended`] at the time.
