@@ -111,6 +111,30 @@
         }
       }
     },
+    "alpha": {
+      "nullable": true,
+      "type": "object",
+      "fields": {
+        "fleet_done": { "type": "int" },
+        "fleet_all": { "type": "int" },
+        "you_done": { "type": "int" },
+        "you_all": { "type": "int" },
+        "stale": { "type": "list", "max": 30, "items": { "type": "int" } },
+        "columns": {
+          "type": "list",
+          "max": 8,
+          "items": {
+            "type": "object",
+            "fields": {
+              "id": { "type": "string", "pattern": "[a-z]{1,20}" },
+              "title": { "type": "string", "max": 40, "text": true },
+              "count": { "type": "int" }
+            }
+          }
+        },
+        "roadmap_at": { "$ref": "time", "nullable": true }
+      }
+    },
     "exit": {
       "nullable": true,
       "type": "object",

@@ -43,6 +43,10 @@ OUTPUT = ROOT / "static" / "admin-data.json"
 # Every report, loaded only when the page asks for older ones (#660).
 REPORTS_OUTPUT = ROOT / "static" / "admin-reports.json"
 SCHEMA_FILE = ROOT / "data" / "admin-schema.json"
+# The roadmap snapshot the site is built from (update_roadmap.py, #1065): its column counts.
+ROADMAP_FILE = ROOT / "data" / "roadmap.json"
+ALPHA_ISSUE = 917
+CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.*)$")
 # The website build's sparse checkout of main (privacy policy and screenshot goldens).
 MAIN_CHECKOUT = ROOT / ".policy"
 # The paths of main that the site is built from (build_privacy.py, export_screens.py).
@@ -367,6 +371,49 @@ def reports(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
     return rows
 
 
+def alpha(get: Get, roadmap_file: Path = ROADMAP_FILE) -> dict:
+    """Alpha progress (#689, in place of milestone bars until #1064 fills the board's Phase): #917's two
+    sections, a fleet line whose issue is closed counted done and named as a stale tick (as pr-sweep -Report
+    does), and the roadmap's column counts."""
+    issue = get(f"/repos/{REPOSITORY}/issues/{ALPHA_ISSUE}")
+    body = issue.get("body") if isinstance(issue, dict) else None
+    if not isinstance(body, str):
+        raise ValueError("#917 has no body")
+    tally = {"fleet_done": 0, "fleet_all": 0, "you_done": 0, "you_all": 0}
+    stale: list[int] = []
+    for line in body.splitlines():
+        match = CHECKBOX.match(line)
+        if not match:
+            continue
+        ticked, text = match.group(1) != " ", match.group(2)
+        ref = re.match(r"#(\d+)", text)
+        if ref:
+            tally["fleet_all"] += 1
+            closed = False
+            if not ticked and len(stale) < 30:
+                state = get(f"/repos/{REPOSITORY}/issues/{ref.group(1)}")
+                closed = isinstance(state, dict) and state.get("state") == "closed"
+                if closed:
+                    stale.append(int(ref.group(1)))
+            if ticked or closed:
+                tally["fleet_done"] += 1
+        elif text.startswith("**"):
+            tally["you_all"] += 1
+            if ticked:
+                tally["you_done"] += 1
+    columns = []
+    roadmap_at = None
+    try:
+        roadmap = json.loads(roadmap_file.read_text(encoding="utf-8"))
+        roadmap_at = roadmap.get("generated_at") if parse_time(roadmap.get("generated_at")) else None
+        for column in roadmap.get("columns") or []:
+            if isinstance(column, dict) and isinstance(column.get("count"), int) and isinstance(column.get("title"), str):
+                columns.append({"id": str(column.get("id"))[:20], "title": column["title"][:40], "count": column["count"]})
+    except (OSError, ValueError):
+        columns = []
+    return {**tally, "stale": stale, "columns": columns, "roadmap_at": roadmap_at}
+
+
 def fleet_status_times(contexts: list, name: str, fleet: str) -> list[datetime]:
     """When the fleet account set status `name` to success on a commit (rule 96: only its own count)."""
     times = [
@@ -531,6 +578,7 @@ def build(
     section("needs_lead", lambda: needs(get, LEAD_LABELS, dropped))
     section("merged", lambda: merged(get, now))
     section("ci", lambda: ci(get, now))
+    section("alpha", lambda: alpha(get))
     if fleet and query is not None:
         section("exit", lambda: lead_wait(query, fleet, now))
     else:

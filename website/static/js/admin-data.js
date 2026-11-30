@@ -455,6 +455,27 @@ const AdminData = (() => {
     target.replaceChildren(ul);
   }
 
+  // Alpha progress (#689): #917's tallies and the roadmap's columns. The M0–M6 bars return once the board's
+  // Phase is filled (#1064).
+  function renderAlpha(doc, data) {
+    const target = doc.getElementById("admin-alpha");
+    if (!target) return;
+    const a = data.alpha;
+    if (!a) {
+      target.replaceChildren(el(doc, "p", "admin-empty", "Not available in this build."));
+      return;
+    }
+    const count = (n) => (isCount(n) ? n : 0);
+    const ul = el(doc, "ul", "admin-list");
+    ul.append(el(doc, "li", "admin-row", `Alpha checklist (#917), fleet items: ${count(a.fleet_done)} of ${count(a.fleet_all)} done.`));
+    ul.append(el(doc, "li", "admin-row", `Alpha checklist (#917), the maintainer's items: ${count(a.you_done)} of ${count(a.you_all)} done.`));
+    const stale = Array.isArray(a.stale) ? a.stale.filter((n) => Number.isInteger(n)) : [];
+    if (stale.length) ul.append(el(doc, "li", "admin-row", `Done but not ticked on #917: ${stale.map((n) => `#${n}`).join(", ")}.`));
+    const columns = Array.isArray(a.columns) ? a.columns.filter((c) => c && typeof c.title === "string" && isCount(c.count)) : [];
+    if (columns.length) ul.append(el(doc, "li", "admin-row", `Roadmap: ${columns.map((c) => `${c.title} ${c.count}`).join(", ")}.`));
+    target.replaceChildren(ul, el(doc, "p", "admin-meta", "Milestone bars (M0 to M6) return once the board's Phase is filled in (#1064)."));
+  }
+
   function renderThroughput(doc, data) {
     const target = doc.getElementById("admin-throughput");
     if (!target) return;
@@ -616,6 +637,7 @@ const AdminData = (() => {
   function render(doc, data, now, fetcher) {
     renderNeeds(doc, data, now);
     renderCards(doc, data, now);
+    renderAlpha(doc, data);
     renderExit(doc, data);
     renderThroughput(doc, data);
     renderRules(doc, data);
