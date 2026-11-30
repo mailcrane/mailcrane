@@ -7,8 +7,9 @@ See docs/fleet.md. For each seat this:
   - creates a git worktree under .worktrees/<seat> (the lead uses the main checkout),
   - copies this machine's Synapse wiring (.mcp.json, .synapse/config.json, .claude/settings.local.json) into it,
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
-Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS) (#1074): its new
-claude process must come up and still be running at the end, or it says so and exits 1. Whether the seat
+Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS, 1 to 600) (#1074): its
+new claude process must come up and still be running at the end, or it says so and exits 3 (a refusal,
+with nothing started, exits 1). It takes about 2 minutes, so call it with a timeout of at least 300 s. Whether the seat
 is on the bus stays the lead's check (dev_sync_status): no script reads the bus's secret (#952).
 
 Every seat acts on GitHub as you, through your existing `gh` and git sign-in, and labels its PRs and issues
@@ -205,12 +206,12 @@ function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
 }
 
 # The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
-# positive number, else 90 (with a warning for a value that isn't).
+# number from 1 to 600, else 90 (with a warning). 'Infinity' or 9e9 would never end the watch.
 function Get-SeatWaitSeconds([string] $Value) {
     $n = 0.0
     if (-not $Value) { return 90.0 }
-    if ([double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref] $n) -and $n -gt 0) { return $n }
-    Write-Warning "MAILCRANE_CONNECT_WAIT_SECONDS='$Value' isn't a number of seconds: waiting 90 s."
+    if ([double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref] $n) -and $n -ge 1 -and $n -le 600) { return $n }
+    Write-Warning "MAILCRANE_CONNECT_WAIT_SECONDS='$Value' isn't a number of seconds from 1 to 600: waiting 90 s."
     return 90.0
 }
 
@@ -229,12 +230,17 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
     }
     $seen = @{}
     $result = @{}
+    foreach ($seat in $Seats) { $result[$seat] = 'unknown' }
     while ($true) {
         $last = ((& $Elapsed) -ge $TimeoutSeconds)
         $procs = $null
-        try { $procs = @(& $List) } catch { $procs = $null }
+        # One retry: a single WMI hiccup isn't a seat's fault. A read that still fails keeps the last good
+        # poll's result ('unknown' only when none was good).
+        foreach ($try in 1, 2) {
+            try { $procs = @(& $List); break } catch { $procs = $null }
+        }
         foreach ($seat in $Seats) {
-            if ($null -eq $procs) { $result[$seat] = 'unknown'; continue }
+            if ($null -eq $procs) { continue }
             $new = @(Get-SeatProcesses $procs | Where-Object { $_.seat -eq $seat -and $Before -notcontains $_.pid })
             if ($new.Count -gt 0) { $seen[$seat] = $true; $result[$seat] = 'up' }
             elseif ($seen[$seat]) { $result[$seat] = 'exited' }
@@ -498,7 +504,10 @@ $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
 Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
 $seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
 $beforePids = @()
-try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }) } catch { }
+$baselineRead = $false
+foreach ($try in 1, 2) {
+    try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }); $baselineRead = $true; break } catch { }
+}
 
 foreach ($seat in $Seats) {
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
@@ -534,18 +543,22 @@ if ($unattendedSettings) {
 
 # Each seat started is watched for $seatWait s (#1074): its new process must come up and still be running
 # at the end. A window waiting at a first-launch prompt counts as up. Whether it's on the bus stays the
-# lead's check (dev_sync_status).
+# lead's check (dev_sync_status). Exit 3 when a seat isn't running, apart from Stop-Fleet's 1 (nothing
+# started).
 Write-Host ''
 Write-Host "Watching $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') for $seatWait s..."
 $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' }
+# Without the list from before the launch, a seat's old process could pass for its new one.
+if (-not $baselineRead) { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
+$next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
 $bad = 0
 foreach ($seat in $Seats) {
     switch ($watch[$seat]) {
-        'up' { Write-Host "  mailbot.$seat is running after $seatWait s. Check it on the bus with dev_sync_status." }
-        'never' { Write-Host "  mailbot.$seat didn't start: no claude process with '-n mailbot.$seat' within $seatWait s. Check its window." -ForegroundColor Red; $bad++ }
-        'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. Check its window." -ForegroundColor Red; $bad++ }
-        default { Write-Host "  mailbot.${seat}: couldn't read the process list to check it. Check its window." -ForegroundColor Red; $bad++ }
+        'up' { Write-Host "  mailbot.$seat is running after $seatWait s. Within 3 minutes, check that it checked in (dev_sync_status)." }
+        'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
+        'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }
+        'no-baseline' { Write-Host "  mailbot.${seat}: couldn't read the process list before the launch, so its new process can't be told from an old one. $next" -ForegroundColor Red; $bad++ }
+        default { Write-Host "  mailbot.${seat}: couldn't read the process list to check it. $next" -ForegroundColor Red; $bad++ }
     }
 }
-# Exit 1 when a seat isn't running: a caller (the lead, a script) sees it (#1074).
-if ($bad -gt 0) { exit 1 }
+if ($bad -gt 0) { exit 3 }
