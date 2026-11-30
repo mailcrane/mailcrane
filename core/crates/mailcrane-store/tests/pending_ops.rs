@@ -1475,9 +1475,13 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
     }
     {
         // Back to schema 38: one session per copy, 7 for `a`'s, none for `b`'s.
+        // 0040's outbox columns go too, so its re-run doesn't add them twice.
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
+            "ALTER TABLE outbox DROP COLUMN draft_message_id;
+             ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
+             ALTER TABLE outbox DROP COLUMN draft_server_uid;
+             ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
              ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
              ALTER TABLE local_colours ADD COLUMN kept_session INTEGER;
              ALTER TABLE messages ADD COLUMN local_kept_session INTEGER;
