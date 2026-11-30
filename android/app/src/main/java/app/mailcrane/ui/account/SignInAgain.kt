@@ -16,7 +16,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -59,6 +58,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import javax.inject.Inject
 
 /** Where signing an account in again stands (#663). */
@@ -90,12 +90,20 @@ fun OnSignedIn(
     action: () -> Unit,
 ) {
     val current by rememberUpdatedState(action)
-    var seen by rememberSaveable(accountId) { mutableLongStateOf(viewModel.signedIn.value?.seq ?: 0L) }
+    // The last event acted on, as "<view model instance>:<seq>". The instance tells a view model made after a process
+    // death (whose count starts again) from the one the saved value came from (#1153 self-review).
+    var seen by rememberSaveable(accountId) {
+        mutableStateOf(
+            viewModel.signedIn.value
+                ?.key
+                .orEmpty(),
+        )
+    }
     val done by viewModel.signedIn.collectAsStateWithLifecycle()
     LaunchedEffect(done) {
         val event = done ?: return@LaunchedEffect
-        if (event.seq <= seen) return@LaunchedEffect
-        seen = event.seq
+        if (event.accountId != accountId || !event.isNewerThan(seen)) return@LaunchedEffect
+        seen = event.key
         current()
     }
 }
@@ -104,7 +112,18 @@ fun OnSignedIn(
 data class SignedInEvent(
     val accountId: Long,
     val seq: Long,
-)
+    val instance: String,
+) {
+    /** How a screen saves the last event it acted on. */
+    val key: String get() = "$instance:$seq"
+
+    /** Newer than the saved [seen] key: from another view model instance, or a later one from the same. */
+    fun isNewerThan(seen: String): Boolean {
+        val at = seen.lastIndexOf(':')
+        if (at < 0 || seen.substring(0, at) != instance) return true
+        return seq > (seen.substring(at + 1).toLongOrNull() ?: 0L)
+    }
+}
 
 /**
  * Signs an account in again after its provider stopped accepting it (#663): opens the provider's page, and
@@ -125,6 +144,7 @@ class SignInAgainViewModel
 
         private val _signedIn = MutableStateFlow<SignedInEvent?>(null)
         private var signedInSeq = 0L
+        private val instance = UUID.randomUUID().toString()
 
         /**
          * The latest sign-in finished here ([SignedInEvent]): re-read the accounts. A `StateFlow` (#1150), so a
@@ -136,7 +156,7 @@ class SignInAgainViewModel
 
         private fun signedInNow(accountId: Long) {
             signedInSeq += 1
-            _signedIn.value = SignedInEvent(accountId, signedInSeq)
+            _signedIn.value = SignedInEvent(accountId, signedInSeq, instance)
         }
 
         /** The attempt of the browser sign-in this view model opened ([OAuthSignIn.start]); null when none is open. */

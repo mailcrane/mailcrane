@@ -256,6 +256,36 @@ class SignInAgainTest {
     }
 
     @Test
+    fun aSignInIsActedOnAfterTheProcessWasRestored() {
+        // #1153 self-review: after a process death the saved "last seen" outlives the view model, whose count starts
+        // again; the new view model's first sign-in still closes the dialog.
+        val before = viewModel(SignInAgainCore())
+        var vm by mutableStateOf(before)
+        var acted = 0
+        val restore = StateRestorationTester(compose)
+        restore.setContent { OnSignedIn(vm, 7) { acted++ } }
+        before.updatePassword(7, "one")
+        compose.waitForIdle()
+        assertEquals(1, acted)
+        vm = viewModel(SignInAgainCore())
+        restore.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        vm.updatePassword(7, "two")
+        compose.waitForIdle()
+        assertEquals(2, acted)
+    }
+
+    @Test
+    fun anotherAccountsSignInIsNotActedOn() {
+        val vm = viewModel(SignInAgainCore())
+        var acted = 0
+        compose.setContent { OnSignedIn(vm, 7) { acted++ } }
+        vm.updatePassword(8, "other")
+        compose.waitForIdle()
+        assertEquals(0, acted)
+    }
+
+    @Test
     fun aSignInNobodyAskedForIsIgnored() {
         // Another screen's sign-in (adding an account) must not be attached to this account.
         val core = SignInAgainCore()
