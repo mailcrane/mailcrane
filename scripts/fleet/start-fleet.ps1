@@ -8,10 +8,14 @@ See docs/fleet.md. For each seat this:
   - copies this machine's Synapse wiring (.mcp.json, .synapse/config.json, .claude/settings.local.json) into it,
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
 Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS, 1 to 200) (#1074): its
-new claude process must come up and still be running at the end, or it says so and exits 3. Exit 1 is a
-refusal with nothing started; 4 is a failure after some windows opened (it names them). It takes about
-2 minutes, so call it with a tool timeout of at least 300 s. Whether the seat
-is on the bus stays the lead's check (dev_sync_status): no script reads the bus's secret (#952).
+new claude process must come up and still be running at the end, and the local Synapse bus must list it
+online within the watch (#1164), or it says so and exits 3. Exit 1 is a refusal with nothing started; 4 is
+a failure after some windows opened (it names them). It takes about 2 minutes, so call it with a tool
+timeout of at least 300 s. For the bus check it reads the bus key from SYNAPSE_KEY_MAILCRANE, where the
+seats' own client takes it: the maintainer's one exception to #952 (askId 0d5097ec), for this check only.
+The key is sent only as the X-Dev-Key header of its own call to 127.0.0.1, and never printed, logged or
+put on a command line. When the key or the bus can't be read, the process check alone decides, and it
+says why.
 
 Every seat acts on GitHub as you, through your existing `gh` and git sign-in, and labels its PRs and issues
 `fleet` (docs/fleet.md).
@@ -289,21 +293,39 @@ function Get-SeatWaitSeconds([string] $Value) {
 # Watches each of $Seats for $TimeoutSeconds after its launch (#1074) and says, per seat, whether its new
 # Claude Code process (`-n mailbot.<seat>`, one whose pid isn't in $Before) came up and is still running
 # at the end: 'up', 'never' (no new process seen), 'exited' (it came up and stopped), or 'unknown' (the
-# last poll's process list couldn't be read, even after a retry a second later). No bus check: liveness on the bus stays the lead's check by hand, since
-# no script reads the bus's secret (#952). $List gives the process list (or throws); $Wait sleeps and
-# $Elapsed tells the seconds gone, swapped by the tests so they don't wait.
+# last poll's process list couldn't be read, even after a retry a second later). $List gives the process
+# list (or throws); $Wait sleeps and $Elapsed tells the seconds gone, swapped by the tests so they don't wait.
+# With $Bus (#1164), a running seat is 'up' only when a bus read listed mailbot.<seat> online during the
+# watch; 'not-on-bus' when it never did and the last read worked; 'up-unchecked' when the last read failed
+# (the process check decides, and $BusState.Error says why). Never 'up' on a failed read. $Bus returns
+# Get-BusOnline's shape: @{ Online = names } or @{ Error = reason }.
 function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $TimeoutSeconds, [scriptblock] $List,
     [scriptblock] $Wait = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) }, [scriptblock] $Elapsed = $null,
-    [double] $PollSeconds = 5) {
+    [double] $PollSeconds = 5, [scriptblock] $Bus = $null, [hashtable] $BusState = @{}) {
     if (-not $Elapsed) {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $Elapsed = { $clock.Elapsed.TotalSeconds }.GetNewClosure()
     }
     $seen = @{}
+    $onBus = @{}
+    $busOk = $false
     $result = @{}
     foreach ($seat in $Seats) { $result[$seat] = 'unknown' }
     while ($true) {
         $last = ((& $Elapsed) -ge $TimeoutSeconds)
+        $waiting = @($Seats | Where-Object { -not $onBus[$_] })
+        if ($Bus -and $waiting.Count -gt 0) {
+            $read = $null
+            try { $read = & $Bus } catch { $read = @{ Error = 'the bus read failed' } }
+            if ($null -eq $read -or $read.Error -or $null -eq $read.Online) {
+                $busOk = $false
+                $BusState.Error = if ($read -and $read.Error) { "$($read.Error)" } else { 'the bus read gave nothing' }
+            } else {
+                $busOk = $true
+                # Exact names: mailbot.dev10 online isn't mailbot.dev1, and 'Mailbot.Dev1' would be another identity.
+                foreach ($seat in $waiting) { if (@($read.Online) -ccontains "mailbot.$seat") { $onBus[$seat] = $true } }
+            }
+        }
         $procs = $null
         # One retry a second later: a single WMI hiccup isn't a seat's fault.
         foreach ($try in 1, 2) {
@@ -317,8 +339,64 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
             elseif ($seen[$seat]) { $result[$seat] = 'exited' }
             else { $result[$seat] = 'never' }
         }
-        if ($last) { return $result }
+        if ($last) {
+            if ($Bus) {
+                foreach ($seat in $Seats) {
+                    if ($result[$seat] -ne 'up' -or $onBus[$seat]) { continue }
+                    $result[$seat] = if ($busOk) { 'not-on-bus' } else { 'up-unchecked' }
+                }
+            }
+            return $result
+        }
         & $Wait ([math]::Min($PollSeconds, [math]::Max(0.1, $TimeoutSeconds - (& $Elapsed))))
+    }
+}
+
+# The local Synapse bus's port (#1164): server.port in synapse.config.json under SYNAPSE_HOME (or ~/.synapse),
+# else 4560. Only the port is taken: the host is always 127.0.0.1, so the key never leaves the machine.
+function Get-BusPort([string] $ConfigPath = '') {
+    if (-not $ConfigPath) {
+        $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $HOME '.synapse' }
+        $ConfigPath = Join-Path $synapseHome 'synapse.config.json'
+    }
+    try {
+        $port = 0
+        $value = "$((Get-Content -Raw -LiteralPath $ConfigPath -ErrorAction Stop | ConvertFrom-Json).server.port)"
+        if ([int]::TryParse($value, [ref] $port) -and $port -ge 1 -and $port -le 65535) { return $port }
+    } catch { }
+    return 4560
+}
+
+# Who the local Synapse bus lists online (#1164): @{ Online = names } from GET /api/status's `online` (live
+# connections), or @{ Error = reason }. The key comes from the environment variable $KeyVar, where the seats'
+# client takes it (.mcp.json's --key-env), never from an argument. It's sent only as the X-Dev-Key header of
+# this in-process call, never printed, logged or put on a command line, and no reason below contains it: the
+# maintainer's one exception to #952, for start-fleet's check only.
+function Get-BusOnline([string] $KeyVar = 'SYNAPSE_KEY_MAILCRANE', [int] $Port = 0, [int] $TimeoutMs = 2000) {
+    if ($Port -le 0) { $Port = Get-BusPort }
+    $key = [Environment]::GetEnvironmentVariable($KeyVar)
+    if (-not $key) { return @{ Error = "$KeyVar isn't set, so the bus can't be asked" } }
+    $response = $null
+    try {
+        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/api/status")
+        $request.Proxy = $null
+        $request.Timeout = $TimeoutMs
+        $request.ReadWriteTimeout = $TimeoutMs
+        $request.Headers.Add('X-Dev-Project', 'mailcrane')
+        $request.Headers.Add('X-Dev-Key', $key)
+        $response = $request.GetResponse()
+        $reader = New-Object IO.StreamReader($response.GetResponseStream())
+        $body = $reader.ReadToEnd() | ConvertFrom-Json
+        if ($null -eq $body.online) { return @{ Error = "the bus on 127.0.0.1:$Port gave no online list" } }
+        return @{ Online = [string[]] @($body.online | ForEach-Object { "$_" }) }
+    } catch [Net.WebException] {
+        $status = if ($_.Exception.Response) { "HTTP $([int] $_.Exception.Response.StatusCode)" } else { "$($_.Exception.Status)" }
+        return @{ Error = "the bus on 127.0.0.1:$Port didn't answer ($status)" }
+    } catch {
+        return @{ Error = "the bus on 127.0.0.1:$Port gave an unreadable answer" }
+    } finally {
+        if ($response) { $response.Close() }
+        $key = $null
     }
 }
 
@@ -629,20 +707,23 @@ if ($isUnattended) {
 }
 
 # Each seat started is watched for $seatWait s (#1074): its new process must come up and still be running
-# at the end. A window waiting at a first-launch prompt counts as up. Whether it's on the bus stays the
-# lead's check (dev_sync_status). Exit 3 when a seat isn't running, apart from Stop-Fleet's 1 (nothing
-# started).
+# at the end, and the bus must list it online (#1164): a window waiting at a first-launch prompt isn't on
+# the bus yet. Exit 3 when a seat isn't running or isn't on the bus, apart from Stop-Fleet's 1 (nothing
+# started). When the bus can't be read, the process check alone decides.
 Write-Host ''
 Write-Host "Watching $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') for $seatWait s..."
 # Without the list from before the launch, a seat's old process could pass for its new one: no watch.
 $watch = @{}
-if ($baselineRead) { $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' } }
+$busState = @{}
+if ($baselineRead) { $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' } -Bus { Get-BusOnline } -BusState $busState }
 else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
 $next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
 $bad = 0
 foreach ($seat in $Seats) {
     switch ($watch[$seat]) {
-        'up' { Write-Host "  mailbot.$seat is running after $seatWait s. Within 3 minutes, check that it checked in (dev_sync_status)." }
+        'up' { Write-Host "  mailbot.$seat is running and on the Synapse bus after $seatWait s." }
+        'not-on-bus' { Write-Host "  mailbot.$seat is running, but the Synapse bus didn't list it online in $seatWait s: check its window for a prompt waiting for an answer, and that it runs as mailbot.$seat. $next" -ForegroundColor Red; $bad++ }
+        'up-unchecked' { Write-Host "  mailbot.$seat is running after $seatWait s; couldn't tell whether it reached the bus ($($busState.Error)). Within 3 minutes, check that it checked in (dev_sync_status)." -ForegroundColor Yellow }
         'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
         'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }
         'no-baseline' { Write-Host "  mailbot.${seat}: couldn't read the process list before the launch, so its new process can't be told from an old one. $next" -ForegroundColor Red; $bad++ }

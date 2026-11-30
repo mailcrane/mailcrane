@@ -206,6 +206,92 @@ foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1
     $out = & powershell -NoProfile -ExecutionPolicy Bypass -Command $cmd 6>&1 | ForEach-Object { "$_" }
     Check ($LASTEXITCODE -eq $case.Code) "Stop-Fleet with '$($case.Started)' started exits $($case.Code) (got ${LASTEXITCODE}: $($out -join ' / '))"
 }
+# #1164: a running seat is up only when the bus lists it online during the watch (fake bus, fake clock).
+$proc = { New-SeatProc 70 'dev1' }
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { if ($fake.T -ge 30) { @{ Online = @('mailbot.lead', 'mailbot.dev1') } } else { @{ Online = @('mailbot.lead') } } }
+Check ($w['dev1'] -eq 'up') "#1164: a seat the bus lists online by 30 s is up (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { @{ Online = @('mailbot.lead') } }
+Check ($w['dev1'] -eq 'not-on-bus') "#1164: a running seat the bus never lists is 'not-on-bus' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { @{ Online = @('mailbot.dev10', 'Mailbot.Dev1') } }
+Check ($w['dev1'] -eq 'not-on-bus') "#1164: mailbot.dev10 (or another casing) online doesn't count for mailbot.dev1 (got $($w['dev1']))"
+$fake.T = 0
+$bs = @{}
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { @{ Error = 'SYNAPSE_KEY_MAILCRANE isn''t set' } } -BusState $bs
+Check ($w['dev1'] -eq 'up-unchecked' -and $bs.Error -match 'isn''t set') "#1164: an unreadable key is 'up-unchecked' with its reason, the process deciding (got $($w['dev1']), '$($bs.Error)')"
+$fake.T = 0
+$bs = @{}
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { if ($fake.T -ge 60) { @{ Error = 'the bus didn''t answer' } } else { @{ Online = @() } } } -BusState $bs
+Check ($w['dev1'] -eq 'up-unchecked' -and $bs.Error -match 'answer') "#1164: a bus that stops answering is 'up-unchecked', never up or not-on-bus on a failed read (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { throw 'boom' }
+Check ($w['dev1'] -eq 'up-unchecked') "#1164: a bus read that throws is 'up-unchecked' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { } $tick $at -Bus { @{ Online = @('mailbot.dev1') } }
+Check ($w['dev1'] -eq 'never') "#1164: on the bus but no new process is still 'never' (got $($w['dev1']))"
+$fake.T = 0
+$reads = @{ N = 0 }
+$w = Watch-SeatProcesses @('dev1') @() 90 $proc $tick $at -Bus { $reads.N++; @{ Online = @('mailbot.dev1') } }
+Check ($w['dev1'] -eq 'up' -and $reads.N -eq 1) "#1164: once a seat is seen on the bus, the bus isn't asked again (got $($w['dev1']), $($reads.N) reads)"
+
+# Get-BusPort: synapse.config.json's server.port, else 4560.
+[IO.File]::WriteAllText("$tmp\synapse.config.json", '{"server":{"host":"127.0.0.1","port":4999}}', $utf8)
+[IO.File]::WriteAllText("$tmp\bad.config.json", '{"server":{"port":"x"}}', $utf8)
+Check ((Get-BusPort "$tmp\synapse.config.json") -eq 4999 -and (Get-BusPort "$tmp\bad.config.json") -eq 4560 -and (Get-BusPort "$tmp\missing.json") -eq 4560) '#1164: the bus port is server.port, else 4560'
+
+# Get-BusOnline against a fake bus on a loopback socket: the key goes only in the X-Dev-Key header, and
+# never into the output, a reason, or any process's command line.
+$sentinel = "fake-bus-key-$([guid]::NewGuid().ToString('N'))"
+$keyVar = 'MAILCRANE_TEST_BUS_KEY'
+[Environment]::SetEnvironmentVariable($keyVar, $sentinel, 'Process')
+function Invoke-FakeBus([string] $Status, [string] $Body, [scriptblock] $Call) {
+    $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $seen = [hashtable]::Synchronized(@{})
+    $ps = [powershell]::Create().AddScript({
+            param($listener, $sentinel, $status, $body, $seen)
+            $client = $listener.AcceptTcpClient()
+            $stream = $client.GetStream()
+            $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::ASCII)
+            $lines = @()
+            while ($line = $reader.ReadLine()) { $lines += $line }
+            $seen.RequestLine = $lines[0]
+            $seen.KeyHeader = @($lines | Where-Object { $_ -ceq "X-Dev-Key: $sentinel" }).Count
+            $seen.KeyElsewhere = @($lines | Where-Object { $_.Contains($sentinel) -and $_ -cne "X-Dev-Key: $sentinel" }).Count
+            $seen.Project = @($lines | Where-Object { $_ -ceq 'X-Dev-Project: mailcrane' }).Count
+            # While the call waits for this answer, no process may carry the key on its command line.
+            $seen.InCommandLines = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($sentinel) }).Count
+            $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+            $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Type: application/json`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n")
+            $stream.Write($head, 0, $head.Length)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+            $client.Close()
+        }).AddArgument($listener).AddArgument($sentinel).AddArgument($Status).AddArgument($Body).AddArgument($seen)
+    $async = $ps.BeginInvoke()
+    try { $out = @(& $Call $port *>&1 | ForEach-Object { $_ }) }
+    finally { [void] $async.AsyncWaitHandle.WaitOne(15000); $ps.Dispose(); $listener.Stop() }
+    return @{ Out = $out; Seen = $seen }
+}
+$ok = Invoke-FakeBus '200 OK' '{"online":["mailbot.lead","mailbot.dev1"],"connections":{}}' { param($p) Get-BusOnline $keyVar $p 15000 }
+$res = $ok.Out | Where-Object { $_ -is [hashtable] } | Select-Object -First 1
+Check (($res.Online -join ',') -eq 'mailbot.lead,mailbot.dev1' -and -not $res.Error) "#1164: Get-BusOnline reads the bus's online list (got '$($res.Online -join ',')', '$($res.Error)')"
+Check ($ok.Seen.RequestLine -like 'GET /api/status HTTP/1.1' -and $ok.Seen.KeyHeader -eq 1 -and $ok.Seen.Project -eq 1 -and $ok.Seen.KeyElsewhere -eq 0) "#1164: the key is sent once, only as X-Dev-Key, to /api/status with X-Dev-Project (got '$($ok.Seen.RequestLine)', key $($ok.Seen.KeyHeader), elsewhere $($ok.Seen.KeyElsewhere), project $($ok.Seen.Project))"
+Check ($ok.Seen.InCommandLines -eq 0) "#1164: no process's command line carries the key during the call (got $($ok.Seen.InCommandLines))"
+$denied = Invoke-FakeBus '401 Unauthorized' '{"error":"unauthorized"}' { param($p) $bs = @{}; $null = Watch-SeatProcesses @('dev1') @() 0 { New-SeatProc 71 'dev1' } $tick $at -Bus { Get-BusOnline $keyVar $p 15000 } -BusState $bs; Write-Host "verdict: $($bs.Error)"; $bs }
+$text = ($denied.Out | Out-String) + (($denied.Out | Where-Object { $_ -is [hashtable] }) | ForEach-Object { $_.Error })
+Check ($text -match 'HTTP 401' -and -not $text.Contains($sentinel)) "#1164: a refused key is a reason with the HTTP status, and nothing printed carries the key (got '$($text.Trim())')"
+$closed = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
+$closed.Start(); $closedPort = $closed.LocalEndpoint.Port; $closed.Stop()
+$none = Get-BusOnline $keyVar $closedPort 3000
+Check ($none.Error -match "didn't answer" -and -not "$($none.Error)".Contains($sentinel)) "#1164: a bus that doesn't answer gives a reason, without the key (got '$($none.Error)')"
+[Environment]::SetEnvironmentVariable($keyVar, $null, 'Process')
+$unset = Get-BusOnline $keyVar $closedPort 3000
+Check ($unset.Error -match "$keyVar isn't set") "#1164: an unset key gives 'couldn't tell', with the variable's name (got '$($unset.Error)')"
+
 Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -and (Get-SeatWaitSeconds '90s' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '-5' 3>$null) -eq 90 -and (Get-SeatWaitSeconds 'Infinity' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '9e9' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '200') -eq 200 -and (Get-SeatWaitSeconds '600' 3>$null) -eq 90) 'the wait is 90 s unless MAILCRANE_CONNECT_WAIT_SECONDS is a number from 1 to 200'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
