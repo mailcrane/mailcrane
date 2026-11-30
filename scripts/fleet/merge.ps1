@@ -22,7 +22,7 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    unresolved;
 4. its diff touches `android/` without QA's `mailbot-qa/passed` status
    on the head (rule 53, #762; the labels are display); into website, anything outside `website/` and
-   `docs/changelog.d/`;
+   `docs/changelog.d/` but the site's own build, `.github/workflows/website.yml` (#1145);
 5. the head isn't -ReviewedHead (the commit review cleared), which is
    required.
 
@@ -202,10 +202,13 @@ $threads = Invoke-Gh @('api', 'graphql', '-f', "query=$threadQuery", '-f', "o=$o
 if ($null -eq $threads) { Exit-Error "can't read #$Pr's review threads." }
 if ([int]$threads -gt 0) { Exit-Refused "$threads review thread(s) are unresolved." }
 
-# 4. Into website: only the site and changelog fragments. android/ needs QA (rule 53). Both are checked
-#    against the files, not the title.
+# 4. Into website: only the site, changelog fragments and the site's build workflow, which lives only on the
+#    website branch (GitHub reads it from there), so a change to it can only merge this way (#1145). android/
+#    needs QA (rule 53). Both are checked against the files, not the title.
 if ($website) {
-    $outside = @($files | Where-Object { $_ -notlike 'website/*' -and $_ -notlike 'docs/changelog.d/*' })
+    $outside = @($files | Where-Object {
+            $_ -notlike 'website/*' -and $_ -notlike 'docs/changelog.d/*' -and $_ -cne '.github/workflows/website.yml'
+        })
     if ($outside.Count -gt 0) {
         Exit-Refused "it goes into website but changes $($outside.Count) file(s) outside website/ and docs/changelog.d/ ($($outside[0]))."
     }

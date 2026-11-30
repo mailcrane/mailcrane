@@ -102,6 +102,11 @@ try {
         Write-Host "FAIL: the website merge call was '$call'" -ForegroundColor Red
         $failed++
     }
+    # #1145: the site's own build workflow (only on the website branch) may change with the site; no other workflow.
+    Test-Merge 'website: the site build workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'website: another workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/ci.yml')) 2 'outside website/ and docs/changelog.d/ \(\.github/workflows/ci\.yml\)'
+    Test-Merge 'website: a lookalike path' (New-Pr -Base 'website' -Checks 'build' -Files @('.github/workflows/website.yml.bak')) 2 'outside website/ and docs/changelog.d/'
+    Test-Merge 'main: the site build workflow is unaffected' (New-Pr -Files @('.github/workflows/website.yml', 'docs/changelog.d/1145.internal.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     # #647: every "Depends on" number must be a merged PR or a closed issue.
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
