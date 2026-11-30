@@ -397,6 +397,16 @@ const AdminData = (() => {
     target.replaceChildren(...cards);
   }
 
+  // Open PRs with a conflict or a merge-queue ejection and no activity for over 15 minutes: from pr-sweep's
+  // rows through the pipeline data, so a build without them shows no data, not a pass.
+  function stuckCriterion(doc, data) {
+    const name = "Conflicts or ejections waiting over 15 min:";
+    const stuck = data.pipeline && Array.isArray(data.pipeline.stuck) ? data.pipeline.stuck.filter(Number.isInteger) : null;
+    if (stuck === null) return criterion(doc, name, "–", "0", null, "Needs the pipeline data, which this build doesn't have.");
+    return criterion(doc, name, String(stuck.length), "0", stuck.length === 0,
+      stuck.length ? `PRs ${stuck.map((n) => `#${n}`).join(", ")}.` : "None at the last sweep.");
+  }
+
   function criterion(doc, name, value, target, met, note) {
     const li = el(doc, "li", "admin-row");
     const title = el(doc, "span", "admin-title");
@@ -450,9 +460,49 @@ const AdminData = (() => {
       criterion(doc, "Real CI failures:", rate === null ? "–" : `${Math.round(rate * 100)} %`,
         `< ${Math.round(CI_FAILURE_TARGET * 100)} % avoidable`, rate === null ? null : rate < CI_FAILURE_TARGET,
         "The data can't tell avoidable failures from real ones yet, so this counts every failure in 24 h (rule 97)."),
-      criterion(doc, "Conflicts or ejections waiting over 15 min:", "–", "0", null, "Comes with the pipeline board (#852)."),
+      stuckCriterion(doc, data),
     );
     target.replaceChildren(ul);
+  }
+
+  // The pipeline board (#689): pr-sweep's open fleet PRs, by what each waits on, then today's merges.
+  function renderPipeline(doc, data) {
+    const target = doc.getElementById("admin-pipeline");
+    if (!target) return;
+    const columns = data.pipeline && Array.isArray(data.pipeline.columns) ? data.pipeline.columns : null;
+    if (!columns) {
+      target.replaceChildren(el(doc, "p", "admin-empty", "Not available in this build."));
+      return;
+    }
+    const grid = el(doc, "div", "admin-pipeline");
+    for (const column of columns) {
+      if (!column || typeof column.title !== "string") continue;
+      const box = el(doc, "div", "admin-pipeline-column");
+      box.append(el(doc, "h3", null, `${column.title} (${isCount(column.count) ? column.count : 0})`));
+      const ul = el(doc, "ul", "admin-list");
+      for (const card of Array.isArray(column.cards) ? column.cards : []) {
+        if (!card || !Number.isInteger(card.number) || typeof card.title !== "string") continue;
+        const li = el(doc, "li", "admin-row");
+        const a = el(doc, "a", null, `#${card.number} ${card.title}`);
+        a.href = `${REPO}/pull/${card.number}`;
+        a.rel = "noopener noreferrer";
+        li.append(a);
+        const bits = [];
+        if (card.draft) bits.push("draft");
+        if (card.base === "website") bits.push("website");
+        if (isCount(card.age_min)) bits.push(card.age_min < 120 ? `${card.age_min} min since its push` : `${Math.round(card.age_min / 60)} h since its push`);
+        for (const f of Array.isArray(card.flags) ? card.flags : []) if (typeof f === "string") bits.push(f);
+        if (bits.length) li.append(el(doc, "span", "admin-meta", ` ${bits.join(" · ")}`));
+        ul.append(li);
+      }
+      box.append(ul);
+      grid.append(box);
+    }
+    const today = data.merged && Array.isArray(data.merged.hours_today) ? data.merged.hours_today.reduce((n, c) => n + (isCount(c) ? c : 0), 0) : null;
+    const merged = el(doc, "div", "admin-pipeline-column");
+    merged.append(el(doc, "h3", null, `Merged today (${today === null ? "–" : today})`));
+    grid.append(merged);
+    target.replaceChildren(grid);
   }
 
   // The Seats card (#689): each seat's items in progress or in review, from the boards.
@@ -678,6 +728,7 @@ const AdminData = (() => {
   function render(doc, data, now, fetcher) {
     renderNeeds(doc, data, now);
     renderCards(doc, data, now);
+    renderPipeline(doc, data);
     renderSeats(doc, data);
     renderAlpha(doc, data);
     renderExit(doc, data);
