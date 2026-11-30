@@ -254,7 +254,10 @@ class A11yScreensTest {
             }
         }
 
-    /** #728: the rule editor's condition and Then rows, Remove included, wrap between words. */
+    /**
+     * #728: the rule editor's condition and Then rows, Remove included, wrap between words. A just-added condition's
+     * empty field shows its "Contains" label full size, which broke mid-word at 2.0 (#1106 QA).
+     */
     @Test
     fun ruleEditor() =
         checkAtBothScales("rule editor") {
@@ -263,7 +266,11 @@ class A11yScreensTest {
                     draft =
                         RuleDraft(
                             name = "Projects",
-                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
+                            conditions =
+                                listOf(
+                                    ConditionDraft(ConditionKind.SUBJECT, "report"),
+                                    ConditionDraft(ConditionKind.FROM, ""),
+                                ),
                             actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 9)),
                         ),
                     // A 40-character folder name: the menu shows it in full, never clipped (#1050).
@@ -353,6 +360,29 @@ class A11yScreensTest {
                 )
             }
         }
+
+    /** #1084, #1106 QA: at 2.0 compose's title "New message" is shown whole, over two lines, not "New mess…". */
+    @Test
+    fun theComposeTitleIsShownInFullAtLargeText() {
+        fontScale = 2f
+        show {
+            ComposeContent(
+                ComposeUiState(accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")), fromAccountId = 1),
+                ComposeActions(),
+            )
+        }
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithText("New message", useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        val title = layouts.single()
+        assertFalse("not shortened", title.isLineEllipsized(title.lineCount - 1))
+        assertFalse("not cut off", title.didOverflowHeight)
+        compose.assertAccessible("compose title at 2.0")
+    }
 
     @Test
     fun settings() =

@@ -40,6 +40,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -172,16 +173,20 @@ fun ComposeContent(
     Scaffold(
         modifier = modifier,
         topBar = {
+            // At large text "New message" doesn't fit one line beside the actions: it takes two, between its words
+            // (never mid-word: #340), and the bar grows to hold both (#1084, #1106 QA). One line at normal size.
+            var titleLines by remember { mutableIntStateOf(1) }
             MailcraneTopBar(
                 title = {
-                    // One line, shortened if it must be: never broken mid-word under the actions (#340).
                     Text(
                         stringResource(R.string.compose_title),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { titleLines = it.lineCount },
                         modifier = Modifier.semantics { heading() },
                     )
                 },
+                subtitleStyle = if (titleLines > 1) MaterialTheme.typography.titleLarge else null,
                 navigationIcon = {
                     IconButton(onClick = actions.onClose, enabled = !state.sending) {
                         Icon(

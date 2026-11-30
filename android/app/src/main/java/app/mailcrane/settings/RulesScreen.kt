@@ -47,6 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -57,8 +58,11 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.max
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -766,6 +770,10 @@ internal fun RuleEditor(
                         onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it))))
                     }
                     if (c.kind.needsText) {
+                        val fieldLabel =
+                            stringResource(
+                                if (c.kind == ConditionKind.OLDER_THAN) R.string.rules_days else R.string.rules_contains,
+                            )
                         OutlinedTextField(
                             value = c.text,
                             onValueChange = {
@@ -774,22 +782,12 @@ internal fun RuleEditor(
                                 )
                             },
                             singleLine = true,
-                            label = {
-                                Text(
-                                    stringResource(
-                                        if (c.kind ==
-                                            ConditionKind.OLDER_THAN
-                                        ) {
-                                            R.string.rules_days
-                                        } else {
-                                            R.string.rules_contains
-                                        },
-                                    ),
-                                )
-                            },
-                            // A fixed intrinsic width the weight then widens: Material's 280 dp default
-                            // would make FlowRow put it on its own line at normal size (#1048 review).
-                            modifier = Modifier.weight(1f).width(96.dp),
+                            label = { Text(fieldLabel) },
+                            // An intrinsic width the weight then widens: Material's 280 dp default would make
+                            // FlowRow put it on its own line at normal size (#1048 review). It is at least its
+                            // label's, so at large text the field takes its own line rather than breaking the
+                            // label mid-word ("Cont/ains", #1106 QA).
+                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel)),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
@@ -955,5 +953,20 @@ private fun <T> KindMenu(
                 })
             }
         }
+    }
+}
+
+/** Material's text field pads its label 16 dp each side. */
+private val FIELD_LABEL_PADDING = 16.dp
+
+/** A condition field's width: 96 dp, or its unfloated [label]'s width at the current font size if wider. */
+@Composable
+private fun fieldWidthFor(label: String): Dp {
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.bodyLarge
+    val density = LocalDensity.current
+    return remember(label, style, density) {
+        val width = with(density) { measurer.measure(label, style, maxLines = 1).size.width.toDp() }
+        max(96.dp, width + FIELD_LABEL_PADDING * 2)
     }
 }
