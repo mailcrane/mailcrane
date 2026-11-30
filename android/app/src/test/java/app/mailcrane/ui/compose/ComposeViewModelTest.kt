@@ -546,7 +546,16 @@ class ComposeViewModelTest {
         val scheduler = TestCoroutineScheduler()
         Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
         val core = FakeCore()
-        core.drafts[50] = ComposeDraft(1, listOf("bob@example.net"), emptyList(), emptyList(), "Held", "Body")
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Held",
+                "Body",
+                priority = Priority.NORMAL,
+            )
         val hold =
             object : DebugTools {
                 override val available = true
@@ -578,7 +587,16 @@ class ComposeViewModelTest {
         NoDebugTools.setComposeLoadHold(true)
         assertEquals(0L, NoDebugTools.composeLoadHoldMs)
         val core = FakeCore()
-        core.drafts[50] = ComposeDraft(1, listOf("bob@example.net"), emptyList(), emptyList(), "Now", "Body")
+        core.drafts[50] =
+            ComposeDraft(
+                1,
+                listOf("bob@example.net"),
+                emptyList(),
+                emptyList(),
+                "Now",
+                "Body",
+                priority = Priority.NORMAL,
+            )
         val vm =
             ComposeViewModel(core, FakeAppSettings(), debugTools = NoDebugTools).apply {
                 start(1, draft = DraftRequest(draftId = 50))
