@@ -49,6 +49,20 @@ foreach ($c in $cases) {
     Check ((Test-ReviewAsk $c.body $c.login $f) -eq $c.ask) $c.what
 }
 
+# #1206: causes from saved log tails. The first two are trimmed from real runs on #1182's branch
+# (jobs 141781609887 and 141770810413) from before xtask printed `XTASK FAILED`; the old parser read
+# both as "cause not found", because CI's table says `android-test`, not `android`.
+$t = '2026-11-30T10:26:18.0102681Z'
+$robo = "$t > Task :app:testDebugUnitTest FAILED`n$t Summary`n$t   android-test FAILED: ``./gradlew verifyRoborazziDebug`` failed`n"
+Check ((@(Get-LogCauses $robo) -join ',') -eq 'Android unit test') "an android-test table row gives its Gradle cause (got $(@(Get-LogCauses $robo) -join ','))"
+$apk = "$t > Task :app:compileDebugKotlin FAILED`n$t Summary`n$t   android-apk FAILED: ``./gradlew assembleDebug checkFreeDependencies`` failed`n"
+Check ((@(Get-LogCauses $apk) -join ',') -eq 'Kotlin compile error') "an android-apk table row gives its Gradle cause (got $(@(Get-LogCauses $apk) -join ','))"
+$marked = "$t Summary`n$t   fmt        FAILED: x`n$t   test       FAILED: ``cargo test`` failed`n$t ::error title=xtask ci%3A test::``cargo test`` failed`n$t XTASK FAILED: test, deny`r`n"
+Check ((@(Get-LogCauses $marked) -join ',') -eq 'Rust test failure,cargo deny / licences') "the XTASK FAILED line wins over the table (got $(@(Get-LogCauses $marked) -join ','))"
+$quoted = "$t   test       FAILED: x`n$t assert!(line.contains(`"XTASK FAILED: deny`"));`n"
+Check ((@(Get-LogCauses $quoted) -join ',') -eq 'Rust test failure') "XTASK FAILED inside other text is not the marker line (got $(@(Get-LogCauses $quoted) -join ','))"
+Check (@(Get-LogCauses "$t Summary`n$t   fmt        passed`n").Count -eq 0) 'a log with nothing failed gives no cause'
+
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
 Write-Output 'all checks passed'
 exit 0

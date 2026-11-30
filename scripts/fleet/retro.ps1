@@ -80,6 +80,48 @@ function Test-ReviewAsk([string] $Body, [string] $Login, [string] $Fleet) {
 # One definition of a failed CI run (#1119): a run fast-fail cancelled after a job failed counts.
 . (Join-Path $PSScriptRoot 'ci-outcome.ps1')
 
+# What made a failed job fail, from its log (escape sequences stripped).
+function Get-LogCauses([string] $Log) {
+    $causes = New-Object System.Collections.Generic.List[string]
+    $compile = $Log -match 'error\[E\d{4}\]'
+    # The failed steps: from xtask's `XTASK FAILED: a, b` line (#1206), else from its summary table. CI runs
+    # Android as `--only android-lint|android-test|android-apk`, so the table says `android-test FAILED`,
+    # which the old `android\s+FAILED` never matched: those failures showed as "cause not found" (#1206).
+    $steps = @()
+    $line = [regex]::Match($Log, '(?m)^\S*\s*XTASK FAILED: *([\w, -]+?)\s*$')
+    if ($line.Success) {
+        $steps = @($line.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    } else {
+        $steps = @([regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|advisories|android(?:-lint|-test|-apk)?)\s+FAILED') | ForEach-Object { $_.Groups[1].Value })
+    }
+    foreach ($step in $steps) {
+        switch -regex ($step) {
+            '^design$' { $causes.Add('design check') }
+            '^fmt$' { $causes.Add('rustfmt') }
+            '^deny$' { $causes.Add('cargo deny / licences') }
+            '^advisories$' { $causes.Add('RustSec advisory') }
+            '^lint$' {
+                if ($compile) { $causes.Add('Rust compile error') }
+                elseif ($Log -match '(?m)^\S*\s+error: |clippy::') { $causes.Add('clippy') }
+                else { $causes.Add('lint (strings or release guard)') }
+            }
+            '^test$' {
+                if ($compile) { $causes.Add('Rust compile error') }
+                else { $causes.Add('Rust test failure') }
+            }
+            '^android' {
+                $before = $causes.Count
+                if ($Log -match 'Task :\S*ktlint\S* FAILED') { $causes.Add('ktlint') }
+                if ($Log -match 'Task :\S*(compile|ksp)\S*Kotlin FAILED') { $causes.Add('Kotlin compile error') }
+                if ($Log -match 'Task :\S*:lint\w* FAILED') { $causes.Add('Android lint') }
+                if ($Log -match 'Task :\S*UnitTest FAILED') { $causes.Add('Android unit test') }
+                if ($causes.Count -eq $before) { $causes.Add('android build (other)') }
+            }
+        }
+    }
+    return @($causes | Select-Object -Unique)
+}
+
 if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Retro "'gh' is not on PATH." }
@@ -243,39 +285,6 @@ function Get-RunPr($Run) {
 $fleetRuns = @($runs | Where-Object { Get-RunPr $_ } | ForEach-Object {
         $_ | Add-Member -NotePropertyName pr -NotePropertyValue (Get-RunPr $_) -PassThru
     })
-
-# What made a failed job fail, from its log (escape sequences stripped).
-function Get-LogCauses([string] $Log) {
-    $causes = New-Object System.Collections.Generic.List[string]
-    $compile = $Log -match 'error\[E\d{4}\]'
-    $summary = [regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|advisories|android)\s+FAILED')
-    foreach ($m in $summary) {
-        switch ($m.Groups[1].Value) {
-            'design' { $causes.Add('design check') }
-            'fmt' { $causes.Add('rustfmt') }
-            'deny' { $causes.Add('cargo deny / licences') }
-            'advisories' { $causes.Add('RustSec advisory') }
-            'lint' {
-                if ($compile) { $causes.Add('Rust compile error') }
-                elseif ($Log -match '(?m)^\S*\s+error: |clippy::') { $causes.Add('clippy') }
-                else { $causes.Add('lint (strings or release guard)') }
-            }
-            'test' {
-                if ($compile) { $causes.Add('Rust compile error') }
-                else { $causes.Add('Rust test failure') }
-            }
-            'android' {
-                $before = $causes.Count
-                if ($Log -match 'Task :\S*ktlint\S* FAILED') { $causes.Add('ktlint') }
-                if ($Log -match 'Task :\S*(compile|ksp)\S*Kotlin FAILED') { $causes.Add('Kotlin compile error') }
-                if ($Log -match 'Task :\S*:lint\w* FAILED') { $causes.Add('Android lint') }
-                if ($Log -match 'Task :\S*UnitTest FAILED') { $causes.Add('Android unit test') }
-                if ($causes.Count -eq $before) { $causes.Add('android build (other)') }
-            }
-        }
-    }
-    return @($causes | Select-Object -Unique)
-}
 
 # Finished runs and their jobs never change, so what was read from them is
 # cached: "run:<id>" is a run's failed jobs, "job:<id>" a job's causes.
