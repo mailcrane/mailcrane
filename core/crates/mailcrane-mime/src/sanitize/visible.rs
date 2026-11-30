@@ -253,17 +253,35 @@ fn font_shorthand_size(v: &str) -> Option<FontSize> {
         .find_map(parse_font_size)
 }
 
-/// The `<font size>` attribute, 1 to 7.
+/// The `<font size>` attribute, by HTML's rules for parsing a legacy font
+/// size (HTML §15.3.4; #1100 review): leading ASCII whitespace skipped, an
+/// optional `+` or `-` (relative to 3), the digits, and whatever follows
+/// ignored, clamped to 1 to 7. So `7&nbsp;` and `7x` are 7, and `+1` is 4.
 fn font_attr_size(v: &str) -> Option<FontSize> {
-    let px = match trim_css(v) {
-        "1" => 10.0,
-        "2" => 13.0,
-        "3" => 16.0,
-        "4" => 18.0,
-        "5" => 24.0,
-        "6" => 32.0,
-        "7" => 48.0,
-        _ => return None,
+    let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (sign, rest) = match v.as_bytes().first() {
+        Some(b'+') => (1, v.get(1..)?),
+        Some(b'-') => (-1, v.get(1..)?),
+        _ => (0, v),
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let n: i64 = rest.get(..end)?.get(..end.min(6))?.parse().ok()?;
+    let size = match sign {
+        1 => 3 + n,
+        -1 => 3 - n,
+        _ => n,
+    }
+    .clamp(1, 7);
+    let px = match size {
+        1 => 10.0,
+        2 => 13.0,
+        3 => 16.0,
+        4 => 18.0,
+        5 => 24.0,
+        6 => 32.0,
+        _ => 48.0,
     };
     Some(FontSize::Px(px))
 }
@@ -687,6 +705,36 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(margin_sides(input), *want, "{input:?}");
         }
+    }
+
+    /// #1100 review: `<font size>` by HTML's legacy font size rules.
+    #[test]
+    fn font_size_attributes_follow_html() {
+        let px = |n: f32| Some(FontSize::Px(n));
+        assert_eq!(font_attr_size("7"), px(48.0));
+        assert_eq!(
+            font_attr_size("7\u{a0}"),
+            px(48.0),
+            "what follows the digits is ignored"
+        );
+        assert_eq!(font_attr_size("7x"), px(48.0));
+        assert_eq!(font_attr_size("  3"), px(16.0));
+        assert_eq!(font_attr_size("+1"), px(18.0), "relative to 3");
+        assert_eq!(font_attr_size("-5"), px(10.0), "clamped to 1");
+        assert_eq!(font_attr_size("9"), px(48.0), "clamped to 7");
+        assert_eq!(font_attr_size("0"), px(10.0));
+        assert_eq!(font_attr_size(""), None);
+        assert_eq!(font_attr_size("x"), None);
+        assert_eq!(
+            font_attr_size("\u{a0}7"),
+            None,
+            "only ASCII whitespace is skipped"
+        );
+        assert_eq!(
+            font_attr_size(&"9".repeat(40)),
+            px(48.0),
+            "a long number doesn't overflow"
+        );
     }
 
     /// #1096: one number parser, and only CSS whitespace is whitespace.

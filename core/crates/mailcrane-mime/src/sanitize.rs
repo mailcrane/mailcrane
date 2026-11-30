@@ -841,14 +841,33 @@ fn tiny_length(value: &str) -> bool {
     px <= max
 }
 
-/// Parses `12`, `12px` (and nothing else) as pixels.
-fn parse_px(value: &str) -> Option<u32> {
-    let v = value.trim().to_ascii_lowercase();
-    let digits = v.strip_suffix("px").unwrap_or(&v).trim();
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+/// An HTML `width`/`height` attribute as pixels, by HTML's rules for parsing
+/// dimension values (HTML §2.3.4.4; #1100 review): leading ASCII whitespace
+/// skipped, an optional `+`, digits with an optional fraction, and whatever
+/// follows ignored, so `0.5&nbsp;`, `1px` and `2pt` are 0.5, 1 and 2 pixels.
+/// A percentage isn't a size in pixels: `None`, as is no leading number. The
+/// CSS reader (`css_number`) is for style values, whose rules differ.
+fn html_dimension_px(value: &str) -> Option<f32> {
+    let v = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let v = v.strip_prefix('+').unwrap_or(v);
+    let int_end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    let mut end = int_end;
+    if v.get(end..end + 1) == Some(".") {
+        let frac = v.get(end + 1..).map_or(0, |rest| {
+            rest.find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len())
+        });
+        if frac > 0 {
+            end += 1 + frac;
+        }
+    }
+    if int_end == 0 && end == 0 {
         return None;
     }
-    digits.parse().ok()
+    if v.get(end..end + 1) == Some("%") {
+        return None;
+    }
+    v.get(..end)?.parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
 /// Why an `<img>` is a tracker, if it is one: a known service first, then
@@ -870,14 +889,15 @@ fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
 }
 
 fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
-    let tiny = |v: &str| parse_px(v).is_some_and(|n| n <= policy::TRACKER_MAX_PX);
+    #[allow(clippy::cast_precision_loss)]
+    let max = policy::TRACKER_MAX_PX as f32;
+    let tiny = |v: &str| html_dimension_px(v).is_some_and(|px| px <= max);
     for (name, raw) in attrs {
         let value = unescape(raw);
         match *name {
-            // `width="0.5"` too (#1013 review): an attribute's number is pixels.
-            "width" | "height" if tiny(&value) || tiny_length(&value) => {
-                return Some(TrackerKind::Tiny)
-            }
+            // `width="0.5"` too (#1013 review): an attribute's number is pixels, read by HTML's
+            // rules, not CSS's (#1100 review: `0.5&nbsp;` is 0.5px to a browser).
+            "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
             "style" => {
                 for declaration in value.split(';') {
                     let Some((prop, val)) = declaration.split_once(':') else {

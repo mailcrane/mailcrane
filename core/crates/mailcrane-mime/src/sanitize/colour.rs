@@ -105,15 +105,40 @@ fn parse_hex(hex: &str) -> Option<Rgba> {
 /// `rgb(0 -0 -0)`, CSS Syntax §4.3). Every argument must be a number,
 /// percentage or dimension; anything else (`255.`, an identifier such as
 /// `\u{a0}255`) and a browser drops the colour.
+///
+/// The separators must form one of the two layouts CSS Color 4 accepts
+/// (#1100 review): the legacy one, a comma between every pair of 3 or 4
+/// arguments and no `/`; or the modern one, no commas, 3 arguments and an
+/// optional `/` before a 4th. `rgb(255,0-0)`, `rgb(0 0, 0)`, `rgb(0,,0,0)`,
+/// `rgb(/0 0 0)`, `rgb(0/0/0)` and `rgb(0 0 0 50%)` are dropped by a browser,
+/// so they're no colour here either.
 fn args(args: &str) -> Option<Vec<Dimension>> {
-    components(args, &[',', '/'])?
-        .into_iter()
-        .filter_map(|c| match c {
-            Component::Delim(_) => None,
-            Component::Dimension(d) => Some(Some(d)),
-            Component::Ident(_) => Some(None),
-        })
-        .collect()
+    let parts = components(args, &[',', '/'])?;
+    let legacy = parts.iter().any(|c| matches!(c, Component::Delim(',')));
+    let mut out = Vec::with_capacity(4);
+    let mut expect_value = true;
+    let mut slash = false;
+    for part in parts {
+        match part {
+            Component::Dimension(d) if expect_value || !legacy => {
+                // Modern: values follow each other; a 4th only after the `/`.
+                if !legacy && !slash && out.len() == 3 {
+                    return None;
+                }
+                out.push(d);
+                expect_value = !legacy;
+            }
+            Component::Delim(',') if legacy && !expect_value => expect_value = true,
+            Component::Delim('/') if !legacy && !slash && out.len() == 3 => slash = true,
+            _ => return None,
+        }
+    }
+    let complete = if legacy {
+        !expect_value && (3..=4).contains(&out.len())
+    } else {
+        out.len() == 3 && !slash || out.len() == 4 && slash
+    };
+    complete.then_some(out)
 }
 
 fn channel(d: &Dimension) -> Option<f32> {
@@ -351,7 +376,26 @@ mod tests {
     #[test]
     fn colour_arguments_follow_the_tokenizer() {
         assert_eq!(parse_colour("rgb(0-0-0)"), Some(Rgba::BLACK));
-        assert_eq!(parse_colour("rgb(255,0-0)"), Some(Rgba::opaque(255, 0, 0)));
+        // A browser drops a mixed or stray separator layout (#1100 review).
+        for bad in [
+            "rgb(255,0-0)",
+            "rgb(0 0, 0)",
+            "rgb(0,,0,0)",
+            "rgb(/0 0 0)",
+            "rgb(0/0/0)",
+            "rgb(0 0 0 50%)",
+            "rgb(0,0,0,)",
+            "rgb(0 0 0 /)",
+            "rgb(0,0,0/0.5)",
+        ] {
+            assert_eq!(parse_colour(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_colour("rgb(0,0,0,0.5)").map(|c| c.a),
+            Some(0.5),
+            "legacy alpha"
+        );
+        assert_eq!(parse_colour("rgba(255, 255, 255, 1)"), Some(Rgba::WHITE));
         assert_eq!(parse_colour("hsl(0 0%-0%)"), Some(Rgba::BLACK));
         assert_eq!(parse_colour("rgb(0\t0\n0)"), Some(Rgba::BLACK));
         assert_eq!(parse_colour("rgb(255.,255.,255.)"), None);

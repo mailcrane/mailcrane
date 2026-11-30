@@ -877,12 +877,26 @@ fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
         );
         assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
     }
-    // A fractional size attribute too (#1013 review).
-    let out = run(
-        "<img src=\"https://t.example.net/p.gif\" width=\"0.5\" height=\"0.5\">",
-        true,
-    );
-    assert_eq!(out.trackers_removed, 1, "{}", out.html);
+    // A fractional size attribute too (#1013 review), read by HTML's dimension rules, which ignore
+    // what follows the number (#1100 review: `0.5&nbsp;` is still 0.5px).
+    for size in ["0.5", "0.5&nbsp;", " 1px", "2pt", "+1", "1.", "0.5\u{2003}"] {
+        let out = run(
+            &format!(
+                "<img src=\"https://t.example.net/p.gif\" width=\"{size}\" height=\"{size}\">"
+            ),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 1, "{size:?}: {}", out.html);
+    }
+    for size in ["3", "1%", "x1", ""] {
+        let out = run(
+            &format!(
+                "<img src=\"https://img.example.net/p.gif\" width=\"{size}\" height=\"{size}\">"
+            ),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{size:?}: {}", out.html);
+    }
     // A larger `min-` wins over a tiny `max-`, and a `%` height can resolve to `auto` (#1013 review).
     for style in ["max-width:0;min-width:600px", "height:0%", "max-height:0%"] {
         let out = run(
@@ -989,4 +1003,26 @@ fn sanitize_a_unicode_space_inside_a_font_size_is_no_size() {
         out.links,
         out.html
     );
+}
+
+/// #1095/#1096, AGENTS.md section 7: the fixture with all three tokenizer cases, through the
+/// sanitiser: a margin without spaces is dropped (shown), `rgb(0-0-0)` is black on black (hidden,
+/// with the full text second), and `font-size:1&nbsp;%` is no size (shown).
+#[test]
+fn the_css_tokenizer_fixture_reads_as_a_browser_does() -> R {
+    let body = layout_fixture("css-tokenizer-hiding.eml")?;
+    let out = run(&body, false);
+    assert!(!out.html.contains("margin:"), "{}", out.html);
+    let text = |href: &str| {
+        out.links
+            .iter()
+            .find(|l| l.href == href)
+            .map(|l| l.text.clone())
+            .unwrap_or_default()
+    };
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    assert_eq!(text("https://example.org/margin"), "margin");
+    assert_eq!(text("https://example.org/colour"), format!("{sep}colour"));
+    assert_eq!(text("https://example.org/size"), "size");
+    Ok(())
 }
