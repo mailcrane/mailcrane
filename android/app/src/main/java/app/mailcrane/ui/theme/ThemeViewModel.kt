@@ -45,9 +45,4 @@ class ThemeViewModel
             settings.contactPhotos
                 .map { on -> if (on) photos else NoContactPhotos }
                 .stateIn(viewModelScope, SharingStarted.Eagerly, null)
-
-        /** True once all three values have been read from storage (#1142). */
-        val ready: StateFlow<Boolean> =
-            combine(appearance, mailboxDensity, contactPhotos) { a, d, c -> a != null && d != null && c != null }
-                .stateIn(viewModelScope, SharingStarted.Eagerly, false)
     }

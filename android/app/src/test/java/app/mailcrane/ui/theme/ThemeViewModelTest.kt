@@ -19,10 +19,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -40,7 +38,6 @@ class ThemeViewModelTest {
             val settings = FakeAppSettings()
             val vm = ThemeViewModel(settings, FakePhotos)
             assertEquals(Appearance(), vm.appearance.value)
-            assertTrue(vm.ready.value)
             settings.setThemeMode(ThemeMode.DARK)
             settings.setDynamicColor(false)
             settings.setDarkMessageBodies(true)
@@ -75,20 +72,18 @@ class ThemeViewModelTest {
             stored.setContactPhotos(true)
             val read = CompletableDeferred<Unit>()
             val vm = ThemeViewModel(SlowSettings(stored, read), FakePhotos)
-            assertFalse(vm.ready.value)
             assertNull(vm.appearance.value)
             assertNull(vm.mailboxDensity.value)
             assertNull(vm.contactPhotos.value)
             read.complete(Unit)
-            assertTrue(vm.ready.value)
             assertEquals(Appearance(ThemeMode.DARK, dynamicColor = false), vm.appearance.value)
             assertEquals(MailboxDensity.COMPACT, vm.mailboxDensity.value)
             assertSame(FakePhotos, vm.contactPhotos.value)
         }
 
-    /** #1142: one value still unread keeps [ThemeViewModel.ready] false. */
+    /** #1142: each value is unread (null) until its own read, whatever the others have. */
     @Test
-    fun notReadyUntilEveryValueIsRead() =
+    fun eachValueIsUnreadUntilItsOwnRead() =
         runTest {
             val read = CompletableDeferred<Unit>()
             val stored = FakeAppSettings()
@@ -98,9 +93,9 @@ class ThemeViewModelTest {
                 }
             val vm = ThemeViewModel(settings, FakePhotos)
             assertEquals(Appearance(), vm.appearance.value)
-            assertFalse(vm.ready.value)
+            assertNull(vm.mailboxDensity.value)
             read.complete(Unit)
-            assertTrue(vm.ready.value)
+            assertEquals(MailboxDensity.COMFORTABLE, vm.mailboxDensity.value)
         }
 }
 

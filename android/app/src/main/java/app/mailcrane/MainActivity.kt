@@ -155,13 +155,14 @@ class MainActivity : FragmentActivity() {
         // The launch window stays up until the app has composed with the stored appearance, so a cold start
         // never draws a frame in the system theme or dynamic colour before the user's own (#1142). The draw is
         // released from the composition, not from the view model: a flow that has its value isn't yet a tree
-        // that has composed with it. At most a second: then the defaults, and the reason in the log.
+        // that has composed with it. At most a second: then the defaults compose, and the draw waits for them too,
+        // so a timeout never shows a blank frame (#1142 review); the reason goes to the log.
         // The view model is read here so its stored values start loading now.
         val theme = themeModel
         val gaveUp = mutableStateOf(false)
-        var composedStored = false
+        var composed = false
         findViewById<android.view.View>(android.R.id.content).holdFirstFrameUntil(
-            ready = { composedStored },
+            ready = { composed },
             onTimeout = {
                 gaveUp.value = true
                 Log.w(CoreLog.TAG, "appearance not read within 1 s; first frame drawn with defaults")
@@ -171,13 +172,13 @@ class MainActivity : FragmentActivity() {
             val stored = theme.appearance.collectAsStateWithLifecycle().value
             val storedDensity = theme.mailboxDensity.collectAsStateWithLifecycle().value
             val storedPhotos = theme.contactPhotos.collectAsStateWithLifecycle().value
-            if (stored != null && storedDensity != null && storedPhotos != null) {
-                SideEffect { composedStored = true }
-            } else if (!gaveUp.value) {
+            if ((stored == null || storedDensity == null || storedPhotos == null) && !gaveUp.value) {
                 // Nothing composed in defaults, so nothing fades from them to the stored theme; and while the
                 // draw waits, each held frame only lays out an empty view (#1142 review).
                 return@setContent
             }
+            // The stored values, or the defaults after the timeout: either way a whole tree, so the draw can go.
+            SideEffect { composed = true }
             val appearance = stored ?: Appearance()
             val density = storedDensity ?: MailboxDensity.COMFORTABLE
             val contactPhotos = storedPhotos ?: NoContactPhotos

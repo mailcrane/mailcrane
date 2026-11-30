@@ -23,8 +23,9 @@ class FirstFrameTest {
     @Test
     fun holdsUntilReadyOrTheTimeout() {
         assertTrue("not read yet", shouldHoldFirstFrame(ready = false, elapsedMs = 200))
-        // A second without them: draw with defaults.
-        assertFalse(shouldHoldFirstFrame(ready = false, elapsedMs = 1_000))
+        // Past the timeout the draw still waits for the defaults to compose (#1142 review), but not forever.
+        assertTrue(shouldHoldFirstFrame(ready = false, elapsedMs = FIRST_FRAME_TIMEOUT_MS))
+        assertFalse(shouldHoldFirstFrame(ready = false, elapsedMs = FIRST_FRAME_TIMEOUT_MS + FIRST_FRAME_GRACE_MS))
         assertFalse(shouldHoldFirstFrame(ready = true, elapsedMs = 0))
         assertFalse(shouldHoldFirstFrame(ready = true, elapsedMs = 5_000))
     }
@@ -54,16 +55,33 @@ class FirstFrameTest {
     }
 
     @Test
-    fun valuesNeverReadDrawWithinASecond() {
-        // A DataStore that never answers: the app still draws, with today's defaults, and says why once.
+    fun valuesNeverReadDrawWithTheDefaultsOnceComposed() {
+        // A DataStore that never answers: after a second the app composes its defaults, and the draw waits for that
+        // composition rather than releasing a blank frame (#1142 review). It says why once.
+        val content = content()
+        var composedDefaults = false
+        var timedOut = 0
+        content.holdFirstFrameUntil(ready = { composedDefaults }, onTimeout = { timedOut++ })
+        assertTrue(content.drawCancelled())
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(FIRST_FRAME_TIMEOUT_MS))
+        assertTrue("still held until the defaults compose", content.drawCancelled())
+        assertEquals(1, timedOut)
+        composedDefaults = true
+        assertFalse(content.drawCancelled())
+        // The listener is gone: later frames draw, and the timeout isn't reported again.
+        assertFalse(content.drawCancelled())
+        assertEquals(1, timedOut)
+    }
+
+    /** A composition that never finishes still draws, half a second after the timeout. */
+    @Test
+    fun aCompositionThatNeverFinishesStillDraws() {
         val content = content()
         var timedOut = 0
         content.holdFirstFrameUntil(ready = { false }, onTimeout = { timedOut++ })
-        assertTrue(content.drawCancelled())
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(FIRST_FRAME_TIMEOUT_MS))
-        assertFalse(content.drawCancelled())
-        assertEquals(1, timedOut)
-        // The listener is gone: later frames draw, and the timeout isn't reported again.
+        assertTrue(content.drawCancelled())
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(FIRST_FRAME_GRACE_MS))
         assertFalse(content.drawCancelled())
         assertEquals(1, timedOut)
     }
