@@ -13,10 +13,13 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
-#   fast-fail     cancels the rest of the run once a build job has failed
-#                 (#842), so the failed job keeps its failure conclusion
+#   cancel-on-*   one per build job: runs only when that job failed, and
+#                 cancels the rest of the run (#842, #1108); skipped otherwise
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
-#   ci-ok         passes only if every job above passed or was rightly skipped
+#   ci-ok         passes only if every job above passed or was rightly skipped;
+#                 its last step marks a green fleet draft ready for review,
+#                 unless it has the wip label (#639) or lacks its self-review
+#                 line (#981) or its issue (#1075) (auto-ready, #1108)
 #
 # Whether QA passed a PR's head is the qa-gate status, set by qa-gate.yml
 # (#823), not a job here: merge.ps1 and auto-queue check QA's pass themselves.
@@ -24,8 +27,6 @@
 # A push to main that came through the merge queue builds only android-apk:
 # the queue already ran everything on that exact commit (#752). Push runs on
 # main are never cancelled, so every merge gets an APK.
-#   auto-ready    marks a green fleet draft ready for review, unless it has the
-#                 wip label (#639) or lacks its self-review line (#981)
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step, and
@@ -490,7 +491,7 @@ jobs:
           # cargo-about checks the in-app licences list (#366).
           tool: cargo-deny,cargo-about@0.9.3
 
-      # `advisories` stays here until ci.yml gives it a job of its own outside fast-fail
+      # `advisories` stays here until ci.yml gives it a job of its own outside the fast fail
       # (#1016): splitting it out of `deny` must not drop it from PR CI meanwhile.
       - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
 
@@ -668,54 +669,149 @@ jobs:
           }
           Write-Host "$($tests.Count) fleet test scripts passed"
 
-  # Fast fail (#842): once a build job has finished with a failure, cancel the
-  # rest of the run to save time (within about a minute: it polls once a
-  # minute). It runs beside the builds and cancels only
-  # after the failed job completed, so that job shows "failure", not
-  # "cancelled" (when it cancelled the run itself, the failed job read as
-  # cancelled and a real failure looked like a concurrency cancel, #816). Only
-  # this job holds actions: write; no build code runs here. It isn't in ci-ok's
-  # needs: ci-ok judges the builds themselves.
-  fast-fail:
-    needs: changes
+  # Fast fail (#842, #1108): when a build job fails, its cancel-on-<job> sibling
+  # cancels the rest of the run. On success the sibling is skipped, so it takes
+  # no runner and makes no API call (the old fast-fail watcher held a runner
+  # for the whole build, polling). It starts only after the failed job ended,
+  # so that job keeps its "failure" conclusion and ci-ok names its failed step
+  # (#816, #681); the others read "cancelled". Only these jobs hold actions:
+  # write, and none checks out or runs PR code, which is why the cancel isn't
+  # a step inside the build jobs themselves. A fork's read-only token can't
+  # cancel: the warning says so and the run goes on. It isn't in ci-ok's needs:
+  # ci-ok judges the builds themselves. scripts/fleet/ci-cancel.test.ps1 checks
+  # every build job in ci-ok's needs has one.
+  cancel-on-lint:
+    needs: lint
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.lint.result == 'failure'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 2
     permissions:
       actions: write
     steps:
-      - name: Cancel the run when a build job fails
+      - name: Cancel the rest of the run
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
-          ATTEMPT: ${{ github.run_attempt }}
         run: |
-          set +e
-          builds='["lint","test","android-lint","android-test","android-apk","windows","fleet"]'
-          while :; do
-            if jobs="$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq .jobs)"; then
-              failed="$(jq -r --argjson b "$builds" \
-                '[.[] | select(.name as $n | $b | index($n)) | select(.conclusion == "failure") | .name][0] // empty' <<< "$jobs")"
-              if [ -n "$failed" ]; then
-                echo "::error title=Failed: $failed::$failed failed; the rest of the run was cancelled to save time"
-                gh run cancel "$RUN" --repo "$REPO"
-                exit 0
-              fi
-              left="$(jq --argjson b "$builds" \
-                '[.[] | select(.name as $n | $b | index($n)) | select(.status != "completed")] | length' <<< "$jobs")"
-              if [ "$left" = 0 ]; then echo "every build job finished; none failed"; exit 0; fi
-            fi
-            # About one call a minute: GITHUB_TOKEN has 1,000 calls an hour per
-            # repository, shared with the labeller, qa-gate and board-sync (#850
-            # review). The jitter keeps concurrent runs from polling together.
-            sleep $((50 + RANDOM % 21))
-          done
+          echo "::error title=Failed: lint::lint failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+
+  cancel-on-test:
+    needs: test
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.test.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          echo "::error title=Failed: test::test failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+
+  cancel-on-android-lint:
+    needs: android-lint
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.android-lint.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          echo "::error title=Failed: android-lint::android-lint failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+
+  cancel-on-android-test:
+    needs: android-test
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.android-test.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          echo "::error title=Failed: android-test::android-test failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+
+  cancel-on-android-apk:
+    needs: android-apk
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.android-apk.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          echo "::error title=Failed: android-apk::android-apk failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+
+  cancel-on-windows:
+    needs: windows
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.windows.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          echo "::error title=Failed: windows::windows failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+
+  cancel-on-fleet:
+    needs: fleet
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.fleet.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          echo "::error title=Failed: fleet::fleet failed; the rest of the run was cancelled to save time"
+          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
 
   ci-ok:
     if: always()
     # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
-    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready,
-    # which waits on ci-ok, and QA, which waits on ready, would wait on each other.
+    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready
+    # (ci-ok's last step), which waits on ci-ok, and QA, which waits on ready,
+    # would wait on each other.
     # Not label either (#960, rule 121): labels aren't a merge condition, and
     # merge.ps1 and auto-queue decide QA from the diff's android/ files, so a
     # GitHub 5xx in the labeller no longer turns ci-ok red. It still runs and
@@ -730,6 +826,12 @@ jobs:
       # To put that step in ci-ok's own check title, which `gh pr checks`
       # shows (#746). Only this job's check run is written.
       checks: write
+      # Auto-ready, the last step: GitHub's "mark ready for review" mutation
+      # needs pull-requests and contents write (with only pull-requests it
+      # answers "Resource not accessible by integration"). Safe here: ci-ok
+      # checks out nothing and runs only gh and jq, and the step keeps forks out.
+      pull-requests: write
+      contents: write
     steps:
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
@@ -773,9 +875,9 @@ jobs:
           check "$NEED_WINDOWS" "$WINDOWS"
           check "$NEED_FLEET" "$FLEET"
 
-      # A failed job makes fast-fail cancel the rest of the run (#842), so the
-      # other results above say "cancelled". This names the step that really
-      # failed (#681). Read-only.
+      # A failed job's cancel-on-<job> sibling cancels the rest of the run
+      # (#842, #1108), so the other results above say "cancelled". This names
+      # the step that really failed (#681). Read-only.
       - name: Name the first failed step
         if: failure()
         env:
@@ -786,8 +888,8 @@ jobs:
         run: |
           jobs=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' | jq -s .)
           first=$(jq -r '[.[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty' <<< "$jobs")
-          # The failed job reads "cancelled" too (the fast fail cancels its own
-          # job), so it's left out of this list.
+          # The failed job keeps "failure" (its sibling cancels only after it
+          # ended); it's left out of this list in any case.
           failed_job="${first%% > *}"
           cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed) | .name] | join(", ")' <<< "$jobs")
           if [ -n "$first" ]; then
@@ -800,7 +902,7 @@ jobs:
           fi
           summary="$title"
           if [ -n "$cancelled" ]; then
-            summary="$title. Cancelled (fast-fail): $cancelled."
+            summary="$title. Cancelled (fast fail): $cancelled."
           fi
           echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
           # ci-ok's own check run carries the title, so `gh pr checks` and the
@@ -812,30 +914,21 @@ jobs:
               || echo "::warning::Couldn't set ci-ok's check title."
           fi
 
-  # Marks a fleet draft ready for review as soon as ci-ok passes on its head
-  # (#639), so a green draft doesn't wait for someone to notice it. Only for
-  # pull requests from this repository (a fork's token can't, and its PRs aren't
-  # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
-  # still pushing adds it). It reads the PR's current state with gh and checks
-  # out nothing.
-  auto-ready:
-    needs: ci-ok
-    if: >-
-      !cancelled() &&
-      needs.ci-ok.result == 'success' &&
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: write
-      # GitHub's "mark ready for review" mutation also needs contents: write
-      # (with only pull-requests it answers "Resource not accessible by
-      # integration"). Safe here: the job checks out nothing and runs only gh,
-      # and the condition above already keeps forks out.
-      contents: write
-    steps:
+      # Auto-ready (#639, #1108): marks a fleet draft ready for review as soon as
+      # ci-ok passes on its head, so a green draft doesn't wait for someone to
+      # notice it, and with no second queue wait for a job of its own. Only for
+      # pull requests from this repository (a fork's token can't, and its PRs
+      # aren't the fleet's), only with the `fleet` label, and never with `wip`
+      # (a dev who is still pushing adds it). It reads the PR's current state
+      # with gh and checks out nothing.
       - name: Mark a green fleet draft ready
+        if: >-
+          success() &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        # ci-ok is the merge gate: a failure to mark the PR ready (a gh 5xx)
+        # must never turn it red.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}

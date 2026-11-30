@@ -1,0 +1,56 @@
+<#
+.SYNOPSIS
+Checks ci.yml's fast fail (#1108): every build job ci-ok needs has a cancel-on-<job> sibling that runs
+only when that job failed, holds actions: write, and checks out nothing; and no job polls for failures.
+.DESCRIPTION
+Reads .github/workflows/ci.yml as text (no YAML module is needed): ci-ok's `needs:` line names the build
+jobs, apart from `changes`. A new build job added to ci-ok without its sibling fails here, so a failure in
+it can't leave the rest of the run going for nothing.
+.EXAMPLE
+scripts/fleet/ci-cancel.test.ps1
+Prints "ok" and exits 0, or the failed checks and exits 1.
+#>
+$ErrorActionPreference = 'Stop'
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if ($Ok) { return }
+    Write-Host "FAIL: $What" -ForegroundColor Red
+    $script:failed++
+}
+$yaml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\ci.yml')) -replace "`r", ''
+
+# A job's block: from "  <name>:" to the next job (two-space indented name) or the end.
+function Get-Job([string] $Name) {
+    $m = [regex]::Match($yaml, "(?ms)^  $([regex]::Escape($Name)):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\z)")
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+$ciOk = Get-Job 'ci-ok'
+Check ($null -ne $ciOk) 'ci.yml has a ci-ok job'
+$needs = [regex]::Match("$ciOk", '(?m)^    needs: \[([^\]]+)\]')
+Check $needs.Success "ci-ok's needs is one [a, b] line"
+$builds = @($needs.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'changes' })
+Check ($builds.Count -ge 7) "ci-ok needs the build jobs (got $($builds -join ', '))"
+foreach ($job in $builds) {
+    $sibling = Get-Job "cancel-on-$job"
+    Check ($null -ne $sibling) "$job has a cancel-on-$job job"
+    if ($null -eq $sibling) { continue }
+    Check ($sibling -match "(?m)^    needs: $([regex]::Escape($job))\s*$") "cancel-on-$job needs $job"
+    Check ($sibling -match "(?m)^    if: failure\(\) && needs\.$([regex]::Escape($job))\.result == 'failure'\s*$") "cancel-on-$job runs only when $job itself failed"
+    Check ($sibling -match '(?m)^      actions: write\s*$') "cancel-on-$job may cancel the run"
+    Check ($sibling -notmatch 'actions/checkout' -and $sibling -notmatch 'cargo|gradle|pwsh -File') "cancel-on-$job checks out and runs nothing of the PR's"
+    Check ($sibling -match 'gh run cancel "\$RUN" --repo "\$REPO" \|\| echo') "cancel-on-$job cancels, and a fork's refusal is only a warning"
+}
+# The old watcher is gone: no job polls the jobs API in a loop.
+Check ($null -eq (Get-Job 'fast-fail')) 'the polling fast-fail job is gone'
+Check ($yaml -notmatch 'while :; do') 'no job loops polling'
+# Auto-ready is ci-ok's last step, and can never turn ci-ok red.
+Check ($null -eq (Get-Job 'auto-ready')) 'auto-ready is no longer a job of its own'
+$ready = [regex]::Match("$ciOk", '(?ms)- name: Mark a green fleet draft ready\n(.*)')
+Check $ready.Success "ci-ok has the auto-ready step"
+Check ($ready.Groups[1].Value -match '(?m)^        continue-on-error: true\s*$') "a failed auto-ready step leaves ci-ok green"
+Check ($ready.Groups[1].Value -match "github\.event_name == 'pull_request'" -and $ready.Groups[1].Value -match 'success\(\)') 'auto-ready runs only for a green pull_request run'
+if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
+Write-Host 'ok'
+exit 0
