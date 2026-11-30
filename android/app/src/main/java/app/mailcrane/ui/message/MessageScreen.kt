@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -89,13 +88,13 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -125,6 +124,7 @@ import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.launch
+import java.text.BreakIterator
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -856,19 +856,24 @@ private fun ReplyButtonContent(
                     Text(text, modifier = Modifier.padding(start = REPLY_GAP))
                 }
             } else {
-                // Wrapping between words at full size reads better than shrinking (#1127 self-review): only a word
-                // that doesn't fit on its own shrinks the label. Read here: maxWidth isn't reachable inside Column.
-                val longestWord =
-                    remember(text, style, measurer, density) {
-                        text.split(' ').maxOf { measurer.measure(it, style).size.width }
+                // Wrapping between words at full size reads better than shrinking (#1127 self-review): only a piece
+                // that can't wrap and doesn't fit on its own shrinks the label. Read here: maxWidth isn't reachable
+                // inside Column.
+                val pieces = remember(text) { unbreakable(text, Locale.getDefault()) }
+                val widthPx = with(density) { maxWidth.roundToPx() }
+                val size =
+                    remember(pieces, style, measurer, density, widthPx) {
+                        labelFontSize(style.fontSize, widthPx) { fontSize ->
+                            pieces.maxOfOrNull { measurer.measure(it, style.copy(fontSize = fontSize)).size.width } ?: 0
+                        }
                     }
-                val wordsFit = with(density) { longestWord.toDp() } <= maxWidth
                 Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    if (wordsFit) {
-                        Text(text, textAlign = TextAlign.Center)
+                    if (size != null) {
+                        // Every piece fits at this size, so it wraps only where a line may break, never mid-word.
+                        Text(text, textAlign = TextAlign.Center, fontSize = size)
                     } else {
-                        ShrunkLabel(text, style, onCut)
+                        ShrunkLabel(text, onCut)
                     }
                 }
             }
@@ -1018,18 +1023,55 @@ internal fun stacksIcon(
 ): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
 
 /**
- * A stacked label wider than its button even on its own (#1127: "Forward" at 2.0 in a 120 dp bar, a long
- * translation). Nothing in the layout can make room, so its font steps down just enough to fit on one line, never
- * below [REPLY_MIN_FONT]; only past that is it shortened with an ellipsis, and then [onCut] lets the button give
+ * The pieces of [text] that can't be wrapped: what lies between its line-break opportunities in [locale] (spaces,
+ * hyphens, between CJK characters), so a label is measured where Text would wrap it (#1127 self-review).
+ */
+internal fun unbreakable(
+    text: String,
+    locale: Locale,
+): List<String> {
+    val breaks = BreakIterator.getLineInstance(locale).apply { setText(text) }
+    val pieces = mutableListOf<String>()
+    var start = breaks.first()
+    var end = breaks.next()
+    while (end != BreakIterator.DONE) {
+        val piece = text.substring(start, end).trim()
+        if (piece.isNotEmpty()) pieces += piece
+        start = end
+        end = breaks.next()
+    }
+    return pieces
+}
+
+/**
+ * The size a stacked label is drawn at (#1127): [full], or a whole number of sp less, down to [REPLY_MIN_FONT], the
+ * largest at which its widest unbreakable piece ([widest], in px at a size) fits in [widthPx]. Null when none fits
+ * even at the smallest: the label is then shortened ([ShrunkLabel]). A size not in sp isn't stepped down.
+ */
+internal fun labelFontSize(
+    full: TextUnit,
+    widthPx: Int,
+    widest: (TextUnit) -> Int,
+): TextUnit? {
+    if (!full.isSp) return full.takeIf { widest(it) <= widthPx }
+    var size = full.value
+    while (widest(size.sp) > widthPx) {
+        if (size <= REPLY_MIN_FONT.value) return null
+        size = maxOf(size - 1f, REPLY_MIN_FONT.value)
+    }
+    return size.sp
+}
+
+/**
+ * A stacked label with a piece wider than its button even at [REPLY_MIN_FONT] (#1127: "Forward" in a 64 dp
+ * button). Nothing can make room, so it's shortened on one line with an ellipsis, and [onCut] lets the button give
  * the whole label to TalkBack and a long-press ([ReplyButton]). Never broken mid-word ("Forwa / rd", #995).
  */
 @Composable
 private fun ShrunkLabel(
     text: String,
-    style: TextStyle,
     onCut: (Boolean) -> Unit,
 ) {
-    val full = style.fontSize
     var cut by remember(text) { mutableStateOf(false) }
     // Back to a label that fits (a rotation, a smaller font): the button's long-press goes with it.
     DisposableEffect(text) { onDispose { onCut(false) } }
@@ -1038,12 +1080,7 @@ private fun ShrunkLabel(
         textAlign = TextAlign.Center,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        autoSize =
-            if (full.isSp && full > REPLY_MIN_FONT) {
-                TextAutoSize.StepBased(minFontSize = REPLY_MIN_FONT, maxFontSize = full, stepSize = 1.sp)
-            } else {
-                null
-            },
+        fontSize = REPLY_MIN_FONT,
         onTextLayout = { layout ->
             val now = layout.lineCount > 0 && layout.isLineEllipsized(layout.lineCount - 1)
             if (now != cut) {
