@@ -28,6 +28,8 @@ class UndoSendOffersTest {
     private val snackbar = SnackbarHostState()
     private val offer = mutableStateOf<PendingSend?>(null)
     private var undoable by offer
+    private val noteHolder = mutableStateOf<String?>(null)
+    private var note by noteHolder
     private val undone = mutableListOf<Long>()
 
     private val first = PendingSend(outboxId = 1, seconds = 10, sentAt = 0)
@@ -53,6 +55,7 @@ class UndoSendOffersTest {
             UndoSendOffers(
                 offer = offer,
                 snackbar = snackbar,
+                note = noteHolder,
                 message = "Sending",
                 actionLabel = "Undo",
                 onUndo = { undone += it.outboxId },
@@ -99,5 +102,35 @@ class UndoSendOffersTest {
             assertEquals("Undo takes back the newest send, never the replaced one", listOf(2L), undone)
             assertNull(undoable)
         }
+    }
+
+    /** #1130 review: what became of an Undo tapped over Compose shows on this snackbar, then is cleared. */
+    @Test
+    fun aNoteShowsOverComposeAndIsCleared() {
+        compose.runOnIdle { note = "Unsent message kept in Drafts" }
+        frame()
+        compose.runOnIdle { assertEquals("Unsent message kept in Drafts", showing) }
+        compose.runOnIdle { snackbar.currentSnackbarData!!.dismiss() }
+        frame()
+        compose.runOnIdle {
+            assertNull(showing)
+            assertNull("shown once", note)
+        }
+    }
+
+    /** #1130 self-review: a note never takes a new send's Undo time; it gives way, then comes back. */
+    @Test
+    fun aNoteGivesWayToANewUndoAndComesBackAfter() {
+        compose.runOnIdle { note = "Unsent message kept in Drafts" }
+        frame()
+        compose.runOnIdle { undoable = first }
+        frame()
+        compose.runOnIdle {
+            assertEquals("the Undo shows at once", "Sending", showing)
+            assertEquals("the note waits", "Unsent message kept in Drafts", note)
+        }
+        compose.runOnIdle { snackbar.currentSnackbarData!!.dismiss() }
+        frame()
+        compose.runOnIdle { assertEquals("then the note shows", "Unsent message kept in Drafts", showing) }
     }
 }

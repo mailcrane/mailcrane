@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -21,7 +22,6 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -48,7 +48,6 @@ import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.UnsubscribeResultsViewModel
-import kotlinx.coroutines.launch
 import java.io.Serializable
 
 /**
@@ -83,11 +82,14 @@ fun MailHome(
     // waits: after a rotation the snackbar shows for what is left, never the full wait again (#656).
     val undoable = rememberSaveable { mutableStateOf<PendingSend?>(null) }
     val undoSnackbar = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
+    // What became of an Undo tapped over Compose, where the mailbox's notice isn't shown (#1130 review). Saved,
+    // so a rotation doesn't lose it.
+    val undoNote = rememberSaveable { mutableStateOf<String?>(null) }
     val undoer: UndoSendViewModel = hiltViewModel()
     UndoSendOffers(
         offer = undoable,
         snackbar = undoSnackbar,
+        note = undoNote,
         message = resources.getString(R.string.undo_send_sending),
         actionLabel = resources.getString(R.string.undo_send_undo),
         onUndo = { pending ->
@@ -96,17 +98,18 @@ fun MailHome(
                 onDraft = {
                     if (composing) {
                         // A second Undo while Compose has the first back open (#1113 review): swapping
-                        // the draft would drop what the user is typing, so this one stays in Drafts. Said over
-                        // Compose, where the mailbox's notice isn't shown (#1130 review).
-                        val kept = resources.getString(R.string.undo_send_kept_in_drafts)
-                        scope.launch { undoSnackbar.showSnackbar(kept) }
+                        // the draft would drop what the user is typing, so this one stays in Drafts.
+                        undoNote.value = resources.getString(R.string.undo_send_kept_in_drafts)
                     } else {
                         draft = DraftRequest(draftId = it)
                         reply = null
                         composing = true
                     }
                 },
-                onTooLate = { notice = resources.getString(R.string.undo_send_too_late) },
+                onTooLate = {
+                    val late = resources.getString(R.string.undo_send_too_late)
+                    if (composing) undoNote.value = late else notice = late
+                },
             )
         },
     )
@@ -124,8 +127,6 @@ fun MailHome(
                 }
         }
         if (result is ComposeResult.Undoable) {
-            // A note such as "kept in Drafts" gives way at once, so the new Undo keeps all its time.
-            undoSnackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == null }?.dismiss()
             undoable.value = PendingSend(result.outboxId, result.seconds, result.sentAt)
         }
         if (result is ComposeResult.Scheduled) {
@@ -211,7 +212,14 @@ fun MailHome(
                 )
             },
         )
-        SnackbarHost(undoSnackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = 88.dp))
+        // Above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
+        SnackbarHost(
+            undoSnackbar,
+            Modifier
+                .align(Alignment.BottomCenter)
+                .imePadding()
+                .padding(bottom = 88.dp),
+        )
     }
 }
 
@@ -261,11 +269,15 @@ internal fun ComposeOrMailbox(
  * unsubscribe email's, arriving while another's Undo shows). [offer] is cleared once the send it still holds has
  * been handled; one already replaced by a newer send leaves that newer one alone. It is read live, not from the
  * last composition, so a tapped Undo finishing before the newer send recomposes can't clear the newer one.
+ *
+ * [note], what became of an Undo (#1130 review), shows only while no offer is pending, so it never takes an Undo's
+ * time: a new offer puts it away, and it comes back once that offer has gone. It is cleared once shown.
  */
 @Composable
 internal fun UndoSendOffers(
     offer: MutableState<PendingSend?>,
     snackbar: SnackbarHostState,
+    note: MutableState<String?>,
     message: String,
     actionLabel: String,
     onUndo: (PendingSend) -> Unit,
@@ -286,6 +298,13 @@ internal fun UndoSendOffers(
             onDone = { if (holder.value == it) holder.value = null },
             dismissShowing = snackbar::dismissShownUndo,
         )
+    }
+    val noteText = note.value
+    val offerPending = offer.value != null
+    LaunchedEffect(noteText, offerPending) {
+        if (noteText == null || offerPending) return@LaunchedEffect
+        snackbar.showSnackbar(noteText)
+        if (note.value == noteText) note.value = null
     }
 }
 
