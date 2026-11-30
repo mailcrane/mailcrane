@@ -670,7 +670,8 @@ jobs:
           Write-Host "$($tests.Count) fleet test scripts passed"
 
   # Fast fail (#842, #1108): when a build job fails, its cancel-on-<job> sibling
-  # cancels the rest of the run. On success the sibling is skipped, so it takes
+  # cancels the rest of the run, except on a push to main, where every merge
+  # gets its APK whatever else failed. On success the sibling is skipped, so it takes
   # no runner and makes no API call (the old fast-fail watcher held a runner
   # for the whole build, polling). It starts only after the failed job ended,
   # so that job keeps its "failure" conclusion and ci-ok names its failed step
@@ -683,7 +684,7 @@ jobs:
   cancel-on-lint:
     needs: lint
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.lint.result == 'failure'
+    if: failure() && needs.lint.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -695,13 +696,16 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: lint::lint failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: lint::lint failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::lint failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   cancel-on-test:
     needs: test
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.test.result == 'failure'
+    if: failure() && needs.test.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -713,13 +717,16 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: test::test failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: test::test failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::test failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   cancel-on-android-lint:
     needs: android-lint
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.android-lint.result == 'failure'
+    if: failure() && needs.android-lint.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -731,13 +738,16 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: android-lint::android-lint failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: android-lint::android-lint failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::android-lint failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   cancel-on-android-test:
     needs: android-test
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.android-test.result == 'failure'
+    if: failure() && needs.android-test.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -749,13 +759,16 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: android-test::android-test failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: android-test::android-test failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::android-test failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   cancel-on-android-apk:
     needs: android-apk
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.android-apk.result == 'failure'
+    if: failure() && needs.android-apk.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -767,13 +780,16 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: android-apk::android-apk failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: android-apk::android-apk failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::android-apk failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   cancel-on-windows:
     needs: windows
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.windows.result == 'failure'
+    if: failure() && needs.windows.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -785,13 +801,16 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: windows::windows failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: windows::windows failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::windows failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   cancel-on-fleet:
     needs: fleet
     # Its own job's failure only: a failed `changes` mustn't start all seven.
-    if: failure() && needs.fleet.result == 'failure'
+    if: failure() && needs.fleet.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -803,8 +822,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
-          echo "::error title=Failed: fleet::fleet failed; the rest of the run was cancelled to save time"
-          gh run cancel "$RUN" --repo "$REPO" || echo "::warning::couldn't cancel the run"
+          if gh run cancel "$RUN" --repo "$REPO"; then
+            echo "::error title=Failed: fleet::fleet failed; the rest of the run was cancelled to save time"
+          else
+            echo "::warning::fleet failed, and the rest of the run couldn't be cancelled (a fork's read-only token?)"
+          fi
 
   ci-ok:
     if: always()
@@ -820,7 +842,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
       # To read this run's jobs and name the step that failed (#681).
       actions: read
       # To put that step in ci-ok's own check title, which `gh pr checks`
@@ -828,8 +849,10 @@ jobs:
       checks: write
       # Auto-ready, the last step: GitHub's "mark ready for review" mutation
       # needs pull-requests and contents write (with only pull-requests it
-      # answers "Resource not accessible by integration"). Safe here: ci-ok
-      # checks out nothing and runs only gh and jq, and the step keeps forks out.
+      # answers "Resource not accessible by integration"). The job holds them
+      # on every event, a trade for auto-ready's own queue wait (#1108). Safe
+      # here: ci-ok checks out nothing and runs only gh and jq, and the step
+      # keeps forks out. (contents: write covers the read its steps need.)
       pull-requests: write
       contents: write
     steps:
@@ -922,13 +945,15 @@ jobs:
       # (a dev who is still pushing adds it). It reads the PR's current state
       # with gh and checks out nothing.
       - name: Mark a green fleet draft ready
+        id: ready
         if: >-
           success() &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository
         # ci-ok is the merge gate: a failure to mark the PR ready (a gh 5xx)
-        # must never turn it red.
+        # must never turn it red, nor a hang time the job out.
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -980,3 +1005,9 @@ jobs:
           fi
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: ci-ok passed on $TESTED."
+
+      # A failed auto-ready leaves ci-ok green (above), so it says so here, where
+      # the run's annotations show it, rather than leave a green draft unseen.
+      - name: Say auto-ready failed
+        if: steps.ready.outcome == 'failure'
+        run: echo "::warning title=auto-ready::Couldn't mark this PR ready for review; mark it ready by hand once ci-ok is green (#1108)."

@@ -58,7 +58,7 @@ const CI_STEPS: [Step; 7] = [
     },
     // Its own step (#1016): a RustSec advisory published today can fail it on
     // every branch at once (RUSTSEC-2026-0620, rule 127), so CI can run it as
-    // a separate job outside the fast-fail group, once ci.yml gives it one (for
+    // a separate job outside the fast fail (the cancel-on-<job> jobs), once ci.yml gives it one (for
     // now it stays in the lint job). A plain `ci` still runs it.
     Step {
         name: "advisories",
@@ -108,7 +108,7 @@ Commands:
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
             cargo deny check advisories: RustSec advisories against the locked
-            dependencies, its own step so CI can run it outside fast-fail (#1016)
+            dependencies, its own step so CI can run it outside the fast fail (#1016)
   android   ktlintCheck, lintDebug, verifyRoborazziDebug (the unit tests and screenshot
             tests), assembleDebug and checkFreeDependencies
             through Gradle; then assembleRelease and assembleDebug, and a check that

@@ -21,7 +21,7 @@ $yaml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows
 
 # A job's block: from "  <name>:" to the next job (two-space indented name) or the end.
 function Get-Job([string] $Name) {
-    $m = [regex]::Match($yaml, "(?ms)^  $([regex]::Escape($Name)):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\z)")
+    $m = [regex]::Match($yaml, "(?ms)^  $([regex]::Escape($Name)):[ \t]*(?:#[^\n]*)?\n(.*?)(?=^  [a-z][a-z0-9-]*:[ \t]*(?:#[^\n]*)?\n|\z)")
     if ($m.Success) { return $m.Groups[1].Value }
     return $null
 }
@@ -37,10 +37,17 @@ foreach ($job in $builds) {
     Check ($null -ne $sibling) "$job has a cancel-on-$job job"
     if ($null -eq $sibling) { continue }
     Check ($sibling -match "(?m)^    needs: $([regex]::Escape($job))\s*$") "cancel-on-$job needs $job"
-    Check ($sibling -match "(?m)^    if: failure\(\) && needs\.$([regex]::Escape($job))\.result == 'failure'\s*$") "cancel-on-$job runs only when $job itself failed"
+    Check ($sibling -match "(?m)^    if: failure\(\) && needs\.$([regex]::Escape($job))\.result == 'failure' && github\.event_name != 'push'\s*$") "cancel-on-$job runs only when $job itself failed, never on a push"
     Check ($sibling -match '(?m)^      actions: write\s*$') "cancel-on-$job may cancel the run"
     Check ($sibling -notmatch 'actions/checkout' -and $sibling -notmatch 'cargo|gradle|pwsh -File') "cancel-on-$job checks out and runs nothing of the PR's"
-    Check ($sibling -match 'gh run cancel "\$RUN" --repo "\$REPO" \|\| echo') "cancel-on-$job cancels, and a fork's refusal is only a warning"
+    Check ($sibling -match 'if gh run cancel "\$RUN" --repo "\$REPO"; then' -and $sibling -match '::warning::') "cancel-on-$job claims a cancel only when it happened, and a fork's refusal is a warning"
+}
+# No permissions map repeats a key: GitHub rejects the whole workflow then, and CI doesn't run at all
+# (#1108 self-review).
+foreach ($block in [regex]::Matches($yaml, '(?m)^(\s+)permissions:\s*\n((?:\1  (?:#[^\n]*|[a-z-]+: [a-z]+)\s*\n)+)')) {
+    $keys = @([regex]::Matches($block.Groups[2].Value, '(?m)^\s+([a-z-]+):') | ForEach-Object { $_.Groups[1].Value })
+    $dupes = @($keys | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    Check ($dupes.Count -eq 0) "a permissions map repeats $($dupes -join ', ')"
 }
 # The old watcher is gone: no job polls the jobs API in a loop.
 Check ($null -eq (Get-Job 'fast-fail')) 'the polling fast-fail job is gone'
@@ -52,6 +59,7 @@ Check $ready.Success "ci-ok has the auto-ready step"
 Check ($ready.Groups[1].Value -match '(?m)^        continue-on-error: true\s*$') "a failed auto-ready step leaves ci-ok green"
 Check ($ready.Groups[1].Value -match "github\.event_name == 'pull_request'" -and $ready.Groups[1].Value -match 'success\(\)') 'auto-ready runs only for a green pull_request run'
 Check $false 'TEMPORARY: proves cancel-on-fleet on #1108, reverted before ready'
+Check ($ready.Success -and $ready.Groups[1].Value -match '(?m)^        timeout-minutes: \d+\s*$') 'auto-ready has its own time limit inside the job'
 if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'ok'
 exit 0
