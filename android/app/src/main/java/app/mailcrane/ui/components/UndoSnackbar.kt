@@ -65,6 +65,13 @@ class UndoVisuals(
 ) : SnackbarVisuals {
     override val withDismissAction: Boolean get() = false
     override val duration: SnackbarDuration get() = SnackbarDuration.Indefinite
+
+    /**
+     * Main thread only. The offer's window is over: it was replaced, timed out or answered. A tap on the snackbar as
+     * it fades out then undoes nothing, as before #1135: a replaced offer's action goes ahead.
+     */
+    var ended = false
+        internal set
 }
 
 /**
@@ -78,7 +85,13 @@ suspend fun SnackbarHostState.showUndo(
     offer: Any,
 ): Boolean {
     if (timeLeftMs <= 0) return false
-    val result = withTimeoutOrNull(timeLeftMs) { showSnackbar(UndoVisuals(message, actionLabel, offer)) }
+    val visuals = UndoVisuals(message, actionLabel, offer)
+    val result =
+        try {
+            withTimeoutOrNull(timeLeftMs) { showSnackbar(visuals) }
+        } finally {
+            visuals.ended = true
+        }
     return result == SnackbarResult.ActionPerformed
 }
 
@@ -107,7 +120,8 @@ fun UndoSnackbarHost(
                     TextButton(
                         colors = ButtonDefaults.textButtonColors(contentColor = SnackbarDefaults.actionColor),
                         onClick = {
-                            tapped(visuals.offer)
+                            // Not once its window is over: fading out after a newer offer replaced it, or timed out.
+                            if (!visuals.ended) tapped(visuals.offer)
                             data.performAction()
                         },
                     ) { Text(visuals.actionLabel) }
@@ -159,6 +173,8 @@ suspend fun <T : Any> followUndoOffers(
 /** For [followUndoOffers]: dismisses the Undo on screen, if any (the only snackbars here with an action). */
 fun SnackbarHostState.dismissShownUndo(): Boolean {
     val shown = currentSnackbarData?.takeIf { it.visuals.actionLabel != null } ?: return false
+    // Ended now, not when its coroutine next runs: a tap in between must not undo a replaced offer.
+    (shown.visuals as? UndoVisuals)?.ended = true
     shown.dismiss()
     return true
 }

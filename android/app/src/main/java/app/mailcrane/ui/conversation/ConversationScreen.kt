@@ -154,6 +154,9 @@ class ConversationViewModel
 
         private var loading: Job? = null
 
+        // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
+        private val undone = mutableSetOf<UndoOffer>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -187,9 +190,6 @@ class ConversationViewModel
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
-
-        // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
-        private val undone = mutableSetOf<UndoOffer>()
 
         /**
          * The snackbar's Undo for [offer], run once however often it's asked: the tap's click asks first, so a

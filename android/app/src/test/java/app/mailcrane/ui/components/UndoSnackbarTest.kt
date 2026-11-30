@@ -119,6 +119,29 @@ class UndoSnackbarTest {
             screen.job.cancel()
         }
 
+    /**
+     * #1135 self-review: [UndoSnackbarHost] tells of a tap at the click, so a snackbar fading out after its window
+     * ended (replaced, or timed out) must say so, or a tap on it would undo a replaced offer.
+     */
+    @Test
+    fun anUndoEndsWhenReplacedOrTimedOutAndNotBefore() =
+        runTest {
+            val screen = Screen(this)
+            screen.offers.value = Offer("first", 0)
+            runCurrent()
+            val first = screen.snackbar.currentSnackbarData!!.visuals as UndoVisuals
+            assertEquals("showing, so a tap counts", false, first.ended)
+            screen.offers.value = Offer("second", 0)
+            runCurrent()
+            assertEquals("ended once replaced", true, first.ended)
+            val second = screen.snackbar.currentSnackbarData!!.visuals as UndoVisuals
+            assertEquals(false, second.ended)
+            advanceTimeBy(WINDOW)
+            runCurrent()
+            assertEquals("ended when its window is over", true, second.ended)
+            screen.job.cancel()
+        }
+
     @Test
     fun anUndoTappedAsANewerOfferArrivesIsNotLost() =
         runTest {
