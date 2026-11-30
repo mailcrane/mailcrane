@@ -182,10 +182,10 @@ private class FakeMessageCore(
     /** Where the opened message moved, as the core's follow finds it (#748); null when it's simply gone. */
     var movedTo: Long? = null
 
-    /** The located answer comes once; every follow after it says plain gone, as the real core does (#1120). */
-    var locatedOnce = false
-
-    /** The gone original's row was dropped by the background refresh: reading it says MESSAGE_GONE (#1120). */
+    /**
+     * The gone original's row was dropped by #1026's background refresh: reading it says MESSAGE_GONE, as the real
+     * core does, and nothing can follow it any more (#1120). Until then a follow searches again.
+     */
     var rowDropped = false
 
     /** How often the view model asked the core to fetch with a move followed. */
@@ -209,14 +209,7 @@ private class FakeMessageCore(
             // Like the core: the opened message's folder (7) holds a gone row (#1026).
             val stale = listOf(7L)
             // Found on the server where it can't be opened from yet, or in Trash or Spam (#979).
-            locatedIn?.let { (kind, folder) ->
-                // Like the core after #1026's refresh dropped the stale row: found once, then plain gone (#1120).
-                if (locatedOnce) {
-                    locatedIn = null
-                    rowDropped = true
-                }
-                return FollowedBody(ID, kind, stale, folder)
-            }
+            locatedIn?.let { (kind, folder) -> return FollowedBody(ID, kind, stale, folder) }
             val copy = movedTo ?: return FollowedBody(ID, SyncErrorKind.MESSAGE_GONE, stale, null)
             // The copy's body is downloaded, or its id comes back with the failure.
             copyFailure?.let { return FollowedBody(copy, it, stale, null) }
@@ -509,16 +502,18 @@ class MessageViewModelTest {
             assertEquals(listOf(7L), refreshed)
         }
 
-    // #1120: once a follow has found where the message went, the screen keeps it across a reload and a
-    // re-created view model, and never follows the gone original again (its stale row is gone by then).
-    private fun movedOnce(
+    // #1120: once a follow has found where the message went, the screen keeps it where the core can't say
+    // anything new (the gone original's row dropped), across a reload and a re-created view model.
+    private fun foundIn(
         kind: SyncErrorKind,
         folder: Long,
     ) = FakeMessageCore(downloaded = false).apply {
         fetchFailure = SyncErrorKind.MESSAGE_GONE
         locatedIn = kind to folder
-        locatedOnce = true
     }
+
+    private var now = 0L
+    private val clock = UndoClock { now }
 
     @Test
     fun aRecreatedViewModelKeepsWhereItWent() =
@@ -528,68 +523,95 @@ class MessageViewModelTest {
                 SyncErrorKind.MESSAGE_IN_SPAM to 13L,
                 SyncErrorKind.MESSAGE_MOVED to 14L,
             )) {
-                val core = movedOnce(kind, folder)
+                val core = foundIn(kind, folder)
                 val saved = SavedStateHandle()
-                messageViewModel(core, saved = saved)
-                val again = messageViewModel(core, saved = saved)
+                messageViewModel(core, saved = saved, clock = clock)
+                core.rowDropped = true
+                val again = messageViewModel(core, saved = saved, clock = clock)
                 assertEquals("$kind", MessageState.Failed(kind, folder), again.state.value)
-                assertEquals("$kind: never followed again", 1, core.followed)
+                assertEquals("$kind: nothing to follow", 1, core.followed)
             }
         }
 
     @Test
-    fun aReloadKeepsMovedToTrash() =
+    fun aRotationKeepsWhereItWent() =
         runTest {
-            // Retry (the load the screen calls): the gone original's row was dropped, so the core says
-            // MESSAGE_GONE for it, which isn't news; where it went stands.
-            val core = movedOnce(SyncErrorKind.MESSAGE_IN_TRASH, 12)
-            val vm = messageViewModel(core)
+            // A kept view model reloads on a configuration change (onShown).
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val vm = messageViewModel(core, clock = clock)
+            core.rowDropped = true
+            vm.onShown()
+            vm.onShown()
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12), vm.state.value)
+        }
+
+    @Test
+    fun retryAfterTheRowWentKeepsWhereItWent() =
+        runTest {
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val vm = messageViewModel(core, clock = clock)
+            core.rowDropped = true
             vm.load()
             assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12), vm.state.value)
-            // And with the row still there, a fresh follow that finds nothing new keeps it too.
-            core.rowDropped = false
+        }
+
+    @Test
+    fun aFollowThatFindsNothingNowForgetsWhereItWent() =
+        runTest {
+            // #1133 review: while the row is there, a follow searches the server; "found nothing" (deleted for good
+            // from Trash) is news, not something to cover with the old location.
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(core, saved = saved, clock = clock)
+            core.locatedIn = null
             vm.load()
-            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12), vm.state.value)
-            assertEquals(2, core.followed)
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE, null), vm.state.value)
+            core.rowDropped = true
+            assertEquals(
+                MessageState.Failed(SyncErrorKind.MESSAGE_GONE, null),
+                messageViewModel(core, saved = saved, clock = clock).state.value,
+            )
         }
 
     @Test
     fun retryReplacesTheSavedLocation() =
         runTest {
-            val core = movedOnce(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
             val saved = SavedStateHandle()
-            val vm = messageViewModel(core, saved = saved)
-            // Before the refresh dropped the row: Retry can still follow it.
-            core.rowDropped = false
+            val vm = messageViewModel(core, saved = saved, clock = clock)
             core.locatedIn = SyncErrorKind.MESSAGE_MOVED to 5
             vm.load()
             assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, 5), vm.state.value)
+            core.rowDropped = true
             assertEquals(
                 MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, 5),
-                messageViewModel(core, saved = saved).state.value,
+                messageViewModel(core, saved = saved, clock = clock).state.value,
             )
         }
 
     @Test
-    fun aRotationKeepsWhereItWentAndShowsNoSpinner() =
+    fun whereItWentExpires() =
         runTest {
-            // #1120 self-review: a kept view model reloads on a configuration change (onShown); the row is gone
-            // by then, and the core says MESSAGE_GONE for it.
-            val core = movedOnce(SyncErrorKind.MESSAGE_IN_TRASH, 12)
-            val vm = messageViewModel(core)
-            vm.onShown()
-            vm.onShown()
-            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12), vm.state.value)
+            // #1133 review: it never outlives what it describes for long, process death included.
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val saved = SavedStateHandle()
+            messageViewModel(core, saved = saved, clock = clock)
+            core.rowDropped = true
+            now += WHERE_IT_WENT_MS + 1
+            assertEquals(
+                MessageState.Failed(SyncErrorKind.MESSAGE_GONE),
+                messageViewModel(core, saved = saved, clock = clock).state.value,
+            )
         }
 
     @Test
     fun aLaterFailureWithNoLocationReplacesTheKeptOne() =
         runTest {
-            // #1120 self-review: the copy found, but its body failed offline: the old location isn't kept.
-            val core = movedOnce(SyncErrorKind.MESSAGE_MOVED, 5)
+            // The copy found, but its body failed offline: the old location isn't kept.
+            val core = foundIn(SyncErrorKind.MESSAGE_MOVED, 5)
             val saved = SavedStateHandle()
-            val vm = messageViewModel(core, saved = saved)
-            core.rowDropped = false
+            val vm = messageViewModel(core, saved = saved, clock = clock)
+            core.locatedIn = null
             core.movedTo = 8
             core.copyFailure = SyncErrorKind.NETWORK
             vm.load()
