@@ -19,6 +19,44 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) "start-fleet-test-$PID"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false
 
+# #1074: waiting for a started seat to connect, with a fake clock (3 s a poll) and a fake online list.
+$fake = @{ T = 0.0 }
+$tick = { param($sec) $fake.T += $sec }
+$at = { $fake.T }
+$fake.T = 0
+$left = Wait-SeatsConnected @('dev1') 90 { if ($fake.T -ge 10) { , @('mailbot.lead', 'mailbot.dev1') } else { , @('mailbot.lead') } } $tick $at
+Check ($left.Count -eq 0 -and $fake.T -ge 10 -and $fake.T -lt 15) "a seat connected at 10 s is seen by the next poll (left '$($left -join ',')', at $($fake.T) s)"
+$fake.T = 0
+$left = Wait-SeatsConnected @('dev1', 'review') 90 { , @('mailbot.review') } $tick $at
+Check (($left -join ',') -eq 'dev1' -and $fake.T -ge 90 -and $fake.T -lt 94) "a seat never connected is reported after 90 s, the other not (left '$($left -join ',')', at $($fake.T) s)"
+$fake.T = 0
+$left = Wait-SeatsConnected @('dev1') 90 { $null } $tick $at
+Check (($left -join ',') -eq 'dev1') "an unreadable bus status counts as not connected (left '$($left -join ',')')"
+$fake.T = 0
+$left = Wait-SeatsConnected @('dev1') 90 { , @('mailbot.dev10', 'mailbot.dev1.2') } $tick $at
+Check ($left.Count -eq 0 -and $fake.T -eq 0) "a suffixed mailbot.dev1.2 counts, at once (left '$($left -join ',')', at $($fake.T) s)"
+$fake.T = 0
+$left = Wait-SeatsConnected @('dev1') 90 { , @('mailbot.dev10') } $tick $at
+Check (($left -join ',') -eq 'dev1') "mailbot.dev10 isn't mailbot.dev1 (left '$($left -join ',')')"
+# The status source: the script's JSON, its online list; a failed script or no list is $null.
+$statusScript = Join-Path $tmp 'status.ps1'
+Set-Content -LiteralPath $statusScript -Value "'{""online"":[""mailbot.lead"",""mailbot.dev2""],""developers"":[]}'"
+$env:MAILCRANE_BUS_STATUS_SCRIPT = $statusScript
+$on = Get-OnlineSeats $tmp
+Check (($on -join ',') -eq 'mailbot.lead,mailbot.dev2') "the online list is read from the bus status (got '$($on -join ',')')"
+Set-Content -LiteralPath $statusScript -Value "'{""error"":""unauthorized""}'"
+Check ($null -eq (Get-OnlineSeats $tmp)) 'a status without an online list (unauthorized) is $null'
+Set-Content -LiteralPath $statusScript -Value 'exit 1'
+Check ($null -eq (Get-OnlineSeats $tmp)) 'a failed status read is $null'
+Remove-Item Env:MAILCRANE_BUS_STATUS_SCRIPT
+# The key as the Synapse client finds it: the environment first, then .env (comments, export, quotes).
+[IO.File]::WriteAllText((Join-Path $tmp '.env'), "# a comment`nOTHER=x`nexport FLEET_TEST_KEY = 'from-file'`n", $utf8)
+Check ((Get-SynapseEnv 'FLEET_TEST_KEY' $tmp) -eq 'from-file') "the key is read from .env, unquoted (got '$(Get-SynapseEnv 'FLEET_TEST_KEY' $tmp)')"
+$env:FLEET_TEST_KEY = 'from-env'
+Check ((Get-SynapseEnv 'FLEET_TEST_KEY' $tmp) -eq 'from-env') 'the environment comes first'
+Remove-Item Env:FLEET_TEST_KEY
+Check ((Get-SynapseEnv 'MISSING_KEY' $tmp) -eq '') 'a key in neither is empty'
+
 # Claude Code's folder name for a project's sessions.
 $sd = Get-SessionDir 'C:\Repo\mailcrane\.worktrees\docs' 'X:\cfg'
 Check ($sd -eq 'X:\cfg\projects\C--Repo-mailcrane--worktrees-docs') "the session folder is the path with every non-alphanumeric as '-' (got $sd)"

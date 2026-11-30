@@ -7,6 +7,9 @@ See docs/fleet.md. For each seat this:
   - creates a git worktree under .worktrees/<seat> (the lead uses the main checkout),
   - copies this machine's Synapse wiring (.mcp.json, .synapse/config.json, .claude/settings.local.json) into it,
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
+Then it waits up to 90 s (MAILCRANE_CONNECT_WAIT_SECONDS) for every seat it started to connect to the
+Synapse bus (#1074): "mailbot.<seat> connected" for each, or "started but not connected after 90 s:
+check its window" and exit code 1.
 
 Every seat acts on GitHub as you, through your existing `gh` and git sign-in, and labels its PRs and issues
 `fleet` (docs/fleet.md).
@@ -199,6 +202,85 @@ function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
         if ($v) { return ([datetime]$v).ToUniversalTime() }
     } catch { }
     return $null
+}
+
+# The value of $Name as the Synapse client finds it: the environment first, then <SynapseHome>\.env
+# (KEY=value lines, '#' comments, an optional 'export ' and quotes), or '' when neither has it.
+function Get-SynapseEnv([string] $Name, [string] $SynapseHome) {
+    $v = [Environment]::GetEnvironmentVariable($Name)
+    if ($v) { return $v }
+    $file = Join-Path $SynapseHome '.env'
+    if (-not (Test-Path -LiteralPath $file)) { return '' }
+    foreach ($raw in (Get-Content -LiteralPath $file)) {
+        $line = $raw.Trim()
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        if ($line -notmatch '^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$' -or $Matches[1] -ne $Name) { continue }
+        $v = $Matches[2].Trim()
+        if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) { $v = $v.Substring(1, $v.Length - 2) }
+        return $v
+    }
+    return ''
+}
+
+# The seats the Synapse bus has a live connection for (its /api/status `online` list, the one
+# dev_sync_status shows), or $null when it can't be read. The key is the one the seats use: the variable
+# .synapse\config.json names in keyEnv, found as the client finds it (Get-SynapseEnv). It goes only to the
+# local bus and is never printed. For the tests, MAILCRANE_BUS_STATUS_SCRIPT swaps the request for a
+# script that prints the status JSON.
+function Get-OnlineSeats([string] $Root) {
+    try {
+        if ($env:MAILCRANE_BUS_STATUS_SCRIPT) {
+            # A script that ends without 'exit' leaves $LASTEXITCODE as it was: start from 0.
+            $global:LASTEXITCODE = 0
+            $out = & $env:MAILCRANE_BUS_STATUS_SCRIPT
+            if ($LASTEXITCODE -ne 0) { return $null }
+            $status = ($out -join "`n") | ConvertFrom-Json
+        } else {
+            $synapseHome = if ($env:SYNAPSE_HOME) { $env:SYNAPSE_HOME } else { Join-Path $env:USERPROFILE '.synapse' }
+            $wiring = Get-Content -Raw -LiteralPath (Join-Path $Root '.synapse\config.json') | ConvertFrom-Json
+            $keyEnv = "$($wiring.keyEnv)"
+            $key = if ($keyEnv) { Get-SynapseEnv $keyEnv $synapseHome } else { '' }
+            if (-not $key) { return $null }
+            # Synapse's defaults, as in bus-watchdog.ps1, unless its config says otherwise.
+            $port = 4560
+            $hostName = '127.0.0.1'
+            try {
+                $config = Get-Content -Raw -LiteralPath (Join-Path $synapseHome 'synapse.config.json') | ConvertFrom-Json
+                if ($config.server.port) { $port = [int]$config.server.port }
+                if ($config.server.host) { $hostName = "$($config.server.host)" }
+            } catch { }
+            # The headers the client sends: the key and the project.
+            $headers = @{ 'X-Dev-Key' = $key }
+            if ($wiring.project) { $headers['X-Dev-Project'] = "$($wiring.project)" }
+            $status = Invoke-RestMethod -Uri "http://${hostName}:$port/api/status" -Headers $headers -TimeoutSec 3 -ErrorAction Stop
+        }
+    } catch { return $null }
+    if ($null -eq $status.online) { return $null }
+    return , @($status.online | ForEach-Object { "$_" })
+}
+
+# Waits up to $TimeoutSeconds for each of $Seats to be connected to the bus (#1074) and returns the
+# ones that weren't. $Online gives the online list (or $null); $Wait sleeps and $Elapsed tells the seconds
+# gone, swapped by the tests so they don't wait. 'mailbot.dev1' also matches a suffixed 'mailbot.dev1.2'.
+function Wait-SeatsConnected([string[]] $Seats, [double] $TimeoutSeconds, [scriptblock] $Online,
+    [scriptblock] $Wait = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) }, [scriptblock] $Elapsed = $null,
+    [double] $PollSeconds = 3) {
+    if (-not $Elapsed) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $Elapsed = { $clock.Elapsed.TotalSeconds }.GetNewClosure()
+    }
+    $left = @($Seats)
+    while ($true) {
+        $now = & $Online
+        if ($null -ne $now) {
+            $left = @($left | Where-Object {
+                    $name = "mailbot.$_"
+                    -not @($now | Where-Object { $_ -eq $name -or $_.StartsWith("$name.") }).Count
+                })
+        }
+        if ($left.Count -eq 0 -or (& $Elapsed) -ge $TimeoutSeconds) { return , $left }
+        & $Wait $PollSeconds
+    }
 }
 
 if ($env:START_FLEET_LIB -eq '1') { return }
@@ -462,6 +544,19 @@ foreach ($seat in $Seats) {
     Write-Host "  started mailbot.$seat in $dir"
 }
 
+# Each seat started is waited for until it's connected to the bus (#1074), instead of a check by hand.
+# A first launch's prompts (folder trust, the MCP server, the channels warning) count against the wait.
+$connectWait = if ($env:MAILCRANE_CONNECT_WAIT_SECONDS) { [double]$env:MAILCRANE_CONNECT_WAIT_SECONDS } else { 90 }
+Write-Host "Waiting up to $connectWait s for $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') to connect to the bus..."
+$notConnected = Wait-SeatsConnected $Seats $connectWait { Get-OnlineSeats $root }
+foreach ($seat in $Seats) {
+    if ($notConnected -contains $seat) {
+        Write-Host "  mailbot.$seat started but not connected after $connectWait s: check its window" -ForegroundColor Red
+    } else {
+        Write-Host "  mailbot.$seat connected"
+    }
+}
+
 if ($unattendedSettings) {
     # One unattended restart an hour per seat (#984).
     $state = @{}
@@ -472,9 +567,11 @@ if ($unattendedSettings) {
     [IO.File]::WriteAllText($unattendedState, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
     Write-Host ''
     Write-Host "mailbot.$Restart started unattended ($resumeText): no prompts, and it polls dev_msg_history instead of live pushes."
-    Write-Host 'Check within 3 minutes that it checked in (dev_sync_status). With the maintainer present, -Restart -Confirm brings back live delivery.'
+    Write-Host 'With the maintainer present, -Restart -Confirm brings back live delivery.'
 } else {
     Write-Host ''
     Write-Host 'First launch in each window: accept the folder trust, the "synapse" MCP server and the development-channels warning.'
     Write-Host 'Close a window to stop that seat.'
 }
+# Exit 1 when a seat didn't connect: a caller (the lead, a script) sees it (#1074).
+if ($notConnected.Count -gt 0) { exit 1 }
