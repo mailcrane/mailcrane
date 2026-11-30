@@ -1811,3 +1811,91 @@ async fn a_kept_colour_is_dropped_only_when_a_later_session_reads_it_for_good() 
         "a remote clear shows here"
     );
 }
+
+/// #1129 item 1 (data corruption): the reconcile selects another folder to read a shared kept
+/// copy's flags there, and the server refuses that FETCH. The sync of INBOX must not go on in the
+/// other folder: INBOX's rows stay exactly INBOX's messages, no Archive message is stored as an
+/// INBOX row, and the session is left on INBOX (or fails) for IDLE.
+#[tokio::test]
+async fn a_refused_fetch_in_another_folder_never_files_its_messages_here() {
+    use crate::flags::ColourLabel;
+    let msg = |id: &str, subject: &str| {
+        format!(
+            "From: bob@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}@example.org>\r\n\r\nBody\r\n"
+        )
+        .into_bytes()
+    };
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![msg("shared", "Shared"), msg("i2", "Inbox 2")])
+        .folder(
+            "Archive",
+            vec![
+                msg("a1", "Archive 1"),
+                msg("a2", "Archive 2"),
+                msg("shared", "Shared"),
+                msg("a4", "Archive 4"),
+            ],
+        )
+        .quirk(Quirk::SessionOnlyKeywords)
+        // The reconcile's read of the shared copy in Archive (UID 3) is refused.
+        .fault(Fault::RefuseCommand {
+            folder: Some("Archive".into()),
+            text: "FETCH 3 (UID FLAGS)".into(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let archive = s.folder("Archive");
+    let events = Events::default();
+    sync_one(&imap, &s, &events, archive).await;
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "kept on this device, so a candidate"
+    );
+
+    let mut session = connect(&imap).await;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        // It may fail (the refused read), but never misfile.
+        let _ = syncer.sync_folder(s.inbox).await;
+    }
+    let subjects: std::collections::BTreeSet<String> = s
+        .store
+        .list_messages(s.inbox, 50, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect();
+    assert_eq!(
+        subjects,
+        ["Inbox 2", "Shared"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        "INBOX holds exactly INBOX's messages"
+    );
+    assert!(
+        session.selected_folder().is_none_or(|f| f == "INBOX"),
+        "left on INBOX or on nothing, never on Archive: {:?}",
+        session.selected_folder()
+    );
+    session.logout().await;
+}

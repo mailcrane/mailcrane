@@ -163,41 +163,41 @@ impl FolderSyncer<'_> {
             }
         }
         // The flags this connection reads now, by (folder, UID). This folder first, while it's
-        // selected; another folder is selected only for a shared copy's other rows, and this one
-        // is selected again after, so a caller (IDLE) finds it as it left it.
+        // selected; another folder is selected only for a shared copy's other rows, through
+        // `in_folder`, which selects this one again on every exit, error or not (#1129), so the
+        // sync that called this never goes on in another folder.
         let mut read: HashMap<(FolderId, u32), Vec<String>> = HashMap::new();
-        let mut moved = false;
         let order: Vec<FolderId> = std::iter::once(folder)
             .chain(wanted.keys().copied().filter(|f| *f != folder))
             .collect();
         for f in order {
             let Some(uids) = wanted.get(&f) else { continue };
-            if f != folder {
-                let Some(row) = self.store.get_folder(f)? else {
-                    continue;
-                };
-                let info = self.session.select(&row.details.remote_name).await?;
-                moved = true;
-                // Renumbered since: its UIDs mean other messages, so nothing there proves anything.
-                if Some(info.uidvalidity)
-                    != row.details.uidvalidity.and_then(|v| u32::try_from(v).ok())
-                {
-                    continue;
-                }
-            }
             let mut uids = uids.clone();
             uids.sort_unstable();
             uids.dedup();
-            for chunk in uids.chunks(OWED_PER_FETCH) {
-                let fetched = self.session.uid_fetch_flags_of(chunk).await?;
-                for update in fetched.updates {
-                    read.insert((f, update.uid), update.flags);
+            if f == folder {
+                for (uid, flags) in read_flags(self.session, &uids).await? {
+                    read.insert((f, uid), flags);
                 }
+                continue;
             }
-        }
-        if moved {
-            if let Some(row) = self.store.get_folder(folder)? {
-                self.session.select(&row.details.remote_name).await?;
+            let Some(row) = self.store.get_folder(f)? else {
+                continue;
+            };
+            let stored = row.details.uidvalidity.and_then(|v| u32::try_from(v).ok());
+            let fetched = self
+                .session
+                .in_folder(&row.details.remote_name, async |s, info| {
+                    // Renumbered since: its UIDs mean other messages, so nothing there proves
+                    // anything.
+                    if Some(info.uidvalidity) != stored {
+                        return Ok::<_, SyncError>(Vec::new());
+                    }
+                    read_flags(s, &uids).await
+                })
+                .await?;
+            for (uid, flags) in fetched {
+                read.insert((f, uid), flags);
             }
         }
         for c in &candidates {
@@ -583,6 +583,7 @@ impl FolderSyncer<'_> {
         if expunged.is_empty() && rows.is_empty() {
             return Ok(RemoteApplied::default());
         }
+        self.check_selected(folder)?;
         let applied = self.store.apply_remote_changes(folder, expunged, rows)?;
         let changed = applied.changed;
         if applied.held_back > 0 {
@@ -665,4 +666,17 @@ pub(super) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Reads the flags of exactly `uids` in the folder selected now, OWED_PER_FETCH at a time.
+async fn read_flags(
+    session: &mut mailcrane_imap::Session,
+    uids: &[u32],
+) -> Result<Vec<(u32, Vec<String>)>, SyncError> {
+    let mut out = Vec::new();
+    for chunk in uids.chunks(OWED_PER_FETCH) {
+        let fetched = session.uid_fetch_flags_of(chunk).await?;
+        out.extend(fetched.updates.into_iter().map(|u| (u.uid, u.flags)));
+    }
+    Ok(out)
 }

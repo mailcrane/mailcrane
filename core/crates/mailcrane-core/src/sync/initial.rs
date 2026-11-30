@@ -66,6 +66,16 @@ pub enum SyncError {
     /// The system's random number source failed.
     #[error("no random numbers")]
     Random,
+    /// The session doesn't have the folder being synced selected (another one, or none), so
+    /// nothing it fetched is written as that folder's (#1129). The names are kept for tests and
+    /// never logged.
+    #[error("another folder is selected")]
+    WrongFolder {
+        /// The folder being synced, by its raw name.
+        expected: String,
+        /// The folder the session has selected, if any.
+        selected: Option<String>,
+    },
 }
 
 impl SyncError {
@@ -83,6 +93,7 @@ impl SyncError {
             SyncError::FolderReset => "FolderReset",
             SyncError::UnknownPushSubscription => "UnknownPushSubscription",
             SyncError::Random => "Random",
+            SyncError::WrongFolder { .. } => "WrongFolder",
         }
     }
 
@@ -141,6 +152,8 @@ impl SyncError {
             // subscription it was asked about (#748, rule 72).
             SyncError::UnknownPushSubscription => SyncErrorKind::Protocol,
             SyncError::Random => SyncErrorKind::Protocol,
+            // This app lost track of its own selection: a retry selects again.
+            SyncError::WrongFolder { .. } => SyncErrorKind::Protocol,
         }
     }
 }
@@ -280,6 +293,24 @@ impl<'a> FolderSyncer<'a> {
     }
 
     /// Selects the folder and clears its cache if `UIDVALIDITY` changed.
+    /// Errs with [`SyncError::WrongFolder`] unless the session has `folder` selected: every
+    /// step that writes rows for `folder` from what the session fetched checks it first, so no
+    /// message is ever stored as another folder's (#1129).
+    pub(super) fn check_selected(&self, folder: FolderId) -> Result<(), SyncError> {
+        let row = self
+            .store
+            .get_folder(folder)?
+            .ok_or(SyncError::UnknownFolder)?;
+        let selected = self.session.selected_folder();
+        if selected == Some(row.details.remote_name.as_str()) {
+            return Ok(());
+        }
+        Err(SyncError::WrongFolder {
+            expected: row.details.remote_name,
+            selected: selected.map(str::to_owned),
+        })
+    }
+
     pub(super) async fn select(
         &mut self,
         folder: FolderId,
@@ -373,6 +404,7 @@ impl<'a> FolderSyncer<'a> {
         let Some(info) = self.session.selected_info() else {
             return Ok(report.new);
         };
+        self.check_selected(folder)?;
         let filled = self.fill_newest(folder, &info).await?;
         Ok(report.new.saturating_add(filled))
     }
@@ -441,6 +473,7 @@ impl<'a> FolderSyncer<'a> {
         folder: FolderId,
         uids: &[u32],
     ) -> Result<usize, SyncError> {
+        self.check_selected(folder)?;
         let mut total = 0usize;
         for batch in uids.chunks(self.config.batch_size.max(1)) {
             let fetched = self.session.uid_fetch_headers(batch).await?;
