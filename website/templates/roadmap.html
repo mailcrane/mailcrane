@@ -15,7 +15,7 @@
 
   {% for column in roadmap.columns %}
   <section class="roadmap-stage" id="{{ column.id }}" aria-labelledby="{{ column.id }}-title">
-    <h2 id="{{ column.id }}-title"><span class="stage-tag stage-{{ column.id }}">{{ column.title }}</span> {{ column.line }}</h2>
+    <h2 id="{{ column.id }}-title"><span class="stage-tag {{ column.tag }}">{{ column.title }}</span> {{ column.line }}</h2>
     {% if column.count == 0 %}
     <p class="milestone-description">Nothing here right now.</p>
     {% else %}

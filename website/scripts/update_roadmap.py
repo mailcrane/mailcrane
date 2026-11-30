@@ -41,15 +41,18 @@ PREFIX = re.compile(r"^\s*((\[[^\]]*\]|\((feat|fix|docs|chore)\))\s*)+", re.IGNO
 # fleet board and never reaches this one.
 HIDDEN_LABELS = {"bug", "needs-human", "area:ci"}
 # Internal work that can sit on the app board: the fleet's own process (#474) and debug-build tools for QA.
-INTERNAL_TITLE = re.compile(r"^\s*(fleet|debug|qa-\d+)\b", re.IGNORECASE)
+INTERNAL_TITLE = re.compile(r"^\s*(fleet|debug|tooling|qa(-\d+)?)\b", re.IGNORECASE)
 
+# "tag" is the site's existing pill style (site.css: .stage-now, -next, -later, -done).
 COLUMNS = [
-    {"id": "planned", "title": "Planned", "line": "On the list. Not started yet.", "statuses": {"Backlog", "Ready"}},
-    {"id": "building", "title": "Being built", "line": "Someone is working on this now.", "statuses": {"In progress"}},
-    {"id": "testing", "title": "Testing", "line": "Built, and being checked before it ships.", "statuses": {"In review", "QA"}},
-    {"id": "done", "title": "Done", "line": "Finished recently. It arrives in the next test release.", "statuses": {"Done"}},
+    {"id": "planned", "title": "Planned", "tag": "stage-later", "line": "On the list. Not started yet.", "statuses": {"Backlog", "Ready"}},
+    {"id": "building", "title": "Being built", "tag": "stage-now", "line": "Someone is working on this now.", "statuses": {"In progress"}},
+    {"id": "testing", "title": "Testing", "tag": "stage-next", "line": "Built, and being checked before it ships.", "statuses": {"In review", "QA"}},
+    {"id": "done", "title": "Done", "tag": "stage-done", "line": "Finished recently. It arrives in the next test release.", "statuses": {"Done"}},
 ]
-PHASES = ["M3", "M4", "M5", "M6", "M7", "M8", "After 1.0"]
+PHASES = ["M0", "M1", "M2", "M3", "M4", "M5", "M6", "M8", "After 1.0"]
+# Never public (decision 0005: no iOS app before 1.0; launch checks are the maintainer's).
+HIDDEN_PHASES = {"M7", "P"}
 UNPHASED = "Not scheduled yet"
 # The board's option names, as the page words them.
 PHASE_NAMES = {"post-1.0": "After 1.0", "post 1.0": "After 1.0", "after 1.0": "After 1.0"}
@@ -64,7 +67,7 @@ query($org: String!, $number: Int!, $after: String) {
           content {
             __typename
             ... on Issue {
-              number title url state closedAt
+              number title url state stateReason closedAt
               repository { nameWithOwner }
               labels(first: 30) { nodes { name } }
             }
@@ -126,25 +129,33 @@ def build_snapshot(items: list[dict], now: datetime | None = None) -> dict:
     columns = {c["id"]: {} for c in COLUMNS}
     seen = set()
     for item in items:
+        if not isinstance(item, dict):
+            continue  # a null node, from a partial GraphQL answer
         content = item.get("content") or {}
         if not is_public(content) or content["number"] in seen:
             continue
+        phase = field_value(item, "Phase") or UNPHASED
+        phase = PHASE_NAMES.get(phase.lower(), phase)
+        if phase in HIDDEN_PHASES:
+            continue
+        # Closed as not planned or as a duplicate isn't finished: it never shows as Done.
+        finished = content.get("state") == "CLOSED" and content.get("stateReason") in (None, "COMPLETED")
         status = field_value(item, "Status")
         column = next((c for c in COLUMNS if status in c["statuses"]), None)
         if column is None:
             continue
         if column["id"] == "done":
             closed = parse_time(content.get("closedAt"))
-            if content.get("state") != "CLOSED" or closed is None or closed < cutoff:
+            if not finished or closed is None or closed < cutoff:
                 continue
         elif content.get("state") == "CLOSED":
+            if not finished:
+                continue
             # Closed but not yet moved to Done on the board: it's finished, so it belongs in Done or nowhere.
             closed = parse_time(content.get("closedAt"))
             if closed is None or closed < cutoff:
                 continue
             column = COLUMNS[-1]
-        phase = field_value(item, "Phase") or UNPHASED
-        phase = PHASE_NAMES.get(phase.lower(), phase)
         seen.add(content["number"])
         columns[column["id"]].setdefault(phase, []).append(
             {"number": content["number"], "title": plain_title(content["title"]), "url": content.get("url")
@@ -160,7 +171,7 @@ def build_snapshot(items: list[dict], now: datetime | None = None) -> dict:
             {"phase": name, "items": sorted(entries, key=lambda e: e["number"])}
             for name, entries in sorted(columns[c["id"]].items(), key=lambda kv: phase_key(kv[0]))
         ]
-        out_columns.append({"id": c["id"], "title": c["title"], "line": c["line"],
+        out_columns.append({"id": c["id"], "title": c["title"], "tag": c["tag"], "line": c["line"],
                             "count": sum(len(g["items"]) for g in groups), "groups": groups})
     return {
         "repository": REPOSITORY,
@@ -189,7 +200,8 @@ def fetch_items(token: str) -> list[dict]:
         if not (page.get("pageInfo") or {}).get("hasNextPage"):
             return items
         after = page["pageInfo"]["endCursor"]
-    return items
+    # Never write a cut-short snapshot as if it were whole: the saved one stays.
+    raise RuntimeError("the app board has more than 5,000 items; the roadmap reads at most 50 pages")
 
 
 def main() -> int:
@@ -203,7 +215,7 @@ def main() -> int:
             output_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             counts = ", ".join(f"{c['title']} {c['count']}" for c in snapshot["columns"])
             print(f"Wrote the roadmap from the app board ({counts}) to {output_path}")
-        except (OSError, RuntimeError, HTTPError, URLError, ValueError) as error:
+        except Exception as error:  # noqa: BLE001 - any failure keeps the saved snapshot; the site still builds
             print(f"Roadmap: the app board couldn't be read ({error}); the saved snapshot stays.", file=sys.stderr)
     # The Download page's nightly test build (#425) comes with the same refresh. It never fails the roadmap.
     sys.path.insert(0, str(Path(__file__).resolve().parent))

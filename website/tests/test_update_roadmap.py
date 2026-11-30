@@ -14,13 +14,13 @@ NOW = datetime(2026, 11, 30, 5, 0, tzinfo=timezone.utc)
 SITE = Path(__file__).resolve().parents[1]
 
 
-def item(number, title, status, state="OPEN", labels=(), closed=None, phase=None, kind="Issue", repo="mailcrane/mailcrane"):
+def item(number, title, status, state="OPEN", labels=(), closed=None, phase=None, kind="Issue", repo="mailcrane/mailcrane", reason=None):
     values = [{"name": status, "field": {"name": "Status"}}]
     if phase:
         values.append({"name": phase, "field": {"name": "Phase"}})
     return {
         "content": {
-            "__typename": kind, "number": number, "title": title, "state": state, "closedAt": closed,
+            "__typename": kind, "number": number, "title": title, "state": state, "stateReason": reason, "closedAt": closed,
             "url": f"https://github.com/{repo}/issues/{number}",
             "repository": {"nameWithOwner": repo},
             "labels": {"nodes": [{"name": name} for name in labels]},
@@ -91,6 +91,38 @@ class BoardSnapshotTests(unittest.TestCase):
         titles = [e["title"] for g in planned["groups"] for e in g["items"]]
         self.assertIn("Rules", titles)
         self.assertIn("About screen", titles)
+
+
+class SelfReviewTests(unittest.TestCase):
+    def test_closed_as_not_planned_or_duplicate_is_not_done(self):
+        snapshot = build_snapshot([
+            item(60, "OpenPGP", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="NOT_PLANNED"),
+            item(61, "Same as 60", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="DUPLICATE"),
+            item(62, "Shipped", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="COMPLETED"),
+            item(63, "Dropped in review", "In review", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="NOT_PLANNED"),
+        ], NOW)
+        self.assertEqual(numbers(snapshot, "done"), [62])
+        self.assertEqual(numbers(snapshot, "testing"), [])
+
+    def test_ios_and_launch_phases_never_show(self):
+        snapshot = build_snapshot([item(70, "iOS app", "Ready", phase="M7"), item(71, "Launch check", "Ready", phase="P"),
+                                   item(72, "Android thing", "Ready", phase="M4")], NOW)
+        self.assertEqual(numbers(snapshot, "planned"), [72])
+
+    def test_qa_tooling_and_null_nodes(self):
+        snapshot = build_snapshot([None, item(80, "QA tooling: forget bodies", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z"),
+                                   item(81, "Templates", "Ready")], NOW)
+        self.assertEqual([n for c in snapshot["columns"] for n in numbers(snapshot, c["id"])], [81])
+
+    def test_columns_carry_the_sites_pill_style(self):
+        snapshot = build_snapshot([], NOW)
+        self.assertEqual([c["tag"] for c in snapshot["columns"]], ["stage-later", "stage-now", "stage-next", "stage-done"])
+
+    def test_phases_sort_earliest_first(self):
+        snapshot = build_snapshot([item(90, "Late", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", phase="post-1.0"),
+                                   item(91, "Early", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", phase="M2")], NOW)
+        done = next(c for c in snapshot["columns"] if c["id"] == "done")
+        self.assertEqual([g["phase"] for g in done["groups"]], ["M2", "After 1.0"])
 
 
 class NoJavaScriptTests(unittest.TestCase):

@@ -1,11 +1,12 @@
 {
   "repository": "mailcrane/mailcrane",
   "source": "app board",
-  "generated_at": "2026-11-30T04:54:22Z",
+  "generated_at": "2026-11-30T05:01:19Z",
   "columns": [
     {
       "id": "planned",
       "title": "Planned",
+      "tag": "stage-later",
       "line": "On the list. Not started yet.",
       "count": 15,
       "groups": [
@@ -94,6 +95,7 @@
     {
       "id": "building",
       "title": "Being built",
+      "tag": "stage-now",
       "line": "Someone is working on this now.",
       "count": 0,
       "groups": []
@@ -101,6 +103,7 @@
     {
       "id": "testing",
       "title": "Testing",
+      "tag": "stage-next",
       "line": "Built, and being checked before it ships.",
       "count": 4,
       "groups": [
@@ -134,22 +137,13 @@
     {
       "id": "done",
       "title": "Done",
+      "tag": "stage-done",
       "line": "Finished recently. It arrives in the next test release.",
-      "count": 42,
+      "count": 39,
       "groups": [
         {
           "phase": "Not scheduled yet",
           "items": [
-            {
-              "number": 65,
-              "title": "OpenPGP: read and send encrypted and signed mail, Autocrypt, key management",
-              "url": "https://github.com/mailcrane/mailcrane/issues/65"
-            },
-            {
-              "number": 66,
-              "title": "S/MIME",
-              "url": "https://github.com/mailcrane/mailcrane/issues/66"
-            },
             {
               "number": 252,
               "title": "Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used",
@@ -339,11 +333,6 @@
               "number": 1037,
               "title": "One CSS-number parser: fold visible.rs's split_number/parse_len into sanitize/css_number.rs",
               "url": "https://github.com/mailcrane/mailcrane/issues/1037"
-            },
-            {
-              "number": 1054,
-              "title": "QA tooling: a debug-only way to make a stored message's body 'not downloaded' (for the #748 family's device checks)",
-              "url": "https://github.com/mailcrane/mailcrane/issues/1054"
             },
             {
               "number": 1059,
