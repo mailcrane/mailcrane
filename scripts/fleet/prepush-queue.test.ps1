@@ -104,18 +104,18 @@ try {
             $ok = if ($case[1] -eq 1) { $code -eq 1 -and $out -match "refused \(rule 130\): other's" -and $old -match "refused \(rule 130\): other's" } else { $code -eq 0 -and $out -match 'PASSED' -and $old -match 'PASSED' }
             Check $ok "prepush.sh as the hook: $($case[2]) (exit $code): $out"
         }
-        # #1146: run by hand (no arguments, or a base) with stdin an open pipe that never closes, it waits at
-        # most 2 s for refs, then checks the checked-out branch (some-branch, queued here).
+        # #1146: run by hand (no arguments, or a base) with stdin a pipe that stays open, it waits at most 2 s for
+        # refs, then checks the checked-out branch (some-branch, queued here). The writer is `sleep 8`, so the
+        # pipeline itself always ends; the script prints how long it took: about 2 s, where a blocking read
+        # would take the full 8. No process outlives the call, and a hard 60 s limit kills it (no CI hang).
         foreach ($args1 in @('', 'origin/main')) {
-            $savedPref = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            $started = Get-Date
-            # Process substitution: the shell doesn't wait for the never-ending writer (a pipe would).
-            $out = (& $bash -c "timeout 20 sh '$unix/check.sh' $args1 < <(sleep 25 2>/dev/null)" 2>&1 | ForEach-Object { "$_" }) -join "`n"
-            $code = $LASTEXITCODE
-            $took = ((Get-Date) - $started).TotalSeconds
-            $ErrorActionPreference = $savedPref
-            Check ($code -eq 1 -and $took -lt 15 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe doesn't wait on it (exit $code, $([int]$took) s): $out"
+            $outFile = Join-Path $dir 'pipe-out.txt'
+            $cmd = "start=`$(date +%s); sleep 8 | { sh '$unix/check.sh' $args1; echo `"code=`$? took=`$((`$(date +%s) - start))`"; }"
+            $p = Start-Process -FilePath $bash -ArgumentList @('-c', "`"$($cmd -replace '"', '\"')`"") -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError (Join-Path $dir 'pipe-err.txt')
+            if (-not $p.WaitForExit(60000)) { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
+            $out = if (Test-Path -LiteralPath $outFile) { (Get-Content -Raw -LiteralPath $outFile) } else { '' }
+            $took = if ($out -match 'took=(\d+)') { [int]$Matches[1] } else { 99 }
+            Check ($out -match 'code=1' -and $took -le 5 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe doesn't wait on it (took $took s of the writer's 8): $out"
         }
     } elseif (-not $bash) {
         Write-Host 'prepush.sh check not run: no Git bash here.'
