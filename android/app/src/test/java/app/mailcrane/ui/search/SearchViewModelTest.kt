@@ -44,7 +44,8 @@ private fun summary(id: Long) =
     )
 
 private class FakeSearch : MailboxCore {
-    override val events = MutableSharedFlow<CoreEvent>()
+    // A buffer, so tryEmit succeeds while the view model collects (#1026).
+    override val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 8)
     var local = mapOf<String, List<MessageSummary>>()
     var afterServer = mapOf<String, List<MessageSummary>>()
     var serverFailure: SyncErrorKind? = null
@@ -181,6 +182,33 @@ class SearchViewModelTest {
         vm.onQueryChange("lun")
         assertNull(vm.state.value.results)
         scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(
+            listOf(1L),
+            vm.state.value.results
+                ?.map { it.id },
+        )
+        assertEquals(0, core.serverAsked)
+    }
+
+    @Test
+    fun shownResultsFollowAChangeWithoutSearchingAgain() {
+        // #1026: the background refresh after "moved or deleted" removes the stale row; the hit leaves the shown
+        // results half a second after the change event, with no new search typed.
+        val core = FakeSearch().apply { local = mapOf("lun" to listOf(summary(1), summary(2))) }
+        val vm = SearchViewModel(core, FakeAppSettings(), 1, 7)
+        scheduler.runCurrent()
+        vm.onQueryChange("lun")
+        scheduler.advanceTimeBy(300)
+        scheduler.runCurrent()
+        assertEquals(
+            listOf(1L, 2L),
+            vm.state.value.results
+                ?.map { it.id },
+        )
+        core.local = mapOf("lun" to listOf(summary(1)))
+        assertTrue(core.events.tryEmit(CoreEvent.MessagesChanged(7)))
+        scheduler.advanceTimeBy(RESULTS_REFRESH_MS + 1)
         scheduler.runCurrent()
         assertEquals(
             listOf(1L),
