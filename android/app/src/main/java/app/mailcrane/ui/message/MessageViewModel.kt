@@ -263,6 +263,9 @@ class MessageViewModel
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
         private val snoozeRefresh = Channel<Unit>(Channel.CONFLATED)
 
+        /** This message's unsubscribe email was sent (#1057): its action isn't offered again. */
+        private var unsubscribeEmailSent = false
+
         private val _confirmForGood = MutableStateFlow<Long?>(null)
 
         /**
@@ -323,7 +326,7 @@ class MessageViewModel
                         _state.value =
                             ready.copy(
                                 message = message,
-                                unsubscribe = core.unsubscribeOptions(messageId),
+                                unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
                             )
                     } catch (e: SyncFailure.Failed) {
@@ -361,7 +364,7 @@ class MessageViewModel
                             MessageState.Ready(
                                 message,
                                 remoteAllowed,
-                                unsubscribe = core.unsubscribeOptions(messageId),
+                                unsubscribe = unsubscribeOffer(),
                                 snooze = snoozeOf(),
                             )
                         if (settings.markReadMode.first() == MarkReadMode.ON_OPEN) {
@@ -576,6 +579,15 @@ class MessageViewModel
                 null -> {}
             }
         }
+
+        /** The unsubscribe email was sent from the confirm (#1057): the action goes, so it isn't sent twice. */
+        fun emailUnsubscribeSent() {
+            unsubscribeEmailSent = true
+            (_state.value as? MessageState.Ready)?.let { _state.value = it.copy(unsubscribe = null) }
+        }
+
+        /** The unsubscribe options to show: none once its email was sent, even after a refresh (#1089 review). */
+        private suspend fun unsubscribeOffer() = if (unsubscribeEmailSent) null else core.unsubscribeOptions(messageId)
 
         /** Snoozes the message until [wakeAt] (Unix seconds) and closes it: it leaves this folder. */
         fun snooze(wakeAt: Long) =

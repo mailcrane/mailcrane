@@ -184,6 +184,14 @@ fun ManageFoldersContent(
     }
 }
 
+/**
+ * Whether the folder's menu has anything in it: New subfolder ([FolderSummary.canHoldSubfolders], which the core
+ * decides, #502) or Rename, Move and Delete ([FolderSummary.canChange]). A virtual folder such as Gmail's Starred
+ * has neither, since it is also a system folder, so it shows no menu button.
+ */
+internal val FolderSummary.hasFolderMenu: Boolean
+    get() = canHoldSubfolders || canChange
+
 @Composable
 private fun FolderRow(
     folder: FolderSummary,
@@ -199,7 +207,7 @@ private fun FolderRow(
         headlineContent = { Text(name) },
         leadingContent = { Icon(painterResource(folderIcon(folder.role)), contentDescription = null) },
         trailingContent = {
-            if (canManage && (folder.canHoldSubfolders || folder.canChange)) {
+            if (canManage && folder.hasFolderMenu) {
                 Box {
                     IconButton(onClick = { menu = true }, modifier = Modifier.testTag("folder-menu-${folder.id}")) {
                         Icon(

@@ -29,6 +29,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.components.undoTimeLeft
@@ -40,6 +41,7 @@ import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
+import app.mailcrane.ui.message.UnsubscribeResultsViewModel
 import java.io.Serializable
 
 /**
@@ -98,6 +100,42 @@ fun MailHome(
             )
         }
     }
+    // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
+    val showResult: (ComposeResult) -> Unit = { result ->
+        if (result is ComposeResult.Sent) {
+            notice =
+                if (result.rejected.isEmpty()) {
+                    resources.getString(R.string.compose_sent)
+                } else {
+                    resources.getString(
+                        R.string.compose_sent_partly,
+                        result.rejected.joinToString(", "),
+                    )
+                }
+        }
+        if (result is ComposeResult.Undoable) {
+            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
+        }
+        if (result is ComposeResult.Scheduled) {
+            notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
+        }
+        if (result is ComposeResult.Queued) {
+            notice = resources.getString(R.string.compose_queued)
+        }
+        if (result is ComposeResult.SavedDraft) {
+            notice = resources.getString(R.string.compose_draft_saved)
+        }
+    }
+    // An unsubscribe email sent from a message's dialog (#1057): its outcome is said here, which outlives the
+    // message screen and a rotation (#1089 review).
+    val unsubscribes: UnsubscribeResultsViewModel = hiltViewModel()
+    val unsubscribed by unsubscribes.results.latest.collectAsStateWithLifecycle()
+    LaunchedEffect(unsubscribed) {
+        val outcome = unsubscribed ?: return@LaunchedEffect
+        val result = outcome.result
+        if (result != null) showResult(result) else notice = resources.getString(R.string.unsubscribe_send_failed)
+        unsubscribes.results.shown(outcome)
+    }
     Box(Modifier.fillMaxSize()) {
         ComposeOrMailbox(
             composing = composing,
@@ -108,29 +146,7 @@ fun MailHome(
                     draft = draft,
                     prefill = prefill,
                     onDone = { result ->
-                        if (result is ComposeResult.Sent) {
-                            notice =
-                                if (result.rejected.isEmpty()) {
-                                    resources.getString(R.string.compose_sent)
-                                } else {
-                                    resources.getString(
-                                        R.string.compose_sent_partly,
-                                        result.rejected.joinToString(", "),
-                                    )
-                                }
-                        }
-                        if (result is ComposeResult.Undoable) {
-                            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
-                        }
-                        if (result is ComposeResult.Scheduled) {
-                            notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
-                        }
-                        if (result is ComposeResult.Queued) {
-                            notice = resources.getString(R.string.compose_queued)
-                        }
-                        if (result is ComposeResult.SavedDraft) {
-                            notice = resources.getString(R.string.compose_draft_saved)
-                        }
+                        showResult(result)
                         composing = false
                         reply = null
                         draft = null

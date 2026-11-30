@@ -1045,10 +1045,14 @@ fn a_huge_negative_offset_is_dropped() {
         let out = run(&format!("<p style=\"{style}\">x</p>"), false);
         assert!(!out.html.contains("1e39"), "{style}: {}", out.html);
     }
-    for style in ["margin-left:1e39px", "margin-left:-1e-999px"] {
-        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
-        assert!(out.html.contains(style), "{style} kept: {}", out.html);
-    }
+    // #1114 changes #1109's "a huge positive offset is kept": past 10,000 px nobody scrolls there,
+    // so `margin-left:1e39px` is dropped now (tested below). `-0` stays.
+    let out = run("<p style=\"margin-left:-1e-999px\">x</p>", false);
+    assert!(
+        out.html.contains("margin-left:-1e-999px"),
+        "-0 kept: {}",
+        out.html
+    );
     // A huge size isn't tiny, and neither is a negative one, which a browser ignores (#1109 review).
     for style in ["width:1e39px", "width:-1e39px", "width:-5px"] {
         let out = run(
@@ -1104,4 +1108,110 @@ fn every_zero_or_negative_opacity_hides_an_image() {
         true,
     );
     assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}
+
+/// #1114 item 1 (live): a `min-` holds a tiny image open only when it can really be larger than a
+/// tracker; `auto` and the like don't, so the 1px pixel is counted.
+#[test]
+fn a_min_size_holds_a_pixel_open_only_when_it_can_be_large() {
+    let run_min = |min: &str| {
+        run(
+            &format!("<img src=\"https://t.example.org/p.gif\" style=\"width:1px;height:1px;min-width:{min};min-height:{min}\">"),
+            true,
+        )
+        .trackers_removed
+    };
+    for tracker in [
+        "auto", "inherit", "initial", "unset", "0", "-5px", "5zz", "2px",
+    ] {
+        assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
+    }
+    // #1123 (the lead's decision, correcting #1114's spec): the image's own size doesn't hold a 1x1
+    // open; the container's size does.
+    for tracker in [
+        "min-content",
+        "max-content",
+        "fit-content",
+        "fit-content(1px)",
+        "fit-content(50%)",
+    ] {
+        assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
+    }
+    // `fit-content()` isn't an allowed CSS function, so the sanitiser drops the declaration and the
+    // pixel stays 1x1, whatever the length: a tracker.
+    assert_eq!(
+        run_min("fit-content(3px)"),
+        1,
+        "fit-content() is dropped, so it holds nothing open"
+    );
+    for open in ["3px", "stretch", "-webkit-fill-available", "-moz-available"] {
+        assert_eq!(run_min(open), 0, "min:{open} holds it open");
+    }
+    // Each axis on its own: a keyword on min-width alone holds a 1px-wide image open or not.
+    let run_axis = |prop: &str, value: &str| {
+        run(
+            &format!("<img src=\"https://t.example.org/p.gif\" style=\"width:1px;height:1px;{prop}:{value}\">"),
+            true,
+        )
+        .trackers_removed
+    };
+    for prop in ["min-width", "min-height"] {
+        // The other axis is still 1px, so the image stays a tracker either way; what matters is
+        // that the keyword itself is read without error on both axes.
+        for value in ["stretch", "max-content"] {
+            assert_eq!(
+                run_axis(prop, value),
+                1,
+                "{prop}:{value} with the other axis at 1px"
+            );
+        }
+    }
+    // #1118 review: a `%` min-height computes to 0 against an auto-height container (CSS 2.1
+    // §10.7), so a 1px-high pixel with `%` mins on both axes is still a tracker; a `%` min-width
+    // on its own may be large.
+    assert_eq!(run_min("50%"), 1, "a % min-height doesn't hold it open");
+    let width_only = run(
+        "<img src=\"https://t.example.org/p.gif\" style=\"width:1px;min-width:50%\" height=\"300\">",
+        true,
+    );
+    assert_eq!(
+        width_only.trackers_removed, 0,
+        "a % min-width may be large: {}",
+        width_only.html
+    );
+    // A negative `max-` is invalid too (the same root cause): not tiny.
+    let out = run(
+        "<img src=\"https://img.example.net/p.gif\" style=\"max-width:-5px\" width=\"600\" height=\"300\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}
+
+/// #1114 item 2 (live): a positive offset past 10,000 px is out of reach, so the declaration goes.
+#[test]
+fn an_offset_past_reach_is_dropped() {
+    for style in [
+        "margin-left:1e39px",
+        "text-indent:1e39px",
+        "margin-left:10001px",
+        "margin-left:700em",
+        "margin-left:2600vw",
+        "letter-spacing:20000px",
+        "word-spacing:20000px",
+        "margin-right:20000px",
+        "margin-top:20000px",
+        "margin-bottom:20000px",
+        "margin:0 0 0 20000px",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(!out.html.contains(style), "{style}: {}", out.html);
+    }
+    for style in [
+        "margin-left:9999px",
+        "text-indent:2em",
+        "margin-left:-1e-999px",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(out.html.contains(style), "{style} kept: {}", out.html);
+    }
 }

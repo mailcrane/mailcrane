@@ -1,9 +1,14 @@
 package app.mailcrane.ui.message
 
 import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -21,6 +26,19 @@ import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.UnsubscribeInfo
 
+/**
+ * An unsubscribe email that can be sent straight away from account [from] (#1057): the dialog's Send calls
+ * [onSend]; Edit first calls [onEdit] (compose, as before).
+ */
+data class UnsubscribeEmail(
+    val from: String,
+    /** The subject and body that will be sent, shown in the dialog (#1089 review): the sender chose them. */
+    val subject: String,
+    val body: String,
+    val onSend: () -> Unit,
+    val onEdit: () -> Unit,
+)
+
 /** The host of an unsubscribe page, for the confirmation ("example.net"). */
 internal fun unsubscribeHost(url: String?): String = url?.let { Uri.parse(it).host }.orEmpty()
 
@@ -33,6 +51,9 @@ internal fun UnsubscribeAction(
     info: UnsubscribeInfo,
     busy: Boolean,
     onConfirm: () -> Unit,
+    email: UnsubscribeEmail? = null,
+    /** An unsubscribe email for this message is on its way (#1089 review). */
+    sending: Boolean = false,
 ) {
     val method = unsubscribeMethod(info) ?: return
     var asking by rememberSaveable { mutableStateOf(false) }
@@ -40,8 +61,10 @@ internal fun UnsubscribeAction(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(horizontal = 8.dp).testTag("unsubscribe"),
     ) {
-        TextButton(onClick = { asking = true }, enabled = !busy) { Text(stringResource(R.string.unsubscribe_button)) }
-        if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        TextButton(onClick = { asking = true }, enabled = !busy && !sending) {
+            Text(stringResource(R.string.unsubscribe_button))
+        }
+        if (busy || sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
     }
     if (asking) {
         UnsubscribeDialog(
@@ -52,18 +75,68 @@ internal fun UnsubscribeAction(
                 onConfirm()
             },
             onDismiss = { asking = false },
+            email =
+                email?.let { e ->
+                    e.copy(
+                        onSend = {
+                            asking = false
+                            e.onSend()
+                        },
+                        onEdit = {
+                            asking = false
+                            e.onEdit()
+                        },
+                    )
+                },
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun UnsubscribeDialog(
     info: UnsubscribeInfo,
     method: UnsubscribeMethod,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    email: UnsubscribeEmail? = null,
 ) {
     val sender = info.sender.ifBlank { stringResource(R.string.message_unknown_sender) }
+    val to = info.mailto?.address
+    // An email it can send straight away (#1057): Send, or Edit first in compose; it names the account, since
+    // the email confirms that address is in use.
+    if (method == UnsubscribeMethod.EMAIL && email != null && to != null) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(stringResource(R.string.unsubscribe_confirm_title, sender)) },
+            text = {
+                // What will be sent, as the sender's header has it: the user sees it before one tap sends it from
+                // their account (#1089 review).
+                val intro = stringResource(R.string.unsubscribe_send_text, to, email.from)
+                val subject = stringResource(R.string.unsubscribe_send_subject, email.subject)
+                val body = if (email.body.isBlank()) "" else "\n" + email.body
+                Text(
+                    "$intro\n\n$subject$body",
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = email.onSend, modifier = Modifier.testTag("unsubscribe-send")) {
+                    Text(stringResource(R.string.unsubscribe_send))
+                }
+            },
+            dismissButton = {
+                // Wraps at large text rather than squeezing the buttons (#1089 review).
+                FlowRow(horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_cancel)) }
+                    TextButton(onClick = email.onEdit, modifier = Modifier.testTag("unsubscribe-edit")) {
+                        Text(stringResource(R.string.unsubscribe_edit_first))
+                    }
+                }
+            },
+        )
+        return
+    }
     val explanation =
         when (method) {
             UnsubscribeMethod.ONE_CLICK ->

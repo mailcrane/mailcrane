@@ -43,11 +43,13 @@ macro_rules! wake_destination_sql {
     };
 }
 
+mod colour;
 mod error;
 mod migrate;
 mod model;
 mod repo;
 
+pub use colour::{colour_bit, colour_mask, MAX_KEYWORDS, MAX_KEYWORD_LEN};
 pub use error::StoreError;
 pub use model::*;
 pub use repo::NewMail;
@@ -91,6 +93,7 @@ impl Store {
         let urgent_key = Some(path.as_ref().to_string_lossy().into_owned());
         let mut conn = Connection::open(path.as_ref())?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        colour::register(&conn)?;
         // Check before any pragma that could write to the file.
         let found = migrate::check_version(&conn, migrate::MIGRATIONS)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -125,6 +128,7 @@ impl Store {
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        colour::register(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate::run(&mut conn, migrate::MIGRATIONS)?;
         Ok(Store {

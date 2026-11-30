@@ -5,4 +5,6 @@
     <string name="search_chip_colour">Colour</string>
     <!-- The Colour chip's menu entry that removes the colour filter. -->
     <string name="search_chip_any_colour">Any colour</string>
+    <!-- The Colour chip when the query has several colours (#1059); picking one from its menu replaces them all. %1$d is how many (2 or more). -->
+    <string name="search_chip_colours">Colours: %1$d</string>
 </resources>

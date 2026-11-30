@@ -159,6 +159,9 @@ jobs:
             // Logged only (letters, digits and _): auto-queue (#690) posts the one note, with the reason.
             const reason = (process.env.REASON || 'not given').replace(/[^A-Za-z0-9_]/g, '').slice(0, 40) || 'not given';
             core.info(`#${number} left the merge queue: ${reason}`);
+            // A manual dequeue (the lead's, or auto-queue's own for a new head, #1111) isn't an ejection:
+            // nothing for the owner to fix.
+            if (reason === 'MANUAL') return;
             if (!labels.includes(LABEL)) {
               await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [LABEL] });
             }

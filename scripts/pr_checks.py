@@ -9,6 +9,10 @@
     pr_checks.py qa-passed STATUSES FLEET
                                        prints true when the newest mailbot-qa/passed status is success
                                        and was set by FLEET
+    pr_checks.py queue-gate NUMBER PR STATUSES FLEET
+                                       fails when a queued fleet PR's head lacks review's clearance, or
+                                       QA's pass for an android/ diff, set by FLEET (#1111): ci-ok on
+                                       merge_group
     pr_checks.py qa-stale PR_FILES PUSHED_FILES
                                        prints `stale` when a push changed the PR's own app code, so QA's
                                        labels no longer hold; `fresh` otherwise
@@ -483,19 +487,72 @@ def migration_clash_problem(pr, added, others, main_migrations=()):
 QA_STATUS_CONTEXT = "mailbot-qa/passed"
 
 
+REVIEW_STATUS_CONTEXT = "mailbot-review/cleared"
+
+
+def _status_success(statuses, context, fleet_account):
+    """Whether the newest `context` status in `statuses` (`GET /commits/<sha>/statuses`, newest first) is
+    success and was set by the fleet's account. Fails closed without an account to check against."""
+    if not fleet_account:
+        return False
+    for status in statuses:
+        if status.get("context") != context:
+            continue
+        return status.get("state") == "success" and (status.get("creator") or {}).get("login") == fleet_account
+    return False
+
+
 def qa_passed(statuses, fleet_account):
     """Whether QA passed a commit (#762): its newest mailbot-qa/passed status is success and was set by
     the fleet's account. `statuses` is `GET /commits/<sha>/statuses` (newest first). Fails closed: with
     no fleet account to check the creator against, nothing counts, because a same-repository PR's own
     workflow could post the status as github-actions[bot] (#762 review, rule 93).
     """
+    return _status_success(statuses, QA_STATUS_CONTEXT, fleet_account)
+
+
+
+
+def queue_gate_problem(number, pr, statuses, fleet_account):
+    """Why a PR in the merge queue mustn't merge, or None (#1111, rule 100). `pr` is `gh pr view --json
+    author,labels,files,changedFiles,headRefOid`; `statuses` are its head's (`GET /commits/<head>/statuses`, newest first).
+
+    `merge.ps1` checks review's clearance and QA's pass on the head it queues, but a later head (a merge
+    of main) keeps auto-merge armed, and nothing checked it again before it merged (#1088, #1056 on 30
+    Nov). ci-ok runs this on the merge group, the one place GitHub can't skip. A fleet PR needs review's
+    `mailbot-review/cleared` on its current head, set by the fleet's account, and with any `android/`
+    file QA's `mailbot-qa/passed` too. A file list cut short (`changedFiles` above the files listed, gh
+    lists at most 100) counts as touching android/, as merge.ps1 and auto-queue count it (#1116 review).
+    Fleet PRs are those with the `fleet` label or by the fleet's account or Renovate, as merge.ps1 takes
+    them by author, so taking the label off doesn't skip the gate (#1115 review). The maintainer's own
+    unlabelled PRs are theirs. Fails closed with no fleet account.
+    """
+    labels = {label.get("name") for label in pr.get("labels") or []}
+    author = ((pr.get("author") or {}).get("login") or "").strip()
+    by_fleet = bool(fleet_account) and author == fleet_account
+    if "fleet" not in labels and not by_fleet and author != "app/renovate":
+        return None
     if not fleet_account:
-        return False
-    for status in statuses:
-        if status.get("context") != QA_STATUS_CONTEXT:
-            continue
-        return status.get("state") == "success" and (status.get("creator") or {}).get("login") == fleet_account
-    return False
+        return (
+            f"#{number}: the queue gate can't check review and QA because the FLEET_ACCOUNT repository "
+            "variable is empty, so it fails closed (#1111)."
+        )
+    head = str(pr.get("headRefOid") or "")
+    files = [f.get("path", "") for f in pr.get("files") or []]
+    cut_short = int(pr.get("changedFiles") or 0) > len(files)
+    android = cut_short or any(p.startswith("android/") for p in files)
+    missing = []
+    if not _status_success(statuses, REVIEW_STATUS_CONTEXT, fleet_account):
+        missing.append("review clearance")
+    if android and not qa_passed(statuses, fleet_account):
+        missing.append("QA pass")
+    if not missing:
+        return None
+    return (
+        f"#{number}: the queued head {head[:7]} has no {' / '.join(missing)} on that commit (rule 100). "
+        "Taken out of the queue by CI; auto-queue queues it again once review clears this head again "
+        "(and QA passes it, for android/) (#1111)."
+    )
 
 
 def qa_gate_problem(labels, qa_passed=None):
@@ -600,6 +657,13 @@ def main(argv=None):
             statuses = json.load(f)
         print("true" if qa_passed(statuses, rest[1]) else "false")
         return 0
+    elif command == "queue-gate" and len(rest) == 4:
+        # queue-gate NUMBER PR_JSON STATUSES_JSON FLEET_ACCOUNT (#1111)
+        with open(rest[1], encoding="utf-8") as f:
+            pr = json.load(f)
+        with open(rest[2], encoding="utf-8") as f:
+            statuses = json.load(f)
+        problem = queue_gate_problem(int(rest[0]), pr, statuses, rest[3])
     elif command == "qa-gate" and len(rest) in (1, 2):
         passed = None if len(rest) == 1 else rest[1] == "true"
         problem = qa_gate_problem(set(json.loads(rest[0])), passed)

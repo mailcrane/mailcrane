@@ -546,28 +546,81 @@ fn filter_style(style: &str, is_img: bool) -> String {
     out.join(";")
 }
 
-/// Whether the declaration can move content left of or above the page's
-/// start, where no scrolling reaches it (#1003): a remote image there loads
-/// unseen without counting as a tracker. Content pushed right or down can be
-/// scrolled to, so only these go:
+/// Whether the declaration can move content where no scrolling reaches it
+/// (#1003, #1114): a remote image there loads unseen without counting as a
+/// tracker. Left of or above the page's start, or past `MAX_REACHABLE_PX`
+/// right or down (an ordinary push right or down can be scrolled to). These go:
 ///
 /// - any negative margin: small ones add up over nested boxes;
 /// - any negative `text-indent`;
 /// - a negative `letter-spacing` or `word-spacing`, except down to -0.2em,
 ///   which is less than a letter or a space is wide, so each still moves the
-///   line forward and they can't add up to a backwards jump.
+///   line forward and they can't add up to a backwards jump;
+/// - any of these past `MAX_REACHABLE_PX` in pixels, in either direction.
 fn pulls_out_of_reach(name: &str, value: &str) -> bool {
     let negative = || {
         css_number::dimensions(value)
             .into_iter()
             .filter(|d| d.value < 0.0)
     };
+    // A positive offset past MAX_REACHABLE_PX is out of reach too (#1114): browsers
+    // clamp layout far beyond any scroll a reader makes.
+    let too_far = || {
+        css_number::dimensions(value)
+            .iter()
+            .any(|d| dimension_px(d).is_some_and(|px| px > policy::MAX_REACHABLE_PX))
+    };
     match name {
-        _ if name.starts_with("margin") || name == "text-indent" => negative().next().is_some(),
+        _ if name.starts_with("margin") || name == "text-indent" => {
+            negative().next().is_some() || too_far()
+        }
         "letter-spacing" | "word-spacing" => {
-            negative().any(|d| !(d.unit == "em" && d.value >= -0.2))
+            negative().any(|d| !(d.unit == "em" && d.value >= -0.2)) || too_far()
         }
         _ => false,
+    }
+}
+
+/// Whether a `min-width`/`min-height` value can make an image larger than a
+/// tracker (#1114, #1123): a length above the limit, a `min-width` percentage
+/// above 0 (it depends on the container's width, so it may be large), or
+/// `stretch`/`-webkit-fill-available`/`-moz-available` (the container's size).
+/// `min-content`/`max-content`/`fit-content` don't: they're the image's own
+/// size, 1 px for a tracker; `fit-content(<length>)` holds it open only above
+/// the limit. A `min-height` percentage doesn't: against an auto-height
+/// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
+/// height (#1118 review). `auto` (0 for an image outside flex and grid),
+/// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
+/// unknown doesn't hold a 1px image open either.
+fn holds_open(value: &str, axis: &str) -> bool {
+    #[allow(clippy::cast_precision_loss)]
+    let max = policy::TRACKER_MAX_PX as f32;
+    let v = value.trim().to_ascii_lowercase();
+    // The container's size: it may be large (#1123, the lead's decision).
+    if matches!(
+        v.as_str(),
+        "stretch" | "-webkit-fill-available" | "-moz-available"
+    ) {
+        return true;
+    }
+    // The image's own size: a 1×1 tracker's is 1 px, so these don't hold it open (#1123,
+    // correcting #1114's spec). `fit-content(<length>)` holds it open only above the limit.
+    if matches!(v.as_str(), "min-content" | "max-content" | "fit-content") {
+        return false;
+    }
+    if let Some(inner) = v
+        .strip_prefix("fit-content(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        return css_number::single(inner)
+            .filter(|d| d.unit != "%")
+            .and_then(|d| dimension_px(&d))
+            .is_some_and(|px| px > max);
+    }
+    match css_number::single(&v) {
+        Some(d) if d.unit == "%" => axis == "width" && d.value > 0.0,
+        Some(d) => dimension_px(&d).is_some_and(|px| px > max),
+        None => false,
     }
 }
 
@@ -824,7 +877,11 @@ fn percent_decode(s: &str) -> String {
 /// A style size in pixels (any CSS length unit, a viewport-sized `%`), or
 /// `None` for anything else. Finite for a clamped number (#1105).
 fn css_size_px(value: &str) -> Option<f32> {
-    let d = css_number::single(value)?;
+    dimension_px(&css_number::single(value)?)
+}
+
+/// One number and unit in pixels, by the same table as `css_size_px`.
+fn dimension_px(d: &css_number::Dimension) -> Option<f32> {
     let n = d.value;
     let px = match d.unit.as_str() {
         "" | "px" => n,
@@ -920,13 +977,12 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     // larger `min-` on that axis wins, or a `%` height that resolves to `auto` under an
                     // auto-height parent (#1013 review).
                     let axis = prop.trim_start_matches("max-");
-                    // A `min-` holds it open unless it's a tiny size, or a negative one, which a
-                    // browser ignores (#1109 review: `min-width:-1e39px` doesn't hold it open).
+                    // A `min-` holds it open only when it can really be larger than a tracker
+                    // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review).
                     let held_open = value.split(';').any(|d| {
                         d.split_once(':').is_some_and(|(p, v)| {
                             p.trim().eq_ignore_ascii_case(&format!("min-{axis}"))
-                                && css_size_px(split_important(v.trim()).0)
-                                    .is_none_or(|px| px > max)
+                                && holds_open(split_important(v.trim()).0, axis)
                         })
                     });
                     let auto_height = axis == "height" && val.trim_end().ends_with('%');

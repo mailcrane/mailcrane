@@ -211,7 +211,7 @@ impl Filter {
         let (want_key, want_value) = self.key_value();
         key.eq_ignore_ascii_case(want_key)
             && want_value.is_none_or(|w| value.trim().eq_ignore_ascii_case(w))
-            && (self != Filter::Label || label_named(value).is_some())
+            && (self != Filter::Label || value.trim().is_empty() || label_named(value).is_some())
     }
 }
 
@@ -267,6 +267,9 @@ pub fn parse_query(text: &str) -> SearchQuery {
         };
         let value = value.trim();
         let handled = match (key.to_ascii_lowercase().as_str(), value) {
+            // An empty `label:` is no colour filter, and the token goes (#1059); any other empty
+            // operator stays a word.
+            ("label", "") => true,
             (_, "") => false,
             ("from", v) => {
                 q.from.push(v.to_owned());
@@ -448,6 +451,30 @@ mod tests {
         assert_eq!(parse_date("2026-13-01"), None);
         assert_eq!(parse_date("2026-1-1"), Some(1_767_225_600));
         assert_eq!(parse_date("20261101"), None);
+    }
+
+    /// #1059 item 2: an empty `label:` is no colour filter, and the token goes; the chip treats
+    /// it as the filter, so picking a colour replaces it.
+    #[test]
+    fn an_empty_label_is_no_filter() {
+        let empty = parse_query("label:");
+        assert!(
+            empty.labels.is_empty() && empty.words.is_empty(),
+            "{empty:?}"
+        );
+        assert_eq!(empty, parse_query(""), "the same as an empty query");
+        let q = parse_query("label:  invoice");
+        assert_eq!(q.words, ["invoice"]);
+        assert!(q.labels.is_empty());
+        assert_eq!(
+            with_filter(
+                "lunch label:",
+                Filter::Label,
+                Some(label_key(ColourLabel::Work))
+            ),
+            "lunch label:work"
+        );
+        assert_eq!(with_filter("lunch label:", Filter::Label, None), "lunch");
     }
 
     #[test]
