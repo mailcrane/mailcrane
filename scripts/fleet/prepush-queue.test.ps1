@@ -63,13 +63,10 @@ try {
         $end = $sh.IndexOf("`nfi`n", $start) + 4
         $found = $start -ge 0 -and $end -gt $start
         Check $found "prepush.sh has the queued-run check"
-        # Its hook detection (#1146): two arguments mean the git pre-push hook.
-        $detect = [regex]::Match($sh, '(?m)^hook=0\n\[ "\$#" -eq 2 \] && hook=1\n')
-        Check $detect.Success "prepush.sh tells the hook (two arguments) from a hand run"
-        $found = $found -and $detect.Success
+
     }
     if ($bash -and $found) {
-        $check = $detect.Value + $sh.Substring($start, $end - $start)
+        $check = $sh.Substring($start, $end - $start)
         $unix = $dir -replace '\\', '/'
         [IO.File]::WriteAllText("$dir\shgh", "#!/bin/bash`ncase `"`$FAKE_STATUS`" in fail) exit 1 ;; esac`ncase `" `$* `" in *' --workflow ci.yml '*) ;; *) echo 'completed https://example.invalid/qa-gate'; exit 0 ;; esac`necho `"`$FAKE_STATUS $url`"`n", (New-Object Text.UTF8Encoding $false))
         [IO.File]::WriteAllText("$dir\check.sh", "git() { echo some-branch; }`n" + $check + "echo PASSED`n", (New-Object Text.UTF8Encoding $false))
@@ -99,20 +96,22 @@ try {
             [IO.File]::WriteAllText("$dir\refs.txt", $case[0] + "`n", (New-Object Text.UTF8Encoding $false))
             $savedPref = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            $out = (& $bash -c "sh '$unix/check.sh' origin https://github.com/mailcrane/mailcrane.git < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            # As the new hook (MAILCRANE_PREPUSH_HOOK=1) and as one installed before #1146 (no mark): the same.
+            $out = (& $bash -c "MAILCRANE_PREPUSH_HOOK=1 sh '$unix/check.sh' < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $old = (& $bash -c "sh '$unix/check.sh' < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
             $code = $LASTEXITCODE
             $ErrorActionPreference = $savedPref
-            $ok = if ($case[1] -eq 1) { $code -eq 1 -and $out -match "refused \(rule 130\): other's" } else { $code -eq 0 -and $out -match 'PASSED' }
+            $ok = if ($case[1] -eq 1) { $code -eq 1 -and $out -match "refused \(rule 130\): other's" -and $old -match "refused \(rule 130\): other's" } else { $code -eq 0 -and $out -match 'PASSED' -and $old -match 'PASSED' }
             Check $ok "prepush.sh as the hook: $($case[2]) (exit $code): $out"
         }
-        # #1146: run by hand (no arguments, or a base) with stdin an open pipe that never closes, it doesn't
-        # read stdin: it finishes at once, checking the checked-out branch (some-branch, queued here).
+        # #1146: run by hand (no arguments, or a base) with stdin an open pipe that never closes, it waits at
+        # most 2 s for refs, then checks the checked-out branch (some-branch, queued here).
         foreach ($args1 in @('', 'origin/main')) {
             $savedPref = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
             $started = Get-Date
             # Process substitution: the shell doesn't wait for the never-ending writer (a pipe would).
-            $out = (& $bash -c "timeout 20 sh '$unix/check.sh' $args1 < <(sleep 60 2>/dev/null)" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $out = (& $bash -c "timeout 20 sh '$unix/check.sh' $args1 < <(sleep 25 2>/dev/null)" 2>&1 | ForEach-Object { "$_" }) -join "`n"
             $code = $LASTEXITCODE
             $took = ((Get-Date) - $started).TotalSeconds
             $ErrorActionPreference = $savedPref

@@ -16,30 +16,35 @@
 # MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for.
 #
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
-# As the git pre-push hook it gets git's two arguments, the remote's name and URL, and the pushed refs on
-# stdin; only then is stdin read (#1146: a run by hand, in the background or by an agent may have an open
-# stdin pipe that never closes, and reading it would wait forever).
+# The git pre-push hook gives it the pushed refs on stdin and sets MAILCRANE_PREPUSH_HOOK=1; then stdin is
+# read in full. Otherwise (#1146) stdin is read for at most 2 seconds: a hook installed before #1146 still
+# delivers its refs at once, while a run by hand, in the background or by an agent with an open stdin pipe
+# that never closes moves on instead of waiting forever.
 set -eu
 
-hook=0
-[ "$#" -eq 2 ] && hook=1
-
 # Rule 130 (#1051): one read of each pushed branch's newest CI run. As the git
-# pre-push hook (two arguments), the branches are the refs git is pushing (on
-# stdin): a tag or a branch deletion checks nothing. Run by hand, it's the
-# checked-out branch, and stdin is never read (#1146).
+# pre-push hook, the branches are the refs git is pushing (on stdin): a tag or
+# a branch deletion checks nothing. Run by hand, it's the checked-out branch.
 # A run that can't be read (no gh, no network, a detached HEAD) never blocks.
 if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
     gh_cmd=${PREPUSH_GH:-gh}
     branches=""
     had_refs=0
-    if [ "$hook" = 1 ]; then
+    refs=""
+    if [ "${MAILCRANE_PREPUSH_HOOK:-}" = 1 ]; then
+        refs=$(cat)
+    elif [ ! -t 0 ] && command -v timeout >/dev/null 2>&1; then
+        refs=$(timeout 2 cat 2>/dev/null || true)
+    fi
+    if [ -n "$refs" ]; then
         while read -r _lref lsha rref _rsha; do
             [ -n "${rref:-}" ] || continue
             had_refs=1
             case "$lsha" in *[!0]*) ;; *) continue ;; esac
             case "$rref" in refs/heads/*) branches="$branches ${rref#refs/heads/}" ;; esac
-        done
+        done <<EOF
+$refs
+EOF
     fi
     if [ "$had_refs" = 0 ]; then
         current=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
@@ -66,8 +71,7 @@ KTLINT_VERSION=1.5.0
 KTLINT_SHA256=a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d
 KTLINT_URL="https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/$KTLINT_VERSION/ktlint-cli-$KTLINT_VERSION-all.jar"
 
-# The hook's arguments are the remote, not a base.
-if [ "$hook" = 1 ]; then base=origin/main; else base=${1:-origin/main}; fi
+base=${1:-origin/main}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
