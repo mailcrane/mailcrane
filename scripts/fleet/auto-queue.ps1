@@ -7,8 +7,10 @@ The lead's merge step, run automatically by .github/workflows/auto-queue.yml. Fo
 fleet PR (into main or website) it checks, in order:
 
 1. it has the `fleet` label, and no `wip` or `hold`;
-2. it isn't already in the merge queue or set to auto-merge (nothing to do; queueing again would only
-   repeat the request);
+2. it isn't already in the merge queue or set to auto-merge. One that is, on a head newer than the arm, is
+   re-checked (#1111): without review's clearance (and QA's pass for android/) on that head, auto-merge goes
+   off and it leaves the queue, with one note. One armed on its current head (by hand, or merge.ps1) is left
+   alone, as before;
 3. review cleared its current head: the commit status `mailbot-review/cleared` is success on that SHA,
    set by the fleet's account. That status is the only clearance: it needs write access, so nobody
    outside can fake one on this public repository, and it belongs to the commit, so it can't go stale
@@ -65,8 +67,9 @@ query($o: String!, $n: String!) {
       nodes {
         id number baseRefName headRefOid isDraft
         labels(first: 30) { nodes { name } }
-        files(first: 100) { nodes { path } }
-        mergeQueueEntry { state }
+        files(first: 100) { totalCount nodes { path } }
+        commits(last: 1) { nodes { commit { committedDate } } }
+        mergeQueueEntry { state enqueuedAt }
         autoMergeRequest { enabledAt }
         timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
           nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } }
@@ -134,8 +137,10 @@ function Get-ArmedProblem($Pr) {
     }
     if (-not (& $passed $ReviewStatusContext)) { return "review hasn't cleared its head $short" }
     $paths = @($Pr.files.nodes | ForEach-Object { "$($_.path)" })
-    # merge.ps1 and ci-ok's queue gate count a cut-short list the same way.
-    $android = $paths.Count -ge 100 -or @($paths | Where-Object { $_ -like 'android/*' }).Count -gt 0
+    # A list cut short (more files than listed) may hide android/ ones, as merge.ps1 counts it; never into
+    # website, whose own rule keeps a PR to website/ and changelog fragments.
+    $cutShort = $Pr.baseRefName -ne 'website' -and [int]$Pr.files.totalCount -gt $paths.Count
+    $android = $cutShort -or @($paths | Where-Object { $_ -like 'android/*' }).Count -gt 0
     if ($android -and -not (& $passed $QaStatusContext)) { return "QA hasn't passed its head $short" }
     return $null
 }
@@ -161,19 +166,41 @@ function Clear-Armed($Pr, [string] $Why) {
     $marker = "<!-- $DisarmMarker $($Pr.headRefOid) -->"
     $raw = Invoke-Gh @('pr', 'view', "$n", '--repo', $Repo, '--json', 'comments')
     if ($null -eq $raw) { return }
-    if (@((($raw | ConvertFrom-Json).comments) | Where-Object { "$($_.body)".Contains($marker) }).Count -gt 0) { return }
+    # One note per head, whichever of the two wrote it (the head-moved job's marker counts too).
+    $other = "<!-- $HeadMovedMarker $($Pr.headRefOid) -->"
+    if (@((($raw | ConvertFrom-Json).comments) | Where-Object { "$($_.body)".Contains($marker) -or "$($_.body)".Contains($other) }).Count -gt 0) { return }
     Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so $($done -join ' and ') until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
 }
 
-# The markers of auto-queue's own dequeues (this script's and the head-moved job's): a removal made by one of
-# them for the current head is no ejection (#1111).
+# The markers of auto-queue's own dequeues (this script's and the head-moved job's): the removal `$At` was
+# auto-queue's own when one of their notes for this head was posted within two minutes of it, by a bot (the
+# app or github-actions) or the fleet's account (#1111). Anyone else's comment, or an old note, never counts
+# (rule 96): a later real ejection of the same head is still one.
 $DisarmMarker = 'auto-queue-disarmed'
 $HeadMovedMarker = 'auto-queue-head-moved'
-function Test-OwnDequeue([int] $Number, [string] $Head) {
+function Test-OwnDequeue([int] $Number, [string] $Head, [datetime] $At) {
     $raw = Invoke-Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'comments')
     if ($null -eq $raw) { return $false }
-    $bodies = @((($raw | ConvertFrom-Json).comments) | ForEach-Object { "$($_.body)" })
-    return @($bodies | Where-Object { $_.Contains("<!-- $DisarmMarker $Head -->") -or $_.Contains("<!-- $HeadMovedMarker $Head -->") }).Count -gt 0
+    foreach ($c in @(($raw | ConvertFrom-Json).comments)) {
+        $body = "$($c.body)"
+        if (-not ($body.Contains("<!-- $DisarmMarker $Head -->") -or $body.Contains("<!-- $HeadMovedMarker $Head -->"))) { continue }
+        $login = "$($c.author.login)"
+        if (-not ($login -eq 'github-actions' -or $login -match '\[bot\]$' -or $login -match '^app/' -or $login -eq "$account".Trim())) { continue }
+        if (-not $c.createdAt) { continue }
+        $gap = ([datetime]$c.createdAt).ToUniversalTime() - $At
+        if ([math]::Abs($gap.TotalMinutes) -le 2) { return $true }
+    }
+    return $false
+}
+
+# Whether the PR's head is newer than its arm or queue entry: a push after merge.ps1 queued it (#1111). One
+# armed on its current head (by hand, or merge.ps1) is left alone: the maintainer and the fleet share one
+# account, so the arm's author can't tell them apart. Unknown times count as newer.
+function Test-MovedSinceArmed($Pr) {
+    $armed = if ($Pr.autoMergeRequest.enabledAt) { $Pr.autoMergeRequest.enabledAt } else { $Pr.mergeQueueEntry.enqueuedAt }
+    $committed = @($Pr.commits.nodes)[0].commit.committedDate
+    if (-not $armed -or -not $committed) { return $true }
+    return ([datetime]$committed).ToUniversalTime() -gt ([datetime]$armed).ToUniversalTime()
 }
 
 $errors = 0
@@ -187,6 +214,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
     if ($labels -notcontains 'fleet') { Write-Output "auto-queue: #$n skipped: no fleet label."; continue }
     if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
         # Re-checked on its current head, not skipped, held or not (#1111).
+        if (-not (Test-MovedSinceArmed $pr)) { Write-Output "auto-queue: #$n skipped: already queued (armed on this head)."; continue }
         $why = Get-ArmedProblem $pr
         if (-not $why) { Write-Output "auto-queue: #$n skipped: already queued."; continue }
         if ($why -eq '?') { Write-Output "auto-queue: #$n skipped: queued, and its head's statuses can't be read this run."; continue }
@@ -217,7 +245,7 @@ foreach ($pr in ($prs | Sort-Object number)) {
             Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
     # auto-queue's own dequeue of this head (a re-check, or the head-moved job) isn't an ejection (#1111).
     if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt -and
-        -not (Test-OwnDequeue $n "$($pr.headRefOid)")) {
+        -not (Test-OwnDequeue $n "$($pr.headRefOid)" ([datetime]$removed.createdAt).ToUniversalTime())) {
         Write-Output "auto-queue: #$n skipped: the merge queue removed it ($($removed.reason)) after review cleared $short; it needs a fix and a new clearance."
         # The label still on means this is the first run to see it: take it off and post the one note.
         if (-not $DryRun -and $labels -contains 'review-cleared') {

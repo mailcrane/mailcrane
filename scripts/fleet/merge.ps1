@@ -96,7 +96,7 @@ function Get-FirstFailedStep($Check) {
 $owner, $name = $Repo.Split('/', 2)
 
 $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
-    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable,body')
+    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,changedFiles,statusCheckRollup,mergeable,body')
 if (-not $json) { Exit-Error "can't read #$Pr (gh pr view failed)." }
 $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
@@ -208,17 +208,19 @@ if ($website) {
     }
 }
 $android = @($files | Where-Object { $_ -like 'android/*' })
-# gh lists at most 100 files: a list that long may hide android/ ones, so it needs QA too, as ci-ok's queue
-# gate and auto-queue's re-check count it (#1111), or a PR would be queued and dequeued in turn.
-$cutShort = $files.Count -ge 100
+# gh lists at most 100 files: a list cut short (changedFiles above the files listed) may hide android/ ones,
+# so it needs QA too, as auto-queue's re-check counts it (#1111), or a PR would be queued and dequeued in
+# turn. Never into website, whose rule above keeps a PR to website/ and changelog fragments.
+$cutShort = -not $website -and [int]$info.changedFiles -gt $files.Count
 if ($android.Count -gt 0 -or $cutShort) {
     # QA's pass on this exact head (#762): a label belongs to the PR, not to the commit QA tested.
     $qaPass = Get-QaPass $Repo $head $me.Trim()
     if (-not $qaPass) {
-        $what = if ($android.Count -gt 0) { "it changes $($android.Count) file(s) under android/" } else { "its 100-file list may hide android/ files" }
+        $what = if ($android.Count -gt 0) { "it changes $($android.Count) file(s) under android/" } else { "its file list is cut short ($($files.Count) of $($info.changedFiles)) and may hide android/ files" }
         Exit-Refused "$what and QA hasn't passed this head: no $QaStatusContext status on $($head.Substring(0, 7)) (qa-pass.ps1 sets it)."
     }
-    Write-Output "merge: android/ changed; QA $($qaPass.Level) on this head."
+    $which = if ($android.Count -gt 0) { 'android/ changed' } else { 'file list cut short' }
+    Write-Output "merge: $which; QA $($qaPass.Level) on this head."
 }
 
 # 5. The head review cleared.

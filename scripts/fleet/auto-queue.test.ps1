@@ -71,11 +71,12 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
 function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = '', [string] $Base = 'main',
-    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs')) {
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs'), [string] $Commit = '') {
     @{
         id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
-        files = @{ nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
+        commits = @{ nodes = @($(if ($Commit) { @{ commit = @{ committedDate = $Commit } } })) }
+        files = @{ totalCount = @($Files).Count; nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
         mergeQueueEntry = $Queue; autoMergeRequest = $Auto
         timelineItems = @{ nodes = $Removed }
     }
@@ -125,20 +126,25 @@ $nodes = @(
     (New-Node 27 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' } -Files @('android/app/B.kt')),     # armed android with QA on its head: left alone
     (New-Node 28 -Queue @{ state = 'QUEUED' }),                                                    # queued, statuses unreadable: left alone this run
     (New-Node 29 -Labels @('fleet', 'hold') -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),        # armed and held, head not cleared: disarmed all the same
-    (New-Node 30 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'removed' }))  # auto-queue's own dequeue: queued again
+    (New-Node 30 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'removed' })),  # auto-queue's own dequeue: queued again
+    (New-Node 31 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' })),  # an outsider's marker: still an ejection
+    (New-Node 32 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z')    # armed on its current head (by hand): left alone
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..30) { Write-Pr $n }
+foreach ($n in 1..32) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
 Write-Pr 7 -Body "Depends on #98 and depends on other/repo#5`nSelf-review: done (0 findings, 0 fixed)"
-foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26, 30) { Write-Status (Head $n) }
+foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26, 30, 31) { Write-Status (Head $n) }
 'x' | Set-Content (Join-Path $dir "status-fail-$(Head 28)")
-@{ comments = @(@{ body = "**auto-queue:** new head ...`n`n<!-- auto-queue-head-moved $(Head 30) -->" }) } | ConvertTo-Json -Depth 4 |
-    Set-Content -Encoding utf8 (Join-Path $dir 'comments-30.json')
+@{ comments = @(@{ body = "**auto-queue:** new head ...`n`n<!-- auto-queue-head-moved $(Head 30) -->"; author = @{ login = 'github-actions' }; createdAt = '2026-11-28T20:20:30Z' }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-30.json')
+# #31: the same marker, but pasted by an outsider: the removal is still an ejection (rule 96).
+@{ comments = @(@{ body = "<!-- auto-queue-head-moved $(Head 31) -->"; author = @{ login = 'an-outsider' }; createdAt = '2026-11-28T20:20:30Z' }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-31.json')
 # #24: cleared on the commit before (the status on the old head only). #25: cleared, QA only on the old head.
 # #27: cleared and QA passed on its head.
 Write-Status ('eeeeeee' + ('0' * 33))
@@ -195,6 +201,8 @@ try {
     Check ($out -match "#28 skipped: queued, and its head's statuses can't be read" -and @($lines -match '^(pr (merge|comment) 28 |dequeue id=PR_node_28)').Count -eq 0) "an unreadable status never disarms:`n$out"
     Check ($out -match "#29 disarmed: review hasn't cleared" -and @($lines -match '^pr merge 29 .*--disable-auto').Count -eq 1) 'an armed PR is re-checked even while held'
     Check (-not ($out -match '#30 skipped: the merge queue removed it') -and @($lines -match '^pr merge 30 ').Count -eq 1) "auto-queue's own dequeue of this head isn't an ejection:`n$out"
+    Check ($out -match '#31 skipped: the merge queue removed it \(failed_checks\)' -and @($lines -match '^pr merge 31 ').Count -eq 0) "an outsider's marker never forgives an ejection:`n$out"
+    Check ($out -match '#32 skipped: already queued \(armed on this head\)' -and @($lines -match '^pr (merge|comment) 32 ').Count -eq 0) "a PR armed on its current head is left alone:`n$out"
     Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
     Check ($out -match "#10 \| merge: #10 refused: it was opened by a-contributor") "a contributor's PR is refused"
     Check ($out -match '#11 skipped: the merge queue removed it \(merge_group_failure\)') 'an evicted PR is not queued again'
