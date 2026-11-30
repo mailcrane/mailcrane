@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ef7b313b4fcce6a917e4c656f31efc0a678153c23ae32639a9e7fd46587ae228 # shrinks to case = Case { session_only: [true, false], bump: false, mode: 0, upgrade_at: None, steps: [LocalSet(2, 0), Replay(0, false), Sync(1, 0)] }
