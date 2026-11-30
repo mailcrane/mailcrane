@@ -1,7 +1,7 @@
 # Keeps the task boxes in ROADMAP.md in step with the issues.
 #
-# When a roadmap issue ("[M1-04] …") is closed, reopened or retitled, once a
-# day, or when run by hand, this runs scripts/sync_roadmap.py. If ROADMAP.md
+# When a roadmap issue ("[M1-04] …") is closed, reopened or retitled, every 6
+# hours, or when run by hand, this runs scripts/sync_roadmap.py. If ROADMAP.md
 # needs changing it opens (or refreshes) one PR from the `bot/roadmap-sync`
 # branch and sets it to merge once CI passes. It never pushes to `main`, so
 # branch protection still applies.
@@ -39,7 +39,9 @@ on:
   issues:
     types: [opened, closed, reopened, edited]
   schedule:
-    - cron: "41 5 * * *"
+    # Every 6 hours, so the website's roadmap page, built from the app board (#1065), is never more than 6
+    # hours old; issue events refresh it sooner. Scheduled runs only happen from the default branch.
+    - cron: "41 */6 * * *"
   push:
     branches: [main]
     paths: [docs/privacy.md]
