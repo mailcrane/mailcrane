@@ -310,14 +310,9 @@ pub fn strip_comments(text: &str) -> String {
     out
 }
 
-/// Public suffixes with two labels that are common in mail. Without a full
-/// Public Suffix List, a domain directly under one of these is treated as
-/// an organisational domain of its own.
-pub const TWO_LABEL_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp",
-    "ne.jp", "or.jp", "com.br", "com.cn", "com.mx", "co.in", "co.za", "com.tr", "com.sg", "com.hk",
-    "co.kr", "com.ar", "com.tw",
-];
+/// Public suffixes with two labels that are common in mail (one list, in
+/// [`crate::org`], shared with mailcrane-jmap).
+pub use crate::org::TWO_LABEL_SUFFIXES;
 
 /// The organisational domain of `domain` (RFC 7489 §3.2), approximated
 /// without the full Public Suffix List: the last two labels, or three under
