@@ -17,7 +17,8 @@ and that branch may hold nothing `main` hasn't reviewed:
   resolved conflict), a commit with the `(cherry picked from commit <sha>)`
   line that `git cherry-pick -x` writes, naming a commit on `main`, where
   every line the pick adds or removes, file by file, is one that commit adds
-  or removes. The version bump is a commit that changes only the
+  or removes (a binary, mode-only or empty-file change has no lines to
+  compare, so it never counts). The version bump is a commit that changes only the
   `versionCode` and `versionName` lines of android/app/build.gradle.kts,
   plus what `release_notes.py --apply --fastlane` writes: CHANGELOG.md and
   the fastlane changelog, and deleting the used docs/changelog.d fragments
@@ -43,7 +44,10 @@ VERSION_LINE = re.compile(r"^\s*version(Code|Name)\s*=")
 
 
 def git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    # git writes paths as UTF-8 bytes whatever the locale; surrogateescape keeps any other byte.
+    return subprocess.run(
+        ["git", *args], capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False
+    )
 
 
 def git_out(*args: str) -> str:
@@ -60,38 +64,50 @@ def is_ancestor(commit: str, ref: str) -> bool:
 PICKED = re.compile(r"^\(cherry picked from commit ([0-9a-f]{7,40})\)$", re.MULTILINE)
 
 
+def raw_changes(commit: str) -> list[tuple[str, str, str, str]]:
+    """Each file `commit` changes, as (old mode, new mode, status letter, path). Read with `-z`, so
+    a path git would quote (non-ASCII, a tab, a quote) comes through as it is (#1097 review 3)."""
+    out = git_out("diff-tree", "-z", "-r", "--raw", "--no-renames", "--no-commit-id", "--root", commit)
+    fields = out.split("\0")
+    changes = []
+    for meta, path in zip(fields[0::2], fields[1::2]):
+        old_mode, new_mode, _, _, status = meta.lstrip(":").split(" ")
+        changes.append((old_mode, new_mode, status[:1], path))
+    return changes
+
+
 def file_statuses(commit: str) -> dict[str, str]:
     """Each file `commit` changes, with its status letter (A, M, D, ...)."""
-    out = git_out("diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "--root", commit)
-    statuses = {}
-    for line in out.splitlines():
-        status, _, path = line.partition("\t")
-        if path:
-            statuses[path] = status[:1]
-    return statuses
+    return {path: status for _, _, status, path in raw_changes(commit)}
 
 
 def changed_lines(commit: str) -> dict[str, Counter] | None:
-    """The lines `commit` adds (`+…`) and removes (`-…`), counted per file; None for a binary change."""
-    diff = git_out("diff-tree", "-p", "-U0", "--no-renames", "--no-commit-id", "-r", "--root", commit)
+    """The lines `commit` adds (`+…`) and removes (`-…`), counted per file. None when any file's
+    change isn't plain lines: binary, a mode change, a symlink or submodule, or no lines at all
+    (an empty file), since none of those could be compared line by line."""
     lines: dict[str, Counter] = {}
-    path = None
-    in_hunk = False
-    for line in diff.splitlines():
-        if line.startswith("diff --git "):
-            path, in_hunk = None, False
-        elif line.startswith("Binary files ") and not in_hunk:
+    for old_mode, new_mode, _, path in raw_changes(commit):
+        modes = {old_mode, new_mode} - {"000000"}
+        if len(modes) != 1 or not modes <= {"100644", "100755"}:
             return None
-        elif not in_hunk and line.startswith("--- "):
-            # The headers name the file: `--- a/x` (or /dev/null when added), then `+++ b/x` (or
-            # /dev/null when deleted). Inside hunks such lines are content.
-            path = line[6:] if line.startswith("--- a/") else None
-        elif not in_hunk and line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else path
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and path is not None and line.startswith(("+", "-")):
-            lines.setdefault(path, Counter())[line] += 1
+        # One file per diff, named by a literal pathspec, so no header has to be parsed for it.
+        diff = git_out(
+            "diff-tree", "-p", "-U0", "--no-renames", "--no-commit-id", "-r", "--root", commit,
+            "--", f":(literal){path}",
+        )
+        counted: Counter = Counter()
+        in_hunk = False
+        for line in diff.splitlines():
+            if line.startswith("@@"):
+                in_hunk = True
+            elif not in_hunk and line.startswith("Binary files "):
+                return None
+            elif in_hunk and line.startswith(("+", "-")):
+                # Inside hunks a `+++`/`---` line is content, not a header.
+                counted[line] += 1
+        if not counted:
+            return None
+        lines[path] = counted
     return lines
 
 

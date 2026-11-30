@@ -138,6 +138,40 @@ class ReleaseTagCheck(unittest.TestCase):
         tag = self.adjusted_pick(source)
         self.assertIn("neither a cherry-pick", self.problems(tag)[0])
 
+    def test_an_adjusted_pick_adding_a_file_with_a_quoted_name_is_refused(self) -> None:
+        # #1097 review round 3: git quotes "\303\211vil.kt" in diff headers, which left its lines
+        # unchecked; one real line of the source must not carry it through.
+        source = self.two_file_fix()
+        self.write("core/\u00c9vil.kt", "unreviewed()\n")
+        tag = self.adjusted_pick(source)
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_an_adjusted_pick_of_a_file_with_a_quoted_name_is_accepted(self) -> None:
+        self.git("switch", "-q", "main")
+        self.write("core/\u00c9t\u00e9.rs", "e1\ne2\n")
+        self.write("core/m.rs", "m1\n")
+        source = self.commit("a two-file fix with a non-ASCII name")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        self.write("core/\u00c9t\u00e9.rs", "e1\ne2\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"part of the fix\n\n(cherry picked from commit {source})")
+        tag = self.bump()
+        self.assertEqual(self.problems(tag), [])
+
+    def test_an_adjusted_pick_with_a_mode_change_is_refused(self) -> None:
+        source = self.two_file_fix()
+        self.write("core/n.rs", "n1\nn2\n")
+        self.git("add", "-A")
+        self.git("update-index", "--chmod=+x", "core/a.rs")
+        self.git("commit", "-q", "-m", f"part of the fix\n\n(cherry picked from commit {source})")
+        self.assertIn("neither a cherry-pick", self.problems(self.git("rev-parse", "HEAD"))[0])
+
+    def test_an_adjusted_pick_adding_an_empty_file_is_refused(self) -> None:
+        source = self.two_file_fix()
+        self.write("core/empty.rs", "")
+        tag = self.adjusted_pick(source)
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
     def test_a_bump_that_adds_a_fragment_is_refused(self) -> None:
         self.write("docs/changelog.d/9.fixed.md", "Unreviewed note.\n")
         tag = self.bump()
