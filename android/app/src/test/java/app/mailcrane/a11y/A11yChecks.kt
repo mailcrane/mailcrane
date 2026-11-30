@@ -79,7 +79,7 @@ fun ComposeContentTestRule.assertAccessible(
         c.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
         if (layouts.any { it.didOverflowHeight }) problems += "text cut off: ${node.describe()}"
         // Clipped sideways (#1050); an ellipsis is on purpose (one-line subjects and senders) and isn't counted.
-        if (layouts.any { it.didOverflowWidth && it.layoutInput.overflow == TextOverflow.Clip }) {
+        if (layouts.any(::clippedSideways)) {
             problems += "text clipped sideways: ${node.describe()}"
         }
         for (broken in layouts.flatMap(::brokenWords)) {
@@ -136,3 +136,11 @@ internal fun brokenWords(layout: TextLayoutResult): List<String> {
 }
 
 private const val SOFT_HYPHEN = '\u00AD'
+
+/**
+ * Whether [layout] is clipped sideways (#1050): a line wider than the text's own box, with `Clip` overflow. Not
+ * `didOverflowWidth`, which also holds for text that fits but was laid out against the full width it was offered.
+ */
+internal fun clippedSideways(layout: TextLayoutResult): Boolean =
+    layout.layoutInput.overflow == TextOverflow.Clip &&
+        (0 until layout.lineCount).any { layout.getLineRight(it) - layout.getLineLeft(it) > layout.size.width + 0.5f }

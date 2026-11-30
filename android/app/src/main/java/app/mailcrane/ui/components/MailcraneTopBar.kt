@@ -61,7 +61,8 @@ fun MailcraneTopBar(
 @Composable
 internal fun topBarHeight(subtitle: TextStyle? = null): Dp {
     val density = LocalDensity.current
-    val title = with(density) { MaterialTheme.typography.titleLarge.lineHeight.toDp() }
+    val titleLine = MaterialTheme.typography.titleLarge.lineHeight
+    val title = with(density) { titleLine.toDp() }
     val content =
         if (subtitle == null) {
             title + TITLE_PADDING * 2
