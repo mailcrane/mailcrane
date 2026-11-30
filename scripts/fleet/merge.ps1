@@ -75,16 +75,8 @@ function Exit-Error([string] $Why) {
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
 
-# Whether the fixes-only release window is open (#1018): RELEASE_WINDOW=1 in the environment (the repo
-# variable, which the auto-queue workflow passes), or an open issue labelled `release-window`. An answer
-# gh can't give counts as open: refusing a feature PR for a while is safe, letting it in isn't.
-function Test-ReleaseWindow([string] $Repo) {
-    if ("$env:RELEASE_WINDOW".Trim() -eq '1') { return $true }
-    $count = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'release-window', '--state', 'open',
-        '--limit', '1', '--json', 'number', '--jq', 'length')
-    if ($null -eq $count -or "$count".Trim() -eq '') { return $true }
-    return [int]"$count".Trim() -gt 0
-}
+# Test-ReleaseWindow (#1018, #1072).
+. (Join-Path $PSScriptRoot 'release-window.ps1')
 
 # The first step that failed in the workflow run behind a check. A failed CI job
 # cancels the rest of the run, which marks the failed job itself cancelled too,

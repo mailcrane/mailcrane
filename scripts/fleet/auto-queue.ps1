@@ -54,6 +54,7 @@ if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so 
 # -Once: no 5xx retry, for a comment, which a retry could post twice.
 function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'release-window.ps1')
 
 $query = @'
 query($o: String!, $n: String!) {
@@ -107,6 +108,10 @@ function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
     if (@($comments | Where-Object { "$($_.body)".Contains($marker) }).Count -gt 0) { return }
     Add-Comment $Number "**auto-queue:** cleared at $($Head.Substring(0, 7)), but not queued: $Reason It's tried again on every run; this note isn't repeated for this head (#871).`n`n$marker"
 }
+
+# The release window is the same for every PR: one gh call per run, and merge.ps1 takes the answer.
+$env:RELEASE_WINDOW = if (Test-ReleaseWindow $Repo) { '1' } else { '0' }
+$env:RELEASE_WINDOW_KNOWN = '1'
 
 $errors = 0
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).

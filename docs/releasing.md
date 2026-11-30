@@ -4,7 +4,7 @@ How a maintainer makes a signed release (M6-03, issue #70). The workflow is [.gi
 
 ## What happens on a tag
 
-Pushing a tag such as `v0.1.0` runs two jobs:
+Pushing a tag such as `v1.0.0-alpha.1` runs two jobs:
 
 1. **build** (no secrets): checks that the tag is on `main` (or on a `release/*` branch, for a hotfix) and matches the version in Gradle (`cargo xtask release-check`), runs `cargo xtask ci --strict`, builds the unsigned release APK and AAB (with `checkFreeDependencies`, so nothing non-free gets in) and the release notes from `docs/changelog.d/`.
 2. **sign** (the `release` environment): waits for a maintainer to approve it, signs the APK (`apksigner`) and AAB (`jarsigner`), writes `SHA256SUMS`, and makes a **draft** GitHub Release with the APK, AAB, checksums and notes. You read the draft and press Publish.
@@ -40,7 +40,7 @@ It asks for a password. A PKCS12 keystore uses the same password for the store a
 GitHub → the repository → **Settings → Environments → New environment**, named `release`:
 
 - **Required reviewers:** the maintainers. Each signing run then waits for one of you to approve it.
-- **Deployment branches and tags:** "Selected branches and tags", then add a **tag** rule `v*` and a **branch** rule `main`. Runs from other branches can't reach the secrets.
+- **Deployment branches and tags:** "Selected branches and tags", then add a **tag** rule `v*` and a **branch** rule `main`. Runs from other branches can't reach the secrets. A hotfix tag on a `release/*` branch is still a `v*` tag run, so it needs no other rule: never add a `release/*` branch rule, which would let any push to such a branch reach the key.
 - Optional but recommended: a repository ruleset (Settings → Rules → Rulesets) that lets only maintainers create tags matching `v*`.
 
 ### 4. Add the secrets to the environment
@@ -80,12 +80,12 @@ Actions → Release → **Run workflow** on `main`, approve the sign job, and ch
 
 ## Version numbers
 
-Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v0.1.0`, `v1.0.0-alpha.1`, `v0.1.0-rc.1`. In `android/app/build.gradle.kts`:
+Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v1.0.0-alpha.1`, `v1.0.0-rc.1`, `v1.0.0`. The first tag is `v1.0.0-alpha.1` or later: nightlies before any tag already use code 1000000, so `release-check` refuses anything lower (#1072). In `android/app/build.gradle.kts`:
 
-- `versionName` is the tag without the `v` (`0.1.0-rc.1`).
+- `versionName` is the tag without the `v` (`1.0.0-rc.1`).
 - `versionCode` is `MAJOR × 1000000 + MINOR × 10000 + PATCH × 100 + STAGE`, so MINOR and PATCH stay below 100. STAGE is N for `alpha.N` (N 1–39), 40 + N for `beta.N` (1–29), 70 + N for `rc.N` (1–28) and 99 for the release: `v1.0.0-alpha.2` → `1000002`, `v1.0.0-rc.1` → `1000071`, `v1.0.0` → `1000099`. Every tag gets its own code, in release order, so phones take each alpha, beta or candidate as an update, and the release replaces them. `cargo xtask release-check` refuses any other pre-release suffix.
 
-`cargo xtask release-check v0.1.0` checks both locally. A tag with Gradle values that don't match fails at once, before the long build.
+`cargo xtask release-check v1.0.0-alpha.1` checks both locally. A tag with Gradle values that don't match fails at once, before the long build.
 
 ## Making a release
 
@@ -93,18 +93,25 @@ Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v0.1.0`, `v
 2. Tag that merge commit on `main` and push the tag:
 
    ```powershell
-   git tag -a v0.1.0 -m "Mailcrane 0.1.0"
+   git tag -a v1.0.0-alpha.1 -m "Mailcrane 1.0.0-alpha.1"
    ```
 
    ```powershell
-   git push origin v0.1.0
+   git push origin v1.0.0-alpha.1
    ```
 
 3. Watch Actions → Release. When the build job has passed, approve the sign job.
 4. Open the draft release, read the notes, check that the APK, AAB and `SHA256SUMS` are attached, and publish it. Tags with a `-` are marked as pre-releases.
-5. Optional check on your own computer: `sha256sum -c SHA256SUMS`, and `apksigner verify --print-certs mailcrane-0.1.0.apk` shows the digest from step 5 of the setup.
+5. Optional check on your own computer: `sha256sum -c SHA256SUMS`, and `apksigner verify --print-certs mailcrane-1.0.0-alpha.1.apk` shows the digest from step 5 of the setup.
 
-**A hotfix to a shipped alpha** (#1018, #1072), when `main` can't be tagged yet: make a short `release/<version>` branch from the shipped tag, cherry-pick the fix from `main` onto it, and tag that branch's commit. The build accepts a tag on `release/*` as well as on `main`. The first time, the maintainer adds a **branch** rule `release/*` to the `release` environment's deployment rules (step 3), or the sign job can't reach the secrets.
+**A hotfix to a shipped alpha** (#1018, #1072), when `main` can't be tagged yet. The hotfix takes the next number after the newest tag (`alpha.4` after `alpha.3`), and `main`'s next release takes the one after that (`alpha.5`), which is also what the nightlies then lead up to.
+
+1. Merge the fix into `main` first, as usual.
+2. Make a branch `release/<hotfix version>` from the shipped tag and cherry-pick the fix's commit (`git switch -c release/1.0.0-alpha.4 v1.0.0-alpha.3`, then `git cherry-pick -x <commit>`).
+3. On that branch, one commit that only sets `versionName` and `versionCode` for the hotfix and runs `python scripts/release_notes.py <version> --apply --fastlane <versionCode>`. Push the branch, then tag that commit and push the tag as in step 2 above.
+4. Afterwards, a PR on `main` that adds the hotfix's `CHANGELOG.md` section and removes the fragments it used, so `main`'s next release doesn't list the fix again.
+
+The build accepts a tag on a `release/*` branch only when everything on it besides the shipped release is a cherry-pick of a commit on `main` or that version-bump commit. A pick that needed adjusting (a resolved conflict, other lines around it) still counts when it was made with `git cherry-pick -x`, whose `(cherry picked from commit …)` line names a commit on `main`, and it changes only files that commit changed, with no merge commits (`scripts/release_tag_check.py`). So nothing `main` hasn't reviewed reaches the release key, whoever can push the branch.
 
 If the release job fails, fix the cause on `main` and tag again with a new PATCH, or delete the tag and the draft and push the tag again. Re-running a failed sign job replaces the files on the existing draft and keeps its text.
 
@@ -117,7 +124,7 @@ If the release job fails, fix the cause on `main` and tag again with a new PATCH
 3. **sign** runs in the `nightly` environment with the **development key** that the earlier test builds used, never the release key. It only downloads the APK, then zipaligns and signs it. Without the secrets it prints "No test build published" and stops.
 4. **publish** (no secrets, `main` only) makes a pre-release named `test-build-<YYYYMMDD>-nightly` with the APK, its SHA-256 and the commits since the last test build. It's never a `v*` tag, a normal release or "latest". Then it deletes test builds beyond the newest 7 (`scripts/prune_test_builds.py`, which can only delete `test-build-*` pre-releases; `--dry-run` lists what it would delete).
 
-The APK's `versionName` is the release it leads up to, `<next pre-release>-nightly.<YYYYMMDD>` (`1.0.0-alpha.2-nightly.20261129` after `v1.0.0-alpha.1`; `1.0.0-alpha.1-nightly.…` before any tag), and its `versionCode` is one below that release's, so the release installs over every nightly before it (`cargo xtask nightly-version`, #1072).
+The APK's `versionName` is the release it leads up to, `<next pre-release>-nightly.<YYYYMMDD>` (`1.0.0-alpha.2-nightly.20261129` after `v1.0.0-alpha.1`; `1.0.0-alpha.1-nightly.…` before any tag), and its `versionCode` is one below that release's, so the codes follow release order (`cargo xtask nightly-version`, #1072). Right after `alpha.N` is tagged, that night's code equals `alpha.N`'s. That doesn't matter: nightlies are signed with the development key, so a release never installs over a nightly or the other way round.
 
 A development-key build installs over earlier test builds, not over a store or release version.
 
@@ -131,6 +138,15 @@ A development-key build installs over earlier test builds, not over a store or r
 3. Start **Run workflow** once on `main` and check that a `test-build-…-nightly` pre-release appears.
 
 To stop nightly builds, disable the workflow (Actions → Nightly test build → ⋯ → Disable workflow) or delete the environment's secrets.
+
+## The fixes-only window
+
+For a few days before an alpha tag (#1018), `main` takes only fixes: the merge queue then refuses any PR without the `bug` label (`scripts/fleet/merge.ps1`; `website` PRs aren't affected). Open the window either way:
+
+- **Label an issue:** put the `release-window` label on the alpha's tracking issue. The window is open while any open issue carries it, so closing the issue or removing the label closes it.
+- **Set the variable:** Settings → Secrets and variables → Actions → Variables, `RELEASE_WINDOW` = `1`. Delete it, or set it to `0`, to close the window. The auto-queue workflow reads it.
+
+Dev seats add `bug` to a PR that fixes a bug, so it can still merge while the window is open. Close the window once the tag is pushed.
 
 ## Checklist
 

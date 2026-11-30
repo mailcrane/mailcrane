@@ -96,6 +96,8 @@ jobs:
           private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+          # merge.ps1 lists issues labelled release-window (#1072).
+          permission-issues: read
 
       - name: Say why nothing is queued
         if: steps.app.outcome != 'success'

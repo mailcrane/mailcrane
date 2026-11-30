@@ -96,20 +96,15 @@ jobs:
             echo "::notice title=Not signed::Pull request run: the release build is checked but never signed."
           fi
 
-      - name: Tag is on main or a release branch
+      - name: Tag is on main, or a hotfix of main's commits
         if: github.event_name == 'push'
         run: |
-          # Trunk-based (#1018, #1072): a release is a tag on a tested main commit. A hotfix to
-          # a shipped alpha is tagged on a short release/* branch (docs/releasing.md).
+          # Trunk-based (#1018, #1072): a release is a tag on a tested main commit. A hotfix is
+          # tagged on a short release/* branch that holds only cherry-picks of main's commits and
+          # the version bump, so nothing main hasn't reviewed reaches the release key
+          # (scripts/release_tag_check.py, docs/releasing.md).
           git fetch --no-tags origin main '+refs/heads/release/*:refs/remotes/origin/release/*'
-          for ref in origin/main $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/release/); do
-            if git merge-base --is-ancestor "$GITHUB_SHA" "$ref"; then
-              echo "$GITHUB_REF_NAME is on $ref."
-              exit 0
-            fi
-          done
-          echo "::error::$GITHUB_REF_NAME points at a commit that is on neither main nor a release/* branch. Tag a commit on main (or on release/* for a hotfix)."
-          exit 1
+          python3 scripts/release_tag_check.py "$GITHUB_SHA"
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -159,8 +154,8 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
 
       # A nightly names the release it leads up to (#1018, #1072): <next pre-release>-nightly.<date>,
-      # with a versionCode one below it, so that release installs over every nightly before it.
-      # Written into this working copy only; nothing is committed.
+      # with a versionCode one below that release's, so the codes stay in release order. Written
+      # into this working copy only; nothing is committed.
       - name: Nightly version
         if: inputs.nightly
         working-directory: core

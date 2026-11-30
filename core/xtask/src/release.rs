@@ -48,7 +48,7 @@ fn stage_of(pre: &str) -> Option<u32> {
 /// Parses `vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N]`.
 pub fn parse_tag(tag: &str) -> Result<Version, Error> {
     let bad = |why: &str| {
-        format!("bad release tag `{tag}`: {why} (expected vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N], e.g. v0.1.0 or v0.1.0-rc.1)")
+        format!("bad release tag `{tag}`: {why} (expected vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N], e.g. v1.0.0 or v1.0.0-rc.1)")
     };
     let name = tag.strip_prefix('v').ok_or_else(|| bad("no leading `v`"))?;
     let (core, pre) = match name.split_once('-') {
@@ -136,6 +136,14 @@ pub fn read_gradle(text: &str) -> Result<(u32, String), Error> {
 /// Compares the tag with the Gradle file's text.
 pub fn check(tag: &str, gradle: &str) -> Result<Version, Error> {
     let want = parse_tag(tag)?;
+    let first = parse_tag(&format!("v{FIRST_RELEASE}"))?.code;
+    if want.code < first {
+        return Err(format!(
+            "tag {tag} is below v{FIRST_RELEASE}: releases start there, because nightly builds already \
+             use versionCodes from {} and the codes must keep rising (#1072)",
+            first.saturating_sub(1)
+        ));
+    }
     let (code, name) = read_gradle(gradle)?;
     let mut problems = Vec::new();
     if name != want.name {
@@ -163,7 +171,7 @@ pub fn check(tag: &str, gradle: &str) -> Result<Version, Error> {
 /// The command: `cargo xtask release-check <tag>`.
 pub fn run(ctx: &Ctx, mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let tag = args.next().ok_or_else(|| {
-        "release-check needs a tag, e.g. `cargo xtask release-check v0.1.0`".to_string()
+        "release-check needs a tag, e.g. `cargo xtask release-check v1.0.0-alpha.1`".to_string()
     })?;
     if let Some(extra) = args.next() {
         return Err(format!("release-check takes one tag; unexpected `{extra}`"));
@@ -179,45 +187,74 @@ pub fn run(ctx: &Ctx, mut args: impl Iterator<Item = String>) -> Result<(), Erro
     Ok(())
 }
 
-/// The release a nightly build leads up to (#1018, #1072): the alpha after
-/// `last` (the newest `v*` tag), or `1.0.0-alpha.1` before any tag. After
-/// `alpha.N` it's `alpha.N+1`; after a beta or release candidate, the next of
-/// those; after a release, the next patch's first alpha.
+/// The first release tag (without its `v`). Nightlies before any tag lead up
+/// to it, and release-check refuses anything below it, so versionCodes only
+/// ever rise (#1072).
+pub const FIRST_RELEASE: &str = "1.0.0-alpha.1";
+
+/// The release a nightly build leads up to (#1018, #1072): the one after
+/// `last` (the newest `v*` tag), or [`FIRST_RELEASE`] before any tag. After
+/// `alpha.N` it's `alpha.N+1`, and likewise for beta and rc. Past a stage's
+/// last number (alpha.39, beta.29, rc.28) it's the next stage's first, and
+/// after rc.28 the release itself. After a release it's the next patch's
+/// first alpha, or the next MINOR's (MAJOR's) when PATCH (and MINOR) is 99.
 pub fn next_prerelease(last: Option<&str>) -> Result<String, Error> {
     let Some(last) = last else {
-        return Ok("1.0.0-alpha.1".to_owned());
+        return Ok(FIRST_RELEASE.to_owned());
     };
     parse_tag(last)?;
-    let name = last.trim_start_matches('v');
+    let name = last.strip_prefix('v').unwrap_or(last);
     let (core, pre) = match name.split_once('-') {
         Some((c, p)) => (c, Some(p)),
         None => (name, None),
     };
-    match pre.and_then(|p| p.split_once('.')) {
+    let next = match pre.and_then(|p| p.split_once('.')) {
         Some((stage, n)) => {
             let n: u32 = n
                 .parse()
                 .map_err(|_| format!("bad pre-release in {last}"))?;
-            Ok(format!("{core}-{stage}.{}", n.saturating_add(1)))
+            let same_stage = format!("{core}-{stage}.{}", n.saturating_add(1));
+            if parse_tag(&format!("v{same_stage}")).is_ok() {
+                same_stage
+            } else {
+                match stage {
+                    "alpha" => format!("{core}-beta.1"),
+                    "beta" => format!("{core}-rc.1"),
+                    _ => core.to_owned(),
+                }
+            }
         }
         None => {
-            let mut parts = core.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-            let (major, minor, patch) = (
-                parts.next().unwrap_or(0),
-                parts.next().unwrap_or(0),
-                parts.next().unwrap_or(0),
-            );
-            Ok(format!(
-                "{major}.{minor}.{}-alpha.1",
-                patch.saturating_add(1)
-            ))
+            let parts: Vec<u32> = core
+                .split('.')
+                .map(|p| {
+                    p.parse::<u32>()
+                        .map_err(|_| format!("bad version in {last}"))
+                })
+                .collect::<Result<_, _>>()?;
+            let [major, minor, patch] = parts.as_slice() else {
+                return Err(format!("bad version in {last}"));
+            };
+            let core = if *patch < 99 {
+                format!("{major}.{minor}.{}", patch + 1)
+            } else if *minor < 99 {
+                format!("{major}.{}.0", minor + 1)
+            } else {
+                format!("{}.0.0", major.saturating_add(1))
+            };
+            format!("{core}-alpha.1")
         }
-    }
+    };
+    // Past every limit (MAJOR 2099) there's no next release to name.
+    parse_tag(&format!("v{next}"))?;
+    Ok(next)
 }
 
 /// A nightly build's `versionName` and `versionCode` (#1072):
 /// `<next pre-release>-nightly.<date>`, and one below that release's code, so
-/// the release itself always installs over the nightlies before it.
+/// codes follow release order. Right after `alpha.N` is tagged, the nightly's
+/// code equals alpha.N's. Nightlies are signed with the development key, so
+/// neither installs over the other; the codes only keep the nightlies in order.
 pub fn nightly_version(last: Option<&str>, date: &str) -> Result<(String, u32), Error> {
     if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("the date must be YYYYMMDD, not `{date}`"));
@@ -240,18 +277,18 @@ pub fn newest_tag<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<&'a str
 /// build's working copy (never committed).
 pub fn with_version(gradle: &str, name: &str, code: u32) -> Result<String, Error> {
     read_gradle(gradle)?;
+    let sets = |t: &str, key: &str| {
+        t.strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
     let out: Vec<String> = gradle
         .lines()
         .map(|line| {
-            let indent = &line[..line.len() - line.trim_start().len()];
             let t = line.trim_start();
-            if t.starts_with("versionCode")
-                && t["versionCode".len()..].trim_start().starts_with('=')
-            {
+            let indent = line.strip_suffix(t).unwrap_or_default();
+            if sets(t, "versionCode") {
                 format!("{indent}versionCode = {code}")
-            } else if t.starts_with("versionName")
-                && t["versionName".len()..].trim_start().starts_with('=')
-            {
+            } else if sets(t, "versionName") {
                 format!("{indent}versionName = \"{name}\"")
             } else {
                 line.to_owned()
@@ -275,7 +312,12 @@ pub fn run_nightly(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<(), 
     let mut args = args;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--date" => date = args.next(),
+            "--date" => {
+                let d = args
+                    .next()
+                    .ok_or_else(|| "nightly-version: --date needs YYYYMMDD".to_owned())?;
+                date = Some(d);
+            }
             "--apply" => apply = true,
             other => return Err(format!("nightly-version: unexpected `{other}`")),
         }
@@ -283,19 +325,19 @@ pub fn run_nightly(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<(), 
     let date = match date {
         Some(d) => d,
         None => {
-            let out = std::process::Command::new("date")
-                .args(["-u", "+%Y%m%d"])
-                .output()
-                .map_err(|e| format!("date: {e}"))?;
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| format!("the clock is before 1970: {e}"))?
+                .as_secs();
+            utc_date(secs)
         }
     };
-    let tags = std::process::Command::new("git")
-        .args(["tag", "--list", "v*"])
-        .current_dir(&ctx.root)
-        .output()
-        .map_err(|e| format!("git tag: {e}"))?;
-    let tags = String::from_utf8_lossy(&tags.stdout).into_owned();
+    // A failing `git tag` must not look like "no tag yet".
+    let tags = command_output(
+        std::process::Command::new("git")
+            .args(["tag", "--list", "v*"])
+            .current_dir(&ctx.root),
+    )?;
     let last = newest_tag(tags.lines().map(str::trim));
     let (name, code) = nightly_version(last, &date)?;
     say(format_args!(
@@ -309,6 +351,36 @@ pub fn run_nightly(ctx: &Ctx, args: impl Iterator<Item = String>) -> Result<(), 
             .map_err(|e| format!("writing {}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// The UTC date of `secs` after the Unix epoch, as YYYYMMDD, without an
+/// outside `date` (absent on Windows). Howard Hinnant's days-to-civil
+/// algorithm.
+fn utc_date(secs: u64) -> String {
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX / 2) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}")
+}
+
+/// A command's stdout, or an error with its stderr when it can't start or fails.
+fn command_output(cmd: &mut std::process::Command) -> Result<String, Error> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let out = cmd.output().map_err(|e| format!("{name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{name} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -332,6 +404,26 @@ mod tests {
             Ok("1.0.1-alpha.1")
         );
         assert!(next_prerelease(Some("v1.0")).is_err());
+        // #1097 review: past a stage's last number, the next stage or the
+        // release; past PATCH (MINOR) 99, the next MINOR (MAJOR).
+        for (last, next) in [
+            ("v1.0.0-alpha.38", "1.0.0-alpha.39"),
+            ("v1.0.0-alpha.39", "1.0.0-beta.1"),
+            ("v1.0.0-beta.29", "1.0.0-rc.1"),
+            ("v1.0.0-rc.28", "1.0.0"),
+            ("v1.0.98", "1.0.99-alpha.1"),
+            ("v1.0.99", "1.1.0-alpha.1"),
+            ("v1.99.99", "2.0.0-alpha.1"),
+        ] {
+            assert_eq!(next_prerelease(Some(last)).as_deref(), Ok(next), "{last}");
+            let (_, code) = nightly_version(Some(last), "20261129").expect("version");
+            let shipped = parse_tag(last).expect("tag").code;
+            assert!(
+                code >= shipped,
+                "{last}: a nightly's code never drops below it"
+            );
+        }
+        assert!(next_prerelease(Some("v2099.99.99")).is_err());
         let (name, code) = nightly_version(Some("v1.0.0-alpha.1"), "20261129").expect("version");
         assert_eq!(name, "1.0.0-alpha.2-nightly.20261129");
         let alpha2 = parse_tag("v1.0.0-alpha.2").expect("tag").code;
@@ -354,6 +446,15 @@ mod tests {
     }
 
     #[test]
+    fn utc_dates_are_worked_out_without_an_outside_date() {
+        assert_eq!(utc_date(0), "19700101");
+        assert_eq!(utc_date(951_782_400), "20000229");
+        assert_eq!(utc_date(1_798_761_599), "20261231");
+        assert_eq!(utc_date(1_798_761_600), "20270101");
+        assert_eq!(utc_date(1_796_083_200), "20261201");
+    }
+
+    #[test]
     fn a_nightly_version_is_written_into_the_gradle_file() {
         let g = gradle("1", "\"0.0.0\"");
         let out = with_version(&g, "1.0.0-alpha.1-nightly.20261129", 1_000_000).expect("written");
@@ -362,6 +463,12 @@ mod tests {
             Ok((1_000_000, "1.0.0-alpha.1-nightly.20261129".to_owned()))
         );
         assert!(with_version("no versions here", "x", 1).is_err());
+        // Other lines, the indentation and a missing final newline are kept.
+        let g = "android {\n\tversionCode = 5\n  versionName = \"x\"\n  versionCodeSuffix = 1\n}";
+        assert_eq!(
+            with_version(g, "y", 6).as_deref(),
+            Ok("android {\n\tversionCode = 6\n  versionName = \"y\"\n  versionCodeSuffix = 1\n}")
+        );
     }
 
     fn gradle(code: &str, name: &str) -> String {
@@ -469,18 +576,28 @@ mod tests {
 
     #[test]
     fn matching_versions_pass() {
-        assert!(check("v0.1.0", &gradle("10099", "\"0.1.0\"")).is_ok());
-        assert!(check("v0.1.0-rc.1", &gradle("10071", "\"0.1.0-rc.1\"")).is_ok());
+        assert!(check("v1.0.0", &gradle("1000099", "\"1.0.0\"")).is_ok());
+        assert!(check("v1.0.0-rc.1", &gradle("1000071", "\"1.0.0-rc.1\"")).is_ok());
+        assert!(check("v1.0.0-alpha.1", &gradle("1000001", "\"1.0.0-alpha.1\"")).is_ok());
+    }
+
+    /// #1097 review: nightlies before the first tag use code 1000000, so a
+    /// first tag below 1.0.0-alpha.1 would lower the code.
+    #[test]
+    fn tags_below_the_first_release_are_refused() {
+        let err = check("v0.1.0", &gradle("10099", "\"0.1.0\"")).unwrap_err();
+        assert!(err.contains("below v1.0.0-alpha.1"), "{err}");
+        assert!(check("v0.9.9", &gradle("90999", "\"0.9.9\"")).is_err());
     }
 
     #[test]
     fn mismatches_are_reported_together() {
-        let err = check("v0.2.0", &gradle("1", "\"0.0.0\"")).unwrap_err();
+        let err = check("v1.2.0", &gradle("1", "\"0.0.0\"")).unwrap_err();
         assert!(err.contains("versionName"), "{err}");
         assert!(err.contains("versionCode"), "{err}");
-        assert!(check("v0.1.0", &gradle("10099", "\"0.1.0-rc.1\"")).is_err());
+        assert!(check("v1.0.0", &gradle("1000099", "\"1.0.0-rc.1\"")).is_err());
         assert!(
-            check("v0.1.0", &gradle("100", "\"0.1.0\"")).is_err(),
+            check("v1.0.0", &gradle("100", "\"1.0.0\"")).is_err(),
             "the old scheme's code"
         );
     }
