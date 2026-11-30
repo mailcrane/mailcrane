@@ -21,6 +21,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -47,6 +48,7 @@ import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.UnsubscribeResultsViewModel
+import kotlinx.coroutines.launch
 import java.io.Serializable
 
 /**
@@ -81,6 +83,7 @@ fun MailHome(
     // waits: after a rotation the snackbar shows for what is left, never the full wait again (#656).
     val undoable = rememberSaveable { mutableStateOf<PendingSend?>(null) }
     val undoSnackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     val undoer: UndoSendViewModel = hiltViewModel()
     UndoSendOffers(
         offer = undoable,
@@ -93,8 +96,10 @@ fun MailHome(
                 onDraft = {
                     if (composing) {
                         // A second Undo while Compose has the first back open (#1113 review): swapping
-                        // the draft would drop what the user is typing, so this one stays in Drafts.
-                        notice = resources.getString(R.string.undo_send_kept_in_drafts)
+                        // the draft would drop what the user is typing, so this one stays in Drafts. Said over
+                        // Compose, where the mailbox's notice isn't shown (#1130 review).
+                        val kept = resources.getString(R.string.undo_send_kept_in_drafts)
+                        scope.launch { undoSnackbar.showSnackbar(kept) }
                     } else {
                         draft = DraftRequest(draftId = it)
                         reply = null
@@ -119,6 +124,8 @@ fun MailHome(
                 }
         }
         if (result is ComposeResult.Undoable) {
+            // A note such as "kept in Drafts" gives way at once, so the new Undo keeps all its time.
+            undoSnackbar.currentSnackbarData?.takeIf { it.visuals.actionLabel == null }?.dismiss()
             undoable.value = PendingSend(result.outboxId, result.seconds, result.sentAt)
         }
         if (result is ComposeResult.Scheduled) {
