@@ -344,6 +344,7 @@ fun MailboxScreen(
                         },
                         onReply = onReply,
                         onComposeTo = onComposeTo,
+                        accountLabel = accounts.firstOrNull { it.id == accountId }?.email,
                         onCreateRule = {
                             ruleFrom = it
                             showRules = true
