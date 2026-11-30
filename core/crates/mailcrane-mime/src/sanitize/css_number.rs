@@ -68,8 +68,9 @@ pub(super) fn trim_css(value: &str) -> &str {
 /// The components of `value`, separated by CSS whitespace or by nothing at
 /// all where the tokenizer starts a new one (`0-9999px` is `0` and
 /// `-9999px`; #1095). `delims` are the one-character delimiters the caller
-/// accepts. Anything else (a function, a string, another delimiter, a number
-/// too large for `f32`) gives `None`: a browser would drop the declaration.
+/// accepts. Anything else (a function, a string, another delimiter) gives
+/// `None`: a browser would drop the declaration. A number too large for `f32`
+/// is clamped to `±f32::MAX` and one too small is 0 (#1105).
 /// One pass over the bytes.
 pub(super) fn components(value: &str, delims: &[char]) -> Option<Vec<Component>> {
     let b = value.as_bytes();
@@ -153,7 +154,8 @@ fn starts_number(b: &[u8], i: usize) -> bool {
     }
 }
 
-/// The number starting at `i`: its end, and its value if it's finite.
+/// The number starting at `i`: its end, and its value, clamped to `±f32::MAX`
+/// (and 0 for underflow) when it doesn't fit (#1105).
 fn number(v: &str, i: usize) -> (usize, Option<f32>) {
     let b = v.as_bytes();
     let mut end = i;
@@ -181,11 +183,25 @@ fn number(v: &str, i: usize) -> (usize, Option<f32>) {
             end = j;
         }
     }
+    // Too large for f32: clamped with its sign kept, as a browser clamps it
+    // to its largest value (#1105), not dropped: `-1e39px` is still a huge
+    // negative offset. Too small (`1e-999`) is 0.
     let n = v
         .get(i..end)
         .and_then(|s| s.parse::<f32>().ok())
-        .filter(|n| n.is_finite());
+        .map(saturate);
     (end, n)
+}
+
+/// `x` within `±f32::MAX` (an infinity clamped, its sign kept), and NaN as 0:
+/// for the arithmetic on a clamped number, which mustn't become infinite or
+/// NaN (#1105).
+pub(super) fn saturate(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else {
+        x.clamp(-f32::MAX, f32::MAX)
+    }
 }
 
 /// The unit after a number ending at `i`: `%`, or an identifier when the
@@ -304,7 +320,30 @@ mod tests {
             "`.` is a delimiter after 255"
         );
         assert_eq!(components("\"a\"", &[]), None);
-        assert_eq!(components(&"9".repeat(60), &[]), None, "too large for f32");
+        assert_eq!(
+            components(&"9".repeat(60), &[]),
+            Some(vec![D(d(f32::MAX, ""))]),
+            "too large for f32: clamped (#1105)"
+        );
         assert_eq!(components("", &[]), Some(vec![]));
+    }
+
+    /// #1105: a number too large for f32 is clamped with its sign, not dropped; one too small is 0.
+    #[test]
+    fn overflow_is_clamped_and_underflow_is_zero() {
+        assert_eq!(single("-1e39px"), Some(d(-f32::MAX, "px")));
+        assert_eq!(single("1e39px"), Some(d(f32::MAX, "px")));
+        assert_eq!(
+            single("-1e-999px").map(|x| x.value < 0.0),
+            Some(false),
+            "-0 isn't negative"
+        );
+        assert_eq!(
+            dimensions("margin:0 -1e39px"),
+            [d(0.0, ""), d(-f32::MAX, "px")]
+        );
+        assert_eq!(saturate(f32::INFINITY), f32::MAX);
+        assert_eq!(saturate(f32::NEG_INFINITY), -f32::MAX);
+        assert_eq!(saturate(f32::NAN), 0.0);
     }
 }
