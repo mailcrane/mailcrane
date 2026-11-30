@@ -50,6 +50,7 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view' -and (Test-Path (Join-Path $d "ra
 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { Get-Content -Raw (Join-Path $d "pr-$($args[2]).json"); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/statuses') {
+    if (Test-Path (Join-Path $d "status-fail-$($Matches[1])")) { exit 1 }
     $f = Join-Path $d "status-$($Matches[1]).json"
     if (Test-Path $f) { Get-Content -Raw $f } else { '[]' }
     exit 0
@@ -121,17 +122,23 @@ $nodes = @(
     (New-Node 24 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),                                   # armed, clearance only on the old head: disarmed
     (New-Node 25 -Queue @{ state = 'QUEUED' } -Files @('android/app/A.kt')),                      # queued android, QA only on the old head: dequeued
     (New-Node 26 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),                                   # armed and covered: left alone
-    (New-Node 27 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' } -Files @('android/app/B.kt'))      # armed android with QA on its head: left alone
+    (New-Node 27 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' } -Files @('android/app/B.kt')),     # armed android with QA on its head: left alone
+    (New-Node 28 -Queue @{ state = 'QUEUED' }),                                                    # queued, statuses unreadable: left alone this run
+    (New-Node 29 -Labels @('fleet', 'hold') -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),        # armed and held, head not cleared: disarmed all the same
+    (New-Node 30 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'removed' }))  # auto-queue's own dequeue: queued again
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..27) { Write-Pr $n }
+foreach ($n in 1..30) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
 Write-Pr 7 -Body "Depends on #98 and depends on other/repo#5`nSelf-review: done (0 findings, 0 fixed)"
-foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26) { Write-Status (Head $n) }
+foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26, 30) { Write-Status (Head $n) }
+'x' | Set-Content (Join-Path $dir "status-fail-$(Head 28)")
+@{ comments = @(@{ body = "**auto-queue:** new head ...`n`n<!-- auto-queue-head-moved $(Head 30) -->" }) } | ConvertTo-Json -Depth 4 |
+    Set-Content -Encoding utf8 (Join-Path $dir 'comments-30.json')
 # #24: cleared on the commit before (the status on the old head only). #25: cleared, QA only on the old head.
 # #27: cleared and QA passed on its head.
 Write-Status ('eeeeeee' + ('0' * 33))
@@ -166,7 +173,7 @@ try {
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
     $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
     Check ($code -eq 0) "exit 0 with refusals and one PR's merge error (got $code):`n$out"
-    Check (($merged -join ',') -eq '1,7,12,13,16,21') "only #1, #7, #12, #13, #16 and #21 are queued or merged (got '$($merged -join ',')')"
+    Check (($merged -join ',') -eq '1,7,12,13,16,21,30') "only #1, #7, #12, #13, #16, #21 and #30 are queued or merged (got '$($merged -join ',')')"
     Check (($lines -match "^pr merge 1 .*--auto --match-head-commit $(Head 1)").Count -eq 1) 'it queues on the exact head'
     Check (($lines -match "^pr merge 13 .*--squash --match-head-commit $(Head 13)").Count -eq 1) 'a website PR is squash-merged on its head'
     Check ($out -match '#2 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head') 'the label alone is not enough'
@@ -185,6 +192,9 @@ try {
     Check ($out -match "#25 disarmed: QA hasn't passed its head 0000019" -and @($lines -match '^dequeue id=PR_node_25$').Count -eq 1) "a queued android PR without QA on its head is dequeued:`n$out"
     Check ($out -match '#26 skipped: already queued' -and @($lines -match '^pr (merge|comment) 26 ').Count -eq 0) 'an armed, covered PR is left alone'
     Check ($out -match '#27 skipped: already queued' -and @($lines -match '^pr (merge|comment) 27 ').Count -eq 0) 'an armed android PR with QA on its head is left alone'
+    Check ($out -match "#28 skipped: queued, and its head's statuses can't be read" -and @($lines -match '^(pr (merge|comment) 28 |dequeue id=PR_node_28)').Count -eq 0) "an unreadable status never disarms:`n$out"
+    Check ($out -match "#29 disarmed: review hasn't cleared" -and @($lines -match '^pr merge 29 .*--disable-auto').Count -eq 1) 'an armed PR is re-checked even while held'
+    Check (-not ($out -match '#30 skipped: the merge queue removed it') -and @($lines -match '^pr merge 30 ').Count -eq 1) "auto-queue's own dequeue of this head isn't an ejection:`n$out"
     Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
     Check ($out -match "#10 \| merge: #10 refused: it was opened by a-contributor") "a contributor's PR is refused"
     Check ($out -match '#11 skipped: the merge queue removed it \(merge_group_failure\)') 'an evicted PR is not queued again'

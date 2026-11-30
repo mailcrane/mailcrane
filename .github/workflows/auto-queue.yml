@@ -56,8 +56,9 @@ jobs:
   head-moved:
     if: >-
       github.event_name == 'pull_request_target' &&
-      github.event.action == 'synchronize' &&
-      contains(github.event.pull_request.labels.*.name, 'fleet')
+      github.event.action == 'synchronize' && (
+        contains(github.event.pull_request.labels.*.name, 'fleet') ||
+        contains(github.event.pull_request.labels.*.name, 'review-cleared'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -70,6 +71,8 @@ jobs:
       - name: Get the roadmap app's token
         id: app
         if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        # Without it the label still comes off; the step below says what it can't do.
+        continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.ROADMAP_APP_ID }}
@@ -96,9 +99,15 @@ jobs:
             gh pr edit "$PR" --repo "$REPO" --remove-label review-cleared
           fi
           owner="${REPO%%/*}"; name="${REPO#*/}"
-          state=$(gh api graphql -f query='query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { id autoMergeRequest { enabledAt } mergeQueueEntry { state } } } }' \
+          state=$(gh api graphql -f query='query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { id headRefOid autoMergeRequest { enabledAt } mergeQueueEntry { state } } } }' \
             -f o="$owner" -f n="$name" -F p="$PR" --jq '.data.repository.pullRequest')
           id=$(jq -r .id <<< "$state")
+          # A later push has its own run, and the PR may be queued again on a cleared newer head meanwhile:
+          # only the head that triggered this run is disarmed.
+          if [ "$(jq -r .headRefOid <<< "$state")" != "$HEAD" ]; then
+            echo "#$PR has moved past ${HEAD:0:7}: that push's own run decides."
+            exit 0
+          fi
           armed=$(jq -r '.autoMergeRequest != null' <<< "$state")
           queued=$(jq -r '.mergeQueueEntry != null' <<< "$state")
           echo "#$PR head ${HEAD:0:7}: armed=$armed queued=$queued"
@@ -118,7 +127,9 @@ jobs:
           [ -n "$did" ] || exit 1
           # One note per head; the marker only stops a repeat (rule 96).
           marker="<!-- auto-queue-head-moved $HEAD -->"
-          if gh pr view "$PR" --repo "$REPO" --json comments --jq '.comments[].body' | grep -qF "$marker"; then exit 0; fi
+          # Read first (no pipe for grep -q to break), and no note when they can't be read.
+          bodies=$(gh pr view "$PR" --repo "$REPO" --json comments --jq '.comments[].body') || exit 0
+          if grep -qF "$marker" <<< "$bodies"; then exit 0; fi
           gh pr comment "$PR" --repo "$REPO" --body "**auto-queue:** new head ${HEAD:0:7}; $did until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).
 
           $marker"

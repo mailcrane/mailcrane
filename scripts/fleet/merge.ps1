@@ -208,11 +208,15 @@ if ($website) {
     }
 }
 $android = @($files | Where-Object { $_ -like 'android/*' })
-if ($android.Count -gt 0) {
+# gh lists at most 100 files: a list that long may hide android/ ones, so it needs QA too, as ci-ok's queue
+# gate and auto-queue's re-check count it (#1111), or a PR would be queued and dequeued in turn.
+$cutShort = $files.Count -ge 100
+if ($android.Count -gt 0 -or $cutShort) {
     # QA's pass on this exact head (#762): a label belongs to the PR, not to the commit QA tested.
     $qaPass = Get-QaPass $Repo $head $me.Trim()
     if (-not $qaPass) {
-        Exit-Refused "it changes $($android.Count) file(s) under android/ and QA hasn't passed this head: no $QaStatusContext status on $($head.Substring(0, 7)) (qa-pass.ps1 sets it)."
+        $what = if ($android.Count -gt 0) { "it changes $($android.Count) file(s) under android/" } else { "its 100-file list may hide android/ files" }
+        Exit-Refused "$what and QA hasn't passed this head: no $QaStatusContext status on $($head.Substring(0, 7)) (qa-pass.ps1 sets it)."
     }
     Write-Output "merge: android/ changed; QA $($qaPass.Level) on this head."
 }

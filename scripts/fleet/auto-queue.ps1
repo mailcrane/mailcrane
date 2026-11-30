@@ -117,33 +117,63 @@ function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
 # queued. A later head (a merge of main) keeps auto-merge armed; this re-checks it every run, as a backstop
 # for the head-moved job, and ci-ok's queue gate is the last word. A file list of 100 may be cut short, so
 # it counts as touching android/.
+# Returns $null when it's covered, the reason when it isn't, or '?' when the statuses can't be read (a
+# GitHub hiccup is never a reason to disarm). One read of the head's statuses serves both checks, with the
+# rules of review-clearance.ps1's helpers: the newest status of each context decides, success by the fleet's
+# account.
 function Get-ArmedProblem($Pr) {
     $short = "$($Pr.headRefOid)".Substring(0, 7)
-    if (-not (Get-ReviewClearance $Repo $Pr.headRefOid $account)) { return "review hasn't cleared its head $short" }
+    $raw = Invoke-Gh @('api', "repos/$Repo/commits/$($Pr.headRefOid)/statuses?per_page=100")
+    if ($null -eq $raw) { return '?' }
+    # Enumerated: Windows PowerShell's ConvertFrom-Json hands a JSON array over as one object.
+    $statuses = @(($raw | ConvertFrom-Json) | ForEach-Object { $_ })
+    $passed = {
+        param([string] $Context)
+        $s = @($statuses | Where-Object { $_.context -eq $Context }) | Select-Object -First 1
+        $s -and $s.state -eq 'success' -and "$($s.creator.login)" -eq "$account".Trim()
+    }
+    if (-not (& $passed $ReviewStatusContext)) { return "review hasn't cleared its head $short" }
     $paths = @($Pr.files.nodes | ForEach-Object { "$($_.path)" })
+    # merge.ps1 and ci-ok's queue gate count a cut-short list the same way.
     $android = $paths.Count -ge 100 -or @($paths | Where-Object { $_ -like 'android/*' }).Count -gt 0
-    if ($android -and -not (Get-QaPass $Repo $Pr.headRefOid $account)) { return "QA hasn't passed its head $short" }
+    if ($android -and -not (& $passed $QaStatusContext)) { return "QA hasn't passed its head $short" }
     return $null
 }
 
 # Takes a PR out of auto-merge and the queue, with one note per head (#1111). The note's marker only stops a
 # repeat (rule 96).
+# One PR's failure is that PR's (#871): a warning, not a red run. The note says only what was done.
 function Clear-Armed($Pr, [string] $Why) {
     $n = $Pr.number
-    if ($Pr.autoMergeRequest -and $null -eq (Invoke-Gh @('pr', 'merge', "$n", '--repo', $Repo, '--disable-auto'))) {
-        Write-Output "auto-queue: #$n | can't turn auto-merge off."; $script:errors++
+    $done = @()
+    if ($Pr.autoMergeRequest) {
+        if ($null -eq (Invoke-Gh @('pr', 'merge', "$n", '--repo', $Repo, '--disable-auto'))) {
+            Write-Output "::warning title=auto-queue: #$n::can't turn auto-merge off (#1111)."
+        } else { $done += 'auto-merge is off' }
     }
     if ($Pr.mergeQueueEntry) {
         $mutation = 'mutation($id: ID!) { dequeuePullRequest(input: { id: $id }) { clientMutationId } }'
         if ($null -eq (Invoke-Gh @('api', 'graphql', '-f', "query=$mutation", '-f', "id=$($Pr.id)"))) {
-            Write-Output "auto-queue: #$n | can't take it out of the queue."; $script:errors++
-        }
+            Write-Output "::warning title=auto-queue: #$n::can't take it out of the merge queue (#1111)."
+        } else { $done += "it's out of the queue" }
     }
-    $marker = "<!-- auto-queue-disarmed $($Pr.headRefOid) -->"
+    if ($done.Count -eq 0) { return }
+    $marker = "<!-- $DisarmMarker $($Pr.headRefOid) -->"
     $raw = Invoke-Gh @('pr', 'view', "$n", '--repo', $Repo, '--json', 'comments')
     if ($null -eq $raw) { return }
     if (@((($raw | ConvertFrom-Json).comments) | Where-Object { "$($_.body)".Contains($marker) }).Count -gt 0) { return }
-    Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so auto-merge is off and it's out of the queue until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
+    Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so $($done -join ' and ') until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
+}
+
+# The markers of auto-queue's own dequeues (this script's and the head-moved job's): a removal made by one of
+# them for the current head is no ejection (#1111).
+$DisarmMarker = 'auto-queue-disarmed'
+$HeadMovedMarker = 'auto-queue-head-moved'
+function Test-OwnDequeue([int] $Number, [string] $Head) {
+    $raw = Invoke-Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'comments')
+    if ($null -eq $raw) { return $false }
+    $bodies = @((($raw | ConvertFrom-Json).comments) | ForEach-Object { "$($_.body)" })
+    return @($bodies | Where-Object { $_.Contains("<!-- $DisarmMarker $Head -->") -or $_.Contains("<!-- $HeadMovedMarker $Head -->") }).Count -gt 0
 }
 
 $errors = 0
@@ -155,16 +185,17 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $short = "$($pr.headRefOid)".Substring(0, 7)
     $labels = @($pr.labels.nodes | ForEach-Object { $_.name })
     if ($labels -notcontains 'fleet') { Write-Output "auto-queue: #$n skipped: no fleet label."; continue }
-    $hold = @($labels | Where-Object { $_ -in 'wip', 'hold' })
-    if ($hold.Count -gt 0) { Write-Output "auto-queue: #$n skipped: labelled $($hold -join ', ')."; continue }
     if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
-        # Re-checked on its current head, not skipped (#1111).
+        # Re-checked on its current head, not skipped, held or not (#1111).
         $why = Get-ArmedProblem $pr
         if (-not $why) { Write-Output "auto-queue: #$n skipped: already queued."; continue }
+        if ($why -eq '?') { Write-Output "auto-queue: #$n skipped: queued, and its head's statuses can't be read this run."; continue }
         Write-Output "auto-queue: #$n disarmed: $why."
         if (-not $DryRun) { Clear-Armed $pr $why }
         continue
     }
+    $hold = @($labels | Where-Object { $_ -in 'wip', 'hold' })
+    if ($hold.Count -gt 0) { Write-Output "auto-queue: #$n skipped: labelled $($hold -join ', ')."; continue }
     # A draft can't be queued; it isn't worth a status lookup.
     if ($pr.isDraft) { continue }
 
@@ -184,7 +215,9 @@ foreach ($pr in ($prs | Sort-Object number)) {
     $notEjections = @('manual', 'merged')
     $removed = @($pr.timelineItems.nodes | Where-Object { $_.createdAt -and "$($_.reason)" -notin $notEjections } |
             Sort-Object { [datetime]$_.createdAt }) | Select-Object -Last 1
-    if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt) {
+    # auto-queue's own dequeue of this head (a re-check, or the head-moved job) isn't an ejection (#1111).
+    if ($removed -and ([datetime]$removed.createdAt).ToUniversalTime() -gt $clearedAt -and
+        -not (Test-OwnDequeue $n "$($pr.headRefOid)")) {
         Write-Output "auto-queue: #$n skipped: the merge queue removed it ($($removed.reason)) after review cleared $short; it needs a fix and a new clearance."
         # The label still on means this is the first run to see it: take it off and post the one note.
         if (-not $DryRun -and $labels -contains 'review-cleared') {
