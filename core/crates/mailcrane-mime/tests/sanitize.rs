@@ -1126,9 +1126,22 @@ fn a_min_size_holds_a_pixel_open_only_when_it_can_be_large() {
     ] {
         assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
     }
-    for open in ["3px", "50%", "max-content", "min-content", "fit-content"] {
+    for open in ["3px", "max-content", "min-content", "fit-content"] {
         assert_eq!(run_min(open), 0, "min:{open} holds it open");
     }
+    // #1118 review: a `%` min-height computes to 0 against an auto-height container (CSS 2.1
+    // §10.7), so a 1px-high pixel with `%` mins on both axes is still a tracker; a `%` min-width
+    // on its own may be large.
+    assert_eq!(run_min("50%"), 1, "a % min-height doesn't hold it open");
+    let width_only = run(
+        "<img src=\"https://t.example.org/p.gif\" style=\"width:1px;min-width:50%\" height=\"300\">",
+        true,
+    );
+    assert_eq!(
+        width_only.trackers_removed, 0,
+        "a % min-width may be large: {}",
+        width_only.html
+    );
     // A negative `max-` is invalid too (the same root cause): not tiny.
     let out = run(
         "<img src=\"https://img.example.net/p.gif\" style=\"max-width:-5px\" width=\"600\" height=\"300\">",
@@ -1147,6 +1160,10 @@ fn an_offset_past_reach_is_dropped() {
         "margin-left:700em",
         "margin-left:2600vw",
         "letter-spacing:20000px",
+        "word-spacing:20000px",
+        "margin-right:20000px",
+        "margin-top:20000px",
+        "margin-bottom:20000px",
         "margin:0 0 0 20000px",
     ] {
         let out = run(&format!("<p style=\"{style}\">x</p>"), false);

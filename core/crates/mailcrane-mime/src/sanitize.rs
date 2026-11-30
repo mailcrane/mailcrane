@@ -546,16 +546,17 @@ fn filter_style(style: &str, is_img: bool) -> String {
     out.join(";")
 }
 
-/// Whether the declaration can move content left of or above the page's
-/// start, where no scrolling reaches it (#1003): a remote image there loads
-/// unseen without counting as a tracker. Content pushed right or down can be
-/// scrolled to, so only these go:
+/// Whether the declaration can move content where no scrolling reaches it
+/// (#1003, #1114): a remote image there loads unseen without counting as a
+/// tracker. Left of or above the page's start, or past `MAX_REACHABLE_PX`
+/// right or down (an ordinary push right or down can be scrolled to). These go:
 ///
 /// - any negative margin: small ones add up over nested boxes;
 /// - any negative `text-indent`;
 /// - a negative `letter-spacing` or `word-spacing`, except down to -0.2em,
 ///   which is less than a letter or a space is wide, so each still moves the
-///   line forward and they can't add up to a backwards jump.
+///   line forward and they can't add up to a backwards jump;
+/// - any of these past `MAX_REACHABLE_PX` in pixels, in either direction.
 fn pulls_out_of_reach(name: &str, value: &str) -> bool {
     let negative = || {
         css_number::dimensions(value)
@@ -581,13 +582,15 @@ fn pulls_out_of_reach(name: &str, value: &str) -> bool {
 }
 
 /// Whether a `min-width`/`min-height` value can make an image larger than a
-/// tracker (#1114): a length above the limit, a percentage above 0 (it depends
-/// on the container, so it may be large, as for `%` heights), or
+/// tracker (#1114): a length above the limit, a `min-width` percentage above 0
+/// (it depends on the container's width, so it may be large), or
 /// `min-content`/`max-content`/`fit-content` (the image's own size, unknown
-/// before it loads). `auto` (0 for an image outside flex and grid), `initial`,
-/// `inherit`, `unset`, `0`, a negative length (invalid) or anything unknown
-/// doesn't hold a 1px image open.
-fn holds_open(value: &str) -> bool {
+/// before it loads). A `min-height` percentage doesn't: against an auto-height
+/// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
+/// height (#1118 review). `auto` (0 for an image outside flex and grid),
+/// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
+/// unknown doesn't hold a 1px image open either.
+fn holds_open(value: &str, axis: &str) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
     let v = value.trim().to_ascii_lowercase();
@@ -595,7 +598,7 @@ fn holds_open(value: &str) -> bool {
         return true;
     }
     match css_number::single(&v) {
-        Some(d) if d.unit == "%" => d.value > 0.0,
+        Some(d) if d.unit == "%" => axis == "width" && d.value > 0.0,
         Some(d) => dimension_px(&d).is_some_and(|px| px > max),
         None => false,
     }
@@ -959,7 +962,7 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     let held_open = value.split(';').any(|d| {
                         d.split_once(':').is_some_and(|(p, v)| {
                             p.trim().eq_ignore_ascii_case(&format!("min-{axis}"))
-                                && holds_open(split_important(v.trim()).0)
+                                && holds_open(split_important(v.trim()).0, axis)
                         })
                     });
                     let auto_height = axis == "height" && val.trim_end().ends_with('%');
