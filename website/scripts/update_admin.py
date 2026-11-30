@@ -46,6 +46,26 @@ SCHEMA_FILE = ROOT / "data" / "admin-schema.json"
 # The roadmap snapshot the site is built from (update_roadmap.py, #1065): its column counts.
 ROADMAP_FILE = ROOT / "data" / "roadmap.json"
 ALPHA_ISSUE = 917
+# The Seats card (#689): the app board and the fleet board (board-setup.ps1 made it project 2).
+BOARDS = (1, 2)
+SEAT_STATUSES = ("In progress", "In review", "QA")
+BOARD_QUERY = """
+query($org: String!, $number: Int!, $after: String) {
+  organization(login: $org) {
+    projectV2(number: $number) {
+      items(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          content { __typename ... on Issue { number title state } ... on PullRequest { number title state } }
+          fieldValues(first: 20) {
+            nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 CHECKBOX = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.*)$")
 # The website build's sparse checkout of main (privacy policy and screenshot goldens).
 MAIN_CHECKOUT = ROOT / ".policy"
@@ -418,6 +438,45 @@ def alpha(get: Get, roadmap_file: Path = ROADMAP_FILE) -> dict:
     return {**tally, "stale": stale, "columns": columns, "roadmap_at": roadmap_at}
 
 
+def seats(board: Query, dropped: Dropped) -> dict:
+    """The Seats card (#689): each seat's open board items that are being worked on (In progress, In review,
+    QA), from both boards' Seat and Status fields, with up to five of them per seat. Needs the roadmap app's
+    token (ROADMAP_TOKEN): GITHUB_TOKEN can't read organisation projects."""
+    rows: dict[str, dict] = {}
+    for number in BOARDS:
+        after = None
+        for _ in range(20):
+            data = board(BOARD_QUERY, {"org": REPOSITORY.split("/")[0], "number": number, "after": after})
+            page = (((data or {}).get("organization") or {}).get("projectV2") or {}).get("items")
+            if page is None:
+                raise RuntimeError(f"board {number} couldn't be read")
+            for item in page.get("nodes") or []:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content") or {}
+                if content.get("state") not in ("OPEN",) or not isinstance(content.get("number"), int):
+                    continue
+                fields = {}
+                for value in (item.get("fieldValues") or {}).get("nodes") or []:
+                    if isinstance(value, dict) and isinstance((value.get("field") or {}).get("name"), str):
+                        fields[value["field"]["name"]] = value.get("name")
+                seat, status = fields.get("Seat"), fields.get("Status")
+                if not isinstance(seat, str) or not re.fullmatch(r"[a-z0-9]{1,12}", seat) or status not in SEAT_STATUSES:
+                    continue
+                row = rows.setdefault(seat, {"seat": seat, "in_progress": 0, "in_review": 0, "items": []})
+                row["in_progress" if status == "In progress" else "in_review"] += 1
+                title = " ".join(str(content.get("title") or "").split())[:200]
+                if not is_safe_text(title):
+                    dropped.count += 1
+                    continue
+                if len(row["items"]) < 5:
+                    row["items"].append({"number": content["number"], "title": title})
+            if not (page.get("pageInfo") or {}).get("hasNextPage"):
+                break
+            after = page["pageInfo"].get("endCursor")
+    return {"rows": sorted(rows.values(), key=lambda r: r["seat"])[:20]}
+
+
 def fleet_status_times(contexts: list, name: str, fleet: str) -> list[datetime]:
     """When the fleet account set status `name` to success on a commit (rule 96: only its own count)."""
     times = [
@@ -562,6 +621,7 @@ def build(
     main_inputs: str | None = None,
     every_report: list | None = None,
     query: Query | None = None,
+    board: Query | None = None,
 ) -> dict:
     """The admin data. A section that fails is null and named in `errors`; the rest still builds.
 
@@ -583,6 +643,10 @@ def build(
     section("merged", lambda: merged(get, now))
     section("ci", lambda: ci(get, now))
     section("alpha", lambda: alpha(get))
+    if board is not None:
+        section("seats", lambda: seats(board, dropped))
+    else:
+        data["seats"] = None  # no roadmap token: the card says the board data is unavailable
     if fleet and query is not None:
         section("exit", lambda: lead_wait(query, fleet, now))
     else:
@@ -736,6 +800,19 @@ def reports_file(every_report: list, now: datetime) -> dict:
     return {"schema": SCHEMA_VERSION, "generated_at": iso(now), "reports": every_report}
 
 
+def board_query(query: str, variables: dict) -> object:
+    """A GraphQL query with the roadmap app's token (ROADMAP_TOKEN), which can read the organisation's
+    boards; returns the answer's data."""
+    headers = {"User-Agent": "Mailcrane-admin-data", "Content-Type": "application/json",
+               "Authorization": f"Bearer {os.environ['ROADMAP_TOKEN']}"}
+    body = json.dumps({"query": query, "variables": variables}).encode()
+    with urlopen(Request(API + "/graphql", data=body, headers=headers), timeout=30) as response:
+        answer = json.load(response)
+    if not isinstance(answer, dict) or answer.get("errors"):
+        raise RuntimeError("graphql: errors in the answer")
+    return answer.get("data")
+
+
 def github_query(query: str, variables: dict) -> object:
     """A GraphQL query with the build's token; returns the answer's data."""
     headers = {"User-Agent": "Mailcrane-admin-data", "Content-Type": "application/json"}
@@ -754,7 +831,9 @@ def main(output: Path = OUTPUT, reports_output: Path = REPORTS_OUTPUT) -> int:
     now = datetime.now(timezone.utc)
     fleet = os.environ.get("FLEET_ACCOUNT", "").strip()
     every_report: list = []
-    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs(), every_report, github_query)
+    # The Seats card reads the boards only with the roadmap app's token (website.yml mints it, never on a PR).
+    board = board_query if os.environ.get("ROADMAP_TOKEN") else None
+    data = build(github_get, now, fleet, os.environ.get("GITHUB_SHA"), main_inputs(), every_report, github_query, board)
     schema = load_schema()
     problems = check(data, schema)
     if problems:

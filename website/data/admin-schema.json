@@ -111,6 +111,35 @@
         }
       }
     },
+    "seats": {
+      "nullable": true,
+      "type": "object",
+      "fields": {
+        "rows": {
+          "type": "list",
+          "max": 20,
+          "items": {
+            "type": "object",
+            "fields": {
+              "seat": { "type": "string", "pattern": "[a-z0-9]{1,12}" },
+              "in_progress": { "type": "int" },
+              "in_review": { "type": "int" },
+              "items": {
+                "type": "list",
+                "max": 5,
+                "items": {
+                  "type": "object",
+                  "fields": {
+                    "number": { "type": "int" },
+                    "title": { "type": "string", "max": 200, "text": true }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "alpha": {
       "nullable": true,
       "type": "object",
