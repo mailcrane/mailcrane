@@ -220,7 +220,8 @@ class A11yScreensTest {
         compose.waitForIdle()
         fontScale = 2f
         compose.waitForIdle()
-        assertEquals(3, compose.onAllNodesWithTag(REPLY_STACKED).fetchSemanticsNodes().size)
+        // Unmerged: each button merges its content, and a merged node keeps only the button's own tag.
+        assertEquals(3, compose.onAllNodesWithTag(REPLY_STACKED, useUnmergedTree = true).fetchSemanticsNodes().size)
     }
 
     /** #995: the remote-images banner and the reply bar wrap between words at large text. */
