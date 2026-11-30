@@ -18,6 +18,7 @@ import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SetupRefusedException
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.oauth.PendingOAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -285,6 +286,27 @@ class ManualSetupViewModel
             _state.update {
                 if (it.waitingForGoogle) it.copy(checking = false, waitingForGoogle = false) else it
             }
+        }
+
+        /** The attempt of the Google sign-in this screen opened ([OAuthSignIn.start]); null when none is open. */
+        private var googleAttempt: Long? = null
+
+        /** The browser opened for this screen's sign-in: only its result is taken (#1150). */
+        fun googleStarted(attempt: Long) {
+            googleAttempt = attempt
+        }
+
+        /**
+         * A pending browser result ([OAuthSignIn.pending], #1150): taken and acted on only when it's the sign-in this
+         * screen opened, so a result left by a screen that was closed never reaches a new one.
+         */
+        fun onPending(pending: PendingOAuth?) {
+            val mine = googleAttempt ?: return
+            if (pending == null || pending.attempt != mine || pending.owner != null) return
+            val result = OAuthSignIn.take(mine, null) ?: return
+            // Returned is interim: the final result for the same sign-in follows.
+            if (result !is OAuthResult.Returned) googleAttempt = null
+            onGoogleResult(result)
         }
 
         /** How Sign in with Google ended in the browser: on success, the account is checked and saved. */

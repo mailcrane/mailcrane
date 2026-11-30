@@ -77,6 +77,9 @@ function Test-ReviewAsk([string] $Body, [string] $Login, [string] $Fleet) {
 }
 
 # Tests call Test-ReviewAsk directly (scripts/fleet/retro.test.ps1).
+# One definition of a failed CI run (#1119): a run fast-fail cancelled after a job failed counts.
+. (Join-Path $PSScriptRoot 'ci-outcome.ps1')
+
 if ($env:MAILCRANE_RETRO_LIB -eq '1') { return }
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Stop-Retro "'gh' is not on PATH." }
@@ -245,12 +248,13 @@ $fleetRuns = @($runs | Where-Object { Get-RunPr $_ } | ForEach-Object {
 function Get-LogCauses([string] $Log) {
     $causes = New-Object System.Collections.Generic.List[string]
     $compile = $Log -match 'error\[E\d{4}\]'
-    $summary = [regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|android)\s+FAILED')
+    $summary = [regex]::Matches($Log, '(?m)^\S*\s+(design|fmt|lint|test|deny|advisories|android)\s+FAILED')
     foreach ($m in $summary) {
         switch ($m.Groups[1].Value) {
             'design' { $causes.Add('design check') }
             'fmt' { $causes.Add('rustfmt') }
             'deny' { $causes.Add('cargo deny / licences') }
+            'advisories' { $causes.Add('RustSec advisory') }
             'lint' {
                 if ($compile) { $causes.Add('Rust compile error') }
                 elseif ($Log -match '(?m)^\S*\s+error: |clippy::') { $causes.Add('clippy') }
@@ -285,9 +289,10 @@ if (-not $NoCache -and (Test-Path $cacheFile)) {
     } catch { $cache = @{} }
 }
 
-# Failed jobs of each failed run (ci-ok only repeats the others' result, so it
-# counts only when it failed alone).
-$failedRuns = @($fleetRuns | Where-Object { $_.conclusion -in 'failure', 'timed_out' })
+# Failed jobs of each failed run (ci-ok only repeats the others' result, so it counts only when it failed
+# alone). Cancelled runs are read too: fast-fail cancels a run when a job fails (#1119), and those runs'
+# failed jobs are failures like any other. A cancelled run with no failed job adds nothing.
+$failedRuns = @($fleetRuns | Where-Object { $_.conclusion -in 'failure', 'timed_out' -or ($_.conclusion -eq 'cancelled' -and $_.name -eq 'CI') })
 $jobCalls = @{}
 foreach ($run in $failedRuns) {
     if (-not $cache.ContainsKey("run:$($run.id)")) { $jobCalls["$($run.id)"] = @("repos/$Repo/actions/runs/$($run.id)/jobs?per_page=100") }
@@ -295,9 +300,11 @@ foreach ($run in $failedRuns) {
 $jobLists = Invoke-GhParallel $jobCalls
 foreach ($id in $jobLists.Keys) {
     if (-not $jobLists[$id]) { continue }
-    $jobs = @(($jobLists[$id] | ConvertFrom-Json).jobs | Where-Object { $_.conclusion -in 'failure', 'timed_out', 'cancelled' })
-    $real = @($jobs | Where-Object { $_.name -ne 'ci-ok' })
-    if ($real.Count -eq 0) { $real = $jobs }
+    $runConclusion = "$(@($failedRuns | Where-Object { "$($_.id)" -eq $id } | Select-Object -First 1).conclusion)"
+    # With the helper jobs' failures too: retro counts the labeller's flakes (#960).
+    $real = Select-CiFailedJobs $runConclusion @(($jobLists[$id] | ConvertFrom-Json).jobs) -IncludeHelpers
+    # A cancelled run with nothing failed isn't cached: a re-run keeps the run id, and its failure must be read.
+    if ($runConclusion -eq 'cancelled' -and $real.Count -eq 0) { continue }
     $cache["run:$id"] = @($real | ForEach-Object {
             [pscustomobject]@{
                 id = $_.id; name = $_.name; conclusion = $_.conclusion

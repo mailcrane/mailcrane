@@ -11,14 +11,15 @@ use std::time::Duration;
 use mailcrane_core::account::stored;
 use mailcrane_core::events::{self, EventListener};
 use mailcrane_core::secrets::SecretKey;
+use mailcrane_core::sync::follow::Located;
 use mailcrane_core::sync::{
     live_stop, log_failure, run_live_updates, FolderSyncer, ImapLogin, LiveAccount, LiveConfig,
     LiveStop, SyncConfig, SyncError as CoreSyncError,
 };
 use mailcrane_imap::{ImapError, Session};
-use mailcrane_store::{AccountId, FolderId, MessageId, Store};
 #[cfg(test)]
-use mailcrane_store::{FolderRole, Security};
+use mailcrane_store::Security;
+use mailcrane_store::{AccountId, FolderId, FolderRole, MessageId, Store};
 
 /// Why a sync failed. Never carries server text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -50,6 +51,17 @@ pub enum SyncErrorKind {
     /// The message was moved or deleted on the server, or is no longer
     /// stored here (#748): say so, and look for where it went.
     MessageGone,
+    /// It moved to another folder but can't be opened from there yet (#979):
+    /// `FollowedBody::moved_to` names the folder, and the app offers to go
+    /// there. Only from `fetch_body_following`.
+    MessageMoved,
+    /// It's in Trash (#979): named in `FollowedBody::moved_to`, never opened
+    /// there, where Delete removes it for good. Only from
+    /// `fetch_body_following`.
+    MessageInTrash,
+    /// It's in Spam (#979): named in `FollowedBody::moved_to`, never opened
+    /// there. Only from `fetch_body_following`.
+    MessageInSpam,
     /// The server refused to hand over this message's content (#814). Shown
     /// on that message.
     DownloadRefused,
@@ -132,6 +144,23 @@ pub enum CoreEvent {
     },
 }
 
+/// `folders` in first-seen order, each once.
+fn dedup(folders: Vec<i64>) -> Vec<i64> {
+    let mut seen = Vec::with_capacity(folders.len());
+    for f in folders {
+        if !seen.contains(&f) {
+            seen.push(f);
+        }
+    }
+    seen
+}
+
+/// How long [`SyncEngine::fetch_body_following`] searches the server for a
+/// moved message before saying "moved or deleted" (#979, proposed by the
+/// fleet). Connecting comes on top, and so does the found folder's sync
+/// (bounded by its first-sync size), which a pull-to-refresh would run too.
+const SERVER_LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How many stored copies [`SyncEngine::fetch_body_following`] tries.
 const MAX_FOLLOW_TRIES: usize = 5;
 
@@ -140,10 +169,139 @@ const MAX_FOLLOW_TRIES: usize = 5;
 pub struct FollowedBody {
     /// The message to show: the one opened, or the copy it moved to.
     pub message_id: i64,
-    /// Set when the copy was found but its body didn't download (offline,
-    /// sign-in, a refusal): the app shows this, and Retry loads
+    /// Set when it couldn't be shown: `MessageGone` when neither it nor a
+    /// stored copy is on the server; otherwise the copy was found but its
+    /// body didn't download (offline, sign-in, a refusal), and Retry loads
     /// `message_id`, the copy, not the gone original.
     pub failure: Option<SyncErrorKind>,
+    /// Folders holding a row the server said is gone (the opened message, and
+    /// copies tried): the app has them synced in the background, which confirms
+    /// that and removes the rows (#1026). Opening itself never writes.
+    pub stale_folders: Vec<i64>,
+    /// With `MessageMoved`, `MessageInTrash` or `MessageInSpam`: the folder
+    /// it's in now (#979).
+    pub moved_to: Option<i64>,
+}
+
+impl SyncEngine {
+    /// The stored copies of the gone row `snapshot`, best first
+    /// ([`Store::copies_like`]); none when it wasn't stored.
+    fn copies_of(
+        &self,
+        snapshot: Option<&mailcrane_store::MessageHeader>,
+    ) -> Result<Vec<MessageId>, SyncFailure> {
+        let Some(snapshot) = snapshot else {
+            return Ok(Vec::new());
+        };
+        self.open_store()?
+            .copies_like(snapshot)
+            .map_err(|_| failed(events::SyncErrorKind::Storage))
+    }
+
+    /// Tries `candidates` not yet in `tried`, in order, at most
+    /// [`MAX_FOLLOW_TRIES`] of them in this pass. One gone too (a stale row,
+    /// such as the original when following from its copy, #1030 review)
+    /// gives way to the next, and its folder joins `stale`. Any other failure
+    /// stops here, with that copy, so Retry loads it (#980 self-review, #986):
+    /// trying further would open a less certain copy just because the right
+    /// one is offline (#1058 review). `None` when none opened or failed
+    /// another way.
+    fn try_candidates(
+        &self,
+        candidates: Vec<MessageId>,
+        stale: &mut Vec<i64>,
+        tried: &mut Vec<i64>,
+    ) -> Result<Option<FollowedBody>, SyncFailure> {
+        // Read up front, so the store isn't held open across the downloads.
+        let copies: Vec<(i64, Option<i64>)> = {
+            let store = self.open_store()?;
+            candidates
+                .into_iter()
+                .filter(|c| !tried.contains(&c.0))
+                .take(MAX_FOLLOW_TRIES)
+                .map(|c| {
+                    let folder = store
+                        .get_message_header(c)
+                        .ok()
+                        .flatten()
+                        .map(|h| h.details.folder_id.0);
+                    (c.0, folder)
+                })
+                .collect()
+        };
+        for (copy, folder) in copies {
+            tried.push(copy);
+            match self.fetch_body(copy) {
+                Ok(()) => {
+                    return Ok(Some(FollowedBody {
+                        message_id: copy,
+                        failure: None,
+                        stale_folders: dedup(std::mem::take(stale)),
+                        moved_to: None,
+                    }))
+                }
+                Err(SyncFailure::Failed {
+                    kind: SyncErrorKind::MessageGone,
+                }) => stale.extend(folder),
+                Err(SyncFailure::Failed { kind }) => {
+                    return Ok(Some(FollowedBody {
+                        message_id: copy,
+                        failure: Some(kind),
+                        stale_folders: dedup(std::mem::take(stale)),
+                        moved_to: None,
+                    }))
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where the server holds `message_id`'s message (#979), within
+    /// [`SERVER_LOOKUP_LIMIT`]. Offline, a failure, a timeout or a local-only
+    /// account all give [`Located::NotFound`]: the open then says "moved or
+    /// deleted", as before, never a new error, and no `SyncError` event or
+    /// sign-out is recorded for it (#1107 review): it's a guess on the side of
+    /// an open, not the account's sync.
+    fn locate_on_server(&self, message_id: i64) -> Located {
+        let Ok(Some(header)) = self.open_store().and_then(|s| {
+            s.get_message_header(MessageId(message_id))
+                .map_err(|_| failed(events::SyncErrorKind::Storage))
+        }) else {
+            return Located::NotFound;
+        };
+        let Ok(account) = self.folder_account(header.details.folder_id) else {
+            return Located::NotFound;
+        };
+        if !matches!(self.is_local(account), Ok(false)) {
+            return Located::NotFound;
+        }
+        let gone = MessageId(message_id);
+        if let Some(found) = self.run_jmap_lookup(account, |s| {
+            Box::pin(async move {
+                // An abandoned HTTP request leaves nothing behind.
+                tokio::time::timeout(SERVER_LOOKUP_LIMIT, s.find_moved(gone))
+                    .await
+                    .unwrap_or(Ok(Located::NotFound))
+            })
+        }) {
+            return found.unwrap_or(Located::NotFound);
+        }
+        let config = self.config;
+        // Never retried: a second run would double the wait.
+        self.pooled_quietly(account, Retry::Never, |store, session, listener| {
+            Box::pin(async move {
+                let mut syncer = FolderSyncer::new(store, session, listener, account, config);
+                match tokio::time::timeout(SERVER_LOOKUP_LIMIT, syncer.find_moved(gone)).await {
+                    Ok(found) => found,
+                    // Dropped mid-command, a reply may still be due on this
+                    // connection: a Timeout error makes the pool drop it
+                    // rather than hand it to the next job (#1107 review).
+                    Err(_) => Err(CoreSyncError::Imap(ImapError::Timeout)),
+                }
+            })
+        })
+        .unwrap_or(Located::NotFound)
+    }
 }
 
 /// A new message to notify about (M4-05). Holds only what a notification
@@ -349,56 +507,96 @@ impl SyncEngine {
     /// account, Message-ID, From, Date and size, never in Trash or Spam), that
     /// copy's body is fetched and its id returned, for the app to show. The
     /// copy is looked up before anything can refresh the folder (#962 review:
-    /// a refresh deletes the stale row the lookup reads). Nothing is changed
-    /// locally and no folder is synced: the stale row goes on its folder's
-    /// next sync, which is what confirms the message is gone (#986
-    /// self-review: one missing fetch, such as a JMAP replica's 404, isn't
-    /// proof enough to delete it).
+    /// a refresh deletes the stale row the lookup reads). The open path never
+    /// deletes the gone row: the folders of rows the server said are gone
+    /// come back in `stale_folders`, for the app to have synced in the
+    /// background, which confirms it and removes them (#1026; one missing
+    /// fetch, such as a JMAP replica's 404, isn't proof enough, #986
+    /// self-review).
+    ///
+    /// With no stored copy, the server is searched (#979, [`Located`]). When
+    /// a folder's normal sync would bring the message in, that sync runs
+    /// through the engine's usual path and the copy opens; otherwise the
+    /// folder is named (`MessageMoved`, `MessageInTrash`, `MessageInSpam`).
     ///
     /// Stored copies are tried best first ([`Store::moved_copies`]), up to
-    /// five; one that's gone too gives way to the next (#1030 review). With
-    /// none left, `MessageGone` comes back. When the copy's download fails another way (offline, sign-in),
-    /// the copy's id comes back with that failure, so Retry loads the copy
-    /// (#986).
+    /// five; one that's gone too gives way to the next (#1030 review). One
+    /// that fails another way (offline, sign-in) stops the search and comes
+    /// back with that failure, so Retry loads it (#986, #1058 review). With
+    /// nothing left, the opened id comes back with `failure: MessageGone`.
+    /// `Err` is for storage errors and failures on the opened message itself.
     pub fn fetch_body_following(&self, message_id: i64) -> Result<FollowedBody, SyncFailure> {
-        let shown = |message_id: i64| FollowedBody {
-            message_id,
-            failure: None,
-        };
-        let gone = match self.fetch_body(message_id) {
-            Ok(()) => return Ok(shown(message_id)),
+        match self.fetch_body(message_id) {
+            Ok(()) => {
+                return Ok(FollowedBody {
+                    message_id,
+                    failure: None,
+                    stale_folders: Vec::new(),
+                    moved_to: None,
+                })
+            }
             Err(SyncFailure::Failed {
                 kind: SyncErrorKind::MessageGone,
-            }) => SyncFailure::Failed {
-                kind: SyncErrorKind::MessageGone,
-            },
+            }) => {}
             Err(other) => return Err(other),
-        };
-        let store = self.open_store()?;
-        let copies = store
-            .moved_copies(MessageId(message_id))
-            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
-        drop(store);
-        // The best copy first; one gone too (a stale row, such as the original
-        // when following from its copy, #1030 review) gives way to the next.
-        // At most a few round trips.
-        for copy in copies.into_iter().take(MAX_FOLLOW_TRIES) {
-            match self.fetch_body(copy.0) {
-                Ok(()) => return Ok(shown(copy.0)),
-                Err(SyncFailure::Failed {
-                    kind: SyncErrorKind::MessageGone,
-                }) => continue,
-                // Offline, sign-in and the rest: this copy, with the real
-                // error, so Retry loads it (#980 self-review, #986).
-                Err(SyncFailure::Failed { kind }) => {
-                    return Ok(FollowedBody {
-                        message_id: copy.0,
-                        failure: Some(kind),
-                    })
-                }
-            }
         }
-        Err(gone)
+        // A snapshot of the gone row, so its copies can be found by the same
+        // rules even after a sync deletes it (#979 self-review).
+        let snapshot = self
+            .open_store()?
+            .get_message_header(MessageId(message_id))
+            .map_err(|_| failed(events::SyncErrorKind::Storage))?;
+        let mut stale: Vec<i64> = snapshot.iter().map(|h| h.details.folder_id.0).collect();
+        let mut tried: Vec<i64> = Vec::new();
+        let candidates = self.copies_of(snapshot.as_ref())?;
+        if let Some(done) = self.try_candidates(candidates, &mut stale, &mut tried)? {
+            return Ok(done);
+        }
+        // No stored copy opened: look on the server (#979), within a time
+        // limit, then say where it went if it can't be opened.
+        let (failure, moved_to) = match self.locate_on_server(message_id) {
+            Located::Syncable(folder) => {
+                // That folder's normal sync (writer lock, queued actions,
+                // threading, rules) brings it in, then it's opened like any
+                // stored copy. A failed sync is reported as a pull-to-refresh
+                // would report it; the open still names the folder. While
+                // another sync holds the account (a long first sync), the
+                // open doesn't wait behind it: it names the folder now
+                // (#1107 review), and that sync's folder pass brings it in.
+                let busy = self
+                    .folder_account(folder)
+                    .map(|account| self.account_lock(account).write_lock().try_lock().is_err())
+                    .unwrap_or(true);
+                if busy {
+                    return Ok(FollowedBody {
+                        message_id,
+                        failure: Some(SyncErrorKind::MessageMoved),
+                        stale_folders: dedup(stale),
+                        moved_to: Some(folder.0),
+                    });
+                }
+                let _ = self.sync_folder_now(folder.0);
+                let candidates = self.copies_of(snapshot.as_ref())?;
+                if let Some(done) = self.try_candidates(candidates, &mut stale, &mut tried)? {
+                    return Ok(done);
+                }
+                // A first sync that didn't reach it (older than its newest
+                // messages): it's there, but not stored yet.
+                (SyncErrorKind::MessageMoved, Some(folder.0))
+            }
+            Located::Elsewhere(folder) => (SyncErrorKind::MessageMoved, Some(folder.0)),
+            Located::Bin(folder, FolderRole::Spam) => {
+                (SyncErrorKind::MessageInSpam, Some(folder.0))
+            }
+            Located::Bin(folder, _) => (SyncErrorKind::MessageInTrash, Some(folder.0)),
+            Located::NotFound => (SyncErrorKind::MessageGone, None),
+        };
+        Ok(FollowedBody {
+            message_id,
+            failure: Some(failure),
+            stale_folders: dedup(stale),
+            moved_to,
+        })
     }
 
     /// Downloads the message body once and keeps it for offline reading.
@@ -974,6 +1172,29 @@ impl SyncEngine {
         &self,
         account: AccountId,
         retry: Retry,
+        job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
+            + Send,
+    ) -> Result<T, SyncFailure> {
+        self.pooled_as(account, retry, true, job)
+    }
+
+    /// [`Self::pooled`] for a call whose failure the app isn't told about:
+    /// no `SyncError` event and no sign-out recorded (#1107 review).
+    pub(crate) fn pooled_quietly<T: Send>(
+        &self,
+        account: AccountId,
+        retry: Retry,
+        job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
+            + Send,
+    ) -> Result<T, SyncFailure> {
+        self.pooled_as(account, retry, false, job)
+    }
+
+    fn pooled_as<T: Send>(
+        &self,
+        account: AccountId,
+        retry: Retry,
+        report: bool,
         mut job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
@@ -990,6 +1211,9 @@ impl SyncEngine {
                 })
                 .map_err(|e| {
                     let kind = e.kind();
+                    if !report {
+                        return failed(kind);
+                    }
                     if kind == events::SyncErrorKind::SignInAgain {
                         // A rejected login on the pool's path too (#867 review).
                         stored::record_sign_out(

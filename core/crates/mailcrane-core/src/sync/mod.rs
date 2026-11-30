@@ -1,6 +1,7 @@
 //! Syncing folders with the server.
 
 mod convert;
+pub mod follow;
 mod incremental;
 mod initial;
 mod jmap;

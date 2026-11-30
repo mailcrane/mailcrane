@@ -28,6 +28,7 @@ $fake = Join-Path $dir 'gh.ps1'
 Set-Content -LiteralPath $fake -Encoding utf8 -Value @'
 $all = $args -join ' '
 $d = $env:FAKE_DIR
+if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'dequeuePullRequest') { Add-Content -LiteralPath (Join-Path $d 'changes.txt') -Value "dequeue $($args[-1])"; '{}'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { '0'; exit 0 }
 # The fixes-only release window (#1072): closed in these tests; each call is recorded.
 if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') {
@@ -53,6 +54,7 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view' -and (Test-Path (Join-Path $d "ra
 }
 if ($args[0] -eq 'pr' -and $args[1] -eq 'view') { Get-Content -Raw (Join-Path $d "pr-$($args[2]).json"); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -match '^repos/.+/commits/([0-9a-f]+)/statuses') {
+    if (Test-Path (Join-Path $d "status-fail-$($Matches[1])")) { exit 1 }
     $f = Join-Path $d "status-$($Matches[1]).json"
     if (Test-Path $f) { Get-Content -Raw $f } else { '[]' }
     exit 0
@@ -73,17 +75,21 @@ function Write-Status([string] $Sha, [string] $State = 'success', [string] $By =
         Set-Content -Encoding utf8 (Join-Path $dir "status-$Sha.json")
 }
 function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [string] $Body = '', [string] $Base = 'main',
-    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false) {
+    $Queue = $null, $Auto = $null, [object[]] $Removed = @(), [bool] $Draft = $false, [string[]] $Files = @('core/src/lib.rs'), [string] $Commit = '') {
     @{
-        number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft
+        id = "PR_node_$N"; number = $N; baseRefName = $Base; headRefOid = (Head $N); body = $Body; isDraft = $Draft
         labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
+        commits = @{ nodes = @($(if ($Commit) { @{ commit = @{ committedDate = $Commit } } })) }
+        files = @{ totalCount = @($Files).Count; nodes = @($Files | ForEach-Object { @{ path = $_ } }) }
         mergeQueueEntry = $Queue; autoMergeRequest = $Auto
         timelineItems = @{ nodes = $Removed }
     }
 }
 function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-account', [string] $Base = 'main',
     [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = 'Self-review: done (1 finding, 1 fixed)') {
-    # merge.ps1 refuses a code PR without the self-review line (#981), so the fixtures record one.
+    # merge.ps1 refuses a code PR without the self-review line (#981), so the fixtures record one, and a body
+    # that names no issue (#1075), so they get a No issue line unless they name one.
+    if ($Body -notmatch '(?i)(closes|fixes|resolves|part of|no issue)') { $Body = "$Body`nNo issue: a test fixture" }
     @{
         number = $N; state = 'OPEN'; isDraft = $false; baseRefName = $Base; headRefOid = (Head $N)
         labels = @(@{ name = 'fleet' }, @{ name = 'review-cleared' }); author = @{ login = $Author }
@@ -116,17 +122,39 @@ $nodes = @(
     (New-Node 20),                                                    # cleared, but gh pr merge fails (#871)
     (New-Node 21 -Labels @('fleet') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'manual' })),        # dequeued on purpose, label off: queued (#927)
     (New-Node 22 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' })),  # ejected: skipped, noted
-    (New-Node 23 -Labels @('fleet', 'wip') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'manual' }))  # dequeued and still held
+    (New-Node 23 -Labels @('fleet', 'wip') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'manual' })),  # dequeued and still held
+    # #1111: a queued or armed PR is re-checked on its current head.
+    (New-Node 24 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),                                   # armed, clearance only on the old head: disarmed
+    (New-Node 25 -Queue @{ state = 'QUEUED' } -Files @('android/app/A.kt')),                      # queued android, QA only on the old head: dequeued
+    (New-Node 26 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),                                   # armed and covered: left alone
+    (New-Node 27 -Auto @{ enabledAt = '2026-11-28T20:00:00Z' } -Files @('android/app/B.kt')),     # armed android with QA on its head: left alone
+    (New-Node 28 -Queue @{ state = 'QUEUED' }),                                                    # queued, statuses unreadable: left alone this run
+    (New-Node 29 -Labels @('fleet', 'hold') -Auto @{ enabledAt = '2026-11-28T20:00:00Z' }),        # armed and held, head not cleared: disarmed all the same
+    (New-Node 30 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'removed' })),  # auto-queue's own dequeue: queued again
+    (New-Node 31 -Labels @('fleet', 'review-cleared') -Removed @(@{ createdAt = '2026-11-28T20:20:00Z'; reason = 'failed_checks' })),  # an outsider's marker: still an ejection
+    (New-Node 32 -Auto @{ enabledAt = '2026-11-28T21:00:00Z' } -Commit '2026-11-28T20:00:00Z')    # armed on its current head (by hand): left alone
 )
 @{ data = @{ repository = @{ pullRequests = @{ nodes = $nodes } } } } | ConvertTo-Json -Depth 10 |
     Set-Content -Encoding utf8 (Join-Path $dir 'list.json')
-foreach ($n in 1..23) { Write-Pr $n }
+foreach ($n in 1..32) { Write-Pr $n }
 Write-Pr 9 -Ci 'FAILURE'
 Write-Pr 10 -Author 'a-contributor'
 Write-Pr 13 -Base 'website' -Check 'build' -Files @('website/index.html')
 Write-Pr 6 -Body "Closes #50`n`nDepends on #98, #99 and #97"
 Write-Pr 7 -Body "Depends on #98 and depends on other/repo#5`nSelf-review: done (0 findings, 0 fixed)"
-foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23) { Write-Status (Head $n) }
+foreach ($n in 1, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 19, 20, 21, 22, 23, 26, 30, 31) { Write-Status (Head $n) }
+'x' | Set-Content (Join-Path $dir "status-fail-$(Head 28)")
+@{ comments = @(@{ body = "**auto-queue:** new head ...`n`n<!-- auto-queue-head-moved $(Head 30) -->"; author = @{ login = 'github-actions' }; createdAt = '2026-11-28T20:20:30Z' }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-30.json')
+# #31: the same marker, but pasted by an outsider: the removal is still an ejection (rule 96).
+@{ comments = @(@{ body = "<!-- auto-queue-head-moved $(Head 31) -->"; author = @{ login = 'an-outsider' }; createdAt = '2026-11-28T20:20:30Z' }) } |
+    ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $dir 'comments-31.json')
+# #24: cleared on the commit before (the status on the old head only). #25: cleared, QA only on the old head.
+# #27: cleared and QA passed on its head.
+Write-Status ('eeeeeee' + ('0' * 33))
+Write-Status (Head 25)
+"[{`"context`":`"mailbot-qa/passed`",`"state`":`"success`",`"created_at`":`"2026-11-28T20:00:00Z`",`"creator`":{`"login`":`"fleet-account`"}},{`"context`":`"mailbot-review/cleared`",`"state`":`"success`",`"created_at`":`"2026-11-28T20:00:00Z`",`"creator`":{`"login`":`"fleet-account`"}}]" |
+    Set-Content -Encoding utf8 (Join-Path $dir "status-$(Head 27).json")
 Write-Status (Head 3) -By 'an-outsider'
 Write-Status (Head 12) -At '2026-11-28T19:30:00Z'
 Write-Status (Head 14) -State 'failure'
@@ -153,9 +181,9 @@ try {
     Check (($rows -join ',') -eq '#6,#9,#10,#20') "the job summary names each PR not queued (got '$($rows -join ',')')"
     Check (@($summary -match '^\| #20 \| 0000014 \| error \| ').Count -eq 1) "the summary row says error, with the head:`n$($summary -join "`n")"
     $lines = if (Test-Path $changes) { @(Get-Content $changes) } else { @() }
-    $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' } | ForEach-Object { ($_ -split ' ')[2] })
+    $merged = @($lines | Where-Object { $_ -match '^pr merge (\d+)' -and $_ -notmatch '--disable-auto' } | ForEach-Object { ($_ -split ' ')[2] })
     Check ($code -eq 0) "exit 0 with refusals and one PR's merge error (got $code):`n$out"
-    Check (($merged -join ',') -eq '1,7,12,13,16,21') "only #1, #7, #12, #13, #16 and #21 are queued or merged (got '$($merged -join ',')')"
+    Check (($merged -join ',') -eq '1,7,12,13,16,21,30') "only #1, #7, #12, #13, #16, #21 and #30 are queued or merged (got '$($merged -join ',')')"
     Check (($lines -match "^pr merge 1 .*--auto --match-head-commit $(Head 1)").Count -eq 1) 'it queues on the exact head'
     Check (($lines -match "^pr merge 13 .*--squash --match-head-commit $(Head 13)").Count -eq 1) 'a website PR is squash-merged on its head'
     Check ($out -match '#2 skipped: labelled review-cleared, but no mailbot-review/cleared status clears its head') 'the label alone is not enough'
@@ -170,6 +198,17 @@ try {
     Check ($out -match '#5 skipped: no fleet label') 'a PR without the fleet label is skipped (GitHub filters on it too)'
     Check ($out -match '#6 \| merge: #6 refused: it depends on #99, not merged or closed yet') 'merge.ps1 checks every number in a Depends on list'
     Check ($out -match '#8 skipped: already queued') 'a queued PR is not queued again'
+    # #1111: armed or queued PRs are re-checked on their current head.
+    Check ($out -match "#24 disarmed: review hasn't cleared its head 0000018" -and @($lines -match '^pr merge 24 .*--disable-auto').Count -eq 1) "an armed PR whose head lost its clearance is disarmed:`n$out"
+    Check (@($lines -match '^pr comment 24 ').Count -eq 1) 'a disarmed PR gets one note'
+    Check ($out -match "#25 disarmed: QA hasn't passed its head 0000019" -and @($lines -match '^dequeue id=PR_node_25$').Count -eq 1) "a queued android PR without QA on its head is dequeued:`n$out"
+    Check ($out -match '#26 skipped: already queued' -and @($lines -match '^pr (merge|comment) 26 ').Count -eq 0) 'an armed, covered PR is left alone'
+    Check ($out -match '#27 skipped: already queued' -and @($lines -match '^pr (merge|comment) 27 ').Count -eq 0) 'an armed android PR with QA on its head is left alone'
+    Check ($out -match "#28 skipped: queued, and its head's statuses can't be read" -and @($lines -match '^(pr (merge|comment) 28 |dequeue id=PR_node_28)').Count -eq 0) "an unreadable status never disarms:`n$out"
+    Check ($out -match "#29 disarmed: review hasn't cleared" -and @($lines -match '^pr merge 29 .*--disable-auto').Count -eq 1) 'an armed PR is re-checked even while held'
+    Check (-not ($out -match '#30 skipped: the merge queue removed it') -and @($lines -match '^pr merge 30 ').Count -eq 1) "auto-queue's own dequeue of this head isn't an ejection:`n$out"
+    Check ($out -match '#31 skipped: the merge queue removed it \(failed_checks\)' -and @($lines -match '^pr merge 31 ').Count -eq 0) "an outsider's marker never forgives an ejection:`n$out"
+    Check ($out -match '#32 skipped: already queued \(armed on this head\)' -and @($lines -match '^pr (merge|comment) 32 ').Count -eq 0) "a PR armed on its current head is left alone:`n$out"
     Check ($out -match '#9 \| merge: #9 refused: ci-ok on the head is failure') "merge.ps1's own guards still apply (red CI)"
     Check ($out -match "#10 \| merge: #10 refused: it was opened by a-contributor") "a contributor's PR is refused"
     Check ($out -match '#11 skipped: the merge queue removed it \(merge_group_failure\)') 'an evicted PR is not queued again'

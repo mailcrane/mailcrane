@@ -40,7 +40,23 @@ if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
     '{"data":{"repository":{"issue":{"closedByPullRequestsReferences":{"nodes":[{"number":10,"mergedAt":"2026-11-29T09:00:00Z","baseRefName":"main","lastEditedAt":null,"author":{"login":"fleet-account"}}]}}}}}'
     exit 0
 }
-if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $($args[2])"; exit 0 }
+if ($args[0] -eq 'api' -and $args[1] -eq '--paginate' -and $args[2] -match '^repos/.+/issues/(\d+)/comments$') {
+    # comments-N.json holds the bodies; the jq filter's startswith("<marker>") is applied here.
+    $f = Join-Path $d "comments-$($Matches[1]).json"
+    if (Test-Path (Join-Path $d 'comments-fail')) { exit 1 }
+    $marker = if ($args[4] -match 'startswith\("(.*)"\)') { $Matches[1] } else { '' }
+    if (Test-Path $f) {
+        $i = 0
+        foreach ($b in @(Get-Content -Raw $f | ConvertFrom-Json)) { $i++; if ($marker -and "$b".StartsWith($marker)) { "$i" } }
+    }
+    exit 0
+}
+if ($args[0] -eq 'api' -and $args.Count -eq 2 -and $args[1] -match '^repos/.+/issues/(\d+)$') {
+    $f = Join-Path $d "issue-$($Matches[1]).json"
+    if (Test-Path $f) { Get-Content -Raw $f; exit 0 }
+    exit 1
+}
+if ($args[0] -eq 'issue' -and $args[1] -eq 'comment') { Add-Content -LiteralPath $log -Value "comment $($args[2]) $($args[-1])"; exit 0 }
 if ($args[0] -eq 'api' -and $all -match 'PATCH') { Add-Content -LiteralPath $log -Value "close $all"; exit 0 }
 exit 1
 '@
@@ -67,7 +83,7 @@ try {
     $closed = @($lines | Where-Object { $_ -match 'issues/(\d+)' } | ForEach-Object { [regex]::Match($_, 'issues/(\d+)').Groups[1].Value })
     Check ($code -eq 0) "exit 0 (got $code):`n$out"
     Check (($closed -join ',') -eq '50,51') "only #50 and #51 close, once each (got '$($closed -join ',')'):`n$out"
-    Check (@($lines -match '^comment (50|51)$').Count -eq 2) 'each closed issue gets close-issue.ps1''s comment'
+    Check (@($lines -match '^comment (50|51) ').Count -eq 2) 'each closed issue gets close-issue.ps1''s comment'
     Check ($out -match '#10 \| close-issue: #50 closed as completed') "close-issue.ps1 did the closing:`n$out"
     Check (-not ($out -match '#11 ')) 'an unmerged PR closes nothing'
 
@@ -87,6 +103,70 @@ try {
     Remove-Item -LiteralPath (Join-Path $dir 'ratelimit')
     $views = if (Test-Path (Join-Path $dir 'views.txt')) { @(Get-Content (Join-Path $dir 'views.txt')) } else { @() }
     Check ($out -match "close-merged: rate-limited::GitHub's rate limit stopped close-issue.ps1 on #50" -and ($views -join ',') -eq 'view 50,view 50' -and -not (Test-Path $calls)) "a rate-limited close-issue (exit 3) stops close-merged before #51 (views: $($views -join ',')):`n$out"
+
+    # #1075: a fleet PR's "Part of #70, remaining: ..." is posted on #70, and "Part of #71, items 1 and 3" ticks
+    # those boxes; another author's PR changes nothing (rule 96).
+    @{ body = "Plan`n- [ ] first`n- [ ] second`n- [x] third`n- [ ] fourth" } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir 'issue-71.json')
+    Write-Pulls 'eeeeeee' @(@{ number = 12; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'fleet-account' }
+            body = "Part of #70, remaining: the Android half.`nPart of #71, items 1 and 4" })
+    Write-Pulls 'fffffff' @(@{ number = 13; merged_at = '2026-11-29T10:00:00Z'; user = @{ login = 'someone' }
+            body = "Part of #72, remaining: whatever they say." })
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee fffffff') -join "`n"
+    $lines = if (Test-Path $calls) { @(Get-Content $calls) } else { @() }
+    Check ($LASTEXITCODE -eq 0) "Part of: exit 0:`n$out"
+    Check (@($lines | Where-Object { $_ -match '^comment 70 .*Remaining: the Android half\.' }).Count -eq 1) "what's left is posted on #70 (calls: $($lines -join ' | '))"
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check ($rawCalls -match '(?s)PATCH repos/mailcrane/mailcrane/issues/71 -f body=Plan.*\[x\] first.*\[ \] second.*\[x\] third.*\[x\] fourth') "items 1 and 4 of #71 are ticked, the rest left (calls: $rawCalls)"
+    Check (-not ($lines -match '72')) "another author's PR posts and ticks nothing"
+    # Once per PR and issue: a second run finds its comment and posts nothing more; mentions are defused; an
+    # "items" after "remaining:" is what's left, not something to tick.
+    '["**auto-close:** #12 merged, part of this issue. Remaining: the Android half."]' | Set-Content -Encoding utf8 (Join-Path $dir 'comments-70.json')
+    @{ body = "- [ ] a`n- [ ] b`n- [ ] c" } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir 'issue-74.json')
+    Write-Pulls 'abcdef0' @(@{ number = 14; merged_at = '2026-11-29T11:00:00Z'; user = @{ login = 'fleet-account' }
+            body = "Part of #73, remaining: ask @someone about items 1 and 2`nPart of #74, remaining: items 2 and 3" })
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee abcdef0') -join "`n"
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check (-not ($rawCalls -match 'comment 70') -and $out -match "done on #70 already") "a repeat run doesn't post on #70 again:`n$out"
+    # The fake's log is written in the ANSI code page, so the zero-width space shows as '?': check that the
+    # mention no longer reads as one.
+    Check ($rawCalls -match 'comment 73 .*Remaining: ask @' -and -not ($rawCalls -match '@someone')) "a mention in what's left is defused (calls: $rawCalls)"
+    Check (-not ($rawCalls -match 'issues/74')) "'items' after 'remaining:' ticks nothing (calls: $rawCalls)"
+    Remove-Item -LiteralPath $calls, (Join-Path $dir 'comments-70.json') -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'eeeeeee' -DryRun) -join "`n"
+    Check (-not (Test-Path $calls) -and $out -match "would post on #70" -and $out -match "would tick #71's items 1, 4") "a dry run only says what it would do:`n$out"
+
+    # Review round 1: ticking is once per PR and issue too (a box a person unticked stays unticked); a failed
+    # read of the comments is an error, not "not posted yet"; boxes in HTML comments or ~~~ code don't count;
+    # "items 1, 2, and 4" ticks all three; two Part of lines for one issue give one comment with both texts.
+    '["**auto-close:** #15 merged, part of this issue. Items: 1."]' | Set-Content -Encoding utf8 (Join-Path $dir 'comments-75.json')
+    @{ body = "- [ ] one`n- [ ] two" } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir 'issue-75.json')
+    @{ body = "<!-- template:`n- [ ] example`n-->`n~~~`n- [ ] code`n~~~`n- [ ] a`n- [ ] b`n- [ ] c`n- [ ] d" } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $dir 'issue-76.json')
+    Write-Pulls 'abcdef1' @(@{ number = 15; merged_at = '2026-11-29T12:00:00Z'; user = @{ login = 'fleet-account' }
+            body = "Part of #75, item 1`nPart of #76, items 1, 2, and 4`nPart of #77, remaining: the docs`nPart of #77, remaining: the Android half" })
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'abcdef1') -join "`n"
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check (-not ($rawCalls -match 'issues/75') -and $out -match 'done on #75 already') "a PR that ticked #75 before doesn't tick it again:`n$out`n$rawCalls"
+    Check ($rawCalls -match '(?s)issues/76 -f body=<!-- template:
+- \[ \] example
+-->
+~~~
+- \[ \] code
+~~~
+- \[x\] a
+- \[x\] b
+- \[ \] c
+- \[x\] d') "items 1, 2 and 4 of #76 are its visible boxes a, b and d:`n$rawCalls"
+    Check ($rawCalls -match 'comment 77 .*Remaining: the docs; the Android half') "two Part of lines for #77 give one comment with both texts:`n$rawCalls"
+    New-Item -ItemType File (Join-Path $dir 'comments-fail') | Out-Null
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File $script -Sha 'abcdef1') -join "`n"
+    $code = $LASTEXITCODE
+    $rawCalls = if (Test-Path $calls) { Get-Content -Raw $calls } else { '' }
+    Check ($code -ne 0 -and $out -match "can't read #77's comments" -and -not ($rawCalls -match 'comment 77')) "a failed read of the comments is an error and posts nothing (exit $code):`n$out"
+    Remove-Item -LiteralPath (Join-Path $dir 'comments-fail')
 } finally {
     Remove-Item Env:\CLOSE_MERGED_GH, Env:\CLOSE_ISSUE_GH, Env:\CLOSE_ISSUE_FLEET_ACCOUNT, Env:\FAKE_DIR -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

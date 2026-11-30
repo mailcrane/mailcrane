@@ -67,7 +67,9 @@ fn every_table_and_index_exists() -> R {
             "sign_in_needed",
             "snoozes",
             "thread_keys",
-            "threads"
+            "threads",
+            // Senders whose remote images load without asking (#555).
+            "trusted_image_senders"
         ]
     );
     let indexes = names(&conn, "index")?;
@@ -110,7 +112,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 35);
+    assert_eq!(store.schema_version()?, 38);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -121,7 +123,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 35);
+    assert_eq!(store.schema_version()?, 38);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

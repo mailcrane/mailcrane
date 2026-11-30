@@ -7,6 +7,11 @@ See docs/fleet.md. For each seat this:
   - creates a git worktree under .worktrees/<seat> (the lead uses the main checkout),
   - copies this machine's Synapse wiring (.mcp.json, .synapse/config.json, .claude/settings.local.json) into it,
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
+Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS, 1 to 200) (#1074): its
+new claude process must come up and still be running at the end, or it says so and exits 3. Exit 1 is a
+refusal with nothing started; 4 is a failure after some windows opened (it names them). It takes about
+2 minutes, so call it with a tool timeout of at least 300 s. Whether the seat
+is on the bus stays the lead's check (dev_sync_status): no script reads the bus's secret (#952).
 
 Every seat acts on GitHub as you, through your existing `gh` and git sign-in, and labels its PRs and issues
 `fleet` (docs/fleet.md).
@@ -78,22 +83,54 @@ $roles = @{
 
 # Per-seat default model (#507, #474 rule 32): emulator checks don't need
 # the larger model. Seats not listed here use the account default (dev3
-# moved to it with #595). -Model overrides every seat.
+# moved to it with #595). docs, spec and coach join qa on the smaller model
+# for a one-day trial from 29 Nov (#1092, the maintainer's token card B);
+# coach compares their output and tokens. dev, review and lead stay on the
+# default. -Model overrides every seat.
 $seatModels = @{
-    qa = 'sonnet'
+    qa    = 'sonnet'
+    docs  = 'sonnet'
+    spec  = 'sonnet'
+    coach = 'sonnet'
 }
+
+# The user-level plugins a seat keeps (#1098 B): every other plugin enabled in the maintainer's user
+# settings is turned off for the seat's session, so its skills, agents and MCP servers aren't listed in
+# every call. Seat -> plugin IDs as the settings name them ('name@marketplace'). A role that needs a
+# plugin opts in here. The Rust seats keep rust-analyzer: it's their code intelligence (diagnostics
+# after an edit to core/), an LSP, not an MCP server (#1099 review).
+$rustAnalyzer = 'rust-analyzer-lsp@claude-plugins-official'
+$seatPlugins = @{
+    dev1   = @($rustAnalyzer)
+    dev2   = @($rustAnalyzer)
+    dev3   = @($rustAnalyzer)
+    review = @($rustAnalyzer)
+}
+
+# Every seat compacts its context at about 200k tokens (#1092, the maintainer's token card A), not near
+# the end of a 1M window: each turn re-reads the whole context, so a smaller one costs less. It's Claude
+# Code's documented --autocompact flag (a token count, 100k or more; it overrides a saved /autocompact for
+# that launch: code.claude.com/docs/en/model-config.md, "Set the auto-compact window").
+$AutoCompactWindow = '200000'
 
 function Get-SeatModel([string] $Seat) {
     if ($Model) { return $Model }
     return $seatModels[$Seat]
 }
 
+# The seats whose windows this run opened: a failure after the first one exits 4, not 1 (#1074).
+$script:startedSeats = @()
+
 function Stop-Fleet([string] $Message) {
     Write-Host "start-fleet: $Message" -ForegroundColor Red
+    if ($script:startedSeats.Count -gt 0) {
+        Write-Host "start-fleet: already started, and not watched: $(@($script:startedSeats | ForEach-Object { "mailbot.$_" }) -join ', '). Check each one's window." -ForegroundColor Red
+        exit 4
+    }
     exit 1
 }
 
-$loop = '/loop Follow your role instructions and docs/fleet.md: do one wake-up now, then pace yourself with ScheduleWakeup.'
+$loop = '/loop Follow your role instructions and the docs/fleet.md sections your role lists: do one wake-up now, then pace yourself with ScheduleWakeup.'
 # Appended to an unattended seat's /loop prompt, so every wake-up carries it (#984).
 $unattendedNote = ' Unattended restart (#984): this window has no live Synapse channel, so read dev_msg_history at every wake-up and keep a wake-up scheduled at most 600 s apart.'
 # Unattended restarts per seat, at most one an hour (#984): a seat that keeps crashing goes to the
@@ -123,16 +160,62 @@ function Find-NamedSessions([string] $SessionDir, [string] $Name) {
 
 # A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
 # values and would swallow the /loop prompt after it, so an ordinary option always follows it. Unattended
-# (#984): no channels flag, the per-seat --settings file, and --resume with a session ID when one is given.
+# (#984): no channels flag, and --resume with a session ID when one is given. Both pass the per-seat
+# --settings file (#1098 B, see Get-SeatSettings), and with $McpConfig (the project's .mcp.json) only
+# its servers: --strict-mcp-config ignores every other MCP configuration, the user-scope servers in
+# ~/.claude.json, plugin servers and claude.ai connectors included (#1099 review; claude --help).
+# --mcp-config takes a list of values too, so --settings always follows it.
 function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [string] $SeatModel = '',
-    [string] $SettingsFile = '', [string] $ResumeId = '') {
+    [string] $SettingsFile = '', [string] $ResumeId = '', [bool] $Unattended = $false, [string] $McpConfig = '') {
     $a = @()
-    if (-not $SettingsFile) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
-    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode)
+    if (-not $Unattended) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
+    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode, '--autocompact', $AutoCompactWindow)
     if ($SeatModel) { $a += @('--model', $SeatModel) }
+    if ($McpConfig -and $SettingsFile) { $a += @('--strict-mcp-config', '--mcp-config', $McpConfig) }
     if ($SettingsFile) { $a += @('--settings', $SettingsFile) }
     if ($ResumeId) { $a += @('--resume', $ResumeId) }
     return , $a
+}
+
+# The maintainer's user settings file, which start-fleet only reads.
+function Get-UserSettingsPath {
+    $dir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
+    return Join-Path $dir 'settings.json'
+}
+
+# A seat's --settings content (#1098 B), as JSON: only the project's synapse MCP server pre-approved
+# (#984), and every plugin enabled in the user settings at $UserSettings, or in the project's
+# $ProjectSettings (settings.json, then settings.local.json: a later scope wins, as in Claude Code),
+# turned off unless $seatPlugins keeps it for $Seat. The IDs are read at every start, so a newly
+# installed plugin is off too. A missing or unreadable user settings file gives an empty map and a
+# warning (a missing project file is normal), never a failed start. Nothing is written to the user's
+# or the project's settings, and no plugin is uninstalled.
+function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $ProjectSettings = @()) {
+    $plugins = [ordered]@{}
+    $enabled = [ordered]@{}
+    if (-not ($UserSettings -and (Test-Path -LiteralPath $UserSettings))) {
+        Write-Warning "start-fleet: no user settings at $UserSettings; no user plugin to turn off"
+    }
+    foreach ($file in @($UserSettings) + @($ProjectSettings)) {
+        if (-not ($file -and (Test-Path -LiteralPath $file))) { continue }
+        try {
+            # UTF-8: Claude Code writes these without a BOM, which Windows PowerShell 5.1 would read in
+            # the ANSI code page (#1099 review).
+            $json = Get-Content -Raw -Encoding UTF8 -LiteralPath $file | ConvertFrom-Json
+        } catch {
+            Write-Warning "start-fleet: can't read $file ($($_.Exception.Message)); its plugins stay as they are"
+            continue
+        }
+        if ($json -and $json.enabledPlugins) {
+            foreach ($p in $json.enabledPlugins.PSObject.Properties) { $enabled[$p.Name] = ($p.Value -eq $true) }
+        }
+    }
+    $keep = @($seatPlugins[$Seat])
+    foreach ($name in $enabled.Keys) {
+        if ($enabled[$name]) { $plugins[$name] = ($keep -contains $name) }
+    }
+    $settings = [ordered]@{ enabledMcpjsonServers = @('synapse'); enabledPlugins = $plugins }
+    return ConvertTo-Json -InputObject $settings -Compress -Depth 4
 }
 
 # Single-quoted for the window's script.
@@ -146,6 +229,8 @@ function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "'
 # Only these session markers go: settings set on purpose (CLAUDE_CODE_USE_POWERSHELL_TOOL,
 # CLAUDE_CODE_GIT_BASH_PATH, a provider's variables) stay, whoever started the window.
 $InheritedClaudeVars = '^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(AGENT|ENTRYPOINT|EXECPATH|CHILD_\w+|MESSAGING_\w+|SESSION_\w+))$'
+# ENABLE_CLAUDEAI_MCP_SERVERS=false (#1098 B): no claude.ai connectors in the seat's session (Claude
+# Code's documented switch; the fleet uses none of them). Only this window's process gets it.
 function New-SeatWindowCommand([string] $Seat, [string[]] $ClaudeArgs, [string] $Prompt, [string] $Target, [string] $CacheText = '') {
     $argText = ($ClaudeArgs | ForEach-Object { ConvertTo-Quoted $_ }) -join ' '
     return @"
@@ -153,6 +238,7 @@ Get-ChildItem Env: | Where-Object { `$_.Name -match $(ConvertTo-Quoted $Inherite
 `$host.UI.RawUI.WindowTitle = $(ConvertTo-Quoted "mailbot.$Seat")
 `$env:DEV_SYNC_SEAT = $(ConvertTo-Quoted $Seat)
 `$env:CARGO_TARGET_DIR = $(ConvertTo-Quoted $Target)
+`$env:ENABLE_CLAUDEAI_MCP_SERVERS = 'false'
 $CacheText
 claude $argText $(ConvertTo-Quoted $Prompt)
 "@
@@ -187,6 +273,53 @@ function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
         if ($v) { return ([datetime]$v).ToUniversalTime() }
     } catch { }
     return $null
+}
+
+# The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
+# number from 1 to 200, else 90 (with a warning). 'Infinity' or 9e9 would never end the watch, and over
+# 200 s the lead's 300 s tool timeout could cut the run short.
+function Get-SeatWaitSeconds([string] $Value) {
+    $n = 0.0
+    if (-not $Value) { return 90.0 }
+    if ([double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref] $n) -and $n -ge 1 -and $n -le 200) { return $n }
+    Write-Warning "MAILCRANE_CONNECT_WAIT_SECONDS='$Value' isn't a number of seconds from 1 to 200: waiting 90 s."
+    return 90.0
+}
+
+# Watches each of $Seats for $TimeoutSeconds after its launch (#1074) and says, per seat, whether its new
+# Claude Code process (`-n mailbot.<seat>`, one whose pid isn't in $Before) came up and is still running
+# at the end: 'up', 'never' (no new process seen), 'exited' (it came up and stopped), or 'unknown' (the
+# last poll's process list couldn't be read, even after a retry a second later). No bus check: liveness on the bus stays the lead's check by hand, since
+# no script reads the bus's secret (#952). $List gives the process list (or throws); $Wait sleeps and
+# $Elapsed tells the seconds gone, swapped by the tests so they don't wait.
+function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $TimeoutSeconds, [scriptblock] $List,
+    [scriptblock] $Wait = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) }, [scriptblock] $Elapsed = $null,
+    [double] $PollSeconds = 5) {
+    if (-not $Elapsed) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $Elapsed = { $clock.Elapsed.TotalSeconds }.GetNewClosure()
+    }
+    $seen = @{}
+    $result = @{}
+    foreach ($seat in $Seats) { $result[$seat] = 'unknown' }
+    while ($true) {
+        $last = ((& $Elapsed) -ge $TimeoutSeconds)
+        $procs = $null
+        # One retry a second later: a single WMI hiccup isn't a seat's fault.
+        foreach ($try in 1, 2) {
+            try { $procs = @(& $List); break } catch { $procs = $null; if ($try -eq 1) { & $Wait 1 } }
+        }
+        foreach ($seat in $Seats) {
+            # The last poll decides: a seat can't pass on an earlier sighting.
+            if ($null -eq $procs) { if ($last) { $result[$seat] = 'unknown' }; continue }
+            $new = @(Get-SeatProcesses $procs | Where-Object { $_.seat -eq $seat -and $Before -notcontains $_.pid })
+            if ($new.Count -gt 0) { $seen[$seat] = $true; $result[$seat] = 'up' }
+            elseif ($seen[$seat]) { $result[$seat] = 'exited' }
+            else { $result[$seat] = 'never' }
+        }
+        if ($last) { return $result }
+        & $Wait ([math]::Min($PollSeconds, [math]::Max(0.1, $TimeoutSeconds - (& $Elapsed))))
+    }
 }
 
 if ($env:START_FLEET_LIB -eq '1') { return }
@@ -297,7 +430,9 @@ root=`$(git rev-parse --show-toplevel)
 script="`$root/scripts/fleet/prepush.sh"
 # A branch from before the script existed has nothing to run.
 [ -f "`$script" ] || exit 0
-exec sh "`$script"
+# It tells prepush.sh it's the hook, which then reads the pushed refs on stdin in full (#1146). Not through
+# git's arguments: a branch from before #1146 has a prepush.sh that would take them for its base.
+MAILCRANE_PREPUSH_HOOK=1 exec sh "`$script"
 "@
 $hookPath = Join-Path (& git -C $root rev-parse --path-format=absolute --git-common-dir) 'hooks\pre-push'
 $hookState = if (-not (Test-Path $hookPath)) {
@@ -311,13 +446,17 @@ $hookState = if (-not (Test-Path $hookPath)) {
 # --- Restart one seat (#723) ---------------------------------------------------
 
 $restartWindow = $null
-$unattendedSettings = ''
 $resumeId = ''
 $unattendedState = Join-Path $root '.worktrees\unattended-restarts.json'
 if ($Unattended -and -not $Restart) { Stop-Fleet '-Unattended goes with -Restart <seat> (#984).' }
 # The Synapse identity and window name, as -Seats uses them: 'Dev1' would be another identity.
 if ($Restart) { $Restart = $Restart.Trim().ToLowerInvariant() }
 $leftover = @()
+$isUnattended = $false
+function Get-SeatSettingsFile([string] $Seat) { return Join-Path $root ".worktrees\seat-$Seat.settings.json" }
+# The project's MCP servers (synapse) and its plugin settings, for every seat (#1099 review).
+$projectMcp = Join-Path $root '.mcp.json'
+$projectSettings = @((Join-Path $root '.claude\settings.json'), (Join-Path $root '.claude\settings.local.json'))
 if ($Restart -and $Unattended) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
@@ -330,14 +469,15 @@ if ($Restart -and $Unattended) {
     $why = Get-UnattendedRefusal $Restart $running (Get-HeavyHolder) (Get-LastUnattendedRestart $unattendedState $Restart) ([datetime]::UtcNow) (Test-Path -LiteralPath $seatDir)
     if ($why) { Stop-Fleet "won't restart mailbot.$Restart unattended: $why." }
     $leftover = Find-LeftoverWindows $procs $Restart
-    $unattendedSettings = Join-Path $root ".worktrees\unattended-$Restart.settings.json"
+    $isUnattended = $true
     $named = Find-NamedSessions (Get-SessionDir $seatDir) "mailbot.$Restart"
     if ($named.Count -gt 0) { $resumeId = $named[0] }
     $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
-        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $unattendedSettings $resumeId
+        $file = Get-SeatSettingsFile $Restart
+        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true $projectMcp
         foreach ($w in $leftover) { Write-Host "  would close the crashed seat's leftover window (PowerShell pid $w)" }
-        Write-Host "  would write $unattendedSettings with {""enabledMcpjsonServers"":[""synapse""]}"
+        Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath) $projectSettings)"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
         Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
         exit 0
@@ -369,6 +509,7 @@ if ($DryRun) {
         $seatModel = Get-SeatModel $seat
         $modelText = if ($seatModel) { $seatModel } else { 'account default' }
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
+        Write-Host "    with --strict-mcp-config --mcp-config $projectMcp --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings)"
     }
     exit 0
 }
@@ -430,39 +571,82 @@ foreach ($w in $leftover) {
     & taskkill.exe /PID $w /T /F 2>&1 | Out-Null
     Write-Host "  closed mailbot.$Restart's leftover window (PowerShell pid $w)"
 }
-if ($unattendedSettings) {
-    # Pre-approves the project's synapse MCP server for this seat only (#984); the maintainer's global
-    # settings aren't touched.
-    [IO.File]::WriteAllText($unattendedSettings, '{"enabledMcpjsonServers":["synapse"]}', (New-Object Text.UTF8Encoding $false))
+
+# The seats' processes before the launch, so the watch below counts only new ones (#1074).
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. (Join-Path $PSScriptRoot 'seat-memory.ps1')
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+$seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
+$beforePids = @()
+$baselineRead = $false
+foreach ($try in 1, 2) {
+    try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }); $baselineRead = $true; break } catch { if ($try -eq 1) { Start-Sleep -Seconds 1 } }
 }
 
+try {
 foreach ($seat in $Seats) {
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
-    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $unattendedSettings $resumeId
-    $prompt = if ($unattendedSettings) { $loop + $unattendedNote } else { $loop }
+    # Per seat, every start (#1098 B; #984 for the synapse pre-approval): the maintainer's own settings
+    # aren't touched.
+    $settingsFile = Get-SeatSettingsFile $seat
+    New-Item -ItemType Directory -Force (Split-Path $settingsFile -Parent) | Out-Null
+    [IO.File]::WriteAllText($settingsFile, (Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings), (New-Object Text.UTF8Encoding $false))
+    # The file's name before #1098 B, written by -Unattended only: no longer read.
+    Remove-Item -LiteralPath (Join-Path $root ".worktrees\unattended-$seat.settings.json") -ErrorAction SilentlyContinue
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $projectMcp
+    $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '10G'"
     } else { '' }
     $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
+    $script:startedSeats += $seat
     Write-Host "  started mailbot.$seat in $dir"
 }
 
-if ($unattendedSettings) {
+if ($isUnattended) {
     # One unattended restart an hour per seat (#984).
     $state = @{}
     if (Test-Path -LiteralPath $unattendedState) {
         try { (Get-Content -Raw -LiteralPath $unattendedState | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } } catch { }
     }
     $state[$Restart] = [datetime]::UtcNow.ToString('o')
+    # Written before the watch below, so a run stopped during it still counts against the hour.
     [IO.File]::WriteAllText($unattendedState, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
     Write-Host ''
     Write-Host "mailbot.$Restart started unattended ($resumeText): no prompts, and it polls dev_msg_history instead of live pushes."
-    Write-Host 'Check within 3 minutes that it checked in (dev_sync_status). With the maintainer present, -Restart -Confirm brings back live delivery.'
+    Write-Host 'With the maintainer present, -Restart -Confirm brings back live delivery.'
 } else {
     Write-Host ''
-    Write-Host 'First launch in each window: accept the folder trust, the "synapse" MCP server and the development-channels warning.'
+    Write-Host 'First launch in each window: accept the folder trust and the development-channels warning (the synapse MCP server is pre-approved).'
     Write-Host 'Close a window to stop that seat.'
 }
+} catch {
+    # An error after the launch began (a later seat's Start-Process, the state file): what started is said.
+    Stop-Fleet "$($_.Exception.Message)"
+}
+
+# Each seat started is watched for $seatWait s (#1074): its new process must come up and still be running
+# at the end. A window waiting at a first-launch prompt counts as up. Whether it's on the bus stays the
+# lead's check (dev_sync_status). Exit 3 when a seat isn't running, apart from Stop-Fleet's 1 (nothing
+# started).
+Write-Host ''
+Write-Host "Watching $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') for $seatWait s..."
+# Without the list from before the launch, a seat's old process could pass for its new one: no watch.
+$watch = @{}
+if ($baselineRead) { $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' } }
+else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
+$next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
+$bad = 0
+foreach ($seat in $Seats) {
+    switch ($watch[$seat]) {
+        'up' { Write-Host "  mailbot.$seat is running after $seatWait s. Within 3 minutes, check that it checked in (dev_sync_status)." }
+        'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
+        'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }
+        'no-baseline' { Write-Host "  mailbot.${seat}: couldn't read the process list before the launch, so its new process can't be told from an old one. $next" -ForegroundColor Red; $bad++ }
+        default { Write-Host "  mailbot.${seat}: couldn't read the process list to check it. $next" -ForegroundColor Red; $bad++ }
+    }
+}
+if ($bad -gt 0) { exit 3 }

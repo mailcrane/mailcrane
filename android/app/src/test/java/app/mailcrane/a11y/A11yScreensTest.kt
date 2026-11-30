@@ -1,6 +1,8 @@
 package app.mailcrane.a11y
 
 import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -8,9 +10,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderRole
@@ -20,6 +29,16 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.settings.AboutContent
+import app.mailcrane.settings.ActionDraft
+import app.mailcrane.settings.ActionKind
+import app.mailcrane.settings.AppVersion
+import app.mailcrane.settings.ConditionDraft
+import app.mailcrane.settings.ConditionKind
+import app.mailcrane.settings.RuleDraft
+import app.mailcrane.settings.RuleEditor
+import app.mailcrane.settings.RulesList
+import app.mailcrane.settings.RulesState
 import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.groups.GroupSections
@@ -32,20 +51,28 @@ import app.mailcrane.ui.folders.ManageFoldersContent
 import app.mailcrane.ui.folders.ManageFoldersState
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
+import app.mailcrane.ui.message.REPLY_STACKED
+import app.mailcrane.ui.message.ReplyBar
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.time.ZonedDateTime
 
 /**
  * The main screens pass [assertAccessible] at normal size and at the largest font scale, 200 %
- * (M6-01). A typical phone-sized window.
+ * (M6-01). A typical phone-sized window. Native graphics, so text is measured as on a device and its line
+ * breaks are real (#1048): legacy graphics lays text out on one line.
  */
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -107,13 +134,19 @@ class A11yScreensTest {
     /** Shows [content] once, then checks it at 100 % and at 200 %. */
     private fun checkAtBothScales(
         screen: String,
+        known: Set<String> = emptySet(),
         content: @Composable () -> Unit,
     ) {
         show(content)
+        val found = mutableSetOf<String>()
         for (scale in listOf(1f, 2f)) {
             fontScale = scale
             compose.waitForIdle()
+            // Checked: this loop rendered each scale but never asserted anything (since #329, found by #995).
+            found += compose.assertAccessible("$screen at ${scale}x", known = known)
         }
+        // A known problem that's gone (its fix landed) is taken out of the list, not left to hide a regression.
+        assertEquals("known problems no longer found on $screen", emptySet<String>(), known - found)
     }
 
     @Test
@@ -149,6 +182,209 @@ class A11yScreensTest {
             }
         }
 
+    /** A folder with a 40-character name (#1050). */
+    private val longFolder =
+        FolderSummary(
+            id = 9,
+            displayName = "Quarterly reports from the regional teams",
+            role = null,
+            depth = 0u,
+            unreadCount = 0u,
+            canChange = true,
+        )
+
+    /** #1050: on a 320 dp screen at 2.0, the reply bar's buttons wrap to a new line rather than squeezing a label. */
+    @Test
+    fun messageOnANarrowScreen() =
+        checkAtBothScales("message at 320 dp") {
+            Box(Modifier.width(320.dp)) {
+                MessageContent(
+                    state = MessageState.Ready(detail, remoteAllowed = false),
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                    folders = folders,
+                )
+            }
+        }
+
+    /**
+     * #1050: in a bar so narrow that a label doesn't fit beside its icon, every reply button stacks its icon above the
+     * label at 2.0. Shown first at 1.0, so a width measured at the old font scale and kept would show here (#1106
+     * review). Not run through [assertAccessible]: at 120 dp "Forward" itself is wider than the button.
+     */
+    @Test
+    fun replyButtonsStackInAVeryNarrowBar() {
+        show { Box(Modifier.width(120.dp)) { ReplyBar(onReply = {}) } }
+        compose.waitForIdle()
+        fontScale = 2f
+        compose.waitForIdle()
+        // Unmerged: each button merges its content, and a merged node keeps only the button's own tag.
+        assertEquals(3, compose.onAllNodesWithTag(REPLY_STACKED, useUnmergedTree = true).fetchSemanticsNodes().size)
+    }
+
+    /** #995: the remote-images banner and the reply bar wrap between words at large text. */
+    @Test
+    fun messageWithTheRemoteImagesBanner() =
+        checkAtBothScales("message with the remote-images banner") {
+            run {
+                MessageContent(
+                    state =
+                        MessageState.Ready(
+                            detail.copy(
+                                body =
+                                    MessageBody.Html(
+                                        html = "<p>Hello</p>",
+                                        remoteBlocked = 2u,
+                                        trackersRemoved = 0u,
+                                        trackers = emptyList(),
+                                        links = emptyList(),
+                                    ),
+                            ),
+                            remoteAllowed = false,
+                        ),
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                    folders = folders,
+                )
+            }
+        }
+
+    /**
+     * #728: the rule editor's condition and Then rows, Remove included, wrap between words. A just-added condition's
+     * empty field shows its "Contains" label full size, which broke mid-word at 2.0 (#1106 QA).
+     */
+    @Test
+    fun ruleEditor() =
+        checkAtBothScales("rule editor") {
+            run {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions =
+                                listOf(
+                                    ConditionDraft(ConditionKind.SUBJECT, "report"),
+                                    ConditionDraft(ConditionKind.FROM, ""),
+                                ),
+                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 9)),
+                        ),
+                    // A 40-character folder name: the menu shows it in full, never clipped (#1050).
+                    folders = folders + longFolder,
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+
+    /**
+     * #1106 review: a folder name too long for two lines at 2.0 on 320 dp is shown in full in the rule editor's menu,
+     * never ellipsized (the menu had a two-line cap).
+     */
+    @Test
+    fun aVeryLongFolderNameIsShownInFullInTheRuleEditor() {
+        val name = "Quarterly reports from the regional teams in the northern and southern offices"
+        show {
+            Box(Modifier.width(320.dp)) {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
+                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 9)),
+                        ),
+                    folders = folders + longFolder.copy(displayName = name),
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+        fontScale = 2f
+        compose.waitForIdle()
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithText(name, substring = true, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        val layout = layouts.single()
+        assertTrue("more than two lines: ${layout.lineCount}", layout.lineCount > 2)
+        assertFalse("not ellipsized", layout.isLineEllipsized(layout.lineCount - 1))
+        assertFalse("not cut off", layout.didOverflowHeight)
+    }
+
+    /**
+     * #1106 QA round 2: with text typed in a condition, the field kept narrowing to 96 dp and its floating "Contains"
+     * label broke mid-word at 2.0. The label is merged into the field, so the screen check above can't see it.
+     */
+    @Test
+    fun aConditionsLabelStaysWholeWithTextInIt() {
+        show {
+            Box(Modifier.width(320.dp)) {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "abcd")),
+                            actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                        ),
+                    folders = folders,
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+        fontScale = 2f
+        compose.waitForIdle()
+        val labels = compose.onAllNodesWithText("Contains", useUnmergedTree = true).fetchSemanticsNodes()
+        assertTrue("the floating label is shown", labels.isNotEmpty())
+        for (label in labels) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            label.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+            assertEquals("no word broken", emptyList<String>(), layouts.flatMap(::brokenWords))
+            assertEquals("on one line", 1, layouts.single().lineCount)
+        }
+    }
+
+    /** #1084: a top bar's title isn't cut off at 2.0 (MailcraneTopBar grows with the font). */
+    @Test
+    fun about() =
+        checkAtBothScales("about") {
+            run {
+                AboutContent(
+                    version = AppVersion(name = "1.0.0-alpha.1", code = 1, commit = "abc1234"),
+                    onBack = {},
+                    onOpen = {},
+                )
+            }
+        }
+
+    @Test
+    fun rules() =
+        checkAtBothScales("rules") {
+            run {
+                RulesList(
+                    state = RulesState(loading = false),
+                    snackbar = SnackbarHostState(),
+                    onBack = {},
+                    onAdd = {},
+                    onOpen = {},
+                    onEnabled = { _, _ -> },
+                    onMove = { _, _ -> },
+                    accountName = "ana@example.org",
+                )
+            }
+        }
+
     @Test
     fun compose() =
         checkAtBothScales("compose") {
@@ -159,6 +395,34 @@ class A11yScreensTest {
                 )
             }
         }
+
+    /**
+     * #1084, #1106 QA: at 2.0 on a phone (411 dp, as QA's), compose's title "New message" shrinks to fit on one line
+     * beside the actions rather than showing as "New mess…".
+     */
+    @Test
+    @Config(qualifiers = "w411dp-h891dp")
+    fun theComposeTitleIsShownInFullAtLargeText() {
+        fontScale = 2f
+        show {
+            ComposeContent(
+                ComposeUiState(accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")), fromAccountId = 1),
+                ComposeActions(),
+            )
+        }
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithText("New message", useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        val title = layouts.single()
+        assertEquals("one line", 1, title.lineCount)
+        assertFalse("not shortened", title.isLineEllipsized(0))
+        assertFalse("not cut off", title.didOverflowHeight)
+        compose.assertAccessible("compose title at 2.0")
+    }
 
     @Test
     fun settings() =
@@ -176,6 +440,7 @@ class A11yScreensTest {
             for (scale in listOf(1f, 2f)) {
                 fontScale = scale
                 compose.waitForIdle()
+                compose.assertAccessible("settings group $each at ${scale}x")
             }
         }
     }

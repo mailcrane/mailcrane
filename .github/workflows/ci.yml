@@ -13,10 +13,13 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
-#   fast-fail     cancels the rest of the run once a build job has failed
-#                 (#842), so the failed job keeps its failure conclusion
+#   cancel-on-*   one per build job: runs only when that job failed, and
+#                 cancels the rest of the run (#842, #1108); skipped otherwise
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
 #   ci-ok         passes only if every job above passed or was rightly skipped
+#   auto-ready    marks a green fleet draft ready for review, unless it has the
+#                 wip label (#639) or lacks its self-review line (#981) or its
+#                 issue (#1075)
 #
 # Whether QA passed a PR's head is the qa-gate status, set by qa-gate.yml
 # (#823), not a job here: merge.ps1 and auto-queue check QA's pass themselves.
@@ -24,8 +27,6 @@
 # A push to main that came through the merge queue builds only android-apk:
 # the queue already ran everything on that exact commit (#752). Push runs on
 # main are never cancelled, so every merge gets an APK.
-#   auto-ready    marks a green fleet draft ready for review, unless it has the
-#                 wip label (#639) or lacks its self-review line (#981)
 #
 # The five Linux jobs together are `cargo xtask ci --strict`, split with
 # `--only` so they run side by side (#604): together they run every step, and
@@ -98,6 +99,8 @@ jobs:
       actions: read
       # The PR's labels as they are now, for the changelog check (#823).
       pull-requests: read
+      # Spec's comments on the issues a PR closes, for the rule-123 check (#1077).
+      issues: read
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
@@ -191,7 +194,9 @@ jobs:
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
                 .github/workflows/*) fleet_files=true ;;
-                # CI's own helper scripts (pr_checks.py and the like); their tests run in lint.
+                # CI's own helper scripts; their tests run in lint. pr_checks.py's
+                # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
+                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
                 scripts/*.py) fleet_files=true ;;
                 */*) other=true ;;
                 *.md) ;;
@@ -216,7 +221,7 @@ jobs:
             # Skipped only for docs, fleet files and android/**.
             windows=false
             if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
-            # Its tests only cover scripts/fleet.
+            # Its tests cover scripts/fleet (and pr_checks.py's queue gate).
             fleet="$fleet_scripts"
             if [ "$workflows" = true ]; then fleet=true; fi
           fi
@@ -260,6 +265,99 @@ jobs:
         run: |
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$labels"
+
+      # Mechanical checks for review's most common misses (#1077). What they read, at run time (so a
+      # re-run after a body edit or a label sees it): the PR's labels, author and description, its
+      # changed files with their status, its whole-file diff in store/core/ffi, and spec's comments on
+      # the issues it closes. The description and comments are only matched, never run or printed.
+      - name: Inputs for review's checks
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -u
+          t="$RUNNER_TEMP"
+          # A fetch that fails (a GitHub hiccup) skips these checks with a warning rather than failing
+          # the changes job, which every other job needs (#1101 review; rules 107, 121).
+          skip() { echo "::warning::Review's checks (#1077) skipped: $1. Re-run the job to check them."; : > "$t/review-checks.skip"; exit 0; }
+          base="$(git rev-parse HEAD^1)" || skip "no merge base"
+          gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]' > "$t/labels.json" || skip "the labels couldn't be read"
+          gh pr view "$PR" --repo "$REPO" --json author --jq .author.login > "$t/author.txt" || skip "the author couldn't be read"
+          gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$t/body.md" || skip "the description couldn't be read"
+          git diff --name-status --no-renames "$base" HEAD > "$t/status.txt" || skip "git diff failed"
+          git diff --unified=100000 --no-renames "$base" HEAD -- \
+            core/crates/mailcrane-store/src core/crates/mailcrane-core/src core/crates/mailcrane-ffi/src \
+            > "$t/rule123.diff" || skip "git diff failed"
+          git ls-tree --name-only "$base" core/crates/mailcrane-store/migrations/ > "$t/main-migrations.txt" || skip "main's migrations couldn't be listed"
+          # Spec's comments on the issues this PR closes (at most 4), for its '**Paths (rule 123)**' list.
+          : > "$t/comments.jsonl"
+          for n in $(python3 scripts/pr_checks.py closes "$t/body.md"); do
+            if ! gh api --paginate "repos/$REPO/issues/$n/comments" --jq '.[] | {user: {login: .user.login}, body}' >> "$t/comments.jsonl"; then
+              echo "::warning::#$n's comments couldn't be read: its spec's path list isn't checked this run."
+            fi
+          done
+          if [ -s "$t/comments.jsonl" ]; then jq -s . "$t/comments.jsonl" > "$t/comments.json"; else echo '[]' > "$t/comments.json"; fi
+          python3 scripts/pr_checks.py spec-paths "$t/comments.json" "${FLEET_ACCOUNT:-}" > "$t/spec-paths.txt"
+
+      # Fleet rule 123: an added store migration, a closed issue whose spec lists paths, or a new pub
+      # field or variant in store, core or ffi needs a 'Path coverage' table naming a test per path
+      # (no-new-field waives only the field trigger). A warning for its first day (from 30 Nov 2026);
+      # then drop --warn.
+      - name: Rule 123 has its path table
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ -e "$RUNNER_TEMP/review-checks.skip" ]; then exit 0; fi
+          python3 scripts/pr_checks.py --warn path-table "$RUNNER_TEMP/status.txt" "$RUNNER_TEMP/body.md" \
+            "$(cat "$RUNNER_TEMP/spec-paths.txt")" "$RUNNER_TEMP/rule123.diff" \
+            "$(cat "$RUNNER_TEMP/labels.json")" "$(cat "$RUNNER_TEMP/author.txt")"
+
+      # AGENTS.md §7: a MIME change (not the sanitiser) adds or changes a fixture under tests/fixtures/,
+      # or carries the no-fixture label and a 'No fixture: <reason>' line. A warning for its first day
+      # (from 30 Nov 2026); then drop --warn.
+      - name: A MIME change has a fixture
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ -e "$RUNNER_TEMP/review-checks.skip" ]; then exit 0; fi
+          python3 scripts/pr_checks.py --warn fixture "$RUNNER_TEMP/status.txt" \
+            "$(cat "$RUNNER_TEMP/labels.json")" "$RUNNER_TEMP/body.md"
+
+      # Rule 126: of two open PRs adding the same migration number, the younger fails early (pr-sweep's
+      # MIGRATION CLASH plan; a clash with main is check_migrations.py's). Only for a PR that adds a
+      # migration; one GraphQL call (100 PRs with 100 files each; past that it warns, never fails).
+      - name: No older open PR has this migration number
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -u
+          if [ -e "$RUNNER_TEMP/review-checks.skip" ]; then exit 0; fi
+          if ! grep -qE '^A[[:space:]]+core/crates/mailcrane-store/migrations/' "$RUNNER_TEMP/status.txt"; then
+            echo "this PR adds no migration: nothing to check"
+            exit 0
+          fi
+          gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { number files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } } }
+                }
+              }
+            }' --jq '.data.repository.pullRequests as $p | {
+              complete: (($p.pageInfo.hasNextPage | not) and ([$p.nodes[].files.pageInfo.hasNextPage] | all(. == false))),
+              prs: [$p.nodes[] | {number, added: [.files.nodes[] | select(.changeType == "ADDED" or .changeType == "RENAMED" or .changeType == "COPIED") | .path]}]
+            }' > "$RUNNER_TEMP/open-prs.json" || {
+              # A missing list isn't evidence of a clash: warn, as pr-sweep does.
+              echo "::warning::The open PRs couldn't be listed: a clash with an older PR isn't checked this run (pr-sweep's MIGRATION CLASH row is the live view)."
+              exit 0
+            }
+          python3 scripts/pr_checks.py migration-clash "$PR" "$RUNNER_TEMP/status.txt" \
+            "$RUNNER_TEMP/main-migrations.txt" "$RUNNER_TEMP/open-prs.json"
 
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
   # security. Plain pull_request, never pull_request_target, and only for
@@ -395,7 +493,9 @@ jobs:
           # cargo-about checks the in-app licences list (#366).
           tool: cargo-deny,cargo-about@0.9.3
 
-      - run: cargo xtask ci --strict --only design,fmt,lint,deny
+      # `advisories` stays here until ci.yml gives it a job of its own outside the fast fail
+      # (#1016): splitting it out of `deny` must not drop it from PR CI meanwhile.
+      - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
 
 
   test:
@@ -552,80 +652,214 @@ jobs:
         with:
           persist-credentials: false
 
+      # Each test in its own process with a 5-minute limit, and the run ends by 13 minutes, inside the job's
+      # 15 (#1128): a hang ends there, names itself and
+      # fails, and the job still finishes with its log (#1122's hang left none).
       - name: Fleet script tests
         shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tests = @(Get-ChildItem scripts/fleet -File |
-            Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } |
-            Sort-Object Name)
-          $failed = @()
-          foreach ($t in $tests) {
-            Write-Host "== $($t.Name)"
-            & powershell -NoProfile -File $t.FullName
-            if ($LASTEXITCODE -ne 0) { $failed += $t.Name }
-          }
-          if ($failed.Count -gt 0) {
-            Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
-            exit 1
-          }
-          Write-Host "$($tests.Count) fleet test scripts passed"
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780
 
-  # Fast fail (#842): once a build job has finished with a failure, cancel the
-  # rest of the run to save time (within about a minute: it polls once a
-  # minute). It runs beside the builds and cancels only
-  # after the failed job completed, so that job shows "failure", not
-  # "cancelled" (when it cancelled the run itself, the failed job read as
-  # cancelled and a real failure looked like a concurrency cancel, #816). Only
-  # this job holds actions: write; no build code runs here. It isn't in ci-ok's
-  # needs: ci-ok judges the builds themselves.
-  fast-fail:
-    needs: changes
+  # Fast fail (#842, #1108): when a build job fails, its cancel-on-<job> sibling
+  # cancels the rest of the run, except on a push to main, where every merge
+  # gets its APK whatever else failed. On success the sibling is skipped, so it takes
+  # no runner and makes no API call (the old fast-fail watcher held a runner
+  # for the whole build, polling). It starts only after the failed job ended,
+  # so that job keeps its "failure" conclusion and ci-ok names its failed step
+  # (#816, #681); the others read "cancelled". Only these jobs hold actions:
+  # write, and none checks out or runs PR code, which is why the cancel isn't
+  # a step inside the build jobs themselves. A fork's read-only token can't
+  # cancel: the warning says so and the run goes on. It isn't in ci-ok's needs:
+  # ci-ok judges the builds themselves. scripts/fleet/ci-cancel.test.ps1 checks
+  # every build job in ci-ok's needs has one.
+  cancel-on-lint:
+    needs: lint
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.lint.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 2
     permissions:
       actions: write
     steps:
-      - name: Cancel the run when a build job fails
+      - name: Cancel the rest of the run
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
-          ATTEMPT: ${{ github.run_attempt }}
         run: |
-          set +e
-          builds='["lint","test","android-lint","android-test","android-apk","windows","fleet"]'
-          while :; do
-            if jobs="$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq .jobs)"; then
-              failed="$(jq -r --argjson b "$builds" \
-                '[.[] | select(.name as $n | $b | index($n)) | select(.conclusion == "failure") | .name][0] // empty' <<< "$jobs")"
-              if [ -n "$failed" ]; then
-                echo "::error title=Failed: $failed::$failed failed; the rest of the run was cancelled to save time"
-                gh run cancel "$RUN" --repo "$REPO"
-                exit 0
-              fi
-              left="$(jq --argjson b "$builds" \
-                '[.[] | select(.name as $n | $b | index($n)) | select(.status != "completed")] | length' <<< "$jobs")"
-              if [ "$left" = 0 ]; then echo "every build job finished; none failed"; exit 0; fi
-            fi
-            # About one call a minute: GITHUB_TOKEN has 1,000 calls an hour per
-            # repository, shared with the labeller, qa-gate and board-sync (#850
-            # review). The jitter keeps concurrent runs from polling together.
-            sleep $((50 + RANDOM % 21))
-          done
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: lint::lint failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-test:
+    needs: test
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.test.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "test failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: test::test failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-android-lint:
+    needs: android-lint
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.android-lint.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "android-lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: android-lint::android-lint failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-android-test:
+    needs: android-test
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.android-test.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "android-test failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: android-test::android-test failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-android-apk:
+    needs: android-apk
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.android-apk.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "android-apk failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: android-apk::android-apk failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-windows:
+    needs: windows
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.windows.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "windows failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: windows::windows failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
+  cancel-on-fleet:
+    needs: fleet
+    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    if: failure() && needs.fleet.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "fleet failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: fleet::fleet failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
   ci-ok:
     if: always()
     # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
-    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready,
-    # which waits on ci-ok, and QA, which waits on ready, would wait on each other.
+    # (merge.ps1 and auto-queue check QA's pass on the head), or auto-ready
+    # (ci-ok's last step), which waits on ci-ok, and QA, which waits on ready,
+    # would wait on each other.
     # Not label either (#960, rule 121): labels aren't a merge condition, and
     # merge.ps1 and auto-queue decide QA from the diff's android/ files, so a
     # GitHub 5xx in the labeller no longer turns ci-ok red. It still runs and
     # shows its own result on the PR.
     needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The queue gate's API calls, with their retries, fit (#1115 review).
+    timeout-minutes: 10
     permissions:
       contents: read
       # To read this run's jobs and name the step that failed (#681).
@@ -633,7 +867,101 @@ jobs:
       # To put that step in ci-ok's own check title, which `gh pr checks`
       # shows (#746). Only this job's check run is written.
       checks: write
+      # The queue gate (#1111) reads the queued PR's labels and files, and its
+      # head's commit statuses. Read only: ci-ok runs main's pr_checks.py on PR
+      # data in merge groups, so it holds no write scope (#1121 review).
+      pull-requests: read
+      statuses: read
     steps:
+      # The queue gate runs main's rules, not the group's: the group commit
+      # holds the PR's own scripts/, and so may base_sha for a PR queued
+      # behind others. main itself, sparse, into its own folder, no token kept.
+      - name: Check out main's scripts for the queue gate
+        if: github.event_name == 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_ref }}
+          sparse-checkout: scripts
+          path: base
+          persist-credentials: false
+
+      # A fleet PR merges only with review's clearance, and for android/ QA's
+      # pass, on the head being merged (#1111, rule 100). merge.ps1 checks
+      # them when it queues, but a later head (a merge of main) keeps
+      # auto-merge armed, and #1088 and #1056 reached the queue on heads
+      # nobody had checked. ci-ok is the required check, so a failure here
+      # takes the group out of the queue. It checks every PR the group holds:
+      # the queue's own entries, read from the merge queue (never guessed from
+      # commits, which a squash queue makes anew), up to and including the
+      # group's PR, so it's safe whatever the queue's merge mode (#1115 review,
+      # the lead: neither can read the ruleset). Each PR that fails is named,
+      # so it's the one taken out even if a neighbour's group takes the blame.
+      # It reads PR data through the API and runs no PR code; main's
+      # pr_checks.py decides. The limit: this step itself is the group's
+      # ci.yml, so a queued PR that edits it can change it in its own group
+      # (the maintainer's list: a required workflow from main). An API error
+      # is retried twice, then fails closed.
+      - name: Queued head is cleared (merge queue)
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          FLEET: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          gate=base/scripts/pr_checks.py
+          if ! grep -q 'queue-gate' "$gate"; then
+            # Only until the PR that adds it has merged.
+            echo "::warning::main's pr_checks.py has no queue-gate yet, so the queue gate is skipped (#1111)."
+            exit 0
+          fi
+          # [refs/heads/]gh-readonly-queue/<base>/pr-<n>-<sha>: the base branch and the group's own PR.
+          if [[ ! "$HEAD_REF" =~ ^(refs/heads/)?gh-readonly-queue/([A-Za-z0-9._/-]+)/pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+            echo "::error::The merge group's ref isn't a queue ref with a PR number, so the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          base="${BASH_REMATCH[2]}"
+          own="${BASH_REMATCH[3]}"
+          # fetch OUT CMD...: three tries, each writing OUT afresh (an error body never stays in it).
+          fetch() {
+            local out="$1"; shift
+            for wait in ${QUEUE_GATE_WAITS:-10 30 0}; do
+              if "$@" > "$out"; then return 0; fi
+              [ "$wait" = 0 ] || sleep "$wait"
+            done
+            echo "::error::The API didn't answer after three tries, so the queue gate fails closed (#1111)."
+            exit 1
+          }
+          # Every page of a head's statuses, as one array, newest first.
+          statuses() { gh api --paginate "repos/$REPO/commits/$1/statuses?per_page=100" | jq -s add; }
+          # The group's PRs: the queue's entries up to and including its own, in queue order.
+          entries() {
+            gh api graphql -f query='query($o: String!, $n: String!, $b: String!) { repository(owner: $o, name: $n) { mergeQueue(branch: $b) { entries(first: 100) { nodes { position pullRequest { number } } } } } }' \
+              -f o="${REPO%%/*}" -f n="${REPO#*/}" -f b="$base" \
+              --jq '.data.repository.mergeQueue.entries.nodes[] | "\(.position) \(.pullRequest.number)"'
+          }
+          fetch "$RUNNER_TEMP/entries.txt" entries
+          at=$(awk -v n="$own" '$2 == n { print $1 }' "$RUNNER_TEMP/entries.txt")
+          if [[ ! "$at" =~ ^[0-9]+$ ]]; then
+            echo "::error::#$own isn't in the merge queue's entries, so the group's PRs can't be known and the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          prs=$(awk -v at="$at" '$1 <= at { print $2 }' "$RUNNER_TEMP/entries.txt" | grep -E '^[0-9]+$' | sort -un)
+          failed=0
+          for n in $prs; do
+            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json author,labels,files,changedFiles,headRefOid
+            head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+            if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
+              exit 1
+            fi
+            fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
+            echo "#$n head ${head:0:7}"
+            python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET" || failed=1
+          done
+          exit "$failed"
+
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
       - name: Every needed job passed
@@ -676,9 +1004,9 @@ jobs:
           check "$NEED_WINDOWS" "$WINDOWS"
           check "$NEED_FLEET" "$FLEET"
 
-      # A failed job makes fast-fail cancel the rest of the run (#842), so the
-      # other results above say "cancelled". This names the step that really
-      # failed (#681). Read-only.
+      # A failed job's cancel-on-<job> sibling cancels the rest of the run
+      # (#842, #1108), so the other results above say "cancelled". This names
+      # the step that really failed (#681). Read-only.
       - name: Name the first failed step
         if: failure()
         env:
@@ -689,10 +1017,10 @@ jobs:
         run: |
           jobs=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[]' | jq -s .)
           first=$(jq -r '[.[] | . as $j | .steps[]? | select(.conclusion == "failure") | "\($j.name) > \(.name)"] | first // empty' <<< "$jobs")
-          # The failed job reads "cancelled" too (the fast fail cancels its own
-          # job), so it's left out of this list.
+          # The failed job keeps "failure" (its sibling cancels only after it
+          # ended); it's left out of this list in any case.
           failed_job="${first%% > *}"
-          cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed) | .name] | join(", ")' <<< "$jobs")
+          cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed and (.name | startswith("cancel-on-") | not)) | .name] | join(", ")' <<< "$jobs")
           if [ -n "$first" ]; then
             title="failed: $first"
             echo "First failed step: $first"
@@ -703,7 +1031,7 @@ jobs:
           fi
           summary="$title"
           if [ -n "$cancelled" ]; then
-            summary="$title. Cancelled (fast-fail): $cancelled."
+            summary="$title. Cancelled (fast fail): $cancelled."
           fi
           echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
           # ci-ok's own check run carries the title, so `gh pr checks` and the
@@ -720,7 +1048,9 @@ jobs:
   # pull requests from this repository (a fork's token can't, and its PRs aren't
   # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
   # still pushing adds it). It reads the PR's current state with gh and checks
-  # out nothing.
+  # out nothing. Its own job, not a step of ci-ok (#1121 review): the write
+  # scopes the mutation needs stay off ci-ok, which runs pr_checks.py on PR data
+  # in merge groups. Its failure is its own check, never ci-ok's.
   auto-ready:
     needs: ci-ok
     if: >-
@@ -777,5 +1107,19 @@ jobs:
               exit 0
             fi
           fi
+          # It names its issue (#1075), the rule in scripts/fleet/issue-refs.ps1 (merge.ps1 enforces it
+          # too): Closes/Fixes/Resolves #n, "Part of #n" with "remaining:" or "item N" on its line, or
+          # "No issue: <reason>". HTML comments and fenced code are dropped first; Renovate's are exempt.
+          if [ "$author" != app/renovate ]; then
+            refs=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body |
+              perl -0pe 's/<!--.*?-->//gs; s/^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*//gms')
+            if ! printf '%s\n' "$refs" | grep -Ei "\b(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+|^[[:blank:]]*no issue[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bpart of[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+.*(\bremaining[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bitems?[[:blank:]]+[0-9])" > /dev/null; then
+              echo "The body names no issue (Closes #n, Part of #n with what's left, or No issue: <reason>): stays a draft (#1075)."
+              exit 0
+            fi
+          fi
           gh pr ready "$PR" --repo "$REPO"
           echo "Marked #$PR ready: ci-ok passed on $TESTED."
+
+      # A failed auto-ready leaves ci-ok green (above), so it says so here, where
+      # the run's annotations show it, rather than leave a green draft unseen.

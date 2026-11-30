@@ -22,7 +22,9 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    unresolved;
 4. its diff touches `android/` without QA's `mailbot-qa/passed` status
    on the head (rule 53, #762; the labels are display); into website, anything outside `website/` and
-   `docs/changelog.d/`;
+   `docs/changelog.d/` but the site's own build, `.github/workflows/website.yml` (#1145), and that only
+   with -AllowWorkflow (the file makes the `build` check that gates the PR, so its check can't vouch for
+   it), or a file list gh cut short;
 5. the head isn't -ReviewedHead (the commit review cleared), which is
    required;
 6. into main, during the fixes-only release window (#1018: an open issue
@@ -34,6 +36,9 @@ It prints the diff's file list first (rule 36). If everything holds it runs
 the merge queue sets the method), or `gh pr merge <n> --squash
 --match-head-commit <head>` into website (no queue there), then prints the
 state GitHub reports, never a fixed line (rule 46).
+`--match-head-commit` binds only the moment auto-merge is switched on: a later
+head (a merge of main) keeps it armed. ci-ok's queue gate checks review and QA
+on the head actually merged (#1111).
 
 Exit codes: 0 queued (or merged), 2 refused (the reason is printed), 1 an
 error (gh failed, or the PR doesn't exist).
@@ -52,7 +57,10 @@ param(
     [Parameter(Mandatory)] [string] $ReviewedHead,
     [string] $Repo = 'mailcrane/mailcrane',
     # Check everything, print what it would do, and don't queue.
-    [switch] $DryRun
+    [switch] $DryRun,
+    # Into website: the lead has read a change to .github/workflows/website.yml and lets it merge (#1145).
+    # auto-queue never passes it, so a change to the site's build never merges on its own `build` check.
+    [switch] $AllowWorkflow
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a
@@ -97,11 +105,12 @@ function Get-FirstFailedStep($Check) {
 
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
 . (Join-Path $PSScriptRoot 'depends-on.ps1')
+. (Join-Path $PSScriptRoot 'issue-refs.ps1')
 
 $owner, $name = $Repo.Split('/', 2)
 
 $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json',
-    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,statusCheckRollup,mergeable,body')
+    'number,state,isDraft,baseRefName,headRefOid,labels,author,files,changedFiles,statusCheckRollup,mergeable,body')
 if (-not $json) { Exit-Error "can't read #$Pr (gh pr view failed)." }
 $info = $json | ConvertFrom-Json
 $head = $info.headRefOid
@@ -159,6 +168,12 @@ $docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
 if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch '(?m)^\s*Self-review:\s*done\s*\(\d+ findings?, \d+ fixed\)') {
     Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line: run /code-review on the whole diff, push the fixes, then fill it in (#981)."
 }
+# It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"
+# (issue-refs.ps1). Read here, when it's queued, so an edited body counts at once. Renovate's are exempt.
+if (-not $renovate) {
+    $refsProblem = Test-IssueRefs "$($info.body)" $Repo
+    if ($refsProblem) { Exit-Refused $refsProblem }
+}
 
 # 3. Ready, green, mergeable, every thread resolved.
 if ($info.isDraft) { Exit-Refused 'it is a draft.' }
@@ -204,22 +219,40 @@ $threads = Invoke-Gh @('api', 'graphql', '-f', "query=$threadQuery", '-f', "o=$o
 if ($null -eq $threads) { Exit-Error "can't read #$Pr's review threads." }
 if ([int]$threads -gt 0) { Exit-Refused "$threads review thread(s) are unresolved." }
 
-# 4. Into website: only the site and changelog fragments. android/ needs QA (rule 53). Both are checked
-#    against the files, not the title.
+# 4. Into website: only the site, changelog fragments and the site's build workflow, which lives only on the
+#    website branch (GitHub reads it from there), so a change to it can only merge this way (#1145). android/
+#    needs QA (rule 53). Both are checked against the files, not the title.
 if ($website) {
-    $outside = @($files | Where-Object { $_ -notlike 'website/*' -and $_ -notlike 'docs/changelog.d/*' })
+    # Case-sensitive, as the branch's paths are (#1145 self-review).
+    $outside = @($files | Where-Object {
+            $_ -cnotlike 'website/*' -and $_ -cnotlike 'docs/changelog.d/*' -and $_ -cne '.github/workflows/website.yml'
+        })
     if ($outside.Count -gt 0) {
-        Exit-Refused "it goes into website but changes $($outside.Count) file(s) outside website/ and docs/changelog.d/ ($($outside[0]))."
+        Exit-Refused "it goes into website but changes $($outside.Count) file(s) outside website/, docs/changelog.d/ and .github/workflows/website.yml ($($outside[0]))."
+    }
+    # gh lists at most 100 files: the rule above can't vouch for files it didn't see.
+    if ([int]$info.changedFiles -gt $files.Count) {
+        Exit-Refused "it goes into website and changes $($info.changedFiles) files, more than the $($files.Count) gh listed, so the site-only rule can't be checked."
+    }
+    # The workflow makes the `build` check this merge trusts, so its own check can't vouch for a change to it.
+    if (-not $AllowWorkflow -and ($files -ccontains '.github/workflows/website.yml')) {
+        Exit-Refused "it changes .github/workflows/website.yml, the site's build, whose own build check can't vouch for it: the lead reads it and merges with -AllowWorkflow."
     }
 }
 $android = @($files | Where-Object { $_ -like 'android/*' })
-if ($android.Count -gt 0) {
+# gh lists at most 100 files: a list cut short (changedFiles above the files listed) may hide android/ ones,
+# so it needs QA too, as auto-queue's re-check counts it (#1111), or a PR would be queued and dequeued in
+# turn. Never into website, whose rule above refuses a cut-short list.
+$cutShort = -not $website -and [int]$info.changedFiles -gt $files.Count
+if ($android.Count -gt 0 -or $cutShort) {
     # QA's pass on this exact head (#762): a label belongs to the PR, not to the commit QA tested.
     $qaPass = Get-QaPass $Repo $head $me.Trim()
     if (-not $qaPass) {
-        Exit-Refused "it changes $($android.Count) file(s) under android/ and QA hasn't passed this head: no $QaStatusContext status on $($head.Substring(0, 7)) (qa-pass.ps1 sets it)."
+        $what = if ($android.Count -gt 0) { "it changes $($android.Count) file(s) under android/" } else { "its file list is cut short ($($files.Count) of $($info.changedFiles)) and may hide android/ files" }
+        Exit-Refused "$what and QA hasn't passed this head: no $QaStatusContext status on $($head.Substring(0, 7)) (qa-pass.ps1 sets it)."
     }
-    Write-Output "merge: android/ changed; QA $($qaPass.Level) on this head."
+    $which = if ($android.Count -gt 0) { 'android/ changed' } else { 'file list cut short' }
+    Write-Output "merge: $which; QA $($qaPass.Level) on this head."
 }
 
 # 5. The head review cleared.

@@ -1,6 +1,8 @@
 //! CSS colour values as numbers (#976): enough to tell when link text is
 //! drawn in the colour of what's behind it, or not drawn at all.
 
+use super::css_number::{components, trim_css, Component, Dimension};
+
 /// A colour: red, green and blue (0–255) and alpha (0–1).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Rgba {
@@ -38,8 +40,7 @@ impl Rgba {
 /// The colour `value` names, or `None` when it isn't one this knows
 /// (`inherit`, `currentColor`, anything malformed).
 pub(super) fn parse_colour(value: &str) -> Option<Rgba> {
-    let v: String = value
-        .trim()
+    let v: String = trim_css(value)
         .chars()
         .map(|c| c.to_ascii_lowercase())
         .collect();
@@ -48,7 +49,7 @@ pub(super) fn parse_colour(value: &str) -> Option<Rgba> {
     }
     if let Some((function, rest)) = v.split_once('(') {
         let args = rest.strip_suffix(')')?;
-        return match function.trim() {
+        return match function {
             "rgb" | "rgba" => parse_rgb(args),
             "hsl" | "hsla" => parse_hsl(args),
             _ => None,
@@ -98,40 +99,71 @@ fn parse_hex(hex: &str) -> Option<Rgba> {
     }
 }
 
-/// The arguments of a colour function: commas, spaces and one `/` before
-/// alpha all separate them.
-fn args(args: &str) -> Vec<&str> {
-    args.split([',', ' ', '/'])
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .collect()
+/// The arguments of a colour function, read by the CSS tokenizer (#1095):
+/// commas, CSS whitespace and one `/` before alpha separate them, and so
+/// does nothing at all where a new number starts (`rgb(0-0-0)` is
+/// `rgb(0 -0 -0)`, CSS Syntax §4.3). Every argument must be a number,
+/// percentage or dimension; anything else (`255.`, an identifier such as
+/// `\u{a0}255`) and a browser drops the colour.
+///
+/// The separators must form one of the two layouts CSS Color 4 accepts
+/// (#1100 review): the legacy one, a comma between every pair of 3 or 4
+/// arguments and no `/`; or the modern one, no commas, 3 arguments and an
+/// optional `/` before a 4th. `rgb(255,0-0)`, `rgb(0 0, 0)`, `rgb(0,,0,0)`,
+/// `rgb(/0 0 0)`, `rgb(0/0/0)` and `rgb(0 0 0 50%)` are dropped by a browser,
+/// so they're no colour here either.
+fn args(args: &str) -> Option<Vec<Dimension>> {
+    let parts = components(args, &[',', '/'])?;
+    let legacy = parts.iter().any(|c| matches!(c, Component::Delim(',')));
+    let mut out = Vec::with_capacity(4);
+    let mut expect_value = true;
+    let mut slash = false;
+    for part in parts {
+        match part {
+            Component::Dimension(d) if expect_value || !legacy => {
+                // Modern: values follow each other; a 4th only after the `/`.
+                if !legacy && !slash && out.len() == 3 {
+                    return None;
+                }
+                out.push(d);
+                expect_value = !legacy;
+            }
+            Component::Delim(',') if legacy && !expect_value => expect_value = true,
+            Component::Delim('/') if !legacy && !slash && out.len() == 3 => slash = true,
+            _ => return None,
+        }
+    }
+    let complete = if legacy {
+        !expect_value && (3..=4).contains(&out.len())
+    } else {
+        out.len() == 3 && !slash || out.len() == 4 && slash
+    };
+    complete.then_some(out)
 }
 
-fn number(s: &str) -> Option<f32> {
-    s.parse::<f32>().ok().filter(|n| n.is_finite())
-}
-
-fn channel(s: &str) -> Option<f32> {
-    let n = match s.strip_suffix('%') {
-        Some(p) => number(p)? * 2.55,
-        None => number(s)?,
+fn channel(d: &Dimension) -> Option<f32> {
+    let n = match d.unit.as_str() {
+        "" => d.value,
+        "%" => d.value * 2.55,
+        _ => return None,
     };
     Some(n.clamp(0.0, 255.0))
 }
 
-fn alpha(s: Option<&&str>) -> Option<f32> {
-    let Some(s) = s else {
+fn alpha(d: Option<&Dimension>) -> Option<f32> {
+    let Some(d) = d else {
         return Some(1.0);
     };
-    let n = match s.strip_suffix('%') {
-        Some(p) => number(p)? / 100.0,
-        None => number(s)?,
+    let n = match d.unit.as_str() {
+        "" => d.value,
+        "%" => d.value / 100.0,
+        _ => return None,
     };
     Some(n.clamp(0.0, 1.0))
 }
 
 fn parse_rgb(a: &str) -> Option<Rgba> {
-    let a = args(a);
+    let a = args(a)?;
     if !(3..=4).contains(&a.len()) {
         return None;
     }
@@ -144,27 +176,29 @@ fn parse_rgb(a: &str) -> Option<Rgba> {
 }
 
 fn parse_hsl(a: &str) -> Option<Rgba> {
-    let a = args(a);
+    let a = args(a)?;
     if !(3..=4).contains(&a.len()) {
         return None;
     }
     let hue = a.first()?;
-    let degrees = if let Some(n) = hue.strip_suffix("deg") {
-        number(n)?
-    } else if let Some(n) = hue.strip_suffix("grad") {
-        number(n)? * 0.9
-    } else if let Some(n) = hue.strip_suffix("rad") {
-        number(n)?.to_degrees()
-    } else if let Some(n) = hue.strip_suffix("turn") {
-        number(n)? * 360.0
-    } else {
-        number(hue)?
+    let degrees = match hue.unit.as_str() {
+        "" | "deg" => hue.value,
+        "grad" => hue.value * 0.9,
+        "rad" => hue.value.to_degrees(),
+        "turn" => hue.value * 360.0,
+        _ => return None,
     };
-    let percent =
-        |s: &str| Some((number(s.strip_suffix('%').unwrap_or(s))? / 100.0).clamp(0.0, 1.0));
+    let percent = |d: &Dimension| match d.unit.as_str() {
+        "" | "%" => Some((d.value / 100.0).clamp(0.0, 1.0)),
+        _ => None,
+    };
     let s = percent(a.get(1)?)?;
     let l = percent(a.get(2)?)?;
-    let h = degrees.rem_euclid(360.0) / 60.0;
+    // A clamped hue (#1105) times a turn's or a radian's factor stays finite, so
+    // rem_euclid gives no NaN, which would make every channel NaN and the colour
+    // unlike any other (#1109 review).
+    let h = super::css_number::saturate(degrees).rem_euclid(360.0) / 60.0;
+    let h = if h.is_finite() { h } else { 0.0 };
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - (h % 2.0 - 1.0).abs());
     let (r, g, b) = match h {
@@ -339,6 +373,55 @@ const NAMED: &[(&str, [u8; 3])] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1095/#1096: arguments as the tokenizer reads them. A missing
+    /// separator before a signed number is still a separator; `255.` and a
+    /// Unicode space are not part of a number, so a browser drops those.
+    #[test]
+    fn colour_arguments_follow_the_tokenizer() {
+        assert_eq!(parse_colour("rgb(0-0-0)"), Some(Rgba::BLACK));
+        // A browser drops a mixed or stray separator layout (#1100 review).
+        for bad in [
+            "rgb(255,0-0)",
+            "rgb(0 0, 0)",
+            "rgb(0,,0,0)",
+            "rgb(/0 0 0)",
+            "rgb(0/0/0)",
+            "rgb(0 0 0 50%)",
+            "rgb(0,0,0,)",
+            "rgb(0 0 0 /)",
+            "rgb(0,0,0/0.5)",
+        ] {
+            assert_eq!(parse_colour(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_colour("rgb(0,0,0,0.5)").map(|c| c.a),
+            Some(0.5),
+            "legacy alpha"
+        );
+        // #1105: a number too large for f32 clamps, as in a browser: white.
+        assert_eq!(parse_colour("rgb(1e39,1e39,1e39)"), Some(Rgba::WHITE));
+        assert_eq!(parse_colour("rgb(-1e39 -1e39 -1e39)"), Some(Rgba::BLACK));
+        // #1109 review: a huge hue in any unit stays a colour: saturation 0 is grey, here white.
+        for hue in ["1e39turn", "1e39rad", "1e39grad", "-1e39deg", "1e39"] {
+            let c = parse_colour(&format!("hsl({hue},0%,100%)")).expect(hue);
+            assert!(c.looks_like(Rgba::WHITE), "{hue}: {c:?}");
+        }
+        assert_eq!(parse_colour("rgba(255, 255, 255, 1)"), Some(Rgba::WHITE));
+        assert_eq!(parse_colour("hsl(0 0%-0%)"), Some(Rgba::BLACK));
+        assert_eq!(parse_colour("rgb(0\t0\n0)"), Some(Rgba::BLACK));
+        assert_eq!(parse_colour("rgb(255.,255.,255.)"), None);
+        assert_eq!(parse_colour("rgb(1.,2,3)"), None);
+        assert_eq!(parse_colour("rgb(255,\u{a0}255,255)"), None);
+        assert_eq!(parse_colour("\u{a0}white"), None);
+        assert_eq!(parse_colour("rgb (0,0,0)"), None, "no space before `(`");
+        assert_eq!(parse_colour("rgb(0 0 0 / 50%)").map(|c| c.a), Some(0.5));
+        assert_eq!(parse_colour("rgb(0px,0,0)"), None);
+        assert_eq!(
+            parse_colour("hsl(0.5turn,100%,50%)"),
+            Some(Rgba::opaque(0, 255, 255))
+        );
+    }
 
     #[test]
     fn colours_parse() {

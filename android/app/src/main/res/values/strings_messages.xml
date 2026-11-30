@@ -19,4 +19,16 @@
         <item quantity="one">Colour flag changed on %1$d message</item>
         <item quantity="other">Colour flag changed on %1$d messages</item>
     </plurals>
+    <!-- The unsubscribe dialog for an email, when it can be sent straight away (#1057). %1$s: the address the
+         email goes to; %2$s: the account it is sent from. -->
+    <string name="unsubscribe_send_text">Mailcrane will send an unsubscribe email to %1$s from %2$s.</string>
+    <!-- The subject the unsubscribe email will have, shown before it is sent (#1089 review). -->
+    <string name="unsubscribe_send_subject">Subject: %1$s</string>
+    <string name="unsubscribe_send">Send</string>
+    <string name="unsubscribe_edit_first">Edit first</string>
+    <!-- The core refused to send the unsubscribe email. -->
+    <string name="unsubscribe_send_failed">Couldn\'t send the unsubscribe email</string>
+    <!-- Delete on an open message that is in Trash already (#1068). -->
+    <string name="message_delete_forever_title">Delete this message for good?</string>
+    <string name="message_delete_forever_text">It\'s in Trash, so it will be deleted for good. This can\'t be undone.</string>
 </resources>

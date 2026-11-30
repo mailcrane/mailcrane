@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
 Tests merge-check.ps1 (#717) on a scratch git repository: a clean merge of main is UNEDITED, a hand-edited
-merge is EDITED and names its file, two merges in a row are walked, a rebase is EDITED, a crafted merge
+merge is EDITED and names its file, two merges in a row are walked, a crafted merge
 with the right parents but another tree is EDITED, and a branch that undoes a main commit through a merge
-is flagged REVERTS.
+is flagged REVERTS. A rebase (#1078) is checked against the mechanical rebase (`merge-tree --merge-base`):
+clean, squashed or followed by a merge of main it's UNEDITED; with a hand-resolved conflict, an extra
+change, a dropped commit or onto another PR's branch it's EDITED.
 
 .EXAMPLE
 scripts/fleet/merge-check.test.ps1
@@ -74,12 +76,12 @@ try {
     $r = Run $crafted $reviewed
     Check ($r.Code -eq 1 -and $r.Out -match 'rule 23: EDITED') 'right parents but another tree is EDITED'
 
-    # 5. A rebase instead of a merge: EDITED (no merge commit leads back).
+    # 5. A clean rebase instead of a merge (#1078): UNEDITED, like the mechanical rebase.
     G switch -q -c rebased $reviewed | Out-Null
     G rebase -q main | Out-Null
     $rebased = "$(G rev-parse HEAD)".Trim()
     $r = Run $rebased $reviewed
-    Check ($r.Code -eq 1 -and $r.Out -match "isn't a merge of main") 'a rebase is EDITED'
+    Check ($r.Code -eq 0 -and $r.Out -match 'rule 23: UNEDITED \(rebase onto') "a clean rebase is UNEDITED (got: $($r.Out))"
 
     # 6. A new commit after review: EDITED, listing its file.
     G switch -q -c newwork $clean | Out-Null
@@ -110,9 +112,132 @@ try {
     $r = Run $stale $reviewed
     Check ($r.Code -eq 1 -and $r.Out -match 'REVERTS: .*shared\.txt') 'a merge that undoes a main change is flagged REVERTS'
 
+    # R1. Rebases (#1078). R: two commits on main 1; main has moved on to main 3 since.
+    G switch -q -c r2 $main1 | Out-Null
+    Write-File 'r1.txt' "r one`n"
+    $rOne = Commit 'r one'
+    Write-File 'c.txt' "see`n"
+    $rTwo = Commit 'r two'
+    $json = { param($h, $rv) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $h -ReviewedHead $rv -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json }
+
+    # A clean rebase of both commits onto the newer main.
+    G switch -q -c rA $rTwo | Out-Null
+    G rebase -q main | Out-Null
+    $rA = "$(G rev-parse HEAD)".Trim()
+    $r = Run $rA $rTwo
+    Check ($r.Code -eq 0 -and $r.Out -match 'rule 23: UNEDITED \(rebase onto') "R1 a clean rebase of two commits is UNEDITED (got: $($r.Out))"
+    Check ($r.Out -match 'range-diff' -and $r.Out -match "=\s+2:\s+\S+\s+r two") 'R1 the range-diff report shows the commits as the same'
+    $j = & $json $rA $rTwo
+    Check ($j.kind -eq 'rebase' -and $j.verdict -eq 'UNEDITED' -and $j.clearable -eq $true -and @($j.rangeDiff).Count -eq 2) '-Json: a clean rebase: kind rebase, clearable, two range-diff lines'
+
+    # The same rebase with -Rebase, accepted and changing nothing.
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $rA -ReviewedHead $rTwo -Main main -RepoDir $repo -Rebase 2>&1
+    Check ($LASTEXITCODE -eq 0 -and ($out -join ' ') -match 'UNEDITED') '-Rebase is accepted as a no-op'
+
+    # A rebase plus one extra change in a rebased commit: EDITED, naming the file.
+    Write-File 'c.txt' "see, and more`n"
+    G add -A | Out-Null
+    G commit -q --amend --no-edit | Out-Null
+    $rC = "$(G rev-parse HEAD)".Trim()
+    $r = Run $rC $rTwo
+    Check ($r.Code -eq 1 -and $r.Out -match 'differ from the mechanical rebase' -and $r.Out -match 'c\.txt') "R2 a rebase with an extra change is EDITED and names c.txt (got: $($r.Out))"
+
+    # A squash of both commits into one, the same content: UNEDITED.
+    G switch -q -c rD main | Out-Null
+    G merge -q --squash $rTwo | Out-Null
+    G commit -q -m 'r squashed' | Out-Null
+    $rD = "$(G rev-parse HEAD)".Trim()
+    $r = Run $rD $rTwo
+    Check ($r.Code -eq 0 -and $r.Out -match 'UNEDITED') "R3 a squashed rebase with the same content is UNEDITED (got: $($r.Out))"
+
+    # A rebase that dropped one of R's commits: EDITED, and the range-diff shows it dropped.
+    G switch -q -c rG main | Out-Null
+    G cherry-pick $rOne | Out-Null
+    $rG = "$(G rev-parse HEAD)".Trim()
+    $j = & $json $rG $rTwo
+    Check ($j.verdict -eq 'EDITED' -and (@($j.rangeDiff) -join ' ') -match '<' -and (@($j.why) -join ' ') -match 'c\.txt') "R4 a rebase that dropped a commit is EDITED, range-diff shows '<' (got: $($j | ConvertTo-Json -Compress))"
+
+    # A rebase that resolved a conflict by hand: R changes shared.txt's first line, which main 3 changed.
+    G switch -q -c rc $main1 | Out-Null
+    Write-File 'shared.txt' "line 1 by the pr`nline 2`n"
+    $rcReviewed = Commit 'pr touches shared'
+    G switch -q -c rcRebased main | Out-Null
+    Write-File 'shared.txt' "line 1 fixed on main, and by the pr`nline 2`n"
+    $rcH = Commit 'pr touches shared'
+    $r = Run $rcH $rcReviewed
+    Check ($r.Code -eq 1 -and $r.Out -match 'conflicts, resolved by hand in: shared\.txt') "R5 a hand-resolved rebase conflict is EDITED and names shared.txt (got: $($r.Out))"
+
+    # A rebase onto another PR's branch: EDITED, its base isn't on main.
+    G switch -q -c otherpr main | Out-Null
+    Write-File 'x.txt' "another pr`n"
+    $other = Commit 'another pr'
+    G switch -q -c rF $rTwo | Out-Null
+    G rebase -q --onto $other $main1 | Out-Null
+    $rF = "$(G rev-parse HEAD)".Trim()
+    $r = Run $rF $rTwo
+    Check ($r.Code -eq 1 -and $r.Out -match "rebased onto $($other.Substring(0, 7)), which isn't on main") "R6 a rebase onto another PR's branch is EDITED (got: $($r.Out))"
+
+    # A clean rebase whose net change undoes a main change: R is the stale merge from case 8 (it took the
+    # branch's old shared.txt); replayed onto main 3, the tree is the mechanical one, but REVERTS holds.
+    G switch -q -c rH main | Out-Null
+    Write-File 'pr.txt' "the pr`n"
+    $p = Commit 'pr work'
+    $staleTree = "$(G rev-parse "$stale^{tree}")".Trim()
+    $rH = "$(G commit-tree $staleTree -p $p -p $main3 -m 'Merge branch main')".Trim()
+    $j = & $json $rH $stale
+    Check ($j.kind -eq 'rebase' -and $j.verdict -eq 'UNEDITED' -and $j.clearable -eq $false -and @($j.reverts) -contains 'shared.txt') "R7 a clean rebase that undoes a main change is UNEDITED but REVERTS, not clearable (got: $($j | ConvertTo-Json -Compress))"
+    $r = Run $rH $stale
+    Check ($r.Code -eq 1) 'R7 REVERTS exits 1'
+
+    # The reviewed commit is gone (force-pushed away): exit 2, a full review.
+    $r = Run $rA ('0123456789abcdef0123456789abcdef01234567')
+    Check ($r.Code -eq 2 -and $r.Out -match 'is gone' -and $r.Out -match 'full review') "R8 a reviewed commit that's gone is exit 2 (got: $($r.Out))"
+
+    # #1160: the real git, no version override and no -RepoDir (as -Pr runs it): a one-argument git call
+    # (`git version`) must work, so a clean rebase is UNEDITED, not "can't read git's version".
+    if (Test-Path Env:MERGE_CHECK_GIT_VERSION) { Remove-Item Env:MERGE_CHECK_GIT_VERSION }
+    Push-Location $repo
+    try {
+        $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $rA -ReviewedHead $rTwo -Main main 2>&1
+        $code = $LASTEXITCODE
+    } finally { Pop-Location }
+    $text = ($out | Out-String)
+    Check ($code -eq 0 -and $text -match 'rule 23: UNEDITED \(rebase onto') "R10 the real git without -RepoDir reads its version: a clean rebase is UNEDITED (got: $text)"
+
+    # git older than 2.40 (the version check, mocked): exit 2, saying why.
+    $env:MERGE_CHECK_GIT_VERSION = 'git version 2.39.2'
+    $r = Run $rA $rTwo
+    Remove-Item Env:MERGE_CHECK_GIT_VERSION
+    Check ($r.Code -eq 2 -and $r.Out -match 'older than 2\.40') "R9 git older than 2.40 is exit 2 for a rebase (got: $($r.Out))"
+    $env:MERGE_CHECK_GIT_VERSION = 'git version 2.39.2'
+    $r = Run $twice $reviewed
+    Remove-Item Env:MERGE_CHECK_GIT_VERSION
+    Check ($r.Code -eq 0) 'R9 a merge needs no newer git'
+    $env:MERGE_CHECK_GIT_VERSION = 'git version unknown'
+    $r = Run $rA $rTwo
+    Remove-Item Env:MERGE_CHECK_GIT_VERSION
+    Check ($r.Code -eq 2 -and $r.Out -match "can't read git's version") "R9 an unreadable git version is exit 2 for a rebase (got: $($r.Out))"
+
+    # Read-only for a rebase too.
+    $before = "$(G rev-parse HEAD) $(G branch --show-current)"
+    Run $rA $rTwo | Out-Null
+    Check ("$(G rev-parse HEAD) $(G branch --show-current)" -eq $before) 'R10 checking a rebase moves nothing'
+
+    # A rebase then a clean merge of main (main moves on again): UNEDITED.
+    G switch -q main | Out-Null
+    Write-File 'e.txt' "main again`n"
+    Commit 'main 4' | Out-Null
+    G switch -q -c rE $rA | Out-Null
+    G merge -q --no-edit main | Out-Null
+    $rE = "$(G rev-parse HEAD)".Trim()
+    $r = Run $rE $rTwo
+    Check ($r.Code -eq 0 -and $r.Out -match 'UNEDITED') "R11 a rebase then a clean merge of main is UNEDITED (got: $($r.Out))"
+    Check ($r.Out -match "rebase onto $($main3.Substring(0, 7))") "R11 names the commit it was rebased onto (main 3), not the newest main merged in (got: $($r.Out))"
+
     # 9. -Json for review's routine: clearable only for UNEDITED without REVERTS.
     $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $twice -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
     Check ($j.verdict -eq 'UNEDITED' -and $j.clearable -eq $true -and $j.head -eq $twice) '-Json: an unedited chain is clearable'
+    Check ($j.kind -eq 'merge' -and @($j.rangeDiff).Count -eq 0) '-Json: a merge chain is kind merge, with no range-diff'
     $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $edited -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
     Check ($j.verdict -eq 'EDITED' -and $j.clearable -eq $false) '-Json: an edited merge is not clearable'
     $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $stale -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json

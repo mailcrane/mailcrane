@@ -27,7 +27,6 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +49,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 
 /** Indent per folder level, as in the drawer. */
@@ -103,7 +103,7 @@ fun ManageFoldersContent(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                         Text(stringResource(R.string.folders_manage_title))
@@ -118,6 +118,7 @@ fun ManageFoldersContent(
                         }
                     }
                 },
+                subtitleStyle = if (accountEmail.isNullOrBlank()) null else MaterialTheme.typography.bodyMedium,
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -184,6 +185,14 @@ fun ManageFoldersContent(
     }
 }
 
+/**
+ * Whether the folder's menu has anything in it: New subfolder ([FolderSummary.canHoldSubfolders], which the core
+ * decides, #502) or Rename, Move and Delete ([FolderSummary.canChange]). A virtual folder such as Gmail's Starred
+ * has neither, since it is also a system folder, so it shows no menu button.
+ */
+internal val FolderSummary.hasFolderMenu: Boolean
+    get() = canHoldSubfolders || canChange
+
 @Composable
 private fun FolderRow(
     folder: FolderSummary,
@@ -199,7 +208,7 @@ private fun FolderRow(
         headlineContent = { Text(name) },
         leadingContent = { Icon(painterResource(folderIcon(folder.role)), contentDescription = null) },
         trailingContent = {
-            if (canManage && (folder.canHoldSubfolders || folder.canChange)) {
+            if (canManage && folder.hasFolderMenu) {
                 Box {
                     IconButton(onClick = { menu = true }, modifier = Modifier.testTag("folder-menu-${folder.id}")) {
                         Icon(

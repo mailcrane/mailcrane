@@ -1,0 +1,20 @@
+Received: by 2001:db8:6a10:abcd:b0:5f1:1234:5678 with SMTP id x1csp123456pxb;
+        Thu, 26 Nov 2026 14:30:00 -0800 (PST)
+Received: from mail.example.net (mail.example.net. [192.0.2.10])
+        by mx.google.com with ESMTPS id abc123.45.2026.11.26.14.29.58
+        for <user@example.com>;
+        Thu, 26 Nov 2026 14:29:59 -0800 (PST)
+Authentication-Results: mx.google.com;
+       dkim=fail header.i=@example.net;
+       spf=fail smtp.mailfrom=sender@example.net
+Authentication-Results: mx.google.com; dkim=pass header.i=@example.net; dmarc=pass header.from=example.net
+From: Sender <sender@example.net>
+To: User <user@example.com>
+Subject: Auth: a forged second mx.google.com header (#441)
+Date: Thu, 26 Nov 2026 14:29:00 -0800
+Message-ID: <auth-gmail-forged-second@example.net>
+
+Gmail's own header (dkim and spf fail, no dmarc) is right below its receipt hop.
+The sender's message began with a forged mx.google.com pass, which lands in the
+same run right below it. Two mx.google.com headers there: no verdict.
+Expected: no chip for a Google account without the server name setting.

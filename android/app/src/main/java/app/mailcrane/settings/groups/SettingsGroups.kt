@@ -19,7 +19,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +41,7 @@ import app.mailcrane.settings.AppearanceSettings
 import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwipeSettings
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -110,7 +110,7 @@ internal fun GroupScaffold(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 // The screen's first heading for TalkBack (#394).
                 title = { Text(stringResource(title), Modifier.semantics { heading() }) },
                 navigationIcon = {
@@ -134,17 +134,20 @@ internal fun GroupScaffold(
     }
 }
 
-/** The app-wide settings the group screens show and change. */
+/**
+ * The app-wide settings the group screens show and change. The caller passes null for a value not yet read: its
+ * row then shows no value and ignores a tap, so no default reads as the user's setting (#921, #581).
+ */
 data class GroupSettings(
     val appearance: AppearanceSettings = AppearanceSettings(),
     val swipe: SwipeSettings = SwipeSettings(),
-    val undoSendSeconds: Int = DEFAULT_UNDO_SEND_SECONDS,
+    val undoSendSeconds: Int? = DEFAULT_UNDO_SEND_SECONDS,
     val onUndoSendChange: (Int) -> Unit = {},
-    val cleanLinks: Boolean = true,
+    val cleanLinks: Boolean? = true,
     val onCleanLinksChange: (Boolean) -> Unit = {},
-    val confirmLinks: Boolean = true,
+    val confirmLinks: Boolean? = true,
     val onConfirmLinksChange: (Boolean) -> Unit = {},
-    val hideOutside: Boolean = false,
+    val hideOutside: Boolean? = false,
     val onHideOutsideChange: (Boolean) -> Unit = {},
 )
 

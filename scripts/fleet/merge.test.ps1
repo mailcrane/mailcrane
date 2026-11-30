@@ -50,7 +50,9 @@ function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
         [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = 'Self-review: done (2 findings, 2 fixed)',
-        [object[]] $Others = @(), [object[]] $CiRuns = $null)
+        [object[]] $Others = @(), [object[]] $CiRuns = $null, [switch] $RawBody, [int] $ChangedFiles = -1)
+    # merge.ps1 refuses a body that names no issue (#1075): fixtures that aren't about that get a No issue line.
+    if (-not $RawBody -and $Body -notmatch '(?i)(closes|fixes|resolves|part of|no issue)') { $Body = "$Body`nNo issue: a test fixture" }
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
         headRefOid = 'abcdef1234567890abcdef1234567890abcdef12'
@@ -60,7 +62,7 @@ function New-Pr {
         statusCheckRollup = @(@{ name = 'linux'; conclusion = 'SUCCESS' }) + $(if ($CiRuns) { $CiRuns } else { @(
                     @{ name = $Checks; conclusion = $Ci; detailsUrl = 'https://github.com/mailcrane/mailcrane/actions/runs/4242/job/1' },
                     @{ name = $Checks; conclusion = 'SUCCESS' }) }) + $Others
-        mergeable = $Mergeable; body = $Body
+        mergeable = $Mergeable; body = $Body; changedFiles = $(if ($ChangedFiles -ge 0) { $ChangedFiles } else { @($Files).Count })
     } | ConvertTo-Json -Depth 5 -Compress
 }
 
@@ -93,7 +95,7 @@ try {
         '{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]')
     Test-Merge 'another context is not a clearance' (New-Pr) 2 "review hasn't cleared" -Statuses '[{"context":"ci/other","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]'
     # Into website: the build check, only site files, squash-merged.
-    Test-Merge 'website: outside the site' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'core/x.rs')) 2 'outside website/ and docs/changelog.d/ \(core/x.rs\)' -Statuses $cleared
+    Test-Merge 'website: outside the site' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'core/x.rs')) 2 'outside website/, docs/changelog.d/ and \.github/workflows/website\.yml \(core/x.rs\)' -Statuses $cleared
     Test-Merge 'website: no build check' (New-Pr -Base 'website' -Files @('website/index.html')) 2 'build on the head is missing'
     Test-Merge 'website: merged' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'docs/changelog.d/9.docs.md')) 0 'is merged' -State '{"state":"MERGED","mergeQueueEntry":null,"autoMergeRequest":null}'
     $call = Get-Content -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue
@@ -101,6 +103,14 @@ try {
         Write-Host "FAIL: the website merge call was '$call'" -ForegroundColor Red
         $failed++
     }
+    # #1145: the site's own build workflow (only on the website branch) may change with the site; no other workflow.
+    # Its own build check can't vouch for it, so only the lead's -AllowWorkflow lets it merge (auto-queue never does).
+    Test-Merge 'website: the site build workflow, by the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 0 'passes every check \(dry run' -Extra @('-DryRun', '-AllowWorkflow')
+    Test-Merge 'website: the site build workflow, without the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 2 'the lead reads it and merges with -AllowWorkflow'
+    Test-Merge 'website: another workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/ci.yml')) 2 'and \.github/workflows/website\.yml \(\.github/workflows/ci\.yml\)' -Extra @('-AllowWorkflow')
+    Test-Merge 'website: a lookalike path' (New-Pr -Base 'website' -Checks 'build' -Files @('.github/workflows/website.yml.bak')) 2 'website\.yml \(\.github/workflows/website\.yml\.bak\)' -Extra @('-AllowWorkflow')
+    Test-Merge 'website: another case is outside' (New-Pr -Base 'website' -Checks 'build' -Files @('Website/index.html')) 2 '\(Website/index\.html\)'
+    Test-Merge 'website: a cut-short file list' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html') -ChangedFiles 120) 2 "more than the 1 gh listed"
     # #647: every "Depends on" number must be a merged PR or a closed issue.
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"
@@ -111,6 +121,16 @@ try {
     Test-Merge 'a line inside an HTML comment' (New-Pr -Body "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->") 2 "its body has no 'Self-review: done"
     Test-Merge 'docs and a script is not docs-only' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')) 2 "its body has no 'Self-review: done"
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
+    # #1075: the body names its issue, outside HTML comments.
+    Test-Merge 'no issue named' (New-Pr -RawBody -Body "Tidies the parser.`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'
+    Test-Merge 'a bare Part of' (New-Pr -RawBody -Body "Part of #748.`nSelf-review: done (1 finding, 1 fixed)") 2 "says 'Part of #n' but not what's left"
+    Test-Merge 'Closes only in a comment' (New-Pr -RawBody -Body "<!-- Closes #1 -->`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'
+    Test-Merge 'Part of with what''s left' (New-Pr -RawBody -Body "Part of #748, remaining: the Android half.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'No issue with a reason' (New-Pr -RawBody -Body "No issue: a docs note.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # #1111: a 100-file list may hide android/ files, so it needs QA too, as the queue gate counts it.
+    Test-Merge 'a cut-short file list without QA' (New-Pr -Files @(1..100 | ForEach-Object { "core/f$_.rs" }) -ChangedFiles 150) 2 'file list is cut short \(100 of 150\)'
+    # #1116 review: exactly 100 files isn't cut short, and website PRs keep their own rule.
+    Test-Merge 'exactly 100 files' (New-Pr -Files @(1..100 | ForEach-Object { "core/f$_.rs" })) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body "Depends on #97`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #97, not merged'
     Test-Merge 'dependencies all done' (New-Pr -Body "Depends on #98 & #96`nSelf-review: done (0 findings, 0 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'

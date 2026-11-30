@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import androidx.lifecycle.SavedStateHandle
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.AuthResult
@@ -41,6 +42,7 @@ import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
 import app.mailcrane.ui.messagelist.errorText
+import app.mailcrane.work.FolderRefresher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -76,7 +78,9 @@ private fun messageViewModel(
     trust: SenderTrustChanges = SenderTrustChanges(),
     clock: UndoClock = UndoClock { 0L },
     handOff: UndoHandOff = UndoHandOff(),
-) = MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, ID)
+    refresher: FolderRefresher = FolderRefresher {},
+    saved: SavedStateHandle = SavedStateHandle(),
+) = MessageViewModel(core, settings, cleaner, checker, trust, clock, handOff, refresher, saved, ID)
 
 private const val ACCOUNT = 3L
 
@@ -142,6 +146,8 @@ private class FakeMessageCore(
         allowRemote: Boolean,
     ): MessageDetail {
         assertTrue("$messageId", messageId == ID || messageId == movedTo)
+        // The real core: once #1026's refresh dropped the gone original's row, it says MESSAGE_GONE (#1120).
+        if (messageId == ID && rowDropped) throw SyncFailure.Failed(SyncErrorKind.MESSAGE_GONE)
         gets += messageId
         calls += "get(remote=$allowRemote)"
         val body =
@@ -176,27 +182,42 @@ private class FakeMessageCore(
     /** Where the opened message moved, as the core's follow finds it (#748); null when it's simply gone. */
     var movedTo: Long? = null
 
+    /**
+     * The gone original's row was dropped by #1026's background refresh: reading it says MESSAGE_GONE, as the real
+     * core does, and nothing can follow it any more (#1120). Until then a follow searches again.
+     */
+    var rowDropped = false
+
     /** How often the view model asked the core to fetch with a move followed. */
     var followed = 0
 
     /** Every id [getMessage] was asked for. */
     val gets = mutableListOf<Long>()
 
+    /** Every id an action was applied to (#1025). */
+    val actedOn = mutableListOf<Long>()
+
     /** The moved copy's own download fails with this (#986). */
     var copyFailure: SyncErrorKind? = null
+
+    /** Where the core found the gone message without opening it: a kind and that folder (#979). */
+    var locatedIn: Pair<SyncErrorKind, Long>? = null
 
     override suspend fun fetchBodyFollowing(messageId: Long): FollowedBody {
         followed++
         if (messageId == ID && fetchFailure == SyncErrorKind.MESSAGE_GONE) {
-            movedTo?.let { copy ->
-                // Like the core: the copy's body is downloaded, or its id comes back with the failure.
-                copyFailure?.let { return FollowedBody(copy, it) }
-                fetchBody(copy)
-                return FollowedBody(copy, null)
-            }
+            // Like the core: the opened message's folder (7) holds a gone row (#1026).
+            val stale = listOf(7L)
+            // Found on the server where it can't be opened from yet, or in Trash or Spam (#979).
+            locatedIn?.let { (kind, folder) -> return FollowedBody(ID, kind, stale, folder) }
+            val copy = movedTo ?: return FollowedBody(ID, SyncErrorKind.MESSAGE_GONE, stale, null)
+            // The copy's body is downloaded, or its id comes back with the failure.
+            copyFailure?.let { return FollowedBody(copy, it, stale, null) }
+            fetchBody(copy)
+            return FollowedBody(copy, null, stale, null)
         }
         fetchBody(messageId)
-        return FollowedBody(messageId, null)
+        return FollowedBody(messageId, null, emptyList(), null)
     }
 
     override suspend fun markRead(messageId: Long) {
@@ -251,7 +272,9 @@ private class FakeMessageCore(
         messageId: Long,
         action: MessageAction,
     ) {
-        assertEquals(ID, messageId)
+        // The opened message, or its copy after a followed move (#1025).
+        assertTrue("$messageId", messageId == ID || messageId == movedTo)
+        actedOn += messageId
         holdNext?.let {
             holdNext = null
             it.await()
@@ -264,7 +287,13 @@ private class FakeMessageCore(
     /** What [countDeletedForGood] says: a Delete of the message would be for good (in Trash). */
     var inTrash = false
 
-    override suspend fun countDeletedForGood(selection: BulkSelection) = if (inTrash) selection.messageIds.size else 0
+    /** The re-check fails with this. */
+    var countFailure: ActionFailure? = null
+
+    override suspend fun countDeletedForGood(selection: BulkSelection): Int {
+        countFailure?.let { throw it }
+        return if (inTrash) selection.messageIds.size else 0
+    }
 
     /** Actions sent through the held path (as a swipe), with whether they were undoable (#1008). */
     val swiped = mutableListOf<Pair<MessageAction, Boolean>>()
@@ -274,7 +303,9 @@ private class FakeMessageCore(
         action: MessageAction,
         undoable: Boolean,
     ) {
-        assertEquals(ID, messageId)
+        // The opened message, or its copy after a followed move (#1025).
+        assertTrue("$messageId", messageId == ID || messageId == movedTo)
+        actedOn += messageId
         actionFailure?.let { throw it }
         swiped += action to undoable
     }
@@ -393,6 +424,29 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun after_following_a_move_the_shown_id_and_leaving_name_the_copy() =
+        runTest {
+            // #1025: the screen and J/K must act on the copy shown, not the gone original.
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 8
+            val vm = messageViewModel(core)
+            assertEquals(8L, vm.shownId.value)
+            vm.archive(ACCOUNT)
+            assertEquals(MessageEffect.Left(8), vm.effects.first())
+            assertEquals(listOf(8L), core.actedOn)
+        }
+
+    @Test
+    fun without_a_follow_the_shown_id_is_the_opened_one() =
+        runTest {
+            val vm = messageViewModel(FakeMessageCore())
+            assertEquals(ID, vm.shownId.value)
+            vm.delete(ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+        }
+
+    @Test
     fun retry_after_the_moved_copy_failed_to_download_loads_the_copy() =
         runTest {
             // #986: the copy was found but its body failed offline; Retry must load the copy, whatever
@@ -418,6 +472,183 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
             assertEquals(R.string.sync_error_message_gone, errorText(SyncErrorKind.MESSAGE_GONE))
+        }
+
+    @Test
+    fun a_gone_message_asks_for_its_folder_to_be_refreshed_in_the_background() =
+        runTest {
+            // #1026: no sync on the open path; one background refresh of the folder (7) instead.
+            val refreshed = mutableListOf<Long>()
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            val vm = messageViewModel(core, refresher = { refreshed += it })
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE), vm.state.value)
+            assertEquals(listOf(7L), refreshed)
+        }
+
+    @Test
+    fun the_folders_refreshed_are_the_ones_the_core_names() =
+        runTest {
+            // #1026: the core decides. An offline failure names none; a followed move names the original's folder.
+            val refreshed = mutableListOf<Long>()
+            val offline = FakeMessageCore(downloaded = false)
+            offline.fetchFailure = SyncErrorKind.NETWORK
+            messageViewModel(offline, refresher = { refreshed += it })
+            assertEquals(emptyList<Long>(), refreshed)
+            val moved = FakeMessageCore(downloaded = false)
+            moved.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            moved.movedTo = 8
+            messageViewModel(moved, refresher = { refreshed += it })
+            assertEquals(listOf(7L), refreshed)
+        }
+
+    // #1120: once a follow has found where the message went, the screen keeps it where the core can't say
+    // anything new (the gone original's row dropped), across a reload and a re-created view model.
+    private fun foundIn(
+        kind: SyncErrorKind,
+        folder: Long,
+    ) = FakeMessageCore(downloaded = false).apply {
+        fetchFailure = SyncErrorKind.MESSAGE_GONE
+        locatedIn = kind to folder
+    }
+
+    private var now = 0L
+    private val clock = UndoClock { now }
+
+    @Test
+    fun aRecreatedViewModelKeepsWhereItWent() =
+        runTest {
+            for ((kind, folder) in listOf(
+                SyncErrorKind.MESSAGE_IN_TRASH to 12L,
+                SyncErrorKind.MESSAGE_IN_SPAM to 13L,
+                SyncErrorKind.MESSAGE_MOVED to 14L,
+            )) {
+                val core = foundIn(kind, folder)
+                val saved = SavedStateHandle()
+                messageViewModel(core, saved = saved, clock = clock)
+                core.rowDropped = true
+                val again = messageViewModel(core, saved = saved, clock = clock)
+                assertEquals("$kind", MessageState.Failed(kind, folder), again.state.value)
+                assertEquals("$kind: nothing to follow", 1, core.followed)
+            }
+        }
+
+    @Test
+    fun aRotationKeepsWhereItWent() =
+        runTest {
+            // A kept view model reloads on a configuration change (onShown).
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val vm = messageViewModel(core, clock = clock)
+            core.rowDropped = true
+            vm.onShown()
+            vm.onShown()
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12), vm.state.value)
+        }
+
+    @Test
+    fun retryAfterTheRowWentKeepsWhereItWent() =
+        runTest {
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val vm = messageViewModel(core, clock = clock)
+            core.rowDropped = true
+            vm.load()
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_IN_TRASH, 12), vm.state.value)
+        }
+
+    @Test
+    fun aFollowThatFindsNothingNowForgetsWhereItWent() =
+        runTest {
+            // #1133 review: while the row is there, a follow searches the server; "found nothing" (deleted for good
+            // from Trash) is news, not something to cover with the old location.
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(core, saved = saved, clock = clock)
+            core.locatedIn = null
+            vm.load()
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_GONE, null), vm.state.value)
+            core.rowDropped = true
+            assertEquals(
+                MessageState.Failed(SyncErrorKind.MESSAGE_GONE, null),
+                messageViewModel(core, saved = saved, clock = clock).state.value,
+            )
+        }
+
+    @Test
+    fun retryReplacesTheSavedLocation() =
+        runTest {
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(core, saved = saved, clock = clock)
+            core.locatedIn = SyncErrorKind.MESSAGE_MOVED to 5
+            vm.load()
+            assertEquals(MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, 5), vm.state.value)
+            core.rowDropped = true
+            assertEquals(
+                MessageState.Failed(SyncErrorKind.MESSAGE_MOVED, 5),
+                messageViewModel(core, saved = saved, clock = clock).state.value,
+            )
+        }
+
+    @Test
+    fun whereItWentExpires() =
+        runTest {
+            // #1133 review: it never outlives what it describes for long, process death included.
+            val core = foundIn(SyncErrorKind.MESSAGE_IN_TRASH, 12)
+            val saved = SavedStateHandle()
+            messageViewModel(core, saved = saved, clock = clock)
+            core.rowDropped = true
+            now += WHERE_IT_WENT_MS + 1
+            assertEquals(
+                MessageState.Failed(SyncErrorKind.MESSAGE_GONE),
+                messageViewModel(core, saved = saved, clock = clock).state.value,
+            )
+        }
+
+    @Test
+    fun aLaterFailureWithNoLocationReplacesTheKeptOne() =
+        runTest {
+            // The copy found, but its body failed offline: the old location isn't kept.
+            val core = foundIn(SyncErrorKind.MESSAGE_MOVED, 5)
+            val saved = SavedStateHandle()
+            val vm = messageViewModel(core, saved = saved, clock = clock)
+            core.locatedIn = null
+            core.movedTo = 8
+            core.copyFailure = SyncErrorKind.NETWORK
+            vm.load()
+            assertEquals(MessageState.Failed(SyncErrorKind.NETWORK, null), vm.state.value)
+            assertEquals(null, saved.get<String>("follow-$ID-kind"))
+        }
+
+    @Test
+    fun aRecreatedViewModelOpensTheCopyAgain() =
+        runTest {
+            val core = FakeMessageCore(downloaded = false)
+            core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+            core.movedTo = 8
+            val saved = SavedStateHandle()
+            messageViewModel(core, saved = saved)
+            val again = messageViewModel(core, saved = saved)
+            assertEquals(8L, again.shownId.value)
+            assertTrue(again.state.value is MessageState.Ready)
+            assertEquals("the copy opens with no new follow", 1, core.followed)
+        }
+
+    @Test
+    fun a_message_found_elsewhere_names_its_folder_without_opening() =
+        runTest {
+            // #979: moved where it can't be opened yet, or into Trash or Spam: the folder is named, nothing opens.
+            for (kind in listOf(
+                SyncErrorKind.MESSAGE_MOVED,
+                SyncErrorKind.MESSAGE_IN_TRASH,
+                SyncErrorKind.MESSAGE_IN_SPAM,
+            )) {
+                val core = FakeMessageCore(downloaded = false)
+                core.fetchFailure = SyncErrorKind.MESSAGE_GONE
+                core.locatedIn = kind to 12L
+                val vm = messageViewModel(core)
+                assertEquals(MessageState.Failed(kind, movedTo = 12), vm.state.value)
+                assertEquals(listOf(ID), core.gets)
+            }
         }
 
     @Test
@@ -603,7 +834,7 @@ class MessageViewModelTest {
             for (leave in leaving) {
                 val vm = messageViewModel(core)
                 leave(vm)
-                assertEquals(MessageEffect.Left, vm.effects.first())
+                assertEquals(MessageEffect.Left(ID), vm.effects.first())
             }
             val vm = messageViewModel(core)
             vm.markUnread()
@@ -731,7 +962,7 @@ class MessageViewModelTest {
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, clock = UndoClock { 1_000L }, handOff = handOff)
             vm.archive(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Archive to true), core.swiped)
             assertTrue("not the plain path", core.actions.isEmpty())
             assertEquals(HandedUndo(UndoOffer(ID, SwipeAction.ARCHIVE, 1_000L), ACCOUNT), handOff.pending.value)
@@ -744,22 +975,33 @@ class MessageViewModelTest {
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, clock = UndoClock { 2_000L }, handOff = handOff)
             vm.delete(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete to true), core.swiped)
             assertEquals(HandedUndo(UndoOffer(ID, SwipeAction.DELETE, 2_000L), ACCOUNT), handOff.pending.value)
         }
 
     @Test
-    fun deleteFromTrashIsForGoodWithNoUndo() =
+    fun deleteFromTrashAsksFirstAndCancelKeepsTheMessage() =
         runTest {
+            // #1068: a Delete that would be for good asks first, as the list does; nothing is deleted until the
+            // user confirms, and there is no Undo for it.
             val core = FakeMessageCore().apply { inTrash = true }
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, handOff = handOff)
             vm.delete(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(ID, vm.confirmForGood.value)
+            assertTrue("nothing deleted yet", core.actions.isEmpty() && core.swiped.isEmpty())
+            // Cancel: the dialog just closes; the message stays, and Delete can be asked again.
+            assertTrue(vm.state.value is MessageState.Ready)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            // Confirmed: deleted for good through the plain path, with no offer.
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete), core.actions)
-            assertTrue(core.swiped.isEmpty())
+            assertTrue("not the held path", core.swiped.isEmpty())
             assertNull(handOff.pending.value)
+            assertNull("the question is gone", vm.confirmForGood.value)
         }
 
     @Test
@@ -792,8 +1034,67 @@ class MessageViewModelTest {
             vm.delete(ACCOUNT)
             vm.delete(ACCOUNT)
             vm.archive(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+        }
+
+    @Test
+    fun aConfirmedDeleteThatIsRefusedSaysSoAndDeleteAsksAgain() =
+        runTest {
+            // #1088 self-review: a refusal releases the guard, so the message can be deleted again.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.actionFailure = ActionFailure.NotFound()
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.FAILED), vm.effects.first())
+            core.actionFailure = null
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+        }
+
+    @Test
+    fun aRefusedReCheckSaysSoAndDeleteAsksAgain() =
+        runTest {
+            // #1088 review: the re-check on Confirm can fail too; the guard is released.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            core.countFailure = ActionFailure.NotFound()
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.FAILED), vm.effects.first())
+            core.countFailure = null
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+        }
+
+    @Test
+    fun leavingTheMessageDropsTheQuestion() =
+        runTest {
+            // #1088 review: it can't pop up at a later open.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            vm.onHidden()
+            assertNull(vm.confirmForGood.value)
+        }
+
+    @Test
+    fun aConfirmForAnotherMessageOrNoLongerInTrashIsHandledSafely() =
+        runTest {
+            // #1088 self-review: a confirm for a message no longer shown does nothing; one no longer in Trash goes
+            // to Trash with Undo instead of being deleted for good.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.deleteForGood(ID + 1, ACCOUNT)
+            assertTrue(core.actions.isEmpty() && core.swiped.isEmpty())
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+            assertTrue("not for good", core.actions.isEmpty())
         }
 
     @Test
@@ -805,10 +1106,10 @@ class MessageViewModelTest {
             val vm = messageViewModel(core)
             vm.onShown()
             vm.archive(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             vm.onShown()
             vm.archive(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Archive to true, MessageAction.Archive to true), core.swiped)
         }
 
@@ -820,7 +1121,7 @@ class MessageViewModelTest {
             vm.delete(ACCOUNT)
             vm.moveTo(9)
             vm.markUnread()
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete to true), core.swiped)
             val other = core.actions.filter { it is MessageAction.Move || it == MessageAction.MarkUnread }
             assertTrue("no move or mark unread: $other", other.isEmpty())
@@ -841,7 +1142,7 @@ class MessageViewModelTest {
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, clock = clock, handOff = handOff)
             vm.archive(ACCOUNT)
-            assertEquals(MessageEffect.Left, vm.effects.first())
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertNull(handOff.pending.value)
         }
 

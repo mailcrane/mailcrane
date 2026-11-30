@@ -35,6 +35,8 @@ use tokio::task::JoinHandle;
 /// What one connection has selected and enabled.
 #[derive(Debug, Default)]
 struct ConnState {
+    /// This connection's number, for keywords kept for its session only (#1112).
+    id: u64,
     selected: Option<String>,
     /// The literal sent with the current command, if any (RFC 9051 §4.3).
     literal: Option<Vec<u8>>,
@@ -382,11 +384,29 @@ async fn record(shared: &Shared, parts: &[&str]) {
     shared.received.lock().await.push(command);
 }
 
+/// [`handle_connection_inner`], with the connection counted and its session's
+/// keywords forgotten when it ends, by logout, drop or error (#1112).
 async fn handle_connection(
+    stream: tokio::net::TcpStream,
+    implicit_tls: bool,
+    tls_config: Arc<rustls::ServerConfig>,
+    shared: Arc<Shared>,
+) -> Result<(), String> {
+    static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+    let mailbox = shared.mailbox.clone();
+    mailbox.connection_opened().await;
+    let result = handle_connection_inner(stream, implicit_tls, tls_config, shared, id).await;
+    mailbox.end_session(id).await;
+    result
+}
+
+async fn handle_connection_inner(
     mut stream: tokio::net::TcpStream,
     implicit_tls: bool,
     tls_config: Arc<rustls::ServerConfig>,
     shared: Arc<Shared>,
+    id: u64,
 ) -> Result<(), String> {
     let faults = &shared.faults;
     let command_count = Arc::new(AtomicUsize::new(0));
@@ -464,7 +484,10 @@ async fn handle_connection(
         }
     };
 
-    let mut state = ConnState::default();
+    let mut state = ConnState {
+        id,
+        ..ConnState::default()
+    };
     loop {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
@@ -812,7 +835,7 @@ async fn handle_imap_command(
         "UID" => {
             let folder = state.selected.as_deref().unwrap_or("INBOX");
             // Bytes: an 8-bit message must go out as stored (#902).
-            uid_reply = Some(handle_uid_command(parts, mailbox, quirks, folder).await);
+            uid_reply = Some(handle_uid_command(parts, mailbox, quirks, folder, state.id).await);
             String::new()
         }
         "ENABLE" => {
@@ -951,6 +974,7 @@ async fn handle_imap_command(
         _ => format!("{tag} BAD unknown command\r\n"),
     };
     let response: Vec<u8> = uid_reply.unwrap_or_else(|| text_response.into_bytes());
+    let response = mailbox.spoil_flags(response).await;
     if faults.contains(&Fault::DropMidResponse) {
         if let Some(split) = response.len().checked_div(2) {
             stream
@@ -1145,7 +1169,10 @@ async fn select_response(
         mailbox.uidnext(folder).await
     );
     // RFC 9051 §7.1: `\*` means new keywords can be stored permanently.
-    if quirks.contains(&Quirk::NoCustomKeywords) || quirks.contains(&Quirk::SessionOnlyKeywords) {
+    if quirks.contains(&Quirk::NoCustomKeywords)
+        || quirks.contains(&Quirk::SessionOnlyKeywords)
+        || mailbox.is_session_only(folder).await
+    {
         out.push_str("* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)]\r\n");
     } else {
         out.push_str(
@@ -1692,8 +1719,9 @@ async fn handle_uid_command(
     mailbox: &Mailbox,
     quirks: &[Quirk],
     folder: &str,
+    conn: u64,
 ) -> Vec<u8> {
-    handle_uid_text(parts, mailbox, quirks, folder).await
+    handle_uid_text(parts, mailbox, quirks, folder, conn).await
 }
 
 /// [`handle_uid_command`]'s answer: bytes, so a literal's `{n}` always
@@ -1703,6 +1731,7 @@ async fn handle_uid_text(
     mailbox: &Mailbox,
     quirks: &[Quirk],
     folder: &str,
+    conn: u64,
 ) -> Vec<u8> {
     let tag = parts.first().copied().unwrap_or("*");
     let subcommand = parts.get(2).copied().unwrap_or("").to_ascii_uppercase();
@@ -1891,11 +1920,30 @@ async fn handle_uid_text(
                 return format!("{tag} BAD unsupported STORE\r\n").into_bytes();
             }
             let max = max_uid(mailbox, folder).await;
+            // A refusal the test armed (#1112): `NO`, nothing stored.
+            if add
+                && flags
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().starts_with("$label"))
+                && mailbox.take_keyword_refusal().await
+            {
+                return format!("{tag} NO [CANNOT] keyword refused\r\n").into_bytes();
+            }
+            let session_only = quirks.contains(&Quirk::SessionOnlyKeywords)
+                || mailbox.is_session_only(folder).await;
             for flag in flags {
                 // Without `\*` in PERMANENTFLAGS a new keyword isn't kept
                 // (RFC 9051 §7.1): answered OK and dropped, as such servers
                 // do. Removing one still works.
                 if add && !flag.starts_with('\\') && quirks.contains(&Quirk::NoCustomKeywords) {
+                    continue;
+                }
+                // Kept for this session only, and forgotten when the
+                // connection ends (#1112).
+                if add && !flag.starts_with('\\') && session_only {
+                    mailbox
+                        .store_session_keyword(conn, folder, |uid| in_uid_set(set, uid, max), flag)
+                        .await;
                     continue;
                 }
                 mailbox
@@ -2216,7 +2264,7 @@ mod fetch_bytes_tests {
         let mailbox = Mailbox::new(&[("INBOX", vec![raw])]);
         let command = format!("a1 UID FETCH 1:* {items}");
         let parts = split_command(&command);
-        handle_uid_command(&parts, &mailbox, &[], "INBOX").await
+        handle_uid_command(&parts, &mailbox, &[], "INBOX", 0).await
     }
 
     /// Walks a response, skipping each `{n}\r\n` literal by its count, and returns the literals.

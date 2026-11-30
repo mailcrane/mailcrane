@@ -78,6 +78,95 @@ Or paste them in the web page. Then delete any base64 copy you made; keep only t
 
 Actions → Release → **Run workflow** on `main`, approve the sign job, and check that its log ends with "Signed and verified." and shows the certificate's SHA-256 digest. Write that digest down: it's the app's public fingerprint, which F-Droid's reproducible-build check and careful users compare against. It's safe to publish.
 
+## Versions and the alpha
+
+The plan the maintainer approved on 29 Nov (#1018), in plain words. Numbers marked **proposed by the fleet** are the fleet's suggestion, not something the maintainer set. The record of the decision is [ADR 0016](decisions/0016-version-scheme-and-trunk-releases.md).
+
+### The short version
+
+- **Version numbers:** every test release is a pre-release of 1.0: `1.0.0-alpha.1`, `1.0.0-alpha.2`, and so on, then `1.0.0-beta.1`, then `1.0.0`. Each one installs over the one before.
+- **Branches:** all work goes into `main`, as it does today. A release is a label (a "tag") on a tested point of `main`. There's no long-lived alpha branch.
+- **What's in an alpha:** whatever is on `main` when it's tagged. Anything half-finished stays switched off behind a feature flag. For one day before a tag, only fixes go in.
+- **Testers:** get a new alpha every week (proposed by the fleet) from the GitHub Releases page, with short notes in plain words.
+- **If an alpha is bad:** we don't go back. We ship the next number quickly, with the problem fixed or the change taken out.
+
+### The flow
+
+```
+main ──●──●──●──●──●──●──●──●──●──●──●──●──●──▶  (all work lands here, every day)
+             │           │              │
+           tag         tag            tag
+       1.0.0-alpha.1  alpha.2      alpha.3 …  →  beta.1 …  →  1.0.0
+             │
+             └── release/1.0.0-alpha.1 ──●  ← only if a shipped alpha needs an urgent fix
+                 (short-lived, deleted after)    and main isn't ready to tag
+```
+
+### The stages
+
+| Stage | Example | Means |
+|---|---|---|
+| Alpha | `1.0.0-alpha.1`, `-alpha.2` … | For testers who expect rough edges. Features still arrive. |
+| Beta | `1.0.0-beta.1` … | Feature-complete; fixes only. A wider group of testers. |
+| Release candidate | `1.0.0-rc.1` … | "This could be 1.0": nothing changes unless it's a serious bug. |
+| Release | `1.0.0` | The first public version. Then `1.0.1` for fixes, `1.1.0` for new features, and `2.0.0` only for a big change. |
+
+An alpha is a test version **of 1.0**, so it's `1.0.0-alpha.1`, not `0.1.0-alpha.1`.
+
+**Who moves what:** the fleet moves the last number on each tag (`alpha.1` → `alpha.2`). Moving from alpha to beta, and from beta to 1.0, is the maintainer's call: it tells users how ready the app is. The fleet proposes it when the checklist (#917) says so.
+
+**The number Android uses ("versionCode").** Android installs an update only if this hidden number is higher than the installed one. It's worked out from the version automatically (see [Version numbers](#version-numbers)), so nobody types it:
+
+| Version | versionCode |
+|---|---|
+| 1.0.0-alpha.1 | 1000001 |
+| 1.0.0-alpha.2 | 1000002 |
+| 1.0.0-beta.1 | 1000041 |
+| 1.0.0-rc.1 | 1000071 |
+| 1.0.0 | 1000099 |
+| 1.0.1 | 1000199 |
+
+There's room for 39 alphas, 29 betas and 28 release candidates per version.
+
+**Nightly test builds** are signed with the development key, never the release key, so a nightly and an alpha can't replace each other on a phone. Once #1072 lands, a nightly shows its base and date, like `1.0.0-alpha.3-nightly.20261130` (proposed by the fleet), so a bug report says exactly what was tested.
+
+### Branches: trunk-based
+
+All work lands on `main` through the merge queue, and a release is a tag on a tested commit of `main`. `release.yml` already refuses a tag that isn't on `main`. With nine seats merging many small changes a day, one line of history is far safer than an alpha branch that has to be merged back at every release.
+
+**The one exception:** a short `release/…` branch for an urgent fix to a shipped alpha when `main` isn't ready to tag. The fix is made on `main` first and copied onto the branch; the branch is tagged, then deleted. This arrives with #1072, which lets `release.yml` accept a tag on a `release/*` branch. The maintainer adds a `release/*` rule to the `release` environment.
+
+### What goes in an alpha
+
+- **No long freeze.** Instead, a **24-hour fixes-only window** before each tag (proposed by the fleet): only `bug` PRs queue. Seats keep opening feature PRs, which queue after the tag. With #1072, auto-queue enforces it through a `release-window` label.
+- **Unfinished features ship switched off** behind a feature flag in release builds, as OpenPGP and S/MIME are today. A feature that isn't done by a tag must be off, never half-visible.
+- **A database change (a migration) is never undone.** A bad alpha is fixed by the next alpha, which keeps the new database layout and fixes the code around it.
+
+**The checklist before a tag:**
+
+1. The alpha checklist #917 has nothing open marked "blocks this alpha".
+2. CI is green on the commit to tag.
+3. QA's regression pass on the emulator: sign in, sync, read, send, search, swipe and settings, at normal and large text and in dark mode. Phone checks use the debug app only.
+4. Release notes generated from `docs/changelog.d/` (`scripts/release_notes.py`), then rewritten in plain words for testers by the docs seat.
+5. The version and versionCode set by the release PR (`cargo xtask release-check` checks them).
+6. The maintainer approves the signing step and publishes the release. Publishing is always the maintainer's.
+
+### Testers
+
+- **Where they get it:** the GitHub Releases page, where each alpha is marked "pre-release". The open-source Obtainium app can watch that page and offer each update. Google Play closed testing can come later (#72).
+- **How often:** weekly (proposed by the fleet), plus a fix release within a day if an alpha has a serious bug.
+- **Release notes:** a short "What's new / What's fixed / Known problems" list in plain words.
+- **Bug reports:** the **Alpha bug report** form on GitHub. It asks for the version (Settings → About shows "Version 1.0.0-alpha.1 (1000001)"), the steps and what happened, and it warns never to paste real emails or addresses. A contact address for testers without a GitHub account is the maintainer's choice, later.
+- **Switching between a nightly and an alpha** means uninstalling, which deletes the phone's copy of the mail. The mail stays on the server, but accounts must be added again. The release notes say so.
+
+### If an alpha is bad
+
+Android never installs a lower versionCode, so "rollback" always means a newer version without the problem:
+
+1. Mark the bad release on GitHub as "do not install" (edit its notes), so new testers don't take it.
+2. Fix it on `main`, or undo the change there (a revert), and tag the next alpha the same day.
+3. If `main` has other unfinished work, use a short `release/…` branch (above).
+
 ## Version numbers
 
 Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v1.0.0-alpha.1`, `v1.0.0-rc.1`, `v1.0.0`. The first tag is `v1.0.0-alpha.1` or later: nightlies before any tag already use code 1000000, so `release-check` refuses anything lower (#1072). In `android/app/build.gradle.kts`:

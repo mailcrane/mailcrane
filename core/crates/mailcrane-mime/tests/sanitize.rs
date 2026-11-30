@@ -877,12 +877,26 @@ fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
         );
         assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
     }
-    // A fractional size attribute too (#1013 review).
-    let out = run(
-        "<img src=\"https://t.example.net/p.gif\" width=\"0.5\" height=\"0.5\">",
-        true,
-    );
-    assert_eq!(out.trackers_removed, 1, "{}", out.html);
+    // A fractional size attribute too (#1013 review), read by HTML's dimension rules, which ignore
+    // what follows the number (#1100 review: `0.5&nbsp;` is still 0.5px).
+    for size in ["0.5", "0.5&nbsp;", " 1px", "2pt", "+1", "1.", "0.5\u{2003}"] {
+        let out = run(
+            &format!(
+                "<img src=\"https://t.example.net/p.gif\" width=\"{size}\" height=\"{size}\">"
+            ),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 1, "{size:?}: {}", out.html);
+    }
+    for size in ["3", "1%", "x1", ""] {
+        let out = run(
+            &format!(
+                "<img src=\"https://img.example.net/p.gif\" width=\"{size}\" height=\"{size}\">"
+            ),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{size:?}: {}", out.html);
+    }
     // A larger `min-` wins over a tiny `max-`, and a `%` height can resolve to `auto` (#1013 review).
     for style in ["max-width:0;min-width:600px", "height:0%", "max-height:0%"] {
         let out = run(
@@ -930,4 +944,274 @@ fn the_hidden_image_fixture_keeps_no_hiding_style() -> R {
     }
     assert_eq!(out.trackers_removed, 1, "the image shrunk by its own style");
     Ok(())
+}
+
+/// #1095: a `margin` side without a space before a negative number. The
+/// sanitiser drops the declaration (`pulls_out_of_reach`), so the reader sees
+/// the text and the link check reads it as shown: today's safe outcome.
+#[test]
+fn sanitize_drops_a_margin_without_spaces_and_shows_its_text() {
+    let out = run(
+        r#"<a href="https://example.org/"><p style="margin:0-9999px">x</p></a>"#,
+        false,
+    );
+    assert!(!out.html.contains("margin"), "{}", out.html);
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("x"),
+        "{:?}",
+        out.links
+    );
+}
+
+/// #1095 (same root cause): `rgb(0-0-0)` is black to a browser (CSS Syntax
+/// §4.3), and the sanitiser keeps it, so black-on-black link text counts as
+/// hidden; the full text still goes to the link check as the second part.
+/// Not confirmed in a WebView: it rests on the tokenizer rules.
+#[test]
+fn sanitize_reads_a_colour_without_separators_as_the_browser_does() {
+    let out = run(
+        r#"<table><tr><td style="background-color:#000"><a href="https://example.org/"><span style="color:#fff"><b style="color:rgb(0-0-0)">x</b></span></a></td></tr></table>"#,
+        false,
+    );
+    assert!(out.html.contains("rgb(0-0-0)"), "kept: {}", out.html);
+    let text = out
+        .links
+        .first()
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        text,
+        format!("{}x", mailcrane_mime::LINK_TEXT_PARTS),
+        "nothing visible, then the full text"
+    );
+}
+
+/// #1096: `&nbsp;` in the middle of a value comes back as U+00A0, which
+/// isn't CSS whitespace: `1 %` (with U+00A0) is no font size, so the text
+/// is shown.
+#[test]
+fn sanitize_a_unicode_space_inside_a_font_size_is_no_size() {
+    let out = run(
+        r#"<a href="https://example.org/"><span style="font-size:1&nbsp;%">x</span></a>"#,
+        false,
+    );
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("x"),
+        "shown, no second part: {:?} / {}",
+        out.links,
+        out.html
+    );
+}
+
+/// #1095/#1096, AGENTS.md section 7: the fixture with all three tokenizer cases, through the
+/// sanitiser: a margin without spaces is dropped (shown), `rgb(0-0-0)` is black on black (hidden,
+/// with the full text second), and `font-size:1&nbsp;%` is no size (shown).
+#[test]
+fn the_css_tokenizer_fixture_reads_as_a_browser_does() -> R {
+    let body = layout_fixture("css-tokenizer-hiding.eml")?;
+    let out = run(&body, false);
+    assert!(!out.html.contains("margin:"), "{}", out.html);
+    let text = |href: &str| {
+        out.links
+            .iter()
+            .find(|l| l.href == href)
+            .map(|l| l.text.clone())
+            .unwrap_or_default()
+    };
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    assert_eq!(text("https://example.org/margin"), "margin");
+    assert_eq!(text("https://example.org/colour"), format!("{sep}colour"));
+    assert_eq!(text("https://example.org/size"), "size");
+    Ok(())
+}
+
+/// #1105, the live gap: a negative offset too large for f32 used to be dropped by the tokenizer, so
+/// `pulls_out_of_reach` saw no negative and kept it; a browser clamps it to a huge offset. Now it's
+/// clamped and dropped like any negative margin. A huge positive offset (reachable by scrolling) and
+/// `-0` stay, as before.
+#[test]
+fn a_huge_negative_offset_is_dropped() {
+    for style in [
+        "margin-left:-1e39px",
+        "margin-top:-1e39px",
+        "margin-right:-1e39px",
+        "text-indent:-1e39px",
+        "letter-spacing:-1e39px",
+        "word-spacing:-1e39px",
+        "margin:0 -1e39px",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(!out.html.contains("1e39"), "{style}: {}", out.html);
+    }
+    // #1114 changes #1109's "a huge positive offset is kept": past 10,000 px nobody scrolls there,
+    // so `margin-left:1e39px` is dropped now (tested below). `-0` stays.
+    let out = run("<p style=\"margin-left:-1e-999px\">x</p>", false);
+    assert!(
+        out.html.contains("margin-left:-1e-999px"),
+        "-0 kept: {}",
+        out.html
+    );
+    // A huge size isn't tiny, and neither is a negative one, which a browser ignores (#1109 review).
+    for style in ["width:1e39px", "width:-1e39px", "width:-5px"] {
+        let out = run(
+            &format!("<img style=\"{style}\" src=\"https://img.example.net/hero.png\" width=\"600\" height=\"300\">"),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{style}: {}", out.html);
+    }
+    // A negative `min-` doesn't hold a tiny image open: it's ignored, so the pixel is still a tracker.
+    let out = run(
+        "<img style=\"width:1px;min-width:-1e39px\" src=\"https://t.example.net/p.gif\" width=\"600\" height=\"300\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 1, "{}", out.html);
+}
+
+/// #1109 review: a huge hue (`1e39turn`, `1e39rad`) is still a colour, so white-on-white link text
+/// written with it counts as hidden.
+#[test]
+fn a_huge_hue_is_still_a_colour_for_the_link_check() {
+    for hue in ["1e39turn", "1e39rad"] {
+        let out = run(
+            &format!("<a href=\"https://example.org/\"><span style=\"color:hsl({hue},0%,100%)\">hidden</span></a>"),
+            false,
+        );
+        let text = out
+            .links
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            text,
+            format!("{}hidden", mailcrane_mime::LINK_TEXT_PARTS),
+            "{hue}: {}",
+            out.html
+        );
+    }
+}
+
+/// #1105: `opacity:0%` and negative opacity hide an image as `opacity:0` does: the style is kept and
+/// the image is a hidden tracker. A tiny positive opacity isn't hiding.
+#[test]
+fn every_zero_or_negative_opacity_hides_an_image() {
+    for opacity in ["0", "0%", "-1", "-0.5%", "-1e39"] {
+        let out = run(
+            &format!("<img src=\"https://t.example.net/p.gif\" style=\"opacity:{opacity}\" width=\"600\" height=\"300\">"),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 1, "opacity:{opacity}: {}", out.html);
+    }
+    let out = run(
+        "<img src=\"https://img.example.net/p.gif\" style=\"opacity:0.1%\" width=\"600\" height=\"300\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}
+
+/// #1114 item 1 (live): a `min-` holds a tiny image open only when it can really be larger than a
+/// tracker; `auto` and the like don't, so the 1px pixel is counted.
+#[test]
+fn a_min_size_holds_a_pixel_open_only_when_it_can_be_large() {
+    let run_min = |min: &str| {
+        run(
+            &format!("<img src=\"https://t.example.org/p.gif\" style=\"width:1px;height:1px;min-width:{min};min-height:{min}\">"),
+            true,
+        )
+        .trackers_removed
+    };
+    for tracker in [
+        "auto", "inherit", "initial", "unset", "0", "-5px", "5zz", "2px",
+    ] {
+        assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
+    }
+    // #1123 (the lead's decision, correcting #1114's spec): the image's own size doesn't hold a 1x1
+    // open; the container's size does.
+    for tracker in [
+        "min-content",
+        "max-content",
+        "fit-content",
+        "fit-content(1px)",
+        "fit-content(50%)",
+    ] {
+        assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
+    }
+    // `fit-content()` isn't an allowed CSS function, so the sanitiser drops the declaration and the
+    // pixel stays 1x1, whatever the length: a tracker.
+    assert_eq!(
+        run_min("fit-content(3px)"),
+        1,
+        "fit-content() is dropped, so it holds nothing open"
+    );
+    for open in ["3px", "stretch", "-webkit-fill-available", "-moz-available"] {
+        assert_eq!(run_min(open), 0, "min:{open} holds it open");
+    }
+    // Each axis on its own: a keyword on min-width alone holds a 1px-wide image open or not.
+    let run_axis = |prop: &str, value: &str| {
+        run(
+            &format!("<img src=\"https://t.example.org/p.gif\" style=\"width:1px;height:1px;{prop}:{value}\">"),
+            true,
+        )
+        .trackers_removed
+    };
+    for prop in ["min-width", "min-height"] {
+        // The other axis is still 1px, so the image stays a tracker either way; what matters is
+        // that the keyword itself is read without error on both axes.
+        for value in ["stretch", "max-content"] {
+            assert_eq!(
+                run_axis(prop, value),
+                1,
+                "{prop}:{value} with the other axis at 1px"
+            );
+        }
+    }
+    // #1118 review: a `%` min-height computes to 0 against an auto-height container (CSS 2.1
+    // §10.7), so a 1px-high pixel with `%` mins on both axes is still a tracker; a `%` min-width
+    // on its own may be large.
+    assert_eq!(run_min("50%"), 1, "a % min-height doesn't hold it open");
+    let width_only = run(
+        "<img src=\"https://t.example.org/p.gif\" style=\"width:1px;min-width:50%\" height=\"300\">",
+        true,
+    );
+    assert_eq!(
+        width_only.trackers_removed, 0,
+        "a % min-width may be large: {}",
+        width_only.html
+    );
+    // A negative `max-` is invalid too (the same root cause): not tiny.
+    let out = run(
+        "<img src=\"https://img.example.net/p.gif\" style=\"max-width:-5px\" width=\"600\" height=\"300\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 0, "{}", out.html);
+}
+
+/// #1114 item 2 (live): a positive offset past 10,000 px is out of reach, so the declaration goes.
+#[test]
+fn an_offset_past_reach_is_dropped() {
+    for style in [
+        "margin-left:1e39px",
+        "text-indent:1e39px",
+        "margin-left:10001px",
+        "margin-left:700em",
+        "margin-left:2600vw",
+        "letter-spacing:20000px",
+        "word-spacing:20000px",
+        "margin-right:20000px",
+        "margin-top:20000px",
+        "margin-bottom:20000px",
+        "margin:0 0 0 20000px",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(!out.html.contains(style), "{style}: {}", out.html);
+    }
+    for style in [
+        "margin-left:9999px",
+        "text-indent:2em",
+        "margin-left:-1e-999px",
+    ] {
+        let out = run(&format!("<p style=\"{style}\">x</p>"), false);
+        assert!(out.html.contains(style), "{style} kept: {}", out.html);
+    }
 }

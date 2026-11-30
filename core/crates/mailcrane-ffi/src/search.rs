@@ -124,6 +124,10 @@ pub struct SearchFilters {
     /// The first `label:` colour flag (#262), for the chip.
     #[uniffi(default = None)]
     pub label: Option<crate::actions::ColourFlag>,
+    /// How many `label:` colours the query has (#1059): the chip shows the
+    /// count for more than one, and picking from its menu replaces them all.
+    #[uniffi(default = 0)]
+    pub label_count: u32,
 }
 
 /// The filters `query` uses. Never fails.
@@ -143,6 +147,7 @@ pub fn search_filters(query: String) -> SearchFilters {
             .first()
             .copied()
             .map(crate::actions::ColourFlag::from),
+        label_count: u32::try_from(q.labels.len()).unwrap_or(u32::MAX),
     }
 }
 
@@ -227,6 +232,7 @@ mod tests {
                 before_day: Some(20_788),
                 account: Some("ann@example.net".into()),
                 label: None,
+                label_count: 0,
             }
         );
         let q = search_with_flag(q, SearchFlag::Unread, false);
@@ -252,5 +258,27 @@ mod tests {
         assert_eq!(q, "lunch label:later");
         assert_eq!(search_with_label(q, None), "lunch");
         assert_eq!(search_filters("label:pony".into()).label, None);
+    }
+
+    /// #1059 item 4: the chip knows how many colours the query has, and picking one from its
+    /// menu replaces them all.
+    #[test]
+    fn the_colour_chip_counts_and_replaces_the_colours() {
+        use crate::actions::ColourFlag;
+        assert_eq!(search_filters("lunch".into()).label_count, 0);
+        let one = search_filters("lunch label:work".into());
+        assert_eq!((one.label, one.label_count), (Some(ColourFlag::Work), 1));
+        let two = search_filters("lunch label:work label:later".into());
+        assert_eq!((two.label, two.label_count), (Some(ColourFlag::Work), 2));
+        let replaced = search_with_label(
+            "lunch label:work label:later".into(),
+            Some(ColourFlag::ToDo),
+        );
+        assert_eq!(replaced, "lunch label:todo");
+        assert_eq!(search_filters(replaced).label_count, 1);
+        assert_eq!(
+            search_with_label("lunch label:".into(), Some(ColourFlag::Work)),
+            "lunch label:work"
+        );
     }
 }

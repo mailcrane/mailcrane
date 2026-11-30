@@ -2,6 +2,9 @@ package app.mailcrane.ui.messagelist
 
 import android.content.res.Resources
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
@@ -21,7 +25,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -30,7 +33,6 @@ import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +67,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,6 +79,8 @@ import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.EmptyFolderState
+import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
@@ -162,12 +167,8 @@ fun MessageListScreen(
             offers = viewModel.undoOffer,
             timeLeft = viewModel::undoTimeLeft,
             show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
-            onUndo = { offer ->
-                when (offer) {
-                    is UndoOffer -> viewModel.undo(offer.messageId)
-                    is BulkUndoOffer -> viewModel.undoBulk(offer.messageIds)
-                }
-            },
+            // Once per offer: the tap's click may have undone it already (#1135).
+            onUndo = viewModel::undoOnce,
             onDone = viewModel::undoOfferDone,
             dismissShowing = snackbar::dismissShownUndo,
         )
@@ -305,6 +306,7 @@ fun MessageListScreen(
         state = state,
         title = title,
         snackbar = snackbar,
+        onUndoTapped = { if (it is ListUndoOffer) viewModel.undoOnce(it) },
         onRefresh = viewModel::refresh,
         onLoadMore = viewModel::loadMore,
         onOpenMessage = onOpenMessage,
@@ -333,6 +335,8 @@ fun MessageListContent(
     title: String,
     snackbar: SnackbarHostState,
     onRefresh: () -> Unit,
+    /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
+    onUndoTapped: (offer: Any) -> Unit = {},
     onLoadMore: () -> Unit,
     onOpenMessage: (Long) -> Unit = {},
     onOpenFolders: (() -> Unit)? = null,
@@ -366,7 +370,7 @@ fun MessageListContent(
                 SelectionTopBar(state, selection)
                 return@Scaffold
             }
-            TopAppBar(
+            MailcraneTopBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
                     if (onOpenSearch != null) {
@@ -390,7 +394,7 @@ fun MessageListContent(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         floatingActionButton = {
             if (onCompose != null && fabShown) {
                 val label = stringResource(R.string.compose_fab)
@@ -557,8 +561,9 @@ private fun Messages(
             for (entry in threadEntries) {
                 when (entry) {
                     is ListEntry.Header ->
-                        stickyHeader(key = entry.key, contentType = "header") {
-                            DateHeader(entry.group, today, locale)
+                        // Its own keys: switching to the message list replaces its headers, not slides them (#1036 review).
+                        stickyHeader(key = "t-${entry.key}", contentType = "header") {
+                            DateHeader(entry.group, today, locale, slidingHeader(listState, "t-${entry.key}"))
                         }
                     is ListEntry.Row ->
                         item(key = "t${entry.item.threadId}", contentType = "thread") {
@@ -584,7 +589,7 @@ private fun Messages(
                 when (entry) {
                     is ListEntry.Header ->
                         stickyHeader(key = entry.key, contentType = "header") {
-                            DateHeader(entry.group, today, locale)
+                            DateHeader(entry.group, today, locale, slidingHeader(listState, entry.key))
                         }
                     is ListEntry.Row -> {
                         val message = entry.item
@@ -777,6 +782,9 @@ internal fun errorText(kind: SyncErrorKind): Int =
         SyncErrorKind.STORAGE -> R.string.sync_error_storage
         SyncErrorKind.NOT_FOUND -> R.string.sync_error_not_found
         SyncErrorKind.MESSAGE_GONE -> R.string.sync_error_message_gone
+        SyncErrorKind.MESSAGE_MOVED -> R.string.sync_error_message_moved
+        SyncErrorKind.MESSAGE_IN_TRASH -> R.string.sync_error_message_in_trash
+        SyncErrorKind.MESSAGE_IN_SPAM -> R.string.sync_error_message_in_spam
         SyncErrorKind.DOWNLOAD_REFUSED -> R.string.sync_error_download_refused
         SyncErrorKind.FOLDER_RESET, SyncErrorKind.FOLDER_RESET_UNFINISHED -> R.string.sync_error_folder_reset
         SyncErrorKind.BUSY -> R.string.sync_error_busy
@@ -803,7 +811,7 @@ internal suspend fun showListUndo(
                 resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
             }
         }
-    return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs)
+    return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs, offer)
 }
 
 /** Whether swiping [action] takes the message out of the list it's in (archive, delete). */
@@ -994,3 +1002,46 @@ internal fun swipeA11yLabel(
         SwipeAction.MOVE -> R.string.message_move
         SwipeAction.NONE -> R.string.swipe_none
     }
+
+/**
+ * A date header slides with the rows when one above it leaves or comes back (#1010), but never fades in or out,
+ * and doesn't slide while it is pinned over a later row or pushing the pinned one off the top (they'd part
+ * company). The animation stays attached throughout, with only its placement turned off, so a slide in progress
+ * isn't cut off when pinning changes (#1036 review).
+ */
+@Composable
+private fun LazyItemScope.slidingHeader(
+    listState: LazyListState,
+    key: Any,
+): Modifier {
+    val still by remember(listState, key) {
+        derivedStateOf {
+            val items = listState.layoutInfo.visibleItemsInfo
+            val first = listState.firstVisibleItemIndex
+            val me = items.firstOrNull { it.key == key } ?: return@derivedStateOf false
+            val pinned = items.lastOrNull { it.contentType == "header" && it.index < first }
+            when {
+                me.index < first -> true
+                // The next header after a pinned one, while it pushes that one up.
+                pinned != null -> {
+                    val next = items.firstOrNull { it.contentType == "header" && it.index > pinned.index }
+                    next?.key == key && me.offset < pinned.size
+                }
+                else -> false
+            }
+        }
+    }
+    return Modifier.animateItem(
+        fadeInSpec = null,
+        placementSpec = if (still) null else HEADER_SLIDE,
+        fadeOutSpec = null,
+    )
+}
+
+/** Compose's own placement spring for a lazy item, so headers move as the rows do. */
+private val HEADER_SLIDE =
+    spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntOffset.VisibilityThreshold,
+    )

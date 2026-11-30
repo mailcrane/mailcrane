@@ -8,6 +8,8 @@ import app.mailcrane.core.FieldError
 import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.SetupRefusedException
+import app.mailcrane.oauth.OAuthResult
+import app.mailcrane.oauth.OAuthSignIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -22,6 +24,9 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ManualSetupViewModelTest {
+    @org.junit.After
+    fun resetOAuth() = OAuthSignIn.resetForTest()
+
     @Before
     fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
 
@@ -177,6 +182,31 @@ class ManualSetupViewModelTest {
         )
         assertEquals(9L, vm.state.value.addedAccountId)
         assertEquals(Triple("signin-1", "ann@gmail.com", ""), core.lastGoogle)
+    }
+
+    @Test
+    fun aGoogleResultThatArrivedWhileTheScreenWasRecreatedStillAddsTheAccount() {
+        // 6 (#1150): the result came back while no screen collected; the recreated setup screen takes it from
+        // pending and attaches the account. A result this screen didn't open (left by an earlier setup screen)
+        // isn't taken.
+        OAuthSignIn.clock = { 0L }
+        val core = FakeSetupCore({ 9 })
+        val vm = ManualSetupViewModel(core, googleSignIn = true)
+        vm.onEmailChange("ann@gmail.com")
+        vm.startGoogleSignIn() ?: error("started")
+        val earlier = OAuthSignIn.begin(null)
+        OAuthSignIn.report(OAuthResult.SignedIn("left-over"), earlier)
+        // This screen is waiting on its own (next) attempt: the left-over isn't taken, and stays held (#1153 review).
+        vm.googleStarted(earlier + 1)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertNull("a result this screen didn't ask for is left", vm.state.value.addedAccountId)
+        assertEquals(OAuthResult.SignedIn("left-over"), OAuthSignIn.pending.value?.result)
+        val attempt = OAuthSignIn.begin(null)
+        assertEquals(earlier + 1, attempt)
+        OAuthSignIn.report(OAuthResult.SignedIn("signin-r"), attempt)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(9L, vm.state.value.addedAccountId)
+        assertEquals(Triple("signin-r", "ann@gmail.com", ""), core.lastGoogle)
     }
 
     @Test

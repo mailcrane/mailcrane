@@ -1,0 +1,1 @@
+When unsubscribing by email, the dialog can now send the email straight away: it says "Mailcrane will send an unsubscribe email to … from …", shows the subject and text, and offers Send or Edit first. Send goes through the outbox, with Undo send when it is on.

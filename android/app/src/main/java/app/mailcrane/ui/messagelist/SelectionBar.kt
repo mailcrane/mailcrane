@@ -7,7 +7,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -20,6 +19,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import app.mailcrane.R
+import app.mailcrane.ui.components.MailcraneTopBar
 
 /** What tapping and long-pressing rows, and the selection top bar, do (M4-14). */
 data class SelectionHandlers(
@@ -53,7 +53,7 @@ internal fun SelectionTopBar(
     val count = state.selectedCount
     val allRead = state.allSelectedRead
     val allFlagged = state.allSelectedFlagged
-    TopAppBar(
+    MailcraneTopBar(
         modifier = Modifier.testTag("selection-bar"),
         colors =
             TopAppBarDefaults.topAppBarColors(

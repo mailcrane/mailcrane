@@ -254,6 +254,8 @@ fun MailboxScreen(
                 return
             }
             val messageId = openMessage
+            // The message the open screen shows: the copy once it followed a move (#1025).
+            var shownId by remember(messageId) { mutableStateOf(messageId) }
             val layout = mailLayoutFor(LocalConfiguration.current.screenWidthDp.dp)
             // The list it was opened from and its neighbours there, taken when it opened: by id, and from that
             // list even if another one is shown later (#372 review). Opening the same message from elsewhere
@@ -270,8 +272,11 @@ fun MailboxScreen(
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
             val openMessageAt: (Int) -> Unit = { delta ->
-                val i = listOrder.indexOf(messageId)
-                val next = if (i < 0) listOrder.firstOrNull() else listOrder.getOrNull(i + delta)
+                // From the message shown (the copy after a followed move) or the one opened (#1025).
+                // The neighbours stand in only when they're from this list (not a conversation, not another folder).
+                val listNeighbours =
+                    neighbours.takeIf { origin?.threadId == null && origin?.folderId == state.selectedFolderId }
+                val next = messageAtStep(listOrder, shownId, messageId, delta, listNeighbours)
                 if (next != null) {
                     openedFrom = OpenedFrom.LIST
                     openMessage = next
@@ -288,11 +293,26 @@ fun MailboxScreen(
                         onBack = { openMessage = null },
                         folders = state.folders,
                         accountId = accountId,
-                        onLeft = {
+                        onShownId = { shownId = it },
+                        // The message moved to a folder it can't be opened from yet: show that folder (#979).
+                        onOpenFolder = { id ->
+                            // Out of search (the usual way to a stale hit) too, or it'd show the results again (#979
+                            // self-review).
+                            toTheList()
+                            // The old folder's order isn't the new one's: J/K wait for its list (#1107 review, as
+                            // #934's notification path does).
+                            listOrder = emptyList()
+                            threadOrder = emptyList()
+                            viewModel.select(id)
+                            openMessage = null
+                        },
+                        onLeft = { acted ->
                             // One pane, the lists aren't shown while a message is open, so their orders aren't
                             // refreshed: drop the message from them, or J/K could open it again (#372 review).
-                            listOrder = listOrder - messageId
-                            threadOrder = threadOrder - messageId
+                            // Both ids: the one acted on (the copy, after a followed move) and the opened one, a
+                            // stale row by then; J/K must never open the copy now in Trash (#1025, #566).
+                            listOrder = withoutLeft(listOrder, messageId, acted)
+                            threadOrder = withoutLeft(threadOrder, messageId, acted)
                             // Closed at once, so a second tap can't act on it again while the list is read: a
                             // second Delete would delete its copy in Trash for good (#566 review).
                             openMessage = null
@@ -324,6 +344,7 @@ fun MailboxScreen(
                         },
                         onReply = onReply,
                         onComposeTo = onComposeTo,
+                        accountLabel = accounts.firstOrNull { it.id == accountId }?.email,
                         onCreateRule = {
                             ruleFrom = it
                             showRules = true

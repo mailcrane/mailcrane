@@ -43,13 +43,71 @@ Check ((Find-NamedSessions (Join-Path $tmp 'none') 'mailbot.dev1').Count -eq 0) 
 # The arguments.
 $attended = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' ''
 Check ($attended[0] -eq '--dangerously-load-development-channels' -and $attended[1] -eq 'server:synapse' -and $attended[2] -eq '--agent') 'attended: the channels flag first, then an ordinary option'
-Check (($attended -join ' ') -notmatch '--settings|--resume') 'attended: no --settings or --resume'
-$settings = 'C:\Repo Path\.worktrees\unattended-dev1.settings.json'
-$un = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' 'sonnet' $settings 'aaa'
+Check (($attended -join ' ') -notmatch '--settings|--resume|--mcp-config') 'attended without a settings file (no real start since #1098 B): no --settings, --mcp-config or --resume'
+$settings = 'C:\Repo Path\.worktrees\seat-dev1.settings.json'
+$un = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' 'sonnet' $settings 'aaa' $true
 Check (($un -join ' ') -notmatch 'dangerously|channels') 'unattended: no development-channels flag'
-Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
-$fresh = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $settings ''
+Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
+# #1092: every seat compacts at 200k tokens (attended too, after the channels flag's list); docs, spec and
+# coach run on sonnet with qa, while dev, review and lead keep the account default.
+$at = Get-SeatClaudeArgs 'docs' 'mailcrane-docs' 'auto' 'sonnet'
+Check (($at -join '|') -eq '--dangerously-load-development-channels|server:synapse|--agent|mailcrane-docs|-n|mailbot.docs|--permission-mode|auto|--autocompact|200000|--model|sonnet') "attended: --autocompact 200000 after the channels flag (got $($at -join '|'))"
+foreach ($seat in 'qa', 'docs', 'spec', 'coach') { Check ((Get-SeatModel $seat) -eq 'sonnet') "$seat runs on sonnet (got '$(Get-SeatModel $seat)')" }
+foreach ($seat in 'lead', 'dev1', 'dev2', 'dev3', 'review') { Check (-not (Get-SeatModel $seat)) "$seat keeps the account default (got '$(Get-SeatModel $seat)')" }
+$fresh = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $settings '' $true
 Check (($fresh -join ' ') -notmatch '--resume') 'unattended without a unique session: no --resume'
+# #1098 B: an attended start gets the per-seat --settings too, after the channels flag (which stays first).
+$seatFile = 'C:\Repo Path\.worktrees\seat-dev1.settings.json'
+$as = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $seatFile
+Check (($as -join '|') -eq "--dangerously-load-development-channels|server:synapse|--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--settings|$seatFile") "attended: the channels flag first, then --settings (got $($as -join '|'))"
+
+# #1098 B: the per-seat settings turn off every plugin the user enabled, and keep only synapse.
+$userSettings = Join-Path $tmp 'user-settings.json'
+[IO.File]::WriteAllText($userSettings, '{"theme":"dark","enabledPlugins":{"a@m":true,"b@m":true,"c@m":false}}', $utf8)
+$json = Get-SeatSettings 'dev1' $userSettings
+$parsed = $json | ConvertFrom-Json
+Check ($parsed.enabledPlugins.'a@m' -eq $false -and $parsed.enabledPlugins.'b@m' -eq $false) "every enabled plugin is off (got $json)"
+Check ((@($parsed.enabledMcpjsonServers) -join ',') -eq 'synapse' -and $json -match '"enabledMcpjsonServers":\["synapse"\]') "only synapse is pre-approved, as a list (got $json)"
+Check (-not ($parsed.PSObject.Properties.Name -contains 'theme')) "nothing else from the user settings is copied (got $json)"
+foreach ($bad in @((Join-Path $tmp 'missing.json'), $null)) {
+    $missing = Get-SeatSettings 'dev1' $bad 3>$null
+    Check ($missing -eq '{"enabledMcpjsonServers":["synapse"],"enabledPlugins":{}}') "no user settings: an empty map, no error (got $missing)"
+}
+$invalid = Join-Path $tmp 'invalid.json'
+[IO.File]::WriteAllText($invalid, '{not json', $utf8)
+$broken = Get-SeatSettings 'dev1' $invalid 3>$null
+Check ($broken -eq '{"enabledMcpjsonServers":["synapse"],"enabledPlugins":{}}') "unreadable user settings: an empty map, no error (got $broken)"
+$seatPlugins['qa'] = @('b@m')
+$kept = (Get-SeatSettings 'qa' $userSettings) | ConvertFrom-Json
+Check ($kept.enabledPlugins.'b@m' -eq $true -and $kept.enabledPlugins.'a@m' -eq $false) 'a seat that lists a plugin keeps it; the others stay off'
+$seatPlugins.Remove('qa')
+# #1099 review: the Rust seats keep rust-analyzer (their LSP); everyone else has it off.
+foreach ($seat in 'dev1', 'dev2', 'dev3', 'review') { Check (@($seatPlugins[$seat]) -contains 'rust-analyzer-lsp@claude-plugins-official') "$seat keeps rust-analyzer" }
+foreach ($seat in 'lead', 'qa', 'spec', 'docs', 'coach') { Check (-not $seatPlugins.ContainsKey($seat)) "$seat keeps no plugin" }
+[IO.File]::WriteAllText($userSettings, '{"enabledPlugins":{"rust-analyzer-lsp@claude-plugins-official":true,"a@m":true}}', $utf8)
+$dev = (Get-SeatSettings 'dev1' $userSettings) | ConvertFrom-Json
+$qa = (Get-SeatSettings 'qa' $userSettings) | ConvertFrom-Json
+Check ($dev.enabledPlugins.'rust-analyzer-lsp@claude-plugins-official' -eq $true -and $dev.enabledPlugins.'a@m' -eq $false) 'dev1: rust-analyzer on, other plugins off'
+Check ($qa.enabledPlugins.'rust-analyzer-lsp@claude-plugins-official' -eq $false) 'qa: rust-analyzer off'
+# #1099 review: plugins enabled at project or local scope are turned off too; a later scope wins.
+$projectFile = Join-Path $tmp 'project-settings.json'
+$localFile = Join-Path $tmp 'local-settings.json'
+[IO.File]::WriteAllText($projectFile, '{"enabledPlugins":{"p@m":true,"a@m":false}}', $utf8)
+[IO.File]::WriteAllText($localFile, '{"enabledPlugins":{"l@m":true,"p@m":false,"a@m":true}}', $utf8)
+$scoped = (Get-SeatSettings 'qa' $userSettings @($projectFile, $localFile, (Join-Path $tmp 'absent.json'))) | ConvertFrom-Json
+Check ($scoped.enabledPlugins.'l@m' -eq $false -and $scoped.enabledPlugins.'a@m' -eq $false) "a plugin enabled locally, or re-enabled there, is off (got $($scoped.enabledPlugins | ConvertTo-Json -Compress))"
+Check (-not ($scoped.enabledPlugins.PSObject.Properties.Name -contains 'p@m')) 'a plugin the local scope turned off needs no entry'
+# A non-ASCII value in a BOM-less UTF-8 file is read as UTF-8 under Windows PowerShell 5.1.
+[IO.File]::WriteAllText($userSettings, '{"enabledPlugins":{"caf' + [char]0x00E9 + '@m":true}}', $utf8)
+$accent = Get-SeatSettings 'qa' $userSettings
+Check ($accent -match ('caf' + [char]0x00E9 + '@m')) "the settings are read as UTF-8 (got $accent)"
+# #1099 review: only the project's MCP servers, user-scope and plugin servers ignored; --settings follows
+# --mcp-config, which takes a list of values.
+$mcp = 'C:\Repo Path\.mcp.json'
+$strict = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $seatFile '' $false $mcp
+Check (($strict -join '|') -eq "--dangerously-load-development-channels|server:synapse|--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--strict-mcp-config|--mcp-config|$mcp|--settings|$seatFile") "attended: --strict-mcp-config --mcp-config <.mcp.json>, then --settings (got $($strict -join '|'))"
+$strictUn = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $seatFile 'aaa' $true $mcp
+Check (($strictUn -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--strict-mcp-config|--mcp-config|$mcp|--settings|$seatFile|--resume|aaa") "unattended: the same, then --resume (got $($strictUn -join '|'))"
 
 # The refusals.
 $now = [datetime]'2026-11-29T16:00:00Z'
@@ -84,7 +142,8 @@ $bin = Join-Path $tmp 'bin'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
 $argsFile = Join-Path $tmp 'claude-args.json'
 $envFile = Join-Path $tmp 'claude-env.txt'
-[IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n", $utf8)
+$connectorsFile = Join-Path $tmp 'claude-connectors.txt'
+[IO.File]::WriteAllText("$bin\claude.ps1", "ConvertTo-Json -InputObject @(`$args) | Set-Content -Encoding UTF8 -LiteralPath '$argsFile'`n(Get-ChildItem Env: | Where-Object { `$_.Name -like 'CLAUDE*' } | ForEach-Object { `$_.Name }) -join ',' | Set-Content -Encoding UTF8 -LiteralPath '$envFile'`n`"[`$env:ENABLE_CLAUDEAI_MCP_SERVERS]`" | Set-Content -Encoding UTF8 -LiteralPath '$connectorsFile'`n", $utf8)
 $prompt = $loop + $unattendedNote
 $command = New-SeatWindowCommand 'dev1' $un $prompt "C:\it's\target-dev1"
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ProgressPreference = 'SilentlyContinue'`n`$env:PATH = '$bin;' + `$env:PATH`n" + $command))
@@ -102,6 +161,52 @@ $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
 Check ($prompt -match 'dev_msg_history' -and $prompt -match '600 s') 'the unattended prompt says to poll dev_msg_history, at most 600 s apart'
 Check (@($got | Where-Object { $_ -match 'channels' }).Count -eq 0) 'no channels flag reaches claude'
+$connectors = if (Test-Path $connectorsFile) { "$(Get-Content -Raw $connectorsFile)".Trim() } else { '<none recorded>' }
+Check ($connectors -eq '[false]') "#1098 B: the seat's claude runs with ENABLE_CLAUDEAI_MCP_SERVERS=false, no claude.ai connectors (got $connectors)"
+
+# #1074: watching a started seat's process, with a fake clock (5 s a poll) and a fake process list.
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. (Join-Path $PSScriptRoot 'seat-memory.ps1')
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+function New-SeatProc([int] $Id, [string] $Seat) {
+    [pscustomobject]@{ ProcessId = $Id; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude -n mailbot.$Seat --model x"; WorkingSetSize = 1MB }
+}
+$fake = @{ T = 0.0 }
+$tick = { param($sec) $fake.T += $sec }
+$at = { $fake.T }
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 10) { New-SeatProc 50 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'up' -and $fake.T -ge 90) "a seat up at 10 s and running at 90 s is up, after the full 90 s (got $($w['dev1']) at $($fake.T) s)"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 51 'review' } $tick $at
+Check ($w['dev1'] -eq 'never' -and $w['review'] -eq 'up') "a seat that never starts is 'never', the other up (got $($w['dev1']), $($w['review']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 10 -and $fake.T -lt 40) { New-SeatProc 52 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'exited') "a seat that starts and stops is 'exited' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('spec') @(60) 90 { New-SeatProc 60 'spec' } $tick $at
+Check ($w['spec'] -eq 'never') "a process already running before the launch doesn't count (got $($w['spec']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 53 'dev10' } $tick $at
+Check ($w['dev1'] -eq 'never') "mailbot.dev10 isn't mailbot.dev1 (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 90) { throw 'no WMI' } else { New-SeatProc 54 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'unknown') "a failed last read is 'unknown', not an earlier 'up' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { throw 'no WMI' } $tick $at
+Check ($w['dev1'] -eq 'unknown') "a process list never read is 'unknown', not a seat's fault (got $($w['dev1']))"
+$fake.T = 0
+$fake.Fail = 1
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.Fail -gt 0) { $fake.Fail--; throw 'once' }; New-SeatProc 55 'dev1' } $tick $at
+Check ($w['dev1'] -eq 'up') "one failed read is retried (got $($w['dev1']))"
+# A failure after a window opened exits 4 and names it; before any, 1 (Stop-Fleet exits, so in a child).
+$sf = Join-Path $PSScriptRoot 'start-fleet.ps1'
+foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1 })) {
+    $cmd = "`$env:START_FLEET_LIB = '1'; . '$sf'; `$script:startedSeats = @($($case.Started)); Stop-Fleet 'boom'"
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -Command $cmd 6>&1 | ForEach-Object { "$_" }
+    Check ($LASTEXITCODE -eq $case.Code) "Stop-Fleet with '$($case.Started)' started exits $($case.Code) (got ${LASTEXITCODE}: $($out -join ' / '))"
+}
+Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -and (Get-SeatWaitSeconds '90s' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '-5' 3>$null) -eq 90 -and (Get-SeatWaitSeconds 'Infinity' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '9e9' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '200') -eq 200 -and (Get-SeatWaitSeconds '600' 3>$null) -eq 90) 'the wait is 90 s unless MAILCRANE_CONNECT_WAIT_SECONDS is a number from 1 to 200'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }

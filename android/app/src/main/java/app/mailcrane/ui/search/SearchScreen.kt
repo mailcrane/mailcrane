@@ -33,7 +33,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +64,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ColourFlag
+import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
@@ -75,6 +75,7 @@ import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.ColourFlagDots
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.NoResultsState
 import app.mailcrane.ui.components.colourFlagName
 import app.mailcrane.ui.components.tapThroughFling
@@ -89,6 +90,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -113,6 +116,9 @@ data class SearchState(
     /** The query [results] were found for (#808 review). */
     val resultsQuery: String? = null,
 )
+
+/** How long after the last change event shown results are searched again (#1026). */
+internal const val RESULTS_REFRESH_MS = 500L
 
 /** Search: local results as you type, then the server's when you press search. */
 @HiltViewModel(assistedFactory = SearchViewModel.Factory::class)
@@ -155,6 +161,19 @@ class SearchViewModel
 
         /** Searching from the Unified Inbox searches every account (M4-21). */
         private val everyAccount = folderId == UNIFIED_FOLDER_ID
+
+        init {
+            // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
+            // "moved or deleted") leaves them within moments, without searching again. A sync's burst of events
+            // gives one search, half a second after the last.
+            viewModelScope.launch {
+                core.events.filter { it is CoreEvent.MessagesChanged }.collectLatest {
+                    delay(RESULTS_REFRESH_MS)
+                    val query = _state.value.query.trim()
+                    if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
+                }
+            }
+        }
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {
@@ -372,7 +391,7 @@ fun SearchContent(
     SideEffect { if (typed != field) typed = field }
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -555,13 +574,14 @@ private fun SearchChips(
             FilterChip(
                 selected = label != null,
                 onClick = { pickingLabel = true },
+                // One colour's dot; none for several, where one dot would mislead (#1117 review).
                 leadingIcon =
-                    label?.let { chosen ->
+                    label?.takeIf { filters.labelCount <= 1u }?.let { chosen ->
                         { ColourFlagDots(listOf(chosen)) }
                     },
                 label = {
-                    val name = label?.let { colourFlagName(it) } ?: R.string.search_chip_colour
-                    Text(stringResource(name), maxLines = 1)
+                    val (name, count) = colourChipText(filters)
+                    Text(if (count != null) stringResource(name, count) else stringResource(name), maxLines = 1)
                 },
                 modifier = Modifier.testTag("chip-colour"),
             )
@@ -719,5 +739,18 @@ private fun SearchFailed(onRetry: () -> Unit) {
     ) {
         Text(stringResource(R.string.search_failed))
         TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+    }
+}
+
+/**
+ * The Colour chip's text (#1059): the colour's name for one, "Colours: N" for several (picking from
+ * the menu replaces them all), or "Colour" for none. The string and, for several, the count.
+ */
+internal fun colourChipText(filters: SearchFilters): Pair<Int, Int?> {
+    val chosen = filters.label
+    return when {
+        filters.labelCount > 1u -> R.string.search_chip_colours to filters.labelCount.toInt()
+        chosen != null -> colourFlagName(chosen) to null
+        else -> R.string.search_chip_colour to null
     }
 }

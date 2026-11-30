@@ -20,6 +20,7 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.folders.takesMoves
 import dagger.assisted.Assisted
@@ -210,6 +211,23 @@ class MessageListViewModel
         /** The screen is done with [offer]; a newer offer made meanwhile stays. */
         fun undoOfferDone(offer: ListUndoOffer) {
             _undoOffer.compareAndSet(offer, null)
+        }
+
+        // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
+        private val undone = RecentKeys<ListUndoOffer>()
+
+        /**
+         * The snackbar's Undo for [offer], run once however often it's asked: the tap's click asks first, so a
+         * rotation in the same frame can't lose it, and the snackbar's coroutine asks again when not cancelled
+         * (#1135). [offer] is no longer offered, so the screen after a rotation doesn't show it again.
+         */
+        fun undoOnce(offer: ListUndoOffer) {
+            if (!undone.add(offer)) return
+            undoOfferDone(offer)
+            when (offer) {
+                is UndoOffer -> undo(offer.messageId)
+                is BulkUndoOffer -> undoBulk(offer.messageIds)
+            }
         }
 
         private val _notices = Channel<Int>(Channel.BUFFERED)

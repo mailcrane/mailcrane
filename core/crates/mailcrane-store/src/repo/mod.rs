@@ -20,6 +20,7 @@ mod settings;
 mod sign_in;
 mod snooze;
 mod threads;
+mod trusted_images;
 
 pub use contacts::Correspondent;
 pub use drafts::{
@@ -48,6 +49,7 @@ pub use snooze::{
     KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing,
 };
 pub use threads::{ThreadSummary, UnthreadedMessage};
+pub use trusted_images::{TrustKind, TrustedImageSender};
 
 use crate::error::StoreError;
 

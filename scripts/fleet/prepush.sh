@@ -16,6 +16,10 @@
 # MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for.
 #
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
+# The git pre-push hook gives it the pushed refs on stdin and sets MAILCRANE_PREPUSH_HOOK=1; then stdin is
+# read in full. Otherwise (#1146) stdin is read for at most 2 seconds: a hook installed before #1146 still
+# delivers its refs at once, while a run by hand, in the background or by an agent with an open stdin pipe
+# that never closes moves on instead of waiting forever.
 set -eu
 
 # Rule 130 (#1051): one read of each pushed branch's newest CI run. As the git
@@ -26,13 +30,21 @@ if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
     gh_cmd=${PREPUSH_GH:-gh}
     branches=""
     had_refs=0
-    if [ ! -t 0 ]; then
+    refs=""
+    if [ "${MAILCRANE_PREPUSH_HOOK:-}" = 1 ]; then
+        refs=$(cat)
+    elif [ ! -t 0 ] && command -v timeout >/dev/null 2>&1; then
+        refs=$(timeout 2 cat 2>/dev/null || true)
+    fi
+    if [ -n "$refs" ]; then
         while read -r _lref lsha rref _rsha; do
             [ -n "${rref:-}" ] || continue
             had_refs=1
             case "$lsha" in *[!0]*) ;; *) continue ;; esac
             case "$rref" in refs/heads/*) branches="$branches ${rref#refs/heads/}" ;; esac
-        done
+        done <<EOF
+$refs
+EOF
     fi
     if [ "$had_refs" = 0 ]; then
         current=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)

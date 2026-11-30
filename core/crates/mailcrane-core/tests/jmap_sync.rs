@@ -278,6 +278,42 @@ async fn a_refused_message_download_is_that_message_not_the_account() {
 }
 
 #[tokio::test]
+async fn a_missing_download_alone_doesnt_remove_the_email() {
+    // #1026: a 404 on the body (a lagging replica) is MessageGone for the open, but the row stays, and the
+    // folder's sync keeps it while Email/changes still lists the email unchanged. Only the change feed removes rows.
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    s.server.lose_blob("blob-m1");
+    s.server.lose_blob("blob-m2");
+    let before = s.store.list_messages(inbox, 10, 0).expect("list").len();
+    let message = s.store.list_messages(inbox, 1, 0).expect("list")[0].id;
+    let err = j.fetch_body(message).await.expect_err("gone");
+    assert_eq!(
+        err.kind(),
+        mailcrane_core::events::SyncErrorKind::MessageGone
+    );
+    assert!(
+        s.store.get_message_header(message).expect("read").is_some(),
+        "no write on open"
+    );
+    j.sync_folder(inbox).await.expect("sync");
+    assert!(
+        s.store.get_message_header(message).expect("read").is_some(),
+        "still listed by the server"
+    );
+    assert_eq!(
+        s.store.list_messages(inbox, 10, 0).expect("list").len(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn prefetch_stops_after_a_few_refused_downloads_and_reports_once() {
     // #886 review: a server refusing every download stops the batch after three,
     // reported once, instead of one request per message every run.
@@ -1751,5 +1787,107 @@ async fn the_senders_priority_is_stored_at_header_sync() {
     assert_eq!(
         by_subject("Subject m1").0,
         mailcrane_store::Priority::Normal
+    );
+}
+
+/// #979: an email in Sent whose blob is gone, and `copy_mailbox` holding another email with the same
+/// Message-ID, From, Date and size. Returns the gone row and the Inbox.
+async fn moved_by_message_id(
+    s: &Setup,
+    copy_mailbox: &str,
+) -> (mailcrane_store::MessageId, FolderId) {
+    let mut j = syncer(s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync inbox");
+    let raw = "Message-ID: <moved@example.org>\r\nFrom: ana@example.org\r\nSubject: Moved\r\n\r\nBody\r\n";
+    let moved = |id: &str, mailbox: &str| FakeEmail {
+        id: id.into(),
+        mailbox_id: mailbox.into(),
+        received_at: "2026-11-24T09:00:00Z".into(),
+        subject: "Moved".into(),
+        from: "ana@example.org".into(),
+        seen: true,
+        raw: raw.into(),
+    };
+    s.server.deliver(moved("x1", "mb-sent"));
+    let sent = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(mailcrane_store::FolderRole::Sent))
+        .expect("sent")
+        .id;
+    j.sync_folder(sent).await.expect("sync sent");
+    let gone = s
+        .store
+        .list_messages(sent, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.subject == "Moved")
+        .expect("stored")
+        .id;
+    s.server.lose_blob("blob-x1");
+    s.server.deliver(moved("y1", copy_mailbox));
+    (gone, inbox)
+}
+
+#[tokio::test]
+async fn a_moved_email_is_found_by_its_message_id_and_its_folders_sync_brings_it_in() {
+    // #979, JMAP: the copy is in the Inbox; the lookup names it and writes nothing (#979 self-review), and the
+    // Inbox's normal sync stores it, where the stored-copy rules find it.
+    use mailcrane_core::sync::follow::Located;
+    let s = setup().await;
+    let (gone, inbox) = moved_by_message_id(&s, "mb-inbox").await;
+    let mut j = syncer(&s).await;
+    assert_eq!(
+        j.find_moved(gone).await.expect("lookup"),
+        Located::Syncable(inbox)
+    );
+    assert_eq!(
+        s.store.moved_copy(gone).expect("read"),
+        None,
+        "the lookup writes nothing"
+    );
+    j.sync_folder(inbox).await.expect("sync inbox");
+    let copy = s.store.moved_copy(gone).expect("read").expect("a copy");
+    assert_ne!(copy, gone);
+    assert_eq!(
+        s.store
+            .get_message_header(copy)
+            .expect("read")
+            .expect("row")
+            .details
+            .folder_id,
+        inbox
+    );
+}
+
+#[tokio::test]
+async fn a_moved_email_in_trash_is_named_and_never_stored() {
+    use mailcrane_core::sync::follow::Located;
+    let s = setup().await;
+    let (gone, _) = moved_by_message_id(&s, "mb-trash").await;
+    let mut j = syncer(&s).await;
+    let trash = s
+        .store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(mailcrane_store::FolderRole::Trash))
+        .expect("trash")
+        .id;
+    assert_eq!(
+        j.find_moved(gone).await.expect("lookup"),
+        Located::Bin(trash, mailcrane_store::FolderRole::Trash)
+    );
+    assert_eq!(
+        s.store.moved_copy(gone).expect("read"),
+        None,
+        "nothing stored from Trash"
     );
 }

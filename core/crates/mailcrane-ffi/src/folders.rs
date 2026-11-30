@@ -108,6 +108,11 @@ pub struct FolderSummary {
     /// move or rule, and the apps leave it out of their pickers.
     #[uniffi(default = true)]
     pub can_take_moves: bool,
+    /// Whether a folder can be created under it: `false` for a virtual
+    /// folder, which the core refuses as a parent (#461). Decided by the core
+    /// (`folder_admin::can_hold_subfolders`), so the apps don't (#502).
+    #[uniffi(default = true)]
+    pub can_hold_subfolders: bool,
 }
 
 /// Lists the account's folders in display order: Inbox, Starred, Important,
@@ -140,6 +145,7 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
             depth: place.depth,
             unread_count: u32::try_from(unread).unwrap_or(u32::MAX),
             can_change: manageable && folder_admin::can_change(&folders, folder),
+            can_hold_subfolders: folder_admin::can_hold_subfolders(folder),
         });
     }
     Ok(rows)
@@ -450,6 +456,10 @@ mod tests {
         // picker by this alone.
         let takes: Vec<_> = rows.iter().map(|r| r.can_take_moves).collect();
         assert_eq!(takes, [true, false, false, true, true]);
+        // #502: the core says which can hold subfolders, so the apps don't
+        // decide it themselves.
+        let parents: Vec<_> = rows.iter().map(|r| r.can_hold_subfolders).collect();
+        assert_eq!(parents, [true, false, false, true, true]);
     }
 
     #[test]

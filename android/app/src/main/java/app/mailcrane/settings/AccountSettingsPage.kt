@@ -21,7 +21,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -29,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -60,9 +58,11 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.notify.MailNotifier
 import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalSettingsHighlight
+import app.mailcrane.ui.account.OnSignedIn
 import app.mailcrane.ui.account.SignInAgainBanner
 import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -144,7 +144,7 @@ internal fun AccountSettingsPage(
         }
         Scaffold(
             topBar = {
-                TopAppBar(
+                MailcraneTopBar(
                     title = {
                         Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                             Text(accountName(account), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -159,6 +159,7 @@ internal fun AccountSettingsPage(
                             }
                         }
                     },
+                    subtitleStyle = if (showsAddressApart(account)) MaterialTheme.typography.bodyMedium else null,
                     navigationIcon = {
                         IconButton(onClick = onBack) {
                             Icon(
@@ -267,12 +268,11 @@ private fun AccountPageScope.AccountRows(
     var updatingPassword by rememberSaveable { mutableStateOf(false) }
     if (updatingPassword) {
         val signIn = hiltViewModel<SignInAgainViewModel>(key = "sign-in-again-${account.id}")
-        val changed by rememberUpdatedState(onChanged)
-        LaunchedEffect(signIn) {
-            signIn.signedIn.collect {
-                updatingPassword = false
-                changed()
-            }
+        // Closes once a sign-in finishes after it opened, even across a recreation (#1150).
+        OnSignedIn(signIn, account.id) {
+            updatingPassword = false
+            // When the page shows the Sign in again banner, it re-reads the accounts for this sign-in (#1153 review).
+            if (!account.needsSignIn) onChanged()
         }
         UpdatePasswordDialog(
             account = account,

@@ -1,15 +1,20 @@
 package app.mailcrane.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -33,9 +38,9 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -52,9 +58,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.max
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -73,6 +83,7 @@ import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
@@ -264,6 +275,40 @@ class RulesViewModel
         private val _results = Channel<Pair<Int, Int>>(Channel.BUFFERED)
         val results: Flow<Pair<Int, Int>> = _results.receiveAsFlow()
 
+        private val _refusedDraft = MutableStateFlow<RuleDraft?>(null)
+
+        /**
+         * A draft the core refused (a folder it moves mail to can't take messages, #465, or something it found
+         * missing), for the screen to open again with the user's edits. Held here, not in a callback, so it
+         * outlives a configuration change and waits while another rule is open (#502).
+         */
+        val refusedDraft: StateFlow<RuleDraft?> = _refusedDraft.asStateFlow()
+
+        /**
+         * Whether the rules screen is showing (#1110 review): a refusal that lands after it has gone is said, but
+         * not held, so it never pops up on a later visit.
+         */
+        private var attached = false
+
+        /** The screen came or went: not on a configuration change, which keeps it ([refusedDraft] waits). */
+        fun screenAttached(on: Boolean) {
+            attached = on
+            if (!on) _refusedDraft.value = null
+        }
+
+        /** The screen has shown [shown]; a newer refusal that landed meanwhile stays (#1110 review). */
+        fun refusedDraftShown(shown: RuleDraft) {
+            _refusedDraft.compareAndSet(shown, null)
+        }
+
+        /**
+         * The user opened rule [id] again, or saved it: a refusal of an older edit of it is dropped, so it never
+         * reopens over the newer one (#1110 review).
+         */
+        fun supersede(id: Long?) {
+            if (id != null && _refusedDraft.value?.id == id) _refusedDraft.value = null
+        }
+
         init {
             viewModelScope.launch { reloadAll() }
             viewModelScope.launch {
@@ -330,7 +375,8 @@ class RulesViewModel
 
         /**
          * Runs [block], then re-reads the rules. [refused] is what to say when the core says `Invalid`, and
-         * [onRefused] runs then too.
+         * [onRefused] runs then too. A move into a folder that can't take messages is said as such, and a rule
+         * deleted meanwhile too; [onRefused] runs for the first, not the second, whose rule is gone (#502).
          */
         private fun act(
             refused: Int = R.string.rules_failed,
@@ -340,6 +386,11 @@ class RulesViewModel
             viewModelScope.launch {
                 try {
                     block()
+                } catch (_: RulesFailure.TargetCantTakeMessages) {
+                    onRefused()
+                    _results.send(R.string.rules_target_refused to -1)
+                } catch (_: RulesFailure.RuleGone) {
+                    _results.send(R.string.rules_gone to -1)
                 } catch (_: RulesFailure.Invalid) {
                     onRefused()
                     _results.send(refused to -1)
@@ -351,16 +402,17 @@ class RulesViewModel
         }
 
         /**
-         * Saves [draft]; returns false (nothing saved) when something is missing. Once the draft is complete only
-         * a move into a folder that can't take messages makes the core refuse it (#465): [onRefused] then runs, so
-         * the editor can open again with the user's edits.
+         * Saves [draft]; returns false (nothing saved) when something is missing. A draft the core refuses (a
+         * move into a folder that can't take messages, #465, or something it finds missing) becomes
+         * [refusedDraft], so the editor can open again with the user's edits. One whose rule was deleted
+         * meanwhile says so, with nothing to reopen (#502).
          */
-        fun save(
-            draft: RuleDraft,
-            onRefused: () -> Unit = {},
-        ): Boolean {
+        fun save(draft: RuleDraft): Boolean {
             val input = draft.toInput(accountId) ?: return false
-            act(refused = R.string.rules_target_refused, onRefused = onRefused) { core.saveRule(draft.id, input) }
+            supersede(draft.id)
+            act(refused = R.string.rules_incomplete, onRefused = { if (attached) _refusedDraft.value = draft }) {
+                core.saveRule(draft.id, input)
+            }
             return true
         }
 
@@ -424,6 +476,16 @@ class RulesViewModel
         }
     }
 
+/**
+ * The draft to open again after a refused save (#502): [refused], with any virtual move target cleared against
+ * the current [folders] (#465), but only while no editor is open ([editing] is null); otherwise null, and it waits.
+ */
+internal fun refusedToReopen(
+    editing: RuleDraft?,
+    refused: RuleDraft?,
+    folders: List<FolderSummary>,
+): RuleDraft? = if (editing == null) refused?.withoutVirtualTargets(folders) else null
+
 /** The rules list (M4-09); [startWith] opens the editor at once (e.g. "Create rule from this message"). */
 @Composable
 fun RulesScreen(
@@ -454,6 +516,22 @@ fun RulesScreen(
     // Folders that arrive after the rule was opened (#465 review): a move into one that can't take messages
     // is cleared then too, so the editor never shows "Pick folder" while the draft still holds it.
     LaunchedEffect(state.folders) { editing = editing?.withoutVirtualTargets(state.folders) }
+    // A refused save opens the editor again with the user's edits, but never over a rule opened since, or Add:
+    // it waits until that editor closes (#502). One left over when the screen goes isn't shown later.
+    val refused by viewModel.refusedDraft.collectAsStateWithLifecycle()
+    LaunchedEffect(refused, editing == null) {
+        val shown = refused ?: return@LaunchedEffect
+        val reopen = refusedToReopen(editing, shown, state.folders) ?: return@LaunchedEffect
+        editing = reopen
+        viewModel.refusedDraftShown(shown)
+    }
+    // Held only while the screen is there; a configuration change (rotation, dark mode, font size) keeps it,
+    // since the view model, and the waiting draft, outlive it (#1110 review).
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel) {
+        viewModel.screenAttached(true)
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.screenAttached(false) }
+    }
     val draft = editing
     if (draft != null) {
         // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
@@ -462,7 +540,7 @@ fun RulesScreen(
             draft = draft,
             folders = state.folders,
             onChange = { editing = it },
-            onSave = { d -> if (viewModel.save(d) { editing = d }) editing = null },
+            onSave = { d -> if (viewModel.save(d)) editing = null },
             snackbar = snackbar,
             onCancel = { editing = null },
             onDelete =
@@ -481,7 +559,10 @@ fun RulesScreen(
         snackbar = snackbar,
         onBack = onBack,
         onAdd = { editing = RuleDraft() },
-        onOpen = { editing = RuleDraft.of(it).withoutVirtualTargets(state.folders) },
+        onOpen = {
+            viewModel.supersede(it.id)
+            editing = RuleDraft.of(it).withoutVirtualTargets(state.folders)
+        },
         onEnabled = viewModel::setEnabled,
         onMove = viewModel::move,
         onUseServerRules = viewModel::useServerRules,
@@ -523,11 +604,12 @@ internal fun RulesList(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     // Which account's rules these are (#500): "this account only" rules are saved to it.
                     Column {
-                        Text(stringResource(R.string.rules_title))
+                        // The screen's heading for TalkBack (#1106: found by A11yScreensTest).
+                        Text(stringResource(R.string.rules_title), modifier = Modifier.semantics { heading() })
                         accountName?.let {
                             Text(
                                 text = it,
@@ -540,6 +622,7 @@ internal fun RulesList(
                         }
                     }
                 },
+                subtitleStyle = accountName?.let { MaterialTheme.typography.bodySmall },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -685,7 +768,7 @@ internal fun virtualTarget(
         }
     }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun RuleEditor(
     draft: RuleDraft,
@@ -702,8 +785,14 @@ internal fun RuleEditor(
     Scaffold(
         snackbarHost = { snackbar?.let { SnackbarHost(it) } },
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit)) },
+            MailcraneTopBar(
+                title = {
+                    Text(
+                        stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit),
+                        // The screen's heading for TalkBack (M6-01, #1048).
+                        modifier = Modifier.semantics { heading() },
+                    )
+                },
                 navigationIcon = { TextButton(onClick = onCancel) { Text(stringResource(R.string.rules_cancel)) } },
                 actions = {
                     TextButton(onClick = {
@@ -744,7 +833,8 @@ internal fun RuleEditor(
                 ) { onChange(draft.copy(matchAll = false)) }
             }
             draft.conditions.forEachIndexed { i, c ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // As the Then row: Remove takes its own line rather than squeezing the field's label (#728).
+                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                     KindMenu(
                         stringResource(c.kind.label),
                         ConditionKind.entries.map { it to stringResource(it.label) },
@@ -752,6 +842,9 @@ internal fun RuleEditor(
                         onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it))))
                     }
                     if (c.kind.needsText) {
+                        val labelId =
+                            if (c.kind == ConditionKind.OLDER_THAN) R.string.rules_days else R.string.rules_contains
+                        val fieldLabel = stringResource(labelId)
                         OutlinedTextField(
                             value = c.text,
                             onValueChange = {
@@ -760,20 +853,12 @@ internal fun RuleEditor(
                                 )
                             },
                             singleLine = true,
-                            label = {
-                                Text(
-                                    stringResource(
-                                        if (c.kind ==
-                                            ConditionKind.OLDER_THAN
-                                        ) {
-                                            R.string.rules_days
-                                        } else {
-                                            R.string.rules_contains
-                                        },
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
+                            label = { Text(fieldLabel) },
+                            // An intrinsic width the weight then widens: Material's 280 dp default would make
+                            // FlowRow put it on its own line at normal size (#1048 review). It is at least its
+                            // label's, so at large text the field takes its own line rather than breaking the
+                            // label mid-word ("Cont/ains", #1106 QA), with text in it or not.
+                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel)),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
@@ -801,7 +886,8 @@ internal fun RuleEditor(
             }
             Text(stringResource(R.string.rules_then), style = MaterialTheme.typography.titleSmall)
             draft.actions.forEachIndexed { i, a ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // Remove takes its own line when the row is full, rather than breaking mid-word (#728).
+                FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
                     KindMenu(stringResource(a.kind.label), ActionKind.entries.map { it to stringResource(it.label) }) {
                         onChange(draft.copy(actions = draft.actions.replace(i, a.copy(kind = it))))
                     }
@@ -875,7 +961,8 @@ private fun Choice(
                     selected = selected,
                     onClick = onClick,
                     role = Role.RadioButton,
-                ).padding(end = 16.dp),
+                ).heightIn(min = 48.dp) // A 48 dp touch target (M6-01), found once the check ran (#1048).
+                .padding(end = 16.dp),
     ) {
         RadioButton(selected = selected, onClick = null)
         Text(label)
@@ -926,7 +1013,9 @@ private fun <T> KindMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Column {
-        TextButton(onClick = { open = true }, modifier = Modifier.width(150.dp)) { Text(label, maxLines = 1) }
+        // Grows with a long folder or action name and wraps it in full, rather than clipping it: two folders that
+        // share a long prefix stay told apart (#1050).
+        TextButton(onClick = { open = true }, modifier = Modifier.widthIn(min = 150.dp)) { Text(label) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { (value, text) ->
                 DropdownMenuItem(text = { Text(text) }, onClick = {
@@ -935,5 +1024,30 @@ private fun <T> KindMenu(
                 })
             }
         }
+    }
+}
+
+/** Material's text field pads its label 16 dp each side; 4 dp more covers pixel rounding. */
+private val FIELD_LABEL_PADDING = 16.dp
+private val FIELD_LABEL_SLACK = 4.dp
+
+/**
+ * A condition field's width: 96 dp, or its [label]'s full-size width at the current font size if wider. The same with
+ * text in the field: its floating label is smaller, but a field that narrowed as text was typed would still break
+ * that label at large text ("Contai/ns", #1106 QA round 2) and move the row under the user's finger.
+ */
+@Composable
+private fun fieldWidthFor(label: String): Dp {
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.bodyLarge
+    val density = LocalDensity.current
+    return remember(label, style, density, measurer) {
+        val measured =
+            measurer
+                .measure(label, style, maxLines = 1)
+                .size
+                .width
+        val width = with(density) { measured.toDp() }
+        max(96.dp, width + FIELD_LABEL_PADDING * 2 + FIELD_LABEL_SLACK)
     }
 }

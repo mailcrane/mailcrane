@@ -115,29 +115,57 @@ impl Store {
     }
 
     /// Every copy [`Store::moved_copy`] would consider, best first: the
-    /// exact-size ones, or else the single one of unknown size. The caller
+    /// exact-size ones, or, when there are none, the single candidate of
+    /// unknown size if it's alone. The caller
     /// tries them in turn, since a stored copy can be stale too (#1030 review:
     /// the gone original itself, still stored, can be a candidate when
     /// following from its copy).
     pub fn moved_copies(&self, gone: MessageId) -> Result<Vec<MessageId>, StoreError> {
+        match self.get_message_header(gone)? {
+            Some(g) => self.copies_like(&g),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// [`Store::moved_copies`] for a snapshot of the gone row, so the copies
+    /// can still be found after a sync has deleted it (#979: a folder's sync
+    /// during the follow can remove the gone row first).
+    pub fn copies_like(&self, gone: &MessageHeader) -> Result<Vec<MessageId>, StoreError> {
+        let g = &gone.details;
+        let Some(message_id) = g
+            .message_id_header
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+        else {
+            return Ok(Vec::new());
+        };
         let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.size = g.size AND g.size != 0 FROM messages g \
-             JOIN folders gf ON gf.id = g.folder_id \
-             JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
-             JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
-             WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
-               AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date \
-               AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
+            "SELECT m.id, m.size = ?4 AND ?4 != 0 FROM messages m \
+             JOIN folders f ON f.id = m.folder_id \
+             WHERE m.message_id_header = ?1 AND m.id != ?5 \
+               AND f.account_id = (SELECT account_id FROM folders WHERE id = ?6) \
+               AND m.deleted = 0 AND m.hidden = 0 AND m.date = ?3 \
+               AND (m.size = ?4 OR m.size = 0 OR ?4 = 0) \
                AND coalesce(f.role, '') NOT IN ('trash', 'spam') \
-               AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
-             ORDER BY CASE WHEN m.size = g.size AND g.size != 0 THEN 0 ELSE 1 END, \
-                      CASE WHEN m.folder_id = g.folder_id THEN 1 ELSE 0 END, \
+               AND lower(coalesce(m.from_addr, '')) = lower(?2) \
+             ORDER BY CASE WHEN m.size = ?4 AND ?4 != 0 THEN 0 ELSE 1 END, \
+                      CASE WHEN m.folder_id = ?6 THEN 1 ELSE 0 END, \
                       CASE f.role WHEN 'inbox' THEN 0 WHEN 'archive' THEN 1 ELSE 2 END, \
                       m.id \
              LIMIT 64",
         )?;
         let candidates: Vec<(i64, bool)> = stmt
-            .query_map(params![gone.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(
+                params![
+                    message_id,
+                    g.from_addr.as_deref().unwrap_or_default(),
+                    g.date,
+                    g.size,
+                    gone.id.0,
+                    g.folder_id.0
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
             .collect::<Result<_, _>>()?;
         let exact: Vec<MessageId> = candidates
             .iter()
@@ -147,10 +175,44 @@ impl Store {
         if !exact.is_empty() {
             return Ok(exact);
         }
+        // With no exact match, the one copy of unknown size, if it's the only
+        // candidate: Message-ID, From and Date are all sender-written, so it's
+        // never tried beside a copy the size confirms (#986; #1058 review).
         Ok(match candidates.as_slice() {
             [(id, _)] => vec![MessageId(*id)],
             _ => Vec::new(),
         })
+    }
+
+    /// Where the gone message went if it's in Trash or Spam (#979): a stored
+    /// row there that [`Store::moved_copy`]'s rules would match (size 0 on
+    /// either side is unknown, #1107 review) but which it never follows. Its folder and that folder's role, to say "moved to
+    /// Trash" without opening it there, where Delete removes it for good.
+    pub fn copy_in_bin(
+        &self,
+        gone: MessageId,
+    ) -> Result<Option<(FolderId, crate::FolderRole)>, StoreError> {
+        let found: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT m.folder_id, f.role FROM messages g \
+                 JOIN folders gf ON gf.id = g.folder_id \
+                 JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
+                 JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
+                 WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
+                   AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date \
+                   AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
+                   AND f.role IN ('trash', 'spam') \
+                   AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
+                 ORDER BY CASE f.role WHEN 'trash' THEN 0 ELSE 1 END, m.id \
+                 LIMIT 1",
+                params![gone.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        found
+            .map(|(folder, role)| Ok((FolderId(folder), crate::FolderRole::parse(&role)?)))
+            .transpose()
     }
 
     /// Sets one message's priority (#264), as a JMAP email's header values give it.
@@ -463,6 +525,35 @@ impl Store {
             out.push(from_row(r)?);
         }
         Ok(out)
+    }
+
+    /// Forgets downloaded bodies (#1054, a debug tool for QA): every message
+    /// of `folder`, or of every folder when `None`, goes back to "not
+    /// downloaded" and its stored raw message is dropped, so the next open
+    /// fetches it from the server again (and can find it gone or moved).
+    /// Messages of local-only accounts are left alone: there is no server to
+    /// fetch them from. The body's words leave the search index; the snippet and
+    /// attachment list stay. Returns how many bodies were forgotten.
+    pub fn forget_downloaded_bodies(&self, folder: Option<FolderId>) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let chosen = "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id              JOIN accounts a ON a.id = f.account_id              WHERE m.body_state = 'fetched' AND a.local_only = 0              AND (?1 IS NULL OR m.folder_id = ?1)";
+        let folder = folder.map(|f| f.0);
+        tx.execute(
+            &format!("DELETE FROM message_bodies WHERE message_id IN ({chosen})"),
+            params![folder],
+        )?;
+        // The search index forgets the body's words too (#1056 review): a search
+        // must not still find a message by text it no longer holds.
+        tx.execute(
+            &format!("UPDATE messages_fts SET body_text = '' WHERE rowid IN ({chosen})"),
+            params![folder],
+        )?;
+        let n = tx.execute(
+            &format!("UPDATE messages SET body_state = 'none' WHERE id IN ({chosen})"),
+            params![folder],
+        )?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Stores the raw message and marks the body as fetched, atomically.

@@ -265,8 +265,30 @@ fn apply_and_queue_in_tx(
     now: i64,
     due: i64,
 ) -> Result<Option<OpId>, StoreError> {
-    let mut kept: Vec<OpMessage> = Vec::new();
+    // A clear records, per message, whether the colour was kept on this device
+    // and its Message-ID, so a cancel, an Undo or a refusal can put it back
+    // (#999). Worked out for every message before any row changes: copies of
+    // one message share the kept copy, and the first change drops it for all
+    // (#1027 review). A copy whose clear is already queued inherits its record.
+    // Where the keyword was, too (#1053): an Undo or a refusal of the clear
+    // puts it back in the server mirror only if it was there.
+    let mut records: Vec<(bool, Option<String>, bool)> = Vec::with_capacity(messages.len());
     for m in messages {
+        records.push(match kind {
+            OpKind::RemoveKeyword(label) => {
+                let header = row_header(tx, folder, *m)?;
+                let kept = kept_on_device(tx, folder, *m, label)?
+                    || match &header {
+                        Some(h) => sibling_kept(tx, account, h, label)?,
+                        None => false,
+                    };
+                (kept, header, in_mirror(tx, folder, *m, label)?)
+            }
+            _ => (false, None, true),
+        });
+    }
+    let mut kept: Vec<(OpMessage, bool, Option<String>, bool)> = Vec::new();
+    for (m, (kept_here, kept_header, mirrored)) in messages.iter().zip(records) {
         apply_local(tx, kind, folder, *m)?;
         if kind == OpKind::MarkRead {
             // Read after a wake was due: the read wins over the wake's
@@ -278,39 +300,11 @@ fn apply_and_queue_in_tx(
                 params![m.message_id.0, account.0],
             )?;
         }
-        if let Some(opposite) = kind.opposite() {
-            // The newest queued action on this message, if untried. Only one
-            // queued for this UID of this folder: an older action may name a
-            // row id that another message took since (#503).
-            let latest: Option<(i64, String)> = tx
-                .query_row(
-                    &format!(
-                        "SELECT o.id, {O_KIND} FROM pending_ops o \
-                         JOIN pending_op_messages pm ON pm.op_id = o.id \
-                         WHERE pm.message_id = ?1 AND pm.uid = ?2 AND o.folder_id = ?3 \
-                         AND o.attempts = 0 AND o.step = 0 \
-                         ORDER BY o.id DESC LIMIT 1"
-                    ),
-                    params![m.message_id.0, m.uid, folder.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((op, latest_kind)) = latest {
-                if OpKind::parse(&latest_kind)? == opposite {
-                    tx.execute(
-                        "DELETE FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
-                        params![op, m.message_id.0],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM pending_ops WHERE id = ?1 AND NOT EXISTS \
-                             (SELECT 1 FROM pending_op_messages WHERE op_id = ?1)",
-                        params![op],
-                    )?;
-                    continue;
-                }
-            }
-        }
-        kept.push(*m);
+        // An opposite action (read and unread, star and unstar, a colour set and clear) queued
+        // behind an untried one doesn't cancel it: both are sent, in order, so the user's last
+        // action wins on the server too. Cancelling assumed the server didn't change in between,
+        // and only the server knows (#1112, the lead's decision; it replaces #999/#1027's cancel).
+        kept.push((*m, kept_here, kept_header, mirrored));
     }
     Ok(if kept.is_empty() {
         None
@@ -330,11 +324,19 @@ fn apply_and_queue_in_tx(
         )?;
         let op = tx.last_insert_rowid();
         let mut insert = tx.prepare(
-            "INSERT OR IGNORE INTO pending_op_messages (op_id, message_id, uid) \
-                 VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO pending_op_messages \
+                 (op_id, message_id, uid, kept_here, kept_header, in_mirror) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for m in &kept {
-            insert.execute(params![op, m.message_id.0, m.uid])?;
+        for (m, kept_here, kept_header, mirrored) in &kept {
+            insert.execute(params![
+                op,
+                m.message_id.0,
+                m.uid,
+                kept_here,
+                kept_header,
+                mirrored
+            ])?;
         }
         Some(OpId(op))
     })
@@ -373,7 +375,7 @@ fn cancel_in_tx(tx: &Transaction<'_>, message: MessageId) -> Result<Option<Folde
         message_id: message,
         uid,
     };
-    revert_local(tx, OpKind::parse(&kind)?, FolderId(folder), target)?;
+    revert_local(tx, op, OpKind::parse(&kind)?, FolderId(folder), target)?;
     tx.execute(
         "DELETE FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
         params![op, message.0],
@@ -432,6 +434,20 @@ fn local_colour_in(
     label: ColourLabel,
     on: bool,
 ) -> Result<(), StoreError> {
+    local_colour_in_session(tx, folder, m, label, on, None)
+}
+
+/// [`local_colour_in`], recording `session` as the connection that kept the
+/// copy when it's given (#1023). Without one, the recorded connection is left
+/// as it was: an Undo that puts a copy back proves nothing either way.
+fn local_colour_in_session(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+    label: ColourLabel,
+    on: bool,
+    session: Option<i64>,
+) -> Result<(), StoreError> {
     let row: Option<(Option<String>, i64)> = tx
         .query_row(
             &format!(
@@ -446,21 +462,14 @@ fn local_colour_in(
     };
     match header.filter(|h| !h.is_empty()) {
         Some(header) => {
-            tx.execute(
-                "INSERT OR IGNORE INTO local_colours (account_id, message_id_header) VALUES (?1, ?2)",
-                params![account, header],
-            )?;
-            tx.execute(
-                &format!(
-                    "UPDATE local_colours SET keywords_json = {}                      WHERE account_id = ?1 AND message_id_header = ?2",
-                    json_list_with("keywords_json", on).replace("?4", "?3")
-                ),
-                params![account, header, label.keyword()],
-            )?;
-            tx.execute(
-                "UPDATE messages SET local_keywords_json = (SELECT keywords_json FROM local_colours                  WHERE account_id = ?1 AND message_id_header = ?2)                  WHERE message_id_header = ?2 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
-                params![account, header],
-            )?;
+            local_colour_by_header(tx, account, &header, label, on)?;
+            if let (true, Some(session)) = (on, session) {
+                tx.execute(
+                    "UPDATE local_colours SET kept_session = ?3 \
+                     WHERE account_id = ?1 AND message_id_header = ?2",
+                    params![account, header, session],
+                )?;
+            }
         }
         None => {
             tx.execute(
@@ -470,8 +479,41 @@ fn local_colour_in(
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
+            if let (true, Some(session)) = (on, session) {
+                tx.execute(
+                    &format!("UPDATE messages SET local_kept_session = ?4 {SAME_MESSAGE}"),
+                    params![m.message_id.0, folder.0, m.uid, session],
+                )?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Keeps (`on`) or drops `label` on this device for the message with Message-ID
+/// `header` in `account`: in `local_colours`, and on every row of it (#999).
+fn local_colour_by_header(
+    tx: &Transaction<'_>,
+    account: i64,
+    header: &str,
+    label: ColourLabel,
+    on: bool,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO local_colours (account_id, message_id_header) VALUES (?1, ?2)",
+        params![account, header],
+    )?;
+    tx.execute(
+    &format!(
+        "UPDATE local_colours SET keywords_json = {}                      WHERE account_id = ?1 AND message_id_header = ?2",
+        json_list_with("keywords_json", on).replace("?4", "?3")
+    ),
+    params![account, header, label.keyword()],
+)?;
+    tx.execute(
+    "UPDATE messages SET local_keywords_json = (SELECT keywords_json FROM local_colours                  WHERE account_id = ?1 AND message_id_header = ?2)                  WHERE message_id_header = ?2 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
+    params![account, header],
+)?;
     Ok(())
 }
 
@@ -488,6 +530,26 @@ impl Store {
         let tx = self.write_tx()?;
         for m in messages {
             local_colour_in(&tx, folder, *m, label, on)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Store::set_local_colour`] from replay, recording the connection that
+    /// kept the copy (`session`, #1023): a sync on a later connection that
+    /// still reads the keyword from the server drops the copy
+    /// ([`Store::reconcile_kept_colours`]).
+    pub fn set_local_colour_in_session(
+        &self,
+        folder: FolderId,
+        messages: &[OpMessage],
+        label: ColourLabel,
+        on: bool,
+        session: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        for m in messages {
+            local_colour_in_session(&tx, folder, *m, label, on, Some(session))?;
         }
         tx.commit()?;
         Ok(())
@@ -562,9 +624,109 @@ fn apply_local(
     Ok(n > 0)
 }
 
-/// Undoes `kind` on `m`'s row. Returns whether the row still holds `m`.
+/// Whether `m`'s row has `label` in the copy kept on this device (#999).
+fn kept_on_device(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+    label: ColourLabel,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(local_keywords_json) \
+                 THEN local_keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
+                 FROM messages {SAME_MESSAGE}"
+            ),
+            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// What queued op `op` recorded for `message` (#999): whether its colour was
+/// kept on this device, its Message-ID, and whether the keyword was in the
+/// server mirror (#1053; true for a record from before 0038, today's behaviour).
+fn op_record(
+    tx: &Transaction<'_>,
+    op: i64,
+    message: MessageId,
+) -> Result<(bool, Option<String>, bool), StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT kept_here, kept_header, in_mirror FROM pending_op_messages \
+             WHERE op_id = ?1 AND message_id = ?2",
+            params![op, message.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((false, None, true)))
+}
+
+/// Whether `m`'s server mirror (`keywords_json`) holds `label` (#1053).
+fn in_mirror(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+    label: ColourLabel,
+) -> Result<bool, StoreError> {
+    let found: Option<bool> = tx
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
+                 THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
+                 FROM messages {SAME_MESSAGE}"
+            ),
+            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or(false))
+}
+
+/// `m`'s Message-ID, when it has one.
+fn row_header(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+) -> Result<Option<String>, StoreError> {
+    let header: Option<Option<String>> = tx
+        .query_row(
+            &format!("SELECT message_id_header FROM messages {SAME_MESSAGE}"),
+            params![m.message_id.0, folder.0, m.uid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(header.flatten().filter(|h| !h.is_empty()))
+}
+
+/// The untried clears of `label` in `account` for the message with
+/// Message-ID `header`, as `(op, message)`, with what each recorded kept.
+const KEPT_CLEARS: &str = "FROM pending_op_messages pm JOIN pending_ops o ON o.id = pm.op_id \
+     WHERE o.account_id = ?1 AND pm.kept_header = ?2 AND o.kind = 'keyword_remove' \
+     AND o.keyword = ?3 AND o.attempts = 0 AND o.step = 0";
+
+/// Whether a queued clear of `label` on a copy of `header` recorded the colour
+/// as kept on this device (#1027 review).
+fn sibling_kept(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    header: &str,
+    label: ColourLabel,
+) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        &format!("SELECT EXISTS (SELECT 1 {KEPT_CLEARS} AND pm.kept_here = 1)"),
+        params![account.0, header, label.keyword()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Undoes queued op `op` (of `kind`) on `m`'s row. Returns whether the row
+/// still holds `m`.
 fn revert_local(
     tx: &Transaction<'_>,
+    op: i64,
     kind: OpKind,
     folder: FolderId,
     m: OpMessage,
@@ -581,20 +743,38 @@ fn revert_local(
         )?;
         return Ok(n > 0);
     }
-    // Undoing a clear: the server's keyword goes back, and on an account whose
-    // server keeps colours on this device (it has a `local_colour_notice` row,
-    // never removed) the kept copy the clear dropped goes back too, or the next
-    // flag sync would lose it (#944 review).
+    // Undoing a clear (Undo, or the server refused it): the server's keyword
+    // goes back, and so does the copy kept on this device if the clear
+    // recorded one (#999). Every caller reverts before it deletes the op's
+    // message row, so the record is still there.
     if let OpKind::RemoveKeyword(label) = kind {
-        let back = apply_local(tx, OpKind::AddKeyword(label), folder, m)?;
-        let kept_here: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM local_colour_notice WHERE account_id = \
-             (SELECT account_id FROM folders WHERE id = ?1))",
-            params![folder.0],
-            |r| r.get(0),
-        )?;
-        if back && kept_here {
-            local_colour_in(tx, folder, m, label, true)?;
+        // This op's record, not the newest clear's (#999 self-review), with its
+        // Message-ID, so the other copies get it back even when this row is
+        // gone (#1027 review), and where the keyword was (#1053): the server
+        // mirror gets it back only if it had it.
+        let (kept_here, kept_header, was_mirrored) = op_record(tx, op, m.message_id)?;
+        let back = if was_mirrored {
+            apply_local(tx, OpKind::AddKeyword(label), folder, m)?
+        } else {
+            tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM messages {SAME_MESSAGE})"),
+                params![m.message_id.0, folder.0, m.uid],
+                |r| r.get(0),
+            )?
+        };
+        if kept_here {
+            match kept_header {
+                Some(header) => {
+                    let account: i64 = tx.query_row(
+                        "SELECT account_id FROM pending_ops WHERE id = ?1",
+                        params![op],
+                        |r| r.get(0),
+                    )?;
+                    local_colour_by_header(tx, account, &header, label, true)?;
+                }
+                None if back => local_colour_in(tx, folder, m, label, true)?,
+                None => {}
+            }
         }
         return Ok(back);
     }
@@ -896,7 +1076,7 @@ impl Store {
         };
         let mut reverted = Vec::new();
         for m in load_messages(&tx, op)? {
-            if revert_local(&tx, kind, folder, m)? {
+            if revert_local(&tx, op.0, kind, folder, m)? {
                 reverted.push(m.message_id);
             }
         }
@@ -922,7 +1102,7 @@ impl Store {
         let mut undone = Vec::new();
         for m in load_messages(&tx, op)? {
             if refused.contains(&m.message_id) {
-                let still_there = revert_local(&tx, kind, folder, m)?;
+                let still_there = revert_local(&tx, op.0, kind, folder, m)?;
                 tx.execute(
                     "DELETE FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
                     params![op.0, m.message_id.0],

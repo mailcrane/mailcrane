@@ -13,7 +13,8 @@
 //! - letters collapsed by `letter-spacing` at or below -3px or -0.3em;
 //! - a first line pushed out by `text-indent` at or beyond 100px or 5em;
 //! - content moved out of sight by `vertical-align` or a negative margin of
-//!   100px or 5em or more.
+//!   100px or 5em or more, or pushed right by a left margin past
+//!   `MAX_REACHABLE_PX` (#1114), where nobody scrolls.
 //!
 //! Whitespace has a lower bar, since a space the reader can't see joins the
 //! words on either side. It is also dropped in a font under 8px, under any
@@ -33,6 +34,7 @@
 //! fails if the allow-list gains one that's in neither list.
 
 use super::colour::{parse_colour, Rgba};
+use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
 use super::{invisible_in_link_text, split_important};
 
 /// Elements that never have content or a closing tag.
@@ -159,11 +161,13 @@ enum Len {
 
 impl Len {
     fn px(self, font_px: f32) -> f32 {
-        match self {
+        // Saturated: a clamped `f32::MAX` length mustn't become infinite or
+        // NaN here (#1105).
+        saturate(match self {
             Self::Px(p) => p,
             Self::Em(e) => e * font_px,
             Self::Percent(p) => p * 4.0,
-        }
+        })
     }
 
     fn em(self, font_px: f32) -> f32 {
@@ -181,45 +185,17 @@ impl Len {
     }
 }
 
-/// A CSS number at the start of `v` (sign, digits, fraction, exponent:
-/// `0e0`, `-1.5E+2`) and the rest (#990 review: `0e0px` is 0px).
-fn split_number(v: &str) -> Option<(f32, &str)> {
-    let b = v.as_bytes();
-    let mut i = 0;
-    if matches!(b.first(), Some(b'+' | b'-')) {
-        i += 1;
-    }
-    let digits_from = |mut i: usize| {
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        i
-    };
-    let int_end = digits_from(i);
-    let mut end = int_end;
-    if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
-        end = digits_from(end + 1);
-    }
-    if end == i {
-        return None;
-    }
-    if matches!(b.get(end), Some(b'e' | b'E')) {
-        let mut j = end + 1;
-        if matches!(b.get(j), Some(b'+' | b'-')) {
-            j += 1;
-        }
-        if b.get(j).is_some_and(u8::is_ascii_digit) {
-            end = digits_from(j);
-        }
-    }
-    let n: f32 = v.get(..end)?.parse().ok().filter(|n: &f32| n.is_finite())?;
-    Some((n, v.get(end..)?))
+/// A length: a number with a unit, a percentage, or a bare 0. The number is
+/// read by the one CSS tokenizer (`css_number`, CSS Syntax §4.3; #1037), so
+/// `0e0px` is 0px and `0-9999px` isn't one length.
+fn parse_len(v: &str) -> Option<Len> {
+    len_of(&super::css_number::single(v)?)
 }
 
-/// A length: a number with a unit, a percentage, or a bare 0.
-fn parse_len(v: &str) -> Option<Len> {
-    let (n, unit) = split_number(v.trim())?;
-    match unit {
+/// The length a number and unit stand for: the one unit table (#1095).
+fn len_of(d: &Dimension) -> Option<Len> {
+    let n = d.value;
+    let len = match d.unit.as_str() {
         "" if n == 0.0 => Some(Len::Px(0.0)),
         "%" => Some(Len::Percent(n)),
         "px" => Some(Len::Px(n)),
@@ -235,7 +211,13 @@ fn parse_len(v: &str) -> Option<Len> {
         // A phone's viewport: 1vw or 1vh is about 4px.
         "vw" | "vh" | "vmin" | "vmax" => Some(Len::Px(n * 4.0)),
         _ => None,
-    }
+    };
+    // A clamped number times a unit's factor stays finite (#1105).
+    len.map(|l| match l {
+        Len::Px(p) => Len::Px(saturate(p)),
+        Len::Em(e) => Len::Em(saturate(e)),
+        Len::Percent(p) => Len::Percent(saturate(p)),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -245,16 +227,10 @@ enum FontSize {
     Times(f32),
 }
 
+/// A `font-size` value. Percentages go through `parse_len` like every other
+/// length (#1096): `1 %` and `5.%` aren't sizes.
 fn parse_font_size(v: &str) -> Option<FontSize> {
-    let v = v.trim();
-    if let Some(p) = v.strip_suffix('%') {
-        return p
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| FontSize::Times(n / 100.0));
-    }
+    let v = trim_css(v);
     let keyword = match v {
         "xx-small" => Some(FontSize::Px(9.0)),
         "x-small" => Some(FontSize::Px(10.0)),
@@ -269,40 +245,82 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
         _ => None,
     };
     keyword.or_else(|| {
-        parse_len(v).map(|l| match l {
-            Len::Px(p) => FontSize::Px(p),
-            Len::Em(e) => FontSize::Times(e),
-            Len::Percent(p) => FontSize::Times(p / 100.0),
-        })
+        // A negative size is invalid: a browser drops it and keeps the inherited
+        // size (#1114). `-0` is 0, which is valid.
+        parse_len(v)
+            .map(|l| match l {
+                Len::Px(p) => FontSize::Px(p),
+                Len::Em(e) => FontSize::Times(e),
+                Len::Percent(p) => FontSize::Times(p / 100.0),
+            })
+            .filter(|s| match s {
+                FontSize::Px(n) | FontSize::Times(n) => *n >= 0.0,
+            })
     })
 }
 
 /// The size in a `font` shorthand: the first word that is a size, before an
 /// optional `/line-height`. A bare number other than 0 is a weight.
 fn font_shorthand_size(v: &str) -> Option<FontSize> {
-    v.split_whitespace()
+    v.split(is_css_space)
+        .filter(|word| !word.is_empty())
         .filter_map(|word| word.split('/').next())
         .find_map(parse_font_size)
 }
 
-/// The `<font size>` attribute, 1 to 7.
+/// The `<font size>` attribute, by HTML's rules for parsing a legacy font
+/// size (HTML §15.3.4; #1100 review): leading ASCII whitespace skipped, an
+/// optional `+` or `-` (relative to 3), the digits, and whatever follows
+/// ignored, clamped to 1 to 7. So `7&nbsp;` and `7x` are 7, and `+1` is 4.
 fn font_attr_size(v: &str) -> Option<FontSize> {
-    let px = match v.trim() {
-        "1" => 10.0,
-        "2" => 13.0,
-        "3" => 16.0,
-        "4" => 18.0,
-        "5" => 24.0,
-        "6" => 32.0,
-        "7" => 48.0,
-        _ => return None,
+    let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (sign, rest) = match v.as_bytes().first() {
+        Some(b'+') => (1, v.get(1..)?),
+        Some(b'-') => (-1, v.get(1..)?),
+        _ => (0, v),
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let n: i64 = rest.get(..end)?.get(..end.min(6))?.parse().ok()?;
+    let size = match sign {
+        1 => 3 + n,
+        -1 => 3 - n,
+        _ => n,
+    }
+    .clamp(1, 7);
+    let px = match size {
+        1 => 10.0,
+        2 => 13.0,
+        3 => 16.0,
+        4 => 18.0,
+        5 => 24.0,
+        6 => 32.0,
+        _ => 48.0,
     };
     Some(FontSize::Px(px))
 }
 
-/// The left and right values of a `margin` shorthand (1 to 4 values).
+/// The left and right values of a `margin` shorthand: 1 to 4 sides, each a
+/// length or `auto` (`None` here), split as the tokenizer splits them, so
+/// `0-9999px` is two sides (#1095). Anything else in it, or 0 or more than
+/// 4 sides, and a browser drops the declaration: `(None, None)`.
 fn margin_sides(v: &str) -> (Option<Len>, Option<Len>) {
-    let parts: Vec<Option<Len>> = v.split_whitespace().map(parse_len).collect();
+    let Some(components) = components(v, &[]) else {
+        return (None, None);
+    };
+    let mut parts: Vec<Option<Len>> = Vec::with_capacity(4);
+    for c in &components {
+        let side = match c {
+            Component::Dimension(d) => match len_of(d) {
+                Some(len) => Some(len),
+                None => return (None, None),
+            },
+            Component::Ident(word) if word == "auto" => None,
+            _ => return (None, None),
+        };
+        parts.push(side);
+    }
     match parts.as_slice() {
         [all] => (*all, *all),
         [_, lr] | [_, lr, _] => (*lr, *lr),
@@ -358,8 +376,8 @@ impl Frame {
             let Some((name, value)) = declaration.split_once(':') else {
                 continue;
             };
-            let name = name.trim().to_ascii_lowercase();
-            let value = split_important(value.trim()).0.trim().to_ascii_lowercase();
+            let name = trim_css(name).to_ascii_lowercase();
+            let value = trim_css(split_important(trim_css(value)).0).to_ascii_lowercase();
             let value = value.as_str();
             match name.as_str() {
                 "font-size" => self.font = parse_font_size(value).or(self.font),
@@ -502,6 +520,12 @@ impl Visibility {
                     .iter()
                     .flatten()
                     .any(|m| m.px(font_px) < 0.0 && m.far(font_px))
+                // A left margin past reach pushes the element's own text right, where nobody
+                // scrolls (#1114); a right margin moves only what follows it (left-to-right text,
+                // #1118 review).
+                || f
+                    .margin_left
+                    .is_some_and(|m| m.px(font_px) > super::policy::MAX_REACHABLE_PX)
         });
         let collapsed = letter.is_some_and(|l| l.px(font_px) <= -3.0 || l.em(font_px) <= -0.3);
         let hidden = font_px < TINY_FONT_PX
@@ -591,8 +615,311 @@ pub(super) struct Opened {
 
 #[cfg(test)]
 mod tests {
-    use super::super::policy;
     use super::*;
+
+    /// #1037's oracle: the old `split_number`-based `parse_len` and the one on
+    /// `css_number` agree on every length here. The expected values were
+    /// recorded from the old code before the refactor and kept.
+    #[test]
+    fn lengths_read_as_before_the_shared_tokenizer() {
+        let digits = format!("{}px", "9".repeat(60));
+        let cases: &[(&str, Option<Len>)] = &[
+            ("0", Some(Len::Px(0.0))),
+            ("0px", Some(Len::Px(0.0))),
+            ("+0px", Some(Len::Px(0.0))),
+            ("0e0px", Some(Len::Px(0.0))),
+            ("-0", Some(Len::Px(0.0))),
+            (".5em", Some(Len::Em(0.5))),
+            ("0-9999px", None),
+            ("1e3px", Some(Len::Px(1000.0))),
+            ("9999999999px", Some(Len::Px(10_000_000_000.0))),
+            ("calc(0px)", None),
+            ("", None),
+            ("\u{660}px", None),
+            // #1105: too large for f32 is clamped, not dropped.
+            (&digits, Some(Len::Px(f32::MAX))),
+            ("-100px", Some(Len::Px(-100.0))),
+            ("-99.9px", Some(Len::Px(-99.9))),
+            ("5em", Some(Len::Em(5.0))),
+            ("-5em", Some(Len::Em(-5.0))),
+            ("4.9em", Some(Len::Em(4.9))),
+            ("1in", Some(Len::Px(96.0))),
+            ("-2.6cm", Some(Len::Px(-2.6 * 96.0 / 2.54))),
+            ("50%", Some(Len::Percent(50.0))),
+            ("-110%", Some(Len::Percent(-110.0))),
+            ("3", None),
+            ("5 px", None),
+            ("5px junk", None),
+            ("1e", None),
+            ("1e+2px", Some(Len::Px(100.0))),
+            ("-.5em", Some(Len::Em(-0.5))),
+            ("+.5em", Some(Len::Em(0.5))),
+            ("1.5E+2px", Some(Len::Px(150.0))),
+            (".px", None),
+            ("-px", None),
+            ("100vw", Some(Len::Px(400.0))),
+            ("-30vh", Some(Len::Px(-120.0))),
+            ("2rem", Some(Len::Px(32.0))),
+            ("10q", Some(Len::Px(10.0 * 96.0 / 101.6))),
+            ("3pc", Some(Len::Px(48.0))),
+            ("12pt", Some(Len::Px(16.0))),
+            ("1ex", Some(Len::Em(0.5))),
+            ("2ch", Some(Len::Em(1.0))),
+        ];
+        for (input, want) in cases {
+            assert_eq!(parse_len(input), *want, "{input:?}");
+        }
+    }
+
+    /// #1037: the `margin` shorthand's sides: 1 to 4 values, and a fifth
+    /// refused, as before.
+    #[test]
+    fn margin_shorthand_sides_are_read_as_before() {
+        let px = |n: f32| Some(Len::Px(n));
+        assert_eq!(margin_sides("-120px"), (px(-120.0), px(-120.0)));
+        assert_eq!(margin_sides("0 -120px"), (px(-120.0), px(-120.0)));
+        assert_eq!(margin_sides("0 -120px 0"), (px(-120.0), px(-120.0)));
+        assert_eq!(margin_sides("0 1px 0 -120px"), (px(-120.0), px(1.0)));
+        assert_eq!(margin_sides("0 1px 0 -120px 5px"), (None, None));
+        assert_eq!(margin_sides("10px auto"), (None, None));
+    }
+
+    /// #1095: the sides are split as the tokenizer splits them. A side
+    /// without a space before a negative number is still a side, and
+    /// anything a browser would drop the declaration for gives `(None, None)`.
+    #[test]
+    fn margin_sides_follow_the_tokenizer() {
+        type Sides = (Option<Len>, Option<Len>);
+        let px = |n: f32| Some(Len::Px(n));
+        let cases: &[(&str, Sides)] = &[
+            ("0-9999px", (px(-9999.0), px(-9999.0))),
+            ("0 0 0-9999px", (px(-9999.0), px(0.0))),
+            ("0-9999px auto", (px(-9999.0), px(-9999.0))),
+            ("5%-9999px", (px(-9999.0), px(-9999.0))),
+            ("0\t-9999px", (px(-9999.0), px(-9999.0))),
+            ("0\n-9999px", (px(-9999.0), px(-9999.0))),
+            ("0\x0c-9999px", (px(-9999.0), px(-9999.0))),
+            ("auto", (None, None)),
+            ("10px auto", (None, None)),
+            // One dimension whose unit is `px-9999px` (CSS Syntax §4.3.12:
+            // a unit takes `-` and digits), so a browser drops it. The spec's
+            // table read two sides; the tokenizer doesn't.
+            ("-9999px-9999px", (None, None)),
+            ("auto-9999px", (None, None)),
+            ("1e3px-5px", (None, None)),
+            ("0\u{a0}-9999px", (None, None)),
+            ("0\u{2003}-9999px", (None, None)),
+            // The one intended change besides the fix: an invalid side drops
+            // the whole declaration, as a browser does (was -120px).
+            ("junk -120px", (None, None)),
+            ("0 1px 0 -120px 5px", (None, None)),
+            ("calc(0px) -9999px", (None, None)),
+            ("0,-9999px", (None, None)),
+            ("", (None, None)),
+            ("-5em", (Some(Len::Em(-5.0)), Some(Len::Em(-5.0)))),
+            (
+                "-110%",
+                (Some(Len::Percent(-110.0)), Some(Len::Percent(-110.0))),
+            ),
+            ("+0px", (px(0.0), px(0.0))),
+            ("0e0px", (px(0.0), px(0.0))),
+        ];
+        for (input, want) in cases {
+            assert_eq!(margin_sides(input), *want, "{input:?}");
+        }
+    }
+
+    /// #1105: a huge negative length is far away, and stays finite through every unit.
+    #[test]
+    fn huge_lengths_stay_finite_and_count_as_far() {
+        for v in ["-1e39px", "-1e39vw", "-1e39in", "-1e39%", "-1e39em"] {
+            let len = parse_len(v).expect("a length");
+            assert!(len.px(DEFAULT_FONT_PX).is_finite(), "{v}");
+            assert!(len.far(DEFAULT_FONT_PX), "{v}");
+        }
+        assert_eq!(parse_len("-1e39vw"), Some(Len::Px(-f32::MAX)));
+        assert_eq!(visible(&[("span", "text-indent:-1e39px")], "x"), "");
+        assert_eq!(visible(&[("span", "letter-spacing:-1e39px")], "x"), "");
+        assert_eq!(
+            visible(&[("span", "margin-left:-1e-999px")], "x"),
+            "x",
+            "-0 isn't negative"
+        );
+    }
+
+    /// #1114: text pushed past reach to the right counts as hidden; a negative font size is invalid,
+    /// so the text keeps its inherited size and shows.
+    #[test]
+    fn far_right_text_is_hidden_and_a_negative_font_size_is_ignored() {
+        assert_eq!(visible(&[("span", "margin-left:20000px")], "x"), "");
+        assert_eq!(visible(&[("span", "margin-left:9999px")], "x"), "x");
+        // #1118 review: a right margin moves what follows, not the element's own text.
+        assert_eq!(visible(&[("span", "margin-right:20000px")], "x"), "x");
+        assert_eq!(
+            visible(&[("span", "margin-right:-9999px")], "x"),
+            "",
+            "far left still hides"
+        );
+        for size in ["-5px", "-5%", "-1em"] {
+            assert_eq!(
+                visible(&[("span", &format!("font-size:{size}"))], "x"),
+                "x",
+                "{size}"
+            );
+        }
+        assert_eq!(visible(&[("span", "font-size:-0px")], "x"), "", "-0 is 0");
+        assert_eq!(
+            visible(&[("span", "font:-5px a")], "x"),
+            "x",
+            "the shorthand too"
+        );
+    }
+
+    /// #1100 review: `<font size>` by HTML's legacy font size rules.
+    #[test]
+    fn font_size_attributes_follow_html() {
+        let px = |n: f32| Some(FontSize::Px(n));
+        assert_eq!(font_attr_size("7"), px(48.0));
+        assert_eq!(
+            font_attr_size("7\u{a0}"),
+            px(48.0),
+            "what follows the digits is ignored"
+        );
+        assert_eq!(font_attr_size("7x"), px(48.0));
+        assert_eq!(font_attr_size("  3"), px(16.0));
+        assert_eq!(font_attr_size("+1"), px(18.0), "relative to 3");
+        assert_eq!(font_attr_size("-5"), px(10.0), "clamped to 1");
+        assert_eq!(font_attr_size("9"), px(48.0), "clamped to 7");
+        assert_eq!(font_attr_size("0"), px(10.0));
+        assert_eq!(font_attr_size(""), None);
+        assert_eq!(font_attr_size("x"), None);
+        assert_eq!(
+            font_attr_size("\u{a0}7"),
+            None,
+            "only ASCII whitespace is skipped"
+        );
+        assert_eq!(
+            font_attr_size(&"9".repeat(40)),
+            px(48.0),
+            "a long number doesn't overflow"
+        );
+    }
+
+    /// #1096: one number parser, and only CSS whitespace is whitespace.
+    #[test]
+    fn font_sizes_use_the_one_parser_and_css_whitespace() {
+        assert_eq!(parse_font_size("1 %"), None, "a browser keeps 16px");
+        assert_eq!(parse_font_size("5.%"), None);
+        assert_eq!(parse_font_size("1\u{2003}%"), None);
+        assert_eq!(parse_font_size("1\u{a0}%"), None);
+        assert_eq!(parse_font_size("1%"), Some(FontSize::Times(0.01)));
+        // #1114: invalid for font-size, so no size (#1096 kept it as Times(-0.05)).
+        assert_eq!(parse_font_size("-5%"), None);
+        assert_eq!(parse_font_size("\t1px\n"), Some(FontSize::Px(1.0)));
+        assert_eq!(parse_len("\u{a0}1px"), None);
+        assert_eq!(font_shorthand_size("0\u{a0}/0 a"), None);
+        assert_eq!(font_shorthand_size("0/0 a"), Some(FontSize::Px(0.0)));
+        assert_eq!(
+            font_shorthand_size("bold\t12px/1 a"),
+            Some(FontSize::Px(12.0))
+        );
+        assert_eq!(visible(&[("span", "font-size:1 %")], "x"), "x");
+        assert_eq!(visible(&[("span", "font-size:1%")], "x"), "");
+        assert_eq!(visible(&[("span", "font:0\u{a0}/0 a")], "x"), "x");
+    }
+
+    use proptest::prelude::*;
+
+    /// A unit from the length table, with the factor `len_of` uses.
+    const UNITS: &[&str] = &[
+        "px", "pt", "pc", "in", "cm", "mm", "q", "em", "ex", "ch", "rem", "vw", "vh", "vmin",
+        "vmax", "%",
+    ];
+    const SPACES: &[&str] = &[" ", "\t", "\n", "\r", "\x0c", "  ", " \t "];
+
+    /// One generated side: its text and what it stands for.
+    fn side() -> impl Strategy<Value = (String, Option<Len>)> {
+        prop_oneof![
+            Just(("auto".to_owned(), None)),
+            Just(("0".to_owned(), Some(Len::Px(0.0)))),
+            (
+                prop_oneof![Just(""), Just("-"), Just("+")],
+                0u32..20_000,
+                0..UNITS.len()
+            )
+                .prop_map(|(sign, n, u)| {
+                    let unit = UNITS.get(u).copied().unwrap_or("px");
+                    let text = format!("{sign}{n}{unit}");
+                    let value = if sign == "-" { -(n as f32) } else { n as f32 };
+                    let len = len_of(&Dimension {
+                        value,
+                        unit: unit.to_owned(),
+                    });
+                    (text, len)
+                }),
+        ]
+    }
+
+    proptest! {
+        /// #1095's oracle: 1 to 4 generated sides, joined by CSS whitespace,
+        /// or by nothing where the tokenizer starts a new number anyway
+        /// (after a bare number or `%`, before a sign and a digit), read
+        /// back by the 1/2/3/4 rule.
+        #[test]
+        fn margin_sides_match_the_generated_sides(
+            sides in proptest::collection::vec(side(), 1..=4),
+            joins in proptest::collection::vec((0..SPACES.len(), any::<bool>()), 4),
+        ) {
+            let mut text = String::new();
+            for (k, (side, _)) in sides.iter().enumerate() {
+                if k > 0 {
+                    let (space, tight) = joins.get(k).copied().unwrap_or((0, false));
+                    let tight_ok = (text.ends_with(|c: char| c.is_ascii_digit()) || text.ends_with('%'))
+                        && side.starts_with(['-', '+']);
+                    if !(tight && tight_ok) {
+                        text.push_str(SPACES.get(space).copied().unwrap_or(" "));
+                    }
+                }
+                text.push_str(side);
+            }
+            let lens: Vec<Option<Len>> = sides.iter().map(|(_, l)| *l).collect();
+            let want = match lens.as_slice() {
+                [all] => (*all, *all),
+                [_, lr] | [_, lr, _] => (*lr, *lr),
+                [_, right, _, left] => (*left, *right),
+                _ => (None, None),
+            };
+            prop_assert_eq!(margin_sides(&text), want, "{:?}", text);
+        }
+
+        /// The two readers agree where it matters: a negative side read here
+        /// is a margin the sanitiser drops (`pulls_out_of_reach`).
+        #[test]
+        fn a_negative_side_is_one_the_sanitiser_drops(v in "[0-9a-z%.+\\- \t]{0,24}") {
+            let (left, right) = margin_sides(&v);
+            let negative = [left, right].into_iter().flatten().any(|l| l.px(DEFAULT_FONT_PX) < 0.0);
+            if negative {
+                prop_assert!(super::super::pulls_out_of_reach("margin", &v), "{:?}", v);
+            }
+        }
+
+        /// #1096: CSS whitespace around a length changes nothing, and a
+        /// Unicode space after a length makes it no length.
+        #[test]
+        fn only_css_whitespace_is_trimmed(
+            (s, _) in side(),
+            w in proptest::collection::vec(0..SPACES.len(), 0..3),
+            u in prop_oneof![Just('\u{a0}'), Just('\u{2000}'), Just('\u{2003}'), Just('\u{200a}'), Just('\u{3000}')],
+        ) {
+            let pad: String = w.iter().filter_map(|i| SPACES.get(*i).copied()).collect();
+            prop_assert_eq!(parse_len(&format!("{pad}{s}{pad}")), parse_len(&s));
+            if parse_len(&s).is_some() {
+                prop_assert_eq!(parse_len(&format!("{s}{u}")), None);
+            }
+        }
+    }
+
+    use super::super::policy;
 
     /// #976's guard: every property and keyword value the sanitiser keeps is
     /// classified as able to hide text (read here) or not. Allowing a new one

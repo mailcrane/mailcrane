@@ -5,6 +5,7 @@ import app.mailcrane.debug.NoDebugTools
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -17,15 +18,22 @@ import org.junit.Before
 import org.junit.Test
 
 private class FakeDebugTools(
+    private val forgot: suspend () -> Int = { 0 },
     private val result: suspend () -> Int,
 ) : DebugTools {
     var calls = 0
+    var forgets = 0
 
     override val available: Boolean = true
 
     override suspend fun loadFixtures(): Int {
         calls++
         return result()
+    }
+
+    override suspend fun forgetBodies(): Int {
+        forgets++
+        return forgot()
     }
 }
 
@@ -64,6 +72,46 @@ class DebugToolsViewModelTest {
             assertEquals(1, refreshed)
         }
 
+    /** #1054: release builds can't reach it; the tool does nothing there. */
+    @Test
+    fun releaseBuildsCantForgetBodies() =
+        runTest {
+            val vm = DebugToolsViewModel(NoDebugTools)
+            vm.askToForgetBodies()
+            assertEquals(ForgetBodiesState.Idle, vm.forget.value)
+            vm.forgetBodies()
+            assertEquals(ForgetBodiesState.Idle, vm.forget.value)
+            assertEquals(0, NoDebugTools.forgetBodies())
+        }
+
+    /** #1054: it asks first; cancelling forgets nothing, confirming reports the count. */
+    @Test
+    fun forgettingBodiesAsksFirstThenReportsTheCount() =
+        runTest {
+            val tools = FakeDebugTools(forgot = { 12 }, result = { 0 })
+            val vm = DebugToolsViewModel(tools)
+            vm.forgetBodies()
+            assertEquals("never without the dialog", 0, tools.forgets)
+            vm.askToForgetBodies()
+            assertEquals(ForgetBodiesState.Confirming, vm.forget.value)
+            vm.cancelForgetBodies()
+            assertEquals(ForgetBodiesState.Idle, vm.forget.value)
+            assertEquals(0, tools.forgets)
+            vm.askToForgetBodies()
+            vm.forgetBodies()
+            assertEquals(ForgetBodiesState.Done(12), vm.forget.value)
+            assertEquals(1, tools.forgets)
+        }
+
+    @Test
+    fun aFailedForgetIsShown() =
+        runTest {
+            val vm = DebugToolsViewModel(FakeDebugTools(forgot = { throw IllegalStateException("db") }, result = { 0 }))
+            vm.askToForgetBodies()
+            vm.forgetBodies()
+            assertEquals(ForgetBodiesState.Failed, vm.forget.value)
+        }
+
     @Test
     fun aFailureIsShownAndNothingRefreshes() =
         runTest {
@@ -74,4 +122,39 @@ class DebugToolsViewModelTest {
             assertFalse(refreshed)
             assertTrue(vm.available)
         }
+
+    @Test
+    fun holdComposeLoadsTurnsTheToolsHoldOnAndOff() {
+        // #453: the switch reaches the tools, and shows what they say.
+        class HoldTools : DebugTools {
+            val flow = MutableStateFlow(0L)
+            val hold get() = flow.value
+            override val available = true
+
+            override suspend fun loadFixtures() = 0
+
+            override val composeLoadHold get() = flow
+
+            override fun setComposeLoadHold(on: Boolean) {
+                flow.value = if (on) 5_000L else 0L
+            }
+        }
+        val tools = HoldTools()
+        val vm = DebugToolsViewModel(tools)
+        assertFalse(vm.holdComposeLoads.value)
+        vm.setHoldComposeLoads(true)
+        assertTrue(vm.holdComposeLoads.value)
+        assertEquals(5_000L, tools.hold)
+        vm.setHoldComposeLoads(false)
+        assertFalse(vm.holdComposeLoads.value)
+        // A second screen's view model sees the same hold, turned on elsewhere (#1144 review).
+        val other = DebugToolsViewModel(tools)
+        tools.setComposeLoadHold(true)
+        assertTrue(other.holdComposeLoads.value)
+        assertTrue(vm.holdComposeLoads.value)
+        // Release builds: nothing to turn on.
+        val none = DebugToolsViewModel(NoDebugTools)
+        none.setHoldComposeLoads(true)
+        assertFalse(none.holdComposeLoads.value)
+    }
 }

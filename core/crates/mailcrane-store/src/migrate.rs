@@ -41,6 +41,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0033_message_priority.sql"),
     include_str!("../migrations/0034_draft_priority.sql"),
     include_str!("../migrations/0035_draft_attachments.sql"),
+    include_str!("../migrations/0036_trusted_image_senders.sql"),
+    include_str!("../migrations/0037_op_kept_copy.sql"),
+    include_str!("../migrations/0038_colour_origin_and_session.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -287,21 +290,10 @@ mod tests {
     /// gap, no duplicate number, no file left out of the list. Two PRs that
     /// both took the next free number fail here at rebase (#525, #685).
     #[test]
-    fn migration_file_numbers_match_their_place_in_the_list() -> R {
+    fn migration_file_numbers_match_their_place_in_the_list() {
+        // Through check_migrations (#1077), whose own cases are below.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_, _>>()?;
-        names.retain(|n| n.ends_with(".sql"));
-        names.sort();
-        assert_eq!(names.len(), MIGRATIONS.len(), "{names:?}");
-        for (i, (name, sql)) in names.iter().zip(MIGRATIONS).enumerate() {
-            let want = format!("{:04}_", i + 1);
-            assert!(name.starts_with(&want), "{name} should start with {want}");
-            let text = std::fs::read_to_string(dir.join(name))?;
-            assert_eq!(&text.as_str(), sql, "{name} is not MIGRATIONS[{i}]");
-        }
-        Ok(())
+        assert_eq!(check_migrations(&dir, MIGRATIONS), Ok(()));
     }
 
     #[test]
@@ -365,7 +357,7 @@ mod tests {
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
-        // (#264, #949), 0035's (#975).
+        // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053, #1023).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(", rich_json TEXT, forward_of INTEGER", "")
@@ -375,7 +367,18 @@ mod tests {
                 ", priority TEXT NOT NULL DEFAULT 'normal'
     CHECK (priority IN ('high', 'normal', 'low'))",
                 "",
-            );
+            )
+            .replace(
+                ", kept_here INTEGER NOT NULL DEFAULT 0
+    CHECK (kept_here IN (0, 1)), kept_header TEXT",
+                "",
+            )
+            .replace(
+                ", in_mirror INTEGER NOT NULL DEFAULT 1 CHECK (in_mirror IN (0, 1))",
+                "",
+            )
+            .replace(", kept_session INTEGER", "")
+            .replace(", local_kept_session INTEGER", "");
         for name in [
             "messages",
             "folders",
@@ -532,6 +535,34 @@ mod tests {
             r.get(0)
         })?;
         assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clear_queued_before_0037_still_gives_a_kept_colour_back() -> R {
+        // #1027 review: a v36 database with a colour clear queued on an
+        // account whose server keeps colours on this device. After the
+        // upgrade, the server refusing the clear puts the colour back, as
+        // the app before did.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        let v36 = before("ALTER TABLE pending_op_messages ADD COLUMN kept_here")?;
+        assert_eq!(v36.len(), 36);
+        {
+            let mut conn = Connection::open(&path)?;
+            run(&mut conn, v36)?;
+            conn.execute_batch(
+                "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,                  smtp_host, smtp_port, smtp_security, username) VALUES                  ('A','a@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','a');                  INSERT INTO folders (id, account_id, remote_name, display_name, is_subscribed)                  VALUES (1, 1, 'INBOX', 'Inbox', 1);                  INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size,                  message_id_header) VALUES (10, 1, 7, 'Hello', 1790000000, 1790000000, 10, '<m@example.org>');                  INSERT INTO local_colour_notice (account_id, state) VALUES (1, 'shown');                  INSERT INTO pending_ops (id, account_id, kind, keyword, folder_id, next_attempt_at, created_at)                  VALUES (5, 1, 'keyword_remove', '$label2', 1, 0, 0);                  INSERT INTO pending_op_messages (op_id, message_id, uid) VALUES (5, 10, 7);",
+            )?;
+        }
+        let store = crate::Store::open(&path)?;
+        assert_eq!(store.schema_version()?, i64::try_from(MIGRATIONS.len())?);
+        store.fail_op(crate::OpId(5))?;
+        let kept = store
+            .get_message_header(crate::MessageId(10))?
+            .ok_or("message")?
+            .local_keywords_json;
+        assert!(kept.contains("$label2"), "kept again: {kept}");
         Ok(())
     }
 
@@ -939,6 +970,94 @@ mod tests {
             size / 1_000_000,
             wal / 1_000_000
         );
+        Ok(())
+    }
+
+    /// The folder's migrations against an array of their contents (#1077): numbered exactly
+    /// `1..=N` with no gap, as many entries as files, and entry `i` byte for byte the file numbered
+    /// `i + 1`. Files that aren't `.sql` are ignored. check_migrations.py (#685) checks numbers and
+    /// edits in CI; this catches a file left out of `MIGRATIONS` or pointing at the wrong one.
+    fn check_migrations(dir: &std::path::Path, migrations: &[&str]) -> Result<(), String> {
+        let mut files: Vec<(u32, std::path::PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let number = name
+                .split('_')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .ok_or_else(|| format!("{name}: no number"))?;
+            files.push((number, path));
+        }
+        files.sort();
+        for (i, (number, path)) in files.iter().enumerate() {
+            let want = u32::try_from(i + 1).map_err(|e| e.to_string())?;
+            if *number < want {
+                return Err(format!(
+                    "a duplicate number: {number:04} ({}), as another file has",
+                    path.display()
+                ));
+            }
+            if *number != want {
+                return Err(format!(
+                    "a gap: expected {want:04}, found {number:04} ({})",
+                    path.display()
+                ));
+            }
+        }
+        if files.len() != migrations.len() {
+            return Err(format!(
+                "{} migration files but {} entries in MIGRATIONS",
+                files.len(),
+                migrations.len()
+            ));
+        }
+        for (i, ((_, path), sql)) in files.iter().zip(migrations).enumerate() {
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            if text != *sql {
+                return Err(format!("MIGRATIONS[{i}] isn't {}", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_a_missing_entry_and_a_wrong_entry_are_caught() -> R {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text);
+        write("0001_a.sql", "a")?;
+        write("0002_b.sql", "b")?;
+        write("README.md", "not a migration")?;
+        assert_eq!(
+            check_migrations(dir.path(), &["a", "b"]),
+            Ok(()),
+            "a non-.sql file is ignored"
+        );
+        let missing = check_migrations(dir.path(), &["a"])
+            .err()
+            .unwrap_or_default();
+        assert!(missing.contains("2 migration files but 1"), "{missing}");
+        let wrong = check_migrations(dir.path(), &["a", "a"])
+            .err()
+            .unwrap_or_default();
+        assert!(wrong.contains("MIGRATIONS[1]"), "{wrong}");
+        write("0004_d.sql", "d")?;
+        let gap = check_migrations(dir.path(), &["a", "b", "d"])
+            .err()
+            .unwrap_or_default();
+        assert!(gap.contains("expected 0003, found 0004"), "{gap}");
+        std::fs::remove_file(dir.path().join("0004_d.sql"))?;
+        write("0002_c.sql", "c")?;
+        let twice = check_migrations(dir.path(), &["a", "b", "c"])
+            .err()
+            .unwrap_or_default();
+        assert!(twice.contains("a duplicate number: 0002"), "{twice}");
         Ok(())
     }
 }

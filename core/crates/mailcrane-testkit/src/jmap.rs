@@ -125,6 +125,7 @@ struct State {
     refused: BTreeSet<String>,
     /// Blobs whose download answers HTTP 403 (#814).
     refused_blobs: BTreeSet<String>,
+    lost_blobs: BTreeSet<String>,
     /// Whether uploads answer HTTP 403 (#814).
     refuse_uploads: bool,
     /// Whether API requests answer HTTP 403, as for a refused account (#886).
@@ -496,6 +497,13 @@ impl FakeJmap {
         lock(&self.state).refused_blobs.insert(blob_id.to_owned());
     }
 
+    /// From now on, downloading blob `blob_id` answers HTTP 404 while the
+    /// email itself stays listed and unchanged, as a lagging replica would
+    /// (#1026: one missing download isn't proof the email is gone).
+    pub fn lose_blob(&self, blob_id: &str) {
+        lock(&self.state).lost_blobs.insert(blob_id.to_owned());
+    }
+
     /// From now on, every upload answers HTTP 403 (RFC 8620 §6.1, #814).
     pub fn refuse_uploads(&self) {
         lock(&self.state).refuse_uploads = true;
@@ -648,13 +656,25 @@ fn email_json(e: &Stored) -> Value {
         "id": e.id, "blobId": e.blob_id, "threadId": format!("t-{}", e.id),
         "mailboxIds": mailboxes, "keywords": keywords,
         "size": e.raw.len(), "receivedAt": e.received_at, "sentAt": e.received_at,
-        "messageId": [format!("{}@example.org", e.id)], "inReplyTo": null, "references": null,
+        "messageId": [message_id_of(e)], "inReplyTo": null, "references": null,
         "from": [{"name": null, "email": e.from}], "to": [], "cc": [],
         "subject": e.subject, "hasAttachment": false, "preview": "",
         "header:X-Priority:asText": as_text("X-Priority"),
         "header:Importance:asText": as_text("Importance"),
         "header:Priority:asText": as_text("Priority")
     })
+}
+
+/// An email's Message-ID without angle brackets: the raw message's header when
+/// it has one (so two emails can share it, #979), else one made from its id.
+fn message_id_of(e: &Stored) -> String {
+    let raw = header(&e.raw, "Message-ID");
+    let id = raw.trim().trim_start_matches('<').trim_end_matches('>');
+    if id.is_empty() {
+        format!("{}@example.org", e.id)
+    } else {
+        id.to_owned()
+    }
 }
 
 /// A header's value from a raw message, enough for the fake.
@@ -960,6 +980,31 @@ fn method_responses(
         "Email/query" if state.emails.is_empty() => {
             json!(["Email/query", {"ids": [], "position": 0, "total": 0}, id])
         }
+        "Email/query" if args.pointer("/filter/header").is_some() => {
+            // The `header` filter condition (RFC 8621 §4.4.1), for `Message-ID` only: the header holds the value.
+            let wanted = args
+                .pointer("/filter/header/1")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = args
+                .pointer("/filter/header/0")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let ids: Vec<&str> = state
+                .emails
+                .iter()
+                .filter(|e| {
+                    !wanted.is_empty()
+                        && name.eq_ignore_ascii_case("Message-ID")
+                        && format!("<{}>", message_id_of(e)).contains(wanted)
+                })
+                .map(|e| e.id.as_str())
+                .collect();
+            json!(["Email/query", {
+                "accountId": "A1", "queryState": "q1", "canCalculateChanges": false,
+                "position": 0, "ids": ids, "total": ids.len()
+            }, id])
+        }
         "Email/query" => {
             let mailbox = args
                 .pointer("/filter/inMailbox")
@@ -1091,6 +1136,9 @@ async fn jmap_response(
             let state = lock(&config.state);
             if blob.is_some_and(|b| state.refused_blobs.contains(b)) {
                 return Ok(reply(StatusCode::FORBIDDEN, String::new(), None));
+            }
+            if blob.is_some_and(|b| state.lost_blobs.contains(b)) {
+                return Ok(reply(StatusCode::NOT_FOUND, String::new(), None));
             }
             let raw = state
                 .emails

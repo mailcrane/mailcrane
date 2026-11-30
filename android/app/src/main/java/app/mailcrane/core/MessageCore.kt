@@ -85,7 +85,7 @@ interface MessageCore {
      */
     suspend fun fetchBodyFollowing(messageId: Long): FollowedBody {
         fetchBody(messageId)
-        return FollowedBody(messageId, null)
+        return FollowedBody(messageId, null, emptyList(), null)
     }
 
     /** The message's snooze, or null if it isn't snoozed. @throws SnoozeFailure */

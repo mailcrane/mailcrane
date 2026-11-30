@@ -1298,6 +1298,7 @@ mod following {
         work: FolderId,
         archive: FolderId,
         other: FolderId,
+        trash: FolderId,
         // Last, so it drops after the engine has closed the database (#1030 review: Windows can't remove an
         // open file).
         _db: TempDb,
@@ -1318,6 +1319,16 @@ mod following {
         /// Work holds the message; Archive is empty. Work is synced, headers only: it isn't the
         /// inbox, so nothing prefetches its bodies.
         fn new(name: &str, faults: Vec<Fault>) -> Self {
+            Self::with(name, faults, Vec::new(), None)
+        }
+
+        /// [`Setup::new`] with messages already in Archive (on the server only) and a first-sync size.
+        fn with(
+            name: &str,
+            faults: Vec<Fault>,
+            archive: Vec<Vec<u8>>,
+            initial_count: Option<usize>,
+        ) -> Self {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
@@ -1328,8 +1339,9 @@ mod following {
                     .user("alice@example.org", "pw")
                     .folder("INBOX", vec![])
                     .folder("Work", vec![RAW.as_bytes().to_vec()])
-                    .folder("Archive", vec![])
-                    .folder("Other", vec![]);
+                    .folder("Archive", archive)
+                    .folder("Other", vec![])
+                    .folder("Trash", vec![]);
                 for f in faults {
                     b = b.fault(f);
                 }
@@ -1372,6 +1384,9 @@ mod following {
                 .upsert_folder(&folder("Archive", Some(FolderRole::Archive)))
                 .expect("archive");
             let other = store.upsert_folder(&folder("Other", None)).expect("other");
+            let trash = store
+                .upsert_folder(&folder("Trash", Some(FolderRole::Trash)))
+                .expect("trash");
             drop(store);
             let platform = Arc::new(Platform::default());
             platform
@@ -1382,7 +1397,12 @@ mod following {
                 .expect("password");
             install_secret_store(platform);
             let collect = Arc::new(Collect::default());
-            let engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
+            let mut engine = SyncEngine::new(path.to_string_lossy().into_owned(), collect.clone());
+            if let Some(n) = initial_count {
+                if let Some(e) = Arc::get_mut(&mut engine) {
+                    e.config.initial_count = n;
+                }
+            }
             *engine.extra_root_cert.lock().expect("lock") = Some(imap.root_cert_der().to_vec());
             assert_eq!(engine.sync_folder(work.0), Ok(1));
             Self {
@@ -1393,6 +1413,7 @@ mod following {
                 work,
                 archive,
                 other,
+                trash,
                 _db: TempDb(path),
             }
         }
@@ -1430,11 +1451,56 @@ mod following {
         fn commands(&self) -> Vec<String> {
             self.runtime.block_on(self.imap.received_commands())
         }
+
+        /// Moves every message in `from` to `to` on the server.
+        fn move_on_server(&self, from: &str, to: &str) {
+            let mailbox = self.imap.mailbox();
+            self.runtime
+                .block_on(mailbox.move_messages(from, |_| true, to));
+        }
+
+        /// Expunges UID `uid` from `folder` on the server.
+        fn expunge_uid(&self, folder: &str, uid: u32) {
+            let mailbox = self.imap.mailbox();
+            self.runtime.block_on(mailbox.expunge(folder, uid));
+        }
+
+        /// Delivers `raw` to `folder` on the server.
+        fn deliver(&self, folder: &str, raw: Vec<u8>) {
+            let mailbox = self.imap.mailbox();
+            self.runtime.block_on(mailbox.deliver(folder, raw));
+        }
+
+        /// The UIDs stored for `folder`, ascending.
+        fn uids(&self, folder: FolderId) -> Vec<u32> {
+            let store = Store::open(&self.path).expect("store");
+            let mut uids = store.list_uids(folder).expect("uids");
+            uids.sort_unstable();
+            uids
+        }
+
+        /// The stored row for UID `uid` in `folder`.
+        fn row_for_uid(&self, folder: FolderId, uid: u32) -> MessageId {
+            let store = Store::open(&self.path).expect("store");
+            store
+                .list_messages(folder, 100, 0)
+                .expect("page")
+                .into_iter()
+                .find(|m| m.details.uid == uid)
+                .expect("stored")
+                .id
+        }
     }
 
-    const GONE: SyncFailure = SyncFailure::Failed {
-        kind: SyncErrorKind::MessageGone,
-    };
+    /// The answer when the opened message and every copy are gone, naming the folders to refresh.
+    fn gone(id: MessageId, stale: &[FolderId]) -> Result<FollowedBody, SyncFailure> {
+        Ok(FollowedBody {
+            message_id: id.0,
+            failure: Some(SyncErrorKind::MessageGone),
+            stale_folders: stale.iter().map(|f| f.0).collect(),
+            moved_to: None,
+        })
+    }
 
     #[test]
     fn the_message_itself_opens_with_no_lookup() {
@@ -1444,7 +1510,9 @@ mod following {
             s.engine.fetch_body_following(id.0),
             Ok(FollowedBody {
                 message_id: id.0,
-                failure: None
+                failure: None,
+                stale_folders: vec![],
+                moved_to: None,
             })
         );
         assert!(s.has_body(id));
@@ -1461,7 +1529,9 @@ mod following {
             s.engine.fetch_body_following(original.0),
             Ok(FollowedBody {
                 message_id: copy.0,
-                failure: None
+                failure: None,
+                stale_folders: vec![s.work.0],
+                moved_to: None,
             })
         );
         assert!(s.has_body(copy));
@@ -1500,7 +1570,9 @@ mod following {
             s.engine.fetch_body_following(copy.0),
             Ok(FollowedBody {
                 message_id: moved_on.0,
-                failure: None
+                failure: None,
+                stale_folders: vec![s.archive.0, s.work.0],
+                moved_to: None,
             })
         );
         assert!(s.has_body(moved_on));
@@ -1513,7 +1585,10 @@ mod following {
         s.move_to_archive();
         let copy = s.only(s.archive);
         s.expunge("Archive");
-        assert_eq!(s.engine.fetch_body_following(original.0), Err(GONE));
+        assert_eq!(
+            s.engine.fetch_body_following(original.0),
+            gone(original, &[s.work, s.archive])
+        );
         assert!(s.stored(original));
         assert!(
             s.stored(copy),
@@ -1526,7 +1601,10 @@ mod following {
         let s = Setup::new("no-copy", vec![]);
         let original = s.only(s.work);
         s.expunge("Work");
-        assert_eq!(s.engine.fetch_body_following(original.0), Err(GONE));
+        assert_eq!(
+            s.engine.fetch_body_following(original.0),
+            gone(original, &[s.work])
+        );
         assert!(
             s.stored(original),
             "a failed open leaves the mailbox unchanged (AGENTS.md section 3)"
@@ -1549,6 +1627,11 @@ mod following {
         let copy = s.only(s.archive);
         let got = s.engine.fetch_body_following(original.0).expect("followed");
         assert_eq!(got.message_id, copy.0);
+        assert_eq!(
+            got.stale_folders,
+            vec![s.work.0],
+            "the gone original's folder"
+        );
         assert!(
             got.failure.is_some_and(|k| k != SyncErrorKind::MessageGone),
             "{got:?}"
@@ -1558,5 +1641,170 @@ mod following {
             s.stored(original),
             "a failed open leaves the mailbox unchanged"
         );
+    }
+
+    fn filler(n: u32) -> Vec<u8> {
+        format!(
+            "Message-ID: <filler-{n}@example.org>\r\nFrom: Carol <carol@example.org>\r\n\
+             Date: Tue, 2 Jan 2024 10:0{n}:00 +0000\r\nSubject: Filler {n}\r\n\r\nx\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn opened(id: MessageId, stale: &[FolderId]) -> Result<FollowedBody, SyncFailure> {
+        Ok(FollowedBody {
+            message_id: id.0,
+            failure: None,
+            stale_folders: stale.iter().map(|f| f.0).collect(),
+            moved_to: None,
+        })
+    }
+
+    #[test]
+    fn an_unsynced_destination_gets_its_first_sync_and_the_message_opens() {
+        // (b): Archive was never synced here; its first sync stores the moved message, which opens.
+        let s = Setup::new("server-b", vec![]);
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Archive");
+        let got = s.engine.fetch_body_following(original.0);
+        let copy = s.only(s.archive);
+        assert_eq!(got, opened(copy, &[s.work]));
+        assert!(s.has_body(copy));
+        assert!(
+            s.stored(original),
+            "the open path writes nothing for the original"
+        );
+    }
+
+    #[test]
+    fn a_found_message_comes_in_through_the_folders_sync_with_no_gap_or_duplicate() {
+        // Archive is synced; the moved message has a new, higher UID, so Archive's normal sync (through the engine's
+        // usual path) brings it in, and a later sync finds nothing missing and nothing twice.
+        let s = Setup::with("server-a", vec![], (1..=3).map(filler).collect(), None);
+        assert_eq!(s.engine.sync_folder(s.archive.0), Ok(3));
+        // New mail arrives after Archive's last sync, then the moved message lands above it (#979 self-review:
+        // storing only the found UID would have skipped 4 and 5 for good).
+        s.deliver("Archive", filler(4));
+        s.deliver("Archive", filler(5));
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Archive");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, None);
+        assert_eq!(s.uids(s.archive), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(s.engine.sync_folder(s.archive.0), Ok(0), "nothing new");
+        assert_eq!(
+            s.uids(s.archive),
+            vec![1, 2, 3, 4, 5, 6],
+            "no gap, no duplicate"
+        );
+    }
+
+    #[test]
+    fn a_copy_older_than_what_is_loaded_is_named_not_stored() {
+        // (c): Archive holds the message at UID 1, but only its newest two are loaded (UIDs 4 and 5). Storing UID 1
+        // would make "load older" skip 2 and 3, so the folder is named instead.
+        let mut archive = vec![RAW.as_bytes().to_vec()];
+        archive.extend((1..=4).map(filler));
+        let s = Setup::with("server-c", vec![], archive, Some(2));
+        assert_eq!(s.engine.sync_folder(s.archive.0), Ok(2));
+        let original = s.only(s.work);
+        s.expunge("Work");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageMoved));
+        assert_eq!(got.moved_to, Some(s.archive.0));
+        assert_eq!(s.uids(s.archive), vec![4, 5], "nothing stored out of turn");
+    }
+
+    #[test]
+    fn a_message_moved_to_trash_is_named_never_opened() {
+        let s = Setup::new("server-trash", vec![]);
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Trash");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageInTrash));
+        assert_eq!(got.moved_to, Some(s.trash.0));
+        assert!(s.uids(s.trash).is_empty(), "nothing stored from Trash");
+    }
+
+    #[test]
+    fn a_folder_the_server_refuses_doesnt_stop_the_search() {
+        // #1107 review: Archive is refused (deleted there, or not
+        // selectable); Trash is still searched and named.
+        let s = Setup::new(
+            "server-refused-folder",
+            vec![Fault::RefuseCommand {
+                folder: None,
+                text: "Archive".into(),
+            }],
+        );
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Trash");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageInTrash));
+        assert_eq!(got.moved_to, Some(s.trash.0));
+    }
+
+    #[test]
+    fn a_stale_stored_trash_copy_isnt_believed_over_the_server() {
+        // #1107 review: Trash was synced with the message in it, then it
+        // left Trash for a folder that isn't searched. The server's Trash is
+        // asked first, so the open says "moved or deleted", not "Trash".
+        let s = Setup::new("server-stale-trash", vec![]);
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Trash");
+        s.engine.sync_folder_now(s.trash.0).expect("trash synced");
+        assert_eq!(s.uids(s.trash).len(), 1, "a stored Trash copy");
+        s.move_on_server("Trash", "Other");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageGone));
+        assert_eq!(got.moved_to, None);
+    }
+
+    #[test]
+    fn the_same_message_id_from_someone_else_or_another_date_is_not_followed() {
+        // A spoof copies the Message-ID; From or Date gives it away.
+        let spoof = RAW.replace("Mon, 1 Jan 2024 10:00:00", "Mon, 1 Jan 2024 11:00:00");
+        let s = Setup::with("server-spoof", vec![], vec![spoof.into_bytes()], None);
+        let original = s.only(s.work);
+        s.expunge("Work");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageGone));
+        assert_eq!(got.moved_to, None);
+    }
+
+    #[test]
+    fn a_failed_lookup_says_moved_or_deleted() {
+        // The server refuses the search: the open gives today's answer, never a new error.
+        let s = Setup::new(
+            "server-refused",
+            vec![Fault::RefuseCommand {
+                folder: None,
+                text: "HEADER Message-ID".into(),
+            }],
+        );
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Archive");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageGone));
+    }
+
+    #[test]
+    fn a_hostile_message_id_keeps_the_command_well_formed() {
+        // Quotes, a backslash, CRLF-looking text and non-ASCII in the Message-ID: sent as a quoted string or
+        // literal, so the search still runs and nothing panics.
+        let hostile = RAW.replace(
+            "<moved@example.org>",
+            &format!("<a\"b\\\\c ){}\u{e9}@example.org>", "x".repeat(300)),
+        );
+        let s = Setup::with("server-hostile", vec![], Vec::new(), None);
+        s.deliver("Work", hostile.into_bytes());
+        assert_eq!(s.engine.sync_folder(s.work.0), Ok(1));
+        let hostile_row = s.row_for_uid(s.work, 2);
+        s.expunge_uid("Work", 2);
+        let got = s
+            .engine
+            .fetch_body_following(hostile_row.0)
+            .expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageGone));
     }
 }

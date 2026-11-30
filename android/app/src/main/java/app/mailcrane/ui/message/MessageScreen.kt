@@ -14,6 +14,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,6 +35,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
@@ -42,7 +44,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +66,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -77,7 +79,10 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -98,8 +103,10 @@ import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.ColourFlagSheet
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
+import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
@@ -120,10 +127,19 @@ fun MessageScreen(
     folders: List<FolderSummary> = emptyList(),
     /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
     accountId: Long,
-    /** The message was archived, deleted or moved (M4-15); the caller shows what comes next. */
-    onLeft: () -> Unit = onBack,
+    /**
+     * The message was archived, deleted or moved (M4-15); the caller shows what comes next. Its id is the one
+     * acted on: the copy, after following a move (#1025).
+     */
+    onLeft: (Long) -> Unit = { onBack() },
+    /** The id of the message shown, as it changes: the copy once a move is followed (#1025). */
+    onShownId: (Long) -> Unit = {},
+    /** Opens folder [Long], where the message was found to have moved (#979). */
+    onOpenFolder: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
+    /** The account's address, named in the unsubscribe confirm (#1057). */
+    accountLabel: String? = null,
     onCreateRule: ((String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -135,8 +151,52 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // An unsubscribe email the dialog can send straight away (#1057): only from an account this mailbox knows the
+    // message is in; otherwise the dialog's Unsubscribe opens compose as before, where the From can be chosen (in
+    // All inboxes it may be another account's message, #1089 self-review).
+    val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
+    val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
+    val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
+    val composeTo by rememberUpdatedState(onComposeTo)
+    val open = state as? MessageState.Ready
+    // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
+    LaunchedEffect(open?.message?.id, unsubscribeSent) {
+        open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
+    }
+    val mailto = open?.unsubscribe?.mailto
+    val body = mailto?.body.orEmpty()
+    val unsubscribeEmail =
+        if (mailto != null &&
+            accountLabel != null &&
+            body.length <= MAX_DIRECT_BODY &&
+            folders.any { it.id == open.message.folderId }
+        ) {
+            // A blank subject is sent and shown as "unsubscribe" (#1089 review).
+            val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
+            val prefill = ComposePrefill(mailto.address, subject, body)
+            UnsubscribeEmail(
+                from = accountLabel,
+                subject = prefill.subject,
+                body = body,
+                onSend = { unsubscriber.send(open.message.id, accountId, prefill) },
+                onEdit = { composeTo(prefill) },
+            )
+        } else {
+            null
+        }
+
+    // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
+    val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
+    confirmForGood?.let { asked ->
+        DeleteThisForGoodDialog(
+            onConfirm = { viewModel.deleteForGood(asked, accountId) },
+            onDismiss = viewModel::cancelDeleteForGood,
+        )
+    }
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
+    val shown by rememberUpdatedState(onShownId)
+    LaunchedEffect(viewModel) { viewModel.shownId.collect { shown(it) } }
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
     // Leaving drops a link tap still waiting for the settings (#696 review).
     DisposableEffect(viewModel) {
@@ -157,7 +217,7 @@ fun MessageScreen(
         viewModel.effects.collect { effect ->
             when (effect) {
                 MessageEffect.Close -> back()
-                MessageEffect.Left -> left()
+                is MessageEffect.Left -> left(effect.messageId)
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(
@@ -267,6 +327,7 @@ fun MessageScreen(
         },
         snackbar = snackbar,
         folders = folders,
+        onOpenFolder = onOpenFolder,
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
             onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
@@ -294,6 +355,8 @@ fun MessageScreen(
                     },
             ),
         onUnsubscribe = viewModel::unsubscribe,
+        unsubscribeEmail = unsubscribeEmail,
+        unsubscribeSending = open?.message?.id in unsubscribeSending,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
         inlinePart = viewModel::inlinePart,
@@ -315,9 +378,13 @@ fun MessageContent(
     actions: MessageActions = MessageActions(),
     onReply: (ReplyKind) -> Unit = {},
     onUnsubscribe: () -> Unit = {},
+    unsubscribeEmail: UnsubscribeEmail? = null,
+    unsubscribeSending: Boolean = false,
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
+    /** Opens the folder the message was found to have moved to (#979). */
+    onOpenFolder: (Long) -> Unit = {},
 ) {
     Scaffold(
         modifier =
@@ -329,7 +396,7 @@ fun MessageContent(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (state is MessageState.Ready) ReplyBar(onReply) },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {},
                 actions = {
                     if (state is MessageState.Ready) {
@@ -362,10 +429,26 @@ fun MessageContent(
                 is MessageState.Failed ->
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(errorText(state.kind)))
+                            val movedTo = state.movedTo?.let { id -> folders.find { it.id == id } }
+                            if (movedTo != null) {
+                                val name = folderName(movedTo)
+                                val text =
+                                    when (state.kind) {
+                                        SyncErrorKind.MESSAGE_IN_TRASH -> R.string.message_in_trash
+                                        SyncErrorKind.MESSAGE_IN_SPAM -> R.string.message_in_spam
+                                        else -> R.string.message_moved_to
+                                    }
+                                Text(stringResource(text, name))
+                                // Opens that folder's list, never the message there (#979, #980).
+                                TextButton(onClick = { onOpenFolder(movedTo.id) }) {
+                                    Text(stringResource(R.string.message_go_to_folder, name))
+                                }
+                            } else {
+                                Text(stringResource(errorText(state.kind)))
+                            }
                             // Moved or deleted (#748): Back first; Retry stays, as a server hiccup can look the
                             // same (#962 review).
-                            if (state.kind == SyncErrorKind.MESSAGE_GONE) {
+                            if (state.kind in GONE_KINDS) {
                                 TextButton(onClick = onBack) { Text(stringResource(R.string.message_gone_back)) }
                             }
                             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
@@ -378,6 +461,8 @@ fun MessageContent(
                         inlinePart,
                         onOpenLink,
                         onUnsubscribe,
+                        unsubscribeEmail,
+                        unsubscribeSending,
                         onUnsnooze,
                         onOpenAttachment,
                         onSaveAttachment,
@@ -394,6 +479,8 @@ private fun Message(
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
     onUnsubscribe: () -> Unit,
+    unsubscribeEmail: UnsubscribeEmail?,
+    unsubscribeSending: Boolean,
     onUnsnooze: () -> Unit,
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
@@ -402,7 +489,9 @@ private fun Message(
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Headers(message)
         DisplayNameBanner(message.senderCheck?.displayNameWarning)
-        state.unsubscribe?.let { UnsubscribeAction(it, state.unsubscribing, onUnsubscribe) }
+        state.unsubscribe?.let {
+            UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
+        }
         state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
         val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
         if (trackers.isNotEmpty()) TrackersIndicator(trackers)
@@ -566,6 +655,7 @@ private fun HeaderLine(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
     Surface(
@@ -573,15 +663,19 @@ private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = MaterialTheme.shapes.medium,
     ) {
-        Row(
-            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // Text and button at their natural widths, the button at the end of the line; when both don't fit, the
+        // button takes a line of its own, at its start, so neither is squeezed into a narrow column at large
+        // text (#995). No
+        // weights: FlowRow would fit a weighted item by its longest word and squeeze it (#1048 self-review).
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.message_remote_hidden),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
         }
@@ -663,10 +757,12 @@ private fun formatSize(
 ): String = Formatter.formatShortFileSize(context, size.coerceAtMost(Long.MAX_VALUE.toULong()).toLong())
 
 /** Reply, Reply all and Forward, along the bottom of an open message. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReplyBar(onReply: (ReplyKind) -> Unit) {
+internal fun ReplyBar(onReply: (ReplyKind) -> Unit) {
     Surface(tonalElevation = 2.dp) {
-        Row(
+        // A button that doesn't fit moves to a second line rather than being squeezed ("Forwa / rd", #995).
+        FlowRow(
             Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
@@ -684,8 +780,29 @@ private fun ReplyButton(
     onClick: () -> Unit,
 ) {
     TextButton(onClick = onClick) {
-        Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(18.dp))
-        Text(stringResource(label), modifier = Modifier.padding(start = 8.dp))
+        // The icon above the label when they don't fit side by side (a narrow screen at a large font size, or a
+        // long translation): both stay, and the label is never squeezed mid-word (#1050).
+        BoxWithConstraints {
+            val text = stringResource(label)
+            val measurer = rememberTextMeasurer()
+            val style = LocalTextStyle.current
+            val density = LocalDensity.current
+            // Measured once per label, style and density (a font-scale change is a new density), not on every pass
+            // (#1106 self-review and review).
+            val measured = remember(text, style, measurer, density) { measurer.measure(text, style).size.width }
+            val wide = with(density) { measured.toDp() }
+            if (!stacksIcon(wide, maxWidth)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
+                    Text(text, modifier = Modifier.padding(start = REPLY_GAP))
+                }
+            } else {
+                Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
+                    Text(text, textAlign = TextAlign.Center)
+                }
+            }
+        }
     }
 }
 
@@ -812,3 +929,51 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/** A reply button's icon, and the space between it and its label side by side. */
+private val REPLY_ICON = 18.dp
+private val REPLY_GAP = 8.dp
+
+/** The test tag on a reply button whose icon is stacked above its label (#1050). */
+internal const val REPLY_STACKED = "reply-stacked"
+
+/**
+ * Whether a reply button stacks its icon above its label (#1050): when the label on one line, the icon and the gap
+ * between them are wider than the button may be. In the reply bar's `FlowRow` that is a button wider than the whole
+ * bar; one that merely doesn't fit beside the others moves to the next line instead.
+ */
+internal fun stacksIcon(
+    labelWidth: Dp,
+    maxWidth: Dp,
+): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
+
+/** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
+private const val MAX_DIRECT_BODY = 200
+
+/** Failures where the message isn't where it was: Back comes first (#748, #979). */
+private val GONE_KINDS =
+    setOf(
+        SyncErrorKind.MESSAGE_GONE,
+        SyncErrorKind.MESSAGE_MOVED,
+        SyncErrorKind.MESSAGE_IN_TRASH,
+        SyncErrorKind.MESSAGE_IN_SPAM,
+    )
+
+/** "Delete this message for good?" for the open message (#1068): it's in Trash, so nothing can undo it. */
+@Composable
+private fun DeleteThisForGoodDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.message_delete_forever_title)) },
+        text = { Text(stringResource(R.string.message_delete_forever_text)) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.testTag("delete-for-good")) {
+                Text(stringResource(R.string.bulk_delete_forever_confirm), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.message_move_cancel)) } },
+    )
+}

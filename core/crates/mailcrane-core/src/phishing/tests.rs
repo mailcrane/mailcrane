@@ -333,3 +333,59 @@ fn the_forged_gmail_fixture() {
     assert_eq!(sender_check(&parsed, Some("mx.google.com")).verdict, None);
     assert!(!sender_check(&parsed, Some("mx.google.com")).trusted);
 }
+
+/// #441: a Google account gets Gmail's verdict without the server name setting, by header order;
+/// a forged second mx.google.com header, another account, or the setting behave as decided.
+#[test]
+fn a_google_account_gets_gmails_verdict_without_the_setting() {
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        parse_message(&std::fs::read(&path).expect("fixture")).expect("parses")
+    };
+    let gmail = fixture("auth-gmail.eml");
+    let check = sender_check_for(&gmail, None, true);
+    assert!(check.trusted);
+    assert_eq!(check.verdict, Some(AuthVerdict::Verified));
+    // Not a Google account: nothing without the setting, as before.
+    assert_eq!(sender_check_for(&gmail, None, false).verdict, None);
+    assert_eq!(sender_check(&gmail, None).verdict, None);
+    // The setting still works, and takes priority.
+    assert_eq!(
+        sender_check_for(&gmail, Some("mx.google.com"), false).verdict,
+        Some(AuthVerdict::Verified)
+    );
+    assert_eq!(
+        sender_check_for(&gmail, Some("mx.example.org"), true).verdict,
+        None,
+        "a setting naming another server wins over the Gmail rule"
+    );
+    // Forged layouts give no verdict for a Google account.
+    for name in ["auth-gmail-forged.eml", "auth-gmail-forged-second.eml"] {
+        let check = sender_check_for(&fixture(name), None, true);
+        assert!(!check.trusted, "{name}");
+        assert_eq!(check.verdict, None, "{name}");
+    }
+}
+
+/// #1086 review: for a Gmail account, the default rule still applies when Gmail's own rule finds
+/// nothing, so a message it verified before keeps its chip.
+#[test]
+fn a_google_account_falls_back_to_the_default_rule() {
+    let raw = b"Authentication-Results: mx.google.com; dkim=pass header.d=example.net; dmarc=pass header.from=example.net\r\n\
+        Received: from mail.example.net (mail.example.net [192.0.2.10]) by mx.google.com with ESMTPS id 1; Thu, 26 Nov 2026 14:29:59 -0800\r\n\
+        From: Ana <ana@example.net>\r\nTo: bob@example.com\r\nSubject: Hi\r\n\r\nHello\r\n";
+    let parsed = parse_message(raw).expect("parses");
+    assert_eq!(
+        sender_check(&parsed, None).verdict,
+        Some(AuthVerdict::Verified),
+        "as before"
+    );
+    assert_eq!(
+        sender_check_for(&parsed, None, true).verdict,
+        Some(AuthVerdict::Verified),
+        "still, for a Google account"
+    );
+}

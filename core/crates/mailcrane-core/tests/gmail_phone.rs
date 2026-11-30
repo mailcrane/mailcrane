@@ -242,6 +242,10 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              DROP TABLE local_colour_notice;
              DROP TABLE local_colours;
              ALTER TABLE messages DROP COLUMN local_keywords_json;
+             ALTER TABLE messages DROP COLUMN local_kept_session;
+             ALTER TABLE pending_op_messages DROP COLUMN in_mirror;
+             ALTER TABLE pending_op_messages DROP COLUMN kept_here;
+             ALTER TABLE pending_op_messages DROP COLUMN kept_header;
              DROP TABLE flags_owed;
              DROP TABLE sign_in_needed;
              DROP TABLE held_syncs;
@@ -253,6 +257,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE drafts DROP COLUMN rich_json;
              ALTER TABLE drafts DROP COLUMN forward_of;
              ALTER TABLE outbox DROP COLUMN rich_json;
+             DROP TABLE trusted_image_senders;
              PRAGMA user_version = 15;",
         )
         .expect("back to v15 with partial rows");

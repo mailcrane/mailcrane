@@ -1,0 +1,10 @@
+Authentication-Results: mx1.example.org; spf=pass smtp.mailfrom=example.net; dkim=pass header.d=example.net; dmarc=pass header.from=example.net
+Received: from out.example.net by mx2.example.org with ESMTPS; Wed, 25 Nov 2026 08:00:00 +0000
+From: Ana <Ana@Example.NET>
+To: bob@example.org
+Subject: Trusted images: pass
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Message-ID: <ti-pass@example.net>
+Content-Type: text/html; charset=utf-8
+
+<p>Hi</p><img src="https://images.example.net/a.png"><img src="https://images.example.net/open.gif" width="1" height="1">

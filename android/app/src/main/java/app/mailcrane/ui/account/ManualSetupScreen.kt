@@ -32,7 +32,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,6 +64,8 @@ import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -80,7 +81,8 @@ fun ManualSetupScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     // Sign in with Google (M3-02): the browser's answer comes back through the redirect activity.
-    LaunchedEffect(viewModel) { OAuthSignIn.results.collect(viewModel::onGoogleResult) }
+    // A result that arrived while the screen was recreated is still there to take (#1150).
+    LaunchedEffect(viewModel) { OAuthSignIn.pending.collect(viewModel::onPending) }
     // Back from the browser with no redirect (the tab was closed): after a moment, stop waiting.
     val scope = rememberCoroutineScope()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -120,8 +122,11 @@ fun ManualSetupScreen(
                 onSetUpManually = viewModel::setUpManually,
                 onSignInWithGoogle = {
                     viewModel.startGoogleSignIn()?.let { (provider, email) ->
-                        if (!OAuthSignIn.start(context, provider, email)) {
+                        val attempt = OAuthSignIn.start(context, provider, email)
+                        if (attempt == null) {
                             viewModel.onGoogleResult(OAuthResult.Failed(null))
+                        } else {
+                            viewModel.googleStarted(attempt)
                         }
                     }
                 },
@@ -172,7 +177,7 @@ internal fun ManualFormContent(
 ) {
     val enabled = !state.checking
     Scaffold(
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.setup_title)) }) },
+        topBar = { MailcraneTopBar(title = { Text(stringResource(R.string.setup_title)) }) },
     ) { padding ->
         Column(
             modifier =
@@ -279,6 +284,8 @@ internal fun ManualFormContent(
                 OutlinedButton(
                     onClick = actions.onSignInWithGoogle,
                     enabled = enabled,
+                    // The 3:1 outline the other setup buttons have (WCAG 1.4.11, #395, #1001).
+                    border = outlinedButtonBorder(enabled),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.setup_google_sign_in)) }
             }

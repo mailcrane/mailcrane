@@ -1,5 +1,7 @@
 """Tests for scripts/pr_checks.py (#606). Run by `cargo xtask ci`'s design step."""
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -8,6 +10,19 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pr_checks  # noqa: E402
+
+
+def run_quiet(argv):
+    """pr_checks.main(argv) with its output captured, as (exit code, stdout).
+
+    A failing check prints a GitHub Actions `::error::` annotation, which is right for a real check but
+    turns into a red error in the CI log when a self-test does it on purpose (#1011: dev1 chased two such
+    errors inside a passing step). The tests read the annotation here instead, so a passing run shows none.
+    """
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = pr_checks.main(list(argv))
+    return code, out.getvalue()
 
 
 class LabelTests(unittest.TestCase):
@@ -78,7 +93,8 @@ class QaGateTests(unittest.TestCase):
 
 class MainTests(unittest.TestCase):
     def run_main(self, *argv):
-        return pr_checks.main(list(argv))
+        code, self.last_output = run_quiet(argv)
+        return code
 
     def test_a_push_to_the_prs_app_code_makes_qa_stale(self):
         pr = ["android/app/src/main/kotlin/a/Inbox.kt", "android/app/src/test/kotlin/a/InboxTest.kt"]
@@ -99,17 +115,278 @@ class MainTests(unittest.TestCase):
             files = f.name
         try:
             self.assertEqual(self.run_main("fragment", files, json.dumps([])), 1)
+            # A real failing check still annotates: the line is there, only kept out of the log.
+            self.assertTrue(self.last_output.startswith("::error::"), self.last_output)
+            self.assertIn("changelog fragment", self.last_output)
             self.assertEqual(self.run_main("fragment", files, json.dumps(["no-changelog"])), 0)
+            self.assertNotIn("::error::", self.last_output)
             self.assertEqual(self.run_main("labels", files), 0)
         finally:
             os.unlink(files)
         self.assertEqual(self.run_main("qa-gate", json.dumps(["needs-qa"])), 1)
+        self.assertIn("::error::Waiting for QA", self.last_output)
         self.assertEqual(self.run_main("qa-gate", json.dumps(["needs-qa", "qa-verified"])), 0)
         self.assertEqual(self.run_main("nonsense"), 2)
+        self.assertEqual(self.run_main("--warn"), 2)
+
+    def test_the_new_commands_and_warn(self):
+        d = tempfile.mkdtemp()
+
+        def put(name, text):
+            path = os.path.join(d, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            return path
+
+        m = "core/crates/mailcrane-store/migrations/"
+        status = put("status.txt", "A\t" + m + "0037_b.sql\nM\tcore/crates/mailcrane-mime/src/auth.rs\n")
+        body = put("body.md", "Closes #5\n")
+        diff = put("diff.txt", "")
+        main = put("main.txt", m + "0036_a.sql\n")
+        prs = put("prs.json", json.dumps({"complete": True, "prs": [{"number": 1, "added": [m + "0037_c.sql"]}]}))
+        cut = put("cut.json", json.dumps({"complete": False, "prs": []}))
+        comments = put("comments.json", json.dumps([]))
+        self.assertEqual(self.run_main("path-table", status, body, "false", diff, "[]", "someone"), 1)
+        self.assertEqual(self.run_main("--warn", "path-table", status, body, "false", diff, "[]", "x"), 0)
+        self.assertEqual(self.run_main("fixture", status, "[]", body), 1)
+        self.assertEqual(self.run_main("--warn", "fixture", status, "[]", body), 0)
+        self.assertEqual(self.run_main("closes", body), 0)
+        self.assertEqual(self.run_main("spec-paths", comments, "fleet"), 0)
+        self.assertEqual(self.run_main("migration-clash", "2", status, main, prs), 1)
+        self.assertEqual(self.run_main("migration-clash", "1", status, main, prs), 0)
+        self.assertEqual(self.run_main("migration-clash", "2", status, main, cut), 0, "a cut list only warns")
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+STRUCT_DIFF = """diff --git a/core/crates/mailcrane-store/src/model.rs b/core/crates/mailcrane-store/src/model.rs
+--- a/core/crates/mailcrane-store/src/model.rs
++++ b/core/crates/mailcrane-store/src/model.rs
+@@ -1,20 +1,24 @@
+ /// A draft.
+ pub struct Draft {
+     pub id: DraftId,
++    pub priority: Priority,
+     pub body: String,
+     inner: Inner,
++    hidden: bool,
+ }
+ impl Draft {
++    pub fn priority(&self) -> Priority { self.priority }
+ }
+ pub enum State {
+     Open,
++    Snoozed { until: i64 },
+     Closed,
+ }
++pub struct Brand {
++    pub new_field: u8,
++}
+"""
+
+MIG = "core/crates/mailcrane-store/migrations/"
+TABLE = "## Path coverage (rule 123)\n\n| path | test |\n|---|---|\n| drafts save/get | drafts::tests::priority_round_trips |\n"
+
+
+class NewFieldTests(unittest.TestCase):
+    def test_new_pub_fields_and_variants_on_existing_items_are_found(self):
+        self.assertEqual(
+            pr_checks.new_fields(STRUCT_DIFF),
+            [
+                ("core/crates/mailcrane-store/src/model.rs", "pub priority: Priority,"),
+                ("core/crates/mailcrane-store/src/model.rs", "Snoozed { until: i64 },"),
+            ],
+            "a private field, a method and a whole new struct don't count",
+        )
+
+    def test_other_crates_and_test_files_are_ignored(self):
+        for path in (
+            "core/crates/mailcrane-mime/src/model.rs",
+            "core/crates/mailcrane-store/tests/repo.rs",
+            "core/crates/mailcrane-core/src/sync/incremental_tests.rs",
+        ):
+            diff = STRUCT_DIFF.replace("core/crates/mailcrane-store/src/model.rs", path)
+            self.assertEqual(pr_checks.new_fields(diff), [], path)
+
+    def test_a_brace_in_a_string_or_comment_doesnt_end_the_struct(self):
+        diff = (
+            "+++ b/core/crates/mailcrane-core/src/a.rs\n"
+            " pub struct A {\n"
+            '     pub label: &\'static str, // "}" closes nothing\n'
+            "+    pub colour: Colour,\n"
+            " }\n"
+        )
+        self.assertEqual(len(pr_checks.new_fields(diff)), 1)
+
+    def test_a_changed_field_or_variant_isnt_new(self):
+        # #1101 review: a type change, a reformatted variant and a reorder add no name.
+        diff = (
+            "+++ b/core/crates/mailcrane-store/src/a.rs\n"
+            " pub struct A {\n"
+            "-    pub id: u32,\n"
+            "+    pub id: u64,\n"
+            "     pub name: String,\n"
+            "-    pub kept: bool,\n"
+            "+    pub kept: bool,\n"
+            " }\n"
+            " pub enum S {\n"
+            "-    Open,\n"
+            "+    Open { since: i64 },\n"
+            " }\n"
+        )
+        self.assertEqual(pr_checks.new_fields(diff), [])
+
+    def test_an_edited_header_and_an_attribute_still_count(self):
+        diff = (
+            "+++ b/core/crates/mailcrane-core/src/a.rs\n"
+            "-pub struct A {\n"
+            "+pub struct A<'a> {\n"
+            "     pub id: u32,\n"
+            "+    pub label: &'a str,\n"
+            " }\n"
+            " pub enum S {\n"
+            "     Open,\n"
+            "+    #[default] Snoozed,\n"
+            " }\n"
+        )
+        self.assertEqual(
+            [line for _, line in pr_checks.new_fields(diff)],
+            ["pub label: &'a str,", "#[default] Snoozed,"],
+        )
+
+
+class PathTableTests(unittest.TestCase):
+    MIGRATION = ["A\t" + MIG + "0037_x.sql", "M\tcore/crates/mailcrane-store/src/repo.rs"]
+
+    def problem(self, status=None, body="", spec=False, diff="", labels=(), author=""):
+        return pr_checks.path_table_problem(
+            self.MIGRATION if status is None else status, body, spec, diff, set(labels), author
+        )
+
+    def test_the_spec_table(self):
+        self.assertIn("store migration", self.problem(), "migration added, no section")
+        header_only = "## Path coverage\n\n| path | test |\n|---|---|\n"
+        self.assertIsNotNone(self.problem(body=header_only), "only the header and separator")
+        for empty in ("TODO", "-", "", "n/a", "?", "`TODO`"):
+            body = f"## Path coverage\n\n| path | test |\n|---|---|\n| send | {empty} |\n"
+            self.assertIsNotNone(self.problem(body=body), f"last cell {empty!r}")
+        self.assertIsNone(self.problem(body=TABLE), "a row naming a test")
+        self.assertIsNone(self.problem(body=TABLE.replace("## Path", "### Path")), "### heading")
+        bare = "## Path coverage\n\npath | test\n---|---\nsend | outbox::tests::sends\n"
+        self.assertIsNone(self.problem(body=bare), "a table without outer pipes (#1101 review)")
+        self.assertIsNotNone(self.problem(body="<!--\n" + TABLE + "-->\n"), "only inside a comment")
+        for st in ("M", "D"):
+            self.assertIsNone(self.problem(status=[f"{st}\t{MIG}0003_x.sql"]), f"a migration {st}")
+        self.assertIn("spec", self.problem(status=["M\tcore/x.rs"], spec=True), "spec_paths, no migration")
+        self.assertIsNone(self.problem(status=["A\t" + MIG + "0037_x.sql", "M\tdocs/a.md"][1:], spec=True))
+
+    def test_docs_only_and_renovate_are_exempt(self):
+        self.assertIsNone(self.problem(status=["M\tdocs/fleet.md", "A\tREADME.md"], spec=True))
+        self.assertIsNone(self.problem(author="app/renovate"))
+        many = ["M\tdocs/x%d.md" % k for k in range(100)]
+        self.assertIsNotNone(self.problem(status=many, spec=True), "100 files may be cut short")
+
+    def test_the_field_trigger_and_its_label(self):
+        status = ["M\tcore/crates/mailcrane-store/src/model.rs"]
+        self.assertIn("field or variant", self.problem(status=status, diff=STRUCT_DIFF))
+        self.assertIn("no-new-field", self.problem(status=status, diff=STRUCT_DIFF))
+        self.assertIsNone(self.problem(status=status, diff=STRUCT_DIFF, labels=["no-new-field"]))
+        self.assertIsNone(self.problem(status=status, diff=STRUCT_DIFF, body=TABLE))
+        # The label waives only the field heuristic, never a migration.
+        self.assertIsNotNone(self.problem(labels=["no-new-field"]))
+
+    def test_the_problem_says_how_to_rerun(self):
+        self.assertIn("gh run rerun", self.problem())
+
+
+class SpecPathsTests(unittest.TestCase):
+    def test_closing_issues(self):
+        body = "Closes #12\nFixes #13, resolves #14\n<!-- Closes #99 -->\nCloses #15\nCloses #16\nCloses #12"
+        self.assertEqual(pr_checks.closing_issues(body), ["12", "13", "14", "15"])
+
+    def test_only_the_fleet_accounts_spec_comment_counts(self):
+        spec = {"user": {"login": "fleet"}, "body": "**mailbot.spec: spec.**\n\n**Paths (rule 123)**\n- drafts"}
+        self.assertTrue(pr_checks.spec_lists_paths([spec], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([dict(spec, user={"login": "someone"})], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([dict(spec, body="**mailbot.lead:** **Paths (rule 123)**")], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([dict(spec, body="**mailbot.spec:** no marker")], "fleet"))
+        self.assertFalse(pr_checks.spec_lists_paths([spec], ""), "no fleet account: nothing counts")
+        marked = dict(spec, body="<!-- mailcrane:spec -->\nSpec for this.\n\n**Paths (rule 123)**\n- send")
+        self.assertTrue(pr_checks.spec_lists_paths([marked], "fleet"), "the spec marker counts too")
+
+
+class FixtureTests(unittest.TestCase):
+    SRC = "M\tcore/crates/mailcrane-mime/src/auth.rs"
+
+    def test_the_spec_cases(self):
+        self.assertIsNone(pr_checks.fixture_problem(["M\tcore/crates/mailcrane-mime/tests/parse.rs"], set(), ""))
+        self.assertIsNone(pr_checks.fixture_problem([self.SRC, "A\ttests/fixtures/mime/x.eml"], set(), ""))
+        self.assertIsNone(pr_checks.fixture_problem([self.SRC, "M\ttests/fixtures/mime/y.eml"], set(), ""))
+        self.assertIn("fixture", pr_checks.fixture_problem([self.SRC, "D\ttests/fixtures/mime/x.eml"], set(), ""))
+        self.assertIn("No fixture", pr_checks.fixture_problem([self.SRC], {"no-fixture"}, ""))
+        self.assertIn("No fixture", pr_checks.fixture_problem([self.SRC], {"no-fixture"}, "No fixture: short"))
+        self.assertIn("isn't labelled", pr_checks.fixture_problem([self.SRC], set(), "No fixture: a long enough reason"))
+        self.assertIsNone(
+            pr_checks.fixture_problem(
+                [self.SRC],
+                {"no-fixture"},
+                "No fixture: refactor, no behaviour change; the oracle is the parser-equivalence test",
+            )
+        )
+
+    def test_the_sanitiser_and_other_crates_dont_count(self):
+        for path in (
+            "core/crates/mailcrane-mime/src/sanitize.rs",
+            "core/crates/mailcrane-mime/src/sanitize/visible.rs",
+            "core/crates/mailcrane-mime/src/auth/tests.rs",
+            "core/crates/mailcrane-core/src/phishing.rs",
+        ):
+            self.assertIsNone(pr_checks.fixture_problem(["M\t" + path], set(), ""), path)
+
+
+class MigrationClashTests(unittest.TestCase):
+    MAIN = [MIG + "0035_draft_attachments.sql", MIG + "0036_trusted_image_senders.sql"]
+
+    def test_the_younger_pr_fails_and_is_told_the_next_free_number(self):
+        others = [{"number": 1027, "added": [MIG + "0037_colour.sql"]}, {"number": 1050, "added": [MIG + "0038_x.sql"]}]
+        later = pr_checks.migration_clash_problem(1040, [MIG + "0037_other.sql"], others, self.MAIN)
+        self.assertIn("#1027 already uses 0037", later)
+        self.assertIn("0039", later, "after main's 0036 and the open PRs' 0037 and 0038")
+        older = [{"number": 1040, "added": [MIG + "0037_other.sql"]}]
+        self.assertIsNone(pr_checks.migration_clash_problem(1027, [MIG + "0037_colour.sql"], older, self.MAIN))
+
+    def test_two_younger_prs_are_told_different_numbers(self):
+        # #1101 review: pr-sweep's plan, in PR order after the unbroken run.
+        others = lambda me: [o for o in (
+            {"number": 1027, "added": [MIG + "0037_colour.sql"]},
+            {"number": 1040, "added": [MIG + "0037_a.sql"]},
+            {"number": 1045, "added": [MIG + "0037_b.sql"]},
+        ) if o["number"] != me]
+        a = pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], others(1040), self.MAIN)
+        b = pr_checks.migration_clash_problem(1045, [MIG + "0037_b.sql"], others(1045), self.MAIN)
+        self.assertIn("to 0038", a)
+        self.assertIn("to 0039", b)
+        # Past a gap: an open PR at 0040 doesn't push the suggestion past it.
+        gap = others(1040) + [{"number": 1050, "added": [MIG + "0040_x.sql"]}]
+        self.assertIn("to 0038", pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], gap, self.MAIN))
+        # Without main's list, no number: pr-sweep's row.
+        self.assertIn("pr-sweep", pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], others(1040)))
+
+    def test_29_novembers_clash_replayed(self):
+        # #950 and #978 both added 0033 on 29 Nov: the younger, #978, fails; #950 passes.
+        a950 = [MIG + "0033_draft_priority.sql"]
+        a978 = [MIG + "0033_trusted_image_senders.sql"]
+        self.assertIn("#950 already uses 0033", pr_checks.migration_clash_problem(978, a978, [{"number": 950, "added": a950}]))
+        self.assertIsNone(pr_checks.migration_clash_problem(950, a950, [{"number": 978, "added": a978}]))
+
+    def test_no_clash_cases(self):
+        others = [{"number": 1027, "added": [MIG + "0037_colour.sql"]}]
+        self.assertIsNone(pr_checks.migration_clash_problem(1040, [], others), "adds no migration")
+        self.assertIsNone(pr_checks.migration_clash_problem(1040, [MIG + "0038_y.sql"], others), "different numbers")
+        self.assertIsNone(pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], []), "no other PR")
+        self.assertIsNone(
+            pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], [{"number": 1027, "added": []}]),
+            "the other PR only modifies an old migration (not listed as added)",
+        )
 
 
 class QaStatusGateTests(unittest.TestCase):
@@ -125,8 +402,8 @@ class QaStatusGateTests(unittest.TestCase):
         self.assertIsNone(pr_checks.qa_gate_problem({"area:core"}, qa_passed=False))
 
     def test_the_command_takes_the_status(self):
-        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa", "qa-light"]', "false"]), 1)
-        self.assertEqual(pr_checks.main(["qa-gate", '["needs-qa"]', "true"]), 0)
+        self.assertEqual(run_quiet(["qa-gate", '["needs-qa", "qa-light"]', "false"])[0], 1)
+        self.assertEqual(run_quiet(["qa-gate", '["needs-qa"]', "true"])[0], 0)
 
 
 class QaPassedTests(unittest.TestCase):
@@ -150,3 +427,105 @@ class QaPassedTests(unittest.TestCase):
 
     def test_other_contexts_are_ignored(self):
         self.assertFalse(pr_checks.qa_passed([self.status(context="mailbot-review/cleared")], "fleet-account"))
+
+
+class QueueGateTests(unittest.TestCase):
+    """#1111: a queued fleet PR merges only with review's clearance, and for android/ QA's pass, on its
+    current head, set by the fleet's account."""
+
+    HEAD = "b" * 40
+
+    def pr(self, labels=("fleet",), files=("core/src/lib.rs",)):
+        return {
+            "headRefOid": self.HEAD,
+            "labels": [{"name": n} for n in labels],
+            "files": [{"path": p} for p in files],
+        }
+
+    def status(self, context, state="success", login="fleet-account"):
+        return {"context": context, "state": state, "creator": {"login": login}}
+
+    REVIEW = "mailbot-review/cleared"
+    QA = "mailbot-qa/passed"
+
+    def gate(self, pr, statuses, fleet="fleet-account"):
+        return pr_checks.queue_gate_problem(7, pr, statuses, fleet)
+
+    def test_a_covered_core_pr_passes(self):
+        self.assertIsNone(self.gate(self.pr(), [self.status(self.REVIEW)]))
+
+    def test_clearance_only_on_the_old_head_is_refused(self):
+        # The statuses are the current head's: none there.
+        problem = self.gate(self.pr(), [])
+        self.assertIn("#7: the queued head bbbbbbb has no review clearance", problem)
+        self.assertIn("rule 100", problem)
+
+    def test_an_android_pr_needs_qa_on_this_head(self):
+        pr = self.pr(files=("android/app/src/main/A.kt",))
+        self.assertIn("no QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+        self.assertIsNone(self.gate(pr, [self.status(self.QA), self.status(self.REVIEW)]))
+
+    def test_both_missing_are_named(self):
+        pr = self.pr(files=("android/x.kt",))
+        self.assertIn("review clearance / QA pass", self.gate(pr, []))
+
+    def test_a_list_cut_short_may_hide_android(self):
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 150
+        self.assertIn("QA pass", self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_exactly_100_files_isnt_cut_short(self):
+        # #1116 review: the same rule as merge.ps1, or such a PR would be queued and ejected in turn.
+        pr = self.pr(files=[f"docs/p{i}.md" for i in range(100)])
+        pr["changedFiles"] = 100
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_a_status_set_by_someone_else_doesnt_count(self):
+        problem = self.gate(self.pr(), [self.status(self.REVIEW, login="github-actions[bot]")])
+        self.assertIn("review clearance", problem)
+
+    def test_a_later_failure_takes_the_clearance_back(self):
+        statuses = [self.status(self.REVIEW, state="failure"), self.status(self.REVIEW)]
+        self.assertIn("review clearance", self.gate(self.pr(), statuses))
+
+    def test_a_pr_without_the_fleet_label_isnt_checked(self):
+        self.assertIsNone(self.gate(self.pr(labels=("security",), files=("android/x.kt",)), []))
+
+    def test_taking_the_label_off_doesnt_skip_a_fleet_authors_pr(self):
+        # #1115 review: merge.ps1 decides by author, so the gate does too.
+        pr = self.pr(labels=())
+        pr["author"] = {"login": "fleet-account"}
+        self.assertIn("review clearance", self.gate(pr, []))
+
+    def test_renovate_is_gated_like_merge_ps1_takes_it(self):
+        pr = self.pr(labels=("dependencies",))
+        pr["author"] = {"login": "app/renovate"}
+        self.assertIn("review clearance", self.gate(pr, []))
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
+
+    def test_no_fleet_account_fails_closed_naming_the_variable(self):
+        problem = self.gate(self.pr(), [self.status(self.REVIEW)], fleet="")
+        self.assertIn("FLEET_ACCOUNT", problem)
+        self.assertIn("fails closed", problem)
+
+    def test_the_command_line_fails_on_a_problem(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            pr_path = os.path.join(d, "pr.json")
+            st_path = os.path.join(d, "statuses.json")
+            with open(pr_path, "w", encoding="utf-8") as f:
+                json.dump(self.pr(), f)
+            with open(st_path, "w", encoding="utf-8") as f:
+                json.dump([], f)
+            code, out = run_quiet(["queue-gate", "7", pr_path, st_path, "fleet-account"])
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("::error::"), out)
+            with open(st_path, "w", encoding="utf-8") as f:
+                json.dump([self.status(self.REVIEW)], f)
+            self.assertEqual(run_quiet(["queue-gate", "7", pr_path, st_path, "fleet-account"])[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
