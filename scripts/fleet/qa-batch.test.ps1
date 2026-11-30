@@ -152,6 +152,11 @@ Check ($r.Code -ne 0 -and $r.Out -match 'even console port') 'a local emulator o
 # 4b. the real emulator list is vm1 alone (VM 104 is gone), and the delete-for-good flow maps to the files it uses
 $realCfg = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'qa-emulators.json') -Raw | ConvertFrom-Json
 Check (@($realCfg.emulators).Count -eq 1 -and $realCfg.emulators[0].name -eq 'vm1') 'qa-emulators.json lists vm1 only'
+$realScreens = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../../android/maestro/screens.json') -Raw | ConvertFrom-Json
+foreach ($f in 'MessageListScreen.kt', 'MessageListViewModel.kt', 'SelectionBar.kt', 'ThreadRow.kt') {
+    $rule = @($realScreens.paths | Where-Object { $_.match -like "*/$f" })
+    Check ($rule.Count -eq 1 -and @($rule[0].flows) -contains 'delete-for-good') "$f maps to the delete-for-good flow"
+}
 # 5. a dry run runs nothing
 $r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
 Check ($r.Code -eq 0 -and $r.Out -match "head $sha1" -and $r.Out -match 'screencap -> qa-artifacts/1/message-dark.png') 'the dry run shows the head and the screenshot set'

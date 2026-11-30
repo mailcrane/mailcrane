@@ -14,6 +14,9 @@
     { "match": "android/app/src/main/**/ui/messagelist/**", "screens": ["inbox"] },
     { "match": "android/app/src/main/**/ui/messagelist/SelectionBar.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/SwipeActions.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/messagelist/ThreadRow.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/messagelist/MessageRow.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/messagelist/DragSelect.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/MessageListScreen.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
     { "match": "android/app/src/main/**/ui/messagelist/MessageListViewModel.kt", "screens": ["inbox"], "flows": ["delete-for-good"] }
   ]

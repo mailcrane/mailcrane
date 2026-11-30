@@ -257,12 +257,14 @@ $procs = @{}
 $failed = 0
 
 # Stops an emulator this run booted: `emu kill`, and the process itself if that didn't do it (after a boot
-# timeout adb may not know the emulator yet, so `emu kill` can fail silently).
+# timeout adb may not know the emulator yet, so `emu kill` can fail silently). It stops one this run booted
+# even under -KeepRunning when that emulator never passed the check: nothing is kept that wasn't verified.
 function Stop-Booted([string] $Serial) {
     Adb $Serial @('emu', 'kill') | Out-Null
     $proc = $procs[$Serial]
     if ($proc) {
-        if (-not $proc.WaitForExit(15000)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        # emulator.exe may be a launcher with a qemu child: kill the whole tree.
+        if (-not $proc.WaitForExit(15000)) { Invoke-Native 'taskkill' @('/T', '/F', '/PID', "$($proc.Id)") | Out-Null }
     }
 }
 
