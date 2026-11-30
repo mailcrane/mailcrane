@@ -174,47 +174,82 @@ def _code_part(line):
     return "".join(out)
 
 
-_PUB_ITEM = re.compile(r"^\s*pub\s+(struct|enum)\s+\w+")
-_FIELD = re.compile(r"^\s*pub\s+[a-z_][a-z0-9_]*\s*:")
-_VARIANT = re.compile(r"^\s*[A-Z][A-Za-z0-9]*\s*(,|\{|\(|=|$)")
+_PUB_ITEM = re.compile(r"^\s*pub\s+(struct|enum)\s+(\w+)")
+_ATTRS = re.compile(r"^\s*(#\[[^\]]*\]\s*)+")
+_FIELD = re.compile(r"^\s*pub\s+([a-z_][a-z0-9_]*)\s*:")
+_VARIANT = re.compile(r"^\s*([A-Z][A-Za-z0-9]*)\s*(,|\{|\(|=|$)")
+
+
+def _member(kind, code):
+    """The field or variant name a line of a `pub struct`/`pub enum` body declares, or None."""
+    code = _ATTRS.sub("", code)
+    m = (_FIELD if kind == "struct" else _VARIANT).match(code)
+    return m.group(1) if m else None
 
 
 def new_fields(diff):
     """The `pub` fields and `pub enum` variants a whole-file diff adds in RULE_123_DIRS, as
-    (path, line) pairs. Reads each file's lines (context and added) to know which `pub struct` or
-    `pub enum` body a line sits in, one level deep; test files are skipped. A whole new struct or
-    enum (its header added too) is a new type, not a new field on a model, so it doesn't count."""
+    (path, line) pairs. Compared by name, not by line (#1101 review): a field whose type changed, a
+    reformatted variant or a reorder isn't new; only a name the item didn't have before is. An item
+    is new when the old file had no item of that name (a header edited to add a generic still
+    counts as the same item); a whole new type isn't a new field on a model. Test files are skipped;
+    attributes before a variant (`#[default] Snoozed,`) are read past."""
     found = []
-    path = None
-    kind, depth, new_item = None, 0, False
+    files = []
+    path, lines = None, []
     for raw in (diff or "").splitlines():
         if raw.startswith("+++ "):
+            if path:
+                files.append((path, lines))
             name = raw[4:].strip()
             name = name[2:] if name.startswith("b/") else name
             path = name if name.startswith(RULE_123_DIRS) and not _is_rust_test(name) else None
-            kind, depth = None, 0
+            lines = []
             continue
         if path is None or raw.startswith(("---", "@@", "diff ", "index ", "\\")):
             continue
-        if raw.startswith("-"):
-            continue
-        added = raw.startswith("+")
-        line = raw[1:]
-        code = _code_part(line)
-        if kind is None:
-            m = _PUB_ITEM.match(code)
-            if m and "{" in code:
-                kind, depth = m.group(1), code.count("{") - code.count("}")
-                new_item = added
+        lines.append(raw)
+    if path:
+        files.append((path, lines))
+    for path, lines in files:
+        old_items = set()
+        for raw in lines:
+            if not raw.startswith("+"):
+                m = _PUB_ITEM.match(_code_part(raw[1:]))
+                if m:
+                    old_items.add(m.group(2))
+        kind, name, depth = None, None, 0
+        old_members, added = set(), []
+
+        def close():
+            if kind and name in old_items:
+                found.extend((path, line) for member, line in added if member not in old_members)
+
+        for raw in lines:
+            sign, line = raw[:1], raw[1:]
+            code = _code_part(line)
+            if kind is None:
+                m = _PUB_ITEM.match(code)
+                if m and "{" in code and sign != "-":
+                    kind, name = m.group(1), m.group(2)
+                    depth = code.count("{") - code.count("}")
+                    old_members, added = set(), []
+                    if depth <= 0:
+                        kind = None
+                continue
+            if depth == 1:
+                member = _member(kind, code)
+                if member:
+                    if sign == "+":
+                        added.append((member, line.strip()))
+                    else:
+                        old_members.add(member)
+            if sign != "-":
+                depth += code.count("{") - code.count("}")
                 if depth <= 0:
-                    kind = None
-            continue
-        if added and depth == 1 and not new_item:
-            if (kind == "struct" and _FIELD.match(code)) or (kind == "enum" and _VARIANT.match(code)):
-                found.append((path, line.strip()))
-        depth += code.count("{") - code.count("}")
-        if depth <= 0:
-            kind, depth = None, 0
+                    close()
+                    kind, depth = None, 0
+        close()
     return found
 
 
@@ -240,9 +275,10 @@ def has_path_table(body):
         t = line.strip()
         if t.startswith("#"):
             break
-        if not t.startswith("|"):
+        # GitHub tables may leave out the outer pipes (#1101 review): any line with a `|` counts.
+        if "|" not in t:
             continue
-        if re.fullmatch(r"\|?(\s*:?-+:?\s*\|)+\s*(:?-+:?)?\s*\|?", t):
+        if re.fullmatch(r"\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?", t):
             past_rule = True
         elif past_rule:
             cells = _cells(t)
@@ -280,14 +316,16 @@ def closing_issues(body):
 
 
 def spec_lists_paths(comments, fleet):
-    """Whether one of these issue comments is spec's, by the fleet account, with the
-    `**Paths (rule 123)**` marker. Anyone else's comment never counts: the repository is public."""
+    """Whether one of these issue comments is spec's (opening `**mailbot.spec`, or holding the
+    `<!-- mailcrane:spec -->` marker), by the fleet account, with the `**Paths (rule 123)**` line. Anyone else's comment never counts: the repository is public."""
     if not fleet:
         return False
     for c in comments or []:
         login = ((c.get("user") or {}).get("login")) or ""
         body = c.get("body") or ""
-        if login != fleet or not body.lstrip().startswith("**mailbot.spec"):
+        # A spec comment opens with spec's bold name, or holds the marker pr-sweep and label-ready read.
+        is_spec = body.lstrip().startswith("**mailbot.spec") or "<!-- mailcrane:spec -->" in body
+        if login != fleet or not is_spec:
             continue
         if any(l.lstrip().startswith(SPEC_PATHS_MARKER) for l in body.splitlines()):
             return True
@@ -373,30 +411,72 @@ def _numbers(paths):
     return out
 
 
+def _migration_plan(main_migrations, adds):
+    """pr-sweep's MIGRATION CLASH plan (Get-MigrationClashes), so the two never disagree: the
+    unbroken run of numbers after main's highest stays (for a number added more than once, the
+    oldest PR's first file keeps it); every other new file takes the next free number after that
+    run, in PR order. `adds` is [(pr, number, file)]. Returns {(pr, file): number to renumber to},
+    or None when main's migrations are unknown."""
+    on_main = _numbers(main_migrations)
+    if not on_main:
+        return None
+    highest = max(on_main)
+    adds = sorted(set(adds), key=lambda a: (a[1], a[0], a[2]))
+    keeper = {}
+    nxt = highest + 1
+    while True:
+        first = next((a for a in adds if a[1] == nxt), None)
+        if first is None:
+            break
+        keeper[nxt] = first
+        nxt += 1
+    plan = {}
+    for a in sorted(adds, key=lambda a: (a[0], a[1], a[2])):
+        if keeper.get(a[1]) == a:
+            continue
+        plan[(a[0], a[2])] = nxt
+        nxt += 1
+    return plan
+
+
 def migration_clash_problem(pr, added, others, main_migrations=()):
-    """Why this PR fails the migration-clash check, or None (#1077, rule 126). pr-sweep's plan, so the
-    two never disagree: when open PRs add the same number, the oldest (lowest number) keeps it and
-    only the younger ones fail. `added` is this PR's added migration paths; `others` is
-    [{number, added}] for every other open PR, drafts included. A clash with main isn't checked here:
-    check_migrations.py (#685) fails it."""
-    mine = _numbers(added)
+    """Why this PR fails the migration-clash check, or None (#1077, rule 126): an older open PR
+    (a lower number) adds a migration number this PR adds too. The number it's told to take is
+    pr-sweep's plan, so two younger PRs are never told the same one. `added` is this PR's added
+    migration paths; `others` is [{number, added}] for every other open PR, drafts included. A clash
+    with main isn't checked here: check_migrations.py (#685) fails it."""
+    def entries(number, paths):
+        out = []
+        for p in paths or []:
+            m = _MIGRATION.match(p or "")
+            if m:
+                out.append((number, int(m.group(1)), p[len(MIGRATIONS_DIR):]))
+        return out
+
+    mine = entries(pr, added)
     if not mine:
         return None
-    taken = set(mine) | _numbers(main_migrations)
+    adds = list(mine)
     clashes = []
     for other in others or []:
         number = other.get("number")
-        theirs = _numbers(other.get("added") or [])
-        taken |= theirs
-        if isinstance(number, int) and number < pr:
-            clashes += [(n, number) for n in sorted(mine & theirs)]
+        if not isinstance(number, int) or number == pr:
+            continue
+        theirs = entries(number, other.get("added"))
+        adds += theirs
+        if number < pr:
+            clashes += [(n, number, f) for _, n, f in theirs if n in {m[1] for m in mine}]
     if not clashes:
         return None
-    n, older = min(clashes)
+    n, older, _ = min(clashes)
+    plan = _migration_plan(main_migrations, adds)
+    my_file = next(f for _, num, f in mine if num == n)
+    take = (plan or {}).get((pr, my_file))
+    where = f"Renumber {my_file} to {take:04d}" if take else "Take the number pr-sweep's MIGRATION CLASH row gives"
     return (
         f"#{older} already uses {n:04d} (it's the older PR, so it keeps the number; fleet rule 126). "
-        f"Take the next free number, {max(taken) + 1:04d} (pr-sweep's MIGRATION CLASH row gives it too). "
-        "A push to the older PR doesn't re-run this one, so pr-sweep's row stays the live view."
+        f"{where}, the same plan as pr-sweep's MIGRATION CLASH row. A push to the older PR doesn't "
+        "re-run this one, so pr-sweep's row stays the live view."
     )
 
 

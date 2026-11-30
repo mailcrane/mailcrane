@@ -288,21 +288,10 @@ mod tests {
     /// gap, no duplicate number, no file left out of the list. Two PRs that
     /// both took the next free number fail here at rebase (#525, #685).
     #[test]
-    fn migration_file_numbers_match_their_place_in_the_list() -> R {
+    fn migration_file_numbers_match_their_place_in_the_list() {
+        // Through check_migrations (#1077), whose own cases are below.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_, _>>()?;
-        names.retain(|n| n.ends_with(".sql"));
-        names.sort();
-        assert_eq!(names.len(), MIGRATIONS.len(), "{names:?}");
-        for (i, (name, sql)) in names.iter().zip(MIGRATIONS).enumerate() {
-            let want = format!("{:04}_", i + 1);
-            assert!(name.starts_with(&want), "{name} should start with {want}");
-            let text = std::fs::read_to_string(dir.join(name))?;
-            assert_eq!(&text.as_str(), sql, "{name} is not MIGRATIONS[{i}]");
-        }
-        Ok(())
+        assert_eq!(check_migrations(&dir, MIGRATIONS), Ok(()));
     }
 
     #[test]
@@ -968,6 +957,12 @@ mod tests {
         files.sort();
         for (i, (number, path)) in files.iter().enumerate() {
             let want = u32::try_from(i + 1).map_err(|e| e.to_string())?;
+            if *number < want {
+                return Err(format!(
+                    "a duplicate number: {number:04} ({}), as another file has",
+                    path.display()
+                ));
+            }
             if *number != want {
                 return Err(format!(
                     "a gap: expected {want:04}, found {number:04} ({})",
@@ -989,12 +984,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn the_migrations_folder_and_the_array_agree() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        assert_eq!(check_migrations(&dir, MIGRATIONS), Ok(()));
     }
 
     #[test]
@@ -1022,6 +1011,12 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(gap.contains("expected 0003, found 0004"), "{gap}");
+        std::fs::remove_file(dir.path().join("0004_d.sql"))?;
+        write("0002_c.sql", "c")?;
+        let twice = check_migrations(dir.path(), &["a", "b", "c"])
+            .err()
+            .unwrap_or_default();
+        assert!(twice.contains("a duplicate number: 0002"), "{twice}");
         Ok(())
     }
 }

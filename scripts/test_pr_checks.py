@@ -196,6 +196,42 @@ class NewFieldTests(unittest.TestCase):
         )
         self.assertEqual(len(pr_checks.new_fields(diff)), 1)
 
+    def test_a_changed_field_or_variant_isnt_new(self):
+        # #1101 review: a type change, a reformatted variant and a reorder add no name.
+        diff = (
+            "+++ b/core/crates/mailcrane-store/src/a.rs\n"
+            " pub struct A {\n"
+            "-    pub id: u32,\n"
+            "+    pub id: u64,\n"
+            "     pub name: String,\n"
+            "-    pub kept: bool,\n"
+            "+    pub kept: bool,\n"
+            " }\n"
+            " pub enum S {\n"
+            "-    Open,\n"
+            "+    Open { since: i64 },\n"
+            " }\n"
+        )
+        self.assertEqual(pr_checks.new_fields(diff), [])
+
+    def test_an_edited_header_and_an_attribute_still_count(self):
+        diff = (
+            "+++ b/core/crates/mailcrane-core/src/a.rs\n"
+            "-pub struct A {\n"
+            "+pub struct A<'a> {\n"
+            "     pub id: u32,\n"
+            "+    pub label: &'a str,\n"
+            " }\n"
+            " pub enum S {\n"
+            "     Open,\n"
+            "+    #[default] Snoozed,\n"
+            " }\n"
+        )
+        self.assertEqual(
+            [line for _, line in pr_checks.new_fields(diff)],
+            ["pub label: &'a str,", "#[default] Snoozed,"],
+        )
+
 
 class PathTableTests(unittest.TestCase):
     MIGRATION = ["A\t" + MIG + "0037_x.sql", "M\tcore/crates/mailcrane-store/src/repo.rs"]
@@ -214,6 +250,8 @@ class PathTableTests(unittest.TestCase):
             self.assertIsNotNone(self.problem(body=body), f"last cell {empty!r}")
         self.assertIsNone(self.problem(body=TABLE), "a row naming a test")
         self.assertIsNone(self.problem(body=TABLE.replace("## Path", "### Path")), "### heading")
+        bare = "## Path coverage\n\npath | test\n---|---\nsend | outbox::tests::sends\n"
+        self.assertIsNone(self.problem(body=bare), "a table without outer pipes (#1101 review)")
         self.assertIsNotNone(self.problem(body="<!--\n" + TABLE + "-->\n"), "only inside a comment")
         for st in ("M", "D"):
             self.assertIsNone(self.problem(status=[f"{st}\t{MIG}0003_x.sql"]), f"a migration {st}")
@@ -251,6 +289,8 @@ class SpecPathsTests(unittest.TestCase):
         self.assertFalse(pr_checks.spec_lists_paths([dict(spec, body="**mailbot.lead:** **Paths (rule 123)**")], "fleet"))
         self.assertFalse(pr_checks.spec_lists_paths([dict(spec, body="**mailbot.spec:** no marker")], "fleet"))
         self.assertFalse(pr_checks.spec_lists_paths([spec], ""), "no fleet account: nothing counts")
+        marked = dict(spec, body="<!-- mailcrane:spec -->\nSpec for this.\n\n**Paths (rule 123)**\n- send")
+        self.assertTrue(pr_checks.spec_lists_paths([marked], "fleet"), "the spec marker counts too")
 
 
 class FixtureTests(unittest.TestCase):
@@ -292,6 +332,23 @@ class MigrationClashTests(unittest.TestCase):
         self.assertIn("0039", later, "after main's 0036 and the open PRs' 0037 and 0038")
         older = [{"number": 1040, "added": [MIG + "0037_other.sql"]}]
         self.assertIsNone(pr_checks.migration_clash_problem(1027, [MIG + "0037_colour.sql"], older, self.MAIN))
+
+    def test_two_younger_prs_are_told_different_numbers(self):
+        # #1101 review: pr-sweep's plan, in PR order after the unbroken run.
+        others = lambda me: [o for o in (
+            {"number": 1027, "added": [MIG + "0037_colour.sql"]},
+            {"number": 1040, "added": [MIG + "0037_a.sql"]},
+            {"number": 1045, "added": [MIG + "0037_b.sql"]},
+        ) if o["number"] != me]
+        a = pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], others(1040), self.MAIN)
+        b = pr_checks.migration_clash_problem(1045, [MIG + "0037_b.sql"], others(1045), self.MAIN)
+        self.assertIn("to 0038", a)
+        self.assertIn("to 0039", b)
+        # Past a gap: an open PR at 0040 doesn't push the suggestion past it.
+        gap = others(1040) + [{"number": 1050, "added": [MIG + "0040_x.sql"]}]
+        self.assertIn("to 0038", pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], gap, self.MAIN))
+        # Without main's list, no number: pr-sweep's row.
+        self.assertIn("pr-sweep", pr_checks.migration_clash_problem(1040, [MIG + "0037_a.sql"], others(1040)))
 
     def test_29_novembers_clash_replayed(self):
         # #950 and #978 both added 0033 on 29 Nov: the younger, #978, fails; #950 passes.
