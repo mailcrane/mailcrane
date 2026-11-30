@@ -1207,9 +1207,29 @@ jobs:
             exempt=true
           fi
           if [ "$exempt" != true ]; then
+            # The pattern is main's scripts/fleet/self-review.pattern, which merge.ps1 and pr_checks.py
+            # read too (#1200), fetched as data: main's, not the PR's, so a PR can't loosen it. If it
+            # can't be read, the PR stays a draft.
+            if ! pattern=$(gh api "repos/$REPO/contents/scripts/fleet/self-review.pattern?ref=main" \
+              -H 'Accept: application/vnd.github.raw' | tr -d '\r\n') || [ -z "$pattern" ]; then
+              echo "Can't read main's scripts/fleet/self-review.pattern: stays a draft (#1200)."
+              exit 0
+            fi
             body=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body | perl -0pe 's/<!--.*?-->//gs')
-            if ! printf '%s\n' "$body" | grep -E '^[[:space:]]*Self-review:[[:space:]]*done[[:space:]]*\([0-9]+ findings?, [0-9]+ fixed\)' > /dev/null; then
+            if ! printf '%s\n' "$body" | grep -E -e "$pattern" > /dev/null; then
               echo "No 'Self-review: done (<n> findings, <m> fixed)' line: stays a draft (#981)."
+              # Says the exact form once (#1200): a comment with this marker isn't posted again.
+              marker='<!-- auto-ready:self-review-form -->'
+              if ! gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' | grep -F -e "$marker" > /dev/null; then
+                gh pr comment "$PR" --repo "$REPO" --body "$marker
+          CI is green, but this draft stays a draft: its body needs a line of its own in exactly this form, filled in once your \`/code-review\` of the whole diff has run and its fixes are pushed:
+
+          \`\`\`
+          Self-review: done (<n> findings, <m> fixed)
+          \`\`\`
+
+          For example \`Self-review: done (8 findings, 6 fixed)\`. Anything else (kept findings, notes) goes on the next line, not inside the brackets. A body edit starts no CI run, so after filling it in, run \`gh pr ready $PR\` or push (#981, #1200)." || echo "Couldn't post the comment."
+              fi
               exit 0
             fi
           fi

@@ -1,0 +1,59 @@
+name: self-review
+
+# Fails a ready fleet pull request whose body has no line of its own in exactly
+# the form "Self-review: done (<n> findings, <m> fixed)" (#1200). merge.ps1
+# refuses such a PR at merge time (#981), and three cleared, green PRs cost a
+# round trip each on 30 Nov; this check says so as soon as the PR is ready.
+# Drafts, PRs without the `fleet` label, docs-only PRs and Renovate's pass.
+#
+# Its own workflow, not a ci.yml job: ci.yml doesn't run on `edited`, and
+# adding that would run all of CI on every body edit. Here a body edit runs
+# this check again, so filling the line in turns it green with no push.
+#
+# pull_request_target runs main's copy of this file with main checked out (the
+# default ref), never the PR's code: the body and file list are fetched with gh
+# as data and only matched by main's scripts/pr_checks.py, against the pattern
+# in main's scripts/fleet/self-review.pattern (merge.ps1 and auto-ready read
+# the same file). Read-only token; it writes nothing.
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
+
+permissions: {}
+
+concurrency:
+  group: self-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  self-review:
+    if: github.repository == 'mailcrane/mailcrane'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/pr_checks.py
+            scripts/fleet/self-review.pattern
+          sparse-checkout-cone-mode: false
+      - name: Self-review line
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          # Read now, not from the event: a re-run sees the current body and labels.
+          gh pr view "$PR" --repo "$REPO" --json body --jq .body > "$t/body.md"
+          gh pr view "$PR" --repo "$REPO" --json files --jq '.files[].path' > "$t/files.txt"
+          gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name]' > "$t/labels.json"
+          draft=$(gh pr view "$PR" --repo "$REPO" --json isDraft --jq .isDraft)
+          author=$(gh pr view "$PR" --repo "$REPO" --json author --jq .author.login)
+          python3 scripts/pr_checks.py self-review "$t/body.md" "$draft" "$t/labels.json" "$t/files.txt" "$author"

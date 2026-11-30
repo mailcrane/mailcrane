@@ -163,11 +163,13 @@ if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not me
 # The self-review is recorded (#981, rule 117): #962 was queued and merged while its self-review was still
 # running. Exempt: docs-only PRs (docs/, website/, .claude/agents/ and top-level *.md files) and
 # Renovate's. gh lists at most 100 files, so a list that long may be cut short and doesn't count as
-# docs-only. HTML comments in the body (the template's) are dropped before matching.
+# docs-only. HTML comments in the body (the template's) are dropped before matching. The pattern is the
+# one in self-review.pattern, which pr_checks.py and auto-ready read too (#1200).
+$selfReviewPattern = (Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot 'self-review.pattern')).Trim()
 $docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
     @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
-if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch '(?m)^\s*Self-review:\s*done\s*\(\d+ findings?, \d+ fixed\)') {
-    Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line: run /code-review on the whole diff, push the fixes, then fill it in (#981)."
+if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch "(?m)$selfReviewPattern") {
+    Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form: run /code-review on the whole diff, push the fixes, then fill it in; remarks go on the next line (#981, #1200)."
 }
 # It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"
 # (issue-refs.ps1). Read here, when it's queued, so an edited body counts at once. Renovate's are exempt.

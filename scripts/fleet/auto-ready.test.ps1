@@ -47,6 +47,19 @@ $unix = $dir -replace '\\', '/'
 $prelude = @'
 gh() {
   if [ "$1 $2" = "pr ready" ]; then echo ready >> "$FAKE/calls"; return 0; fi
+  # #1200: main's self-review.pattern (the real file, or none), the PR's comments, and a comment posted.
+  if [ "$1" = api ]; then
+    case "$2" in
+      */contents/scripts/fleet/self-review.pattern\?ref=main) if [ -f "$FAKE/pattern" ]; then cat "$FAKE/pattern"; else return 1; fi ;;
+      */issues/*/comments) cat "$FAKE/comments" ;;
+      *) echo "fake gh: unexpected $*" >&2; return 1 ;;
+    esac
+    return 0
+  fi
+  if [ "$1 $2" = "pr comment" ]; then
+    prev=""; for a in "$@"; do [ "$prev" = "--body" ] && printf '%s\n' "$a" >> "$FAKE/comments"; prev="$a"; done
+    echo comment >> "$FAKE/commented"; return 0
+  fi
   field=""; prev=""
   for a in "$@"; do [ "$prev" = "--json" ] && field="$a"; prev="$a"; done
   case "$field" in
@@ -64,8 +77,12 @@ gh() {
 
 # One case: returns whether the step marked the PR ready, and its output.
 function Invoke-AutoReady([string] $Labels = 'fleet', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = '',
-    [string] $Draft = 'true', [string] $Head = 'abc123', [string] $Author = 'fleet-account') {
-    Remove-Item -Force "$dir\calls" -ErrorAction SilentlyContinue
+    [string] $Draft = 'true', [string] $Head = 'abc123', [string] $Author = 'fleet-account', [switch] $NoPattern,
+    [switch] $KeepComments) {
+    Remove-Item -Force "$dir\calls", "$dir\commented" -ErrorAction SilentlyContinue
+    if (-not $KeepComments) { [IO.File]::WriteAllText("$dir\comments", '') }
+    if ($NoPattern) { Remove-Item -Force "$dir\pattern" -ErrorAction SilentlyContinue }
+    else { Copy-Item -Force (Join-Path $PSScriptRoot 'self-review.pattern') "$dir\pattern" }
     $utf8 = New-Object Text.UTF8Encoding $false
     [IO.File]::WriteAllText("$dir\draft", "$Draft`n", $utf8)
     [IO.File]::WriteAllText("$dir\author", "$Author`n", $utf8)
@@ -80,12 +97,23 @@ function Invoke-AutoReady([string] $Labels = 'fleet', [string[]] $Files = @('cor
     $out = & $bash "$unix/step.sh" 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
-    [pscustomobject]@{ Ready = (Test-Path "$dir\calls"); Out = ($out -join "`n"); Code = $code }
+    $commented = if (Test-Path "$dir\commented") { @(Get-Content "$dir\commented").Count } else { 0 }
+    [pscustomobject]@{ Ready = (Test-Path "$dir\calls"); Out = ($out -join "`n"); Code = $code; Commented = $commented }
 }
 
 $line = 'Self-review: done (3 findings, 3 fixed)'
 $r = Invoke-AutoReady -Body "Closes #1`nOwner: mailbot.dev1"
 Check (-not $r.Ready -and $r.Code -eq 0 -and $r.Out -match 'stays a draft \(#981\)') "no self-review line keeps it a draft (ready=$($r.Ready), exit $($r.Code): $($r.Out))"
+# #1200: the exact form is commented once; a later run with the marker already there doesn't repeat it.
+Check ($r.Commented -eq 1) "no self-review line: the required form is commented ($($r.Commented); $($r.Out))"
+$posted = [IO.File]::ReadAllText("$dir\comments")
+Check ($posted -match [regex]::Escape('Self-review: done (<n> findings, <m> fixed)') -and $posted -match 'next line') "the comment gives the form and says remarks go on the next line: $posted"
+$r = Invoke-AutoReady -Body "Closes #1`nOwner: mailbot.dev1" -KeepComments
+Check (-not $r.Ready -and $r.Commented -eq 0) "the form is commented only once ($($r.Commented))"
+$r = Invoke-AutoReady -Body "Closes #1`nSelf-review: done (8 findings, 6 fixed, 1 kept)"
+Check (-not $r.Ready) "remarks inside the brackets keep it a draft ($($r.Out))"
+$r = Invoke-AutoReady -Body "Closes #1`n$line" -NoPattern
+Check (-not $r.Ready -and $r.Out -match "Can't read main's") "main's pattern unreadable: stays a draft ($($r.Out))"
 $r = Invoke-AutoReady -Body "Closes #1`nOwner: mailbot.dev1`n$line"
 Check ($r.Ready -and $r.Code -eq 0) "with the self-review line it goes ready (ready=$($r.Ready), exit $($r.Code): $($r.Out))"
 $r = Invoke-AutoReady -Body "Closes #1`r`n  Self-review: done (1 finding, 0 fixed)`r`n"
