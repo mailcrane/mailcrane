@@ -1708,3 +1708,115 @@ async fn sync_one(imap: &FakeImap, s: &Setup, events: &Events, folder: FolderId)
     }
     session.logout().await;
 }
+
+/// The copy of message 1's colours kept on this device.
+fn kept_here(s: &Setup) -> String {
+    s.store
+        .list_messages(s.inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.uid == 1)
+        .expect("message")
+        .local_keywords_json
+}
+
+/// #1023: a colour kept on this device "just in case" (no `\*`, RFC 9051 §7.1) is dropped once a
+/// sync on a *later* connection reads the keyword back from the server: it was stored for good.
+/// From then on a clear in another client shows here. On the same connection nothing is dropped,
+/// and a server that forgot it at the session's end keeps the copy.
+#[tokio::test]
+async fn a_kept_colour_is_dropped_once_a_later_session_still_shows_it() {
+    use crate::flags::{header_has, ColourLabel};
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let row = |s: &Setup| {
+        s.store
+            .list_messages(s.inbox, 10, 0)
+            .expect("list")
+            .into_iter()
+            .find(|m| m.details.uid == 1)
+            .expect("message")
+    };
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    // Replay and a sync on the same connection: no proof yet.
+    let mut session = connect(&imap).await;
+    replay(&s.store, &mut session, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay");
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "kept on this device (#1000)"
+    );
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_changes(s.inbox).await.expect("sync");
+    }
+    session.logout().await;
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "the same connection proves nothing"
+    );
+
+    // A later connection still reads it: stored for good, so the copy goes.
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        !kept_here(&s).contains("$label2"),
+        "dropped, and its notice with it"
+    );
+    assert!(
+        header_has(&row(&s), ColourLabel::Work),
+        "still shown, from the server"
+    );
+
+    // Another client clears it: the phone follows.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", false)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        !header_has(&row(&s), ColourLabel::Work),
+        "a remote clear shows here"
+    );
+
+    // A server that forgets it at the session's end: the copy stays.
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Personal,
+            on: true,
+        },
+        &events,
+    );
+    replay_now(&imap, &s, &events, NOW + 7200).await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label3", false)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        kept_here(&s).contains("$label3"),
+        "the server forgot it: kept here"
+    );
+    assert!(header_has(&row(&s), ColourLabel::Personal), "still shown");
+}

@@ -119,8 +119,19 @@ impl FolderSyncer<'_> {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
                 Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
             }
+            self.reconcile_kept_colours(folder);
         }
         Ok(report)
+    }
+
+    /// Drops the colours kept on this device that the server proved it keeps
+    /// for good, now that this connection read them (#1023). Best effort: a copy
+    /// left now is looked at again on the next sync.
+    pub(super) fn reconcile_kept_colours(&self, folder: FolderId) {
+        let session_id = i64::try_from(self.session.id()).unwrap_or(i64::MAX);
+        if let Err(e) = self.store.reconcile_kept_colours(folder, session_id) {
+            tracing::warn!(folder = folder.0, error = %e, "kept colours not reconciled yet");
+        }
     }
 
     /// Re-reads the flags of `folder`'s owed messages that nothing is queued

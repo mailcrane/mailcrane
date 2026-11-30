@@ -496,6 +496,20 @@ fn local_colour_in(
     label: ColourLabel,
     on: bool,
 ) -> Result<(), StoreError> {
+    local_colour_in_session(tx, folder, m, label, on, None)
+}
+
+/// [`local_colour_in`], recording `session` as the connection that kept the
+/// copy when it's given (#1023). Without one, the recorded connection is left
+/// as it was: an Undo that puts a copy back proves nothing either way.
+fn local_colour_in_session(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+    label: ColourLabel,
+    on: bool,
+    session: Option<i64>,
+) -> Result<(), StoreError> {
     let row: Option<(Option<String>, i64)> = tx
         .query_row(
             &format!(
@@ -509,7 +523,16 @@ fn local_colour_in(
         return Ok(());
     };
     match header.filter(|h| !h.is_empty()) {
-        Some(header) => local_colour_by_header(tx, account, &header, label, on)?,
+        Some(header) => {
+            local_colour_by_header(tx, account, &header, label, on)?;
+            if let (true, Some(session)) = (on, session) {
+                tx.execute(
+                    "UPDATE local_colours SET kept_session = ?3 \
+                     WHERE account_id = ?1 AND message_id_header = ?2",
+                    params![account, header, session],
+                )?;
+            }
+        }
         None => {
             tx.execute(
                 &format!(
@@ -518,6 +541,12 @@ fn local_colour_in(
                 ),
                 params![m.message_id.0, folder.0, m.uid, label.keyword()],
             )?;
+            if let (true, Some(session)) = (on, session) {
+                tx.execute(
+                    &format!("UPDATE messages SET local_kept_session = ?4 {SAME_MESSAGE}"),
+                    params![m.message_id.0, folder.0, m.uid, session],
+                )?;
+            }
         }
     }
     Ok(())
@@ -566,6 +595,73 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// [`Store::set_local_colour`] from replay, recording the connection that
+    /// kept the copy (`session`, #1023): a sync on a later connection that
+    /// still reads the keyword from the server drops the copy
+    /// ([`Store::reconcile_kept_colours`]).
+    pub fn set_local_colour_in_session(
+        &self,
+        folder: FolderId,
+        messages: &[OpMessage],
+        label: ColourLabel,
+        on: bool,
+        session: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        for m in messages {
+            local_colour_in_session(&tx, folder, *m, label, on, Some(session))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops the colours kept on this device for `folder`'s messages that the
+    /// server proved it stores for good (#1023): a sync on connection
+    /// `session`, a different one from the connection that kept the copy (or
+    /// an unknown one, for a copy from before 0038), reads the same `$labelN`
+    /// from the server. In the session that kept it, the server may keep it for
+    /// that session only (RFC 9051 §7.1), so nothing is dropped. From then on
+    /// the server's keyword is the colour, and a clear in another client shows
+    /// here; the "kept on this device only" notice for it goes with the copy.
+    /// Returns how many copies were dropped.
+    pub fn reconcile_kept_colours(
+        &self,
+        folder: FolderId,
+        session: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let mut dropped = 0;
+        for label in ColourLabel::ALL {
+            let rows: Vec<(i64, u32)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT m.id, m.uid FROM messages m \
+                     JOIN folders f ON f.id = m.folder_id \
+                     LEFT JOIN local_colours lc ON lc.account_id = f.account_id \
+                       AND lc.message_id_header = m.message_id_header \
+                     WHERE m.folder_id = ?1 \
+                     AND EXISTS (SELECT 1 FROM json_each(m.local_keywords_json) WHERE lower(value) = lower(?2)) \
+                     AND EXISTS (SELECT 1 FROM json_each(m.keywords_json) WHERE lower(value) = lower(?2)) \
+                     AND coalesce(CASE WHEN coalesce(m.message_id_header, '') = '' \
+                         THEN m.local_kept_session ELSE lc.kept_session END, -1) <> ?3",
+                )?;
+                let found = stmt.query_map(params![folder.0, label.keyword(), session], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+                found.collect::<Result<_, _>>()?
+            };
+            for (id, uid) in rows {
+                let m = OpMessage {
+                    message_id: MessageId(id),
+                    uid,
+                };
+                local_colour_in(&tx, folder, m, label, false)?;
+                dropped += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(dropped)
     }
 
     /// Records that `account` is to be told its server keeps colour flags on

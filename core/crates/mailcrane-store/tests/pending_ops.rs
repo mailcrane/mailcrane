@@ -1179,3 +1179,54 @@ fn a_clears_origin_survives_a_restart() -> R {
     );
     Ok(())
 }
+
+/// #1023 at the store: a copy kept before 0038 (no session) and a copy on a message without a
+/// Message-ID are both dropped on a sync whose server mirror has the keyword; the same session
+/// never drops one, and a copy the mirror lacks stays.
+#[test]
+fn kept_colours_are_reconciled_by_session() -> R {
+    use mailcrane_store::ColourLabel::{Personal, Work};
+    let f = fixture(Store::open_in_memory()?)?;
+    let [old, headerless, same] = [f.messages[0], f.messages[1], f.messages[2]];
+    let mut h = header(f.inbox, headerless.uid);
+    h.message_id_header = None;
+    f.store.upsert_message_header(&h)?;
+    for m in [old, headerless, same] {
+        let mut h = header(f.inbox, m.uid);
+        if m == headerless {
+            h.message_id_header = None;
+        }
+        h.keywords_json = r#"["$label2"]"#.into();
+        f.store.upsert_message_header(&h)?;
+    }
+    f.store.set_local_colour(f.inbox, &[old], Work, true)?; // before 0038: no session
+    f.store
+        .set_local_colour_in_session(f.inbox, &[headerless], Work, true, 7)?;
+    f.store
+        .set_local_colour_in_session(f.inbox, &[same], Work, true, 9)?;
+    f.store
+        .set_local_colour_in_session(f.inbox, &[same], Personal, true, 9)?;
+
+    assert_eq!(
+        f.store.reconcile_kept_colours(f.inbox, 9)?,
+        2,
+        "the old copy and the headerless one"
+    );
+    assert!(!kept(&f.store, old.message_id)?.contains("$label2"));
+    assert!(!kept(&f.store, headerless.message_id)?.contains("$label2"));
+    assert!(
+        kept(&f.store, same.message_id)?.contains("$label2"),
+        "the same session: kept"
+    );
+    assert_eq!(
+        f.store.reconcile_kept_colours(f.inbox, 10)?,
+        1,
+        "a later session drops it"
+    );
+    assert!(!kept(&f.store, same.message_id)?.contains("$label2"));
+    assert!(
+        kept(&f.store, same.message_id)?.contains("$label3"),
+        "a colour the server mirror lacks stays"
+    );
+    Ok(())
+}

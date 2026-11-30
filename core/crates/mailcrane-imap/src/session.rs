@@ -98,6 +98,26 @@ pub struct Session {
     /// selection (SELECT, EXAMINE, CLOSE, UNSELECT, LOGOUT), so it is never
     /// stale about which folder is selected (RFC 9051 §6.3.2).
     pub(crate) selected: Option<(String, crate::fetch::SelectInfo)>,
+    /// This connection's number (see [`Session::id`]).
+    id: u64,
+}
+
+/// A number for a new connection: different from every other connection this
+/// process makes and, with the start time mixed in, from a past run's (#1023).
+/// It fits in an `i64`.
+fn next_session_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static BASE: OnceLock<u64> = OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0);
+        u64::try_from(micros).unwrap_or(0).wrapping_shl(12)
+    });
+    base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) & (i64::MAX as u64)
 }
 
 impl std::fmt::Debug for Session {
@@ -132,6 +152,13 @@ fn caps_from_code(text: &RespText) -> Option<Vec<String>> {
 }
 
 impl Session {
+    /// This connection's number, the same for its whole life and different for
+    /// every new connection (#1023): what a server keeps "for the remainder of
+    /// the current session only" (RFC 9051 §7.1) is told apart by it.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Connects over TLS and logs in.
     ///
     /// Credentials are only ever sent after the TLS handshake has
@@ -206,6 +233,7 @@ impl Session {
             qresync_enabled: false,
             last_command: None,
             selected: None,
+            id: next_session_id(),
         };
         let (condition, greeting_text) = greeting;
         // RFC 9051 §6.2.1: after STARTTLS, forget anything learned before;
@@ -235,6 +263,7 @@ impl Session {
             qresync_enabled: false,
             last_command: None,
             selected: None,
+            id: next_session_id(),
         }
     }
 

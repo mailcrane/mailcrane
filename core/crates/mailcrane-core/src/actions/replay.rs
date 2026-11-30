@@ -453,8 +453,11 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             if info.keeps_keyword(label.keyword()) {
                 return Ok(Outcome::Done { expunged: false });
             }
+            // Recorded with this connection (#1023): a sync on a later one that
+            // still reads the keyword drops the copy.
+            let session_id = i64::try_from(session.id()).unwrap_or(i64::MAX);
             store
-                .set_local_colour(op.folder_id, &op.messages, label, true)
+                .set_local_colour_in_session(op.folder_id, &op.messages, label, true, session_id)
                 .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
             Ok(Outcome::KeptLocal)
         }
