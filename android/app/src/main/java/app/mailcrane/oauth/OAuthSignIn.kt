@@ -84,6 +84,9 @@ object OAuthSignIn {
     var owner: String? = null
         private set
 
+    /** The real clock: time since boot, which the wall clock can't move. Declared before [clock], which starts on it. */
+    private val DEFAULT_CLOCK: () -> Long = { SystemClock.elapsedRealtime() }
+
     /** For the 10-minute expiry; tests swap it. */
     @Volatile
     internal var clock: () -> Long = DEFAULT_CLOCK
@@ -118,8 +121,8 @@ object OAuthSignIn {
      * (forged, or from before a restart, whose in-memory sign-in is gone too).
      */
     @Synchronized
-    internal fun attemptFor(redirect: Uri): Pair<Long, String?>? =
-        redirect.getQueryParameter("state")?.let { byState[it] }
+    internal fun attemptFor(redirect: Uri?): Pair<Long, String?>? =
+        redirect?.getQueryParameter("state")?.let { byState[it] }
 
     /** Back to the start, for tests: the process-wide state otherwise leaks from one test into the next. */
     @Synchronized
@@ -177,7 +180,6 @@ object OAuthSignIn {
 
     private const val TAG = "mailcrane-oauth"
     private const val MAX_STATES = 8
-    private val DEFAULT_CLOCK: () -> Long = { SystemClock.elapsedRealtime() }
 
     /**
      * Opens the provider's sign-in page. Returns the sign-in's attempt, which the screen keeps and takes its result
