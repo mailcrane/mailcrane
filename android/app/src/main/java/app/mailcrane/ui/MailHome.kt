@@ -82,14 +82,14 @@ fun MailHome(
     // waits: after a rotation the snackbar shows for what is left, never the full wait again (#656).
     val undoable = rememberSaveable { mutableStateOf<PendingSend?>(null) }
     val undoSnackbar = remember { SnackbarHostState() }
-    // What became of an Undo tapped over Compose, where the mailbox's notice isn't shown (#1130 review). Saved,
-    // so a rotation doesn't lose it.
-    val undoNote = rememberSaveable { mutableStateOf<String?>(null) }
+    // What became of each Undo tapped, in order, said on the Undo's own snackbar so it shows over Compose too
+    // (#1130 review). Saved, so a rotation doesn't lose one.
+    val undoNotes = rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val undoer: UndoSendViewModel = hiltViewModel()
     UndoSendOffers(
         offer = undoable,
         snackbar = undoSnackbar,
-        note = undoNote,
+        notes = undoNotes,
         message = resources.getString(R.string.undo_send_sending),
         actionLabel = resources.getString(R.string.undo_send_undo),
         onUndo = { pending ->
@@ -99,17 +99,14 @@ fun MailHome(
                     if (composing) {
                         // A second Undo while Compose has the first back open (#1113 review): swapping
                         // the draft would drop what the user is typing, so this one stays in Drafts.
-                        undoNote.value = resources.getString(R.string.undo_send_kept_in_drafts)
+                        undoNotes.value += resources.getString(R.string.undo_send_kept_in_drafts)
                     } else {
                         draft = DraftRequest(draftId = it)
                         reply = null
                         composing = true
                     }
                 },
-                onTooLate = {
-                    val late = resources.getString(R.string.undo_send_too_late)
-                    if (composing) undoNote.value = late else notice = late
-                },
+                onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
             )
         },
     )
@@ -212,13 +209,13 @@ fun MailHome(
                 )
             },
         )
-        // Above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
+        // Just above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
         SnackbarHost(
             undoSnackbar,
             Modifier
                 .align(Alignment.BottomCenter)
                 .imePadding()
-                .padding(bottom = 88.dp),
+                .padding(bottom = if (composing) 8.dp else 88.dp),
         )
     }
 }
@@ -270,14 +267,15 @@ internal fun ComposeOrMailbox(
  * been handled; one already replaced by a newer send leaves that newer one alone. It is read live, not from the
  * last composition, so a tapped Undo finishing before the newer send recomposes can't clear the newer one.
  *
- * [note], what became of an Undo (#1130 review), shows only while no offer is pending, so it never takes an Undo's
- * time: a new offer puts it away, and it comes back once that offer has gone. It is cleared once shown.
+ * [notes], what became of each Undo (#1130 review), show one at a time, oldest first, and only while no offer is
+ * pending, so they don't hold up an Undo: a new offer puts the one on screen away (a frame later), and it comes back
+ * once that offer has gone. Each is removed once shown; one cut short by a rotation shows again.
  */
 @Composable
 internal fun UndoSendOffers(
     offer: MutableState<PendingSend?>,
     snackbar: SnackbarHostState,
-    note: MutableState<String?>,
+    notes: MutableState<List<String>>,
     message: String,
     actionLabel: String,
     onUndo: (PendingSend) -> Unit,
@@ -299,12 +297,13 @@ internal fun UndoSendOffers(
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
-    val noteText = note.value
+    val notesHolder by rememberUpdatedState(notes)
+    val next = notes.value.firstOrNull()
     val offerPending = offer.value != null
-    LaunchedEffect(noteText, offerPending) {
-        if (noteText == null || offerPending) return@LaunchedEffect
-        snackbar.showSnackbar(noteText)
-        if (note.value == noteText) note.value = null
+    LaunchedEffect(next, offerPending) {
+        if (next == null || offerPending) return@LaunchedEffect
+        snackbar.showSnackbar(next)
+        notesHolder.value = notesHolder.value.drop(1)
     }
 }
 
