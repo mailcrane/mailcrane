@@ -1423,6 +1423,40 @@ fn drop_rechecks_the_keeping_session() -> R {
     Ok(())
 }
 
+/// #1154 review 3: a copy that shows up in another folder between the read and the drop wasn't
+/// read, so the drop skips; a fresh read lists it.
+#[test]
+fn drop_rechecks_the_copys_rows() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    f.store
+        .set_local_colour_in_session(f.inbox, &[m], Work, true, 7)?;
+    let stale = f
+        .store
+        .kept_colour_candidates(f.inbox)?
+        .pop()
+        .ok_or("candidate")?;
+    assert_eq!(stale.rows.len(), 1);
+    // A sync of the archive stores a copy with the same Message-ID in the meantime.
+    let mut copy = header(f.archive, 7);
+    copy.message_id_header = header(f.inbox, m.uid).message_id_header;
+    f.store.upsert_message_header(&copy)?;
+    assert!(
+        !f.store.drop_kept_colour(&stale)?,
+        "a row nobody read: skipped"
+    );
+    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+    let fresh = f
+        .store
+        .kept_colour_candidates(f.inbox)?
+        .pop()
+        .ok_or("candidate")?;
+    assert_eq!(fresh.rows.len(), 2, "both copies, to be read");
+    assert!(f.store.drop_kept_colour(&fresh)?);
+    Ok(())
+}
+
 /// #1129 item 2, migration 0039: a copy's one recorded session (0038) goes to every colour it
 /// holds; a copy with none stays without.
 #[test]

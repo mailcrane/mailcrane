@@ -129,24 +129,103 @@ enum Known {
     LoggedOut,
 }
 
-/// At most this many connections are remembered; the oldest go first. A
-/// forgotten id counts as an earlier run's.
+/// Past this many remembered connections, an ended one is forgotten to make
+/// room: a clean logout, or a drop past [`SERVER_AUTOLOGOUT`]. An open
+/// connection, or one dropped less than that ago, is never forgotten (they
+/// are bounded by the real connections of the last half hour), so a
+/// forgotten id of this run has surely ended (#1129, #1154 review).
 const KNOWN_MAX: usize = 4096;
 
-static KNOWN: std::sync::Mutex<Vec<(u64, Known)>> = std::sync::Mutex::new(Vec::new());
+/// What this process knows of its connections (see [`Known`]).
+#[derive(Debug, Default)]
+struct Registry {
+    all: Vec<(u64, Known)>,
+    /// Drops past the autologout that were forgotten, so that
+    /// [`Registry::dropped_ended`] never goes down.
+    dropped_forgotten: usize,
+}
+
+impl Registry {
+    const fn new() -> Self {
+        Registry {
+            all: Vec::new(),
+            dropped_forgotten: 0,
+        }
+    }
+
+    /// Records connection `id`'s state at `now`, forgetting one ended
+    /// connection first when the list is full.
+    fn note(&mut self, id: u64, known: Known, now: Instant) {
+        self.all.retain(|(k, _)| *k != id);
+        if self.all.len() >= KNOWN_MAX {
+            let ended = self.all.iter().position(|(_, s)| match s {
+                Known::LoggedOut => true,
+                Known::Dropped(at) => dropped_ended(*at, now),
+                Known::Open => false,
+            });
+            if let Some(i) = ended {
+                if matches!(self.all.remove(i), (_, Known::Dropped(_))) {
+                    self.dropped_forgotten = self.dropped_forgotten.saturating_add(1);
+                }
+            }
+        }
+        self.all.push((id, known));
+    }
+
+    /// Whether connection `id`'s session has surely ended at `now`. An id
+    /// not in the list is this run's (`ours`) only if it was forgotten,
+    /// which happens only once it ended; otherwise it's an earlier run's,
+    /// ended once `earlier_ended`.
+    fn ended(&self, id: u64, now: Instant, ours: bool, earlier_ended: bool) -> bool {
+        match self.all.iter().find(|(k, _)| *k == id).map(|(_, s)| *s) {
+            Some(Known::Open) => false,
+            Some(Known::Dropped(at)) => dropped_ended(at, now),
+            Some(Known::LoggedOut) => true,
+            None => ours || earlier_ended,
+        }
+    }
+
+    /// Drops past the autologout at `now`, remembered or forgotten. It
+    /// never goes down as `now` advances.
+    fn dropped_ended(&self, now: Instant) -> usize {
+        self.all
+            .iter()
+            .filter(|(_, s)| matches!(s, Known::Dropped(at) if dropped_ended(*at, now)))
+            .count()
+            .saturating_add(self.dropped_forgotten)
+    }
+}
+
+/// Whether a connection dropped at `at` has surely lost its session at `now`.
+fn dropped_ended(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) >= SERVER_AUTOLOGOUT
+}
+
+static KNOWN: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry::new());
 
 /// When this process made its first connection: every connection of an
 /// earlier run died no later than that, without `LOGOUT`.
 static FIRST_CONNECTION: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
+/// This run's id base and how many ids it has handed out (see
+/// [`next_session_id`]).
+static ID_BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+static IDS_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Ids fit in an `i64` (see [`next_session_id`]).
+const ID_MASK: u64 = i64::MAX as u64;
+
 fn note(id: u64, known: Known) {
     if let Ok(mut all) = KNOWN.lock() {
-        all.retain(|(k, _)| *k != id);
-        if all.len() >= KNOWN_MAX {
-            all.remove(0);
-        }
-        all.push((id, known));
+        all.note(id, known, Instant::now());
     }
+}
+
+/// Whether `id` is one this process handed out.
+fn is_this_runs(id: u64) -> bool {
+    ID_BASE.get().is_some_and(|base| {
+        id.wrapping_sub(*base) & ID_MASK < IDS_GIVEN.load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 /// Whether the server has surely ended the session of connection `id` at
@@ -154,32 +233,22 @@ fn note(id: u64, known: Known) {
 /// [`SERVER_AUTOLOGOUT`] ago. An id this process doesn't know is an earlier
 /// run's: see [`earlier_run_ended`]. An open connection hasn't ended.
 pub fn session_ended(id: u64, now: Instant) -> bool {
-    let known = KNOWN
+    let earlier = earlier_run_ended(now);
+    KNOWN
         .lock()
-        .ok()
-        .and_then(|all| all.iter().find(|(k, _)| *k == id).map(|(_, s)| *s));
-    match known {
-        Some(Known::Open) => false,
-        Some(Known::Dropped(at)) => now.saturating_duration_since(at) >= SERVER_AUTOLOGOUT,
-        Some(Known::LoggedOut) => true,
-        None => earlier_run_ended(now),
-    }
+        .is_ok_and(|all| all.ended(id, now, is_this_runs(id), earlier))
 }
 
 /// How many of this process's sessions have surely ended at `now`: logged out
-/// cleanly, or dropped at least [`SERVER_AUTOLOGOUT`] ago (#1129). It only
-/// grows (but for the oldest being forgotten past 4096), so a colour that
-/// wasn't provable is tried again only once this changes: no new ended
-/// session, no new proof.
+/// cleanly, or dropped at least [`SERVER_AUTOLOGOUT`] ago (#1129). It never
+/// goes down as `now` advances (a forgotten drop still counts), so a colour
+/// that wasn't provable is tried again only once this changes: no new ended
+/// session, no new proof. No high-water mark across calls: a caller judging
+/// a clock ahead (a test's `session_clock_ahead`) would freeze it for every
+/// other caller.
 pub fn sessions_ended(now: Instant) -> usize {
     let logged_out = LOGGED_OUT.load(std::sync::atomic::Ordering::Relaxed);
-    let dropped = KNOWN.lock().map_or(0, |all| {
-        all.iter()
-            .filter(|(_, s)| {
-                matches!(s, Known::Dropped(at) if now.saturating_duration_since(*at) >= SERVER_AUTOLOGOUT)
-            })
-            .count()
-    });
+    let dropped = KNOWN.lock().map_or(0, |all| all.dropped_ended(now));
     logged_out
         .saturating_add(dropped)
         .saturating_add(usize::from(earlier_run_ended(now)))
@@ -200,11 +269,8 @@ pub fn earlier_run_ended(now: Instant) -> bool {
 /// It fits in an `i64`. The connection counts as open until it logs out or
 /// drops.
 fn next_session_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static BASE: OnceLock<u64> = OnceLock::new();
-    let base = *BASE.get_or_init(|| {
+    use std::sync::atomic::Ordering;
+    let base = *ID_BASE.get_or_init(|| {
         let micros = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_micros())
@@ -212,7 +278,7 @@ fn next_session_id() -> u64 {
         u64::try_from(micros).unwrap_or(0).wrapping_shl(12)
     });
     FIRST_CONNECTION.get_or_init(Instant::now);
-    let id = base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) & (i64::MAX as u64);
+    let id = base.wrapping_add(IDS_GIVEN.fetch_add(1, Ordering::Relaxed)) & ID_MASK;
     note(id, Known::Open);
     id
 }
@@ -1147,6 +1213,45 @@ fn login_refusal(done: &Done) -> ImapError {
         "UNAVAILABLE" => ImapError::LoginUnavailable,
         "AUTHORIZATIONFAILED" | "CONTACTADMIN" => ImapError::AccountRefused,
         _ => ImapError::AuthRejected,
+    }
+}
+
+#[cfg(test)]
+mod known_tests {
+    use super::{Known, Registry, KNOWN_MAX, SERVER_AUTOLOGOUT};
+    use std::time::{Duration, Instant};
+
+    /// #1154 review: past 4096 connections, an open one is never forgotten,
+    /// so it never reads as ended; ended ones make room, and the count of
+    /// ended drops never goes down.
+    #[test]
+    fn a_full_list_never_forgets_an_open_connection() {
+        let t0 = Instant::now();
+        let later = t0 + SERVER_AUTOLOGOUT + Duration::from_secs(1);
+        let mut r = Registry::new();
+        r.note(1, Known::Open, t0);
+        let max = u64::try_from(KNOWN_MAX).unwrap_or(u64::MAX);
+        // Fill past the limit with fresh drops: nothing has ended, so
+        // nothing is forgotten, and the open connection stays open.
+        for id in 2..=max + 10 {
+            r.note(id, Known::Dropped(t0), t0);
+        }
+        assert!(!r.ended(1, t0, true, true));
+        assert_eq!(r.dropped_ended(t0), 0);
+        // Half an hour on, more connections push out ended drops only.
+        let before = r.dropped_ended(later);
+        for id in max + 11..=max + 5000 {
+            r.note(id, Known::LoggedOut, later);
+        }
+        assert!(!r.ended(1, later, true, true), "the open one is kept");
+        assert!(
+            r.dropped_ended(later) >= before,
+            "the count never goes down"
+        );
+        // A forgotten id of this run had ended; an earlier run's id follows
+        // the earlier run.
+        assert!(r.ended(2, later, true, false));
+        assert!(!r.ended(2, later, false, false));
     }
 }
 

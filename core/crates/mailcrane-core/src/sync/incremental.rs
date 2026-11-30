@@ -85,6 +85,32 @@ fn to_rows(fetched: &FetchedFlags, high: u32) -> Vec<RemoteFlags> {
         .collect()
 }
 
+/// What a `SELECT` says that a sync must catch up with: new mail (`EXISTS`,
+/// `UIDNEXT`), other changes (`HIGHESTMODSEQ`) or renumbering (`UIDVALIDITY`).
+fn state(info: mailcrane_imap::SelectInfo) -> (u32, u32, u32, Option<u64>) {
+    (
+        info.uidvalidity,
+        info.uidnext,
+        info.exists,
+        info.highestmodseq,
+    )
+}
+
+/// Whether a `SELECT`'s answer shows changes after the stored sync state
+/// (#1154 review): another `UIDVALIDITY` or `UIDNEXT`, or a higher
+/// `HIGHESTMODSEQ` when both are known.
+pub(super) fn moved_on(
+    info: &mailcrane_imap::SelectInfo,
+    stored: &mailcrane_store::NewFolder,
+) -> bool {
+    let uidvalidity = stored.uidvalidity.and_then(|v| u32::try_from(v).ok());
+    let uidnext = stored.uidnext.and_then(|v| u32::try_from(v).ok());
+    let modseq = stored.highestmodseq.and_then(|v| u64::try_from(v).ok());
+    uidvalidity != Some(info.uidvalidity)
+        || uidnext != Some(info.uidnext)
+        || matches!((info.highestmodseq, modseq), (Some(now), Some(then)) if now > then)
+}
+
 fn log_skipped(fetched: &FetchedFlags) {
     for uid in &fetched.skipped {
         // Only the UID is logged, never what the server sent.
@@ -119,7 +145,24 @@ impl FolderSyncer<'_> {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
                 Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
             }
+            let before = self.session.selected_info();
             self.reconcile_kept_colours(folder).await;
+            // #1154 review: a shared copy's other folder is read through `in_folder`,
+            // which selects this one again. That SELECT can report mail that came after
+            // the changes above were read, so the folder is synced once more then.
+            let after = self.session.selected_info();
+            if after.is_some() && after.map(state) != before.map(state) {
+                match self.sync_strategy(folder).await {
+                    Ok(again) => {
+                        report.new = report.new.saturating_add(again.new);
+                        report.changed = report.changed.saturating_add(again.changed);
+                    }
+                    // What the first pass stored stands; the next sync catches up.
+                    Err(e) => {
+                        tracing::warn!(folder = folder.0, error = %e, "folder not synced again yet")
+                    }
+                }
+            }
         }
         Ok(report)
     }
@@ -176,6 +219,9 @@ impl FolderSyncer<'_> {
         // `in_folder`, which selects this one again on every exit, error or not (#1129), so the
         // sync that called this never goes on in another folder.
         let mut read: HashMap<(FolderId, u32), Vec<String>> = HashMap::new();
+        // Folders whose flags weren't read now (#1154 review 6): a copy with a row there isn't
+        // disproven, so it isn't backed off either.
+        let mut unread: HashSet<FolderId> = HashSet::new();
         let order: Vec<FolderId> = std::iter::once(folder)
             .chain(wanted.keys().copied().filter(|f| *f != folder))
             .collect();
@@ -191,6 +237,7 @@ impl FolderSyncer<'_> {
                 continue;
             }
             let Some(row) = self.store.get_folder(f)? else {
+                unread.insert(f);
                 continue;
             };
             let stored = row.details.uidvalidity.and_then(|v| u32::try_from(v).ok());
@@ -211,6 +258,7 @@ impl FolderSyncer<'_> {
                 // no copy with a row there is proven now, and the others go on.
                 Err(e) if self.check_selected(folder).is_ok() => {
                     tracing::warn!(folder = f.0, error = %e, "kept colours not read there now");
+                    unread.insert(f);
                     continue;
                 }
                 // Not back: nothing more runs on this session.
@@ -231,7 +279,7 @@ impl FolderSyncer<'_> {
             if proven {
                 // Skipped if anything changed since it was read (#1129 item 4).
                 self.store.drop_kept_colour(c)?;
-            } else {
+            } else if !c.rows.iter().any(|row| unread.contains(&row.folder)) {
                 note_unproven(self.store, c, epoch);
             }
         }
@@ -704,9 +752,10 @@ async fn read_flags(
     Ok(out)
 }
 
-/// A kept copy, as the back-off knows it: the store (by address, so two stores in one process
-/// never mix), account, Message-ID or row, label (#1129 nit 5).
-type CopyKey = (usize, i64, String, &'static str);
+/// A kept copy, as the back-off knows it: the database (by [`Store::cache_scope`], so two
+/// stores never mix, and a store dropped and another opened at its address doesn't inherit its
+/// entries: #1154 review 5), account, Message-ID or row, label (#1129 nit 5).
+type CopyKey = (String, i64, String, &'static str);
 
 /// The copies a reconcile couldn't prove, with [`mailcrane_imap::sessions_ended`] at the time.
 /// In memory only: after a restart every copy is tried once more.
@@ -721,7 +770,7 @@ fn copy_key(store: &Store, c: &mailcrane_store::KeptCandidate) -> CopyKey {
         None => format!("m:{}", c.rows.first().map_or(0, |r| r.message_id.0)),
     };
     (
-        std::ptr::from_ref(store) as usize,
+        store.cache_scope().to_owned(),
         c.account.0,
         id,
         c.label.keyword(),

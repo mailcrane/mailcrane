@@ -625,24 +625,46 @@ impl Store {
     ) -> Result<Vec<KeptCandidate>, StoreError> {
         const VALID: &str =
             "CASE WHEN json_valid(m.local_keywords_json) THEN m.local_keywords_json ELSE '[]' END";
+        // #1154 review 7: the keyword lists are read once, not once per label. Each row comes
+        // back once per colour it keeps, with that colour's keeping sessions; they're grouped by
+        // label below, in the same order as before.
+        let labels: Vec<String> = ColourLabel::ALL
+            .iter()
+            .map(|l| format!("'{}'", l.keyword().to_ascii_lowercase()))
+            .collect();
+        let session = |column: &str| {
+            format!(
+                "CASE WHEN json_valid({column}) AND json_type({column}) = 'object' \
+                 THEN json_extract({column}, '$.\"' || lower(j.value) || '\"') END"
+            )
+        };
+        let found: Vec<(String, CandidateRow)> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT lower(j.value), m.id, nullif(m.message_id_header, ''), {}, {}, \
+                 f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 LEFT JOIN local_colours lc ON lc.account_id = f.account_id \
+                   AND lc.message_id_header = m.message_id_header \
+                 JOIN json_each({VALID}) j \
+                 WHERE m.folder_id = ?1 AND lower(j.value) IN ({})",
+                session("lc.kept_sessions_json"),
+                session("m.local_kept_sessions_json"),
+                labels.join(", "),
+            ))?;
+            let found = stmt.query_map(params![folder.0], |r| {
+                Ok((
+                    r.get(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+                ))
+            })?;
+            found.collect::<Result<_, _>>()?
+        };
         let mut out: Vec<KeptCandidate> = Vec::new();
         for label in ColourLabel::ALL {
-            let rows: Vec<CandidateRow> = {
-                let mut stmt = self.conn.prepare(&format!(
-                    "SELECT m.id, nullif(m.message_id_header, ''), {}, {}, \
-                     f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id \
-                     LEFT JOIN local_colours lc ON lc.account_id = f.account_id \
-                       AND lc.message_id_header = m.message_id_header \
-                     WHERE m.folder_id = ?1 \
-                     AND EXISTS (SELECT 1 FROM json_each({VALID}) WHERE lower(value) = lower(?2))",
-                    session_of("lc.kept_sessions_json", label),
-                    session_of("m.local_kept_sessions_json", label),
-                ))?;
-                let found = stmt.query_map(params![folder.0, label.keyword()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })?;
-                found.collect::<Result<_, _>>()?
-            };
+            let keyword = label.keyword().to_ascii_lowercase();
+            let rows = found
+                .iter()
+                .filter(|(k, _)| *k == keyword)
+                .map(|(_, row)| row.clone());
             for (id, header, shared_session, row_session, account) in rows {
                 if out.iter().any(|c| {
                     c.label == label
@@ -653,35 +675,7 @@ impl Store {
                 }) {
                     continue;
                 }
-                let members: Vec<KeptRow> = match &header {
-                    Some(h) => {
-                        let mut stmt = self.conn.prepare(
-                            "SELECT m.id, m.folder_id, m.uid FROM messages m \
-                             JOIN folders f ON f.id = m.folder_id \
-                             WHERE f.account_id = ?1 AND m.message_id_header = ?2",
-                        )?;
-                        let found = stmt.query_map(params![account, h], |r| {
-                            Ok(KeptRow {
-                                message_id: MessageId(r.get(0)?),
-                                folder: FolderId(r.get(1)?),
-                                uid: r.get(2)?,
-                            })
-                        })?;
-                        found.collect::<Result<_, _>>()?
-                    }
-                    None => {
-                        let uid: u32 = self.conn.query_row(
-                            "SELECT uid FROM messages WHERE id = ?1",
-                            params![id],
-                            |r| r.get(0),
-                        )?;
-                        vec![KeptRow {
-                            message_id: MessageId(id),
-                            folder,
-                            uid,
-                        }]
-                    }
-                };
+                let members = members_of(&self.conn, account, header.as_deref(), id, folder)?;
                 if any_busy(&self.conn, &members, label)? {
                     continue;
                 }
@@ -1495,9 +1489,72 @@ fn any_busy(
     Ok(false)
 }
 
+/// Every row copy `header` shows on in `account` (P4), or, without a Message-ID, row `id` alone.
+fn members_of(
+    conn: &rusqlite::Connection,
+    account: i64,
+    header: Option<&str>,
+    id: i64,
+    folder: FolderId,
+) -> Result<Vec<KeptRow>, StoreError> {
+    Ok(match header {
+        Some(h) => {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.folder_id, m.uid FROM messages m \
+                 JOIN folders f ON f.id = m.folder_id \
+                 WHERE f.account_id = ?1 AND m.message_id_header = ?2",
+            )?;
+            let found = stmt.query_map(params![account, h], |r| {
+                Ok(KeptRow {
+                    message_id: MessageId(r.get(0)?),
+                    folder: FolderId(r.get(1)?),
+                    uid: r.get(2)?,
+                })
+            })?;
+            found.collect::<Result<_, _>>()?
+        }
+        None => {
+            let uid: Option<u32> = conn
+                .query_row("SELECT uid FROM messages WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            uid.map(|uid| KeptRow {
+                message_id: MessageId(id),
+                folder,
+                uid,
+            })
+            .into_iter()
+            .collect()
+        }
+    })
+}
+
 /// #1129 item 4: whether `c` is still what it was when read, inside the drop's transaction:
-/// the same keeping session for its label, nothing queued or owed, and the label still kept.
+/// the same rows (#1154 review 3: a copy that showed up in another folder since wasn't read, so
+/// it isn't proven), the same keeping session for its label, nothing queued or owed, and the
+/// label still kept.
 fn still_candidate(tx: &Transaction<'_>, c: &KeptCandidate) -> Result<bool, StoreError> {
+    let Some(first) = c.rows.first() else {
+        return Ok(false);
+    };
+    let key = |r: &KeptRow| (r.message_id.0, r.folder.0, r.uid);
+    let mut now: Vec<_> = members_of(
+        tx,
+        c.account.0,
+        c.header.as_deref(),
+        first.message_id.0,
+        first.folder,
+    )?
+    .iter()
+    .map(key)
+    .collect();
+    let mut then: Vec<_> = c.rows.iter().map(key).collect();
+    now.sort_unstable();
+    then.sort_unstable();
+    if now != then {
+        return Ok(false);
+    }
     if any_busy(tx, &c.rows, c.label)? {
         return Ok(false);
     }

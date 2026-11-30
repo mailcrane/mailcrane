@@ -1900,6 +1900,93 @@ async fn a_refused_fetch_in_another_folder_never_files_its_messages_here() {
     session.logout().await;
 }
 
+/// #1154 review 2: the reconcile reads a shared copy in Archive and selects INBOX again. Mail
+/// delivered to INBOX meanwhile shows in that SELECT, after the sync read INBOX's changes, and
+/// IDLE only reports what comes after it starts: the same sync stores it.
+#[tokio::test]
+async fn mail_delivered_during_the_reconcile_is_synced_at_once() {
+    use crate::flags::ColourLabel;
+    let msg = |id: &str, subject: &str| {
+        format!(
+            "From: bob@example.org\r\nSubject: {subject}\r\nMessage-ID: <{id}@example.org>\r\n\r\nBody\r\n"
+        )
+        .into_bytes()
+    };
+    let hold = mailcrane_testkit::Hold::new();
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![msg("shared", "Shared"), msg("i2", "Inbox 2")])
+        .folder(
+            "Archive",
+            vec![
+                msg("a1", "Archive 1"),
+                msg("a2", "Archive 2"),
+                msg("shared", "Shared"),
+            ],
+        )
+        .quirk(Quirk::SessionOnlyKeywords)
+        // The reconcile's read of the shared copy in Archive (UID 3).
+        .fault(Fault::HoldOnce {
+            text: "FETCH 3 (UID FLAGS)".into(),
+            hold: hold.clone(),
+        })
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let archive = s.folder("Archive");
+    let events = Events::default();
+    let limit = std::time::Duration::from_secs(30);
+    tokio::time::timeout(limit, sync_one(&imap, &s, &events, archive))
+        .await
+        .expect("archive synced");
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    tokio::time::timeout(limit, replay_now(&imap, &s, &events, NOW + 3600))
+        .await
+        .expect("replayed");
+    assert!(kept_here(&s).contains("$label2"), "a candidate");
+
+    let mut session = connect(&imap).await;
+    let syncing = async {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &events,
+            s.account,
+            SyncConfig::default(),
+        );
+        syncer.sync_changes(s.inbox).await.expect("sync");
+    };
+    let delivering = async {
+        hold.reached().await;
+        imap.mailbox().deliver("INBOX", msg("late", "Late")).await;
+        hold.release();
+    };
+    tokio::time::timeout(limit, async { tokio::join!(syncing, delivering) })
+        .await
+        .expect("the reconcile reads Archive's copy, and the sync ends");
+    let subjects: std::collections::BTreeSet<String> = s
+        .store
+        .list_messages(s.inbox, 50, 0)
+        .expect("list")
+        .into_iter()
+        .map(|m| m.details.subject)
+        .collect();
+    assert!(
+        subjects.contains("Late"),
+        "stored by this sync, not at the IDLE restart: {subjects:?}"
+    );
+    session.logout().await;
+}
+
 /// Syncs `folder` on a new connection, judging keeping sessions `ahead` of the clock (#1129).
 async fn sync_one_ahead(
     imap: &FakeImap,

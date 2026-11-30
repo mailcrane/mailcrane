@@ -574,10 +574,21 @@ impl Conn for ImapConn<'_> {
             .get_folder(self.inbox)
             .map_err(|e| SyncError::from(e).kind())?
             .ok_or(SyncErrorKind::NotFound)?;
-        if let Err(e) = session.select_reusing(&inbox.details.remote_name).await {
-            let e = SyncError::from(e);
-            log_failure("idle", &e, session.last_command());
-            return Err(e.kind());
+        let reselect = session.selected_folder() != Some(inbox.details.remote_name.as_str());
+        let info = match session.select_reusing(&inbox.details.remote_name).await {
+            Ok(info) => info,
+            Err(e) => {
+                let e = SyncError::from(e);
+                log_failure("idle", &e, session.last_command());
+                return Err(e.kind());
+            }
+        };
+        // #1154 review: a new SELECT can report mail that came after the sync read the
+        // inbox's changes, and IDLE only reports what comes after it starts. So when the
+        // inbox moved on since the stored state, it's synced now rather than at the IDLE
+        // restart.
+        if reselect && super::incremental::moved_on(&info, &inbox.details) {
+            return Ok(IdleOutcome::Changed);
         }
         match session.idle(max, debounce, stop).await {
             Ok(outcome) => Ok(outcome),
