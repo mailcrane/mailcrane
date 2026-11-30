@@ -136,15 +136,7 @@ impl FolderSyncer<'_> {
         // OWED_PER_FETCH, not one command per run: since #961 every held change
         // is owed, so after a long offline replay hundreds of scattered UIDs
         // can be owed at once (#965 review).
-        let mut sorted = uids.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut fetched = FetchedFlags::default();
-        for chunk in sorted.chunks(OWED_PER_FETCH) {
-            let part = self.session.uid_fetch_flags_of(chunk).await?;
-            fetched.updates.extend(part.updates);
-            fetched.skipped.extend(part.skipped);
-        }
+        let fetched = self.fetch_flags_of(&uids).await?;
         let wanted: HashSet<u32> = uids.iter().copied().collect();
         let rows: Vec<RemoteFlags> = to_rows(&fetched, u32::MAX)
             .into_iter()
@@ -171,6 +163,48 @@ impl FolderSyncer<'_> {
                 uid,
                 "owed flags still unreadable; asked for again next sync"
             );
+        }
+        Ok(applied.changed)
+    }
+
+    /// The flags of `uids` in the selected folder, as UID sets of up to [`OWED_PER_FETCH`], never
+    /// one range across far-apart UIDs (#612, #965 review). Shared by the owed re-reads and the
+    /// pre-search refresh (#1117 review).
+    async fn fetch_flags_of(&mut self, uids: &[u32]) -> Result<FetchedFlags, SyncError> {
+        let mut sorted = uids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut fetched = FetchedFlags::default();
+        for chunk in sorted.chunks(OWED_PER_FETCH) {
+            let part = self.session.uid_fetch_flags_of(chunk).await?;
+            fetched.updates.extend(part.updates);
+            fetched.skipped.extend(part.skipped);
+        }
+        Ok(fetched)
+    }
+
+    /// Reads the flags of `folder`'s stored messages `uids` again and stores the server's, through
+    /// the normal flag path (#1059): a change held back for a queued action stays as it is here
+    /// and is owed (#632, #961). In UID sets of up to [`OWED_PER_FETCH`], never one range across
+    /// far-apart UIDs (#612). Returns how many messages changed.
+    pub(super) async fn refresh_flags_of(
+        &mut self,
+        folder: FolderId,
+        uids: &[u32],
+    ) -> Result<usize, SyncError> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let fetched = self.fetch_flags_of(uids).await?;
+        log_skipped(&fetched);
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let rows: Vec<RemoteFlags> = to_rows(&fetched, u32::MAX)
+            .into_iter()
+            .filter(|row| wanted.contains(&row.uid))
+            .collect();
+        let applied = self.apply(folder, &[], &rows)?;
+        if !applied.held_ids.is_empty() {
+            self.store.owe_flags(&applied.held_ids)?;
         }
         Ok(applied.changed)
     }

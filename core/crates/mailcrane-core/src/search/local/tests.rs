@@ -322,3 +322,128 @@ fn label_finds_colours_on_the_server_or_kept_here() {
     // Not a colour: searched as a word, so nothing here.
     assert!(subjects(&f, "label:pony").is_empty());
 }
+
+mod label_matches_the_dots {
+    //! #1059's oracle: the `label:` search (SQL) matches a message exactly when its row's dots
+    //! (`flags::colour_flags`) show that colour, for any stored keyword list: escapes,
+    //! duplicates, odd case, 300 elements, and a malformed tail past element 256.
+    use super::*;
+    use crate::flags::colour_flags;
+    use mailcrane_store::{ColourLabel, SearchFilter};
+    use proptest::prelude::*;
+
+    /// One element of a keyword list, as raw JSON.
+    fn element() -> impl Strategy<Value = String> {
+        prop_oneof![
+            (1u8..=5, any::<bool>()).prop_map(|(n, upper)| if upper {
+                format!("\"$LABEL{n}\"")
+            } else {
+                format!("\"$label{n}\"")
+            }),
+            // Escaped spellings of a label: never a label to the dots.
+            (1u8..=5).prop_map(|n| format!("\"\\u0024label{n}\"")),
+            (1u8..=5).prop_map(|n| format!("\"$label\\u003{n}\"")),
+            Just("\"$label6\"".to_owned()),
+            Just("\"\\\\Seen\"".to_owned()),
+            "[a-z$]{0,8}".prop_map(|s| format!("\"{s}\"")),
+            Just("1".to_owned()),
+            Just("null".to_owned()),
+            Just("{\"a\": [\"]\"]}".to_owned()),
+        ]
+    }
+
+    /// A keyword list: up to 300 elements, sometimes with a malformed tail.
+    fn list() -> impl Strategy<Value = String> {
+        (proptest::collection::vec(element(), 0..300), 0u8..4).prop_map(|(elements, tail)| {
+            let body = elements.join(",");
+            match tail {
+                0 => format!("[{body}]"),
+                1 => format!("[{body}, oops"),
+                2 => format!("[{body}"),
+                _ => format!("[{body}] trailing"),
+            }
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+        #[test]
+        fn sql_matches_iff_the_row_shows_the_colour(
+            keywords in list(),
+            local in proptest::collection::vec(0usize..5, 0..3),
+        ) {
+            let f = fixture();
+            let id = f
+                .store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id: f.inbox,
+                    uid: 1,
+                    message_id_header: None,
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: "s".into(),
+                    from_name: None,
+                    from_addr: Some("x@example.org".into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date: 1,
+                    internal_date: 1,
+                    size: 1,
+                    flags: Flags::default(),
+                    keywords_json: keywords.clone(),
+                    has_attachments: false,
+                    snippet: String::new(),
+                })
+                .expect("message");
+            // Kept on this device: written only by the app, so well-formed; a few labels.
+            for i in &local {
+                let label = ColourLabel::ALL[*i];
+                f.store
+                    .set_local_colour(f.inbox, &[mailcrane_store::OpMessage { message_id: id, uid: 1 }], label, true)
+                    .expect("kept");
+            }
+            let row = f.store.get_message_header(id).expect("read").expect("row");
+            let shown: Vec<ColourLabel> = ColourLabel::ALL
+                .into_iter()
+                .filter(|l| crate::flags::header_has(&row, *l))
+                .collect();
+            for label in ColourLabel::ALL {
+                let found = f
+                    .store
+                    .search_messages(&SearchFilter {
+                        account: None,
+                        account_name: None,
+                        folder: None,
+                        folder_name: None,
+                        fts: None,
+                        unread: false,
+                        flagged: false,
+                        has_attachment: false,
+                        labels: vec![label],
+                        after: None,
+                        before: None,
+                        limit: 10,
+                    })
+                    .expect("search")
+                    .len()
+                    == 1;
+                prop_assert_eq!(found, shown.contains(&label), "{:?} in {} / {:?}", label, keywords, local);
+            }
+        }
+    }
+
+    /// The malformed-past-256 case on its own: the dots read the first 256 elements and stop, and
+    /// so does the search.
+    #[test]
+    fn a_malformed_tail_past_256_still_counts() {
+        let mut elements: Vec<String> = vec!["\"$label3\"".into()];
+        elements.extend((0..300).map(|i| format!("\"k{i}\"")));
+        let keywords = format!("[{}, oops", elements.join(","));
+        assert_eq!(colour_flags(&keywords), [ColourLabel::Personal]);
+        assert_eq!(
+            mailcrane_store::colour_mask(keywords.as_bytes()),
+            mailcrane_store::colour_bit(ColourLabel::Personal)
+        );
+    }
+}

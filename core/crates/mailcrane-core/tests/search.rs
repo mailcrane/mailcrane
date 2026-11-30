@@ -164,3 +164,75 @@ async fn server_search_finds_a_colour_flag_not_stored_locally() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].details.subject, "Budget");
 }
+
+/// #1059 item 1: a stored message whose colour or star was changed in another client since the
+/// last flag sync is found by `label:` and `is:flagged`: the server search reads the flags of the
+/// stored messages it matched before the local search runs. A colour cleared here and still
+/// queued keeps the local state (held back, #632).
+#[tokio::test]
+async fn server_search_refreshes_the_flags_of_stored_matches() {
+    use mailcrane_core::actions::{apply_action, Action};
+    use mailcrane_core::flags::ColourLabel;
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "Noon?"), raw("Budget", "Q3")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let (account, inbox) = setup(&imap, &store).await;
+    let search = |q: &str| {
+        let query = parse_query(q);
+        let imap = &imap;
+        let store = &store;
+        async move {
+            let mut session = connect(imap).await;
+            {
+                let mut syncer =
+                    FolderSyncer::new(store, &mut session, &Quiet, account, SyncConfig::default());
+                syncer
+                    .search_server(inbox, &query)
+                    .await
+                    .expect("server search");
+            }
+            session.logout().await;
+            local_search(store, account, None, &query, 50)
+                .expect("local")
+                .into_iter()
+                .map(|m| m.details.subject)
+                .collect::<Vec<_>>()
+        }
+    };
+    // Set in another client, no flag sync since.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label3", true)
+        .await;
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 2, "\\Flagged", true)
+        .await;
+    assert_eq!(search("label:personal").await, ["Lunch"]);
+    assert_eq!(search("is:flagged").await, ["Budget"]);
+
+    // Cleared here, the clear still queued: the server's colour doesn't come back.
+    let lunch = store
+        .list_messages(inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.uid == 1)
+        .expect("lunch");
+    apply_action(
+        &store,
+        &[lunch.id],
+        Action::ColourFlag {
+            label: ColourLabel::Personal,
+            on: false,
+        },
+        1_800_000_000,
+        &Quiet,
+    )
+    .expect("applies");
+    assert!(
+        search("label:personal").await.is_empty(),
+        "held back for the queued clear"
+    );
+}

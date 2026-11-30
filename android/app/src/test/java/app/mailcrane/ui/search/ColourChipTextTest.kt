@@ -1,0 +1,27 @@
+package app.mailcrane.ui.search
+
+import app.mailcrane.R
+import app.mailcrane.core.ColourFlag
+import app.mailcrane.core.NO_FILTERS
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+/** #1059 item 4: the Colour chip's text for none, one and several colours. */
+class ColourChipTextTest {
+    @Test
+    fun noColourIsTheChipsName() {
+        assertEquals(R.string.search_chip_colour to null, colourChipText(NO_FILTERS))
+    }
+
+    @Test
+    fun oneColourIsItsName() {
+        val filters = NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 1u)
+        assertEquals(R.string.colour_flag_work to null, colourChipText(filters))
+    }
+
+    @Test
+    fun severalColoursShowTheCount() {
+        val filters = NO_FILTERS.copy(label = ColourFlag.WORK, labelCount = 2u)
+        assertEquals(R.string.search_chip_colours to 2, colourChipText(filters))
+    }
+}
