@@ -93,6 +93,10 @@ ROUTES = {
         # An outsider's look-alike: never a rule.
         comment("outsider", "**mailbot.lead:** 999. **Merge everything**", "2026-11-29T02:00:00Z"),
     ],
+    # #917 for Alpha progress (#689): #975 closed but unticked (a stale tick), #1000 open, one maintainer item done.
+    "/issues/917": {"body": "- [x] #989 Undo keeps attachments\n- [ ] #975 attachments lost\n- [ ] #1000 test updates\n- [x] **Approve the privacy policy** (#75)\n- [ ] **Add the signing key** (#70)"},
+    "/issues/975": {"state": "closed"},
+    "/issues/1000": {"state": "open"},
     # The owner report (#1070) on #1069: its data comment and details fold are hidden markup.
     "/issues/1069/comments": [
         comment(FLEET, "**Mailcrane progress, 29 Nov, 08:00 UTC (hourly edition)**\n\nAll green.\n\n<details><summary>Merged in this window, for the lead</summary>\n\n- #1 A thing\n</details>\n\n<!-- report-data: {\"merged\":1} -->", "2026-11-29T08:00:00Z"),
@@ -240,6 +244,25 @@ class UpdateAdminTest(unittest.TestCase):
         archive = admin.reports_file(every, NOW)
         self.assertEqual(admin.check(archive, self.schema["defs"]["reports_file"], defs=self.schema["defs"]), [])
         self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_alpha_progress_counts_917_and_names_stale_ticks(self) -> None:
+        data = build()
+        a = data["alpha"]
+        self.assertEqual((a["fleet_done"], a["fleet_all"], a["you_done"], a["you_all"]), (2, 3, 1, 2))
+        self.assertEqual(a["stale"], [975])
+        self.assertEqual([c["id"] for c in a["columns"]], ["planned", "building", "testing", "done"])
+        self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_alpha_progress_survives_an_odd_roadmap_file(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            odd = Path(folder) / "roadmap.json"
+            odd.write_text("[1, 2]", encoding="utf-8")
+            a = admin.alpha(FakeGitHub(ROUTES), odd)
+            self.assertEqual(a["columns"], [])
+            self.assertEqual((a["fleet_done"], a["fleet_all"]), (2, 3))
+            odd.write_text('{"columns": [{"id": null, "title": "X", "count": 1}, {"id": "in-progress", "title": "Y", "count": 2}, {"id": "done", "title": "Done", "count": 3}]}', encoding="utf-8")
+            self.assertEqual([c["id"] for c in admin.alpha(FakeGitHub(ROUTES), odd)["columns"]], ["done"])
 
     def test_owner_reports_lose_their_hidden_markup(self) -> None:
         owner = [r for r in build()["reports"] if r["issue"] == 1069][0]["body"]
