@@ -165,10 +165,16 @@ if ($deps.Count -gt 0) { Exit-Refused "it depends on $($deps -join ', '), not me
 # Renovate's. gh lists at most 100 files, so a list that long may be cut short and doesn't count as
 # docs-only. HTML comments in the body (the template's) are dropped before matching. The pattern is the
 # one in self-review.pattern, which pr_checks.py and auto-ready read too (#1200).
-$selfReviewPattern = (Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot 'self-review.pattern')).Trim()
+# A missing or empty file refuses, as auto-ready does: an empty pattern would match any body (#1223).
+$selfReviewFile = Join-Path $PSScriptRoot 'self-review.pattern'
+$selfReviewPattern = if (Test-Path -LiteralPath $selfReviewFile) { "$(Get-Content -Raw -Encoding UTF8 -LiteralPath $selfReviewFile)".Trim() } else { '' }
 $docsOnly = $files.Count -gt 0 -and $files.Count -lt 100 -and
     @($files | Where-Object { $_ -notlike 'docs/*' -and $_ -notlike 'website/*' -and $_ -notlike '.claude/agents/*' -and $_ -notmatch '^[^/]+\.md$' }).Count -eq 0
-if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -notmatch "(?m)$selfReviewPattern") {
+if (-not $renovate -and -not $docsOnly -and -not $selfReviewPattern) {
+    Exit-Refused "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
+}
+# -cnotmatch: case-sensitive, as Python and grep -E read the pattern (#1223).
+if (-not $renovate -and -not $docsOnly -and ("$($info.body)" -replace '(?s)<!--.*?-->', '') -cnotmatch "(?m)$selfReviewPattern") {
     Exit-Refused "its body has no 'Self-review: done (<n> findings, <m> fixed)' line of its own, in exactly that form: run /code-review on the whole diff, push the fixes, then fill it in; remarks go on the next line (#981, #1200)."
 }
 # It names its issue (#1075): "Closes #n", "Part of #n" with what's left or an item, or "No issue: <reason>"

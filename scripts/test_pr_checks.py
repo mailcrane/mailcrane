@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pr_checks  # noqa: E402
@@ -969,6 +970,24 @@ class SelfReviewTests(unittest.TestCase):
         self.assertIsNone(self.problem("", labels=()))
         self.assertIsNone(self.problem("", paths=["docs/fleet.md", "README.md"]))
         self.assertIsNone(self.problem("", author="app/renovate"))
+
+    def test_a_missing_or_empty_pattern_file_refuses(self):
+        # #1223: an empty pattern would match any body, so the check fails closed.
+        with tempfile.TemporaryDirectory() as d:
+            empty = os.path.join(d, "empty.pattern")
+            with open(empty, "w", encoding="utf-8") as f:
+                f.write("  \n")
+            for path in (os.path.join(d, "missing.pattern"), empty):
+                with unittest.mock.patch.object(pr_checks, "SELF_REVIEW_PATTERN_FILE", path):
+                    problem = self.problem("Closes #1\nSelf-review: done (8 findings, 6 fixed)\n")
+                    self.assertIn("missing or empty", problem or "", path)
+                    # Exempt PRs are still not failed.
+                    self.assertIsNone(self.problem("", paths=["docs/fleet.md"]))
+
+    def test_letter_case_counts(self):
+        # #1223: Python, grep -E and merge.ps1 (-cnotmatch) all read the pattern case-sensitively.
+        self.assertIsNotNone(self.problem("self-review: done (1 finding, 1 fixed)"))
+        self.assertIsNotNone(self.problem("Self-Review: DONE (1 finding, 1 fixed)"))
 
     def test_the_pattern_comes_from_the_shared_file(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet", "self-review.pattern")
