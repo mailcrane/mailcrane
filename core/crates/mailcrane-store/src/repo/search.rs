@@ -90,7 +90,20 @@ impl Store {
         // A colour flag: on the server or kept on this device, read by the same
         // scanner as the row's dots (`colour_mask`, #1059), so a message matches
         // `label:N` exactly when its row shows colour N.
+        // A cheap `instr` first (#1117 review): a label the scanner accepts is a plain string, so
+        // its text is in one of the columns; most rows are skipped before the scanner runs.
         for label in &filter.labels {
+            let keyword = Value::Text(label.keyword().to_ascii_lowercase());
+            bind(
+                &mut sql,
+                " AND (instr(lower(m.keywords_json), ?) > 0",
+                keyword.clone(),
+            );
+            bind(
+                &mut sql,
+                " OR instr(lower(m.local_keywords_json), ?) > 0)",
+                keyword,
+            );
             bind(
                 &mut sql,
                 " AND ((colour_mask(m.keywords_json) | colour_mask(m.local_keywords_json)) & ?) <> 0",

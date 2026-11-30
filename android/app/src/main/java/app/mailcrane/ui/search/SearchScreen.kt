@@ -574,8 +574,9 @@ private fun SearchChips(
             FilterChip(
                 selected = label != null,
                 onClick = { pickingLabel = true },
+                // One colour's dot; none for several, where one dot would mislead (#1117 review).
                 leadingIcon =
-                    label?.let { chosen ->
+                    label?.takeIf { filters.labelCount <= 1u }?.let { chosen ->
                         { ColourFlagDots(listOf(chosen)) }
                     },
                 label = {

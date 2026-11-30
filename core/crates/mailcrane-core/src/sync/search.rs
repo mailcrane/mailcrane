@@ -73,15 +73,17 @@ impl FolderSyncer<'_> {
             .uid_search_newest(info.exists, 1, u32::MAX, keys, want)
             .await?;
         if refresh {
-            let stored: Vec<u32> = found
+            // The newest MAX_NEW stored matches, as many as the results show (#1117 review), not
+            // every match in a large folder. A failure ends the search as any session error
+            // does: the session may still be waiting for that command's response.
+            let mut stored: Vec<u32> = found
                 .iter()
                 .copied()
                 .filter(|uid| known.contains(uid))
                 .collect();
-            // Best effort: the local search still runs on what's stored.
-            if let Err(e) = self.refresh_flags_of(folder, &stored).await {
-                tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before the search");
-            }
+            stored.sort_unstable_by(|a, b| b.cmp(a));
+            stored.truncate(MAX_NEW);
+            self.refresh_flags_of(folder, &stored).await?;
         }
         let mut missing: Vec<u32> = found
             .into_iter()
