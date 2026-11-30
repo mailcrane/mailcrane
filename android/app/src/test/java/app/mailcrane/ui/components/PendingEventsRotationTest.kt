@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.junit.Assert.assertEquals
@@ -162,5 +163,44 @@ class PendingEventsRotationTest {
         compose.waitForIdle()
         rotate()
         assertEquals("exactly once", listOf("open:next"), acted)
+    }
+
+    @Test
+    fun aNoticeCutShortByLeavingTheScreenIsNotShownAgainLater() {
+        // Another screen opened in the list's place: coming back minutes later, the notice would refer to nothing.
+        start()
+        compose.runOnIdle { holder.events.post("Too late to undo") }
+        compose.waitForIdle()
+        compose.onNodeWithText("Too late to undo").assertExists()
+        compose.activityRule.scenario.onActivity { activity ->
+            activity.findViewById<ViewGroup>(android.R.id.content).removeAllViews()
+        }
+        compose.waitForIdle()
+        assertTrue(
+            "gone with the screen",
+            holder.events.items.value
+                .isEmpty(),
+        )
+        start()
+        compose.onNodeWithText("Too late to undo").assertDoesNotExist()
+        assertEquals(listOf("Too late to undo"), acted)
+    }
+
+    @Test
+    fun nothingIsTakenWhileTheScreenIsStopped() {
+        // Taken after the activity saved its state, a navigation could be lost to the next activity (#1149 review).
+        start()
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        compose.runOnIdle { holder.events.post("open:next") }
+        compose.waitForIdle()
+        assertEquals("held while stopped", emptyList<String>(), acted)
+        assertEquals(1, holder.events.items.value.size)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.waitForIdle()
+        assertEquals(listOf("open:next"), acted)
+        assertTrue(
+            holder.events.items.value
+                .isEmpty(),
+        )
     }
 }

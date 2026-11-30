@@ -7,6 +7,7 @@ import android.content.res.Resources
 import android.net.Uri
 import android.os.Build
 import android.text.format.Formatter
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
@@ -199,10 +200,12 @@ fun MessageScreen(
     val shown by rememberUpdatedState(onShownId)
     LaunchedEffect(viewModel) { viewModel.shownId.collect { shown(it) } }
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
-    // Leaving drops a link tap still waiting for the settings (#696 review).
+    // Leaving drops a link tap still waiting for the settings (#696 review); leaving for good, not for a rotation,
+    // also drops a link or navigation not acted on yet (#1149).
+    val activity = LocalActivity.current
     DisposableEffect(viewModel) {
         viewModel.onShown()
-        onDispose { viewModel.onHidden() }
+        onDispose { viewModel.onHidden(leftForGood = activity?.isChangingConfigurations != true) }
     }
     // "Mark as read: After 2 seconds" (M4-15): counts only while the message is on screen and the app is
     // in front, so leaving sooner keeps it unread.

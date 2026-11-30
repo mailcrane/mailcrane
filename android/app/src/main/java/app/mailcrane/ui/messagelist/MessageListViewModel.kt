@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -134,15 +135,17 @@ class MessageListViewModel
         /**
          * One-off sync failures, shown in a snackbar; held until shown, so a rotation can't drop one (#1149).
          * [SyncErrorKind.BUSY] is left out: another sync was saving mail at the same time and fetches it anyway
-         * (issue #282).
+         * (issue #282). One equal to a failure still waiting isn't added again, so syncs failing while the list is away
+         * give one snackbar, not one per sync.
          */
-        val errors = PendingEvents<SyncErrorKind>()
+        val errors = PendingEvents<SyncErrorKind>(collapseEqual = true)
 
         /**
          * In the Unified Inbox, one account that couldn't sync while others did (#770): a sign-in to re-read the
-         * accounts for, or a notice naming the account. [SyncErrorKind.BUSY] is left out, as for [errors].
+         * accounts for, or a notice naming the account. [SyncErrorKind.BUSY] is left out, and repeats collapse, as for
+         * [errors].
          */
-        val accountFailures = PendingEvents<AccountSyncFailure>()
+        val accountFailures = PendingEvents<AccountSyncFailure>(collapseEqual = true)
 
         // In order, so a later notice never replaces an earlier one (#541), and each once while waiting, as
         // when a folder reset drops several changes at once. State, not a one-shot event: a notice whose

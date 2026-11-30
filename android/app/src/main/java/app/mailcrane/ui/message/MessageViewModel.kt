@@ -809,10 +809,15 @@ class MessageViewModel
                 }
         }
 
-        /** The screen no longer shows this message: a tap still waiting for the settings is dropped. */
-        fun onHidden() {
+        /**
+         * The screen no longer shows this message: a tap still waiting for the settings is dropped. [leftForGood] (not
+         * a rotation) also drops a link, page or navigation decided but not acted on yet: it opens nothing once the
+         * user has left (#696, #1149).
+         */
+        fun onHidden(leftForGood: Boolean = true) {
             linkTap?.cancel()
             linkTap = null
+            if (leftForGood) effects.drop { it.onlyOnce }
             // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
             _confirmForGood.value = null
         }

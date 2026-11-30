@@ -1082,6 +1082,24 @@ class MessageViewModelTest {
         }
 
     @Test
+    fun leavingTheMessageForGoodDropsALinkNotOpenedYet() =
+        runTest {
+            // #1149 review: a link waiting behind a snackbar mustn't open by itself at a later open (#696).
+            val vm = messageViewModel(FakeMessageCore())
+            val refused = MessageEffect.ActionRefused(ActionRefusal.FAILED)
+            vm.effects.post(refused)
+            vm.effects.post(MessageEffect.OpenLink("https://example.com/"))
+            vm.onHidden(leftForGood = false)
+            assertEquals("a rotation keeps both", 2, vm.effects.items.value.size)
+            vm.onHidden()
+            assertEquals(
+                listOf(refused),
+                vm.effects.items.value
+                    .map { it.value },
+            )
+        }
+
+    @Test
     fun aConfirmForAnotherMessageOrNoLongerInTrashIsHandledSafely() =
         runTest {
             // #1088 self-review: a confirm for a message no longer shown does nothing; one no longer in Trash goes

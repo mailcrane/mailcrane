@@ -70,4 +70,33 @@ class PendingEventsTest {
         assertTrue(MessageEffect.OpenLink("https://example.com").onlyOnce)
         assertTrue(MessageEffect.OpenUnsubscribePage("https://example.com/u").onlyOnce)
     }
+
+    @Test
+    fun withCollapseEqualARepeatWaitingIsAddedOnce() {
+        // Twenty failed syncs while the list is away are one snackbar (#1149 review).
+        val events = PendingEvents<String>(collapseEqual = true)
+        repeat(20) { events.post("No connection") }
+        events.post("Sign in again")
+        assertEquals(listOf("No connection", "Sign in again"), events.items.value.map { it.value })
+        events.shown(
+            events.items.value
+                .first()
+                .id,
+        )
+        events.post("No connection")
+        assertEquals(
+            "a repeat after the first was shown is a new notice",
+            listOf("Sign in again", "No connection"),
+            events.items.value.map { it.value },
+        )
+    }
+
+    @Test
+    fun dropForgetsOnlyTheMatchingEvents() {
+        val events = PendingEvents<MessageEffect>()
+        events.post(MessageEffect.ActionRefused(ActionRefusal.WAKING))
+        events.post(MessageEffect.Close)
+        events.drop { it.onlyOnce }
+        assertEquals(listOf(MessageEffect.ActionRefused(ActionRefusal.WAKING)), events.items.value.map { it.value })
+    }
 }
