@@ -155,14 +155,16 @@ jobs:
 
   from-status:
     # QA's mailbot-qa/passed (#866): find the PR whose head it is and dispatch the gate for it. Only a
-    # success from the fleet account counts; logins compare case-insensitively.
+    # status from the fleet account starts it, in any state: the gate itself decides whether it is still
+    # a pass, so a pass QA takes back re-runs it too. `==` ignores case on strings; the gate's own check
+    # (pr_checks.py) compares the login exactly and fails closed. A head that exists only on a fork may
+    # not be listed by the commits API: the fleet opens same-repository branches, so that isn't handled.
     if: >-
       github.repository == 'mailcrane/mailcrane' &&
       github.event_name == 'status' &&
       github.event.context == 'mailbot-qa/passed' &&
-      github.event.state == 'success' &&
       vars.FLEET_ACCOUNT != '' &&
-      toLower(github.event.sender.login) == toLower(vars.FLEET_ACCOUNT)
+      github.event.sender.login == vars.FLEET_ACCOUNT
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -180,8 +182,10 @@ jobs:
           case "$STATUS_SHA" in
             "" | *[!0-9a-f]*) echo "::error title=qa-gate::the status event's sha isn't hex"; exit 1 ;;
           esac
-          pr="$(gh api "repos/$REPO/commits/$STATUS_SHA/pulls" \
-            --jq "[.[] | select(.state == \"open\" and .head.sha == \"$STATUS_SHA\")][0].number // empty")"
-          if [ -z "$pr" ]; then echo "$STATUS_SHA is no open PR's head: nothing to do"; exit 0; fi
-          gh workflow run qa-gate.yml --repo "$REPO" --ref main -f pr="$pr"
-          echo "dispatched qa-gate for #$pr"
+          prs="$(gh api "repos/$REPO/commits/$STATUS_SHA/pulls" \
+            --jq ".[] | select(.state == \"open\" and .head.sha == \"$STATUS_SHA\") | .number")"
+          if [ -z "$prs" ]; then echo "$STATUS_SHA is no open PR's head: nothing to do"; exit 0; fi
+          for pr in $prs; do
+            gh workflow run qa-gate.yml --repo "$REPO" --ref main -f pr="$pr"
+            echo "dispatched qa-gate for #$pr"
+          done
