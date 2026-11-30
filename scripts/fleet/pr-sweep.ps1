@@ -15,7 +15,9 @@ Each row has:
 - who it's waiting on, and how many minutes since anything happened;
 - the merge queue: in it, or removed from it (with GitHub's reason) since the last push.
 
-Flags: CONFLICT, CI-FAIL (with the step), NO-CI (the head has had no CI for over 5 minutes),
+Flags: CONFLICT, CI-FAIL (with the failed job's step; a run fast-fail cancelled after a job failed counts,
+#1119), CI-CANCELLED (the newest run was cancelled with no failed job: superseded or cancelled by hand, so
+it needs a re-run or a push), NO-CI (the head has had no CI for over 5 minutes),
 QUEUE-EJECTED, QA-STALL (a cleared, green android/ PR with no QA pass on its head for over 20 minutes,
 from the later of the clearance and the green ci-ok; rule 118, #946), IDLE (over 60 minutes with no
 activity, while waiting on someone), READY-TO-QUEUE, and UNQUEUED (ready to queue for over 10 minutes but
@@ -332,14 +334,16 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
                 # #1119: a run fast-fail cancelled still failed if one of its jobs did; the flag names that job,
                 # not ci-ok. A run cancelled with no failed job (superseded, or by hand) is CI-CANCELLED.
                 $runChecks = @($checks | Where-Object { "$($_.detailsUrl)" -match '/actions/runs/(\d+)' -and "$($ciOk.detailsUrl)" -match "/actions/runs/$($Matches[1])/" })
-                if ($runChecks.Count -eq 0) { $runChecks = $checks }
+                # No check of ci-ok's own run found: judge by ci-ok alone, never by older runs' checks.
+                if ($runChecks.Count -eq 0) { $runChecks = @($ciOk) }
                 $outcome = Get-CiRunOutcome "$($ciOk.conclusion)".ToLowerInvariant() $runChecks
                 if ($outcome -eq 'cancelled') {
                     $ci = 'cancelled'
                     $flags += 'CI-CANCELLED'
                 } else {
                     $ci = 'red'
-                    $failedJob = @(Select-CiFailedJobs "$($ciOk.conclusion)".ToLowerInvariant() $runChecks | Where-Object { "$($_.name)" -ne 'ci-ok' }) | Select-Object -First 1
+                    # In brackets first: the helper returns its list as one object, which Where-Object would see whole.
+                    $failedJob = @((Select-CiFailedJobs "$($ciOk.conclusion)".ToLowerInvariant() $runChecks)) | Where-Object { "$($_.name)" -ne 'ci-ok' } | Select-Object -First 1
                     $step = Get-FirstFailedStep "$(if ($failedJob) { $failedJob.detailsUrl } else { $ciOk.detailsUrl })"
                     if (-not $step -and $failedJob) { $step = "$($failedJob.name)" }
                     $flags += if ($step) { "CI-FAIL ($step)" } else { 'CI-FAIL' }
@@ -983,7 +987,12 @@ if ($Report) {
         $runs = ConvertFrom-JsonList $runsRaw
         # #1119: the jobs of each run that didn't succeed, to tell a fast-fail cancel (a failed job) from waste.
         # One read each, at most 100 a report; runs past that keep their own conclusion, and the report says so.
-        $needJobs = @($runs | Where-Object { "$($_.status)" -eq 'completed' -and "$($_.conclusion)" -in 'failure', 'timed_out', 'cancelled' })
+        # Only runs the report counts (finished inside its window), so the 100 reads go where they matter.
+        $end0 = if ($sinceOverride) { $at } else { Get-OwnerWindowEnd $Edition $at }
+        $needJobs = @($runs | Where-Object {
+                $t = ConvertTo-OwnerUtc $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })
+                "$($_.status)" -eq 'completed' -and "$($_.conclusion)" -in 'failure', 'timed_out', 'cancelled' -and $null -ne $t -and $t -ge $start0 -and $t -le $end0
+            })
         foreach ($r in @($needJobs | Select-Object -First 100)) {
             $jobsRaw = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($r.databaseId)/jobs?filter=latest&per_page=100")
             if ($jobsRaw) { $r | Add-Member -NotePropertyName jobs -NotePropertyValue @(($jobsRaw | ConvertFrom-Json).jobs) -Force }

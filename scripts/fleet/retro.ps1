@@ -302,6 +302,8 @@ foreach ($id in $jobLists.Keys) {
     if (-not $jobLists[$id]) { continue }
     $runConclusion = "$(@($failedRuns | Where-Object { "$($_.id)" -eq $id } | Select-Object -First 1).conclusion)"
     $real = Select-CiFailedJobs $runConclusion @(($jobLists[$id] | ConvertFrom-Json).jobs)
+    # A cancelled run with nothing failed isn't cached: a re-run keeps the run id, and its failure must be read.
+    if ($runConclusion -eq 'cancelled' -and $real.Count -eq 0) { continue }
     $cache["run:$id"] = @($real | ForEach-Object {
             [pscustomobject]@{
                 id = $_.id; name = $_.name; conclusion = $_.conclusion

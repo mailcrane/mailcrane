@@ -153,6 +153,9 @@ $jobRuns = @(
 $jp = Get-PipelineFigures $jobRuns
 Check ($jp.Passed -eq 1 -and $jp.Failed -eq 1 -and $jp.Cancelled -eq 1 -and $jp.PassPct -eq 50) "G6 (#1119): a fast-fail-cancelled run with a failed job counts as failed, a plain cancel as wasted (got $($jp.Passed)/$($jp.Failed)/$($jp.Cancelled), $($jp.PassPct)%)"
 
+Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'label'; conclusion = 'failure' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'cancelled' })) -eq 'cancelled') "#1119: a failed helper job (the labeller) doesn't make a cancelled run a failure"
+Check ((Get-CiRunOutcome 'action_required' @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' })) -eq 'action_required') "#1119: a cancelled sibling doesn't turn another conclusion into 'cancelled'"
+
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0
