@@ -3,8 +3,8 @@
 //! fields or Message-ID fail), nothing changes.
 
 use mailcrane_store::{
-    AccountId, DraftFields, NewAccount, NewOutboxMessage, OutboxId, OutboxMessage, OutboxState,
-    Security, Store, StoreError,
+    AccountId, DraftFields, NewAccount, NewFolder, NewOutboxMessage, OutboxId, OutboxMessage,
+    OutboxState, Security, ServerCopy, Store, StoreError,
 };
 
 type R = Result<(), Box<dyn std::error::Error>>;
@@ -135,5 +135,80 @@ fn a_failed_message_can_be_edited_but_not_undone() -> R {
     assert!(edited.is_some());
     assert!(store.get_outbox(id)?.is_none());
     assert_eq!(store.list_drafts(account)?.len(), 1);
+    Ok(())
+}
+
+/// #1202 review: Undo restores the draft's server copy only while its folder
+/// is still stored. A Drafts folder deleted while the message waited took the
+/// copy with it: the draft comes back without one, rather than the foreign
+/// key failing, Undo rolling back and the message going out.
+#[test]
+fn undo_after_the_drafts_folder_went_restores_the_draft_without_its_copy() -> R {
+    for delete_folder in [false, true] {
+        let store = Store::open_in_memory()?;
+        let account = store.insert_account(&NewAccount {
+            display_name: "Ann".into(),
+            email: "ann@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "ann@example.org".into(),
+        })?;
+        let folder = store.upsert_folders(&[NewFolder {
+            account_id: account,
+            remote_name: "Drafts".into(),
+            display_name: "Drafts".into(),
+            delimiter: Some("/".into()),
+            role: None,
+            uidvalidity: None,
+            uidnext: None,
+            highestmodseq: None,
+            is_subscribed: true,
+            selectable: true,
+            virtual_role: None,
+        }])?[0];
+        let id = store.insert_outbox(
+            &NewOutboxMessage {
+                account_id: account,
+                raw: b"Subject: Hi\r\n\r\nHello\r\n".to_vec(),
+                envelope_from: "ann@example.org".into(),
+                envelope_to: vec!["bob@example.net".into()],
+                message_id_header: "m1@example.org".into(),
+                fields: DraftFields {
+                    subject: "Hi".into(),
+                    ..Default::default()
+                },
+                not_before: NOW + 10,
+                scheduled: false,
+                draft_message_id: Some("draft@example.org".into()),
+                draft_server_copy: Some(ServerCopy { folder, uid: 7 }),
+            },
+            NOW,
+        )?;
+        if delete_folder {
+            assert!(store.delete_folder(folder)?);
+        }
+        let draft =
+            store.outbox_to_draft(id, true, NOW, |m| same_fields(m, "fresh@example.org"))?;
+        let Some(draft) = draft else {
+            return Err("queued, so Undo is in time".into());
+        };
+        assert!(store.get_outbox(id)?.is_none(), "taken back, not sent");
+        let Some(saved) = store.get_draft(draft)? else {
+            return Err("draft saved".into());
+        };
+        assert_eq!(saved.message_id_header, "draft@example.org");
+        if delete_folder {
+            assert_eq!((saved.server_folder_id, saved.server_uid), (None, None));
+        } else {
+            assert_eq!(
+                (saved.server_folder_id, saved.server_uid),
+                (Some(folder), Some(7))
+            );
+        }
+    }
     Ok(())
 }

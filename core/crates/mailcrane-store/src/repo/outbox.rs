@@ -641,10 +641,13 @@ impl Store {
         )?;
         // The same draft gets its server copy back, so its next upload keeps a
         // version another device saved under that Message-ID as a conflict
-        // draft, rather than deleting it as a stale copy of ours.
+        // draft, rather than deleting it as a stale copy of ours. Only while
+        // that folder is still stored: one deleted in the meantime took the
+        // copy with it, and Undo must still work (#1202 review).
         if let (Some(_), Some(copy)) = (kept, message.draft_server_copy) {
             tx.execute(
-                "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3 WHERE id = ?1",
+                "UPDATE drafts SET server_folder_id = ?2, server_uid = ?3 \
+                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM folders WHERE id = ?2)",
                 params![draft_id.0, copy.folder.0, copy.uid],
             )
             .map_err(StoreError::from)?;

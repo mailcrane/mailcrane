@@ -1337,7 +1337,7 @@ class ComposeViewModelTest {
                 priority = Priority.NORMAL,
             )
         val vm =
-            ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10)).apply {
+            ComposeViewModel(core, FakeAppSettings(undoSendSeconds = 10), clock = TestUndoClock(1_000)).apply {
                 start(1, draft = DraftRequest(draftId = 50))
             }
         vm.send()
@@ -1345,7 +1345,10 @@ class ComposeViewModelTest {
         assertEquals(listOf(50L), core.deleted)
 
         val fresh = FakeCore()
-        val other = ComposeViewModel(fresh, FakeAppSettings(undoSendSeconds = 10)).apply { start(1) }
+        val other =
+            ComposeViewModel(fresh, FakeAppSettings(undoSendSeconds = 10), clock = TestUndoClock(1_000)).apply {
+                start(1)
+            }
         other.onRecipientInput(RecipientField.TO, "bob@example.net")
         other.send()
         assertEquals(listOf<Long?>(null), fresh.delayedFrom)
