@@ -361,8 +361,12 @@ class A11yScreensTest {
             }
         }
 
-    /** #1084, #1106 QA: at 2.0 compose's title "New message" is shown whole, over two lines, not "New mess…". */
+    /**
+     * #1084, #1106 QA: at 2.0 on a phone (411 dp, as QA's), compose's title "New message" shrinks to fit on one line
+     * beside the actions rather than showing as "New mess…".
+     */
     @Test
+    @Config(qualifiers = "w411dp-h891dp")
     fun theComposeTitleIsShownInFullAtLargeText() {
         fontScale = 2f
         show {
@@ -379,7 +383,8 @@ class A11yScreensTest {
             .action
             ?.invoke(layouts)
         val title = layouts.single()
-        assertFalse("not shortened", title.isLineEllipsized(title.lineCount - 1))
+        assertEquals("one line", 1, title.lineCount)
+        assertFalse("not shortened", title.isLineEllipsized(0))
         assertFalse("not cut off", title.didOverflowHeight)
         compose.assertAccessible("compose title at 2.0")
     }

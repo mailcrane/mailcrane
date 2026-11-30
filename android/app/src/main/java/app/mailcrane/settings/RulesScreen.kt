@@ -787,7 +787,7 @@ internal fun RuleEditor(
                             // FlowRow put it on its own line at normal size (#1048 review). It is at least its
                             // label's, so at large text the field takes its own line rather than breaking the
                             // label mid-word ("Cont/ains", #1106 QA).
-                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel)),
+                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel, empty = c.text.isEmpty())),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
@@ -956,17 +956,25 @@ private fun <T> KindMenu(
     }
 }
 
-/** Material's text field pads its label 16 dp each side. */
+/** Material's text field pads its label 16 dp each side; 4 dp more covers pixel rounding. */
 private val FIELD_LABEL_PADDING = 16.dp
+private val FIELD_LABEL_SLACK = 4.dp
 
-/** A condition field's width: 96 dp, or its unfloated [label]'s width at the current font size if wider. */
+/**
+ * A condition field's width: 96 dp, or, while the field is [empty] and shows its [label] full size, the label's width
+ * at the current font size if wider. With text in it the label floats small and 96 dp is enough.
+ */
 @Composable
-private fun fieldWidthFor(label: String): Dp {
+private fun fieldWidthFor(
+    label: String,
+    empty: Boolean,
+): Dp {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.bodyLarge
     val density = LocalDensity.current
-    return remember(label, style, density) {
+    return remember(label, empty, style, density, measurer) {
+        if (!empty) return@remember 96.dp
         val width = with(density) { measurer.measure(label, style, maxLines = 1).size.width.toDp() }
-        max(96.dp, width + FIELD_LABEL_PADDING * 2)
+        max(96.dp, width + FIELD_LABEL_PADDING * 2 + FIELD_LABEL_SLACK)
     }
 }

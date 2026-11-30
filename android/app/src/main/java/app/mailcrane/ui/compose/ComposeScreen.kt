@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -40,7 +41,6 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
@@ -173,20 +174,23 @@ fun ComposeContent(
     Scaffold(
         modifier = modifier,
         topBar = {
-            // At large text "New message" doesn't fit one line beside the actions: it takes two, between its words
-            // (never mid-word: #340), and the bar grows to hold both (#1084, #1106 QA). One line at normal size.
-            var titleLines by remember { mutableIntStateOf(1) }
             MailcraneTopBar(
                 title = {
+                    // One line, never broken mid-word under the actions (#340). At large text "New message" doesn't
+                    // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
+                    // (still larger than the normal-size title at 2.0); only past that is it shortened.
                     Text(
                         stringResource(R.string.compose_title),
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        onTextLayout = { titleLines = it.lineCount },
+                        autoSize =
+                            TextAutoSize.StepBased(
+                                minFontSize = 16.sp,
+                                maxFontSize = MaterialTheme.typography.titleLarge.fontSize,
+                            ),
                         modifier = Modifier.semantics { heading() },
                     )
                 },
-                subtitleStyle = if (titleLines > 1) MaterialTheme.typography.titleLarge else null,
                 navigationIcon = {
                     IconButton(onClick = actions.onClose, enabled = !state.sending) {
                         Icon(
