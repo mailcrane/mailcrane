@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -35,18 +36,19 @@ import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.oauth.OAuthResult
+import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -146,6 +148,11 @@ private class FakeInbox : MailboxCore {
 // A plain Application: the real one loads the native core, which these tests don't need.
 @Config(sdk = [35], application = Application::class)
 class SignInAgainTest {
+    @org.junit.After
+    fun resetOAuth() =
+        app.mailcrane.oauth.OAuthSignIn
+            .resetForTest()
+
     @get:Rule
     val compose = createComposeRule()
 
@@ -171,21 +178,133 @@ class SignInAgainTest {
             // #663: Re-auth updates the stored token for the same account id.
             val core = SignInAgainCore()
             val vm = viewModel(core)
-            val signedIn = mutableListOf<Long>()
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
             assertEquals("google", vm.start(7)?.id)
             assertEquals(SignInAgainStep.WAITING, vm.step.value)
             val mine = vm.ownerFor(7)
             vm.onResult(OAuthResult.Returned, mine)
-            assertEquals(SignInAgainStep.WAITING, vm.step.value)
+            // Back from the browser: checking, so the button is gone (#1153 review).
+            assertEquals(SignInAgainStep.CHECKING, vm.step.value)
             vm.onResult(OAuthResult.SignedIn("signin-1"), mine)
             assertEquals(listOf("signin-1" to 7L), core.calls)
             assertEquals(SignInAgainStep.IDLE, vm.step.value)
-            assertEquals(listOf(7L), signedIn)
+            // #1150: held as an event, for each screen to act on once.
+            assertEquals(7L, vm.signedIn.value?.accountId)
             // #740 review: live updates had stopped; they start again, and the inbox syncs.
             assertEquals(listOf("stop 7", "start 7"), live.calls)
             assertEquals(listOf(10L), inbox.synced)
         }
+
+    @Test
+    fun aResultThatArrivedWhileTheScreenWasRecreatedIsTakenOnce() {
+        // 7 (#1150): the browser's result came back while no screen was collecting; the recreated banner takes it
+        // from pending, finishes the sign-in, and a second screen showing it doesn't act again.
+        OAuthSignIn.clock = { 0L }
+        val core = SignInAgainCore()
+        val vm = viewModel(core)
+        vm.start(7)
+        val attempt = OAuthSignIn.begin(vm.ownerFor(7))
+        vm.started(attempt)
+        OAuthSignIn.report(OAuthResult.SignedIn("signin-r"), attempt)
+        var shown = 0
+        compose.setContent {
+            SignInAgainBanner(AccountSummary(7, "a.user@example.com", "A"), onSignedIn = { shown++ }, viewModel = vm)
+        }
+        compose.waitForIdle()
+        assertEquals(listOf("signin-r" to 7L), core.calls)
+        assertEquals("onSignedIn once", 1, shown)
+        assertNull(OAuthSignIn.pending.value)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(listOf("signin-r" to 7L), core.calls)
+    }
+
+    @Test
+    fun aSecondTapAfterTheBrowserReturnedDoesNotDropTheApprovedSignIn() {
+        // #1153 review: once back from the browser the banner is checking, so a second tap can't start a new sign-in
+        // (which would bump the attempt and drop the first, approved result); the first still finishes.
+        OAuthSignIn.clock = { 0L }
+        val core = SignInAgainCore()
+        val vm = viewModel(core)
+        vm.start(7)
+        val attempt = OAuthSignIn.begin(vm.ownerFor(7))
+        vm.started(attempt)
+        OAuthSignIn.report(OAuthResult.Returned, attempt)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(SignInAgainStep.CHECKING, vm.step.value)
+        assertNull("the second tap is refused", vm.start(7))
+        OAuthSignIn.report(OAuthResult.SignedIn("signin-1"), attempt)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(listOf("signin-1" to 7L), core.calls)
+        assertEquals(SignInAgainStep.IDLE, vm.step.value)
+    }
+
+    @Test
+    fun eachScreenActsOnceOnASignInFinishedAfterItAppeared() {
+        // #1150 self-review: the banner and the Update password dialog share a view model; both act on a new
+        // sign-in, once each, and neither replays one that finished before it appeared.
+        val vm = viewModel(SignInAgainCore())
+        vm.updatePassword(7, "old")
+        var banner = 0
+        var dialog = 0
+        compose.setContent {
+            OnSignedIn(vm, 7) { banner++ }
+            OnSignedIn(vm, 7) { dialog++ }
+        }
+        compose.waitForIdle()
+        assertEquals("an earlier sign-in isn't replayed", 0 to 0, banner to dialog)
+        vm.updatePassword(7, "new")
+        compose.waitForIdle()
+        assertEquals(1 to 1, banner to dialog)
+        compose.waitForIdle()
+        assertEquals("once each", 1 to 1, banner to dialog)
+    }
+
+    @Test
+    fun aSignInIsActedOnOnceAcrossARecreation() {
+        // #1150: the last event seen is saved, so a recreated dialog acts on a newer sign-in but never again on
+        // the one it already closed for.
+        val vm = viewModel(SignInAgainCore())
+        var acted = 0
+        val restore = StateRestorationTester(compose)
+        restore.setContent { OnSignedIn(vm, 7) { acted++ } }
+        compose.waitForIdle()
+        vm.updatePassword(7, "new")
+        restore.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        assertEquals("not replayed after the restore", 1, acted)
+        vm.updatePassword(7, "newer")
+        compose.waitForIdle()
+        assertEquals(2, acted)
+    }
+
+    @Test
+    fun aSignInIsActedOnAfterTheProcessWasRestored() {
+        // #1153 self-review: after a process death the saved "last seen" outlives the view model, whose count starts
+        // again; the new view model's first sign-in still closes the dialog.
+        val before = viewModel(SignInAgainCore())
+        var vm by mutableStateOf(before)
+        var acted = 0
+        val restore = StateRestorationTester(compose)
+        restore.setContent { OnSignedIn(vm, 7) { acted++ } }
+        before.updatePassword(7, "one")
+        compose.waitForIdle()
+        assertEquals(1, acted)
+        vm = viewModel(SignInAgainCore())
+        restore.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        vm.updatePassword(7, "two")
+        compose.waitForIdle()
+        assertEquals(2, acted)
+    }
+
+    @Test
+    fun anotherAccountsSignInIsNotActedOn() {
+        val vm = viewModel(SignInAgainCore())
+        var acted = 0
+        compose.setContent { OnSignedIn(vm, 7) { acted++ } }
+        vm.updatePassword(8, "other")
+        compose.waitForIdle()
+        assertEquals(0, acted)
+    }
 
     @Test
     fun aSignInNobodyAskedForIsIgnored() {
@@ -258,11 +377,10 @@ class SignInAgainTest {
             // #766 part 3: Update password; the core checks it, then live updates restart and the inbox syncs.
             val core = SignInAgainCore()
             val vm = viewModel(core)
-            val signedIn = mutableListOf<Long>()
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
             vm.updatePassword(7, "new-s3cret")
             assertEquals(listOf(7L to "new-s3cret"), core.passwords)
-            assertEquals(listOf(7L), signedIn)
+            // 8 (#1150): held as an event, so a screen recreated after Save still sees it.
+            assertEquals(7L, vm.signedIn.value?.accountId)
             assertEquals(null, vm.passwordError.value)
             assertEquals(listOf("stop 7", "start 7"), live.calls)
             assertEquals(listOf(10L), inbox.synced)

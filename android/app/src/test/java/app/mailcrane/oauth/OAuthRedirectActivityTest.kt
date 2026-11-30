@@ -4,10 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import app.mailcrane.MainActivity
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.take
-import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -31,13 +28,15 @@ class OAuthRedirectActivityTest {
     @After
     fun tearDown() {
         OAuthRedirectActivity.complete = original
+        OAuthSignIn.resetForTest()
     }
 
     @Test
     fun theRedirectBringsTheAppBackAboveTheBrowserAndReportsTheSignIn() =
         runBlocking {
             OAuthRedirectActivity.complete = { "signin-9" }
-            val results = async(start = CoroutineStart.UNDISPATCHED) { OAuthSignIn.results.take(2).toList() }
+            // The redirect is credited to the sign-in its state belongs to (#1150).
+            val attempt = OAuthSignIn.begin(null, "xyz")
             val redirect = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz")
             val controller =
                 Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, redirect))
@@ -48,10 +47,10 @@ class OAuthRedirectActivityTest {
             val flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             assertEquals(flags, started.flags and flags)
             assertTrue(activity.isFinishing)
-            assertEquals(
-                listOf(OAuthResult.Returned, OAuthResult.SignedIn("signin-9")),
-                withTimeout(5_000) { results.await() },
-            )
+            // #1150: held in pending (Returned first, then the final result), for the screen to take.
+            val final = withTimeout(5_000) { OAuthSignIn.pending.first { it?.result is OAuthResult.SignedIn } }
+            assertEquals(attempt, final?.attempt)
+            assertEquals(OAuthResult.SignedIn("signin-9"), OAuthSignIn.take(attempt, null))
         }
 
     @Test
