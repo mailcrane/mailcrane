@@ -2036,3 +2036,53 @@ async fn two_labels_kept_on_two_sessions_each_keep_their_own() {
     sync_one(&imap, &s, &events, s.inbox).await;
     assert!(kept_here(&s).contains("$label3"), "never lost");
 }
+
+/// #1129 review nit 5: on a server that keeps the keyword for a session only, a kept copy can't
+/// be proven, so it isn't asked about again on every sync: two syncs on one connection, with no
+/// session ending between them, read its flags once; after another connection logs out, again.
+#[tokio::test]
+async fn an_unprovable_copy_is_asked_about_again_only_after_a_session_ends() {
+    use crate::flags::ColourLabel;
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    replay_now(&imap, &s, &events, NOW + 3600).await;
+    // Only command names are recorded: count each sync's UID FETCHes. With QRESYNC on and
+    // nothing changed, a sync sends none of its own, so any is the reconcile's read.
+    let fetches = |cmds: &[String]| cmds.iter().filter(|c| c.as_str() == "UID FETCH").count();
+    let mut session = connect(&imap).await;
+    let sync = async |session: &mut mailcrane_imap::Session| {
+        let before = fetches(&imap.received_commands().await);
+        let mut syncer =
+            FolderSyncer::new(&s.store, session, &events, s.account, SyncConfig::default());
+        syncer.sync_changes(s.inbox).await.expect("sync");
+        fetches(&imap.received_commands().await) - before
+    };
+    sync(&mut session).await;
+    sync(&mut session).await;
+    assert_eq!(
+        sync(&mut session).await,
+        0,
+        "no session ended: not asked again"
+    );
+    // Another connection logs out: a new ended session, so it's asked again.
+    connect(&imap).await.logout().await;
+    assert_eq!(sync(&mut session).await, 1, "asked again");
+    assert!(kept_here(&s).contains("$label2"), "still kept");
+    session.logout().await;
+}

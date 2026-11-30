@@ -166,6 +166,28 @@ pub fn session_ended(id: u64, now: Instant) -> bool {
     }
 }
 
+/// How many of this process's sessions have surely ended at `now`: logged out
+/// cleanly, or dropped at least [`SERVER_AUTOLOGOUT`] ago (#1129). It only
+/// grows (but for the oldest being forgotten past 4096), so a colour that
+/// wasn't provable is tried again only once this changes: no new ended
+/// session, no new proof.
+pub fn sessions_ended(now: Instant) -> usize {
+    let logged_out = LOGGED_OUT.load(std::sync::atomic::Ordering::Relaxed);
+    let dropped = KNOWN.lock().map_or(0, |all| {
+        all.iter()
+            .filter(|(_, s)| {
+                matches!(s, Known::Dropped(at) if now.saturating_duration_since(*at) >= SERVER_AUTOLOGOUT)
+            })
+            .count()
+    });
+    logged_out
+        .saturating_add(dropped)
+        .saturating_add(usize::from(earlier_run_ended(now)))
+}
+
+/// Clean logouts so far (see [`sessions_ended`]).
+static LOGGED_OUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Whether every session of an earlier run of the app has surely ended at
 /// `now`: [`SERVER_AUTOLOGOUT`] after this process's first connection (#1129).
 pub fn earlier_run_ended(now: Instant) -> bool {
@@ -653,6 +675,7 @@ impl Session {
             if matches!(self.run("LOGOUT", &[]).await, Ok(done) if expect_ok(&done).is_ok()) {
                 self.logged_out = true;
                 note(self.id, Known::LoggedOut);
+                LOGGED_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.conn.shutdown().await;
         })

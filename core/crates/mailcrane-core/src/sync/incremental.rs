@@ -26,7 +26,7 @@ use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
 use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
-use mailcrane_store::{RemoteApplied, RemoteFlags};
+use mailcrane_store::{RemoteApplied, RemoteFlags, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How a folder was brought up to date.
@@ -145,10 +145,14 @@ impl FolderSyncer<'_> {
         // P2, as #1129 corrects it: the server has surely ended the session that kept the copy
         // (a clean LOGOUT, or 30 minutes after a drop: RFC 9051 §5.4), never this one.
         let now = std::time::Instant::now() + self.config.session_clock_ahead;
+        // #1129 nit 5: a copy not proven is tried again only once another session has ended
+        // since its last try, so a server without `\*` isn't asked on every sync and IDLE wake.
+        let epoch = mailcrane_imap::sessions_ended(now);
         let candidates: Vec<_> = self
             .store
             .kept_colour_candidates(folder)?
             .into_iter()
+            .filter(|c| unproven_at(self.store, c) != Some(epoch))
             .filter(|c| match c.kept_session {
                 // Kept before 0038: by an earlier run of the app.
                 None => mailcrane_imap::earlier_run_ended(now),
@@ -216,6 +220,8 @@ impl FolderSyncer<'_> {
             if proven {
                 // Skipped if anything changed since it was read (#1129 item 4).
                 self.store.drop_kept_colour(c)?;
+            } else {
+                note_unproven(self.store, c, epoch);
             }
         }
         Ok(())
@@ -685,4 +691,49 @@ async fn read_flags(
         out.extend(fetched.updates.into_iter().map(|u| (u.uid, u.flags)));
     }
     Ok(out)
+}
+
+/// A kept copy, as the back-off knows it: the store (by address, so two stores in one process
+/// never mix), account, Message-ID or row, label (#1129 nit 5).
+type CopyKey = (usize, i64, String, &'static str);
+
+/// The copies a reconcile couldn't prove, with [`mailcrane_imap::sessions_ended`] at the time.
+/// In memory only: after a restart every copy is tried once more.
+static UNPROVEN: std::sync::Mutex<Vec<(CopyKey, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// At most this many copies are remembered; the oldest go first.
+const UNPROVEN_MAX: usize = 4096;
+
+fn copy_key(store: &Store, c: &mailcrane_store::KeptCandidate) -> CopyKey {
+    let id = match &c.header {
+        Some(h) => format!("h:{h}"),
+        None => format!("m:{}", c.rows.first().map_or(0, |r| r.message_id.0)),
+    };
+    (
+        std::ptr::from_ref(store) as usize,
+        c.account.0,
+        id,
+        c.label.keyword(),
+    )
+}
+
+fn unproven_at(store: &Store, c: &mailcrane_store::KeptCandidate) -> Option<usize> {
+    let key = copy_key(store, c);
+    UNPROVEN
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, e)| *e)
+}
+
+fn note_unproven(store: &Store, c: &mailcrane_store::KeptCandidate, epoch: usize) {
+    let key = copy_key(store, c);
+    if let Ok(mut all) = UNPROVEN.lock() {
+        all.retain(|(k, _)| *k != key);
+        if all.len() >= UNPROVEN_MAX {
+            all.remove(0);
+        }
+        all.push((key, epoch));
+    }
 }

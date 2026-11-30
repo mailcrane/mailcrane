@@ -262,10 +262,8 @@ impl<'a> FolderSyncer<'a> {
     /// (RFC 9051 §2.3.1.1). Returns how many new messages were stored. On
     /// failure a `SyncError` event is sent.
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
+        // The reconcile of kept colours ran once already, in `sync_changes_inner` (#1129 nit 5).
         let result = self.sync_folder_inner(folder).await;
-        if result.is_ok() {
-            self.reconcile_kept_colours(folder).await;
-        }
         self.report(result)
     }
 

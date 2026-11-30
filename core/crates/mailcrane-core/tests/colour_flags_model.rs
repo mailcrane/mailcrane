@@ -26,7 +26,7 @@ use mailcrane_core::flags::{header_has, ColourLabel};
 use mailcrane_core::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, FolderId, MessageId, NewAccount, Security, Store};
-use mailcrane_testkit::{FakeImap, Quirk};
+use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -129,6 +129,9 @@ struct Case {
     mode: u8,
     /// Start from schema 37 after this many steps.
     upgrade_at: Option<usize>,
+    /// The server refuses a flags read in Archive (#1129 item 1): a reconcile of INBOX that
+    /// switched there for a shared copy gets an error after the switch.
+    refuse_archive_reads: bool,
     steps: Vec<Step>,
 }
 
@@ -138,15 +141,19 @@ fn case() -> impl Strategy<Value = Case> {
         any::<bool>(),
         0u8..3,
         prop::option::weighted(0.25, 0usize..10),
+        prop::bool::weighted(0.25),
         prop::collection::vec(step(), 1..40),
     )
-        .prop_map(|(session_only, bump, mode, upgrade_at, steps)| Case {
-            session_only,
-            bump,
-            mode,
-            upgrade_at,
-            steps,
-        })
+        .prop_map(
+            |(session_only, bump, mode, upgrade_at, refuse_archive_reads, steps)| Case {
+                session_only,
+                bump,
+                mode,
+                upgrade_at,
+                refuse_archive_reads,
+                steps,
+            },
+        )
 }
 
 /// One pending op, as the store holds it.
@@ -216,6 +223,12 @@ impl Harness {
                 ],
             )
             .folder("Archive", vec![raw(Some("shared@example.org"), "Shared")]);
+        if case.refuse_archive_reads {
+            builder = builder.fault(Fault::RefuseCommand {
+                folder: Some("Archive".into()),
+                text: "FETCH 1 (UID FLAGS)".into(),
+            });
+        }
         builder = match case.mode {
             1 => builder.quirk(Quirk::NoQresync),
             2 => builder.quirk(Quirk::NoCondstore),
@@ -586,7 +599,10 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                             // was made, "the kept copy as it was" isn't defined per clear: this
                             // Undo brings the shared copy back (#1027's inherited `kept_here`),
                             // showing on the sibling the user cleared until that clear replays.
-                            // Pre-existing on main; #1129 fixes it and runs this check un-narrowed.
+                            // Pre-existing on main and kept as is by the lead's decision on #1129
+                            // (restoring loses nothing; not restoring would lose the colour the
+                            // user brought back): a per-row override of the shared copy, its own
+                            // follow-up issue, is what lets this check run un-narrowed.
                             if !before.sibling_clear && !sibling_clear_queued(&h, r, l) {
                                 prop_assert_eq!(
                                     h.kept(r, l).0,
@@ -674,6 +690,27 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                         "I2/P2: step {i} {step:?} dropped label {l} of row {r}'s copy before the server surely ended the session that kept it ({session:?}): open, or dropped under 30 minutes ago"
                     );
                 }
+            }
+        }
+        // I6 (#1129): no message is ever stored under another folder: every stored row is a
+        // message of that folder on the server, with its own subject.
+        for (f, folder) in FOLDERS.iter().enumerate() {
+            let rows = h.store().list_messages(h.folders[f], 50, 0).expect("list");
+            for row in rows {
+                let want = ROWS
+                    .iter()
+                    .position(|(rf, uid)| *rf == f && *uid == row.details.uid)
+                    .map(|i| if i == 2 { "Alone" } else { "Shared" });
+                prop_assert_eq!(
+                    Some(row.details.subject.as_str()),
+                    want,
+                    "I6: after step {} {:?}, {} holds UID {} ({:?}), not its own message",
+                    i,
+                    step,
+                    folder,
+                    row.details.uid,
+                    row.details.subject
+                );
             }
         }
         // I1: a colour the user set is shown.
@@ -797,6 +834,7 @@ fn review_1_an_upgrade_keeps_a_copy_the_server_forgot() {
         bump: false,
         mode: 0,
         upgrade_at: Some(4),
+        refuse_archive_reads: false,
         // The keeping connection's own sync reads the session keyword and stores the MODSEQ; the
         // server then forgets it without a bump, so the later sync reads nothing new.
         steps: vec![
@@ -822,6 +860,7 @@ fn review_3_one_rows_proof_doesnt_drop_the_shared_copy() {
         bump: false,
         mode: 0,
         upgrade_at: None,
+        refuse_archive_reads: false,
         steps: vec![
             Step::LocalSet(1, 0),
             Step::Replay(0, false),
@@ -846,6 +885,7 @@ fn a_set_after_a_clear_is_sent_so_the_users_last_action_wins() {
         bump: false,
         mode: 0,
         upgrade_at: None,
+        refuse_archive_reads: false,
         steps: vec![
             Step::LocalSet(1, 1),
             Step::Replay(0, false),
