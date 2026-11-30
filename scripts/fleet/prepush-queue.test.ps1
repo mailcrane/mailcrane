@@ -63,6 +63,7 @@ try {
         $end = $sh.IndexOf("`nfi`n", $start) + 4
         $found = $start -ge 0 -and $end -gt $start
         Check $found "prepush.sh has the queued-run check"
+
     }
     if ($bash -and $found) {
         $check = $sh.Substring($start, $end - $start)
@@ -95,11 +96,26 @@ try {
             [IO.File]::WriteAllText("$dir\refs.txt", $case[0] + "`n", (New-Object Text.UTF8Encoding $false))
             $savedPref = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
-            $out = (& $bash -c "sh '$unix/check.sh' < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            # As the new hook (MAILCRANE_PREPUSH_HOOK=1) and as one installed before #1146 (no mark): the same.
+            $out = (& $bash -c "MAILCRANE_PREPUSH_HOOK=1 sh '$unix/check.sh' < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+            $old = (& $bash -c "sh '$unix/check.sh' < '$unix/refs.txt'" 2>&1 | ForEach-Object { "$_" }) -join "`n"
             $code = $LASTEXITCODE
             $ErrorActionPreference = $savedPref
-            $ok = if ($case[1] -eq 1) { $code -eq 1 -and $out -match "refused \(rule 130\): other's" } else { $code -eq 0 -and $out -match 'PASSED' }
+            $ok = if ($case[1] -eq 1) { $code -eq 1 -and $out -match "refused \(rule 130\): other's" -and $old -match "refused \(rule 130\): other's" } else { $code -eq 0 -and $out -match 'PASSED' -and $old -match 'PASSED' }
             Check $ok "prepush.sh as the hook: $($case[2]) (exit $code): $out"
+        }
+        # #1146: run by hand (no arguments, or a base) with stdin a pipe that stays open, it waits at most 2 s for
+        # refs, then checks the checked-out branch (some-branch, queued here). The writer is `sleep 8`, so the
+        # pipeline itself always ends; the script prints how long it took: about 2 s, where a blocking read
+        # would take the full 8. No process outlives the call, and a hard 60 s limit kills it (no CI hang).
+        foreach ($args1 in @('', 'origin/main')) {
+            $outFile = Join-Path $dir 'pipe-out.txt'
+            $cmd = "start=`$(date +%s); sleep 8 | { sh '$unix/check.sh' $args1; echo `"code=`$? took=`$((`$(date +%s) - start))`"; }"
+            $p = Start-Process -FilePath $bash -ArgumentList @('-c', "`"$($cmd -replace '"', '\"')`"") -NoNewWindow -PassThru -RedirectStandardOutput $outFile -RedirectStandardError (Join-Path $dir 'pipe-err.txt')
+            if (-not $p.WaitForExit(60000)) { & taskkill /T /F /PID $p.Id 2>$null | Out-Null }
+            $out = if (Test-Path -LiteralPath $outFile) { (Get-Content -Raw -LiteralPath $outFile) } else { '' }
+            $took = if ($out -match 'took=(\d+)') { [int]$Matches[1] } else { 99 }
+            Check ($out -match 'code=1' -and $took -le 5 -and $out -match "refused \(rule 130\): some-branch's") "prepush.sh by hand$(if ($args1) { " ($args1)" }) with an open stdin pipe doesn't wait on it (took $took s of the writer's 8): $out"
         }
     } elseif (-not $bash) {
         Write-Host 'prepush.sh check not run: no Git bash here.'
