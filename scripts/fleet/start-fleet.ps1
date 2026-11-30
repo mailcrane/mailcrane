@@ -221,6 +221,52 @@ function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $Pr
 # Single-quoted for the window's script.
 function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "''") + "'" }
 
+# The seats' pre-approved commands (#420): $ListFile's allow, ask and deny lists added to $Settings'
+# permissions.allow / ask / deny. Only for a seat worktree's settings.local.json, never the main
+# checkout's or the lead's, so contributors who are people get no pre-approval. What's there stays, in its
+# order, and a pattern already there isn't added again, so a second run changes nothing. Claude Code checks
+# deny, then ask, then allow: the destructive forms of an allowed prefix (git push --force) are refused, and an
+# ask rule (a lease push) prompts though an allow rule matches.
+# A missing or unreadable list file adds nothing, with a warning: a seat then asks as before.
+function Add-SeatPermissions($Settings, [string] $ListFile) {
+    if (-not ($ListFile -and (Test-Path -LiteralPath $ListFile))) {
+        Write-Warning "start-fleet: no seat permission list at $ListFile; the seats ask for every command"
+        return
+    }
+    try {
+        $lists = Get-Content -Raw -Encoding UTF8 -LiteralPath $ListFile | ConvertFrom-Json
+    } catch {
+        Write-Warning "start-fleet: can't read $ListFile ($($_.Exception.Message)); no command is pre-approved"
+        return
+    }
+    if (-not $Settings.PSObject.Properties['permissions']) {
+        $Settings | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{})
+    } elseif ($null -eq $Settings.permissions) {
+        # "permissions": null holds nothing: the list goes into a new one (#1179 review).
+        $Settings.permissions = [pscustomobject]@{}
+    } elseif ($Settings.permissions -isnot [pscustomobject]) {
+        Stop-Fleet "the settings' `"permissions`" is not an object; fix .claude\settings.local.json and start again"
+    }
+    $permissions = $Settings.permissions
+    foreach ($kind in 'allow', 'ask', 'deny') {
+        $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
+        # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
+        # "PowerShell"): a seat runs git and gh from either tool, and one list keeps them the same.
+        $add = @(foreach ($p in $listed) {
+            $p
+            if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
+        })
+        if ($add.Count -eq 0) { continue }
+        $have = @(if ($permissions.PSObject.Properties[$kind]) { @($permissions.$kind) | Where-Object { $null -ne $_ } })
+        # An exact, case-sensitive comparison (List.Contains on strings), as Claude Code compares rules.
+        $merged = [Collections.Generic.List[object]]::new()
+        foreach ($p in $have + $add) { if (-not $merged.Contains($p)) { $merged.Add($p) } }
+        $value = [object[]] $merged.ToArray()
+        if ($permissions.PSObject.Properties[$kind]) { $permissions.$kind = $value }
+        else { $permissions | Add-Member -NotePropertyName $kind -NotePropertyValue $value }
+    }
+}
+
 # The script a seat's window runs. It first clears the Claude Code session variables the window may
 # have inherited (#1009): when start-fleet runs from inside a Claude session (the lead's shell), the
 # window gets that session's CLAUDE_CODE_CHILD_SESSION marker, and a claude started with it is a child
@@ -371,6 +417,8 @@ function Get-WorktreeSettings([string] $Path) {
     }
     Add-Guard $settings 'heavy-guard.ps1'
     Add-Guard $settings 'close-guard.ps1'
+    # The main checkout's copy, like the guards: it exists whatever branch a seat has checked out.
+    Add-SeatPermissions $settings (Join-Path $root 'scripts\fleet\seat-permissions.json')
     return ($settings | ConvertTo-Json -Depth 32)
 }
 
@@ -387,6 +435,10 @@ function Add-Guard($Settings, [string] $Script) {
     $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
         $Settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{})
+    } elseif ($null -eq $Settings.hooks) {
+        $Settings.hooks = [pscustomobject]@{}
+    } elseif ($Settings.hooks -isnot [pscustomobject]) {
+        Stop-Fleet "the settings' `"hooks`" is not an object; fix .claude\settings.local.json and start again"
     }
     $hooks = $Settings.hooks
     $existing = if ($hooks.PSObject.Properties['PreToolUse']) { @($hooks.PreToolUse) } else { @() }
