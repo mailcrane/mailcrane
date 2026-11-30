@@ -1,970 +1,356 @@
 {
-  "repository": "level-98/mailcrane",
-  "generated_at": "2026-11-26T14:08:28Z",
-  "total": 97,
-  "completed": 73,
-  "percent": 75,
-  "groups": [
+  "repository": "mailcrane/mailcrane",
+  "source": "app board",
+  "generated_at": "2026-11-30T04:54:22Z",
+  "columns": [
     {
-      "id": "M0",
-      "title": "Foundations",
-      "description": "Set up the shared core, app shells, and contributor workflow.",
-      "total": 16,
-      "completed": 16,
-      "percent": 100,
-      "tasks": [
+      "id": "planned",
+      "title": "Planned",
+      "line": "On the list. Not started yet.",
+      "count": 15,
+      "groups": [
         {
-          "id": "M0-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 2,
-          "title": "Add LICENSE (MPL-2.0), CODE_OF_CONDUCT.md (Contributor Covenant 2.1), branch protection on `main`",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/2"
-        },
-        {
-          "id": "M0-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 3,
-          "title": "Run `scripts/roadmap_to_issues.py` to create the labels and one issue per task; enable Discussions",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/3"
-        },
-        {
-          "id": "M0-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 4,
-          "title": "Add `ANTHROPIC_API_KEY` secret so the `agent-go` workflow works (or delete `.github/workflows/agent.yml`)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/4"
-        },
-        {
-          "id": "M0-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 5,
-          "title": "Rust workspace skeleton in `core/` with empty crates: `mailcrane-core`, `-imap`, `-smtp`, `-jmap`, `-mime`, `-store`, `-ffi`, `-testkit`; `#![forbid(unsafe_code)]` and the no-panic clippy lints",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/5"
-        },
-        {
-          "id": "M0-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 6,
-          "title": "UniFFI setup: expose a `hello()` function, generate Kotlin and Swift bindings",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/6"
-        },
-        {
-          "id": "M0-06",
-          "position": 6.0,
-          "number": 6,
-          "issue_number": 7,
-          "title": "Android app shell: Compose + Material 3, Hilt, calls `hello()` through the bindings, ktlint",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/7"
-        },
-        {
-          "id": "M0-07",
-          "position": 7.0,
-          "number": 7,
-          "issue_number": 8,
-          "title": "iOS app shell: SwiftUI, XCFramework build of the core, calls `hello()`, SwiftLint",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/8"
-        },
-        {
-          "id": "M0-08",
-          "position": 8.0,
-          "number": 8,
-          "issue_number": 9,
-          "title": "`cargo xtask ci`: one command for fmt, clippy, tests, cargo-deny, and Android/iOS checks when installed; CI (GitHub Actions) just runs it",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/9"
-        },
-        {
-          "id": "M0-09",
-          "position": 9.0,
-          "number": 9,
-          "issue_number": 10,
-          "title": "`cargo deny` config allowing only MPL-2.0-compatible licences",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/10"
-        },
-        {
-          "id": "M0-10",
-          "position": 10.0,
-          "number": 10,
-          "issue_number": 11,
-          "title": "Generate the Compose theme and SwiftUI colour assets from `design/colors.json` (the brand pack itself is already in `design/`)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/11"
-        },
-        {
-          "id": "M0-11",
-          "position": 11.0,
-          "number": 11,
-          "issue_number": 12,
-          "title": "`mailcrane-testkit`: in-process fake IMAP, SMTP and JMAP servers that can misbehave on purpose (drop connections, malformed replies, Gmail-style quirks)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/12"
-        },
-        {
-          "id": "M0-12",
-          "position": 12.0,
-          "number": 12,
-          "issue_number": 13,
-          "title": "Write `docs/decisions/0001-tech-stack.md` recording the Rust core + native UI decision",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/13"
-        },
-        {
-          "id": "M0-13",
-          "position": 13.0,
-          "number": 13,
-          "issue_number": 14,
-          "title": "Dependabot or Renovate for Cargo, Gradle and Swift packages",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/14"
-        },
-        {
-          "id": "M0-14",
-          "position": 14.0,
-          "number": 14,
-          "issue_number": 15,
-          "title": "Fuzz targets (`cargo fuzz`) for the MIME and IMAP parsers, run nightly in CI",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/15"
-        },
-        {
-          "id": "M0-15",
-          "position": 15.0,
-          "number": 15,
-          "issue_number": 16,
-          "title": "Release script that gathers `docs/changelog.d/` fragments into release notes",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/16"
-        },
-        {
-          "id": "M0-17",
-          "position": 17.0,
-          "number": 17,
-          "issue_number": 99,
-          "title": "Cross-platform CI on every PR: Android on Linux and the core on Windows (iOS on macOS comes back in M7-02)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/99"
+          "phase": "Not scheduled yet",
+          "items": [
+            {
+              "number": 253,
+              "title": "Templates and canned replies: save, insert while composing, edit and delete",
+              "url": "https://github.com/mailcrane/mailcrane/issues/253"
+            },
+            {
+              "number": 261,
+              "title": "Attachments browser: every file across all mail, filterable by type, sender and account",
+              "url": "https://github.com/mailcrane/mailcrane/issues/261"
+            },
+            {
+              "number": 263,
+              "title": "Calendar invites: show an `.ics` invite (`METHOD:REQUEST`) and reply accept, tentative or decline, without building a calendar app",
+              "url": "https://github.com/mailcrane/mailcrane/issues/263"
+            },
+            {
+              "number": 264,
+              "title": "Read receipts (MDN, RFC 8098): ask before sending one, optionally request one; show and set the priority header",
+              "url": "https://github.com/mailcrane/mailcrane/issues/264"
+            },
+            {
+              "number": 542,
+              "title": "JMAP: keep queued actions across cannotCalculateChanges by Email id (#517 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/542"
+            },
+            {
+              "number": 555,
+              "title": "Setting to load remote images automatically for trusted senders or domains",
+              "url": "https://github.com/mailcrane/mailcrane/issues/555"
+            },
+            {
+              "number": 610,
+              "title": "Follow-ups from #592's review: waking-copy lock rule, delete-for-good count, counted notice",
+              "url": "https://github.com/mailcrane/mailcrane/issues/610"
+            },
+            {
+              "number": 689,
+              "title": "Website /admin redesign: an easier-to-read dashboard with live pipeline views",
+              "url": "https://github.com/mailcrane/mailcrane/issues/689"
+            },
+            {
+              "number": 921,
+              "title": "Settings rows show defaults for a moment before the stored values load (#696 item 3, the #581 pattern over settings/groups)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/921"
+            },
+            {
+              "number": 996,
+              "title": "Measure and guard cold-start time (QA after each nightly now; a Macrobenchmark StartupBenchmark later)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/996"
+            },
+            {
+              "number": 1001,
+              "title": "Design: the setup Google button's contrast border, the Update password dialog at 2.0, missing goldens",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1001"
+            },
+            {
+              "number": 1006,
+              "title": "mailcrane-ffi: require doc comments on every public item (missing_docs), towards an embeddable core (#997)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1006"
+            },
+            {
+              "number": 1060,
+              "title": "About screen: tapping the logo 7 times folds a paper crane",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1060"
+            },
+            {
+              "number": 1065,
+              "title": "The website roadmap page, built from the app board",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1065"
+            },
+            {
+              "number": 1068,
+              "title": "Undo from an open message: conversation and search, the message's own account, and a for-good confirm (#1040 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1068"
+            }
+          ]
         }
       ]
     },
     {
-      "id": "M1",
-      "title": "Read mail",
-      "description": "Connect an account and read your inbox, online or offline.",
-      "total": 15,
-      "completed": 15,
-      "percent": 100,
-      "tasks": [
+      "id": "building",
+      "title": "Being built",
+      "line": "Someone is working on this now.",
+      "count": 0,
+      "groups": []
+    },
+    {
+      "id": "testing",
+      "title": "Testing",
+      "line": "Built, and being checked before it ships.",
+      "count": 4,
+      "groups": [
         {
-          "id": "M1-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 17,
-          "title": "Store schema v1: accounts, folders, messages, threads, attachments metadata, with migrations",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/17"
-        },
-        {
-          "id": "M1-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 18,
-          "title": "Secure credential storage: Android Keystore and iOS Keychain, behind one FFI interface",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/18"
-        },
-        {
-          "id": "M1-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 19,
-          "title": "Manual account setup: IMAP/SMTP host, port, security, username, password",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/19"
-        },
-        {
-          "id": "M1-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 20,
-          "title": "IMAP connection, login and folder list (TLS via rustls)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/20"
-        },
-        {
-          "id": "M1-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 21,
-          "title": "Initial sync: fetch headers for recent messages, paginate older ones on demand",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/21"
-        },
-        {
-          "id": "M1-06",
-          "position": 6.0,
-          "number": 6,
-          "issue_number": 22,
-          "title": "Incremental sync with CONDSTORE/QRESYNC, falling back to UID comparison",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/22"
-        },
-        {
-          "id": "M1-07",
-          "position": 7.0,
-          "number": 7,
-          "issue_number": 23,
-          "title": "IMAP IDLE for near-real-time updates while the app is open",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/23"
-        },
-        {
-          "id": "M1-08",
-          "position": 8.0,
-          "number": 8,
-          "issue_number": 24,
-          "title": "MIME parsing: multipart, charsets, encoded words, inline and attached files, with fixtures",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/24"
-        },
-        {
-          "id": "M1-09",
-          "position": 9.0,
-          "number": 9,
-          "issue_number": 25,
-          "title": "HTML sanitiser: strip scripts and trackers, block remote content by default",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/25"
-        },
-        {
-          "id": "M1-10",
-          "position": 10.0,
-          "number": 10,
-          "issue_number": 26,
-          "title": "Message list screen, Android",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/26"
-        },
-        {
-          "id": "M1-12",
-          "position": 12.0,
-          "number": 12,
-          "issue_number": 28,
-          "title": "Message view screen with \"load remote images\" button, Android",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/28"
-        },
-        {
-          "id": "M1-13",
-          "position": 13.0,
-          "number": 13,
-          "issue_number": 29,
-          "title": "Folder drawer, Android",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/29"
-        },
-        {
-          "id": "M1-14",
-          "position": 14.0,
-          "number": 14,
-          "issue_number": 30,
-          "title": "Read, unread, flag, archive, delete and move, synced back to the server",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/30"
-        },
-        {
-          "id": "M1-15",
-          "position": 15.0,
-          "number": 15,
-          "issue_number": 31,
-          "title": "Automatic account setup: Mozilla ISPDB (Thunderbird autoconfig), `/.well-known/autoconfig`, SRV records",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/31"
-        },
-        {
-          "id": "M1-16",
-          "position": 16.0,
-          "number": 16,
-          "issue_number": 32,
-          "title": "Empty states using the illustrations in `design/`",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/32"
+          "phase": "Not scheduled yet",
+          "items": [
+            {
+              "number": 1023,
+              "title": "Colour flags: drop the kept copy once a later session still shows the keyword (#1000 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1023"
+            },
+            {
+              "number": 1039,
+              "title": "Colour flags: the phone-only copy should be provisional; record only the $labelN atoms from PERMANENTFLAGS (#1024 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1039"
+            },
+            {
+              "number": 1050,
+              "title": "Large text: an over-wide reply button, and the rule editor's clipped menus (#1048 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1050"
+            },
+            {
+              "number": 1053,
+              "title": "Colour flags: undoing a clear of a phone-only colour writes it into the server mirror (#1027 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1053"
+            }
+          ]
         }
       ]
     },
     {
-      "id": "M2",
-      "title": "Send mail",
-      "description": "Compose, reply, and reliably deliver your messages.",
-      "total": 10,
-      "completed": 10,
-      "percent": 100,
-      "tasks": [
-        {
-          "id": "M2-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 33,
-          "title": "SMTP sending with STARTTLS and implicit TLS",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/33"
-        },
-        {
-          "id": "M2-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 34,
-          "title": "Compose screen: to/cc/bcc, subject, plain-text body",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/34"
-        },
-        {
-          "id": "M2-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 35,
-          "title": "Reply, reply-all and forward, with correct `In-Reply-To` and `References` headers",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/35"
-        },
-        {
-          "id": "M2-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 36,
-          "title": "Attachments: add, send, preview and save",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/36"
-        },
-        {
-          "id": "M2-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 37,
-          "title": "Drafts: autosave locally and to the server's Drafts folder",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/37"
-        },
-        {
-          "id": "M2-06",
-          "position": 6.0,
-          "number": 6,
-          "issue_number": 38,
-          "title": "Offline outbox with retry",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/38"
-        },
-        {
-          "id": "M2-07",
-          "position": 7.0,
-          "number": 7,
-          "issue_number": 39,
-          "title": "Save sent messages to Sent (skip for providers that do it themselves, such as Gmail)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/39"
-        },
-        {
-          "id": "M2-08",
-          "position": 8.0,
-          "number": 8,
-          "issue_number": 40,
-          "title": "Contact autocomplete from the device's contacts and past correspondents",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/40"
-        },
-        {
-          "id": "M2-09",
-          "position": 9.0,
-          "number": 9,
-          "issue_number": 41,
-          "title": "Rich-text compose (bold, italic, lists, links)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/41"
-        },
-        {
-          "id": "M2-10",
-          "position": 10.0,
-          "number": 10,
-          "issue_number": 42,
-          "title": "Signatures, per account",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/42"
-        }
-      ]
-    },
-    {
-      "id": "M3",
-      "title": "Providers & sign-in",
-      "description": "Make setup straightforward across popular providers.",
-      "total": 6,
-      "completed": 2,
-      "percent": 33,
-      "tasks": [
-        {
-          "id": "M3-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 43,
-          "title": "OAuth 2.0 framework with PKCE, using the system browser (AppAuth on Android; iOS sign-in is M7-09)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/43"
-        },
-        {
-          "id": "M3-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 44,
-          "title": "Gmail: OAuth, XOAUTH2, and labels mapped to folders (needs Google app verification)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/44"
-        },
-        {
-          "id": "M3-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 45,
-          "title": "Microsoft 365 and Outlook.com: OAuth and XOAUTH2",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/45"
-        },
-        {
-          "id": "M3-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 46,
-          "title": "JMAP client (Fastmail, Stalwart and others)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/46"
-        },
-        {
-          "id": "M3-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 47,
-          "title": "iCloud, Yahoo and AOL guided app-password setup",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/47"
-        },
-        {
-          "id": "M3-06",
-          "position": 6.0,
-          "number": 6,
-          "issue_number": 48,
-          "title": "Provider test matrix: a doc recording which providers have been tested, by whom, and when",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/48"
-        }
-      ]
-    },
-    {
-      "id": "M4",
-      "title": "Everyday features",
-      "description": "Bring together the thoughtful tools that make email better.",
-      "total": 27,
-      "completed": 21,
-      "percent": 78,
-      "tasks": [
-        {
-          "id": "M4-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 49,
-          "title": "Multiple accounts and a unified inbox",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/49"
-        },
-        {
-          "id": "M4-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 50,
-          "title": "Conversation threading (JWZ algorithm plus Gmail thread IDs)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/50"
-        },
-        {
-          "id": "M4-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 51,
-          "title": "Offline full-text search (SQLite FTS5), plus server-side IMAP SEARCH",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/51"
-        },
-        {
-          "id": "M4-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 52,
-          "title": "Configurable swipe actions",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/52"
-        },
-        {
-          "id": "M4-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 53,
-          "title": "Push notifications on Android: foreground IDLE service and UnifiedPush (iOS is M7-10)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/53"
-        },
-        {
-          "id": "M4-06",
-          "position": 6.0,
-          "number": 6,
-          "issue_number": 54,
-          "title": "Snooze (stored locally, synced via a hidden folder or IMAP keyword)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/54"
-        },
-        {
-          "id": "M4-07",
-          "position": 7.0,
-          "number": 7,
-          "issue_number": 55,
-          "title": "Scheduled send",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/55"
-        },
-        {
-          "id": "M4-08",
-          "position": 8.0,
-          "number": 8,
-          "issue_number": 56,
-          "title": "Undo send (short delay before sending)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/56"
-        },
-        {
-          "id": "M4-09",
-          "position": 9.0,
-          "number": 9,
-          "issue_number": 57,
-          "title": "Local rules and filters",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/57"
-        },
-        {
-          "id": "M4-10",
-          "position": 10.0,
-          "number": 10,
-          "issue_number": 58,
-          "title": "One-tap unsubscribe (`List-Unsubscribe`, RFC 8058)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/58"
-        },
-        {
-          "id": "M4-11",
-          "position": 11.0,
-          "number": 11,
-          "issue_number": 59,
-          "title": "Home-screen widgets (Android Glance)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/59"
-        },
-        {
-          "id": "M4-12",
-          "position": 12.0,
-          "number": 12,
-          "issue_number": 60,
-          "title": "Dark mode and dynamic colour (Material You)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/60"
-        },
-        {
-          "id": "M4-13",
-          "position": 13.0,
-          "number": 13,
-          "issue_number": 61,
-          "title": "Tablet layouts (list and detail side by side)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/61"
-        },
-        {
-          "id": "M4-14",
-          "position": 14.0,
-          "number": 14,
-          "issue_number": 250,
-          "title": "Multi-select and bulk actions in the message list: long-press to start, then read, unread, flag, archive, delete and move on all selected",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/250"
-        },
-        {
-          "id": "M4-15",
-          "position": 15.0,
-          "number": 15,
-          "issue_number": 251,
-          "title": "Mark-as-read setting (on open, after a few seconds, or only by hand) and an \"after delete or move\" setting (next message, previous message, or back to the list)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/251"
-        },
-        {
-          "id": "M4-16",
-          "position": 16.0,
-          "number": 16,
-          "issue_number": 252,
-          "title": "Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/252"
-        },
-        {
-          "id": "M4-17",
-          "position": 17.0,
-          "number": 17,
-          "issue_number": 253,
-          "title": "Templates and canned replies: save, insert while composing, edit and delete",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/253"
-        },
-        {
-          "id": "M4-18",
-          "position": 18.0,
-          "number": 18,
-          "issue_number": 254,
-          "title": "Settings backup and restore to an encrypted, password-protected file: accounts (server settings only, never passwords or tokens), signatures, rules, templates and app settings",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/254"
-        },
-        {
-          "id": "M4-19",
-          "position": 19.0,
-          "number": 19,
-          "issue_number": 255,
-          "title": "Date headers in the message list: Today, Yesterday, This week, then by month",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/255"
-        },
-        {
-          "id": "M4-20",
-          "position": 20.0,
-          "number": 20,
-          "issue_number": 256,
-          "title": "Let users choose each account's colour (the automatic colours from M4-01 stay the default)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/256"
-        },
-        {
-          "id": "M4-21",
-          "position": 21.0,
-          "number": 21,
-          "issue_number": 257,
-          "title": "Search filter chips (from, has attachment, unread, flagged, date range, account) built on the existing search syntax, adding `account:` to it",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/257"
-        },
-        {
-          "id": "M4-22",
-          "position": 22.0,
-          "number": 22,
-          "issue_number": 258,
-          "title": "Create, rename, move and delete folders from the phone",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/258"
-        },
-        {
-          "id": "M4-23",
-          "position": 23.0,
-          "number": 23,
-          "issue_number": 259,
-          "title": "Server-side rules through ManageSieve (RFC 5804), so rules run when the phone is off; local rules (M4-09) stay for servers without it",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/259"
-        },
-        {
-          "id": "M4-24",
-          "position": 24.0,
-          "number": 24,
-          "issue_number": 292,
-          "title": "Sender pictures in the message list, and a Compact density without them",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/292"
-        },
-        {
-          "id": "M4-25",
-          "position": 25.0,
-          "number": 25,
-          "issue_number": 293,
-          "title": "Download recent messages in the background so they open instantly",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/293"
-        },
-        {
-          "id": "M4-26",
-          "position": 26.0,
-          "number": 26,
-          "issue_number": 324,
-          "title": "Manage folders on JMAP accounts (create, rename, move, delete)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/324"
-        },
-        {
-          "id": "M4-27",
-          "position": 27.0,
-          "number": 27,
-          "issue_number": 367,
-          "title": "JMAP push: register the UnifiedPush endpoint as a PushSubscription (RFC 8620)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/367"
-        }
-      ]
-    },
-    {
-      "id": "M5",
-      "title": "Privacy & security",
-      "description": "Keep personal mail protected and in your control.",
-      "total": 8,
-      "completed": 5,
-      "percent": 63,
-      "tasks": [
-        {
-          "id": "M5-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 62,
-          "title": "Tracking-pixel detection and a \"trackers blocked\" indicator",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/62"
-        },
-        {
-          "id": "M5-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 63,
-          "title": "Strip tracking parameters from links (utm_ and similar) before opening",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/63"
-        },
-        {
-          "id": "M5-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 64,
-          "title": "App lock with biometrics or PIN, Android",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/64"
-        },
-        {
-          "id": "M5-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 65,
-          "title": "OpenPGP: read and send encrypted and signed mail, Autocrypt, key management",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/65"
-        },
-        {
-          "id": "M5-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 66,
-          "title": "S/MIME",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/66"
-        },
-        {
-          "id": "M5-06",
-          "position": 6.0,
-          "number": 6,
-          "issue_number": 67,
-          "title": "Independent security review before 1.0",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/67"
-        },
-        {
-          "id": "M5-07",
-          "position": 7.0,
-          "number": 7,
-          "issue_number": 260,
-          "title": "Phishing help: show a link's real destination before opening it, show SPF/DKIM/DMARC results from `Authentication-Results`, and warn when the display name pretends to be a different address",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/260"
-        },
-        {
-          "id": "M5-08",
-          "position": 8.0,
-          "number": 8,
-          "issue_number": 310,
-          "title": "Per-account setting for the provider's authserv-id, so Postfix/OpenDMARC users get the authentication chip",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/310"
-        }
-      ]
-    },
-    {
-      "id": "M6",
-      "title": "Release",
-      "description": "Test, package, and bring Mailcrane to its first users on Android.",
-      "total": 7,
-      "completed": 1,
-      "percent": 14,
-      "tasks": [
-        {
-          "id": "M6-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 68,
-          "title": "Accessibility pass on Android: TalkBack, font scaling, contrast",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/68"
-        },
-        {
-          "id": "M6-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 69,
-          "title": "Translations through Weblate",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/69"
-        },
-        {
-          "id": "M6-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 70,
-          "title": "Android release builds and signing in CI",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/70"
-        },
-        {
-          "id": "M6-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 71,
-          "title": "F-Droid listing (fully free build, no Google services)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/71"
-        },
-        {
-          "id": "M6-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 72,
-          "title": "Google Play beta and release",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/72"
-        },
-        {
-          "id": "M6-07",
-          "position": 7.0,
-          "number": 7,
-          "issue_number": 74,
-          "title": "Website and user docs (mailcrane.app)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/74"
-        },
-        {
-          "id": "M6-08",
-          "position": 8.0,
-          "number": 8,
-          "issue_number": 75,
-          "title": "Privacy policy (short and honest: we collect nothing)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/75"
-        }
-      ]
-    },
-    {
-      "id": "M8",
-      "title": "After 1.0",
-      "description": "Good ideas that wait until the Android 1.0 release is out.",
-      "total": 4,
-      "completed": 0,
-      "percent": 0,
-      "tasks": [
-        {
-          "id": "M8-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 261,
-          "title": "Attachments browser: every file across all mail, filterable by type, sender and account",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/261"
-        },
-        {
-          "id": "M8-02",
-          "position": 2.0,
-          "number": 2,
-          "issue_number": 262,
-          "title": "Multi-colour flags, synced through IMAP keywords (Thunderbird-compatible where possible)",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/262"
-        },
-        {
-          "id": "M8-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 263,
-          "title": "Calendar invites: show an `.ics` invite (`METHOD:REQUEST`) and reply accept, tentative or decline, without building a calendar app",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/263"
-        },
-        {
-          "id": "M8-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 264,
-          "title": "Read receipts (MDN, RFC 8098): ask before sending one, optionally request one; show and set the priority header",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/264"
-        }
-      ]
-    },
-    {
-      "id": "P",
-      "title": "Before public launch",
-      "description": "Resolve the project, store, domain, and naming checks before going public.",
-      "total": 4,
-      "completed": 3,
-      "percent": 75,
-      "tasks": [
-        {
-          "id": "P-01",
-          "position": 1.0,
-          "number": 1,
-          "issue_number": 76,
-          "title": "Check and register domains: mailcrane.app / .com / .org / .dev",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/76"
-        },
-        {
-          "id": "P-03",
-          "position": 3.0,
-          "number": 3,
-          "issue_number": 77,
-          "title": "Google Play and App Store name search",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/77"
-        },
-        {
-          "id": "P-04",
-          "position": 4.0,
-          "number": 4,
-          "issue_number": 78,
-          "title": "Trademark search: UKIPO, USPTO, EUIPO (classes 9 and 38)",
-          "state": "closed",
-          "url": "https://github.com/level-98/mailcrane/issues/78"
-        },
-        {
-          "id": "P-05",
-          "position": 5.0,
-          "number": 5,
-          "issue_number": 79,
-          "title": "Reserve app IDs (`app.mailcrane` / `org.mailcrane.android`) and the F-Droid package name",
-          "state": "open",
-          "url": "https://github.com/level-98/mailcrane/issues/79"
+      "id": "done",
+      "title": "Done",
+      "line": "Finished recently. It arrives in the next test release.",
+      "count": 42,
+      "groups": [
+        {
+          "phase": "Not scheduled yet",
+          "items": [
+            {
+              "number": 65,
+              "title": "OpenPGP: read and send encrypted and signed mail, Autocrypt, key management",
+              "url": "https://github.com/mailcrane/mailcrane/issues/65"
+            },
+            {
+              "number": 66,
+              "title": "S/MIME",
+              "url": "https://github.com/mailcrane/mailcrane/issues/66"
+            },
+            {
+              "number": 252,
+              "title": "Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used",
+              "url": "https://github.com/mailcrane/mailcrane/issues/252"
+            },
+            {
+              "number": 262,
+              "title": "Multi-colour flags, synced through IMAP keywords (Thunderbird-compatible where possible)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/262"
+            },
+            {
+              "number": 441,
+              "title": "Gmail: trust mx.google.com's Authentication-Results without the server name setting (needs evidence Google strips forged ones)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/441"
+            },
+            {
+              "number": 477,
+              "title": "Website content: honest download and FAQ, accurate feature labels, a status per area, mobile nav accessibility",
+              "url": "https://github.com/mailcrane/mailcrane/issues/477"
+            },
+            {
+              "number": 497,
+              "title": "Message list end space: follow-ups from #471 review (dp not px, lookahead test, selection jump test)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/497"
+            },
+            {
+              "number": 500,
+              "title": "Account settings: re-added accounts reuse the removed account's view models; Rules doesn't name its account",
+              "url": "https://github.com/mailcrane/mailcrane/issues/500"
+            },
+            {
+              "number": 502,
+              "title": "Rules and folder follow-ups from #482 review: refusal message scope, reopen race, core-owned parent check",
+              "url": "https://github.com/mailcrane/mailcrane/issues/502"
+            },
+            {
+              "number": 504,
+              "title": "Waking messages: disable move, delete and archive, and show the refusal text (UI for G6)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/504"
+            },
+            {
+              "number": 511,
+              "title": "Mark as read: its own icon, so it can't be confused with Mark as unread (#372 review)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/511"
+            },
+            {
+              "number": 514,
+              "title": "Reading follow-ups from #372 review: reopen after Mark as unread, origin and neighbour edge cases, MailboxScreen tests",
+              "url": "https://github.com/mailcrane/mailcrane/issues/514"
+            },
+            {
+              "number": 518,
+              "title": "Reused account ids: other screens keep a removed account's view models; per-opening saved state on account pages",
+              "url": "https://github.com/mailcrane/mailcrane/issues/518"
+            },
+            {
+              "number": 525,
+              "title": "OpenPGP 1/5: mailcrane-pgp crate, ADR 0010, key generate/import/export/delete, encrypted secret-key storage",
+              "url": "https://github.com/mailcrane/mailcrane/issues/525"
+            },
+            {
+              "number": 541,
+              "title": "Queued actions on folder reset: half-done ops, JMAP reused ids, tests and wording (#517 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/541"
+            },
+            {
+              "number": 544,
+              "title": "Snooze follow-ups from #522 review: bulk actions with a waking message, keep the COPYUID when the step write loses",
+              "url": "https://github.com/mailcrane/mailcrane/issues/544"
+            },
+            {
+              "number": 553,
+              "title": "Choose what swiping left and right does, set up by swiping in a live preview",
+              "url": "https://github.com/mailcrane/mailcrane/issues/553"
+            },
+            {
+              "number": 554,
+              "title": "Selection: drag across rows to select several, after a long-press or a tap on the avatar",
+              "url": "https://github.com/mailcrane/mailcrane/issues/554"
+            },
+            {
+              "number": 562,
+              "title": "Website /admin: show the lead's reports (from issue #561)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/562"
+            },
+            {
+              "number": 580,
+              "title": "Reading follow-ups from #566 review: J/K vs origin list side by side, origin window, tests",
+              "url": "https://github.com/mailcrane/mailcrane/issues/580"
+            },
+            {
+              "number": 581,
+              "title": "Settings: \"Open the app on\" flickers to Last used before the setting is read (#373 review)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/581"
+            },
+            {
+              "number": 593,
+              "title": "Rules: editor switches and reorder buttons need TalkBack labels (after #506)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/593"
+            },
+            {
+              "number": 617,
+              "title": "Message web view's Safe Browsing lookups to Google aren't in ADR 0006 or the privacy policy (audit)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/617"
+            },
+            {
+              "number": 618,
+              "title": "Gradle memory: Kotlin compile in-process, capped test workers (laptop hit 0.3 GB free)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/618"
+            },
+            {
+              "number": 814,
+              "title": "Sign in again follow-ups: a JMAP 403 on one object isn't account-level; app-password hint at setup (#802)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/814"
+            },
+            {
+              "number": 881,
+              "title": "Settings search: an account setting result should open and highlight its row on the account page",
+              "url": "https://github.com/mailcrane/mailcrane/issues/881"
+            },
+            {
+              "number": 885,
+              "title": "Setup: show the server's [ALERT] text (plain, labelled, never logged) beside the generic error",
+              "url": "https://github.com/mailcrane/mailcrane/issues/885"
+            },
+            {
+              "number": 896,
+              "title": "Release size and R8 runtime: measure per-ABI APKs (arm64 < 15 MB) and finish #801's smoke test (#769 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/896"
+            },
+            {
+              "number": 906,
+              "title": "Setup: remove the separate Sign in with Google button; offer Google after Continue when discovery finds Google Workspace",
+              "url": "https://github.com/mailcrane/mailcrane/issues/906"
+            },
+            {
+              "number": 949,
+              "title": "Compose priority is lost through Undo send and saved drafts (#264 A1 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/949"
+            },
+            {
+              "number": 971,
+              "title": "sync: owe a re-read for skipped FETCH responses, and stop holding the cursor for held changes (#965 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/971"
+            },
+            {
+              "number": 976,
+              "title": "Link-text mismatch warning: ignore hidden text inside a link (font-size:0 and the like)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/976"
+            },
+            {
+              "number": 979,
+              "title": "Follow a moved message when its new folder hasn't synced yet, and clear the stale row after following",
+              "url": "https://github.com/mailcrane/mailcrane/issues/979"
+            },
+            {
+              "number": 986,
+              "title": "Following a moved message: Retry keeps the copy, a stale row after 'gone', size-check tolerance, FFI tests (#980 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/986"
+            },
+            {
+              "number": 994,
+              "title": "Website: real QA screenshots on every feature card, cards open a detail panel, and a refresh for today's features",
+              "url": "https://github.com/mailcrane/mailcrane/issues/994"
+            },
+            {
+              "number": 1003,
+              "title": "Sanitiser: overflow auto or scroll with height 0 still hides a wrapper from the tracker check (#967)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1003"
+            },
+            {
+              "number": 1025,
+              "title": "After opening a moved message, J/K and Delete's list update use the original id, not the copy shown",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1025"
+            },
+            {
+              "number": 1026,
+              "title": "A message confirmed gone should leave the list without waiting for its folder's next sync (non-blocking, server-confirmed)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1026"
+            },
+            {
+              "number": 1032,
+              "title": "Security: dkim_pass_domains ignores quoted strings, faking a DKIM pass for one-tap unsubscribe (#978 follow-up)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1032"
+            },
+            {
+              "number": 1037,
+              "title": "One CSS-number parser: fold visible.rs's split_number/parse_len into sanitize/css_number.rs",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1037"
+            },
+            {
+              "number": 1054,
+              "title": "QA tooling: a debug-only way to make a stored message's body 'not downloaded' (for the #748 family's device checks)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1054"
+            },
+            {
+              "number": 1059,
+              "title": "label: search follow-ups: refresh known messages' colours, empty label:, SQL vs row dots, several colours in the chip (#1055)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/1059"
+            }
+          ]
         }
       ]
     }
