@@ -1,0 +1,112 @@
+<#
+.SYNOPSIS
+Tests spec-lint.ps1 (#732) against a fake `gh` and fixture issues: a complete spec passes, a bug without
+the rule 72 section, an area:ci spec without "which fields" and an area:android spec without a QA recipe
+fail naming it, a spec comment by another account is ignored, and heading styles don't matter.
+
+.EXAMPLE
+scripts/fleet/spec-lint.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'spec-lint.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "spec-lint-test-$PID"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+
+# The fake gh: `api user` answers fleet-account; `issue view` prints the fixture file named by FAKE_ISSUE
+# (exit 1 when FAKE_ISSUE is "unreadable"). Every call is logged, to show that nothing is written.
+Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
+Add-Content -LiteralPath $env:FAKE_LOG -Value ($args -join ' ')
+if ($args[0] -eq 'api' -and $args[1] -eq 'user') { 'fleet-account'; exit 0 }
+if ($args[0] -eq 'issue' -and $args[1] -eq 'view') {
+    if ($env:FAKE_ISSUE -eq 'unreadable') { exit 1 }
+    Get-Content -LiteralPath $env:FAKE_ISSUE -Raw
+    exit 0
+}
+exit 1
+'@
+$env:SPEC_LINT_GH = Join-Path $dir 'gh.ps1'
+$env:FAKE_LOG = Join-Path $dir 'log.txt'
+
+$full = @'
+**mailbot.spec:**
+
+## Goal
+x
+## Files
+x
+## Acceptance criteria
+- [ ] x
+## Tricky inputs
+x
+## Who can forge or replay this input, and what does the user see?
+x
+## Test oracle
+x
+## Test steps
+x
+## Emulator
+no
+'@
+function Issue([string] $Name, [string[]] $Labels, [object[]] $Comments, [string] $Body = '') {
+    $obj = [ordered]@{
+        labels = @($Labels | ForEach-Object { @{ name = $_ } })
+        comments = @($Comments)
+        body = $Body
+        author = @{ login = 'someone' }
+    }
+    $path = Join-Path $dir "$Name.json"
+    ($obj | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $path -Encoding utf8
+    return $path
+}
+function Comment([string] $Login, [string] $Body) { return @{ author = @{ login = $Login }; body = $Body; url = "https://example.org/c/$Login" } }
+function Lint([string] $File) {
+    $env:FAKE_ISSUE = $File
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    $out = & powershell -NoProfile -File $script -Issue 5 2>&1
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = "$($out -join "`n")" }
+}
+
+$r = Lint (Issue 'ok' @('agent-ready') @((Comment 'fleet-account' $full)))
+Check ($r.Code -eq 0 -and $r.Out -match ': ok') "a complete spec passes (got $($r.Code): $($r.Out))"
+
+$r = Lint (Issue 'bug' @('bug') @((Comment 'fleet-account' $full)))
+Check ($r.Code -eq 1 -and $r.Out -match 'Same root cause elsewhere') 'a bug spec without the rule 72 section fails and names it'
+$bugOk = $full + "`n## Same root cause elsewhere (rule 72)`nnone"
+$r = Lint (Issue 'bug2' @('bug') @((Comment 'fleet-account' $bugOk)))
+Check ($r.Code -eq 0) 'a bug spec with the rule 72 section passes'
+
+$r = Lint (Issue 'ci' @('area:ci') @((Comment 'fleet-account' $full)))
+Check ($r.Code -eq 1 -and $r.Out -match 'Which fields does this automation trust') 'an area:ci spec without "which fields" fails and names it'
+$r = Lint (Issue 'android' @('area:android') @((Comment 'fleet-account' $full)))
+Check ($r.Code -eq 1 -and $r.Out -match 'QA recipe') 'an area:android spec without a QA recipe fails and names it'
+
+$r = Lint (Issue 'outsider' @() @((Comment 'outsider' $full)))
+Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a spec by another account is ignored: "no spec found"'
+$r = Lint (Issue 'imitate' @() @((Comment 'fleet-account' $full), (Comment 'outsider' '**mailbot.spec:** nothing here')))
+Check ($r.Code -eq 0) 'an outsider''s later imitation does not replace the fleet account''s spec'
+
+$plain = (@('Goal:', 'Files', '**Acceptance criteria**', '__Tricky inputs__:', 'WHO CAN FORGE OR REPLAY THIS INPUT, and so on', '### test oracle', 'Test steps:', '**Emulator:** no') -join "`n")
+$r = Lint (Issue 'styles' @() @((Comment 'fleet-account' "**mailbot.spec:**`n$plain")))
+Check ($r.Code -eq 0) "headings match with or without ##, bold, underscores, a trailing colon, any case (got: $($r.Out))"
+
+$older = $full.Replace('## Files', '## Something else')
+$r = Lint (Issue 'latest' @() @((Comment 'fleet-account' $full), (Comment 'fleet-account' $older)))
+Check ($r.Code -eq 1 -and $r.Out -match 'Files') 'the latest spec comment is the one checked'
+
+$r = Lint (Issue 'nospec' @() @((Comment 'fleet-account' 'just a note')))
+Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a comment without the prefix is not a spec'
+
+$r = Lint 'unreadable'
+Check ($r.Code -eq 2) 'a GitHub read failure exits 2'
+
+$log = Get-Content -LiteralPath $env:FAKE_LOG -Raw
+Check (-not ($log -match '(?m)^(issue (comment|edit|close|reopen)|label|api -X|pr )')) 'it only reads: no comment, edit, label or close call'
+
+Remove-Item -LiteralPath $dir -Recurse -Force
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'all checks passed'
+exit 0
