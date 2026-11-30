@@ -157,6 +157,11 @@ Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'label'; conclu
 Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })) -eq 'cancelled') "#1119: ci-ok ending FAILURE after a cancel (if: always()) with only cancelled build jobs is a cancel"
 Check ((Get-CiRunOutcome 'failure' @([pscustomobject]@{ name = 'label'; conclusion = 'failure' }, [pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'success' })) -eq 'success') "#1119: a labeller failure alone isn't a CI failure, though the run's own conclusion is failure"
 Check ((Get-CiRunOutcome 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'failure' })) -eq 'failure') "#1119: ci-ok failing alone, with nothing cancelled, is still a failure"
+# #1108 / #1121 review: the cancel-on-<job> jobs are helpers, like fast-fail before them: their own cancel or a
+# timeout is never a failed or cancelled build.
+Check ((Get-CiRunOutcome 'cancelled' @([pscustomobject]@{ name = 'android-test'; conclusion = 'failure' }, [pscustomobject]@{ name = 'cancel-on-android-test'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'lint'; conclusion = 'cancelled' })) -eq 'failure') "#1121: a build failure with its cancel job cancelled is a failure"
+Check ((Get-CiRunOutcome 'failure' @([pscustomobject]@{ name = 'lint'; conclusion = 'success' }, [pscustomobject]@{ name = 'cancel-on-lint'; conclusion = 'timed_out' }, [pscustomobject]@{ name = 'ci-ok'; conclusion = 'success' })) -eq 'success') "#1121: a cancel job timing out alone isn't a CI failure"
+Check (@(Select-CiFailedJobs 'cancelled' @([pscustomobject]@{ name = 'cancel-on-test'; conclusion = 'cancelled' }, [pscustomobject]@{ name = 'test'; conclusion = 'failure' })).name -join ',' -eq 'test') "#1121: the failed job named is the build, never its cancel job"
 
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
