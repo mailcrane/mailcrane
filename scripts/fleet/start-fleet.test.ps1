@@ -19,44 +19,6 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) "start-fleet-test-$PID"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false
 
-# #1074: waiting for a started seat to connect, with a fake clock (3 s a poll) and a fake online list.
-$fake = @{ T = 0.0 }
-$tick = { param($sec) $fake.T += $sec }
-$at = { $fake.T }
-$fake.T = 0
-$left = Wait-SeatsConnected @('dev1') 90 { if ($fake.T -ge 10) { , @('mailbot.lead', 'mailbot.dev1') } else { , @('mailbot.lead') } } $tick $at
-Check ($left.Count -eq 0 -and $fake.T -ge 10 -and $fake.T -lt 15) "a seat connected at 10 s is seen by the next poll (left '$($left -join ',')', at $($fake.T) s)"
-$fake.T = 0
-$left = Wait-SeatsConnected @('dev1', 'review') 90 { , @('mailbot.review') } $tick $at
-Check (($left -join ',') -eq 'dev1' -and $fake.T -ge 90 -and $fake.T -lt 94) "a seat never connected is reported after 90 s, the other not (left '$($left -join ',')', at $($fake.T) s)"
-$fake.T = 0
-$left = Wait-SeatsConnected @('dev1') 90 { $null } $tick $at
-Check (($left -join ',') -eq 'dev1') "an unreadable bus status counts as not connected (left '$($left -join ',')')"
-$fake.T = 0
-$left = Wait-SeatsConnected @('dev1') 90 { , @('mailbot.dev10', 'mailbot.dev1.2') } $tick $at
-Check ($left.Count -eq 0 -and $fake.T -eq 0) "a suffixed mailbot.dev1.2 counts, at once (left '$($left -join ',')', at $($fake.T) s)"
-$fake.T = 0
-$left = Wait-SeatsConnected @('dev1') 90 { , @('mailbot.dev10') } $tick $at
-Check (($left -join ',') -eq 'dev1') "mailbot.dev10 isn't mailbot.dev1 (left '$($left -join ',')')"
-# The status source: the script's JSON, its online list; a failed script or no list is $null.
-$statusScript = Join-Path $tmp 'status.ps1'
-Set-Content -LiteralPath $statusScript -Value "'{""online"":[""mailbot.lead"",""mailbot.dev2""],""developers"":[]}'"
-$env:MAILCRANE_BUS_STATUS_SCRIPT = $statusScript
-$on = Get-OnlineSeats $tmp
-Check (($on -join ',') -eq 'mailbot.lead,mailbot.dev2') "the online list is read from the bus status (got '$($on -join ',')')"
-Set-Content -LiteralPath $statusScript -Value "'{""error"":""unauthorized""}'"
-Check ($null -eq (Get-OnlineSeats $tmp)) 'a status without an online list (unauthorized) is $null'
-Set-Content -LiteralPath $statusScript -Value 'exit 1'
-Check ($null -eq (Get-OnlineSeats $tmp)) 'a failed status read is $null'
-Remove-Item Env:MAILCRANE_BUS_STATUS_SCRIPT
-# The key as the Synapse client finds it: the environment first, then .env (comments, export, quotes).
-[IO.File]::WriteAllText((Join-Path $tmp '.env'), "# a comment`nOTHER=x`nexport FLEET_TEST_KEY = 'from-file'`n", $utf8)
-Check ((Get-SynapseEnv 'FLEET_TEST_KEY' $tmp) -eq 'from-file') "the key is read from .env, unquoted (got '$(Get-SynapseEnv 'FLEET_TEST_KEY' $tmp)')"
-$env:FLEET_TEST_KEY = 'from-env'
-Check ((Get-SynapseEnv 'FLEET_TEST_KEY' $tmp) -eq 'from-env') 'the environment comes first'
-Remove-Item Env:FLEET_TEST_KEY
-Check ((Get-SynapseEnv 'MISSING_KEY' $tmp) -eq '') 'a key in neither is empty'
-
 # Claude Code's folder name for a project's sessions.
 $sd = Get-SessionDir 'C:\Repo\mailcrane\.worktrees\docs' 'X:\cfg'
 Check ($sd -eq 'X:\cfg\projects\C--Repo-mailcrane--worktrees-docs') "the session folder is the path with every non-alphanumeric as '-' (got $sd)"
@@ -146,6 +108,36 @@ $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
 Check ($prompt -match 'dev_msg_history' -and $prompt -match '600 s') 'the unattended prompt says to poll dev_msg_history, at most 600 s apart'
 Check (@($got | Where-Object { $_ -match 'channels' }).Count -eq 0) 'no channels flag reaches claude'
+
+# #1074: watching a started seat's process, with a fake clock (5 s a poll) and a fake process list.
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. (Join-Path $PSScriptRoot 'seat-memory.ps1')
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+function New-SeatProc([int] $Id, [string] $Seat) {
+    [pscustomobject]@{ ProcessId = $Id; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude -n mailbot.$Seat --model x"; WorkingSetSize = 1MB }
+}
+$fake = @{ T = 0.0 }
+$tick = { param($sec) $fake.T += $sec }
+$at = { $fake.T }
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 10) { New-SeatProc 50 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'up' -and $fake.T -ge 90) "a seat up at 10 s and running at 90 s is up, after the full 90 s (got $($w['dev1']) at $($fake.T) s)"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 51 'review' } $tick $at
+Check ($w['dev1'] -eq 'never' -and $w['review'] -eq 'up') "a seat that never starts is 'never', the other up (got $($w['dev1']), $($w['review']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 10 -and $fake.T -lt 40) { New-SeatProc 52 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'exited') "a seat that starts and stops is 'exited' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('spec') @(60) 90 { New-SeatProc 60 'spec' } $tick $at
+Check ($w['spec'] -eq 'never') "a process already running before the launch doesn't count (got $($w['spec']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 53 'dev10' } $tick $at
+Check ($w['dev1'] -eq 'never') "mailbot.dev10 isn't mailbot.dev1 (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 90) { throw 'no WMI' } else { New-SeatProc 54 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'unknown') "an unreadable process list at the end is 'unknown', not a seat's fault (got $($w['dev1']))"
+Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -and (Get-SeatWaitSeconds '90s' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '-5' 3>$null) -eq 90) 'the wait is 90 s unless MAILCRANE_CONNECT_WAIT_SECONDS is a positive number'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
