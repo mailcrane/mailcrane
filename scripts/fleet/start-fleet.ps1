@@ -7,6 +7,11 @@ See docs/fleet.md. For each seat this:
   - creates a git worktree under .worktrees/<seat> (the lead uses the main checkout),
   - copies this machine's Synapse wiring (.mcp.json, .synapse/config.json, .claude/settings.local.json) into it,
   - opens a PowerShell window running Claude Code as that seat's role, in /loop dynamic mode.
+Then it watches every seat it started for 90 s (MAILCRANE_CONNECT_WAIT_SECONDS, 1 to 200) (#1074): its
+new claude process must come up and still be running at the end, or it says so and exits 3. Exit 1 is a
+refusal with nothing started; 4 is a failure after some windows opened (it names them). It takes about
+2 minutes, so call it with a tool timeout of at least 300 s. Whether the seat
+is on the bus stays the lead's check (dev_sync_status): no script reads the bus's secret (#952).
 
 Every seat acts on GitHub as you, through your existing `gh` and git sign-in, and labels its PRs and issues
 `fleet` (docs/fleet.md).
@@ -78,18 +83,37 @@ $roles = @{
 
 # Per-seat default model (#507, #474 rule 32): emulator checks don't need
 # the larger model. Seats not listed here use the account default (dev3
-# moved to it with #595). -Model overrides every seat.
+# moved to it with #595). docs, spec and coach join qa on the smaller model
+# for a one-day trial from 29 Nov (#1092, the maintainer's token card B);
+# coach compares their output and tokens. dev, review and lead stay on the
+# default. -Model overrides every seat.
 $seatModels = @{
-    qa = 'sonnet'
+    qa    = 'sonnet'
+    docs  = 'sonnet'
+    spec  = 'sonnet'
+    coach = 'sonnet'
 }
+
+# Every seat compacts its context at about 200k tokens (#1092, the maintainer's token card A), not near
+# the end of a 1M window: each turn re-reads the whole context, so a smaller one costs less. It's Claude
+# Code's documented --autocompact flag (a token count, 100k or more; it overrides a saved /autocompact for
+# that launch: code.claude.com/docs/en/model-config.md, "Set the auto-compact window").
+$AutoCompactWindow = '200000'
 
 function Get-SeatModel([string] $Seat) {
     if ($Model) { return $Model }
     return $seatModels[$Seat]
 }
 
+# The seats whose windows this run opened: a failure after the first one exits 4, not 1 (#1074).
+$script:startedSeats = @()
+
 function Stop-Fleet([string] $Message) {
     Write-Host "start-fleet: $Message" -ForegroundColor Red
+    if ($script:startedSeats.Count -gt 0) {
+        Write-Host "start-fleet: already started, and not watched: $(@($script:startedSeats | ForEach-Object { "mailbot.$_" }) -join ', '). Check each one's window." -ForegroundColor Red
+        exit 4
+    }
     exit 1
 }
 
@@ -128,7 +152,7 @@ function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [str
     [string] $SettingsFile = '', [string] $ResumeId = '') {
     $a = @()
     if (-not $SettingsFile) { $a += @('--dangerously-load-development-channels', 'server:synapse') }
-    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode)
+    $a += @('--agent', $Role, '-n', "mailbot.$Seat", '--permission-mode', $Mode, '--autocompact', $AutoCompactWindow)
     if ($SeatModel) { $a += @('--model', $SeatModel) }
     if ($SettingsFile) { $a += @('--settings', $SettingsFile) }
     if ($ResumeId) { $a += @('--resume', $ResumeId) }
@@ -187,6 +211,53 @@ function Get-LastUnattendedRestart([string] $StateFile, [string] $Seat) {
         if ($v) { return ([datetime]$v).ToUniversalTime() }
     } catch { }
     return $null
+}
+
+# The seconds start-fleet watches a started seat (#1074): MAILCRANE_CONNECT_WAIT_SECONDS when it's a
+# number from 1 to 200, else 90 (with a warning). 'Infinity' or 9e9 would never end the watch, and over
+# 200 s the lead's 300 s tool timeout could cut the run short.
+function Get-SeatWaitSeconds([string] $Value) {
+    $n = 0.0
+    if (-not $Value) { return 90.0 }
+    if ([double]::TryParse($Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref] $n) -and $n -ge 1 -and $n -le 200) { return $n }
+    Write-Warning "MAILCRANE_CONNECT_WAIT_SECONDS='$Value' isn't a number of seconds from 1 to 200: waiting 90 s."
+    return 90.0
+}
+
+# Watches each of $Seats for $TimeoutSeconds after its launch (#1074) and says, per seat, whether its new
+# Claude Code process (`-n mailbot.<seat>`, one whose pid isn't in $Before) came up and is still running
+# at the end: 'up', 'never' (no new process seen), 'exited' (it came up and stopped), or 'unknown' (the
+# last poll's process list couldn't be read, even after a retry a second later). No bus check: liveness on the bus stays the lead's check by hand, since
+# no script reads the bus's secret (#952). $List gives the process list (or throws); $Wait sleeps and
+# $Elapsed tells the seconds gone, swapped by the tests so they don't wait.
+function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $TimeoutSeconds, [scriptblock] $List,
+    [scriptblock] $Wait = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) }, [scriptblock] $Elapsed = $null,
+    [double] $PollSeconds = 5) {
+    if (-not $Elapsed) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $Elapsed = { $clock.Elapsed.TotalSeconds }.GetNewClosure()
+    }
+    $seen = @{}
+    $result = @{}
+    foreach ($seat in $Seats) { $result[$seat] = 'unknown' }
+    while ($true) {
+        $last = ((& $Elapsed) -ge $TimeoutSeconds)
+        $procs = $null
+        # One retry a second later: a single WMI hiccup isn't a seat's fault.
+        foreach ($try in 1, 2) {
+            try { $procs = @(& $List); break } catch { $procs = $null; if ($try -eq 1) { & $Wait 1 } }
+        }
+        foreach ($seat in $Seats) {
+            # The last poll decides: a seat can't pass on an earlier sighting.
+            if ($null -eq $procs) { if ($last) { $result[$seat] = 'unknown' }; continue }
+            $new = @(Get-SeatProcesses $procs | Where-Object { $_.seat -eq $seat -and $Before -notcontains $_.pid })
+            if ($new.Count -gt 0) { $seen[$seat] = $true; $result[$seat] = 'up' }
+            elseif ($seen[$seat]) { $result[$seat] = 'exited' }
+            else { $result[$seat] = 'never' }
+        }
+        if ($last) { return $result }
+        & $Wait ([math]::Min($PollSeconds, [math]::Max(0.1, $TimeoutSeconds - (& $Elapsed))))
+    }
 }
 
 if ($env:START_FLEET_LIB -eq '1') { return }
@@ -436,6 +507,18 @@ if ($unattendedSettings) {
     [IO.File]::WriteAllText($unattendedSettings, '{"enabledMcpjsonServers":["synapse"]}', (New-Object Text.UTF8Encoding $false))
 }
 
+# The seats' processes before the launch, so the watch below counts only new ones (#1074).
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. (Join-Path $PSScriptRoot 'seat-memory.ps1')
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+$seatWait = Get-SeatWaitSeconds $env:MAILCRANE_CONNECT_WAIT_SECONDS
+$beforePids = @()
+$baselineRead = $false
+foreach ($try in 1, 2) {
+    try { $beforePids = @(Get-SeatProcesses (Get-FleetProcessList '') | ForEach-Object { $_.pid }); $baselineRead = $true; break } catch { if ($try -eq 1) { Start-Sleep -Seconds 1 } }
+}
+
+try {
 foreach ($seat in $Seats) {
     $dir = if ($seat -eq 'lead') { $root } else { Initialize-Worktree $seat }
     $target = Join-Path $root ".worktrees\target-$seat"
@@ -447,6 +530,7 @@ foreach ($seat in $Seats) {
     $command = New-SeatWindowCommand $seat $claudeArgs $prompt $target $cacheText
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
+    $script:startedSeats += $seat
     Write-Host "  started mailbot.$seat in $dir"
 }
 
@@ -457,12 +541,40 @@ if ($unattendedSettings) {
         try { (Get-Content -Raw -LiteralPath $unattendedState | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } } catch { }
     }
     $state[$Restart] = [datetime]::UtcNow.ToString('o')
+    # Written before the watch below, so a run stopped during it still counts against the hour.
     [IO.File]::WriteAllText($unattendedState, ($state | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
     Write-Host ''
     Write-Host "mailbot.$Restart started unattended ($resumeText): no prompts, and it polls dev_msg_history instead of live pushes."
-    Write-Host 'Check within 3 minutes that it checked in (dev_sync_status). With the maintainer present, -Restart -Confirm brings back live delivery.'
+    Write-Host 'With the maintainer present, -Restart -Confirm brings back live delivery.'
 } else {
     Write-Host ''
     Write-Host 'First launch in each window: accept the folder trust, the "synapse" MCP server and the development-channels warning.'
     Write-Host 'Close a window to stop that seat.'
 }
+} catch {
+    # An error after the launch began (a later seat's Start-Process, the state file): what started is said.
+    Stop-Fleet "$($_.Exception.Message)"
+}
+
+# Each seat started is watched for $seatWait s (#1074): its new process must come up and still be running
+# at the end. A window waiting at a first-launch prompt counts as up. Whether it's on the bus stays the
+# lead's check (dev_sync_status). Exit 3 when a seat isn't running, apart from Stop-Fleet's 1 (nothing
+# started).
+Write-Host ''
+Write-Host "Watching $(@($Seats | ForEach-Object { "mailbot.$_" }) -join ', ') for $seatWait s..."
+# Without the list from before the launch, a seat's old process could pass for its new one: no watch.
+$watch = @{}
+if ($baselineRead) { $watch = Watch-SeatProcesses $Seats $beforePids $seatWait { Get-FleetProcessList '' } }
+else { foreach ($seat in $Seats) { $watch[$seat] = 'no-baseline' } }
+$next = if ($unattendedSettings) { 'Put it in the report and alert the maintainer.' } else { 'Check its window.' }
+$bad = 0
+foreach ($seat in $Seats) {
+    switch ($watch[$seat]) {
+        'up' { Write-Host "  mailbot.$seat is running after $seatWait s. Within 3 minutes, check that it checked in (dev_sync_status)." }
+        'never' { Write-Host "  mailbot.${seat}: no running claude process with '-n mailbot.$seat' was seen in $seatWait s (it didn't start, or started and stopped between checks). $next" -ForegroundColor Red; $bad++ }
+        'exited' { Write-Host "  mailbot.$seat started and then stopped within $seatWait s. $next" -ForegroundColor Red; $bad++ }
+        'no-baseline' { Write-Host "  mailbot.${seat}: couldn't read the process list before the launch, so its new process can't be told from an old one. $next" -ForegroundColor Red; $bad++ }
+        default { Write-Host "  mailbot.${seat}: couldn't read the process list to check it. $next" -ForegroundColor Red; $bad++ }
+    }
+}
+if ($bad -gt 0) { exit 3 }

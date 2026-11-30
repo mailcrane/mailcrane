@@ -79,7 +79,9 @@ function New-Node([int] $N, [string[]] $Labels = @('fleet', 'review-cleared'), [
 }
 function Write-Pr([int] $N, [string] $Ci = 'SUCCESS', [string] $Author = 'fleet-account', [string] $Base = 'main',
     [string] $Check = 'ci-ok', [string[]] $Files = @('core/src/lib.rs'), [string] $Body = 'Self-review: done (1 finding, 1 fixed)') {
-    # merge.ps1 refuses a code PR without the self-review line (#981), so the fixtures record one.
+    # merge.ps1 refuses a code PR without the self-review line (#981), so the fixtures record one, and a body
+    # that names no issue (#1075), so they get a No issue line unless they name one.
+    if ($Body -notmatch '(?i)(closes|fixes|resolves|part of|no issue)') { $Body = "$Body`nNo issue: a test fixture" }
     @{
         number = $N; state = 'OPEN'; isDraft = $false; baseRefName = $Base; headRefOid = (Head $N)
         labels = @(@{ name = 'fleet' }, @{ name = 'review-cleared' }); author = @{ login = $Author }

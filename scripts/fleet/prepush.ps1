@@ -4,8 +4,10 @@ The light check every dev seat runs before each push (#564, docs/fleet.md).
 
 .DESCRIPTION
 Runs ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when Rust changed, then clippy
-on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908). No Gradle
-and no cargo build, so it runs in seconds and isn't a heavy job. scripts/fleet/prepush.sh is the
+on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908). No Gradle and no cargo build, so it
+runs in seconds and isn't a heavy job. First, though, it refuses the push while the branch's newest CI run
+is still queued (prepush-queue.ps1, #1051, rule 130; -Force overrides here, and MAILCRANE_PREPUSH_FORCE=1
+for the git hook). scripts/fleet/prepush.sh is the
 POSIX twin.
 
 ktlint is the standalone CLI at the same version as the Gradle plugin's (the ktlint block in
@@ -21,9 +23,15 @@ scripts/fleet/prepush.ps1 -Base origin/main
 [CmdletBinding()]
 param(
     # What the branch is compared with.
-    [string]$Base = 'origin/main'
+    [string]$Base = 'origin/main',
+    # Push even while the branch's last CI run is queued (rule 130): for a fix review asked for.
+    [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
+
+# Rule 130 (#1051): no push while the branch's last CI run is still queued; a re-push cancels it.
+& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-queue.ps1') @(if ($Force) { '-Force' })
+if ($LASTEXITCODE -ne 0) { exit 1 }
 
 $KtlintVersion = '1.5.0'
 $KtlintSha256 = 'a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d'

@@ -1432,9 +1432,14 @@ mod following {
         }
     }
 
-    const GONE: SyncFailure = SyncFailure::Failed {
-        kind: SyncErrorKind::MessageGone,
-    };
+    /// The answer when the opened message and every copy are gone, naming the folders to refresh.
+    fn gone(id: MessageId, stale: &[FolderId]) -> Result<FollowedBody, SyncFailure> {
+        Ok(FollowedBody {
+            message_id: id.0,
+            failure: Some(SyncErrorKind::MessageGone),
+            stale_folders: stale.iter().map(|f| f.0).collect(),
+        })
+    }
 
     #[test]
     fn the_message_itself_opens_with_no_lookup() {
@@ -1444,7 +1449,8 @@ mod following {
             s.engine.fetch_body_following(id.0),
             Ok(FollowedBody {
                 message_id: id.0,
-                failure: None
+                failure: None,
+                stale_folders: vec![]
             })
         );
         assert!(s.has_body(id));
@@ -1461,7 +1467,8 @@ mod following {
             s.engine.fetch_body_following(original.0),
             Ok(FollowedBody {
                 message_id: copy.0,
-                failure: None
+                failure: None,
+                stale_folders: vec![s.work.0]
             })
         );
         assert!(s.has_body(copy));
@@ -1500,7 +1507,8 @@ mod following {
             s.engine.fetch_body_following(copy.0),
             Ok(FollowedBody {
                 message_id: moved_on.0,
-                failure: None
+                failure: None,
+                stale_folders: vec![s.archive.0, s.work.0]
             })
         );
         assert!(s.has_body(moved_on));
@@ -1513,7 +1521,10 @@ mod following {
         s.move_to_archive();
         let copy = s.only(s.archive);
         s.expunge("Archive");
-        assert_eq!(s.engine.fetch_body_following(original.0), Err(GONE));
+        assert_eq!(
+            s.engine.fetch_body_following(original.0),
+            gone(original, &[s.work, s.archive])
+        );
         assert!(s.stored(original));
         assert!(
             s.stored(copy),
@@ -1526,7 +1537,10 @@ mod following {
         let s = Setup::new("no-copy", vec![]);
         let original = s.only(s.work);
         s.expunge("Work");
-        assert_eq!(s.engine.fetch_body_following(original.0), Err(GONE));
+        assert_eq!(
+            s.engine.fetch_body_following(original.0),
+            gone(original, &[s.work])
+        );
         assert!(
             s.stored(original),
             "a failed open leaves the mailbox unchanged (AGENTS.md section 3)"
@@ -1549,6 +1563,11 @@ mod following {
         let copy = s.only(s.archive);
         let got = s.engine.fetch_body_following(original.0).expect("followed");
         assert_eq!(got.message_id, copy.0);
+        assert_eq!(
+            got.stale_folders,
+            vec![s.work.0],
+            "the gone original's folder"
+        );
         assert!(
             got.failure.is_some_and(|k| k != SyncErrorKind::MessageGone),
             "{got:?}"

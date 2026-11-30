@@ -28,4 +28,7 @@
     <string name="unsubscribe_edit_first">Edit first</string>
     <!-- The core refused to send the unsubscribe email. -->
     <string name="unsubscribe_send_failed">Couldn\'t send the unsubscribe email</string>
+    <!-- Delete on an open message that is in Trash already (#1068). -->
+    <string name="message_delete_forever_title">Delete this message for good?</string>
+    <string name="message_delete_forever_text">It\'s in Trash, so it will be deleted for good. This can\'t be undone.</string>
 </resources>

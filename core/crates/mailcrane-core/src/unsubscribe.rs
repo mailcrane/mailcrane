@@ -15,9 +15,7 @@ mod http;
 pub use mailcrane_mime::unsubscribe::MailtoTarget;
 
 use mailcrane_mime::parse_message;
-use mailcrane_mime::unsubscribe::{
-    dkim_aligned, dkim_pass_domains, parse_list_unsubscribe_with, trusted_results_with,
-};
+use mailcrane_mime::unsubscribe::{dkim_aligned, dkim_pass_domains, parse_list_unsubscribe_with};
 use mailcrane_store::{MessageId, Store, StoreError};
 
 /// Why unsubscribing didn't work.
@@ -78,7 +76,8 @@ pub fn unsubscribe_options(
         return Ok(None);
     };
     let provider_id = store.provider_authserv_id_for_message(message)?;
-    Ok(options_from_raw_with(&raw, provider_id.as_deref()))
+    let gmail = store.is_gmail_for_message(message)?;
+    Ok(options_from_raw_for(&raw, provider_id.as_deref(), gmail))
 }
 
 /// [`unsubscribe_options`] for raw message bytes, for an account with no
@@ -88,10 +87,21 @@ pub fn options_from_raw(raw: &[u8]) -> Option<UnsubscribeOptions> {
 }
 
 /// [`options_from_raw`] for an account whose provider authserv-id is
-/// `provider_authserv_id` (M5-08, see [`trusted_results_with`]).
+/// `provider_authserv_id` (M5-08, see
+/// [`mailcrane_mime::auth::trusted_results_with`]).
 pub fn options_from_raw_with(
     raw: &[u8],
     provider_authserv_id: Option<&str>,
+) -> Option<UnsubscribeOptions> {
+    options_from_raw_for(raw, provider_authserv_id, false)
+}
+
+/// [`options_from_raw_with`] for an account that may be Gmail (#441): the
+/// trusted header is chosen by `crate::phishing::trusted_header`.
+pub fn options_from_raw_for(
+    raw: &[u8],
+    provider_authserv_id: Option<&str>,
+    gmail: bool,
 ) -> Option<UnsubscribeOptions> {
     let parsed = parse_message(raw).ok()?;
     let header = parsed.list_unsubscribe.as_deref()?;
@@ -109,7 +119,7 @@ pub fn options_from_raw_with(
         .map(|a| a.email.clone())
         .unwrap_or_default();
     let from_domain = sender.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
-    let authenticated = trusted_results_with(&parsed.trace, provider_authserv_id)
+    let authenticated = crate::phishing::trusted_header(&parsed.trace, provider_authserv_id, gmail)
         .map(dkim_pass_domains)
         .unwrap_or_default()
         .iter()
@@ -140,7 +150,8 @@ pub async fn one_click_unsubscribe(
         .get_body(message)?
         .ok_or(UnsubscribeError::UnknownMessage)?;
     let provider_id = store.provider_authserv_id_for_message(message)?;
-    let target = options_from_raw_with(&raw, provider_id.as_deref())
+    let gmail = store.is_gmail_for_message(message)?;
+    let target = options_from_raw_for(&raw, provider_id.as_deref(), gmail)
         .and_then(|o| o.one_click)
         .ok_or(UnsubscribeError::NotOffered)?;
     post_one_click(&target, extra_roots).await

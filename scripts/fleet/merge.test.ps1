@@ -49,7 +49,9 @@ function New-Pr {
     param([bool] $Draft = $false, [string] $Base = 'main', [string[]] $Labels = @('fleet'),
         [string] $Author = 'fleet-account', [string] $Ci = 'SUCCESS', [string[]] $Files = @('core/src/lib.rs'),
         [string] $Mergeable = 'MERGEABLE', [string] $State = 'OPEN', [string] $Checks = 'ci-ok', [string] $Body = 'Self-review: done (2 findings, 2 fixed)',
-        [object[]] $Others = @(), [object[]] $CiRuns = $null)
+        [object[]] $Others = @(), [object[]] $CiRuns = $null, [switch] $RawBody)
+    # merge.ps1 refuses a body that names no issue (#1075): fixtures that aren't about that get a No issue line.
+    if (-not $RawBody -and $Body -notmatch '(?i)(closes|fixes|resolves|part of|no issue)') { $Body = "$Body`nNo issue: a test fixture" }
     [pscustomobject]@{
         number = 7; state = $State; isDraft = $Draft; baseRefName = $Base
         headRefOid = 'abcdef1234567890abcdef1234567890abcdef12'
@@ -110,6 +112,12 @@ try {
     Test-Merge 'a line inside an HTML comment' (New-Pr -Body "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->") 2 "its body has no 'Self-review: done"
     Test-Merge 'docs and a script is not docs-only' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md', 'scripts/fleet/merge.ps1')) 2 "its body has no 'Self-review: done"
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
+    # #1075: the body names its issue, outside HTML comments.
+    Test-Merge 'no issue named' (New-Pr -RawBody -Body "Tidies the parser.`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'
+    Test-Merge 'a bare Part of' (New-Pr -RawBody -Body "Part of #748.`nSelf-review: done (1 finding, 1 fixed)") 2 "says 'Part of #n' but not what's left"
+    Test-Merge 'Closes only in a comment' (New-Pr -RawBody -Body "<!-- Closes #1 -->`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'
+    Test-Merge 'Part of with what''s left' (New-Pr -RawBody -Body "Part of #748, remaining: the Android half.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge 'No issue with a reason' (New-Pr -RawBody -Body "No issue: a docs note.`nSelf-review: done (1 finding, 1 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a dependency PR closed unmerged' (New-Pr -Body "Depends on #97`nSelf-review: done (0 findings, 0 fixed)") 2 'it depends on #97, not merged'
     Test-Merge 'dependencies all done' (New-Pr -Body "Depends on #98 & #96`nSelf-review: done (0 findings, 0 fixed)") 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'draft' (New-Pr -Draft $true) 2 'is a draft'

@@ -212,3 +212,44 @@ fn unsubscribe_fixtures_offer_addresses_compose_accepts() {
         );
     }
 }
+
+/// #441: one-tap unsubscribe reads the same trusted header as the sender check. A Gmail-layout
+/// message with an aligned DKIM pass in Gmail's own header offers one-click for a Google account
+/// without the setting; not for another account, and not when a forged second mx.google.com
+/// header sits in the same run.
+#[test]
+fn a_google_account_trusts_gmails_own_header_for_one_click() {
+    let message = |forged: bool| {
+        let mut m = String::from(
+            "Received: by 2001:db8:6a10:abcd:b0:5f1:1234:5678 with SMTP id x1; Thu, 26 Nov 2026 14:30:00 -0800\r\n\
+             Received: from mail.example.net (mail.example.net. [192.0.2.10]) by mx.google.com \
+             with ESMTPS id abc; Thu, 26 Nov 2026 14:29:59 -0800\r\n\
+             Authentication-Results: mx.google.com; dkim=pass header.d=example.net\r\n",
+        );
+        if forged {
+            m.push_str("Authentication-Results: mx.google.com; dkim=pass header.d=example.net\r\n");
+        }
+        m.push_str(
+            "From: News <news@example.net>\r\nTo: alice@example.org\r\nSubject: Weekly\r\n\
+             List-Unsubscribe: <https://example.net/u/1>\r\n\
+             List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nHello\r\n",
+        );
+        m.into_bytes()
+    };
+    let one_click =
+        |raw: &[u8], gmail: bool| options_from_raw_for(raw, None, gmail).and_then(|o| o.one_click);
+    assert_eq!(
+        one_click(&message(false), true).as_deref(),
+        Some("https://example.net/u/1")
+    );
+    assert_eq!(
+        one_click(&message(false), false),
+        None,
+        "not a Google account"
+    );
+    assert_eq!(
+        one_click(&message(true), true),
+        None,
+        "two mx.google.com headers"
+    );
+}

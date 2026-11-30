@@ -19,5 +19,8 @@ fuzz_target!(|data: &[u8]| {
         auth::TraceHeader::AuthenticationResults(text.to_string()),
     );
     let _ = auth::trusted_results(&[r.clone(), a.clone()]);
-    let _ = auth::trusted_results(&[a, r]);
+    let _ = auth::gmail_results(&[r.clone(), a.clone()]);
+    let _ = auth::trusted_results_with(&[r.clone(), a.clone()], Some("mx.google.com"));
+    let _ = auth::trusted_results(&[a.clone(), r.clone()]);
+    let _ = auth::gmail_results(&[a, r]);
 });

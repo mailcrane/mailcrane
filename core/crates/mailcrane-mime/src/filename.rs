@@ -45,7 +45,7 @@ const RESERVED: &[&str] = &[
 /// includes the bidi controls, zero-width spaces and joiners, the soft
 /// hyphen, word joiner and tag characters), plus the fillers and the
 /// combining grapheme joiner, which render blank.
-fn is_invisible(c: char) -> bool {
+pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
         // Cf (Unicode 15).

@@ -98,6 +98,8 @@ jobs:
       actions: read
       # The PR's labels as they are now, for the changelog check (#823).
       pull-requests: read
+      # Spec's comments on the issues a PR closes, for the rule-123 check (#1077).
+      issues: read
     outputs:
       lint: ${{ steps.pick.outputs.lint }}
       linux: ${{ steps.pick.outputs.linux }}
@@ -261,6 +263,99 @@ jobs:
           labels="$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')"
           python3 scripts/pr_checks.py fragment "$RUNNER_TEMP/changed.txt" "$labels"
 
+      # Mechanical checks for review's most common misses (#1077). What they read, at run time (so a
+      # re-run after a body edit or a label sees it): the PR's labels, author and description, its
+      # changed files with their status, its whole-file diff in store/core/ffi, and spec's comments on
+      # the issues it closes. The description and comments are only matched, never run or printed.
+      - name: Inputs for review's checks
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -u
+          t="$RUNNER_TEMP"
+          # A fetch that fails (a GitHub hiccup) skips these checks with a warning rather than failing
+          # the changes job, which every other job needs (#1101 review; rules 107, 121).
+          skip() { echo "::warning::Review's checks (#1077) skipped: $1. Re-run the job to check them."; : > "$t/review-checks.skip"; exit 0; }
+          base="$(git rev-parse HEAD^1)" || skip "no merge base"
+          gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]' > "$t/labels.json" || skip "the labels couldn't be read"
+          gh pr view "$PR" --repo "$REPO" --json author --jq .author.login > "$t/author.txt" || skip "the author couldn't be read"
+          gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' > "$t/body.md" || skip "the description couldn't be read"
+          git diff --name-status --no-renames "$base" HEAD > "$t/status.txt" || skip "git diff failed"
+          git diff --unified=100000 --no-renames "$base" HEAD -- \
+            core/crates/mailcrane-store/src core/crates/mailcrane-core/src core/crates/mailcrane-ffi/src \
+            > "$t/rule123.diff" || skip "git diff failed"
+          git ls-tree --name-only "$base" core/crates/mailcrane-store/migrations/ > "$t/main-migrations.txt" || skip "main's migrations couldn't be listed"
+          # Spec's comments on the issues this PR closes (at most 4), for its '**Paths (rule 123)**' list.
+          : > "$t/comments.jsonl"
+          for n in $(python3 scripts/pr_checks.py closes "$t/body.md"); do
+            if ! gh api --paginate "repos/$REPO/issues/$n/comments" --jq '.[] | {user: {login: .user.login}, body}' >> "$t/comments.jsonl"; then
+              echo "::warning::#$n's comments couldn't be read: its spec's path list isn't checked this run."
+            fi
+          done
+          if [ -s "$t/comments.jsonl" ]; then jq -s . "$t/comments.jsonl" > "$t/comments.json"; else echo '[]' > "$t/comments.json"; fi
+          python3 scripts/pr_checks.py spec-paths "$t/comments.json" "${FLEET_ACCOUNT:-}" > "$t/spec-paths.txt"
+
+      # Fleet rule 123: an added store migration, a closed issue whose spec lists paths, or a new pub
+      # field or variant in store, core or ffi needs a 'Path coverage' table naming a test per path
+      # (no-new-field waives only the field trigger). A warning for its first day (from 30 Nov 2026);
+      # then drop --warn.
+      - name: Rule 123 has its path table
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ -e "$RUNNER_TEMP/review-checks.skip" ]; then exit 0; fi
+          python3 scripts/pr_checks.py --warn path-table "$RUNNER_TEMP/status.txt" "$RUNNER_TEMP/body.md" \
+            "$(cat "$RUNNER_TEMP/spec-paths.txt")" "$RUNNER_TEMP/rule123.diff" \
+            "$(cat "$RUNNER_TEMP/labels.json")" "$(cat "$RUNNER_TEMP/author.txt")"
+
+      # AGENTS.md §7: a MIME change (not the sanitiser) adds or changes a fixture under tests/fixtures/,
+      # or carries the no-fixture label and a 'No fixture: <reason>' line. A warning for its first day
+      # (from 30 Nov 2026); then drop --warn.
+      - name: A MIME change has a fixture
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ -e "$RUNNER_TEMP/review-checks.skip" ]; then exit 0; fi
+          python3 scripts/pr_checks.py --warn fixture "$RUNNER_TEMP/status.txt" \
+            "$(cat "$RUNNER_TEMP/labels.json")" "$RUNNER_TEMP/body.md"
+
+      # Rule 126: of two open PRs adding the same migration number, the younger fails early (pr-sweep's
+      # MIGRATION CLASH plan; a clash with main is check_migrations.py's). Only for a PR that adds a
+      # migration; one GraphQL call (100 PRs with 100 files each; past that it warns, never fails).
+      - name: No older open PR has this migration number
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -u
+          if [ -e "$RUNNER_TEMP/review-checks.skip" ]; then exit 0; fi
+          if ! grep -qE '^A[[:space:]]+core/crates/mailcrane-store/migrations/' "$RUNNER_TEMP/status.txt"; then
+            echo "this PR adds no migration: nothing to check"
+            exit 0
+          fi
+          gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, first: 100) {
+                  pageInfo { hasNextPage }
+                  nodes { number files(first: 100) { pageInfo { hasNextPage } nodes { path changeType } } }
+                }
+              }
+            }' --jq '.data.repository.pullRequests as $p | {
+              complete: (($p.pageInfo.hasNextPage | not) and ([$p.nodes[].files.pageInfo.hasNextPage] | all(. == false))),
+              prs: [$p.nodes[] | {number, added: [.files.nodes[] | select(.changeType == "ADDED" or .changeType == "RENAMED" or .changeType == "COPIED") | .path]}]
+            }' > "$RUNNER_TEMP/open-prs.json" || {
+              # A missing list isn't evidence of a clash: warn, as pr-sweep does.
+              echo "::warning::The open PRs couldn't be listed: a clash with an older PR isn't checked this run (pr-sweep's MIGRATION CLASH row is the live view)."
+              exit 0
+            }
+          python3 scripts/pr_checks.py migration-clash "$PR" "$RUNNER_TEMP/status.txt" \
+            "$RUNNER_TEMP/main-migrations.txt" "$RUNNER_TEMP/open-prs.json"
+
   # Labels a pull request by its paths (#606): needs-qa, qa-light, area:*,
   # security. Plain pull_request, never pull_request_target, and only for
   # this repository's branches: a fork's token can't label, and fork PRs are
@@ -395,7 +490,9 @@ jobs:
           # cargo-about checks the in-app licences list (#366).
           tool: cargo-deny,cargo-about@0.9.3
 
-      - run: cargo xtask ci --strict --only design,fmt,lint,deny
+      # `advisories` stays here until ci.yml gives it a job of its own outside fast-fail
+      # (#1016): splitting it out of `deny` must not drop it from PR CI meanwhile.
+      - run: cargo xtask ci --strict --only design,fmt,lint,deny,advisories
 
 
   test:
@@ -774,6 +871,17 @@ jobs:
             body=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body | perl -0pe 's/<!--.*?-->//gs')
             if ! printf '%s\n' "$body" | grep -E '^[[:space:]]*Self-review:[[:space:]]*done[[:space:]]*\([0-9]+ findings?, [0-9]+ fixed\)' > /dev/null; then
               echo "No 'Self-review: done (<n> findings, <m> fixed)' line: stays a draft (#981)."
+              exit 0
+            fi
+          fi
+          # It names its issue (#1075), the rule in scripts/fleet/issue-refs.ps1 (merge.ps1 enforces it
+          # too): Closes/Fixes/Resolves #n, "Part of #n" with "remaining:" or "item N" on its line, or
+          # "No issue: <reason>". HTML comments and fenced code are dropped first; Renovate's are exempt.
+          if [ "$author" != app/renovate ]; then
+            refs=$(gh pr view "$PR" --repo "$REPO" --json body --jq .body |
+              perl -0pe 's/<!--.*?-->//gs; s/^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*//gms')
+            if ! printf '%s\n' "$refs" | grep -Ei "\b(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+|^[[:blank:]]*no issue[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bpart of[[:blank:]]*:?[[:blank:]]+($REPO)?#[0-9]+.*(\bremaining[[:blank:]]*:[[:blank:]]*[^[:space:]]|\bitems?[[:blank:]]+[0-9])" > /dev/null; then
+              echo "The body names no issue (Closes #n, Part of #n with what's left, or No issue: <reason>): stays a draft (#1075)."
               exit 0
             fi
           fi

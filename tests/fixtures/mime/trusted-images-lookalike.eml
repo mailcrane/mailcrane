@@ -1,0 +1,10 @@
+Authentication-Results: mx1.example.org; dkim=pass header.d=example.net.evil.example; dmarc=pass header.from=example.net.evil.example
+Received: from out.example.net by mx2.example.org with ESMTPS; Wed, 25 Nov 2026 08:00:00 +0000
+From: Ana <ana@example.net.evil.example>
+To: bob@example.org
+Subject: Trusted images: lookalike
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Message-ID: <ti-lookalike@example.net>
+Content-Type: text/html; charset=utf-8
+
+<p>Hi</p><img src="https://images.example.net/a.png">

@@ -207,73 +207,54 @@ $n = Select-NewestRun @(
     @{ status = 'COMPLETED'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T13:50:00Z'; completedAt = '2026-11-29T14:30:00Z' })
 Check ("$($n.status)" -eq 'IN_PROGRESS') 'a run still going wins over an older success that finished after it started'
 
-# #974: the hourly report's data block.
-# UTC throughout: a [datetime] literal with Z is local time, and DateTime comparisons ignore the zone.
-$repAt = ([datetime]'2026-11-29T15:40:00Z').ToUniversalTime()
-$repComments = @(
-    @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T13:37:00Z'; body = '**mailbot.lead: report, 29 Nov 13:40 UTC (hourly)**' },
-    @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:37:03Z'; body = '**mailbot.lead: report, 29 Nov 14:40 UTC (hourly)**' },
-    @{ user = @{ login = 'someone-else' }; created_at = '2026-11-29T15:00:00Z'; body = '**mailbot.lead: report, forged' },
-    @{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T15:10:00Z'; body = 'a note, not a report' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
-$repSince = Get-ReportSince $repComments 'fleet-account' $repAt
-Check ($repSince -eq ([datetime]'2026-11-29T14:37:03Z').ToUniversalTime()) "the window starts at the fleet's newest report, not another author's or a non-report (got $repSince)"
-$marked = @([pscustomobject]@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:37:03Z'; body = "**mailbot.lead: report, x`n<!-- pr-sweep report data to 2026-11-29T14:30:00Z -->" })
-Check ((Get-ReportSince $marked 'fleet-account' $repAt) -eq ([datetime]'2026-11-29T14:30:00Z').ToUniversalTime()) "a report with an end marker starts the next window where its data ended, not when it was posted"
-Check ((Get-ReportSince @() 'fleet-account' $repAt) -eq $repAt.AddHours(-1)) 'with no report yet, the window is the last hour'
-$tally = Get-ChecklistTally "- [ ] **#70 Release builds signed.** x`n- [x] **Gmail** y`n- [ ] #905 Drawer first tap`n- [x] #895 Update password`n- [X] #696 Swipes`n  - [ ] not a list item of either kind`nplain text"
-Check ($tally.FleetDone -eq 2 -and $tally.FleetAll -eq 3 -and $tally.MaintainerDone -eq 1 -and $tally.MaintainerAll -eq 2) "the checklist tally splits fleet and maintainer items (got $($tally.FleetDone)/$($tally.FleetAll), $($tally.MaintainerDone)/$($tally.MaintainerAll))"
-$repMerged = @(
-    @{ number = 965; title = 'fix: keep a server flag | across a reset'; mergedAt = '2026-11-29T15:19:00Z' },
-    @{ number = 969; title = 'fix(fleet): newest ci-ok @someone'; mergedAt = '2026-11-29T14:50:00Z' },
-    @{ number = 940; title = 'before the window'; mergedAt = '2026-11-29T14:00:00Z' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
-$repRuns = @(
-    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'success'; createdAt = '2026-11-29T14:40:00Z' },
-    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T14:45:00Z' },
-    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'cancelled'; createdAt = '2026-11-29T14:46:00Z' },
-    @{ workflowName = 'Security'; status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T15:00:00Z' },
-    @{ workflowName = 'CI'; status = 'in_progress'; conclusion = ''; createdAt = '2026-11-29T15:35:00Z' },
-    @{ workflowName = 'CI'; status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T14:00:00Z' }) | ConvertTo-Json -Depth 5 | ConvertFrom-Json
-$repRows = @(
-    [pscustomobject]@{ PR = 977; Title = 'docs(fleet): rules'; CI = 'green'; Notes = 'cleared'; Waiting = 'queue'; Idle = 5; Flags = ''; Draft = $false },
-    [pscustomobject]@{ PR = 944; Title = 'colour flags B'; CI = 'green'; Notes = 'cleared, needs QA'; Waiting = 'QA'; Idle = 40; Flags = 'QA-STALL'; Draft = $false },
-    [pscustomobject]@{ PR = 962; Title = 'moved message'; CI = 'green'; Notes = 'needs QA'; Waiting = 'review'; Idle = 12; Flags = ''; Draft = $false },
-    [pscustomobject]@{ PR = 967; Title = 'html squished'; CI = 'green'; Notes = ''; Waiting = 'review'; Idle = 30; Flags = ''; Draft = $false })
-$repLines = Format-SweepReport $repSince $repAt $repMerged $repRuns $tally $repRows @{ 977 = 'docs'; 944 = 'dev2' } @([pscustomobject]@{ Seat = 'spec'; LastSeen = 'last seen 15:01 UTC 2026-11-29' })
-$repText = $repLines -join "`n"
-Check ($repLines[0].StartsWith('**mailbot.lead: report')) "the block starts with the exact prefix (got '$($repLines[0])')"
-Check ($repLines[0] -eq '**mailbot.lead: report, 29 Nov 15:40 UTC (hourly)**') "the first line names the report's time (got '$($repLines[0])')"
-Check ($repText -match 'Merged since 14:37 \(2\)' -and $repText -notmatch '#940') 'merges are counted in the window only'
-Check ($repText.IndexOf('| #969 |') -lt $repText.IndexOf('| #965 |')) 'merges are listed oldest first'
-Check ($repText -match 'keep a server flag \\\| across' -and $repText -match "@$([char]0x200B)someone") "a title's pipe is escaped and its @mention can't notify"
-Check ($repText -match '- 5 Actions runs: 1 succeeded, 2 failed, 1 cancelled, 1 still going') "runs are counted in the window by outcome"
-Check ($repText -match 'CI \(1 failed, 1 cancelled\); Security \(1 failed, 0 cancelled\)') 'failures and cancels are grouped by workflow'
-Check ($repText -match 'fleet items \*\*2 of 3 done\*\*; maintainer items 1 of 2') 'the checklist tally is in the headline'
-Check ($repText -match '\| #944 colour flags B \| CI green, cleared, needs QA, QA-STALL \| QA \| dev2 \|') 'an open PR shows its stage, wait and owner'
-Check ($repText -match '\| #962 moved message \| [^|]+ \| review \| \? \|') "an open PR with no known owner shows '?'"
-Check ($repText -match 'Waiting on review: 2; oldest #967, 30 min') 'the oldest review wait is named'
-Check ($repText -match 'Waiting on QA: 1; oldest #944, 40 min') 'the oldest QA wait is named'
-Check ($repText -match 'Seats offline: spec \(last seen 15:01') 'seats offline are listed'
-$odd = Format-SweepReport $repSince $repAt @([pscustomobject]@{ number = 1; title = 'no time' }, [pscustomobject]@{ number = 2; title = 'bad'; mergedAt = 'soon' }) @() $tally @() @{} @()
-Check (($odd -join "`n") -match 'Merged since 14:37 \(0\)') 'a merge without a readable time is skipped, not a crash'
-Check (@($repLines | Where-Object { $_ -eq '- _(the lead)_' }).Count -eq 3) 'the headline, decisions and problems are left for the lead'
-Check ($repLines[-1] -eq '<!-- pr-sweep report data to 2026-11-29T15:40:00Z -->') "the block ends with its data's end time (got '$($repLines[-1])')"
-Check ((Get-ReportSince @([pscustomobject]@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T15:47:00Z'; body = $repText }) 'fleet-account' $repAt.AddHours(1)) -eq $repAt) 'a pasted block is read back: the next window starts at its end'
-Check ($repText -notmatch 'Owners need the project board') 'with the board read, no owner note'
-$noBoardText = (Format-SweepReport $repSince $repAt @() @() $tally $repRows @{} @() $false) -join "`n"
-Check ($noBoardText -match 'Owners need the project board') 'with -NoBoard, the block says owners are unknown'
-$list = ConvertFrom-JsonList '[{"n":1},{"n":2}]'
-Check ($list.Count -eq 2 -and $list[1].n -eq 2) "a JSON array from gh becomes separate items (got $($list.Count))"
-Check ((ConvertFrom-JsonList '').Count -eq 0) 'no output from gh is an empty list'
-# The whole script, from a fixture: -Report prints the block and exits 0.
+# ConvertFrom-JsonList: a gh JSON array becomes separate items, and empty output an empty list.
+$jl = ConvertFrom-JsonList '[{"number":1},{"number":2}]'
+Check ($jl.Count -eq 2 -and $jl[1].number -eq 2) "ConvertFrom-JsonList splits gh's array into items (got $($jl.Count))"
+Check ((ConvertFrom-JsonList '').Count -eq 0) 'ConvertFrom-JsonList gives an empty list for empty output'
+
+# #1070: pr-sweep -Report prints the owner report from a fixture (owner-report.test.ps1 covers each figure).
 $repFixture = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-report-$PID.json"
-@{ data = @{ repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } } }
-    # Unrolled: Windows PowerShell serialises an array from ConvertFrom-Json as {value, Count}.
-    report = @{ comments = @($repComments | ForEach-Object { $_ }); merged = @($repMerged | ForEach-Object { $_ }); runs = @($repRuns | ForEach-Object { $_ }); checklist = '- [x] #1 a' } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $repFixture -Encoding UTF8
+function Write-ReportFixture($Merged) {
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = @() } } }
+        report = @{
+            comments = @(@{ user = @{ login = 'fleet-account' }; created_at = '2026-11-29T14:41:00Z'
+                    body = "**Mailcrane progress, x**`n<!-- report-data: {""edition"":""hourly"",""to"":""2026-11-29T14:40:00Z"",""merged"":5,""bugsOpen"":9,""serious"":[],""fleetDone"":1,""youDone"":0,""needs"":[""917:Add the release signing key""]} -->" })
+            merged = @($Merged)
+            runs = @(@{ status = 'completed'; conclusion = 'success'; createdAt = '2026-11-29T15:00:00Z' }, @{ status = 'completed'; conclusion = 'cancelled'; createdAt = '2026-11-29T15:05:00Z' },
+                @{ status = 'completed'; conclusion = 'failure'; createdAt = '2026-11-29T14:35:00Z'; updatedAt = '2026-11-29T14:50:00Z' })
+            checklist = "- [ ] #975 attachments`n- [ ] **Add the release signing key** (#70)"
+            issueStates = @{ '975' = @{ state = 'CLOSED'; createdAt = '2026-11-28T10:00:00Z' }; '70' = @{ state = 'OPEN'; createdAt = '2026-11-24T09:00:00Z' } }
+            bugs = @(@{ number = 1; title = 'open bug'; state = 'OPEN'; createdAt = '2026-11-20T00:00:00Z'; labels = @(@{ name = 'bug' }) })
+            dataLoss = @(); needsHuman = @()
+        } } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $repFixture -Encoding utf8
+}
 $env:MERGE_FLEET_ACCOUNT = 'fleet-account'
-$repOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -Now '2026-11-29T15:40:00Z'
-$repCode = $LASTEXITCODE
-Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
-Check ($repCode -eq 0 -and "$(@($repOut)[0])".StartsWith('**mailbot.lead: report') -and ($repOut -join "`n") -match 'Merged since 14:37 \(2\)') "pr-sweep.ps1 -Report runs whole from a fixture (exit $repCode, first line '$(@($repOut)[0])')"
+try {
+    Write-ReportFixture @(@{ number = 978; title = 'feat(core): remote images for trusted senders (#555 part A)'; createdAt = '2026-11-29T14:00:00Z'; mergedAt = '2026-11-29T15:10:00Z'; labels = @(@{ name = 'fleet' }) })
+    $repOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
+    $repCode = $LASTEXITCODE
+    $repText = $repOut -join "`n"
+    Check ($repCode -eq 0 -and "$(@($repOut)[0])" -eq '**Mailcrane progress, 29 Nov, 15:40 UTC (hourly edition)**') "-Report prints the owner report from a fixture (exit $repCode, first line '$(@($repOut)[0])')"
+    Check ($repText -match '14:40-15:40 UTC' -and $repText -match 'Changes merged: \*\*1\*\*' -and $repText -match '#978 Remote images for trusted senders') "-Report's window starts at the previous report's end, and lists the merge in plain words"
+    Check ($repText -match 'fleet 1 of 1 done' -and $repText -match 'stale ticks on #917: #975' -and $repText -match 'Add the release signing key\*\* \(#70\)\. Waiting since 24 Nov') "-Report reads #917 with the closed issue and the maintainer's open item"
+    Check ($repText -notmatch 'Helpers:' -and $repText -notmatch 'Computer:') "-Report with -NoBoard and no disk reading leaves helpers and disk out"
+    Check ($repText -match 'Test runs passed: \*\*50%\*\*' -and $repText -match '1 cancelled of 3') "-Report counts a run by when it finished: one started before the window and finished in it counts"
+    $sinceOut = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -Since '2026-11-29T00:00:00Z' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z') -join "`n"
+    Check ($sinceOut -match '00:00-15:40 UTC') "-Since sets the window's start"
+
+    Write-ReportFixture @()
+    $emptyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
+    $emptyCode = $LASTEXITCODE
+    Check ($emptyCode -eq 3 -and ($emptyOut -join "`n") -match 'nothing new since 14:40') "-Report exits 3 for an hour with nothing new (exit $emptyCode): $($emptyOut -join ' ')"
+    $dailyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -NoBoard -NoBus -NoDisk -Now '2026-11-29T07:00:00Z'
+    Check ($LASTEXITCODE -eq 0 -and "$(@($dailyOut)[0])" -match '\(daily edition\)') "the daily edition is always printed, even with nothing new"
+    Check (($dailyOut -join "`n") -match '28 Nov 07:00 to 29 Nov 07:00 UTC') "the daily window is the 24 hours to the latest 07:00"
+    $badSince = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Since 'yesterday-ish' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
+    Check ($LASTEXITCODE -eq 2 -and ($badSince -join ' ') -match "isn't a date") "an unreadable -Since stops with exit 2 instead of being dropped"
+
+} finally {
+    Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
+}
 
 # #1015: the fleet board's items join the app board's, every page; no fleet board, nothing added.
 $twoBoards = @{ data = @{ organization = @{
@@ -589,6 +570,91 @@ try {
     if ($savedAccount) { $env:MERGE_FLEET_ACCOUNT = $savedAccount } else { Remove-Item Env:\MERGE_FLEET_ACCOUNT -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force -LiteralPath $jsonDir -ErrorAction SilentlyContinue
 }
+
+# #1076: issues and board tasks the lifecycle dropped.
+$lifeNow = [datetime]'2026-11-29T20:00:00Z'
+$fleet = 'level-98'
+function Life-Issue([int] $N, [string[]] $Labels = @(), [object[]] $Comments = @(), [string] $Created = '2026-11-29T08:00:00Z', [string] $LabelledAt = '', [string[]] $Assignees = @()) {
+    $events = @()
+    if ($LabelledAt) { $events += @{ createdAt = $LabelledAt; label = @{ name = 'agent-ready' } } }
+    @{ number = $N; title = "Issue $N"; body = ''; createdAt = $Created
+        labels = @{ nodes = @($Labels | ForEach-Object { @{ name = $_ } }) }
+        comments = @{ nodes = $Comments }
+        timelineItems = @{ nodes = $events }
+        assignees = @{ nodes = @($Assignees | ForEach-Object { @{ login = $_ } }) } }
+}
+function Spec-Comment([string] $At, [string] $Body = '**mailbot.spec: spec.** What to build.', [string] $Author = $fleet) {
+    @{ createdAt = $At; body = $Body; author = @{ login = $Author } }
+}
+function Board-State([int] $N, [string] $Type, [string] $State, [string] $Status) {
+    @{ content = @{ __typename = $Type; number = $N; state = $State }; fieldValues = @{ nodes = @(@{ name = $Status; field = @{ name = 'Status' } }) } }
+}
+function Life-Data([bool] $Board = $true) {
+    $d = @{ data = @{
+            openIssues = @{ nodes = @(
+                    # Specced 3 h ago, not labelled: flagged.
+                    (Life-Issue 801 -Comments @((Spec-Comment '2026-11-29T17:00:00Z'))),
+                    # The marker form counts too.
+                    (Life-Issue 802 -Comments @((Spec-Comment '2026-11-29T10:00:00Z' "Plan.`n<!-- mailcrane:spec -->"))),
+                    # Specced an hour ago: not yet.
+                    (Life-Issue 803 -Comments @((Spec-Comment '2026-11-29T19:00:00Z'))),
+                    # Held on purpose (post-1.0 too), or already labelled: not flagged.
+                    (Life-Issue 804 -Labels @('needs-human') -Comments @((Spec-Comment '2026-11-29T10:00:00Z'))),
+                    (Life-Issue 808 -Labels @('post-1.0') -Comments @((Spec-Comment '2026-11-29T10:00:00Z'))),
+                    (Life-Issue 805 -Labels @('agent-ready') -Comments @((Spec-Comment '2026-11-29T10:00:00Z'))),
+                    # No spec at all, or a "spec" written by someone outside the fleet (rule 96): not flagged.
+                    (Life-Issue 806 -Comments @(@{ createdAt = '2026-11-29T10:00:00Z'; body = 'A question.'; author = @{ login = $fleet } })),
+                    (Life-Issue 807 -Comments @((Spec-Comment '2026-11-29T10:00:00Z' -Author 'someone')))) }
+            repository = @{
+                pullRequests = @{ nodes = @(
+                        @{ number = 990; author = @{ login = $fleet }; body = "Closes: #702`nPart of #703, #709 and #710"; labels = @{ nodes = @() } },
+                        # Someone outside the fleet can't hide a stuck issue by naming it (rule 96).
+                        @{ number = 991; author = @{ login = 'someone' }; body = 'Closes #701'; labels = @{ nodes = @() } }) }
+                readyIssues = @{ nodes = @(
+                        # Ready 8 h, nothing on it (an outsider's PR doesn't count): flagged.
+                        (Life-Issue 701 -Labels @('agent-ready') -LabelledAt '2026-11-29T12:00:00Z'),
+                        # Named by a fleet PR (Closes:, Part of, a list): not flagged.
+                        (Life-Issue 702 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 703 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 709 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 710 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        # A seat has it In progress, or claimed it (a claim assigns it): not flagged.
+                        (Life-Issue 704 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z'),
+                        (Life-Issue 711 -Labels @('agent-ready') -LabelledAt '2026-11-29T08:00:00Z' -Assignees @('level-98')),
+                        # Parked on purpose: not flagged.
+                        (Life-Issue 712 -Labels @('agent-ready', 'post-1.0') -LabelledAt '2026-11-29T08:00:00Z'),
+                        # Labelled 5 h ago (the issue is older): not yet.
+                        (Life-Issue 705 -Labels @('agent-ready') -Created '2026-11-20T08:00:00Z' -LabelledAt '2026-11-29T15:00:00Z'),
+                        # A bug, ready only 7 h: still listed before the older non-bugs.
+                        (Life-Issue 706 -Labels @('agent-ready', 'bug') -LabelledAt '2026-11-29T13:00:00Z'),
+                        # Pipeline work: marked.
+                        (Life-Issue 707 -Labels @('agent-ready', 'area:ci') -LabelledAt '2026-11-29T10:00:00Z')) }
+            } } }
+    if ($Board) {
+        $d.data.organization = @{ projectV2 = @{ items = @{ pageInfo = @{ hasNextPage = $false }; nodes = @(
+                        (Board-State 704 'Issue' 'OPEN' 'In progress'),
+                        # Done long ago but left open on the board: stale, once even if it's on both boards.
+                        (Board-State 650 'Issue' 'CLOSED' 'In progress'),
+                        (Board-State 650 'Issue' 'CLOSED' 'In progress'),
+                        (Board-State 960 'PullRequest' 'MERGED' 'In review'),
+                        # Done and marked Done, or still open: fine.
+                        (Board-State 651 'Issue' 'CLOSED' 'Done'),
+                        (Board-State 652 'Issue' 'OPEN' 'Todo')) } } }
+    }
+    $d | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+}
+$life = @(Get-LifecycleRows (Life-Data) $lifeNow $fleet)
+$lifeFlags = ($life | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
+Check ($lifeFlags -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED,706:READY-UNDISPATCHED,707:READY-UNDISPATCHED,701:READY-UNDISPATCHED,650:STALE-TASK,960:STALE-TASK') "the lifecycle rows, bugs first, then the oldest (got '$lifeFlags')"
+Check (($life | Where-Object { $_.Issue -eq 801 }).Detail -match 'label-ready\.ps1 801') 'an unlabelled spec names the command that labels it'
+Check (($life | Where-Object { $_.Issue -eq 707 }).Detail -match 'pipeline lane') 'pipeline work is marked'
+Check (($life | Where-Object { $_.Issue -eq 960 }).Detail -match 'PR merged') 'a stale task says its PR merged'
+# Without the board (-NoBoard), only the spec rows: the others would be wrong.
+$lifeNoBoard = (@(Get-LifecycleRows (Life-Data $false) $lifeNow $fleet) | ForEach-Object { "$($_.Issue):$($_.Flag)" }) -join ','
+Check ($lifeNoBoard -eq '801:SPECCED-UNLABELLED,802:SPECCED-UNLABELLED') "-NoBoard reports only the spec rows (got '$lifeNoBoard')"
+# With the fleet's account unknown, no text counts (rule 96): no spec rows, and no PR hides a ready issue.
+$unknown = (@(Get-LifecycleRows (Life-Data) $lifeNow '') | Where-Object { $_.Flag -eq 'SPECCED-UNLABELLED' }).Count
+Check ($unknown -eq 0) 'with the fleet''s account unknown, no comment counts as a spec'
 
 if ($failed -gt 0) { exit 1 }
 Write-Host 'ok'

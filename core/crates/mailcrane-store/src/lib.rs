@@ -66,6 +66,7 @@ pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, Snooze
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};
 pub use repo::{SignInMethod, SignInNeeded, SignInScope};
+pub use repo::{TrustKind, TrustedImageSender};
 
 use rusqlite::Connection;
 use std::path::Path;

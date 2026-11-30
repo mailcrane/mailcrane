@@ -278,6 +278,42 @@ async fn a_refused_message_download_is_that_message_not_the_account() {
 }
 
 #[tokio::test]
+async fn a_missing_download_alone_doesnt_remove_the_email() {
+    // #1026: a 404 on the body (a lagging replica) is MessageGone for the open, but the row stays, and the
+    // folder's sync keeps it while Email/changes still lists the email unchanged. Only the change feed removes rows.
+    let s = setup().await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("sync");
+    s.server.lose_blob("blob-m1");
+    s.server.lose_blob("blob-m2");
+    let before = s.store.list_messages(inbox, 10, 0).expect("list").len();
+    let message = s.store.list_messages(inbox, 1, 0).expect("list")[0].id;
+    let err = j.fetch_body(message).await.expect_err("gone");
+    assert_eq!(
+        err.kind(),
+        mailcrane_core::events::SyncErrorKind::MessageGone
+    );
+    assert!(
+        s.store.get_message_header(message).expect("read").is_some(),
+        "no write on open"
+    );
+    j.sync_folder(inbox).await.expect("sync");
+    assert!(
+        s.store.get_message_header(message).expect("read").is_some(),
+        "still listed by the server"
+    );
+    assert_eq!(
+        s.store.list_messages(inbox, 10, 0).expect("list").len(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn prefetch_stops_after_a_few_refused_downloads_and_reports_once() {
     // #886 review: a server refusing every download stops the batch after three,
     // reported once, instead of one request per message every run.

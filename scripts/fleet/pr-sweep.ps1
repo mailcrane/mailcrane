@@ -35,6 +35,13 @@ ISSUE-OPEN-AFTER-MERGE (a merged PR into website or a stacked parent closes it, 
 ISSUE-CLOSED-WITHOUT-FIX (closed as completed in the last 7 days while the PRs linked to close it are
 all unmerged).
 
+Three more issue flags (#1076), from the lifecycle audit: SPECCED-UNLABELLED (an open issue with a spec
+comment over 2 hours old, by the `<!-- mailcrane:spec -->` marker or a comment opening with
+`**mailbot.spec: spec`, but no agent-ready label; the row names `label-ready.ps1`), READY-UNDISPATCHED
+(agent-ready over 6 hours, by the label's event, with no open PR naming it and no board item In progress or
+In review; bugs first, pipeline items marked) and STALE-TASK (a board item not Done whose issue is closed
+or whose PR merged).
+
 MIGRATION CLASH (#992, rule 126): the store applies its migrations in order under PRAGMA user_version,
 so two open PRs that add the same leading number (#950 and #978 both added 0033), a number already on
 main, or a number past the next free one with nothing open in between, means a rename, a conflict and a
@@ -55,13 +62,20 @@ table (default): the tables above, for people. json: one JSON object on stdout a
 website's /admin board (#689), so its stage and flag rules are this script's and nowhere else.
 
 .PARAMETER Report
-Print the hourly report's data block for #561 instead of the tables (#974), ready to paste: the window
-since the last report (the newest comment on #561 by the fleet's account that starts with
-`**mailbot.lead: report`, or the last hour), the PRs merged in it, Actions runs and their failures and
-cancels, open PRs by stage with their owner, #917's alpha checklist tally, the oldest review and QA waits,
-and seats offline. The headline, decisions and problems are left for the lead. Read-only; exit 0
-whenever GitHub could be read. With -Json, the fixture's `report` object holds `comments`, `merged`,
-`runs` and `checklist`.
+Prints the owner report (#1070) for the tracker issue (#1069): headline, Needs you, Numbers with trends,
+What changed for users, Problems and Next up. The script fills in every number and list (owner-report.ps1);
+the lead writes the parts marked <!-- LEAD: ... -->. Its hidden data comment carries the numbers the next
+report's trends compare with. Exit 0 with a report to post; exit 3 for an hourly window with nothing new
+(no merge, no new bug, no new serious bug, nothing new needing the maintainer), when nothing is posted.
+With -Json, the fixture's `report` object holds `comments` (#1069's), `merged`, `runs` (CI's), `checklist`
+(#917's body), `issueStates` (number -> state, createdAt), `bugs`, `dataLoss` and `needsHuman`.
+
+.PARAMETER Edition
+hourly (the default: since the last report) or daily (since 07:00 UTC the day before, at 07:00).
+
+.PARAMETER Since
+With -Report, the window's start (UTC), instead of the edition's: for a dry run over a chosen day, such as
+-Since 2026-11-29T00:00:00Z -Now 2026-11-30T00:00:00Z.
 
 .PARAMETER ExpectedSeats
 The seats that should be running (#951, rule 119): any without a running process (seat-memory.ps1's
@@ -97,6 +111,9 @@ param(
     [datetime] $Now = [datetime]::UtcNow,
     [ValidateSet('table', 'json')] [string] $Out = 'table',
     [switch] $Report,
+    [ValidateSet('hourly', 'daily')] [string] $Edition = 'hourly',
+    # With -Report: the window's start, instead of the edition's (a dry run over a chosen day).
+    [string] $Since = '',
     [switch] $NoBoard,
     # Skip the Synapse bus check (bus-watchdog.ps1, #883). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoBus,
@@ -119,7 +136,12 @@ function Invoke-Gh([string[]] $Arguments) {
 }
 
 $query = @'
-query($o: String!, $n: String!) {
+query($o: String!, $n: String!, $sq: String!) {
+  # Open issues that aren't agent-ready or held, with their last comments, for SPECCED-UNLABELLED (#1076):
+  # a search, so an issue specced long ago and not touched since is still seen.
+  openIssues: search(query: $sq, type: ISSUE, first: 100) {
+    nodes { ... on Issue { number title labels(first: 30) { nodes { name } } comments(last: 20) { nodes { createdAt body author { login } } } } }
+  }
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
@@ -169,7 +191,10 @@ query($o: String!, $n: String!) {
     # The store's migrations on main, for MIGRATION CLASH (#992, rule 126).
     mainMigrations: object(expression: "main:core/crates/mailcrane-store/migrations") { ... on Tree { entries { name } } }
     readyIssues: issues(states: OPEN, labels: ["agent-ready"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes { number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } } }
+      nodes {
+        number title body createdAt assignees(first: 5) { nodes { login } } labels(first: 30) { nodes { name } }
+        timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } }
+      }
     }
     leadIssues: issues(states: OPEN, labels: ["needs-lead"], first: 50) {
       nodes { number title timelineItems(last: 20, itemTypes: [LABELED_EVENT]) { nodes { ... on LabeledEvent { createdAt label { name } } } } }
@@ -655,59 +680,91 @@ function Get-IssueRows($Data, [datetime] $At, [scriptblock] $StateOf) {
     return , $rows
 }
 
-# The hourly report's data block (#974). The lead missed two hourly reports during incidents (12:00 and
-# 13:00 on 29 Nov): gathering the data took about 10 minutes, so this prints it and the lead adds the
-# judgment. The parts below are pure, for the tests; the live reads are in the main section.
-$ReportPrefix = '**mailbot.lead: report'
 
-# The block's last line records where its data ends, so the next window starts there and nothing that
-# happens while the lead writes falls between two reports.
-$ReportEndMarker = '<!-- pr-sweep report data to {0} -->'
-$ReportEndPattern = '<!-- pr-sweep report data to (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) -->'
+# The marker spec puts in a finished spec comment (#1076); the older form, a comment opening with
+# "**mailbot.spec: spec", counts too.
+$SpecMarker = '<!-- mailcrane:spec -->'
 
-# The window's start, from the newest report comment on #561 by the fleet's account (rule 96: who wrote
-# it, not what it says, decides which comments count) posted before $At: where its data ended (its end
-# marker), or, for a report without one, when it was posted. With no report, an hour before $At.
-function Get-ReportSince($Comments, [string] $Fleet, [datetime] $At) {
-    $at = $At.ToUniversalTime()
-    $reports = @($Comments | Where-Object {
-            "$($_.user.login)" -and "$($_.user.login)" -eq $Fleet -and "$($_.body)".StartsWith($ReportPrefix) -and
-            $null -ne (ConvertTo-ReportUtc $_.created_at) -and (ConvertTo-ReportUtc $_.created_at) -lt $at
-        } | Sort-Object { ConvertTo-ReportUtc $_.created_at })
-    if ($reports.Count -eq 0) { return $at.AddHours(-1) }
-    $last = $reports[-1]
-    if ("$($last.body)" -match $ReportEndPattern) {
-        $end = [datetime]::ParseExact($Matches[1], "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
-        if ($end -lt $at) { return $end }
+# Rows for issues and board tasks the lifecycle has dropped (#1076). Rule 96: only data that needs write
+# access counts, so a spec comment counts only from $Fleet (the fleet's account) and a PR names an issue only
+# if $Fleet opened it; with $Fleet unknown (a fixture without it), nothing from text counts.
+# - SPECCED-UNLABELLED: an open issue with a spec comment over 2 hours old and no agent-ready label, nor a
+#   label that holds it on purpose ($NotNow, wontfix, duplicate), so no seat can take it;
+# - READY-UNDISPATCHED: agent-ready for over 6 hours (by the label's own event; the issue's age when that
+#   isn't known), not held, not claimed (a claim assigns it), with no open fleet PR naming it (Closes, Fixes,
+#   Resolves or Part of, lists included) and no board item In progress or In review; bugs first, then the
+#   oldest, pipeline (area:ci) items marked;
+# - STALE-TASK: a board item not Done whose issue is closed or whose PR merged or closed, once per number.
+# Without the board (-NoBoard), READY-UNDISPATCHED and STALE-TASK aren't reported: they'd be wrong.
+function Get-LifecycleRows($Data, [datetime] $At, [string] $Fleet = '') {
+    $repo = $Data.data.repository
+    $rows = @()
+    $held = @($NotNow) + @('wontfix', 'duplicate')
+    $labelsOf = { param($i) @($i.labels.nodes | ForEach-Object { "$($_.name)" }) }
+    $isHeld = { param($labels) @($labels | Where-Object { $_ -in $held }).Count -gt 0 }
+    foreach ($issue in @($Data.data.openIssues.nodes)) {
+        if (-not $issue -or -not $issue.number) { continue }
+        $labels = & $labelsOf $issue
+        if ($labels -contains 'agent-ready' -or (& $isHeld $labels)) { continue }
+        $spec = @($issue.comments.nodes | Where-Object {
+                $body = "$($_.body)"
+                $Fleet -and "$($_.author.login)" -eq $Fleet -and ($body.Contains($SpecMarker) -or $body.StartsWith('**mailbot.spec: spec'))
+            } | Sort-Object { [datetime]$_.createdAt } | Select-Object -Last 1)
+        if ($spec.Count -eq 0) { continue }
+        $hours = ($At - ([datetime]$spec[0].createdAt).ToUniversalTime()).TotalHours
+        if ($hours -le 2) { continue }
+        $rows += [pscustomobject]@{ Issue = [int]$issue.number; Flag = 'SPECCED-UNLABELLED'
+            Detail = "specced $([int][math]::Floor($hours)) h ago, not agent-ready: scripts/fleet/label-ready.ps1 $($issue.number)" }
     }
-    return ConvertTo-ReportUtc $last.created_at
-}
-
-# #917's checkboxes: fleet items start with an issue number, the maintainer's with bold text.
-function Get-ChecklistTally([string] $Body) {
-    $t = [ordered]@{ FleetDone = 0; FleetAll = 0; MaintainerDone = 0; MaintainerAll = 0 }
-    foreach ($line in ("$Body" -split "`r?`n")) {
-        if ($line -notmatch '^\s*[-*]\s+\[([ xX])\]\s+(.*)$') { continue }
-        $done = $Matches[1] -ne ' '
-        $text = $Matches[2]
-        if ($text -match '^#\d') { $t.FleetAll++; if ($done) { $t.FleetDone++ } }
-        elseif ($text -match '^\*\*') { $t.MaintainerAll++; if ($done) { $t.MaintainerDone++ } }
+    $board = $Data.data.organization.projectV2
+    if (-not $board) { return $rows }
+    $named = @{}
+    foreach ($pr in @($repo.pullRequests.nodes)) {
+        if (-not $Fleet -or "$($pr.author.login)" -ne $Fleet) { continue }
+        foreach ($m in [regex]::Matches("$($pr.body)", '(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\s*:?\s*(#\d+(?:(?:\s*,\s*|\s+and\s+|\s*,\s*and\s+)#\d+)*)')) {
+            foreach ($ref in [regex]::Matches($m.Groups[1].Value, '#(\d+)')) { $named[[int]$ref.Groups[1].Value] = [int]$pr.number }
+        }
     }
-    return $t
+    $items = @($board.items.nodes | Where-Object { $_ -and $_.content })
+    $working = @{}
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if ($status -in 'In progress', 'In review' -and $it.content.state -eq 'OPEN') { $working[[int]$it.content.number] = $true }
+    }
+    $ready = @()
+    foreach ($issue in @($repo.readyIssues.nodes)) {
+        if (-not $issue) { continue }
+        $n = [int]$issue.number
+        $labels = & $labelsOf $issue
+        if ((& $isHeld $labels) -or @($issue.assignees.nodes).Count -gt 0) { continue }
+        if ($named.ContainsKey($n) -or $working.ContainsKey($n)) { continue }
+        $labelled = @($issue.timelineItems.nodes | Where-Object { "$($_.label.name)" -eq 'agent-ready' } |
+            ForEach-Object { ([datetime]$_.createdAt).ToUniversalTime() } | Sort-Object | Select-Object -Last 1)
+        $since = if ($labelled.Count -gt 0) { $labelled[0] } else { ([datetime]$issue.createdAt).ToUniversalTime() }
+        $hours = ($At - $since).TotalHours
+        if ($hours -le 6) { continue }
+        $ready += [pscustomobject]@{ Bug = $labels -contains 'bug'; Hours = $hours; Row = [pscustomobject]@{
+                Issue = $n; Flag = 'READY-UNDISPATCHED'
+                Detail = "agent-ready $([int][math]::Floor($hours)) h, no PR, no seat$(if ($labels -contains 'area:ci') { ' (pipeline lane)' })$(if ($labels -contains 'bug') { ', a bug' })" } }
+    }
+    $rows += @($ready | Sort-Object @{ Expression = 'Bug'; Descending = $true }, @{ Expression = 'Hours'; Descending = $true } | ForEach-Object { $_.Row })
+    $reported = @{}
+    foreach ($it in $items) {
+        $status = Get-BoardField $it 'Status'
+        if (-not $status -or $status -eq 'Done') { continue }
+        $state = "$($it.content.state)"
+        if ($state -notin 'CLOSED', 'MERGED') { continue }
+        $n = [int]$it.content.number
+        if ($reported.ContainsKey($n)) { continue }
+        $reported[$n] = $true
+        $what = if ($it.content.__typename -eq 'PullRequest') { "PR $($state.ToLowerInvariant())" } else { 'issue closed' }
+        $rows += [pscustomobject]@{ Issue = $n; Flag = 'STALE-TASK'; Detail = "board task still '$status', but the $what" }
+    }
+    $rows
 }
 
-# Text from GitHub put into a Markdown table cell: no pipe or line break breaks the table, and no
-# @mention notifies anyone when the lead pastes it.
-function ConvertTo-ReportCell([string] $Text) {
-    return ("$Text" -replace '[\r\n]+', ' ' -replace '\|', '\|' -replace '@', "@$([char]0x200B)").Trim()
-}
-
-# A timestamp from GitHub, in UTC, or $null when it's missing or not a time (that entry is skipped).
-function ConvertTo-ReportUtc($Value) {
-    if (-not $Value) { return $null }
-    try { return ([datetime]$Value).ToUniversalTime() } catch { return $null }
-}
+# The owner report's figures and layout (#1070).
+. (Join-Path $PSScriptRoot 'owner-report.ps1')
 
 # A JSON list from gh as separate items: Windows PowerShell's ConvertFrom-Json passes a whole array down
 # the pipeline as one object, so filters would see one item with array-valued fields.
@@ -716,90 +773,6 @@ function ConvertFrom-JsonList($Raw) {
     return , @(($Raw | ConvertFrom-Json) | ForEach-Object { $_ })
 }
 
-function Format-ReportTime([datetime] $T, [string] $Format = 'd MMM HH:mm') {
-    return $T.ToUniversalTime().ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
-}
-
-# The data block, as lines. $Merged: number, title, mergedAt. $Runs: workflowName, status, conclusion,
-# createdAt. $Rows: Get-SweepRows' rows. $PrSeat: PR number to seat. $Offline: SEATS OFFLINE's rows.
-function Format-SweepReport([datetime] $Since, [datetime] $At, $Merged, $Runs, $Tally, $Rows, [hashtable] $PrSeat, $Offline, [bool] $OwnersKnown = $true) {
-    $since = $Since.ToUniversalTime()
-    $at = $At.ToUniversalTime()
-    $out = [System.Collections.Generic.List[string]]::new()
-    $out.Add("$ReportPrefix, $(Format-ReportTime $at) UTC (hourly)**")
-    $out.Add('')
-    $out.Add("Data from ``pr-sweep.ps1 -Report``, $(Format-ReportTime $since)-$(Format-ReportTime $at 'HH:mm') UTC (since the last report's data). The lead adds the headline and the judgment lines.")
-    $out.Add('')
-    $out.Add('### Headline')
-    $out.Add('- _(the lead)_')
-    $out.Add("- Alpha checklist (#917): fleet items **$($Tally.FleetDone) of $($Tally.FleetAll) done**; maintainer items $($Tally.MaintainerDone) of $($Tally.MaintainerAll).")
-    $out.Add('')
-
-    $inWindow = { param($v) $t = ConvertTo-ReportUtc $v; $null -ne $t -and $t -ge $since -and $t -le $at }
-    $merged = @($Merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-ReportUtc $_.mergedAt })
-    $out.Add("### Merged since $(Format-ReportTime $since 'HH:mm') ($($merged.Count))")
-    if ($merged.Count -eq 0) { $out.Add('None.') } else {
-        $out.Add('| PR | Title |')
-        $out.Add('|---|---|')
-        foreach ($m in $merged) { $out.Add("| #$($m.number) | $(ConvertTo-ReportCell $m.title) |") }
-    }
-    $out.Add('')
-
-    $runs = @($Runs | Where-Object { $_ -and (& $inWindow $_.createdAt) })
-    $going = @($runs | Where-Object { "$($_.status)" -ne 'completed' })
-    $done = @($runs | Where-Object { "$($_.status)" -eq 'completed' })
-    $failed = @($done | Where-Object { "$($_.conclusion)" -in 'failure', 'timed_out', 'startup_failure' })
-    $cancelled = @($done | Where-Object { "$($_.conclusion)" -eq 'cancelled' })
-    $ok = @($done | Where-Object { "$($_.conclusion)" -eq 'success' })
-    $out.Add('### CI in the window')
-    $out.Add("- $($runs.Count) Actions runs: $($ok.Count) succeeded, $($failed.Count) failed, $($cancelled.Count) cancelled, $($going.Count) still going; the rest skipped or neutral.")
-    $bad = @(@($failed) + @($cancelled) | Group-Object { "$($_.workflowName)" } | Sort-Object Count -Descending)
-    if ($bad.Count -gt 0) {
-        $parts = foreach ($g in $bad) {
-            $f = @($g.Group | Where-Object { "$($_.conclusion)" -ne 'cancelled' }).Count
-            $c = $g.Count - $f
-            "$(ConvertTo-ReportCell $g.Name) ($f failed, $c cancelled)"
-        }
-        $out.Add("- Failed or cancelled, by workflow: $($parts -join '; ').")
-    }
-    $out.Add('')
-
-    $open = @($Rows | Sort-Object { [int]$_.PR })
-    $out.Add("### In flight ($($open.Count) open)")
-    if (-not $OwnersKnown) { $out.Add('_Owners need the project board, which this run didn''t read (-NoBoard), so they show as ?._') }
-    if ($open.Count -eq 0) { $out.Add('None.') } else {
-        $out.Add('| PR | Stage | Waiting on | Owner |')
-        $out.Add('|---|---|---|---|')
-        foreach ($p in $open) {
-            $stage = @()
-            if ($p.Draft) { $stage += 'draft' }
-            $stage += "CI $($p.CI)"
-            if ($p.Notes) { $stage += $p.Notes }
-            if ($p.Flags) { $stage += $p.Flags }
-            $owner = if ($PrSeat -and $PrSeat.ContainsKey([int]$p.PR)) { $PrSeat[[int]$p.PR] } else { '?' }
-            $out.Add("| #$($p.PR) $(ConvertTo-ReportCell $p.Title) | $(ConvertTo-ReportCell ($stage -join ', ')) | $($p.Waiting) | $owner |")
-        }
-    }
-    $out.Add('')
-
-    $out.Add('### Waits')
-    foreach ($who in 'review', 'QA') {
-        $w = @($open | Where-Object { $_.Waiting -eq $who } | Sort-Object { [int]$_.Idle } -Descending)
-        $line = if ($w.Count -eq 0) { 'none' } else { "$($w.Count); oldest #$($w[0].PR), $($w[0].Idle) min since its last activity" }
-        $out.Add("- Waiting on ${who}: $line.")
-    }
-    $off = @($Offline | Where-Object { $_ })
-    $out.Add("- Seats offline: $(if ($off.Count -eq 0) { 'none' } else { @($off | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; ' }).")
-    $out.Add('')
-    $out.Add('### Decisions / new rules')
-    $out.Add('- _(the lead)_')
-    $out.Add('')
-    $out.Add('### Problems & fixes')
-    $out.Add('- _(the lead)_')
-    $out.Add('')
-    $out.Add(($ReportEndMarker -f (Format-ReportTime $at "yyyy-MM-dd'T'HH:mm:ss'Z'")))
-    return , $out.ToArray()
-}
 
 # MIGRATION CLASH (#992, rule 126): open PRs' new store migrations against main's and each other's, as
 # one plan, so following one row can't cause another clash. The unbroken run of numbers after main's
@@ -869,7 +842,9 @@ if ($Json) {
     $queryFile = [IO.Path]::GetTempFileName()
     [IO.File]::WriteAllText($queryFile, $query)
     try {
-        $raw = Invoke-Gh @('api', 'graphql', '-F', "query=@$queryFile", '-f', "o=$owner", '-f', "n=$name")
+        $held = (@('agent-ready') + $NotNow + @('wontfix', 'duplicate') | ForEach-Object { "-label:$_" }) -join ' '
+        $specSearch = "repo:$Repo is:issue is:open comments:>0 $held"
+        $raw = Invoke-Gh @('api', 'graphql', '-F', "query=@$queryFile", '-f', "o=$owner", '-f', "n=$name", '-f', "sq=$specSearch")
     } finally {
         Remove-Item -Force -LiteralPath $queryFile -ErrorAction SilentlyContinue
     }
@@ -928,8 +903,8 @@ $stateOf = if ($Json) {
         return "$($item.state)".ToUpperInvariant()
     }
 }
-$issues = Get-IssueRows $data $Now.ToUniversalTime() $stateOf
 $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
+$issues = @(Get-IssueRows $data $Now.ToUniversalTime() $stateOf) + @(Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin)
 $seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data $rows $Now.ToUniversalTime() $fleetLogin }
 $signals = if ($NoBoard) { @{ Busy = @{}; Unattributed = @() } } else { Get-SeatSignals $data $rows $Now.ToUniversalTime() $fleetLogin }
 $atWork = $signals.Busy
@@ -958,36 +933,119 @@ if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTION
 }
 
 if ($Report) {
+    # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
     $at = $Now.ToUniversalTime()
+    $sinceOverride = $null
+    if ($Since) {
+        $parsed = [datetime]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+        if (-not [datetime]::TryParse($Since, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref] $parsed)) {
+            Write-Output "pr-sweep: -Since '$Since' isn't a date and time (for example 2026-11-29T00:00:00Z)."
+            exit 2
+        }
+        $sinceOverride = $parsed
+    }
+    $diskGB = $null
     if ($Json) {
         $rep = $data.report
-        $since = Get-ReportSince @($rep.comments) $fleetLogin $at
-        $merged = @($rep.merged); $runs = @($rep.runs); $checklist = "$($rep.checklist)"
+        $comments = @($rep.comments); $merged = @($rep.merged); $runs = @($rep.runs); $checklist = "$($rep.checklist)"
+        $states = $rep.issueStates; $bugs = @($rep.bugs); $dataLoss = @($rep.dataLoss); $needsHuman = @($rep.needsHuman)
+        if ($DiskFreeGB -ge 0) { $diskGB = $DiskFreeGB }
     } else {
-        # #561's newest 50 comments (the REST list is oldest first, so one page can end before the newest
-        # report), in the REST shape Get-ReportSince reads.
-        $commentQuery = 'query($o: String!, $n: String!) { repository(owner: $o, name: $n) { issue(number: 561) { comments(last: 50) { nodes { author { login } createdAt body } } } } }'
         $owner, $name = $Repo.Split('/', 2)
+        # The tracker's newest 50 comments (#1069), in the REST shape the report reads.
+        $commentQuery = 'query($o: String!, $n: String!) { repository(owner: $o, name: $n) { issue(number: 1069) { comments(last: 50) { nodes { author { login } createdAt body } } } } }'
         $recentRaw = Invoke-Gh @('api', 'graphql', '-f', "query=$commentQuery", '-f', "o=$owner", '-f', "n=$name")
-        $recent = if ($recentRaw) {
+        $comments = if ($recentRaw) {
             @(($recentRaw | ConvertFrom-Json).data.repository.issue.comments.nodes | ForEach-Object {
                     [pscustomobject]@{ user = @{ login = "$($_.author.login)" }; created_at = $_.createdAt; body = $_.body } })
-        }
-        $since = Get-ReportSince @($recent) $fleetLogin $at
-        $sinceIso = Format-ReportTime $since "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        $mergedRaw = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "merged:>=$sinceIso", '--limit', '200', '--json', 'number,title,mergedAt')
+        } else { @() }
+        $previous0 = Get-PreviousReportData $comments $fleetLogin $at
+        $start0 = if ($sinceOverride) { $sinceOverride } else { Get-OwnerWindow $Edition $at $previous0 }
+        $sinceIso = Format-OwnerTime $start0 "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        $mergedRaw = Invoke-Gh @('pr', 'list', '--repo', $Repo, '--state', 'merged', '--search', "merged:>=$sinceIso", '--limit', '300', '--json', 'number,title,mergedAt,createdAt,labels')
         $merged = ConvertFrom-JsonList $mergedRaw
-        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--created', ">=$sinceIso", '--limit', '1000', '--json', 'workflowName,status,conclusion,createdAt')
+        $runsRaw = Invoke-Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--created', ">=$((Format-OwnerTime $start0.AddHours(-6) "yyyy-MM-dd'T'HH:mm:ss'Z'"))", '--limit', '1000', '--json', 'status,conclusion,createdAt,updatedAt')
         $runs = ConvertFrom-JsonList $runsRaw
+        $bugFields = 'number,title,state,stateReason,createdAt,closedAt,labels'
+        $openBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'open', '--limit', '500', '--json', $bugFields)
+        $closedBugsRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'bug', '--state', 'closed', '--search', "closed:>=$sinceIso", '--limit', '500', '--json', $bugFields)
+        # Assigned first: ConvertFrom-JsonList returns its list as one object, and @() around the call would nest it.
+        $openBugs = ConvertFrom-JsonList $openBugsRaw
+        $closedBugs = ConvertFrom-JsonList $closedBugsRaw
+        $bugs = @($openBugs) + @($closedBugs)
+        $dataLossRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'data-loss', '--state', 'open', '--limit', '100', '--json', $bugFields)
+        $dataLoss = ConvertFrom-JsonList $dataLossRaw
+        $needsHumanRaw = Invoke-Gh @('issue', 'list', '--repo', $Repo, '--label', 'needs-human', '--state', 'open', '--limit', '100', '--json', 'number,title,createdAt')
+        $needsHuman = ConvertFrom-JsonList $needsHumanRaw
         $issueRaw = Invoke-Gh @('api', "repos/$Repo/issues/917")
         $checklist = if ($issueRaw) { "$(($issueRaw | ConvertFrom-Json).body)" } else { '' }
-        if (-not $recentRaw -or $null -eq $mergedRaw -or $null -eq $runsRaw -or -not $issueRaw) {
-            # Not on stdout: the block is pasted as printed, and must start with the report's prefix.
-            Write-Warning "pr-sweep: can't read part of the report's data from GitHub; check the block before posting it."
+        # The state and age of every issue or PR #917 names, in one query.
+        # The first number of each checkbox line, as Get-AlphaTally reads it; numbers in prose are left out.
+        $refs = @($checklist -split "`r?`n" | Where-Object { $_ -match '^\s*[-*]\s+\[[ xX]\]\s+.*?#(\d+)' } |
+            ForEach-Object { if ($_ -match '#(\d+)') { $Matches[1] } } | Sort-Object -Unique | Select-Object -First 100)
+        $states = [pscustomobject]@{}
+        $stateRaw = 'none needed'
+        if ($refs.Count -gt 0) {
+            $fields = ($refs | ForEach-Object { "i${_}: issueOrPullRequest(number: $_) { ... on Issue { state createdAt } ... on PullRequest { state createdAt } }" }) -join ' '
+            # Read directly, not through Invoke-Gh: one number that resolves to nothing (a deleted or moved issue)
+            # makes GraphQL answer with errors and a non-zero exit, yet the other numbers' data is still there.
+            $ErrorActionPreference = 'Continue'
+            $stateRaw = (& $gh api graphql -f "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }" -f "o=$owner" -f "n=$name" 2>$null) -join "`n"
+            $ErrorActionPreference = 'Stop'
+            $repoNode = $null
+            if ($stateRaw) { try { $repoNode = ($stateRaw | ConvertFrom-Json).data.repository } catch { $repoNode = $null } }
+            if (-not $repoNode) { $stateRaw = $null }
+            if ($repoNode) {
+                # Built as a hashtable: Add-Member refuses a number such as '70' as a property name.
+                $found = [ordered]@{}
+                foreach ($r in $refs) { $v = $repoNode."i$r"; if ($v) { $found[$r] = $v } }
+                $states = [pscustomobject]$found
+            }
+        }
+        if ($env:GITHUB_ACTIONS -or $NoDisk) { } elseif ($DiskFreeGB -ge 0) { $diskGB = $DiskFreeGB } else {
+            $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
+            if ($drive) { $diskGB = $drive.Free / 1GB }
+        }
+        # Every read: a failed one would otherwise show as an empty list, such as 'serious open: 0'.
+        if (-not $recentRaw -or $null -eq $mergedRaw -or $null -eq $runsRaw -or $null -eq $openBugsRaw -or $null -eq $closedBugsRaw -or
+            $null -eq $dataLossRaw -or $null -eq $needsHumanRaw -or -not $issueRaw -or -not $stateRaw) {
+            # Not on stdout: the report is pasted as printed.
+            Write-Warning "pr-sweep: can't read part of the report's data from GitHub; check the report before posting it."
         }
     }
-    $prSeat = if ($signals.PrSeat) { $signals.PrSeat } else { @{} }
-    Format-SweepReport $since $at $merged $runs (Get-ChecklistTally $checklist) $rows $prSeat $offline (-not $NoBoard) | Write-Output
+    # The window starts where the last report of either edition ended; trends compare like with like (an
+    # hourly with the last hourly, a daily with the last daily), so an hour isn't set against a whole day.
+    $previousAny = Get-PreviousReportData $comments $fleetLogin $at
+    $previous = Get-PreviousReportData $comments $fleetLogin $at $Edition
+    # Not a variable named since: PowerShell names ignore case, and it would write into the [string] -Since parameter.
+    $windowStart = if ($sinceOverride) { $sinceOverride } else { Get-OwnerWindow $Edition $at $previousAny }
+    # A daily ends at the latest 07:00 (a dry run with -Since ends now).
+    $windowEnd = if ($sinceOverride) { $at } else { Get-OwnerWindowEnd $Edition $at }
+    $inWindow = { param($v) $t = ConvertTo-OwnerUtc $v; $null -ne $t -and $t -ge $windowStart -and $t -le $windowEnd }
+    $mergedIn = @($merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-OwnerUtc $_.mergedAt })
+    $alpha = Get-AlphaTally $checklist $states
+    # G7: helpers are the seats Get-SeatRows judges ($Seats: the dev seats, docs and qa); busy = not idle and
+    # not offline (needs the board). review, spec and coach have no idle signal, so they aren't counted.
+    $helpers = @($Seats)
+    $busy = if ($NoBoard) { $null } else {
+        $idle = @($seatRows | ForEach-Object { "$($_.Seat)" }) + @($offline | ForEach-Object { "$($_.Seat)" })
+        @($helpers | Where-Object { $_ -notin $idle }).Count
+    }
+    $figures = [pscustomobject]@{
+        Merged = $mergedIn.Count; MergedList = $mergedIn; Alpha = $alpha
+        Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $windowEnd); Times = (Get-MergeTimes $mergedIn)
+        Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })) }))
+        Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB
+        NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
+    }
+    # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.
+    if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previousAny)) {
+        Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
+        exit 3
+    }
+    Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous | Write-Output
     exit 0
 }
 

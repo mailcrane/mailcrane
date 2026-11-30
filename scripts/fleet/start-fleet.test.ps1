@@ -47,7 +47,13 @@ Check (($attended -join ' ') -notmatch '--settings|--resume') 'attended: no --se
 $settings = 'C:\Repo Path\.worktrees\unattended-dev1.settings.json'
 $un = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' 'sonnet' $settings 'aaa'
 Check (($un -join ' ') -notmatch 'dangerously|channels') 'unattended: no development-channels flag'
-Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
+Check (($un -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--model|sonnet|--settings|$settings|--resume|aaa") "unattended: the exact arguments (got $($un -join '|'))"
+# #1092: every seat compacts at 200k tokens (attended too, after the channels flag's list); docs, spec and
+# coach run on sonnet with qa, while dev, review and lead keep the account default.
+$at = Get-SeatClaudeArgs 'docs' 'mailcrane-docs' 'auto' 'sonnet'
+Check (($at -join '|') -eq '--dangerously-load-development-channels|server:synapse|--agent|mailcrane-docs|-n|mailbot.docs|--permission-mode|auto|--autocompact|200000|--model|sonnet') "attended: --autocompact 200000 after the channels flag (got $($at -join '|'))"
+foreach ($seat in 'qa', 'docs', 'spec', 'coach') { Check ((Get-SeatModel $seat) -eq 'sonnet') "$seat runs on sonnet (got '$(Get-SeatModel $seat)')" }
+foreach ($seat in 'lead', 'dev1', 'dev2', 'dev3', 'review') { Check (-not (Get-SeatModel $seat)) "$seat keeps the account default (got '$(Get-SeatModel $seat)')" }
 $fresh = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $settings ''
 Check (($fresh -join ' ') -notmatch '--resume') 'unattended without a unique session: no --resume'
 
@@ -102,6 +108,50 @@ $want = @($un) + @($prompt)
 Check ((@($got) -join '|') -eq ($want -join '|')) "the fake claude got exactly the arguments, the prompt last (got $(@($got) -join '|'))"
 Check ($prompt -match 'dev_msg_history' -and $prompt -match '600 s') 'the unattended prompt says to poll dev_msg_history, at most 600 s apart'
 Check (@($got | Where-Object { $_ -match 'channels' }).Count -eq 0) 'no channels flag reaches claude'
+
+# #1074: watching a started seat's process, with a fake clock (5 s a poll) and a fake process list.
+$env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+. (Join-Path $PSScriptRoot 'seat-memory.ps1')
+Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB
+function New-SeatProc([int] $Id, [string] $Seat) {
+    [pscustomobject]@{ ProcessId = $Id; ParentProcessId = 1; Name = 'claude.exe'; CommandLine = "claude -n mailbot.$Seat --model x"; WorkingSetSize = 1MB }
+}
+$fake = @{ T = 0.0 }
+$tick = { param($sec) $fake.T += $sec }
+$at = { $fake.T }
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 10) { New-SeatProc 50 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'up' -and $fake.T -ge 90) "a seat up at 10 s and running at 90 s is up, after the full 90 s (got $($w['dev1']) at $($fake.T) s)"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1', 'review') @() 90 { New-SeatProc 51 'review' } $tick $at
+Check ($w['dev1'] -eq 'never' -and $w['review'] -eq 'up') "a seat that never starts is 'never', the other up (got $($w['dev1']), $($w['review']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 10 -and $fake.T -lt 40) { New-SeatProc 52 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'exited') "a seat that starts and stops is 'exited' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('spec') @(60) 90 { New-SeatProc 60 'spec' } $tick $at
+Check ($w['spec'] -eq 'never') "a process already running before the launch doesn't count (got $($w['spec']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { New-SeatProc 53 'dev10' } $tick $at
+Check ($w['dev1'] -eq 'never') "mailbot.dev10 isn't mailbot.dev1 (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.T -ge 90) { throw 'no WMI' } else { New-SeatProc 54 'dev1' } } $tick $at
+Check ($w['dev1'] -eq 'unknown') "a failed last read is 'unknown', not an earlier 'up' (got $($w['dev1']))"
+$fake.T = 0
+$w = Watch-SeatProcesses @('dev1') @() 90 { throw 'no WMI' } $tick $at
+Check ($w['dev1'] -eq 'unknown') "a process list never read is 'unknown', not a seat's fault (got $($w['dev1']))"
+$fake.T = 0
+$fake.Fail = 1
+$w = Watch-SeatProcesses @('dev1') @() 90 { if ($fake.Fail -gt 0) { $fake.Fail--; throw 'once' }; New-SeatProc 55 'dev1' } $tick $at
+Check ($w['dev1'] -eq 'up') "one failed read is retried (got $($w['dev1']))"
+# A failure after a window opened exits 4 and names it; before any, 1 (Stop-Fleet exits, so in a child).
+$sf = Join-Path $PSScriptRoot 'start-fleet.ps1'
+foreach ($case in @(@{ Started = "'dev1'"; Code = 4 }, @{ Started = ''; Code = 1 })) {
+    $cmd = "`$env:START_FLEET_LIB = '1'; . '$sf'; `$script:startedSeats = @($($case.Started)); Stop-Fleet 'boom'"
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -Command $cmd 6>&1 | ForEach-Object { "$_" }
+    Check ($LASTEXITCODE -eq $case.Code) "Stop-Fleet with '$($case.Started)' started exits $($case.Code) (got ${LASTEXITCODE}: $($out -join ' / '))"
+}
+Check ((Get-SeatWaitSeconds '') -eq 90 -and (Get-SeatWaitSeconds '30') -eq 30 -and (Get-SeatWaitSeconds '90s' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '-5' 3>$null) -eq 90 -and (Get-SeatWaitSeconds 'Infinity' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '9e9' 3>$null) -eq 90 -and (Get-SeatWaitSeconds '200') -eq 200 -and (Get-SeatWaitSeconds '600' 3>$null) -eq 90) 'the wait is 90 s unless MAILCRANE_CONNECT_WAIT_SECONDS is a number from 1 to 200'
 
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
