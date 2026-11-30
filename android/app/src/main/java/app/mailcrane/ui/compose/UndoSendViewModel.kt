@@ -3,6 +3,7 @@ package app.mailcrane.ui.compose
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ComposeCore
+import app.mailcrane.core.UndoSendOutcome
 import app.mailcrane.ui.components.RecentKeys
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -25,6 +26,11 @@ sealed interface UndoResult {
 
     /** It had already started sending. */
     data class TooLate(
+        override val accountId: Long,
+    ) : UndoResult
+
+    /** Taking it back failed, so nothing changed: it's still in the outbox and will be sent (#1151). */
+    data class Failed(
         override val accountId: Long,
     ) : UndoResult
 }
@@ -60,16 +66,21 @@ class UndoSendViewModel
         ) {
             if (!undone.add(outboxId)) return
             viewModelScope.launch {
-                val draftId =
+                // One core call: the outbox row and the draft change together or not at all (#1151).
+                val result =
                     try {
-                        core.cancelPending(outboxId)?.let { core.saveDraft(null, it) }
+                        when (val outcome = core.undoSend(outboxId)) {
+                            is UndoSendOutcome.Draft -> UndoResult.Draft(accountId, outcome.draftId)
+                            UndoSendOutcome.TooLate -> UndoResult.TooLate(accountId)
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        null
+                        // Nothing changed and the message will be sent. The key stays taken: the snackbar's own
+                        // second ask (#1135) mustn't run a second undo, and tapping Undo has dismissed it, so
+                        // there's no retry to allow (#1168 review).
+                        UndoResult.Failed(accountId)
                     }
-                val result =
-                    if (draftId != null) UndoResult.Draft(accountId, draftId) else UndoResult.TooLate(accountId)
                 _results.update { it + result }
             }
         }

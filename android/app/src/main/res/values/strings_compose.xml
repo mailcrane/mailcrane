@@ -3,4 +3,6 @@
 <resources>
     <!-- Undo tapped on a second sent message while Compose already has the first one back open (#1113). -->
     <string name="undo_send_kept_in_drafts">Unsent message kept in Drafts</string>
+    <!-- Undo send couldn't take the message back; nothing changed and it stays queued (#1151). -->
+    <string name="undo_send_failed">Couldn’t take the message back. It will be sent.</string>
 </resources>

@@ -76,6 +76,7 @@ class UndoSendRotationTest {
             accountId = account,
             onDraft = { opened = it },
             onTooLate = { notes.value += "Too late" },
+            onFailed = { notes.value += "Failed" },
         )
         Column {
             opened?.let { Text("Draft $it") }

@@ -53,7 +53,7 @@ fn drafts_folder(store: &Store, account: AccountId) -> Result<Option<FolderId>, 
         .map(|f| f.id))
 }
 
-fn fresh_message_id(store: &Store, account: AccountId) -> Result<String, DraftError> {
+pub(crate) fn fresh_message_id(store: &Store, account: AccountId) -> Result<String, DraftError> {
     let email = store
         .get_account(account)?
         .ok_or(DraftError::NotFound)?

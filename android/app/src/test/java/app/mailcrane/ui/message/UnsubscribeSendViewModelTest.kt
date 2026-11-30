@@ -10,6 +10,7 @@ import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendFailure
 import app.mailcrane.core.SendResult
+import app.mailcrane.core.UndoSendOutcome
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.compose.ComposePrefill
@@ -49,7 +50,7 @@ private class FakeSendCore : ComposeCore {
 
     val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
 
-    override suspend fun cancelPending(outboxId: Long): ComposeDraft? = null
+    override suspend fun undoSend(outboxId: Long): UndoSendOutcome = UndoSendOutcome.TooLate
 
     override suspend fun saveDraft(
         draftId: Long?,

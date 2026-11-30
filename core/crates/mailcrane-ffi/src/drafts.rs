@@ -269,13 +269,18 @@ line two
         let draft = full(account);
         let outbox =
             crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 30).expect("queued");
-        let back = crate::outbox::cancel_pending(path.clone(), outbox)
-            .expect("cancel")
-            .expect("in time");
-        assert_eq!(back, draft, "Undo brings the draft back as it was");
-        // The app saves what Undo gave back, and compose reopens it.
-        let id = save_draft(path.clone(), None, back).expect("saved");
-        assert_eq!(get_draft(path, id).expect("read"), draft);
+        let crate::outbox::UndoSendOutcome::Draft { draft_id } =
+            crate::outbox::undo_send(path.clone(), outbox).expect("undo")
+        else {
+            panic!("in time");
+        };
+        // Undo saves the draft itself (#1151), and compose reopens it as it was.
+        assert_eq!(get_draft(path.clone(), draft_id).expect("read"), draft);
+        assert_eq!(
+            crate::outbox::undo_send(path, outbox),
+            Ok(crate::outbox::UndoSendOutcome::TooLate),
+            "taken back once"
+        );
     }
 
     #[test]
