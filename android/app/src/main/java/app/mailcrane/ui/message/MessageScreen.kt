@@ -77,8 +77,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -795,6 +800,7 @@ internal fun ReplyButton(
     // Set when even at its smallest the label is cut short (#1127): TalkBack and a long-press then give it whole.
     var cut by remember(text) { mutableStateOf(false) }
     val tooltip = rememberTooltipState()
+    val scope = rememberCoroutineScope()
     // One left open when the label stops being cut (a rotation) goes with it (#1127 self-review).
     LaunchedEffect(cut) { if (!cut) tooltip.dismiss() }
     TooltipBox(
@@ -802,6 +808,25 @@ internal fun ReplyButton(
         tooltip = { PlainTooltip { Text(text) } },
         state = tooltip,
         enableUserInput = cut,
+        // The tooltip's long-press would be a control of its own with no label around the button: cut, the two
+        // are one button that reads the whole label, replies on a tap and shows the tooltip on a long-press.
+        modifier =
+            if (cut) {
+                Modifier.clearAndSetSemantics {
+                    contentDescription = text
+                    role = Role.Button
+                    onClick {
+                        onClick()
+                        true
+                    }
+                    onLongClick {
+                        scope.launch { tooltip.show() }
+                        true
+                    }
+                }
+            } else {
+                Modifier
+            },
     ) {
         ReplyButtonContent(icon, text, onClick, onCut = { cut = it })
     }
@@ -996,7 +1021,7 @@ internal fun stacksIcon(
  * A stacked label wider than its button even on its own (#1127: "Forward" at 2.0 in a 120 dp bar, a long
  * translation). Nothing in the layout can make room, so its font steps down just enough to fit on one line, never
  * below [REPLY_MIN_FONT]; only past that is it shortened with an ellipsis, and then [onCut] lets the button give
- * the whole label to TalkBack and a long-press. Never broken mid-word ("Forwa / rd", #995).
+ * the whole label to TalkBack and a long-press ([ReplyButton]). Never broken mid-word ("Forwa / rd", #995).
  */
 @Composable
 private fun ShrunkLabel(
@@ -1026,7 +1051,6 @@ private fun ShrunkLabel(
                 onCut(now)
             }
         },
-        modifier = if (cut) Modifier.semantics { contentDescription = text } else Modifier,
     )
 }
 

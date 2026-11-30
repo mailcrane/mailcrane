@@ -22,9 +22,13 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
@@ -74,6 +78,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.time.ZonedDateTime
+import kotlin.math.round
 
 /**
  * The main screens pass [assertAccessible] at normal size and at the largest font scale, 200 %
@@ -278,8 +283,9 @@ class A11yScreensTest {
         fontScale = 2f
         compose.waitForIdle()
         compose.assertAccessible("reply button at 64 dp", needsHeading = false)
-        val text = compose.onAllNodesWithText("Forward", useUnmergedTree = true).fetchSemanticsNodes().single()
-        assertEquals(listOf("Forward"), text.config.getOrNull(SemanticsProperties.ContentDescription))
+        // One control, the button, reading the whole label (the tooltip's long-press is part of it).
+        val button = compose.onAllNodes(hasClickAction()).fetchSemanticsNodes().single()
+        assertEquals(listOf("Forward"), button.config.getOrNull(SemanticsProperties.ContentDescription))
         assertEveryButtonReadsItsWholeLabel(listOf("Forward"))
     }
 
@@ -291,22 +297,30 @@ class A11yScreensTest {
         }
 
     private var fullLabelSize: TextUnit = TextUnit.Unspecified
+    private var fullStyle: TextStyle = TextStyle.Default
+    private var measurer: TextMeasurer? = null
 
-    /** [show], noting the theme's button text size (labelLarge, which TextButton sets) as [fullLabelSize]. */
+    /**
+     * [show], noting the theme's button text style (labelLarge, which TextButton sets) as [fullStyle], its size as
+     * [fullLabelSize], and a [measurer] at the current font scale.
+     */
     private fun showLabels(content: @Composable () -> Unit) =
         show {
-            fullLabelSize = MaterialTheme.typography.labelLarge.fontSize
+            fullStyle = MaterialTheme.typography.labelLarge
+            fullLabelSize = fullStyle.fontSize
+            measurer = rememberTextMeasurer()
             content()
         }
 
-    /** The font size [label] was last laid out at. */
+    /**
+     * The font size [label] is drawn at, to the nearest half sp: its width on screen against its width at
+     * [fullLabelSize]. Not the text layout's style, which keeps the size given, not the one autoSize picked (#1127).
+     * Only for a label shown whole (not shortened).
+     */
     private fun labelSize(label: String): TextUnit {
         val node = compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes().single()
-        val layouts = mutableListOf<TextLayoutResult>()
-        node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
-        return layouts
-            .single()
-            .layoutInput.style.fontSize
+        val full = measurer!!.measure(label, fullStyle).size.width
+        return (round(fullLabelSize.value * node.size.width / full * 2) / 2).sp
     }
 
     /** TalkBack: every label in [labels] is read whole by one of the buttons (merged text or description). */
