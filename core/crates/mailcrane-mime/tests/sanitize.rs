@@ -1126,8 +1126,45 @@ fn a_min_size_holds_a_pixel_open_only_when_it_can_be_large() {
     ] {
         assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
     }
-    for open in ["3px", "max-content", "min-content", "fit-content"] {
+    // #1123 (the lead's decision, correcting #1114's spec): the image's own size doesn't hold a 1x1
+    // open; the container's size does.
+    for tracker in [
+        "min-content",
+        "max-content",
+        "fit-content",
+        "fit-content(1px)",
+        "fit-content(50%)",
+    ] {
+        assert_eq!(run_min(tracker), 1, "min:{tracker} doesn't hold it open");
+    }
+    // `fit-content()` isn't an allowed CSS function, so the sanitiser drops the declaration and the
+    // pixel stays 1x1, whatever the length: a tracker.
+    assert_eq!(
+        run_min("fit-content(3px)"),
+        1,
+        "fit-content() is dropped, so it holds nothing open"
+    );
+    for open in ["3px", "stretch", "-webkit-fill-available", "-moz-available"] {
         assert_eq!(run_min(open), 0, "min:{open} holds it open");
+    }
+    // Each axis on its own: a keyword on min-width alone holds a 1px-wide image open or not.
+    let run_axis = |prop: &str, value: &str| {
+        run(
+            &format!("<img src=\"https://t.example.org/p.gif\" style=\"width:1px;height:1px;{prop}:{value}\">"),
+            true,
+        )
+        .trackers_removed
+    };
+    for prop in ["min-width", "min-height"] {
+        // The other axis is still 1px, so the image stays a tracker either way; what matters is
+        // that the keyword itself is read without error on both axes.
+        for value in ["stretch", "max-content"] {
+            assert_eq!(
+                run_axis(prop, value),
+                1,
+                "{prop}:{value} with the other axis at 1px"
+            );
+        }
     }
     // #1118 review: a `%` min-height computes to 0 against an auto-height container (CSS 2.1
     // §10.7), so a 1px-high pixel with `%` mins on both axes is still a tracker; a `%` min-width

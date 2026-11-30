@@ -582,10 +582,12 @@ fn pulls_out_of_reach(name: &str, value: &str) -> bool {
 }
 
 /// Whether a `min-width`/`min-height` value can make an image larger than a
-/// tracker (#1114): a length above the limit, a `min-width` percentage above 0
-/// (it depends on the container's width, so it may be large), or
-/// `min-content`/`max-content`/`fit-content` (the image's own size, unknown
-/// before it loads). A `min-height` percentage doesn't: against an auto-height
+/// tracker (#1114, #1123): a length above the limit, a `min-width` percentage
+/// above 0 (it depends on the container's width, so it may be large), or
+/// `stretch`/`-webkit-fill-available`/`-moz-available` (the container's size).
+/// `min-content`/`max-content`/`fit-content` don't: they're the image's own
+/// size, 1 px for a tracker; `fit-content(<length>)` holds it open only above
+/// the limit. A `min-height` percentage doesn't: against an auto-height
 /// container it computes to 0 (CSS 2.1 §10.7), as `auto_height` treats a `%`
 /// height (#1118 review). `auto` (0 for an image outside flex and grid),
 /// `initial`, `inherit`, `unset`, `0`, a negative length (invalid) or anything
@@ -594,8 +596,26 @@ fn holds_open(value: &str, axis: &str) -> bool {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;
     let v = value.trim().to_ascii_lowercase();
-    if matches!(v.as_str(), "min-content" | "max-content" | "fit-content") {
+    // The container's size: it may be large (#1123, the lead's decision).
+    if matches!(
+        v.as_str(),
+        "stretch" | "-webkit-fill-available" | "-moz-available"
+    ) {
         return true;
+    }
+    // The image's own size: a 1×1 tracker's is 1 px, so these don't hold it open (#1123,
+    // correcting #1114's spec). `fit-content(<length>)` holds it open only above the limit.
+    if matches!(v.as_str(), "min-content" | "max-content" | "fit-content") {
+        return false;
+    }
+    if let Some(inner) = v
+        .strip_prefix("fit-content(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        return css_number::single(inner)
+            .filter(|d| d.unit != "%")
+            .and_then(|d| dimension_px(&d))
+            .is_some_and(|px| px > max);
     }
     match css_number::single(&v) {
         Some(d) if d.unit == "%" => axis == "width" && d.value > 0.0,
