@@ -245,28 +245,96 @@ async fn send_inner(
     })
 }
 
-/// A GET that follows up to three redirects to other `https:` URLs. The
-/// credentials go along only to the same host or a subdomain of the same
-/// organisation's domain (the last two labels), never to an unrelated host.
+/// Whether a request to `to` may carry the credentials the user gave for
+/// `entered`, the session URL they typed (#1172, the lead's rule in
+/// comment 7275312484), whichever redirect or session field named `to`:
+///
+/// 1. `to` is the entered host or a subdomain of it; or
+/// 2. both share a registrable domain whose public suffix we positively know
+///    ([`crate::org::known_registrable_domain`]): `jmap.example.com` and
+///    `api.example.com`, but never `a.biz.pl` and `b.biz.pl`, nor two names
+///    under any suffix we don't know.
+///
+/// Anything else, and anything that doesn't parse, gets no credentials. An
+/// IP address matches only itself. A provider's known separate blob host
+/// goes through a named [`ServerQuirk`] ([`sends_blob_credentials`]).
+pub(crate) fn sends_credentials(entered: &url::Url, to: &url::Url) -> bool {
+    match (entered.host(), to.host()) {
+        (Some(url::Host::Domain(e)), Some(url::Host::Domain(t))) => {
+            // `url` lowercases domains; a final dot names the same host.
+            let e = e.strip_suffix('.').unwrap_or(e);
+            let t = t.strip_suffix('.').unwrap_or(t);
+            if e.is_empty() || t.is_empty() {
+                return false;
+            }
+            let under = t == e || t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.'));
+            under
+                || crate::org::known_registrable_domain(e)
+                    .is_some_and(|parent| crate::org::known_registrable_domain(t) == Some(parent))
+        }
+        (Some(e), Some(t)) => e == t,
+        _ => false,
+    }
+}
+
+/// A known provider behaviour the client has to work around, named so code
+/// and tests can refer to it (AGENTS.md §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerQuirk {
+    /// Fastmail's session names `www.fastmailusercontent.com` for blob
+    /// downloads, a separate domain from the `fastmail.com` hosts the user
+    /// signs in to, so download and upload templates may go there too
+    /// (#1172).
+    FastmailUserContent,
+}
+
+impl ServerQuirk {
+    /// The quirks of the server the user entered.
+    pub fn detect(entered: &url::Url) -> Vec<ServerQuirk> {
+        let mut quirks = Vec::new();
+        let fastmail = url::Url::parse("https://fastmail.com/").ok();
+        if fastmail.is_some_and(|f| sends_credentials(&f, entered)) {
+            quirks.push(ServerQuirk::FastmailUserContent);
+        }
+        quirks
+    }
+
+    /// The extra host (and its subdomains) that blob templates may name.
+    fn blob_host(self) -> &'static str {
+        match self {
+            ServerQuirk::FastmailUserContent => "https://fastmailusercontent.com/",
+        }
+    }
+}
+
+/// Whether a download or upload template's URL may carry the credentials:
+/// as [`sends_credentials`], or on a blob host that one of the entered
+/// server's [`ServerQuirk`]s names.
+pub(crate) fn sends_blob_credentials(entered: &url::Url, to: &url::Url) -> bool {
+    sends_credentials(entered, to)
+        || ServerQuirk::detect(entered)
+            .into_iter()
+            .any(|q| url::Url::parse(q.blob_host()).is_ok_and(|host| sends_credentials(&host, to)))
+}
+
+/// A GET that follows up to three redirects to other `https:` URLs. Each hop
+/// is checked against `url`, the one the user entered, never against the
+/// previous hop: the credentials go along only where [`sends_credentials`]
+/// allows (#1172). A hop that got no credentials may only redirect: its
+/// session would be unauthenticated (RFC 8620 §2 requires authentication),
+/// and its 401 or 403 says nothing about the user's password, so either is
+/// `InvalidUrl`, the server's address being the problem, not `Unauthorized`.
 pub(crate) async fn get_following(
     url: &url::Url,
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<(url::Url, Vec<u8>), JmapError> {
     let mut current = url.clone();
-    let origin = org(url.host_str().unwrap_or_default());
     for _ in 0..=MAX_REDIRECTS {
-        let same_org = org(current.host_str().unwrap_or_default()) == origin;
-        let r = send(
-            Method::GET,
-            &current,
-            same_org.then_some(auth),
-            None,
-            config,
-        )
-        .await?;
+        let ours = sends_credentials(url, &current);
+        let r = send(Method::GET, &current, ours.then_some(auth), None, config).await?;
         match r.status {
-            200..=299 => return Ok((current, r.body)),
+            200..=299 if ours => return Ok((current, r.body)),
             301 | 302 | 303 | 307 | 308 => {
                 let next = r.location.ok_or(JmapError::Malformed)?;
                 current = current.join(&next).map_err(|_| JmapError::InvalidUrl)?;
@@ -274,20 +342,13 @@ pub(crate) async fn get_following(
                     return Err(JmapError::InvalidUrl);
                 }
             }
+            200..=299 | 401 | 403 if !ours => return Err(JmapError::InvalidUrl),
             401 => return Err(JmapError::Unauthorized),
             403 => return Err(JmapError::Forbidden),
             other => return Err(JmapError::Http(other)),
         }
     }
     Err(JmapError::Http(310))
-}
-
-/// The last two labels of a host (`api.fastmail.com` → `fastmail.com`).
-pub(crate) fn org(host: &str) -> String {
-    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
-    labels[labels.len().saturating_sub(2)..]
-        .join(".")
-        .to_ascii_lowercase()
 }
 
 /// Standard base64 with padding (RFC 4648 §4).
@@ -357,10 +418,133 @@ mod tests {
         assert_eq!(basic.header().as_str(), "Basic YWxpY2U6aHVudGVyMg==");
     }
 
+    fn u(s: &str) -> url::Url {
+        url::Url::parse(s).expect("url")
+    }
+
+    /// #1172, the lead's rule: the entered host, its subdomains, and
+    /// siblings under a registrable domain whose suffix we positively know;
+    /// never another registrant (#1169), an unknown suffix, or a lookalike.
     #[test]
-    fn organisations() {
-        assert_eq!(org("api.fastmail.com"), "fastmail.com");
-        assert_eq!(org("fastmail.com."), "fastmail.com");
-        assert_eq!(org("localhost"), "localhost");
+    fn credentials_follow_the_lead_rule() {
+        // The four cases the rule names.
+        assert!(!sends_credentials(
+            &u("https://api.a.biz.pl/"),
+            &u("https://x.b.biz.pl/")
+        ));
+        assert!(!sends_credentials(
+            &u("https://a.xx.yy/"),
+            &u("https://b.xx.yy/")
+        ));
+        assert!(sends_credentials(
+            &u("https://example.org/"),
+            &u("https://jmap.example.org/")
+        ));
+        assert!(sends_credentials(
+            &u("https://jmap.example.com/"),
+            &u("https://api.example.com/")
+        ));
+        // Under an unknown suffix, only the entered host and its subdomains.
+        assert!(sends_credentials(
+            &u("https://a.xx.yy/"),
+            &u("https://up.a.xx.yy/")
+        ));
+        assert!(!sends_credentials(
+            &u("https://a.xx.yy/"),
+            &u("https://xx.yy/")
+        ));
+        assert!(!sends_credentials(
+            &u("https://api.id.me/"),
+            &u("https://www.id.me/")
+        ));
+        assert!(!sends_credentials(
+            &u("https://api.example.com/"),
+            &u("https://example.com.evil.example/")
+        ));
+    }
+
+    #[test]
+    fn credentials_stay_with_the_entered_host() {
+        let entered = u("https://example.co.uk/.well-known/jmap");
+        assert!(sends_credentials(
+            &entered,
+            &u("https://example.co.uk/jmap")
+        ));
+        assert!(sends_credentials(
+            &entered,
+            &u("https://api.example.co.uk/x")
+        ));
+        assert!(sends_credentials(&entered, &u("https://EXAMPLE.co.uk./x")));
+        assert!(!sends_credentials(
+            &entered,
+            &u("https://x.other.co.uk/jmap")
+        ));
+        assert!(!sends_credentials(&entered, &u("https://co.uk/jmap")));
+        assert!(!sends_credentials(
+            &entered,
+            &u("https://badexample.co.uk/")
+        ));
+        assert!(!sends_credentials(
+            &entered,
+            &u("https://example.co.uk.evil.example/")
+        ));
+        let api = u("https://api.example.com.pl/");
+        assert!(!sends_credentials(
+            &api,
+            &u("https://blobs.example.com.pl/")
+        ));
+        assert!(!sends_credentials(&api, &u("https://example.com.pl/")));
+        assert!(sends_credentials(
+            &api,
+            &u("https://up.api.example.com.pl:8443/")
+        ));
+        // Siblings under a known suffix share credentials.
+        assert!(sends_credentials(
+            &u("https://api.fastmail.com/"),
+            &u("https://www.fastmail.com/")
+        ));
+        assert!(sends_credentials(
+            &u("https://api.example.co.uk/"),
+            &u("https://example.co.uk/")
+        ));
+        // IP hosts are whole: 10.0.0.1 and 192.168.0.1 don't share "0.1".
+        assert!(sends_credentials(
+            &u("https://10.0.0.1/"),
+            &u("https://10.0.0.1:8/")
+        ));
+        assert!(!sends_credentials(
+            &u("https://10.0.0.1/"),
+            &u("https://192.168.0.1/")
+        ));
+        assert!(!sends_credentials(
+            &u("https://localhost/"),
+            &u("https://127.0.0.1/")
+        ));
+    }
+
+    /// #1172: Fastmail's blob host is allowed for templates only, and only
+    /// for a server the user entered under fastmail.com.
+    #[test]
+    fn fastmail_blob_host_is_a_named_quirk() {
+        let fastmail = u("https://fastmail.com/.well-known/jmap");
+        let blobs = u("https://www.fastmailusercontent.com/jmap/download/A/b/m");
+        assert_eq!(
+            ServerQuirk::detect(&fastmail),
+            vec![ServerQuirk::FastmailUserContent]
+        );
+        assert_eq!(
+            ServerQuirk::detect(&u("https://api.fastmail.com/jmap/session")),
+            vec![ServerQuirk::FastmailUserContent]
+        );
+        assert!(sends_blob_credentials(&fastmail, &blobs));
+        assert!(!sends_credentials(&fastmail, &blobs));
+        let elsewhere = u("https://example.org/.well-known/jmap");
+        assert!(ServerQuirk::detect(&elsewhere).is_empty());
+        assert!(!sends_blob_credentials(&elsewhere, &blobs));
+        assert!(ServerQuirk::detect(&u("https://notfastmail.com/")).is_empty());
+        assert!(!sends_blob_credentials(
+            &fastmail,
+            &u("https://fastmailusercontent.com.evil.example/")
+        ));
     }
 }

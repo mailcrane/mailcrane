@@ -29,6 +29,10 @@ const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 pub struct JmapSentRequest {
     pub method: String,
     pub path: String,
+    /// The `Host` header as sent (`localhost:<port>` or `127.0.0.1:<port>`).
+    pub host: String,
+    /// Whether the request carried an `Authorization` header at all.
+    pub authorized: bool,
 }
 
 /// A mailbox the fake serves from `Mailbox/get`.
@@ -209,6 +213,9 @@ pub struct FakeJmapBuilder {
     mailboxes: Vec<FakeMailbox>,
     emails: Vec<FakeEmail>,
     redirect_session: bool,
+    redirect_to: Option<String>,
+    session_host: String,
+    open_session: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +233,9 @@ struct Config {
     faults: Vec<Fault>,
     user: Option<(String, String)>,
     redirect_session: bool,
+    redirect_to: Option<String>,
+    session_host: String,
+    open_session: bool,
     state: Arc<Mutex<State>>,
     /// The `HoldOnce` faults that have held a request.
     held: std::sync::Mutex<Vec<String>>,
@@ -271,7 +281,9 @@ impl FakeJmapBuilder {
     /// Adds an email. With any, `Email/changes` from `e0` reports every
     /// email as created, from `e1` nothing, and from anything else
     /// `cannotCalculateChanges`.
-    pub fn email(mut self, email: FakeEmail) -> Self {
+    pub fn email(mut self, mut email: FakeEmail) -> Self {
+        // Loaded as CRLF (#982); only CRs are added, so it stays UTF-8.
+        email.raw = String::from_utf8(crate::crlf(email.raw.as_bytes())).unwrap_or(email.raw);
         self.emails.push(email);
         self
     }
@@ -279,6 +291,26 @@ impl FakeJmapBuilder {
     /// many providers do (RFC 8620 §2.2).
     pub fn redirect_session(mut self) -> Self {
         self.redirect_session = true;
+        self
+    }
+    /// `/.well-known/jmap` answers with a redirect to
+    /// `https://<host>:<port>/jmap/session`, which may be another host
+    /// (#1177: `127.0.0.1` is another organisation than `localhost`, and the
+    /// same fake serves both).
+    pub fn redirect_session_to_host(mut self, host: &str) -> Self {
+        self.redirect_to = Some(host.to_owned());
+        self
+    }
+    /// The host the session object names in `apiUrl` and the templates
+    /// (default `localhost`; the certificate also covers `127.0.0.1`).
+    pub fn session_host(mut self, host: &str) -> Self {
+        self.session_host = host.to_owned();
+        self
+    }
+    /// The session object is served without credentials, as a hostile
+    /// server would to learn where the client sends them next (#1177).
+    pub fn open_session(mut self) -> Self {
+        self.open_session = true;
         self
     }
     pub async fn start(self) -> Result<FakeJmap, String> {
@@ -344,6 +376,9 @@ impl FakeJmapBuilder {
             faults: self.faults,
             user: self.user,
             redirect_session: self.redirect_session,
+            redirect_to: self.redirect_to,
+            session_host: self.session_host,
+            open_session: self.open_session,
             state: state.clone(),
             held: std::sync::Mutex::new(Vec::new()),
         });
@@ -395,6 +430,9 @@ impl FakeJmap {
             mailboxes: Vec::new(),
             emails: Vec::new(),
             redirect_session: false,
+            redirect_to: None,
+            session_host: "localhost".into(),
+            open_session: false,
         }
     }
     pub fn addr(&self) -> SocketAddr {
@@ -439,7 +477,10 @@ impl FakeJmap {
     pub fn email_count(&self) -> usize {
         lock(&self.state).emails.len()
     }
-    /// Adds an email to the running server, as if it had just arrived.
+    /// Adds an email to the running server, as if it had just arrived. Its
+    /// bytes are stored as given, not made CRLF as [`FakeJmapBuilder::email`]
+    /// does (#982): a test delivering bare LF gets bare LF, as with
+    /// `Mailbox::deliver`.
     pub fn deliver(&self, e: FakeEmail) {
         let mut state = lock(&self.state);
         state.emails.push(Stored {
@@ -555,6 +596,12 @@ impl Drop for FakeJmap {
     }
 }
 
+/// The absolute URL `redirect_session_to_host` sends `/.well-known/jmap` to.
+fn redirect_target(config: &Config) -> Option<String> {
+    let host = config.redirect_to.as_deref()?;
+    Some(format!("https://{host}:{}/jmap/session", config.port))
+}
+
 fn reply(status: StatusCode, body: String, location: Option<&str>) -> Response<Full<Bytes>> {
     let mut b = Response::builder()
         .status(status)
@@ -609,7 +656,7 @@ fn authorized(value: Option<&str>, config: &Config) -> bool {
 }
 
 fn session(config: &Config) -> String {
-    let base = format!("https://localhost:{}", config.port);
+    let base = format!("https://{}:{}", config.session_host, config.port);
     let mut core_caps = json!({"maxSizeRequest": 10_000_000, "maxSizeUpload": 50_000_000});
     if let Some(n) = lock(&config.state).max_objects_in_get {
         core_caps["maxObjectsInGet"] = json!(n);
@@ -1109,10 +1156,28 @@ async fn jmap_response(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = request.uri().path().to_string();
     let method = request.method().to_string();
+    let headers = request.headers();
     requests.write().await.push(JmapSentRequest {
         method: method.clone(),
         path: path.clone(),
+        host: headers
+            .get(hyper::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
+        authorized: headers.contains_key(hyper::header::AUTHORIZATION),
     });
+    let session_path = path == "/.well-known/jmap" || path == "/jmap/session";
+    if config.open_session && session_path {
+        if let (Some(to), "/.well-known/jmap") = (redirect_target(&config), path.as_str()) {
+            return Ok(reply(
+                StatusCode::TEMPORARY_REDIRECT,
+                String::new(),
+                Some(&to),
+            ));
+        }
+        return Ok(reply(StatusCode::OK, session(&config), None));
+    }
     if config.faults.contains(&Fault::RejectLogin) {
         return Ok(reply(StatusCode::UNAUTHORIZED, String::new(), None));
     }
@@ -1125,6 +1190,11 @@ async fn jmap_response(
     }
     let is_post = method == Method::POST.as_str();
     Ok(match path.as_str() {
+        "/.well-known/jmap" if config.redirect_to.is_some() => reply(
+            StatusCode::TEMPORARY_REDIRECT,
+            String::new(),
+            redirect_target(&config).as_deref(),
+        ),
         "/.well-known/jmap" if config.redirect_session => reply(
             StatusCode::TEMPORARY_REDIRECT,
             String::new(),

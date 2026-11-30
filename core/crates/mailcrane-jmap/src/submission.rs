@@ -5,7 +5,7 @@
 //! doesn't require one) has the imported copy destroyed instead
 //! (`onSuccessDestroyEmail`).
 
-use crate::email::{percent_encode, same_org_url};
+use crate::email::{credential_url, percent_encode};
 use crate::http::{send, Auth, ClientConfig};
 use crate::request::{call_using, MethodCall, MethodResponse};
 use crate::session::Session;
@@ -122,7 +122,7 @@ pub async fn upload(
     let filled = session
         .upload_url
         .replace("{accountId}", &percent_encode(&session.mail_account_id));
-    let url = same_org_url(session, &filled)?;
+    let url = credential_url(session, &filled)?;
     let r = send(
         Method::POST,
         &url,

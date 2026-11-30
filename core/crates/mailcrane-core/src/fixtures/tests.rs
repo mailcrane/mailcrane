@@ -182,6 +182,23 @@ fn oversized_and_unparseable_files() {
     assert!(subjects.iter().any(|s| s == "empty.html"), "{subjects:?}");
 }
 
+/// #1035 review: the cap holds for what's stored, so an LF file under it that
+/// CRLF takes over it is skipped.
+#[test]
+fn the_size_cap_counts_the_crlf_added() {
+    let store = Store::open_in_memory().expect("store");
+    let files = [
+        file("grows.eml", &vec![b'\n'; MAX_FILE_BYTES / 2 + 1]),
+        file("fits.eml", &vec![b'\n'; MAX_FILE_BYTES / 2]),
+    ];
+    let report = import_fixtures(&store, &files, NOW).expect("import");
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 1);
+    for raw in [&b"a\nb\r\nc\n\n"[..], b"", b"\r\r\n\n", b"no newline"] {
+        assert_eq!(crlf_len(raw), crlf(raw).len(), "{raw:?}");
+    }
+}
+
 /// Every file under the repository's `tests/fixtures`.
 fn repository_fixtures() -> Vec<FixtureFile> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");
@@ -291,4 +308,25 @@ fn base64_matches_rfc_4648_vectors() {
     let lines: Vec<&str> = long.split("\r\n").collect();
     assert_eq!(lines.first().map(|l| l.len()), Some(76));
     assert_eq!(lines.get(1).copied(), Some("AA=="));
+}
+
+/// #982: a fixture committed or checked out with LF line endings imports with
+/// its subject, stored as CRLF.
+#[test]
+fn an_lf_only_fixture_imports_with_its_subject() {
+    let store = Store::open_in_memory().expect("store");
+    let lf = String::from_utf8(eml("plain-lf"))
+        .expect("utf-8")
+        .replace("\r\n", "\n");
+    assert!(!lf.contains('\r'));
+    let report =
+        import_fixtures(&store, &[file("mime/lf.eml", lf.as_bytes())], NOW).expect("import");
+    let messages = store.list_messages(report.inbox, 10, 0).expect("list");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].details.subject, "plain-lf");
+    let raw = store
+        .get_body(messages[0].id)
+        .expect("body")
+        .expect("stored");
+    assert_eq!(raw, eml("plain-lf"), "stored as the CRLF message");
 }

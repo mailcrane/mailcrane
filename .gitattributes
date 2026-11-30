@@ -5,6 +5,8 @@
 # Mail and IMAP wire data is CRLF by definition (RFC 5322 §2.1, RFC 9051 §2.2).
 # Keep these bytes exactly as committed.
 tests/fixtures/** -text
+# Every .eml anywhere, too (#982): byte-exact on every OS.
+*.eml -text
 # The bundled ISPDB snapshot is kept byte-identical to upstream (ADR 0003).
 core/crates/mailcrane-core/data/ispdb/** -text
 # The shared debug signing key (ADR 0011).

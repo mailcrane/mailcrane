@@ -142,3 +142,82 @@ async fn http_urls_are_refused() {
         .expect_err("http");
     assert_eq!(err, JmapError::InvalidUrl);
 }
+
+/// #1177: `localhost` redirects discovery to `127.0.0.1`, another
+/// organisation, whose session (served without credentials, as a hostile
+/// server would) names an `apiUrl` there too. The credentials never go to
+/// `127.0.0.1`, no method call is made, and discovery fails.
+#[tokio::test]
+async fn a_cross_organisation_redirect_never_gets_the_credentials() {
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .redirect_session_to_host("127.0.0.1")
+        .session_host("127.0.0.1")
+        .open_session()
+        .start()
+        .await
+        .expect("server");
+    let err = discover(&server.base_url(), &alice(), &config(&server))
+        .await
+        .expect_err("apiUrl on another organisation");
+    assert_eq!(err, JmapError::InvalidUrl);
+    let requests = server.requests().await;
+    let elsewhere: Vec<_> = requests
+        .iter()
+        .filter(|r| r.host.starts_with("127.0.0.1"))
+        .collect();
+    assert!(
+        !elsewhere.is_empty(),
+        "the redirect was followed: {requests:?}"
+    );
+    assert!(
+        elsewhere.iter().all(|r| !r.authorized),
+        "credentials went to 127.0.0.1: {requests:?}"
+    );
+    assert!(requests.iter().all(|r| r.path != "/api"), "{requests:?}");
+}
+
+/// #1172 self-review: a session served without credentials by another
+/// organisation is refused even when its `apiUrl` points back at the
+/// entered host, since that hop could write any account id or template.
+#[tokio::test]
+async fn an_unauthenticated_session_from_elsewhere_is_refused() {
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .redirect_session_to_host("127.0.0.1")
+        .open_session()
+        .start()
+        .await
+        .expect("server");
+    let err = discover(&server.base_url(), &alice(), &config(&server))
+        .await
+        .expect_err("session written by another organisation");
+    assert_eq!(err, JmapError::InvalidUrl);
+    let requests = server.requests().await;
+    assert!(requests.iter().all(|r| r.path != "/api"), "{requests:?}");
+}
+
+/// #1177: the same redirect to a session that asks for credentials gets
+/// none, and discovery fails with `InvalidUrl`, not as a wrong password.
+#[tokio::test]
+async fn a_cross_organisation_session_asking_for_credentials_gets_none() {
+    let server = FakeJmap::builder()
+        .user("alice@example.org", "app-password")
+        .redirect_session_to_host("127.0.0.1")
+        .session_host("127.0.0.1")
+        .start()
+        .await
+        .expect("server");
+    let err = discover(&server.base_url(), &alice(), &config(&server))
+        .await
+        .expect_err("no credentials for 127.0.0.1");
+    assert_eq!(err, JmapError::InvalidUrl);
+    let requests = server.requests().await;
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r.host.starts_with("127.0.0.1"))
+            .all(|r| !r.authorized),
+        "{requests:?}"
+    );
+}

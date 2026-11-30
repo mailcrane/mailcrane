@@ -48,18 +48,17 @@ import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.oauth.PendingOAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 import javax.inject.Inject
 
 /** Where signing an account in again stands (#663). */
@@ -80,6 +79,53 @@ enum class SignInAgainStep {
 }
 
 /**
+ * Runs [action] once for each sign-in [viewModel] finishes after this first appears (#1150). The last one acted on
+ * survives a recreation, so one that finished meanwhile still runs it; one that finished before this appeared
+ * doesn't. Each caller keeps its own, so the banner and the Update password dialog sharing a view model both act.
+ */
+@Composable
+fun OnSignedIn(
+    viewModel: SignInAgainViewModel,
+    accountId: Long,
+    action: () -> Unit,
+) {
+    val current by rememberUpdatedState(action)
+    // The last event acted on, as "<view model instance>:<seq>". The instance tells a view model made after a process
+    // death (whose count starts again) from the one the saved value came from (#1153 self-review).
+    var seen by rememberSaveable(accountId) {
+        mutableStateOf(
+            viewModel.signedIn.value
+                ?.key
+                .orEmpty(),
+        )
+    }
+    val done by viewModel.signedIn.collectAsStateWithLifecycle()
+    LaunchedEffect(done) {
+        val event = done ?: return@LaunchedEffect
+        if (event.accountId != accountId || !event.isNewerThan(seen)) return@LaunchedEffect
+        seen = event.key
+        current()
+    }
+}
+
+/** A sign-in finished for [accountId]; [seq] tells events apart, so each screen acts on one once (#1150). */
+data class SignedInEvent(
+    val accountId: Long,
+    val seq: Long,
+    val instance: String,
+) {
+    /** How a screen saves the last event it acted on. */
+    val key: String get() = "$instance:$seq"
+
+    /** Newer than the saved [seen] key: from another view model instance, or a later one from the same. */
+    fun isNewerThan(seen: String): Boolean {
+        val at = seen.lastIndexOf(':')
+        if (at < 0 || seen.substring(0, at) != instance) return true
+        return seq > (seen.substring(at + 1).toLongOrNull() ?: 0L)
+    }
+}
+
+/**
  * Signs an account in again after its provider stopped accepting it (#663): opens the provider's page, and
  * when the browser comes back, has the core check the new sign-in against this account and keep it, then
  * restarts the account's live updates and syncs its inbox.
@@ -96,10 +142,41 @@ class SignInAgainViewModel
         private val _step = MutableStateFlow(SignInAgainStep.IDLE)
         val step: StateFlow<SignInAgainStep> = _step.asStateFlow()
 
-        private val _signedIn = MutableSharedFlow<Long>(extraBufferCapacity = 1)
+        private val _signedIn = MutableStateFlow<SignedInEvent?>(null)
+        private var signedInSeq = 0L
+        private val instance = UUID.randomUUID().toString()
 
-        /** An account id, once it is signed in again: re-read the accounts. */
-        val signedIn: SharedFlow<Long> = _signedIn.asSharedFlow()
+        /**
+         * The latest sign-in finished here ([SignedInEvent]): re-read the accounts. A `StateFlow` (#1150), so a
+         * screen recreated while the check ran still sees it (a `SharedFlow` with no replay dropped it when none was
+         * collecting). Each screen acts on an event once, by its [SignedInEvent.seq], so two screens sharing this
+         * view model (the banner and the Update password dialog) both see it, and nothing has to clear it.
+         */
+        val signedIn: StateFlow<SignedInEvent?> = _signedIn.asStateFlow()
+
+        private fun signedInNow(accountId: Long) {
+            signedInSeq += 1
+            _signedIn.value = SignedInEvent(accountId, signedInSeq, instance)
+        }
+
+        /** The attempt of the browser sign-in this view model opened ([OAuthSignIn.start]); null when none is open. */
+        private var attempt: Long? = null
+
+        /** The browser opened for [forAccount]'s sign-in: only its result is taken (#1150). */
+        fun started(attempt: Long) {
+            this.attempt = attempt
+        }
+
+        /**
+         * A pending browser result ([OAuthSignIn.pending], #1150): taken and acted on only when it's the sign-in this
+         * view model opened, for its account; left for its owner otherwise.
+         */
+        fun onPending(pending: PendingOAuth?) {
+            val account = forAccount ?: return
+            val mine = attempt ?: return
+            if (pending == null || pending.attempt != mine || pending.owner != ownerFor(account)) return
+            OAuthSignIn.take(mine, pending.owner)?.let { onResult(it, pending.owner) }
+        }
 
         /** For the blocking live-update calls; tests swap it. */
         internal var io: CoroutineDispatcher = Dispatchers.IO
@@ -135,7 +212,7 @@ class SignInAgainViewModel
                     return@launch
                 }
                 _step.value = SignInAgainStep.IDLE
-                _signedIn.tryEmit(accountId)
+                signedInNow(accountId)
                 resume(accountId)
             }
         }
@@ -183,7 +260,7 @@ class SignInAgainViewModel
             _step.value = SignInAgainStep.FAILED
         }
 
-        /** How a browser sign-in ended ([OAuthSignIn.results]); [owner] is who started it. */
+        /** How a browser sign-in ended (taken from [OAuthSignIn.pending] by [onPending]); [owner] is who started it. */
         fun onResult(
             result: OAuthResult,
             owner: String? = OAuthSignIn.owner,
@@ -192,7 +269,9 @@ class SignInAgainViewModel
             // Another screen's sign-in, or another account's banner (#740 review).
             if (owner != ownerFor(account)) return
             when (result) {
-                OAuthResult.Returned -> {}
+                // Back from the browser, the code is being exchanged: checking from here, so the button is gone and a
+                // second tap can't start a new sign-in that would drop this approved one (#1153 review).
+                OAuthResult.Returned -> _step.value = SignInAgainStep.CHECKING
                 is OAuthResult.Failed -> {
                     forAccount = null
                     _step.value = SignInAgainStep.FAILED
@@ -223,7 +302,7 @@ class SignInAgainViewModel
                 return
             }
             _step.value = SignInAgainStep.IDLE
-            _signedIn.tryEmit(account)
+            signedInNow(account)
             resume(account)
         }
 
@@ -260,12 +339,11 @@ fun SignInAgainBanner(
     val context = LocalContext.current
     val signedIn by rememberUpdatedState(onSignedIn)
     var updatingPassword by rememberSaveable(account.id) { mutableStateOf(false) }
-    LaunchedEffect(viewModel) { OAuthSignIn.results.collect(viewModel::onResult) }
-    LaunchedEffect(viewModel) {
-        viewModel.signedIn.collect {
-            updatingPassword = false
-            signedIn()
-        }
+    // A result that arrived while the screen was recreated is still there to take (#1150).
+    LaunchedEffect(viewModel) { OAuthSignIn.pending.collect(viewModel::onPending) }
+    OnSignedIn(viewModel, account.id) {
+        updatingPassword = false
+        signedIn()
     }
     SignInAgainContent(
         email = account.email,
@@ -280,9 +358,8 @@ fun SignInAgainBanner(
                 updatingPassword = true
             } else {
                 viewModel.start(account.id)?.let { provider ->
-                    if (!OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))) {
-                        viewModel.notStarted()
-                    }
+                    val attempt = OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))
+                    if (attempt == null) viewModel.notStarted() else viewModel.started(attempt)
                 }
             }
         },

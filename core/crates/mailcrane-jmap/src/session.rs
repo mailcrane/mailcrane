@@ -1,13 +1,17 @@
 //! The JMAP session (RFC 8620 §2): where to send requests and which account
 //! holds the mail.
 
-use crate::http::{get_following, Auth, ClientConfig};
+use crate::http::{get_following, sends_credentials, Auth, ClientConfig};
 use crate::{JmapError, CAP_CORE, CAP_MAIL};
 use serde_json::Value;
 
 /// What the server says about itself and the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+    /// The session URL the user entered, before any redirect. The
+    /// credentials go only to its host, its subdomains, and siblings under a
+    /// public suffix we positively know (#1172).
+    pub entered_url: url::Url,
     /// Where method calls go (RFC 8620 §3.1).
     pub api_url: url::Url,
     /// Template for downloading blobs (RFC 8620 §6.2).
@@ -44,7 +48,11 @@ pub fn session_url(input: &str) -> Result<url::Url, JmapError> {
 }
 
 /// Fetches and checks the session. Redirects from the well-known URL are
-/// followed (to `https:` only).
+/// followed (to `https:` only), with the credentials only to the entered
+/// host, its subdomains, or a sibling under a public suffix we positively
+/// know (`.com`, `co.uk`). A session served by a hop that got no
+/// credentials, or whose `apiUrl` is anywhere else, is refused with
+/// `InvalidUrl`, wherever the redirects led (#1172, #1177).
 pub async fn discover(
     input: &str,
     auth: &Auth,
@@ -52,12 +60,20 @@ pub async fn discover(
 ) -> Result<Session, JmapError> {
     let url = session_url(input)?;
     let (final_url, body) = get_following(&url, auth, config).await?;
-    parse_session(&body, &final_url)
+    parse_session(&body, &final_url, &url)
 }
 
-/// Parses a session object. Relative URLs are resolved against `base`;
-/// every URL must be `https:`.
-pub fn parse_session(body: &[u8], base: &url::Url) -> Result<Session, JmapError> {
+/// Parses a session object. Relative URLs are resolved against `base`, the
+/// URL it came from; every URL must be `https:`, and `apiUrl` must be a host
+/// the credentials for `entered` may go to (its host, a subdomain, or a
+/// sibling under a suffix we positively know), since every method call
+/// carries the credentials there (#1172). The download and upload templates
+/// are checked when used.
+pub fn parse_session(
+    body: &[u8],
+    base: &url::Url,
+    entered: &url::Url,
+) -> Result<Session, JmapError> {
     let v: Value = serde_json::from_slice(body).map_err(|_| JmapError::Malformed)?;
     let caps = v.get("capabilities").and_then(Value::as_object);
     if !caps.is_some_and(|c| c.contains_key(CAP_CORE) && c.contains_key(CAP_MAIL)) {
@@ -66,7 +82,7 @@ pub fn parse_session(body: &[u8], base: &url::Url) -> Result<Session, JmapError>
     let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
     let api = text("apiUrl").ok_or(JmapError::Malformed)?;
     let api_url = base.join(&api).map_err(|_| JmapError::InvalidUrl)?;
-    if api_url.scheme() != "https" {
+    if api_url.scheme() != "https" || !sends_credentials(entered, &api_url) {
         return Err(JmapError::InvalidUrl);
     }
     let mail_account_id = v
@@ -82,6 +98,7 @@ pub fn parse_session(body: &[u8], base: &url::Url) -> Result<Session, JmapError>
         .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n > 0);
     Ok(Session {
+        entered_url: entered.clone(),
         api_url,
         max_objects_in_get,
         download_url: text("downloadUrl").unwrap_or_default(),
@@ -130,16 +147,74 @@ mod tests {
             "apiUrl":"/jmap/api/","downloadUrl":"https://mail.example.org/d/{accountId}/{blobId}",
             "uploadUrl":"/u/","username":"alice@example.org",
             "primaryAccounts":{"urn:ietf:params:jmap:mail":"A1"},"state":"s1"}"#;
-        let s = parse_session(good, &base).expect("session");
+        let s = parse_session(good, &base, &base).expect("session");
         assert_eq!(s.api_url.as_str(), "https://mail.example.org/jmap/api/");
         assert_eq!(s.mail_account_id, "A1");
         assert_eq!(s.username, "alice@example.org");
 
         let no_mail = br#"{"capabilities":{"urn:ietf:params:jmap:core":{}},"apiUrl":"/a"}"#;
-        assert_eq!(parse_session(no_mail, &base), Err(JmapError::NotJmap));
+        assert_eq!(
+            parse_session(no_mail, &base, &base),
+            Err(JmapError::NotJmap)
+        );
         let http_api = br#"{"capabilities":{"urn:ietf:params:jmap:core":{},"urn:ietf:params:jmap:mail":{}},
             "apiUrl":"http://mail.example.org/api","primaryAccounts":{"urn:ietf:params:jmap:mail":"A1"}}"#;
-        assert_eq!(parse_session(http_api, &base), Err(JmapError::InvalidUrl));
-        assert_eq!(parse_session(b"not json", &base), Err(JmapError::Malformed));
+        assert_eq!(
+            parse_session(http_api, &base, &base),
+            Err(JmapError::InvalidUrl)
+        );
+        assert_eq!(
+            parse_session(b"not json", &base, &base),
+            Err(JmapError::Malformed)
+        );
+    }
+
+    /// #1172, #1177: `apiUrl` must be a host the entered URL's credentials
+    /// may go to, even when a redirect led to the session's own host.
+    #[test]
+    fn the_api_stays_with_the_entered_host() {
+        let body = |api: &str| {
+            format!(
+                r#"{{"capabilities":{{"urn:ietf:params:jmap:core":{{}},"urn:ietf:params:jmap:mail":{{}}}},
+                "apiUrl":"{api}","primaryAccounts":{{"urn:ietf:params:jmap:mail":"A1"}}}}"#
+            )
+        };
+        let entered = url::Url::parse("https://example.org/.well-known/jmap").expect("url");
+        let moved = url::Url::parse("https://jmap.other.example/session").expect("url");
+        let s = parse_session(
+            body("https://api.example.org/jmap/").as_bytes(),
+            &moved,
+            &entered,
+        )
+        .expect("a subdomain");
+        assert_eq!(s.entered_url, entered);
+        let sibling = url::Url::parse("https://jmap.example.org/.well-known/jmap").expect("url");
+        assert!(parse_session(
+            body("https://api.example.org/jmap/").as_bytes(),
+            &sibling,
+            &sibling
+        )
+        .is_ok());
+        for bad in [
+            "/jmap/api/",
+            "https://jmap.other.example/api/",
+            "https://example.org.other.example/api/",
+        ] {
+            assert_eq!(
+                parse_session(body(bad).as_bytes(), &moved, &entered),
+                Err(JmapError::InvalidUrl),
+                "{bad}"
+            );
+        }
+        // Under a suffix we don't know, a sibling isn't trusted.
+        let unknown = url::Url::parse("https://jmap.a.biz.pl/.well-known/jmap").expect("url");
+        assert_eq!(
+            parse_session(
+                body("https://api.a.biz.pl/jmap/").as_bytes(),
+                &unknown,
+                &unknown
+            ),
+            Err(JmapError::InvalidUrl)
+        );
     }
 }
