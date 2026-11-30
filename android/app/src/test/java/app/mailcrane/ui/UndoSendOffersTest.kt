@@ -148,4 +148,20 @@ class UndoSendOffersTest {
         frame()
         compose.runOnIdle { assertEquals("Unsent message kept in Drafts", showing) }
     }
+
+    /** #1130 self-review: the same note twice (two Undos both too late) shows twice. */
+    @Test
+    fun theSameNoteTwiceShowsTwice() {
+        compose.runOnIdle { notes = listOf("Too late to undo", "Too late to undo") }
+        frame()
+        compose.runOnIdle { snackbar.currentSnackbarData!!.dismiss() }
+        frame()
+        compose.runOnIdle {
+            assertEquals("Too late to undo", showing)
+            assertEquals(listOf("Too late to undo"), notes)
+        }
+        compose.runOnIdle { snackbar.currentSnackbarData!!.dismiss() }
+        frame()
+        compose.runOnIdle { assertEquals(emptyList<String>(), notes) }
+    }
 }

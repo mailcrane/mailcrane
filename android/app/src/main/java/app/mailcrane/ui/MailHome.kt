@@ -48,6 +48,8 @@ import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
 import app.mailcrane.ui.message.UnsubscribeResultsViewModel
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import java.io.Serializable
 
 /**
@@ -298,12 +300,15 @@ internal fun UndoSendOffers(
         )
     }
     val notesHolder by rememberUpdatedState(notes)
-    val next = notes.value.firstOrNull()
     val offerPending = offer.value != null
-    LaunchedEffect(next, offerPending) {
-        if (next == null || offerPending) return@LaunchedEffect
-        snackbar.showSnackbar(next)
-        notesHolder.value = notesHolder.value.drop(1)
+    LaunchedEffect(offerPending) {
+        if (offerPending) return@LaunchedEffect
+        // Each in turn, the same text twice included; one added meanwhile doesn't restart the one on screen.
+        while (true) {
+            val next = snapshotFlow { notesHolder.value.firstOrNull() }.filterNotNull().first()
+            snackbar.showSnackbar(next)
+            notesHolder.value = notesHolder.value.drop(1)
+        }
     }
 }
 
