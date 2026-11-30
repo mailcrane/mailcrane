@@ -64,6 +64,7 @@ import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.ColourFlag
+import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.NO_FILTERS
@@ -89,6 +90,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -113,6 +116,9 @@ data class SearchState(
     /** The query [results] were found for (#808 review). */
     val resultsQuery: String? = null,
 )
+
+/** How long after the last change event shown results are searched again (#1026). */
+internal const val RESULTS_REFRESH_MS = 500L
 
 /** Search: local results as you type, then the server's when you press search. */
 @HiltViewModel(assistedFactory = SearchViewModel.Factory::class)
@@ -155,6 +161,19 @@ class SearchViewModel
 
         /** Searching from the Unified Inbox searches every account (M4-21). */
         private val everyAccount = folderId == UNIFIED_FOLDER_ID
+
+        init {
+            // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
+            // "moved or deleted") leaves them within moments, without searching again. A sync's burst of events
+            // gives one search, half a second after the last.
+            viewModelScope.launch {
+                core.events.filter { it is CoreEvent.MessagesChanged }.collectLatest {
+                    delay(RESULTS_REFRESH_MS)
+                    val query = _state.value.query.trim()
+                    if (query.isNotEmpty() && _state.value.results != null) searchLocal(query)
+                }
+            }
+        }
 
         /** Searches locally a moment after typing stops. */
         fun onQueryChange(query: String) {

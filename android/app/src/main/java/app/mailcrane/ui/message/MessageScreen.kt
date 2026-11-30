@@ -126,8 +126,13 @@ fun MessageScreen(
     folders: List<FolderSummary> = emptyList(),
     /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
     accountId: Long,
-    /** The message was archived, deleted or moved (M4-15); the caller shows what comes next. */
-    onLeft: () -> Unit = onBack,
+    /**
+     * The message was archived, deleted or moved (M4-15); the caller shows what comes next. Its id is the one
+     * acted on: the copy, after following a move (#1025).
+     */
+    onLeft: (Long) -> Unit = { onBack() },
+    /** The id of the message shown, as it changes: the copy once a move is followed (#1025). */
+    onShownId: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     onCreateRule: ((String) -> Unit)? = null,
@@ -141,8 +146,18 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
+    val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
+    confirmForGood?.let { asked ->
+        DeleteThisForGoodDialog(
+            onConfirm = { viewModel.deleteForGood(asked, accountId) },
+            onDismiss = viewModel::cancelDeleteForGood,
+        )
+    }
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
+    val shown by rememberUpdatedState(onShownId)
+    LaunchedEffect(viewModel) { viewModel.shownId.collect { shown(it) } }
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
     // Leaving drops a link tap still waiting for the settings (#696 review).
     DisposableEffect(viewModel) {
@@ -163,7 +178,7 @@ fun MessageScreen(
         viewModel.effects.collect { effect ->
             when (effect) {
                 MessageEffect.Close -> back()
-                MessageEffect.Left -> left()
+                is MessageEffect.Left -> left(effect.messageId)
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(
@@ -858,3 +873,22 @@ internal fun stacksIcon(
     labelWidth: Dp,
     maxWidth: Dp,
 ): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
+
+/** "Delete this message for good?" for the open message (#1068): it's in Trash, so nothing can undo it. */
+@Composable
+private fun DeleteThisForGoodDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.message_delete_forever_title)) },
+        text = { Text(stringResource(R.string.message_delete_forever_text)) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.testTag("delete-for-good")) {
+                Text(stringResource(R.string.bulk_delete_forever_confirm), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.message_move_cancel)) } },
+    )
+}

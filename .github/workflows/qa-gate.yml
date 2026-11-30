@@ -119,7 +119,7 @@ jobs:
       github.repository == 'mailcrane/mailcrane' &&
       github.event_name == 'pull_request_target' &&
       contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) &&
-      github.event.label.name == 'no-changelog'
+      contains(fromJSON('["no-changelog", "no-fixture", "no-new-field"]'), github.event.label.name)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -127,7 +127,7 @@ jobs:
       actions: write
       pull-requests: read
     steps:
-      - name: Re-run CI's failed jobs after no-changelog changes
+      - name: Re-run CI's failed jobs after no-changelog, no-fixture or no-new-field changes
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

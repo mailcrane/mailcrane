@@ -32,6 +32,7 @@ import app.mailcrane.ui.components.undoTimeLeft
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.UndoHandOff
 import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.work.FolderRefresher
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -62,9 +63,12 @@ sealed interface MessageEffect {
 
     /**
      * The message was archived, deleted or moved out of the folder. The screen shows what "After deleting
-     * or moving" says (M4-15): the next or previous message, or the list.
+     * or moving" says (M4-15): the next or previous message, or the list. [messageId] is the one acted on:
+     * the copy, after following a move (#1025).
      */
-    data object Left : MessageEffect
+    data class Left(
+        val messageId: Long,
+    ) : MessageEffect
 
     /** The action couldn't be applied; nothing changed. */
     data class ActionRefused(
@@ -180,6 +184,7 @@ class MessageViewModel
         private val senderTrust: SenderTrustChanges,
         private val clock: UndoClock,
         private val handOff: UndoHandOff,
+        private val folderRefresher: FolderRefresher,
         @Assisted openedId: Long,
     ) : ViewModel() {
         /**
@@ -188,6 +193,15 @@ class MessageViewModel
          */
         @Volatile
         private var messageId: Long = openedId
+            set(value) {
+                field = value
+                _shownId.value = value
+            }
+
+        private val _shownId = MutableStateFlow(openedId)
+
+        /** The message shown: the one opened until a move is followed, then the copy (#1025). */
+        val shownId: StateFlow<Long> = _shownId.asStateFlow()
 
         @AssistedFactory
         interface Factory {
@@ -243,6 +257,14 @@ class MessageViewModel
 
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
         private val snoozeRefresh = Channel<Unit>(Channel.CONFLATED)
+
+        private val _confirmForGood = MutableStateFlow<Long?>(null)
+
+        /**
+         * The message a Delete would delete for good, waiting for the user's yes (#1068); null when nothing is
+         * asked. Per message (this view model's), so the question can't carry over to another one.
+         */
+        val confirmForGood: StateFlow<Long?> = _confirmForGood.asStateFlow()
 
         /** An Archive or Delete is on its way: more are ignored until the screen leaves or it's refused. */
         private var leaving = false
@@ -317,6 +339,10 @@ class MessageViewModel
                             // Moved on the server since it was indexed: the core opens the copy where it went,
                             // and this shows it (#748).
                             val followed = core.fetchBodyFollowing(messageId)
+                            // Folders where the core found a row gone: their sync, in the background, confirms that and
+                            // drops the stale rows from lists and search (#1026). The core decides which; opening never
+                            // syncs or writes.
+                            followed.staleFolders.forEach(folderRefresher::refreshSoon)
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
                             followed.failure?.let { throw SyncFailure.Failed(it) }
@@ -368,11 +394,50 @@ class MessageViewModel
         fun archive(accountId: Long) = actWithUndo(MessageAction.Archive, SwipeAction.ARCHIVE, accountId)
 
         /**
-         * Moves the message to Trash with Undo, as [archive] does (#1008). One the core says a Delete deletes for
-         * good (it is in Trash already) takes the plain path, with nothing to undo and no offer. Then
-         * [MessageEffect.Left].
+         * Moves the message to Trash with Undo, as [archive] does (#1008), then [MessageEffect.Left]. One the core
+         * says a Delete deletes for good (it is in Trash already) deletes nothing yet: [confirmForGood] asks first,
+         * and [deleteForGood] deletes it once confirmed (#1068).
          */
         fun delete(accountId: Long) = actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
+
+        /**
+         * Deletes message [id] for good, once the user confirmed it (#1068); then [MessageEffect.Left]. Nothing if
+         * another message is shown by now (#1088 self-review). Asked of the core again first: one that is no
+         * longer a for-good delete (a sync moved it out of Trash) takes the undoable path instead.
+         */
+        fun deleteForGood(
+            id: Long,
+            accountId: Long,
+        ) {
+            _confirmForGood.value = null
+            if (id != messageId || leaving) return
+            leaving = true
+            viewModelScope.launch {
+                val folder = (_state.value as? MessageState.Ready)?.message?.folderId ?: 0L
+                val stillForGood =
+                    try {
+                        core.countDeletedForGood(oneMessage(id, folder)) > 0
+                    } catch (e: ActionFailure) {
+                        leaving = false
+                        refused(e)
+                        return@launch
+                    }
+                leaving = false
+                // The message checked, by its id: a body fetch may have followed it to a new id meanwhile, and the
+                // new one wasn't checked (#1088 review).
+                if (id != messageId) return@launch
+                if (stillForGood) {
+                    act(MessageAction.Delete, close = { MessageEffect.Left(it) })
+                } else {
+                    actWithUndo(MessageAction.Delete, SwipeAction.DELETE, accountId)
+                }
+            }
+        }
+
+        /** The "Delete for good?" question was dismissed: the message stays (#1068). */
+        fun cancelDeleteForGood() {
+            _confirmForGood.value = null
+        }
 
         /**
          * [action] through the core's held path (as a swipe, #640), then its Undo handed to the list and
@@ -398,14 +463,17 @@ class MessageViewModel
                         action == MessageAction.Delete && core.countDeletedForGood(oneMessage(id, folder)) > 0
                     val offeredAt = clock.now()
                     if (forGood) {
-                        core.applyAction(id, action)
-                    } else {
-                        core.swipeAction(id, action, undoable = true)
-                        val offer = UndoOffer(id, swipe, offeredAt)
-                        val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
-                        if (left > 0) handOff.handToList(offer, accountId)
+                        // Nothing to undo, so ask first (#1068): nothing is deleted until the user confirms. State,
+                        // not a one-off effect, so it can't wait unread and pop up at a later open (#1088 review).
+                        leaving = false
+                        _confirmForGood.value = id
+                        return@launch
                     }
-                    _effects.send(MessageEffect.Left)
+                    core.swipeAction(id, action, undoable = true)
+                    val offer = UndoOffer(id, swipe, offeredAt)
+                    val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
+                    if (left > 0) handOff.handToList(offer, accountId)
+                    _effects.send(MessageEffect.Left(id))
                 } catch (e: ActionFailure) {
                     leaving = false
                     refused(e)
@@ -419,10 +487,10 @@ class MessageViewModel
         ) = BulkSelection(messageIds = listOf(id), folderId = folder, threadIds = emptyList())
 
         /** Moves the message to folder [folderId]; then [MessageEffect.Left]. */
-        fun moveTo(folderId: Long) = act(MessageAction.Move(folderId), close = MessageEffect.Left)
+        fun moveTo(folderId: Long) = act(MessageAction.Move(folderId), close = { MessageEffect.Left(it) })
 
         /** Marks the message unread and closes it, so it isn't marked read again at once. */
-        fun markUnread() = act(MessageAction.MarkUnread, close = MessageEffect.Close)
+        fun markUnread() = act(MessageAction.MarkUnread, close = { MessageEffect.Close })
 
         /**
          * For [MarkReadMode.AFTER_DELAY]: marks the shown message read after [MARK_READ_DELAY_MS]. The screen
@@ -585,23 +653,27 @@ class MessageViewModel
 
         private fun act(
             action: MessageAction,
-            close: MessageEffect?,
+            // Given the id acted on, so the effect names it (#1025).
+            close: ((Long) -> MessageEffect)?,
             onRefused: () -> Unit = {},
         ) {
+            // The message acted on, read once: a reload following a move can change it meanwhile (#1025 self-review).
+            val id = messageId
+            val effect = close?.invoke(id)
             // Nothing else that closes the message while an Archive, Delete or Move is on its way: the list's
             // Undo takes back the newest action, which would then be the wrong one (#1040 review).
-            if (close != null && leaving) return
-            if (close == MessageEffect.Left) leaving = true
+            if (effect != null && leaving) return
+            if (effect is MessageEffect.Left) leaving = true
             viewModelScope.launch {
                 try {
                     if (action is MessageAction.ColourFlag) {
-                        colourOrder.withLock { core.applyAction(messageId, action) }
+                        colourOrder.withLock { core.applyAction(id, action) }
                     } else {
-                        core.applyAction(messageId, action)
+                        core.applyAction(id, action)
                     }
-                    if (close != null) _effects.send(close)
+                    if (effect != null) _effects.send(effect)
                 } catch (e: ActionFailure) {
-                    if (close == MessageEffect.Left) leaving = false
+                    if (effect is MessageEffect.Left) leaving = false
                     onRefused()
                     refused(e)
                 }
@@ -651,6 +723,8 @@ class MessageViewModel
         fun onHidden() {
             linkTap?.cancel()
             linkTap = null
+            // Left with "Delete for good?" up: the question goes with the screen (#1088 review).
+            _confirmForGood.value = null
         }
 
         private suspend fun decideLink(
