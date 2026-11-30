@@ -10,7 +10,7 @@
 # issue follows the open fleet PR that closes it. Each run is idempotent, so the
 # 15-minute schedule repairs a missed event or a field changed by hand. GitHub
 # drops scheduled runs on a busy repository, so the lead's pr-sweep also
-# dispatches this workflow when its last success is over 20 minutes old
+# dispatches this workflow when its last success is over 35 minutes old
 # (scripts/fleet/schedule-kick.ps1, #1166).
 #
 # It checks out main, never a PR's branch, and runs nothing from a PR: PR data is

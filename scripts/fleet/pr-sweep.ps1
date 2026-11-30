@@ -3,7 +3,7 @@
 One table of every open PR's real state, so nothing sits conflicting, red or cleared unnoticed (#687).
 
 .DESCRIPTION
-Read-only. One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
+Read-only apart from the schedule kick (below). One GraphQL call for every open PR, plus one jobs call per red run to name its failed step.
 Each row has:
 - the merge state (mergeable, mergeStateStatus);
 - ci-ok on the head, by the first failed step (rule 82), not by the run's conclusion, which the fast
@@ -101,9 +101,10 @@ heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass t
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
 
 .PARAMETER NoBoardSync
-Don't run schedule-kick.ps1 (#1166). Without it, a table sweep on this machine dispatches board-sync.yml,
-advisories.yml or nightly.yml when GitHub dropped their scheduled runs (a BOARD-SYNC, ADVISORIES or NIGHTLY
-row says so); it's never run with -Json, -Out json, -Report or in GitHub Actions.
+Don't run schedule-kick.ps1 (#1166). It skips all three checks (board-sync, advisories and the nightly), not only board-sync. Without it, a table sweep on this machine dispatches board-sync.yml,
+advisories.yml when GitHub dropped their scheduled runs (a BOARD-SYNC or ADVISORIES row says so), and flags a
+missed nightly (NIGHTLY MISSED; it publishes, so it is never dispatched), a FAILING or STUCK workflow, and
+exits 1 for them; it's never run with -Json, -Out json, -Report or in GitHub Actions.
 
 .PARAMETER NoBoard
 Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
@@ -1164,13 +1165,17 @@ if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -
     elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
 }
 # Dropped schedules (#1166): board-sync, advisories or the nightly dispatched when GitHub skipped their cron.
-# Only a table sweep on this machine; a failure is a warning row, never a failed sweep.
+# Only a table sweep on this machine; a warning row doesn't fail the sweep, a FAILING, STUCK or MISSED row does.
+$kickFlag = $false
 if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS) {
     $kickOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'schedule-kick.ps1') -Repo $Repo
     $kickCode = $LASTEXITCODE
     $kickOut | ForEach-Object { Write-Output $_ }
-    if ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep." }
+    # 1 = it printed a FAILING, STUCK or MISSED row; 3 = GitHub's rate limit (rule 128): stop the sweep too.
+    if ($kickCode -eq 3) { Write-Output 'SCHEDULE-KICK: rate-limited by GitHub; stopping.'; exit 3 }
+    if ($kickCode -eq 1) { $kickFlag = $true }
+    elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
