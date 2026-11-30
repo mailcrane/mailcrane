@@ -182,7 +182,8 @@ class SignInAgainTest {
             assertEquals(SignInAgainStep.WAITING, vm.step.value)
             val mine = vm.ownerFor(7)
             vm.onResult(OAuthResult.Returned, mine)
-            assertEquals(SignInAgainStep.WAITING, vm.step.value)
+            // Back from the browser: checking, so the button is gone (#1153 review).
+            assertEquals(SignInAgainStep.CHECKING, vm.step.value)
             vm.onResult(OAuthResult.SignedIn("signin-1"), mine)
             assertEquals(listOf("signin-1" to 7L), core.calls)
             assertEquals(SignInAgainStep.IDLE, vm.step.value)
