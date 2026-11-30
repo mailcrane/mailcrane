@@ -51,6 +51,7 @@ $ready = [regex]::Match("$ciOk", '(?ms)- name: Mark a green fleet draft ready\n(
 Check $ready.Success "ci-ok has the auto-ready step"
 Check ($ready.Groups[1].Value -match '(?m)^        continue-on-error: true\s*$') "a failed auto-ready step leaves ci-ok green"
 Check ($ready.Groups[1].Value -match "github\.event_name == 'pull_request'" -and $ready.Groups[1].Value -match 'success\(\)') 'auto-ready runs only for a green pull_request run'
+Check $false 'TEMPORARY: proves cancel-on-fleet on #1108, reverted before ready'
 if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'ok'
 exit 0
