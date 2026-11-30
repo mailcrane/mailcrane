@@ -547,7 +547,8 @@ def queue_gate_problem(number, pr, statuses, fleet_account):
         return None
     return (
         f"#{number}: the queued head {head[:7]} has no {' / '.join(missing)} on that commit (rule 100). "
-        "Dequeued by CI; it goes back in once review and QA cover this head (#1111)."
+        "Taken out of the queue by CI; auto-queue queues it again once review clears this head again "
+        "(and QA passes it, for android/) (#1111)."
     )
 
 
