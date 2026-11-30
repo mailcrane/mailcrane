@@ -532,7 +532,8 @@ internal fun RulesList(
                 title = {
                     // Which account's rules these are (#500): "this account only" rules are saved to it.
                     Column {
-                        Text(stringResource(R.string.rules_title))
+                        // The screen's heading for TalkBack (#1106: found by A11yScreensTest).
+                        Text(stringResource(R.string.rules_title), modifier = Modifier.semantics { heading() })
                         accountName?.let {
                             Text(
                                 text = it,

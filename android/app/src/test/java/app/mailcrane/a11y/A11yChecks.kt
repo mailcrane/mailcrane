@@ -42,7 +42,8 @@ private fun SemanticsNode.all(): List<SemanticsNode> = listOf(this) + children.f
  * - every clickable control has a label (text, content description or state);
  * - every clickable control's touch area is at least [MIN_TOUCH] in both directions;
  * - there is at least one heading, unless [needsHeading] is false;
- * - no text is cut off vertically (its layout overflows its height), which large font sizes cause;
+ * - no text is cut off vertically (its layout overflows its height), which large font sizes cause, unless it ends
+ *   in an ellipsis on purpose (#1106);
  * - no text is clipped sideways, unless it ends in an ellipsis on purpose (#1050);
  * - no line breaks inside a word ([brokenWords]), which a squeezed layout causes at large text (#995, #728).
  *
@@ -77,8 +78,9 @@ fun ComposeContentTestRule.assertAccessible(
         }
         val layouts = mutableListOf<TextLayoutResult>()
         c.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
-        if (layouts.any { it.didOverflowHeight }) problems += "text cut off: ${node.describe()}"
-        // Clipped sideways (#1050); an ellipsis is on purpose (one-line subjects and senders) and isn't counted.
+        if (layouts.any(::cutOff)) problems += "text cut off: ${node.describe()}"
+        // Clipped sideways (#1050). An ellipsis is on purpose (one-line subjects and senders) and isn't counted in
+        // either direction.
         if (layouts.any(::clippedSideways)) {
             problems += "text clipped sideways: ${node.describe()}"
         }
@@ -138,9 +140,19 @@ internal fun brokenWords(layout: TextLayoutResult): List<String> {
 private const val SOFT_HYPHEN = '\u00AD'
 
 /**
- * Whether [layout] is clipped sideways (#1050): a line wider than the text's own box, with `Clip` overflow. Not
- * `didOverflowWidth`, which also holds for text that fits but was laid out against the full width it was offered.
+ * Whether [layout] is cut off vertically: more lines than fit its height or its `maxLines`. Not when it ends in an
+ * ellipsis: Compose then reports `didOverflowHeight` for text shortened on purpose (a one-line title, #340), which
+ * shows no clipped line (#1106: the "cut off" compose title #1084 reported was this).
+ */
+internal fun cutOff(layout: TextLayoutResult): Boolean =
+    layout.didOverflowHeight && layout.layoutInput.overflow != TextOverflow.Ellipsis
+
+/**
+ * Whether [layout] is clipped sideways (#1050): one unwrapped line (`softWrap = false`) wider than the text's own box,
+ * with `Clip` overflow. Measured by the text's own width (its max intrinsic width), not `didOverflowWidth` or the
+ * laid-out lines, which a test's layout result can report against the full width it was offered.
  */
 internal fun clippedSideways(layout: TextLayoutResult): Boolean =
-    layout.layoutInput.overflow == TextOverflow.Clip &&
-        (0 until layout.lineCount).any { layout.getLineRight(it) - layout.getLineLeft(it) > layout.size.width + 0.5f }
+    !layout.layoutInput.softWrap &&
+        layout.layoutInput.overflow == TextOverflow.Clip &&
+        layout.multiParagraph.intrinsics.maxIntrinsicWidth > layout.size.width + 0.5f
