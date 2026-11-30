@@ -248,3 +248,15 @@ fn dkim_alone_or_dmarc_alone_for_exactly_the_from_domain() {
         assert_eq!(image_trust_offer(&m, None).is_some(), want, "{results}");
     }
 }
+
+/// #441: trusted images read the same trusted header as the sender check, so a Gmail account's
+/// trusted sender loads its images without the server name setting, and other accounts don't.
+#[test]
+fn a_google_accounts_trusted_sender_follows_gmails_own_header() {
+    let (store, account) = store();
+    trust(&store, account, TrustKind::Domain, "example.net", NOW).expect("trusted");
+    let m = parsed("auth-gmail.eml");
+    assert!(images_allowed_for(&store, account, &m, None, true).expect("read"));
+    assert!(!images_allowed_for(&store, account, &m, None, false).expect("read"));
+    assert!(image_trust_offer_for(&parsed("auth-gmail-forged-second.eml"), None, true).is_none());
+}

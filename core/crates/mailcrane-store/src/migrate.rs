@@ -42,6 +42,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0034_draft_priority.sql"),
     include_str!("../migrations/0035_draft_attachments.sql"),
     include_str!("../migrations/0036_trusted_image_senders.sql"),
+    include_str!("../migrations/0037_op_kept_copy.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -366,7 +367,7 @@ mod tests {
     /// rename puts around its name.
     fn normalized(sql: &str) -> String {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
-        // (#264, #949), 0035's (#975).
+        // (#264, #949), 0035's (#975), 0037's (#999).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(", rich_json TEXT, forward_of INTEGER", "")
@@ -375,6 +376,11 @@ mod tests {
             .replace(
                 ", priority TEXT NOT NULL DEFAULT 'normal'
     CHECK (priority IN ('high', 'normal', 'low'))",
+                "",
+            )
+            .replace(
+                ", kept_here INTEGER NOT NULL DEFAULT 0
+    CHECK (kept_here IN (0, 1)), kept_header TEXT",
                 "",
             );
         for name in [
@@ -533,6 +539,34 @@ mod tests {
             r.get(0)
         })?;
         assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clear_queued_before_0037_still_gives_a_kept_colour_back() -> R {
+        // #1027 review: a v36 database with a colour clear queued on an
+        // account whose server keeps colours on this device. After the
+        // upgrade, the server refusing the clear puts the colour back, as
+        // the app before did.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("m.db");
+        let v36 = before("ALTER TABLE pending_op_messages ADD COLUMN kept_here")?;
+        assert_eq!(v36.len(), 36);
+        {
+            let mut conn = Connection::open(&path)?;
+            run(&mut conn, v36)?;
+            conn.execute_batch(
+                "INSERT INTO accounts (display_name, email, imap_host, imap_port, imap_security,                  smtp_host, smtp_port, smtp_security, username) VALUES                  ('A','a@example.org','imap.example.org',993,'tls','smtp.example.org',465,'tls','a');                  INSERT INTO folders (id, account_id, remote_name, display_name, is_subscribed)                  VALUES (1, 1, 'INBOX', 'Inbox', 1);                  INSERT INTO messages (id, folder_id, uid, subject, date, internal_date, size,                  message_id_header) VALUES (10, 1, 7, 'Hello', 1790000000, 1790000000, 10, '<m@example.org>');                  INSERT INTO local_colour_notice (account_id, state) VALUES (1, 'shown');                  INSERT INTO pending_ops (id, account_id, kind, keyword, folder_id, next_attempt_at, created_at)                  VALUES (5, 1, 'keyword_remove', '$label2', 1, 0, 0);                  INSERT INTO pending_op_messages (op_id, message_id, uid) VALUES (5, 10, 7);",
+            )?;
+        }
+        let store = crate::Store::open(&path)?;
+        assert_eq!(store.schema_version()?, i64::try_from(MIGRATIONS.len())?);
+        store.fail_op(crate::OpId(5))?;
+        let kept = store
+            .get_message_header(crate::MessageId(10))?
+            .ok_or("message")?
+            .local_keywords_json;
+        assert!(kept.contains("$label2"), "kept again: {kept}");
         Ok(())
     }
 

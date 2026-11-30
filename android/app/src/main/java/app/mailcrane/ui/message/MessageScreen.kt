@@ -120,8 +120,13 @@ fun MessageScreen(
     folders: List<FolderSummary> = emptyList(),
     /** The account it belongs to: the list of that account shows its Undo after Archive or Delete (#1008). */
     accountId: Long,
-    /** The message was archived, deleted or moved (M4-15); the caller shows what comes next. */
-    onLeft: () -> Unit = onBack,
+    /**
+     * The message was archived, deleted or moved (M4-15); the caller shows what comes next. Its id is the one
+     * acted on: the copy, after following a move (#1025).
+     */
+    onLeft: (Long) -> Unit = { onBack() },
+    /** The id of the message shown, as it changes: the copy once a move is followed (#1025). */
+    onShownId: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
     onCreateRule: ((String) -> Unit)? = null,
@@ -145,6 +150,8 @@ fun MessageScreen(
     }
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
+    val shown by rememberUpdatedState(onShownId)
+    LaunchedEffect(viewModel) { viewModel.shownId.collect { shown(it) } }
     // Shown again with a kept view model: read the message again, so its read state is current (#372 QA).
     // Leaving drops a link tap still waiting for the settings (#696 review).
     DisposableEffect(viewModel) {
@@ -165,7 +172,7 @@ fun MessageScreen(
         viewModel.effects.collect { effect ->
             when (effect) {
                 MessageEffect.Close -> back()
-                MessageEffect.Left -> left()
+                is MessageEffect.Left -> left(effect.messageId)
                 is MessageEffect.ActionRefused ->
                     snackbar.showSnackbar(
                         resources.getString(
@@ -574,6 +581,7 @@ private fun HeaderLine(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
     Surface(
@@ -581,15 +589,19 @@ private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = MaterialTheme.shapes.medium,
     ) {
-        Row(
-            modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // Text and button at their natural widths, the button at the end of the line; when both don't fit, the
+        // button takes a line of its own, at its start, so neither is squeezed into a narrow column at large
+        // text (#995). No
+        // weights: FlowRow would fit a weighted item by its longest word and squeeze it (#1048 self-review).
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.message_remote_hidden),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
         }
@@ -671,10 +683,12 @@ private fun formatSize(
 ): String = Formatter.formatShortFileSize(context, size.coerceAtMost(Long.MAX_VALUE.toULong()).toLong())
 
 /** Reply, Reply all and Forward, along the bottom of an open message. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReplyBar(onReply: (ReplyKind) -> Unit) {
     Surface(tonalElevation = 2.dp) {
-        Row(
+        // A button that doesn't fit moves to a second line rather than being squeezed ("Forwa / rd", #995).
+        FlowRow(
             Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {

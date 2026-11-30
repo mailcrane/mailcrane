@@ -20,6 +20,12 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.settings.ActionDraft
+import app.mailcrane.settings.ActionKind
+import app.mailcrane.settings.ConditionDraft
+import app.mailcrane.settings.ConditionKind
+import app.mailcrane.settings.RuleDraft
+import app.mailcrane.settings.RuleEditor
 import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.groups.GroupSections
@@ -35,17 +41,21 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.time.ZonedDateTime
 
 /**
  * The main screens pass [assertAccessible] at normal size and at the largest font scale, 200 %
- * (M6-01). A typical phone-sized window.
+ * (M6-01). A typical phone-sized window. Native graphics, so text is measured as on a device and its line
+ * breaks are real (#1048): legacy graphics lays text out on one line.
  */
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(RobolectricTestRunner::class)
 // A plain Application: the real one loads the native core, which these tests don't need.
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -107,13 +117,19 @@ class A11yScreensTest {
     /** Shows [content] once, then checks it at 100 % and at 200 %. */
     private fun checkAtBothScales(
         screen: String,
+        known: Set<String> = emptySet(),
         content: @Composable () -> Unit,
     ) {
         show(content)
+        val found = mutableSetOf<String>()
         for (scale in listOf(1f, 2f)) {
             fontScale = scale
             compose.waitForIdle()
+            // Checked: this loop rendered each scale but never asserted anything (since #329, found by #995).
+            found += compose.assertAccessible("$screen at ${scale}x", known = known)
         }
+        // A known problem that's gone (its fix landed) is taken out of the list, not left to hide a regression.
+        assertEquals("known problems no longer found on $screen", emptySet<String>(), known - found)
     }
 
     @Test
@@ -149,9 +165,63 @@ class A11yScreensTest {
             }
         }
 
+    /** #995: the remote-images banner and the reply bar wrap between words at large text. */
+    @Test
+    fun messageWithTheRemoteImagesBanner() =
+        checkAtBothScales("message with the remote-images banner") {
+            run {
+                MessageContent(
+                    state =
+                        MessageState.Ready(
+                            detail.copy(
+                                body =
+                                    MessageBody.Html(
+                                        html = "<p>Hello</p>",
+                                        remoteBlocked = 2u,
+                                        trackersRemoved = 0u,
+                                        trackers = emptyList(),
+                                        links = emptyList(),
+                                    ),
+                            ),
+                            remoteAllowed = false,
+                        ),
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                    folders = folders,
+                )
+            }
+        }
+
+    /** #728: the rule editor's condition and Then rows, Remove included, wrap between words. */
+    @Test
+    fun ruleEditor() =
+        checkAtBothScales("rule editor") {
+            run {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
+                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 3)),
+                        ),
+                    folders = folders,
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+
     @Test
     fun compose() =
-        checkAtBothScales("compose") {
+        checkAtBothScales(
+            "compose",
+            // #1084: the top bar's title is cut off at 2.0.
+            known = setOf("text cut off: label=New message at (56.0,9.0 203.0x45.0)"),
+        ) {
             run {
                 ComposeContent(
                     ComposeUiState(accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")), fromAccountId = 1),
@@ -176,6 +246,7 @@ class A11yScreensTest {
             for (scale in listOf(1f, 2f)) {
                 fontScale = scale
                 compose.waitForIdle()
+                compose.assertAccessible("settings group $each at ${scale}x")
             }
         }
     }

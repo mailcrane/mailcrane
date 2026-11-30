@@ -671,21 +671,24 @@ pub fn get_message(
             let provider_id = store
                 .provider_authserv_id_for_message(id)
                 .map_err(|_| storage())?;
+            let gmail = store.is_gmail_for_message(id).map_err(|_| storage())?;
             detail.sender_check =
-                Some(phishing::sender_check(&parsed, provider_id.as_deref()).into());
+                Some(phishing::sender_check_for(&parsed, provider_id.as_deref(), gmail).into());
             // Trusted image senders (#555): only for an authenticated From.
-            let offer = trusted_images::image_trust_offer(&parsed, provider_id.as_deref());
+            let offer =
+                trusted_images::image_trust_offer_for(&parsed, provider_id.as_deref(), gmail);
             if offer.is_some() {
                 let account = store
                     .get_folder(d.folder_id)
                     .map_err(|_| storage())?
                     .map(|f| f.details.account_id);
                 if let Some(account) = account {
-                    detail.images_allowed = trusted_images::images_allowed(
+                    detail.images_allowed = trusted_images::images_allowed_for(
                         &store,
                         account,
                         &parsed,
                         provider_id.as_deref(),
+                        gmail,
                     )
                     .map_err(|_| storage())?;
                 }
@@ -1096,6 +1099,33 @@ mod tests {
         assert!(html.contains("src=\"https://example.com/a.png\""));
         assert!(html.contains("img-src mailcrane-cid: data: https:;"));
         assert!(!html.contains("<script"));
+    }
+
+    /// #441: `get_message` passes the account's Gmail-ness to the sender check, so a Google
+    /// account gets Gmail's verdict without the server name setting.
+    #[test]
+    fn a_google_account_gets_gmails_verdict_in_get_message() {
+        let (_dir, path, folder) = setup();
+        let raw = std::fs::read(format!(
+            "{}/../../../tests/fixtures/mime/auth-gmail.eml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture");
+        let id = with_body(&path, folder, 1, &raw);
+        let verdict = |path: &String| {
+            get_message(path.clone(), id, false)
+                .expect("message")
+                .sender_check
+                .and_then(|c| c.verdict)
+        };
+        assert_eq!(verdict(&path), None, "not a Google account yet");
+        let store = Store::open(&path).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        assert!(store
+            .set_oauth_provider(account, Some("google"))
+            .expect("set"));
+        drop(store);
+        assert_eq!(verdict(&path), Some(AuthVerdict::Verified));
     }
 
     #[test]

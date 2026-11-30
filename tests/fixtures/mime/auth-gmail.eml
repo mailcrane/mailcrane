@@ -21,6 +21,6 @@ Message-ID: <auth-gmail@example.net>
 
 Gmail over IMAP: an internal hop with an IPv6 `by`, then mx.google.com,
 which writes its Authentication-Results just below its own Received.
-Expected: no chip by default (Gmail needs the server name setting, like
-Postfix); with the authentication server name set to mx.google.com, the
-chip says "Verified".
+Expected: Verified for a Google account without the server name setting
+(#441: Gmail's own header right below its SMTP receipt hop), or with the
+setting mx.google.com; no chip for any other account.
