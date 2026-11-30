@@ -80,9 +80,24 @@ jobs:
             --output /tmp/lychee.tar.gz
           tar -xzf /tmp/lychee.tar.gz -C /tmp
           sudo install /tmp/lychee-x86_64-unknown-linux-gnu/lychee /usr/local/bin/lychee
+      # The roadmap page reads the app board (#1065), which GITHUB_TOKEN can't: a short-lived token from the
+      # roadmap app, organisation projects read only. Never on a pull_request run (code under review must not
+      # hold it); without it, update_roadmap.py keeps the saved snapshot and the build goes on.
+      - name: Roadmap app token (organisation projects, read)
+        id: roadmap-app
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ROADMAP_APP_ID }}
+          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
+          owner: mailcrane
+          repositories: mailcrane
+          permission-organization-projects: read
       - name: Refresh roadmap snapshot
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ROADMAP_TOKEN: ${{ steps.roadmap-app.outputs.token }}
         run: python3 scripts/update_roadmap.py
       - name: Test roadmap generator
         run: python3 -m unittest discover -s tests -v
