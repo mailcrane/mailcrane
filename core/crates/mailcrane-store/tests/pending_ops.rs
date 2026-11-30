@@ -844,3 +844,213 @@ fn undoing_a_clear_puts_back_the_copy_kept_on_this_phone() -> R {
     );
     Ok(())
 }
+/// The copy kept on this device for `message`, as the list reads it.
+fn kept(store: &Store, message: MessageId) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(store
+        .get_message_header(message)?
+        .ok_or("exists")?
+        .local_keywords_json)
+}
+
+/// #999: a colour kept on this phone, cleared and then set again before
+/// replay (the two ops cancel), is still kept here; so after Undo, and after
+/// the server refuses the clear. One never kept here doesn't become kept.
+#[test]
+fn a_kept_colour_cleared_and_set_again_before_replay_stays_kept() -> R {
+    use mailcrane_store::ColourLabel::{Later, Work};
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    let op = |kind, at| f.store.queue_op(f.account, kind, f.inbox, None, &[m], at);
+    f.store.set_local_colour(f.inbox, &[m], Work, true)?;
+
+    assert!(op(OpKind::RemoveKeyword(Work), 100)?.is_some());
+    assert!(
+        !kept(&f.store, m.message_id)?.contains("$label2"),
+        "hidden at once"
+    );
+    assert!(
+        op(OpKind::AddKeyword(Work), 101)?.is_none(),
+        "the two cancel"
+    );
+    assert!(
+        kept(&f.store, m.message_id)?.contains("$label2"),
+        "set again"
+    );
+
+    op(OpKind::RemoveKeyword(Work), 102)?;
+    assert!(f.store.cancel_queued(m.message_id)?.is_some());
+    assert!(
+        kept(&f.store, m.message_id)?.contains("$label2"),
+        "after Undo"
+    );
+
+    let refused = op(OpKind::RemoveKeyword(Work), 103)?.ok_or("queued")?;
+    f.store.fail_op(refused)?;
+    assert!(
+        kept(&f.store, m.message_id)?.contains("$label2"),
+        "after a refusal"
+    );
+
+    for (kind, at) in [
+        (OpKind::AddKeyword(Later), 104),
+        (OpKind::RemoveKeyword(Later), 105),
+        (OpKind::AddKeyword(Later), 106),
+    ] {
+        op(kind, at)?;
+    }
+    assert!(
+        !kept(&f.store, m.message_id)?.contains("$label5"),
+        "never kept here"
+    );
+    Ok(())
+}
+
+/// #999: the same for a message without a Message-ID, whose colour is kept
+/// on its row only.
+#[test]
+fn a_kept_colour_without_a_message_id_survives_a_clear_and_a_set() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let mut no_id = header(f.inbox, 9);
+    no_id.message_id_header = None;
+    let m = OpMessage {
+        message_id: f.store.upsert_message_header(&no_id)?,
+        uid: 9,
+    };
+    f.store.set_local_colour(f.inbox, &[m], Work, true)?;
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Work),
+        f.inbox,
+        None,
+        &[m],
+        100,
+    )?;
+    assert!(!kept(&f.store, m.message_id)?.contains("$label2"));
+    f.store.queue_op(
+        f.account,
+        OpKind::AddKeyword(Work),
+        f.inbox,
+        None,
+        &[m],
+        101,
+    )?;
+    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+    Ok(())
+}
+
+/// #999 self-review: two clears queued, the first refused: the copy the
+/// first one dropped comes back from its own record, not the second's.
+#[test]
+fn a_refused_clear_restores_from_its_own_record() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let m = f.messages[0];
+    let op = |at| {
+        f.store.queue_op(
+            f.account,
+            OpKind::RemoveKeyword(Work),
+            f.inbox,
+            None,
+            &[m],
+            at,
+        )
+    };
+    f.store.set_local_colour(f.inbox, &[m], Work, true)?;
+    let first = op(100)?.ok_or("queued")?;
+    op(101)?.ok_or("queued too")?;
+    f.store.fail_op(first)?;
+    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+    Ok(())
+}
+
+/// #1027 review: two copies of one message (Inbox and Archive) share the
+/// kept copy. Both cleared, then the second set again: the colour is kept,
+/// and the first copy's queued clear goes too, so it can't drop it later.
+#[test]
+fn copies_of_a_message_share_the_kept_colour_through_a_clear_and_a_set() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    assert!(
+        kept(&f.store, archive_copy.message_id)?.contains("$label2"),
+        "shared"
+    );
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Work),
+        f.inbox,
+        None,
+        &[inbox_copy],
+        100,
+    )?;
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Work),
+        f.archive,
+        None,
+        &[archive_copy],
+        101,
+    )?;
+    assert!(
+        !kept(&f.store, archive_copy.message_id)?.contains("$label2"),
+        "hidden"
+    );
+    f.store.queue_op(
+        f.account,
+        OpKind::AddKeyword(Work),
+        f.archive,
+        None,
+        &[archive_copy],
+        102,
+    )?;
+    assert!(
+        kept(&f.store, archive_copy.message_id)?.contains("$label2"),
+        "set again"
+    );
+    assert!(
+        kept(&f.store, inbox_copy.message_id)?.contains("$label2"),
+        "on both copies"
+    );
+    assert!(
+        f.store.cancel_queued(inbox_copy.message_id)?.is_none(),
+        "the other clear went too"
+    );
+    Ok(())
+}
+
+/// #1027 review: a refused clear puts the kept colour back on the other
+/// copies even when its own row is gone.
+#[test]
+fn a_refused_clear_restores_the_other_copies_when_its_row_is_gone() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    let clear = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::RemoveKeyword(Work),
+            f.inbox,
+            None,
+            &[inbox_copy],
+            100,
+        )?
+        .ok_or("queued")?;
+    f.store.delete_message_row(inbox_copy.message_id)?;
+    f.store.fail_op(clear)?;
+    assert!(kept(&f.store, archive_copy.message_id)?.contains("$label2"));
+    Ok(())
+}

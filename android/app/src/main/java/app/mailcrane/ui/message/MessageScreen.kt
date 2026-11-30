@@ -143,6 +143,14 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
+    val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
+    confirmForGood?.let { asked ->
+        DeleteThisForGoodDialog(
+            onConfirm = { viewModel.deleteForGood(asked, accountId) },
+            onDismiss = viewModel::cancelDeleteForGood,
+        )
+    }
     val back by rememberUpdatedState(onBack)
     val left by rememberUpdatedState(onLeft)
     val shown by rememberUpdatedState(onShownId)
@@ -857,3 +865,22 @@ private val GONE_KINDS =
         SyncErrorKind.MESSAGE_IN_TRASH,
         SyncErrorKind.MESSAGE_IN_SPAM,
     )
+
+/** "Delete this message for good?" for the open message (#1068): it's in Trash, so nothing can undo it. */
+@Composable
+private fun DeleteThisForGoodDialog(
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.message_delete_forever_title)) },
+        text = { Text(stringResource(R.string.message_delete_forever_text)) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.testTag("delete-for-good")) {
+                Text(stringResource(R.string.bulk_delete_forever_confirm), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.message_move_cancel)) } },
+    )
+}

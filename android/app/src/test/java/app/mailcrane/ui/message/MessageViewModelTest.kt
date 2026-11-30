@@ -277,7 +277,13 @@ private class FakeMessageCore(
     /** What [countDeletedForGood] says: a Delete of the message would be for good (in Trash). */
     var inTrash = false
 
-    override suspend fun countDeletedForGood(selection: BulkSelection) = if (inTrash) selection.messageIds.size else 0
+    /** The re-check fails with this. */
+    var countFailure: ActionFailure? = null
+
+    override suspend fun countDeletedForGood(selection: BulkSelection): Int {
+        countFailure?.let { throw it }
+        return if (inTrash) selection.messageIds.size else 0
+    }
 
     /** Actions sent through the held path (as a swipe), with whether they were undoable (#1008). */
     val swiped = mutableListOf<Pair<MessageAction, Boolean>>()
@@ -834,16 +840,27 @@ class MessageViewModelTest {
         }
 
     @Test
-    fun deleteFromTrashIsForGoodWithNoUndo() =
+    fun deleteFromTrashAsksFirstAndCancelKeepsTheMessage() =
         runTest {
+            // #1068: a Delete that would be for good asks first, as the list does; nothing is deleted until the
+            // user confirms, and there is no Undo for it.
             val core = FakeMessageCore().apply { inTrash = true }
             val handOff = UndoHandOff()
             val vm = messageViewModel(core, handOff = handOff)
             vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            assertTrue("nothing deleted yet", core.actions.isEmpty() && core.swiped.isEmpty())
+            // Cancel: the dialog just closes; the message stays, and Delete can be asked again.
+            assertTrue(vm.state.value is MessageState.Ready)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            // Confirmed: deleted for good through the plain path, with no offer.
+            vm.deleteForGood(ID, ACCOUNT)
             assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete), core.actions)
-            assertTrue(core.swiped.isEmpty())
+            assertTrue("not the held path", core.swiped.isEmpty())
             assertNull(handOff.pending.value)
+            assertNull("the question is gone", vm.confirmForGood.value)
         }
 
     @Test
@@ -878,6 +895,65 @@ class MessageViewModelTest {
             vm.archive(ACCOUNT)
             assertEquals(MessageEffect.Left(ID), vm.effects.first())
             assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+        }
+
+    @Test
+    fun aConfirmedDeleteThatIsRefusedSaysSoAndDeleteAsksAgain() =
+        runTest {
+            // #1088 self-review: a refusal releases the guard, so the message can be deleted again.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            core.actionFailure = ActionFailure.NotFound()
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.FAILED), vm.effects.first())
+            core.actionFailure = null
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+        }
+
+    @Test
+    fun aRefusedReCheckSaysSoAndDeleteAsksAgain() =
+        runTest {
+            // #1088 review: the re-check on Confirm can fail too; the guard is released.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            core.countFailure = ActionFailure.NotFound()
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.ActionRefused(ActionRefusal.FAILED), vm.effects.first())
+            core.countFailure = null
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+        }
+
+    @Test
+    fun leavingTheMessageDropsTheQuestion() =
+        runTest {
+            // #1088 review: it can't pop up at a later open.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.delete(ACCOUNT)
+            assertEquals(ID, vm.confirmForGood.value)
+            vm.onHidden()
+            assertNull(vm.confirmForGood.value)
+        }
+
+    @Test
+    fun aConfirmForAnotherMessageOrNoLongerInTrashIsHandledSafely() =
+        runTest {
+            // #1088 self-review: a confirm for a message no longer shown does nothing; one no longer in Trash goes
+            // to Trash with Undo instead of being deleted for good.
+            val core = FakeMessageCore().apply { inTrash = true }
+            val vm = messageViewModel(core)
+            vm.deleteForGood(ID + 1, ACCOUNT)
+            assertTrue(core.actions.isEmpty() && core.swiped.isEmpty())
+            core.inTrash = false
+            vm.deleteForGood(ID, ACCOUNT)
+            assertEquals(MessageEffect.Left(ID), vm.effects.first())
+            assertEquals(listOf(MessageAction.Delete to true), core.swiped)
+            assertTrue("not for good", core.actions.isEmpty())
         }
 
     @Test
