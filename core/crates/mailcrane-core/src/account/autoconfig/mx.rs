@@ -14,7 +14,8 @@ use super::{
 /// The last two labels of `host`, or three under a country's second-level
 /// domain such as `co.uk` or `com.au` (a short label under a two-letter
 /// TLD). Without the Public Suffix List this is a heuristic; a wrong guess
-/// only means a file that isn't there.
+/// only means a file that isn't there. Not the sender check (`mailcrane_mime::auth`,
+/// #1167); the public-suffix case (`info.pl`) is #1181.
 pub fn org_domain(host: &str) -> Option<String> {
     let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
     let n = labels.len();

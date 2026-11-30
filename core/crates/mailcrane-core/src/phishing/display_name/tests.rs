@@ -186,3 +186,25 @@ proptest! {
         let _ = display_name_warning(&name, &email);
     }
 }
+
+/// #1167: another registrant under an unlisted multi-part suffix is another
+/// organisation.
+#[test]
+fn another_registrant_under_com_pl_warns() {
+    assert_eq!(
+        claimed("support@example.com.zz", "x@example2.com.zz").as_deref(),
+        Some("support@example.com.zz")
+    );
+    assert_eq!(
+        claimed("example.com.zz", "x@example2.com.zz").as_deref(),
+        Some("example.com.zz")
+    );
+    assert_eq!(
+        claimed("billing@example.co.zz", "x@example2.co.zz").as_deref(),
+        Some("billing@example.co.zz")
+    );
+    assert_eq!(
+        claimed("support@example.com.zz", "x@mail.example.com.zz"),
+        None
+    );
+}

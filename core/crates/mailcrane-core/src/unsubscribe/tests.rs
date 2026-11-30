@@ -253,3 +253,17 @@ fn a_google_account_trusts_gmails_own_header_for_one_click() {
         "two mx.google.com headers"
     );
 }
+
+/// #1167: a DKIM pass from another registrant under `com.zz` isn't the From
+/// domain's, so it doesn't enable one-click.
+#[test]
+fn one_click_refuses_a_signature_from_another_registrant_under_com_pl() {
+    let list = "<https://example.com.zz/u/1>";
+    let other = "mx.example.org; dkim=pass header.d=example2.com.zz";
+    let o =
+        options_from_raw(&raw(Some(other), "news@example.com.zz", list, POST)).expect("options");
+    assert_eq!(o.one_click, None);
+    let own = "mx.example.org; dkim=pass header.d=mail.example.com.zz";
+    let o = options_from_raw(&raw(Some(own), "news@example.com.zz", list, POST)).expect("options");
+    assert_eq!(o.one_click.as_deref(), Some("https://example.com.zz/u/1"));
+}

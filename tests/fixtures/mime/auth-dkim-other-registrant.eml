@@ -1,0 +1,14 @@
+Authentication-Results: mx1.example.org;
+	spf=none smtp.mailfrom=example2.com.zz;
+	dkim=pass header.d=example2.com.zz
+Received: from out.example2.com.zz (out.example2.com.zz [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F2; Wed, 25 Nov 2026 08:00:00 +0000
+From: Example Support <support@example.com.zz>
+To: Bob <bob@example.org>
+Subject: Auth: DKIM from another registrant under com.zz
+Date: Wed, 25 Nov 2026 08:03:00 +0000
+Message-ID: <auth-dkim-other-registrant@example2.com.zz>
+
+Expected: no "Verified" chip (#1167). There is no DMARC result, and the
+DKIM signature that passed is from example2.com.zz, another registrant
+under the public suffix com.zz, not from the sender (example.com.zz).
