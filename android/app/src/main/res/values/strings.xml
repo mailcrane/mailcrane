@@ -404,7 +404,7 @@
     <string name="attachment_open_anyway">Open</string>
 
     <!-- Local rules (M4-09) -->
-    <string name="rules_title">Rules</string>
+    <string name="rules_title">Mail rules</string>
     <!-- About Mailcrane (Settings, #75) -->
     <string name="about_title">About Mailcrane</string>
     <string name="about_settings_summary">Version, privacy policy and source code</string>
