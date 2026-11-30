@@ -42,6 +42,8 @@ class UnsubscribeConfirmTest {
                     email =
                         UnsubscribeEmail(
                             from = "me@example.com",
+                            subject = "unsubscribe",
+                            body = "Remove me",
                             onSend = { taps += "send" },
                             onEdit = { taps += "edit" },
                         ),
@@ -49,8 +51,13 @@ class UnsubscribeConfirmTest {
             }
         }
         compose
-            .onNodeWithText("Mailcrane will send an unsubscribe email to unsub@lists.example.org from me@example.com.")
-            .assertIsDisplayed()
+            .onNodeWithText(
+                "Mailcrane will send an unsubscribe email to unsub@lists.example.org from me@example.com.",
+                substring = true,
+            ).assertIsDisplayed()
+        // What will be sent is shown (#1089 review).
+        compose.onNodeWithText("Subject: unsubscribe", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Remove me", substring = true).assertIsDisplayed()
         compose.onNodeWithTag("unsubscribe-edit").performClick()
         compose.onNodeWithTag("unsubscribe-send").performClick()
         assertEquals(listOf("edit", "send"), taps)

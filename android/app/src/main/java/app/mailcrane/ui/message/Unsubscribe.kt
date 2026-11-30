@@ -1,9 +1,14 @@
 package app.mailcrane.ui.message
 
 import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -27,6 +32,9 @@ import app.mailcrane.core.UnsubscribeInfo
  */
 data class UnsubscribeEmail(
     val from: String,
+    /** The subject and body that will be sent, shown in the dialog (#1089 review): the sender chose them. */
+    val subject: String,
+    val body: String,
     val onSend: () -> Unit,
     val onEdit: () -> Unit,
 )
@@ -44,6 +52,8 @@ internal fun UnsubscribeAction(
     busy: Boolean,
     onConfirm: () -> Unit,
     email: UnsubscribeEmail? = null,
+    /** An unsubscribe email for this message is on its way (#1089 review). */
+    sending: Boolean = false,
 ) {
     val method = unsubscribeMethod(info) ?: return
     var asking by rememberSaveable { mutableStateOf(false) }
@@ -51,8 +61,10 @@ internal fun UnsubscribeAction(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(horizontal = 8.dp).testTag("unsubscribe"),
     ) {
-        TextButton(onClick = { asking = true }, enabled = !busy) { Text(stringResource(R.string.unsubscribe_button)) }
-        if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+        TextButton(onClick = { asking = true }, enabled = !busy && !sending) {
+            Text(stringResource(R.string.unsubscribe_button))
+        }
+        if (busy || sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
     }
     if (asking) {
         UnsubscribeDialog(
@@ -80,6 +92,7 @@ internal fun UnsubscribeAction(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun UnsubscribeDialog(
     info: UnsubscribeInfo,
@@ -96,14 +109,25 @@ internal fun UnsubscribeDialog(
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(stringResource(R.string.unsubscribe_confirm_title, sender)) },
-            text = { Text(stringResource(R.string.unsubscribe_send_text, to, email.from)) },
+            text = {
+                // What will be sent, as the sender's header has it: the user sees it before one tap sends it from
+                // their account (#1089 review).
+                val intro = stringResource(R.string.unsubscribe_send_text, to, email.from)
+                val subject = stringResource(R.string.unsubscribe_send_subject, email.subject)
+                val body = if (email.body.isBlank()) "" else "\n" + email.body
+                Text(
+                    "$intro\n\n$subject$body",
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
             confirmButton = {
                 TextButton(onClick = email.onSend, modifier = Modifier.testTag("unsubscribe-send")) {
                     Text(stringResource(R.string.unsubscribe_send))
                 }
             },
             dismissButton = {
-                Row {
+                // Wraps at large text rather than squeezing the buttons (#1089 review).
+                FlowRow(horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismiss) { Text(stringResource(R.string.unsubscribe_cancel)) }
                     TextButton(onClick = email.onEdit, modifier = Modifier.testTag("unsubscribe-edit")) {
                         Text(stringResource(R.string.unsubscribe_edit_first))

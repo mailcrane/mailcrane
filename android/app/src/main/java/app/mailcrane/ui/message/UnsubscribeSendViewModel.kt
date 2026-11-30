@@ -11,6 +11,7 @@ import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ComposeResult
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -26,25 +27,31 @@ class UnsubscribeSendViewModel
         private val core: ComposeCore,
         private val settings: AppSettings,
         private val clock: UndoClock,
+        private val results: UnsubscribeResults,
     ) : ViewModel() {
-        private var sending = false
+        /** Messages whose unsubscribe email is on its way. */
+        val sending: StateFlow<Set<Long>> = results.sending
+
+        /** Messages whose unsubscribe email went to the outbox or out. */
+        val sent: StateFlow<Set<Long>> = results.sent
 
         /**
-         * Sends [prefill] from [accountId]; [onDone] gets the result, or null when nothing was sent. One at a time:
-         * a second Send while one is on its way is ignored, so the list gets one email (#1089 self-review).
+         * Sends [prefill] from [accountId] for message [messageId]; the outcome goes to [UnsubscribeResults], which
+         * outlives the screen (#1089 review). One per message at a time, so the list gets one email; another
+         * message's send isn't held up by it.
          */
         fun send(
+            messageId: Long,
             accountId: Long,
             prefill: ComposePrefill,
-            onDone: (ComposeResult?) -> Unit,
         ) {
-            if (sending) return
-            sending = true
+            if (!results.start(messageId)) return
             viewModelScope.launch {
+                var outcome: ComposeResult? = null
                 try {
-                    onDone(sendNow(accountId, prefill))
+                    outcome = sendNow(accountId, prefill)
                 } finally {
-                    sending = false
+                    results.finish(messageId, outcome)
                 }
             }
         }

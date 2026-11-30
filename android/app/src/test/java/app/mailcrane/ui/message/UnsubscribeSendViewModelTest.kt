@@ -133,27 +133,61 @@ class UnsubscribeSendViewModelTest {
     @After
     fun tearDown() = Dispatchers.resetMain()
 
+    private val prefill = ComposePrefill(to = "unsub@lists.example.org", subject = "", body = "remove me")
+
     @Test
-    fun aSecondSendWhileTheFirstIsOnItsWayIsIgnored() {
-        // #1089 self-review: one email to the list, however often Send is tapped.
+    fun aSecondSendForTheSameMessageWhileTheFirstIsOnItsWayIsIgnored() {
+        // #1089 review: one email to the list per message; the outcome goes to UnsubscribeResults, which outlives
+        // the screen, and another message's send isn't held up.
         val slow = CompletableDeferred<Unit>()
         val core = FakeSendCore().apply { hold = slow }
-        val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 0L })
-        val results = mutableListOf<ComposeResult?>()
-        vm.send(4, prefill) { results += it }
-        vm.send(4, prefill) { results += it }
+        val results = UnsubscribeResults()
+        val vm =
+            UnsubscribeSendViewModel(
+                core,
+                FakeAppSettings(undoSendSeconds = 10),
+                UndoClock { 0L },
+                results,
+            )
+        vm.send(messageId = 1, accountId = 4, prefill = prefill)
+        vm.send(messageId = 1, accountId = 4, prefill = prefill)
+        assertEquals(setOf(1L), results.sending.value)
         slow.complete(Unit)
         assertEquals(1, core.queued.size)
-        assertEquals(1, results.size)
+        assertEquals(1L, results.latest.value?.messageId)
+        assertEquals(setOf(1L), results.sent.value)
+        assertEquals(emptySet<Long>(), results.sending.value)
     }
 
-    private val prefill = ComposePrefill(to = "unsub@lists.example.org", subject = "", body = "remove me")
+    @Test
+    fun aRefusedSendIsSaidAndTheMessageIsNotMarkedSent() {
+        val core = FakeSendCore().apply { refuse = true }
+        val results = UnsubscribeResults()
+        val vm =
+            UnsubscribeSendViewModel(
+                core,
+                FakeAppSettings(undoSendSeconds = 10),
+                UndoClock { 0L },
+                results,
+            )
+        vm.send(messageId = 2, accountId = 4, prefill = prefill)
+        val outcome = results.latest.value
+        assertEquals(2L, outcome?.messageId)
+        assertNull("nothing sent", outcome?.result)
+        assertEquals("the action stays", emptySet<Long>(), results.sent.value)
+    }
 
     @Test
     fun withUndoSendOnItWaitsInTheOutboxAndOffersUndo() =
         runTest {
             val core = FakeSendCore()
-            val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 500L })
+            val vm =
+                UnsubscribeSendViewModel(
+                    core,
+                    FakeAppSettings(undoSendSeconds = 10),
+                    UndoClock { 500L },
+                    UnsubscribeResults(),
+                )
             assertEquals(ComposeResult.Undoable(55, 10, 500L), vm.sendNow(4, prefill))
             val (draft, delay) = core.queued.single()
             assertEquals(10, delay)
@@ -167,7 +201,13 @@ class UnsubscribeSendViewModelTest {
     fun withUndoSendOffItIsSentAtOnce() =
         runTest {
             val core = FakeSendCore()
-            val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 0), UndoClock { 0L })
+            val vm =
+                UnsubscribeSendViewModel(
+                    core,
+                    FakeAppSettings(undoSendSeconds = 0),
+                    UndoClock { 0L },
+                    UnsubscribeResults(),
+                )
             assertEquals(ComposeResult.Sent(emptyList()), vm.sendNow(4, prefill.copy(subject = "Unsubscribe me")))
             assertEquals("Unsubscribe me", core.sent.single().subject)
         }
@@ -176,7 +216,13 @@ class UnsubscribeSendViewModelTest {
     fun aRefusalIsNothingSent() =
         runTest {
             val core = FakeSendCore().apply { refuse = true }
-            val vm = UnsubscribeSendViewModel(core, FakeAppSettings(undoSendSeconds = 10), UndoClock { 0L })
+            val vm =
+                UnsubscribeSendViewModel(
+                    core,
+                    FakeAppSettings(undoSendSeconds = 10),
+                    UndoClock { 0L },
+                    UnsubscribeResults(),
+                )
             assertNull(vm.sendNow(4, prefill))
         }
 }

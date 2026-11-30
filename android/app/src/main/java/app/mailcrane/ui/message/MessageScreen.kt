@@ -99,7 +99,6 @@ import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
-import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
@@ -125,11 +124,6 @@ fun MessageScreen(
     onLeft: () -> Unit = onBack,
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
-    /**
-     * The unsubscribe email went to the outbox or out (#1057), shown as compose's result is; null: nothing was
-     * sent, which is said too.
-     */
-    onUnsubscribeSent: (ComposeResult?) -> Unit = {},
     /** The account's address, named in the unsubscribe confirm (#1057). */
     accountLabel: String? = null,
     onCreateRule: ((String) -> Unit)? = null,
@@ -147,20 +141,28 @@ fun MessageScreen(
     // message is in; otherwise the dialog's Unsubscribe opens compose as before, where the From can be chosen (in
     // All inboxes it may be another account's message, #1089 self-review).
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
-    val sent by rememberUpdatedState(onUnsubscribeSent)
+    val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
+    val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
     val composeTo by rememberUpdatedState(onComposeTo)
     val shown = state as? MessageState.Ready
+    // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
+    LaunchedEffect(shown?.message?.id, unsubscribeSent) {
+        shown?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
+    }
     val mailto = shown?.unsubscribe?.mailto
+    val body = mailto?.body.orEmpty()
     val unsubscribeEmail =
-        if (mailto != null && accountLabel != null && folders.any { it.id == shown.message.folderId }) {
-            val prefill = ComposePrefill(mailto.address, mailto.subject ?: "unsubscribe", mailto.body ?: "")
+        if (mailto != null &&
+            accountLabel != null &&
+            body.length <= MAX_DIRECT_BODY &&
+            folders.any { it.id == shown.message.folderId }
+        ) {
+            val prefill = ComposePrefill(mailto.address, mailto.subject ?: "unsubscribe", body)
             UnsubscribeEmail(
                 from = accountLabel,
-                onSend = {
-                    viewModel.emailUnsubscribeSent()
-                    // The result goes up to MailHome, which outlives this screen (#1089 self-review).
-                    unsubscriber.send(accountId, prefill) { result -> sent(result) }
-                },
+                subject = prefill.subject,
+                body = body,
+                onSend = { unsubscriber.send(shown.message.id, accountId, prefill) },
                 onEdit = { composeTo(prefill) },
             )
         } else {
@@ -326,6 +328,7 @@ fun MessageScreen(
             ),
         onUnsubscribe = viewModel::unsubscribe,
         unsubscribeEmail = unsubscribeEmail,
+        unsubscribeSending = shown?.message?.id in unsubscribeSending,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
         inlinePart = viewModel::inlinePart,
@@ -348,6 +351,7 @@ fun MessageContent(
     onReply: (ReplyKind) -> Unit = {},
     onUnsubscribe: () -> Unit = {},
     unsubscribeEmail: UnsubscribeEmail? = null,
+    unsubscribeSending: Boolean = false,
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
@@ -412,6 +416,7 @@ fun MessageContent(
                         onOpenLink,
                         onUnsubscribe,
                         unsubscribeEmail,
+                        unsubscribeSending,
                         onUnsnooze,
                         onOpenAttachment,
                         onSaveAttachment,
@@ -429,6 +434,7 @@ private fun Message(
     onOpenLink: (Uri) -> Unit,
     onUnsubscribe: () -> Unit,
     unsubscribeEmail: UnsubscribeEmail?,
+    unsubscribeSending: Boolean,
     onUnsnooze: () -> Unit,
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
@@ -437,7 +443,9 @@ private fun Message(
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Headers(message)
         DisplayNameBanner(message.senderCheck?.displayNameWarning)
-        state.unsubscribe?.let { UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail) }
+        state.unsubscribe?.let {
+            UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
+        }
         state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
         val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
         if (trackers.isNotEmpty()) TrackersIndicator(trackers)
@@ -847,3 +855,6 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
+private const val MAX_DIRECT_BODY = 200
