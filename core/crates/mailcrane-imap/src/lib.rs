@@ -53,8 +53,7 @@ pub use idle::IdleOutcome;
 pub use parser::{parse_response, Envelope, EnvelopeAddress, FetchData, Limits};
 pub use quirks::{detect as detect_quirks, FolderCommandError, ServerQuirk};
 pub use session::{
-    save_folder_list, save_folders, session_is_open, ImapConfig, ImapFolder, ImapSecurity,
-    SavedFolders, Session,
+    save_folder_list, save_folders, ImapConfig, ImapFolder, ImapSecurity, SavedFolders, Session,
 };
 pub use store_cmds::{ChangeError, SystemFlag};
 

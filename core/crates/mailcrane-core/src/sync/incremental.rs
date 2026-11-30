@@ -27,7 +27,7 @@ use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
 use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
 use mailcrane_store::{RemoteApplied, RemoteFlags};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 
 /// How a folder was brought up to date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,100 +119,8 @@ impl FolderSyncer<'_> {
                 Ok(n) => report.changed = report.changed.saturating_add(n),
                 Err(e) => tracing::warn!(folder = folder.0, error = %e, "owed flags not read yet"),
             }
-            self.reconcile_kept_colours(folder).await;
         }
         Ok(report)
-    }
-
-    /// Drops the colours kept on this device that the server proved it keeps
-    /// for good (#1023, #1112). Best effort: a copy left now is looked at again
-    /// on the next sync.
-    pub(super) async fn reconcile_kept_colours(&mut self, folder: FolderId) {
-        if let Err(e) = self.reconcile_kept_colours_inner(folder).await {
-            tracing::warn!(folder = folder.0, error = %e, "kept colours not reconciled yet");
-        }
-    }
-
-    /// The proof (#1112, spec on #1023), for each copy a sync of `folder` may prove:
-    /// - P2: the connection that kept it has ended (an unknown one, from before 0038, counts as
-    ///   ended, but is never proof by itself);
-    /// - P3: nothing is queued or owed for it (left out by the store);
-    /// - P1 and P4: this connection's own `UID FETCH (FLAGS)` of every row of the copy, here and
-    ///   in the other folders a shared copy is in, lists the label. The mirror is never proof: an
-    ///   add writes it before the server answers.
-    async fn reconcile_kept_colours_inner(&mut self, folder: FolderId) -> Result<(), SyncError> {
-        let me = self.session.id();
-        let candidates: Vec<_> = self
-            .store
-            .kept_colour_candidates(folder)?
-            .into_iter()
-            .filter(|c| {
-                c.kept_session.is_none_or(|k| {
-                    let k = u64::try_from(k).unwrap_or(u64::MAX);
-                    k != me && !mailcrane_imap::session_is_open(k)
-                })
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let mut wanted: BTreeMap<FolderId, Vec<u32>> = BTreeMap::new();
-        for c in &candidates {
-            for row in &c.rows {
-                wanted.entry(row.folder).or_default().push(row.uid);
-            }
-        }
-        // The flags this connection reads now, by (folder, UID). This folder first, while it's
-        // selected; another folder is selected only for a shared copy's other rows, and this one
-        // is selected again after, so a caller (IDLE) finds it as it left it.
-        let mut read: HashMap<(FolderId, u32), Vec<String>> = HashMap::new();
-        let mut moved = false;
-        let order: Vec<FolderId> = std::iter::once(folder)
-            .chain(wanted.keys().copied().filter(|f| *f != folder))
-            .collect();
-        for f in order {
-            let Some(uids) = wanted.get(&f) else { continue };
-            if f != folder {
-                let Some(row) = self.store.get_folder(f)? else {
-                    continue;
-                };
-                let info = self.session.select(&row.details.remote_name).await?;
-                moved = true;
-                // Renumbered since: its UIDs mean other messages, so nothing there proves anything.
-                if Some(info.uidvalidity)
-                    != row.details.uidvalidity.and_then(|v| u32::try_from(v).ok())
-                {
-                    continue;
-                }
-            }
-            let mut uids = uids.clone();
-            uids.sort_unstable();
-            uids.dedup();
-            for chunk in uids.chunks(OWED_PER_FETCH) {
-                let fetched = self.session.uid_fetch_flags_of(chunk).await?;
-                for update in fetched.updates {
-                    read.insert((f, update.uid), update.flags);
-                }
-            }
-        }
-        if moved {
-            if let Some(row) = self.store.get_folder(folder)? {
-                self.session.select(&row.details.remote_name).await?;
-            }
-        }
-        for c in &candidates {
-            let proven = c.rows.iter().all(|row| {
-                read.get(&(row.folder, row.uid)).is_some_and(|flags| {
-                    flags
-                        .iter()
-                        .any(|k| k.eq_ignore_ascii_case(c.label.keyword()))
-                })
-            });
-            if proven {
-                self.store.drop_kept_colour(c)?;
-            }
-        }
-        Ok(())
     }
 
     /// Re-reads the flags of `folder`'s owed messages that nothing is queued

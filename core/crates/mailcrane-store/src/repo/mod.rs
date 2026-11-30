@@ -32,8 +32,8 @@ pub use outbox::{
     NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
 };
 pub use pending_ops::{
-    CancelReport, ColourLabel, DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow,
-    NewOp, OpId, OpKind, OpMessage, PendingOp, QueuedOps,
+    CancelReport, ColourLabel, DroppedOp, HalfDoneMessage, HalfDoneOp, NewOp, OpId, OpKind,
+    OpMessage, PendingOp, QueuedOps,
 };
 pub use pgp_keys::{PgpKeyRow, WrappedPrivate};
 pub use push::PushSubscriptionRow;

@@ -6,12 +6,9 @@
 //!
 //! - **I1** a colour the user set is shown until the user clears it, an Undo or refusal takes it
 //!   back, or another client changes it;
-//! - **I2** a copy kept on this device disappears in a sync only on proof: the server holds the
-//!   label for good on every row of that copy (P1, P4), the connection that kept it has ended
-//!   (P2), and nothing is queued or owed for those rows (P3);
-//! - **I3** an upgrade keeps every copy (I2 then covers every later drop);
-//! - **I4** liveness: after two later full syncs, a copy the server holds for good on every row is
-//!   gone, and a remote clear then shows;
+//! - **I2** a sync never drops a copy kept on this device (dropping one on proof is #1129, which
+//!   brings back spec's P1–P4 and the liveness invariant I4);
+//! - **I3** an upgrade keeps every copy;
 //! - **I5** Undo or a refusal of a clear restores exactly where the label was (#1053).
 //!
 //! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
@@ -302,16 +299,6 @@ impl Harness {
         .expect("rows")
     }
 
-    fn owed(&self, row: usize) -> bool {
-        self.db()
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
-                [self.ids[row].0],
-                |r| r.get(0),
-            )
-            .unwrap_or(false)
-    }
-
     /// The copy kept on this device for `row`'s group, and the connection that kept it.
     fn kept(&self, row: usize, label: usize) -> (bool, Option<i64>) {
         let db = self.db();
@@ -354,24 +341,6 @@ impl Harness {
             .expect("read")
             .expect("row");
         header_has(&header, LABELS[label])
-    }
-
-    async fn server_has(&self, row: usize, label: usize) -> bool {
-        let (f, uid) = ROWS[row];
-        self.imap
-            .mailbox()
-            .permanent_flags(FOLDERS[f], uid)
-            .await
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case(LABELS[label].keyword()))
-    }
-
-    fn open_ids(&self) -> BTreeSet<i64> {
-        self.conns
-            .iter()
-            .flatten()
-            .map(|s| i64::try_from(s.id()).unwrap_or(i64::MAX))
-            .collect()
     }
 
     async fn open(&mut self, c: usize) {
@@ -489,7 +458,6 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 (r, l, k, s)
             })
             .collect();
-        let open_before = h.open_ids();
         match step.clone() {
             Step::LocalSet(row, label) | Step::LocalClear(row, label) => {
                 let on = matches!(step, Step::LocalSet(..));
@@ -598,30 +566,13 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
             }
         }
 
-        // I2: a copy that disappeared in a sync is gone only on proof.
+        // I2: a sync never drops a copy kept on this device (#1129 brings the drop on proof).
         if let Step::Sync(..) = step {
-            for (r, l, was, session) in &kept_before {
-                if *was && !h.kept(*r, *l).0 {
-                    for g in group(*r) {
-                        prop_assert!(
-                            h.server_has(g, *l).await,
-                            "I2/P1+P4: step {i} {step:?} dropped label {l} of row {r}'s copy, but the server doesn't hold it for good on row {g}"
-                        );
-                        let queued = h.ops().iter().any(|o| {
-                            o.message == h.ids[g].0
-                                && o.keyword
-                                    .as_deref()
-                                    .is_some_and(|k| k.eq_ignore_ascii_case(LABELS[*l].keyword()))
-                        });
-                        prop_assert!(!queued, "I2/P3: step {i} {step:?} dropped label {l} of row {r}'s copy with an op queued on row {g}");
-                    }
-                    if let Some(k) = session {
-                        prop_assert!(
-                            !open_before.contains(k),
-                            "I2/P2: step {i} {step:?} dropped label {l} of row {r}'s copy while the connection that kept it ({k}) was still open"
-                        );
-                    }
-                }
+            for (r, l, was, _) in &kept_before {
+                prop_assert!(
+                    !(*was && !h.kept(*r, *l).0),
+                    "I2: step {i} {step:?} dropped label {l} of row {r}'s copy kept on this device"
+                );
             }
         }
         // I1: a colour the user set is shown.
@@ -635,33 +586,6 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
         }
     }
 
-    // I4: two later full syncs drop a copy the server holds for good on every row of it, with
-    // nothing queued or owed; a remote clear then shows.
-    for c in 0..2 {
-        h.close(c, false).await;
-    }
-    for round in 0..2 {
-        h.open(0).await;
-        for f in 0..FOLDERS.len() {
-            h.sync(0, f).await;
-        }
-        if round == 0 {
-            h.close(0, false).await;
-        }
-    }
-    for row in [0usize, 2] {
-        for l in 0..LABELS.len() {
-            if !h.kept(row, l).0 {
-                continue;
-            }
-            let mut proven = true;
-            for g in group(row) {
-                let queued = h.ops().iter().any(|o| o.message == h.ids[g].0);
-                proven &= h.server_has(g, l).await && !queued && !h.owed(g);
-            }
-            prop_assert!(!proven, "I4: row {row}'s copy of label {l} is still kept after two later syncs, though the server holds it for good");
-        }
-    }
     for c in 0..2 {
         h.close(c, false).await;
     }

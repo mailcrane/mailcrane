@@ -102,24 +102,9 @@ pub struct Session {
     id: u64,
 }
 
-/// The connections of this process that are open now, by [`Session::id`]
-/// (#1112): what a server keeps for a session only lasts while that session
-/// does, so a colour kept on this device is proven only once the connection
-/// that kept it has ended.
-static OPEN_SESSIONS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-
-/// Whether the connection numbered `id` is open in this process now. An id
-/// from an earlier run of the app is never open.
-pub fn session_is_open(id: u64) -> bool {
-    OPEN_SESSIONS
-        .lock()
-        .map(|open| open.contains(&id))
-        .unwrap_or(true)
-}
-
 /// A number for a new connection: different from every other connection this
 /// process makes and, with the start time mixed in, from a past run's (#1023).
-/// It fits in an `i64`. The connection counts as open until it's dropped.
+/// It fits in an `i64`.
 fn next_session_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
@@ -132,20 +117,7 @@ fn next_session_id() -> u64 {
             .unwrap_or(0);
         u64::try_from(micros).unwrap_or(0).wrapping_shl(12)
     });
-    let id = base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) & (i64::MAX as u64);
-    if let Ok(mut open) = OPEN_SESSIONS.lock() {
-        open.push(id);
-    }
-    id
-}
-
-impl Drop for Session {
-    /// The connection ends (logout consumes the session too): no longer open.
-    fn drop(&mut self) {
-        if let Ok(mut open) = OPEN_SESSIONS.lock() {
-            open.retain(|id| *id != self.id);
-        }
-    }
+    base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) & (i64::MAX as u64)
 }
 
 impl std::fmt::Debug for Session {
