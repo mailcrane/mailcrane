@@ -149,10 +149,10 @@ fun MessageScreen(
     val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
     val sent by rememberUpdatedState(onUnsubscribeSent)
     val composeTo by rememberUpdatedState(onComposeTo)
-    val ready = state as? MessageState.Ready
-    val mailto = ready?.unsubscribe?.mailto
+    val shown = state as? MessageState.Ready
+    val mailto = shown?.unsubscribe?.mailto
     val unsubscribeEmail =
-        if (mailto != null && accountLabel != null && folders.any { it.id == ready.message.folderId }) {
+        if (mailto != null && accountLabel != null && folders.any { it.id == shown.message.folderId }) {
             val prefill = ComposePrefill(mailto.address, mailto.subject ?: "unsubscribe", mailto.body ?: "")
             UnsubscribeEmail(
                 from = accountLabel,

@@ -25,7 +25,7 @@ import app.mailcrane.core.UnsubscribeInfo
  * An unsubscribe email that can be sent straight away from account [from] (#1057): the dialog's Send calls
  * [onSend]; Edit first calls [onEdit] (compose, as before).
  */
-internal data class UnsubscribeEmail(
+data class UnsubscribeEmail(
     val from: String,
     val onSend: () -> Unit,
     val onEdit: () -> Unit,
