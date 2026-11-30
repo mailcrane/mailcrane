@@ -81,7 +81,7 @@ jobs:
           tar -xzf /tmp/lychee.tar.gz -C /tmp
           sudo install /tmp/lychee-x86_64-unknown-linux-gnu/lychee /usr/local/bin/lychee
       # The roadmap page reads the app board (#1065), which GITHUB_TOKEN can't: a short-lived token from the
-      # roadmap app, organisation projects read only. Never on a pull_request run (code under review must not
+      # roadmap app, read only (organisation projects, issues, pull requests). Never on a pull_request run (code under review must not
       # hold it); without it, update_roadmap.py keeps the saved snapshot and the build goes on.
       - name: Roadmap app token (organisation projects, read)
         id: roadmap-app
@@ -94,6 +94,10 @@ jobs:
           owner: mailcrane
           repositories: mailcrane
           permission-organization-projects: read
+          # The board's items resolve to issues (and PRs) only with read on them; without it their content
+          # comes back null, and update_roadmap.py refuses the read and keeps the old snapshot (review, #1140).
+          permission-issues: read
+          permission-pull-requests: read
       - name: Refresh roadmap snapshot
         env:
           GITHUB_TOKEN: ${{ github.token }}
