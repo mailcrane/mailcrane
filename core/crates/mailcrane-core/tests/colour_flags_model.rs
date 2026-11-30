@@ -37,7 +37,8 @@ const USER: &str = "alice@example.org";
 const PASSWORD: &str = "s3cret-value";
 const LABELS: [ColourLabel; 2] = [ColourLabel::Important, ColourLabel::Work];
 const FOLDERS: [&str; 2] = ["INBOX", "Archive"];
-/// Row → (folder index, UID). Rows 0 and 1 share a Message-ID; row 2 has none.
+/// Row → (folder index, UID). Rows 0 and 1 share a Message-ID; row 2 has none in its header, so
+/// the fake server's ENVELOPE gives it its own (`<INBOX.2@example.org>`).
 const ROWS: [(usize, u32); 3] = [(0, 1), (1, 1), (0, 2)];
 const NOW: i64 = 1_800_000_000;
 
@@ -351,20 +352,34 @@ impl Harness {
     fn kept(&self, row: usize, label: usize) -> (bool, Option<i64>) {
         let db = self.db();
         let keyword = LABELS[label].keyword();
-        let (json, session): (String, Option<i64>) = if row < 2 {
-            db.query_row(
-                "SELECT keywords_json, json_extract(kept_sessions_json, '$.\"' || lower(?1) || '\"')                  FROM local_colours WHERE message_id_header = 'shared@example.org'",
-                [keyword],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        // The store keeps a copy by Message-ID when the row has one (the fake server gives a
+        // message without one `<folder.uid@example.org>`, so row 2 has its own), and on the row
+        // itself only without one (#1230).
+        let header: Option<String> = db
+            .query_row(
+                "SELECT message_id_header FROM messages WHERE id = ?1",
+                [self.ids[row].0],
+                |r| r.get(0),
             )
-            .unwrap_or_else(|_| ("[]".into(), None))
-        } else {
-            db.query_row(
-                "SELECT local_keywords_json,                  json_extract(local_kept_sessions_json, '$.\"' || lower(?2) || '\"')                  FROM messages WHERE id = ?1",
-                rusqlite::params![self.ids[row].0, keyword],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or_else(|_| ("[]".into(), None))
+            .ok()
+            .flatten()
+            .filter(|h: &String| !h.is_empty())
+            .or_else(|| (row < 2).then(|| "shared@example.org".to_owned()));
+        let (json, session): (String, Option<i64>) = match header {
+            Some(header) => db
+                .query_row(
+                    "SELECT keywords_json, json_extract(kept_sessions_json, '$.\"' || lower(?1) || '\"')                      FROM local_colours WHERE message_id_header = ?2",
+                    rusqlite::params![keyword, header],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| ("[]".into(), None)),
+            None => db
+                .query_row(
+                    "SELECT local_keywords_json,                      json_extract(local_kept_sessions_json, '$.\"' || lower(?2) || '\"')                      FROM messages WHERE id = ?1",
+                    rusqlite::params![self.ids[row].0, keyword],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| ("[]".into(), None)),
         };
         (
             json.to_ascii_lowercase()
