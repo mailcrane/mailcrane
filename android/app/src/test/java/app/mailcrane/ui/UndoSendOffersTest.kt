@@ -34,6 +34,13 @@ class UndoSendOffersTest {
 
     private val showing: String? get() = snackbar.currentSnackbarData?.visuals?.message
 
+    // With the clock stopped nothing recomposes by itself, so a changed offer reaches UndoSendOffers only on the
+    // next frame (16 ms: far inside each 10 s offer).
+    private fun frame() {
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+    }
+
     @Before
     fun show() {
         // The clock stands still: each Undo stays on screen until it is tapped or replaced.
@@ -54,14 +61,14 @@ class UndoSendOffersTest {
     @Test
     fun anUndoTappedAsASecondSendArrivesStillUndoesTheFirst() {
         compose.runOnIdle { undoable = first }
-        compose.waitForIdle()
+        frame()
         compose.runOnIdle { assertEquals("Sending", showing) }
         // The tap and the second send's result in the same frame.
         compose.runOnIdle {
             snackbar.currentSnackbarData!!.performAction()
             undoable = second
         }
-        compose.waitForIdle()
+        frame()
         compose.runOnIdle {
             assertEquals("the tapped Undo still runs", listOf(1L), undone)
             assertEquals("and the second send's Undo shows", "Sending", showing)
@@ -69,7 +76,7 @@ class UndoSendOffersTest {
         }
         // The second keeps its own Undo.
         compose.runOnIdle { snackbar.currentSnackbarData!!.performAction() }
-        compose.waitForIdle()
+        frame()
         compose.runOnIdle {
             assertEquals(listOf(1L, 2L), undone)
             assertNull(showing)
@@ -80,11 +87,11 @@ class UndoSendOffersTest {
     @Test
     fun aSecondSendReplacesTheFirstsUndoWhichThenJustGoes() {
         compose.runOnIdle { undoable = first }
-        compose.waitForIdle()
+        frame()
         compose.runOnIdle { undoable = second }
-        compose.waitForIdle()
+        frame()
         compose.runOnIdle { snackbar.currentSnackbarData!!.performAction() }
-        compose.waitForIdle()
+        frame()
         compose.runOnIdle {
             assertEquals("Undo takes back the newest send, never the replaced one", listOf(2L), undone)
             assertNull(undoable)
