@@ -93,7 +93,13 @@ internal class FakeThreadCore : MailboxCore {
         }
     }
 
-    override suspend fun undoAction(messageId: Long) = true
+    /** The messages Undo was asked for. */
+    val undoAsked = mutableListOf<Long>()
+
+    override suspend fun undoAction(messageId: Long): Boolean {
+        undoAsked += messageId
+        return true
+    }
 
     override suspend fun listFolders(accountId: Long): List<FolderSummary> {
         foldersAsked += accountId
@@ -174,6 +180,20 @@ class ConversationViewModelTest {
 
     @After
     fun tearDown() = Dispatchers.resetMain()
+
+    /** #1135: asked twice for one offer (the tap's click, then the snackbar's coroutine), Undo runs once. */
+    @Test
+    fun anUndoAskedTwiceRunsOnceAndIsNoLongerOffered() =
+        runTest {
+            val core = FakeThreadCore()
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.swipe(threadMessage(2), SwipeAction.DELETE)
+            val offer = vm.undo.value.offer!!
+            vm.undoOnce(offer)
+            vm.undoOnce(offer)
+            assertEquals(listOf(2L), core.undoAsked)
+            assertNull("not offered again after a rotation", vm.undo.value.offer)
+        }
 
     @Test
     fun aDeleteSwipeRunsThroughTheCoreAndOffersUndoOnce() =

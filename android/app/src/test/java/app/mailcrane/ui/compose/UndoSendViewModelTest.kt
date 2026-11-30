@@ -10,21 +10,28 @@ import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendResult
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-private class FakeUndoCore(
+/** [cancelPending] gives [waiting], or what [gate] completes with once it does; [saveDraft] gives [newDraftId]. */
+internal class FakeUndoCore(
     val waiting: ComposeDraft?,
+    private val newDraftId: Long = 31,
+    private val gate: CompletableDeferred<ComposeDraft?>? = null,
 ) : ComposeCore {
     val saved = mutableListOf<ComposeDraft>()
+
+    /** The outbox ids Undo was asked for. */
+    val cancelled = mutableListOf<Long>()
 
     override suspend fun scheduleMessage(
         draft: ComposeDraft,
@@ -41,14 +48,17 @@ private class FakeUndoCore(
 
     val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
 
-    override suspend fun cancelPending(outboxId: Long) = waiting
+    override suspend fun cancelPending(outboxId: Long): ComposeDraft? {
+        cancelled += outboxId
+        return if (gate != null) gate.await() else waiting
+    }
 
     override suspend fun saveDraft(
         draftId: Long?,
         draft: ComposeDraft,
     ): Long {
         saved += draft
-        return 31
+        return newDraftId
     }
 
     override suspend fun enqueueWithDelay(
@@ -112,29 +122,48 @@ class UndoSendViewModelTest {
     @After
     fun tearDown() = Dispatchers.resetMain()
 
-    @Test
-    fun undoReopensTheMessageAsADraftExactlyAsItWas() {
-        val waiting =
-            ComposeDraft(
-                1,
-                listOf("bob@example.net"),
-                emptyList(),
-                listOf("c@example.com"),
-                "Oops",
-                "Body",
-                priority = Priority.NORMAL,
-            )
-        val core = FakeUndoCore(waiting)
-        var opened: Long? = null
-        UndoSendViewModel(core).undo(77, onDraft = { opened = it }, onTooLate = {})
-        assertEquals(31L, opened)
-        assertEquals(listOf(waiting), core.saved)
-    }
+    private val waiting =
+        ComposeDraft(
+            1,
+            listOf("bob@example.net"),
+            emptyList(),
+            listOf("c@example.com"),
+            "Oops",
+            "Body",
+            priority = Priority.NORMAL,
+        )
 
     @Test
-    fun tooLateSaysSo() {
-        var late = false
-        UndoSendViewModel(FakeUndoCore(null)).undo(77, onDraft = {}, onTooLate = { late = true })
-        assertTrue(late)
-    }
+    fun undoReopensTheMessageAsADraftExactlyAsItWas() =
+        runTest {
+            val core = FakeUndoCore(waiting)
+            val vm = UndoSendViewModel(core)
+            vm.undo(77)
+            assertEquals(listOf(UndoResult.Draft(31)), vm.results.value)
+            assertEquals(listOf(waiting), core.saved)
+            vm.resultShown()
+            assertEquals("applied once", emptyList<UndoResult>(), vm.results.value)
+        }
+
+    @Test
+    fun tooLateSaysSo() =
+        runTest {
+            val vm = UndoSendViewModel(FakeUndoCore(null))
+            vm.undo(77)
+            assertEquals(listOf(UndoResult.TooLate), vm.results.value)
+        }
+
+    /** #1135: the tap's click and the snackbar's coroutine both ask; the message is taken back once. */
+    @Test
+    fun askedTwiceForOneSendItRunsOnce() =
+        runTest {
+            val core = FakeUndoCore(waiting)
+            val vm = UndoSendViewModel(core)
+            vm.undo(77)
+            vm.undo(77)
+            assertEquals(listOf(77L), core.cancelled)
+            assertEquals("one result only", listOf(UndoResult.Draft(31)), vm.results.value)
+            vm.undo(78)
+            assertEquals("another send has its own Undo", listOf(77L, 78L), core.cancelled)
+        }
 }

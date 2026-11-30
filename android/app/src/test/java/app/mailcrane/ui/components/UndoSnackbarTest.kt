@@ -44,7 +44,7 @@ class UndoSnackbarTest {
                 followUndoOffers(
                     offers = offers,
                     timeLeft = { undoTimeLeft(it.at, scope.testScheduler.currentTime, WINDOW) },
-                    show = { offer, left -> snackbar.showUndo(offer.text, "Undo", left) },
+                    show = { offer, left -> snackbar.showUndo(offer.text, "Undo", left, offer) },
                     onUndo = { undone += it },
                     onDone = {
                         done += it

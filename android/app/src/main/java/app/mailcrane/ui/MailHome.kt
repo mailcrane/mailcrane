@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
+import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
@@ -44,6 +44,7 @@ import app.mailcrane.ui.compose.ComposeResult
 import app.mailcrane.ui.compose.ComposeScreen
 import app.mailcrane.ui.compose.DraftRequest
 import app.mailcrane.ui.compose.ReplyRequest
+import app.mailcrane.ui.compose.UndoResult
 import app.mailcrane.ui.compose.UndoSendViewModel
 import app.mailcrane.ui.compose.formatSendAt
 import app.mailcrane.ui.folders.MailboxScreen
@@ -94,23 +95,23 @@ fun MailHome(
         notes = undoNotes,
         message = resources.getString(R.string.undo_send_sending),
         actionLabel = resources.getString(R.string.undo_send_undo),
-        onUndo = { pending ->
-            undoer.undo(
-                outboxId = pending.outboxId,
-                onDraft = {
-                    if (composing) {
-                        // A second Undo while Compose has the first back open (#1113 review): swapping
-                        // the draft would drop what the user is typing, so this one stays in Drafts.
-                        undoNotes.value += resources.getString(R.string.undo_send_kept_in_drafts)
-                    } else {
-                        draft = DraftRequest(draftId = it)
-                        reply = null
-                        composing = true
-                    }
-                },
-                onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
-            )
+        onUndo = { undoer.undo(it.outboxId) },
+    )
+    // Applied to this composition's state, even for an Undo tapped before a rotation (#1135).
+    UndoSendResults(
+        undoer = undoer,
+        onDraft = {
+            if (composing) {
+                // A second Undo while Compose has the first back open (#1113 review): swapping
+                // the draft would drop what the user is typing, so this one stays in Drafts.
+                undoNotes.value += resources.getString(R.string.undo_send_kept_in_drafts)
+            } else {
+                draft = DraftRequest(draftId = it)
+                reply = null
+                composing = true
+            }
         },
+        onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
     )
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
     val showResult: (ComposeResult) -> Unit = { result ->
@@ -212,12 +213,15 @@ fun MailHome(
             },
         )
         // Just above the keyboard while composing (the app is edge to edge), above the mailbox's button otherwise.
-        SnackbarHost(
-            undoSnackbar,
-            Modifier
-                .align(Alignment.BottomCenter)
-                .imePadding()
-                .padding(bottom = if (composing) 8.dp else 88.dp),
+        UndoSendSnackbarHost(
+            snackbar = undoSnackbar,
+            offer = undoable,
+            onUndo = { undoer.undo(it.outboxId) },
+            modifier =
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .imePadding()
+                    .padding(bottom = if (composing) 8.dp else 88.dp),
         )
     }
 }
@@ -292,7 +296,8 @@ internal fun UndoSendOffers(
         followUndoOffers(
             offers = snapshotFlow { holder.value },
             timeLeft = { it.timeLeft(clock()) },
-            show = { _, timeLeft -> snackbar.showUndo(texts.first, texts.second, timeLeft) },
+            show = { pending, timeLeft -> snackbar.showUndo(texts.first, texts.second, timeLeft, pending) },
+            // Nothing when the tap's click already undid it (UndoSendSnackbarHost, #1135).
             onUndo = { undo(it) },
             // Only that very offer: a newer send that replaced it keeps its own.
             onDone = { if (holder.value == it) holder.value = null },
@@ -308,6 +313,56 @@ internal fun UndoSendOffers(
             val next = snapshotFlow { notesHolder.value.firstOrNull() }.filterNotNull().first()
             snackbar.showSnackbar(next)
             notesHolder.value = notesHolder.value.drop(1)
+        }
+    }
+}
+
+/**
+ * The Undo send snackbar's host: an Undo tapped starts [onUndo] at the click, so a rotation in the same frame can't
+ * lose it, and clears [offer] if it still holds that send, so the new screen doesn't offer it again (#1135).
+ */
+@Composable
+internal fun UndoSendSnackbarHost(
+    snackbar: SnackbarHostState,
+    offer: MutableState<PendingSend?>,
+    onUndo: (PendingSend) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val holder by rememberUpdatedState(offer)
+    val undo by rememberUpdatedState(onUndo)
+    UndoSnackbarHost(
+        state = snackbar,
+        onTapped = { tapped ->
+            if (tapped is PendingSend) {
+                undo(tapped)
+                if (holder.value == tapped) holder.value = null
+            }
+        },
+        modifier = modifier,
+    )
+}
+
+/**
+ * What became of each Undo send, applied by whichever composition is on screen when it comes: one started before a
+ * rotation reaches the new screen's state, not the gone one's (#1135). A process death between the tap and the
+ * result isn't covered: the core either reopened the draft (it's in Drafts) or the message went.
+ */
+@Composable
+internal fun UndoSendResults(
+    undoer: UndoSendViewModel,
+    onDraft: (Long) -> Unit,
+    onTooLate: () -> Unit,
+) {
+    val draft by rememberUpdatedState(onDraft)
+    val tooLate by rememberUpdatedState(onTooLate)
+    LaunchedEffect(undoer) {
+        undoer.results.collect { pending ->
+            // Applied and marked in one go, with no suspension between: a rotation can't drop one half done.
+            when (val next = pending.firstOrNull() ?: return@collect) {
+                is UndoResult.Draft -> draft(next.draftId)
+                UndoResult.TooLate -> tooLate()
+            }
+            undoer.resultShown()
         }
     }
 }

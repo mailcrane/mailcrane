@@ -1,9 +1,22 @@
 package app.mailcrane.ui.components
 
 import android.os.SystemClock
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDefaults
 import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SnackbarVisuals
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -44,27 +57,71 @@ fun undoTimeLeft(
     return if (elapsed < 0) 0 else (windowMs - elapsed).coerceIn(0, windowMs)
 }
 
+/** An Undo snackbar's text, carrying the [offer] it undoes, so [UndoSnackbarHost] can say which one was tapped. */
+class UndoVisuals(
+    override val message: String,
+    override val actionLabel: String,
+    val offer: Any,
+) : SnackbarVisuals {
+    override val withDismissAction: Boolean get() = false
+    override val duration: SnackbarDuration get() = SnackbarDuration.Indefinite
+}
+
 /**
- * Shows [message] with an Undo action for [timeLeftMs] at most; true if Undo was tapped. Nothing is shown
- * when no time is left.
+ * Shows [message] with an Undo action for [offer], for [timeLeftMs] at most; true if Undo was tapped. Nothing is
+ * shown when no time is left.
  */
 suspend fun SnackbarHostState.showUndo(
     message: String,
     actionLabel: String,
     timeLeftMs: Long,
+    offer: Any,
 ): Boolean {
     if (timeLeftMs <= 0) return false
-    val result =
-        withTimeoutOrNull(timeLeftMs) {
-            showSnackbar(message = message, actionLabel = actionLabel, duration = SnackbarDuration.Indefinite)
-        }
+    val result = withTimeoutOrNull(timeLeftMs) { showSnackbar(UndoVisuals(message, actionLabel, offer)) }
     return result == SnackbarResult.ActionPerformed
+}
+
+/**
+ * A [SnackbarHost] whose Undo action calls [onTapped] with the tapped offer at the click itself, before the
+ * snackbar's coroutine hears of it (#1135). A rotation in the same frame cancels that coroutine after the tap, and
+ * the tap would be lost, so [onTapped] must start the undo (once per offer: [followUndoOffers]' `onUndo` runs it
+ * again when not cancelled). Other snackbars show as the default host shows them.
+ */
+@Composable
+fun UndoSnackbarHost(
+    state: SnackbarHostState,
+    onTapped: (offer: Any) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tapped by rememberUpdatedState(onTapped)
+    SnackbarHost(state, modifier) { data ->
+        val visuals = data.visuals
+        if (visuals !is UndoVisuals) {
+            Snackbar(data)
+        } else {
+            // As Snackbar(data) lays out its action, with the tap told first.
+            Snackbar(
+                modifier = Modifier.padding(12.dp),
+                action = {
+                    TextButton(
+                        colors = ButtonDefaults.textButtonColors(contentColor = SnackbarDefaults.actionColor),
+                        onClick = {
+                            tapped(visuals.offer)
+                            data.performAction()
+                        },
+                    ) { Text(visuals.actionLabel) }
+                },
+            ) { Text(visuals.message) }
+        }
+    }
 }
 
 /**
  * Shows the newest Undo [offers] holds, as most mail apps do: a newer offer replaces one still on screen
  * (whose action then just goes ahead), and each is shown only for [timeLeft] of its own window (#656).
- * [show] returns true if Undo was tapped; [onUndo] then undoes that offer's own action. [onDone] runs
+ * [show] returns true if Undo was tapped; [onUndo] then undoes that offer's own action, unless the tap's click
+ * already did ([UndoSnackbarHost]: [onUndo] must do nothing for an offer already undone, #1135). [onDone] runs
  * when an offer has been handled, Undo or not, replaced by a newer one included (so it must only clear
  * that very offer), but not when the screen left: an offer still in its window shows again for what is
  * left when the screen comes back.

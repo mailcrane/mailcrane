@@ -212,6 +212,23 @@ class MessageListViewModel
             _undoOffer.compareAndSet(offer, null)
         }
 
+        // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
+        private val undone = mutableSetOf<ListUndoOffer>()
+
+        /**
+         * The snackbar's Undo for [offer], run once however often it's asked: the tap's click asks first, so a
+         * rotation in the same frame can't lose it, and the snackbar's coroutine asks again when not cancelled
+         * (#1135). [offer] is no longer offered, so the screen after a rotation doesn't show it again.
+         */
+        fun undoOnce(offer: ListUndoOffer) {
+            if (!undone.add(offer)) return
+            undoOfferDone(offer)
+            when (offer) {
+                is UndoOffer -> undo(offer.messageId)
+                is BulkUndoOffer -> undoBulk(offer.messageIds)
+            }
+        }
+
         private val _notices = Channel<Int>(Channel.BUFFERED)
 
         // Said, never silent, but not an Undo offer: it mustn't replace a live Undo, nor be replaced by
