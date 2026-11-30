@@ -12,6 +12,9 @@
 # fleet's account and labelled fleet, and the PR's head is still the commit that
 # was recorded.
 #
+# A compare run (record-goldens.yml with compare=true, run name "Compare goldens",
+# #1081) records nothing, so it is skipped.
+#
 # Third-party actions are pinned to a commit SHA; the comment gives the version
 # it was taken from.
 name: Push goldens
@@ -28,6 +31,7 @@ jobs:
   push:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.display_title != 'Compare goldens' &&
       github.event.workflow_run.event == 'workflow_dispatch' &&
       github.event.workflow_run.head_branch != 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
