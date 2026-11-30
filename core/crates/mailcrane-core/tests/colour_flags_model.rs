@@ -756,3 +756,29 @@ fn review_3_one_rows_proof_doesnt_drop_the_shared_copy() {
         panic!("{e}");
     }
 }
+
+/// The soak's find (#1112, the lead's decision): another client clears a colour the user set; the
+/// app doesn't know yet, and the user clears it then sets it again. The set used to cancel the
+/// queued clear, so nothing was sent and the sync then showed the remote clear. Both are sent now,
+/// in order, so the colour the user set last stays.
+#[test]
+fn a_set_after_a_clear_is_sent_so_the_users_last_action_wins() {
+    let case = Case {
+        session_only: [false, false],
+        bump: false,
+        mode: 0,
+        upgrade_at: None,
+        steps: vec![
+            Step::LocalSet(1, 1),
+            Step::Replay(0, false),
+            Step::RemoteClear(1, 1),
+            Step::LocalClear(1, 1),
+            Step::LocalSet(1, 1),
+            Step::Replay(0, false),
+            Step::Sync(0, 1),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}

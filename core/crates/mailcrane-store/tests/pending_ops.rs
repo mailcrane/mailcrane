@@ -130,8 +130,10 @@ fn flag_action_applies_locally_and_queues() -> R {
     Ok(())
 }
 
+/// #1112 (the lead's decision): an opposite action queued behind an untried one doesn't cancel
+/// it; both are sent, in order, so the last one wins on the server too.
 #[test]
-fn opposite_actions_cancel_out_before_replay() -> R {
+fn opposite_actions_are_both_queued_and_the_last_wins() -> R {
     let f = fixture(Store::open_in_memory()?)?;
     let first = f.messages[0];
     f.store
@@ -139,9 +141,19 @@ fn opposite_actions_cancel_out_before_replay() -> R {
     let again = f
         .store
         .queue_op(f.account, OpKind::MarkUnread, f.inbox, None, &[first], 101)?;
-    assert_eq!(again, None);
-    assert!(!seen(&f.store, first)?);
-    assert!(f.store.pending_ops(f.account)?.is_empty());
+    assert!(again.is_some(), "queued, not cancelled");
+    assert!(!seen(&f.store, first)?, "the last action shows");
+    let kinds: Vec<OpKind> = f
+        .store
+        .pending_ops(f.account)?
+        .into_iter()
+        .map(|o| o.kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        [OpKind::MarkRead, OpKind::MarkUnread],
+        "sent in order"
+    );
     Ok(())
 }
 
@@ -167,8 +179,9 @@ fn an_action_already_tried_is_not_cancelled() -> R {
     Ok(())
 }
 
+/// #1112: an opposite action on one message of a shared action is queued after it.
 #[test]
-fn only_the_cancelled_message_leaves_a_shared_action() -> R {
+fn an_opposite_action_on_one_message_of_a_shared_action_is_queued_after_it() -> R {
     let f = fixture(Store::open_in_memory()?)?;
     let (a, b) = (f.messages[0], f.messages[1]);
     f.store
@@ -176,8 +189,9 @@ fn only_the_cancelled_message_leaves_a_shared_action() -> R {
     f.store
         .queue_op(f.account, OpKind::MarkUnread, f.inbox, None, &[a], 101)?;
     let ops = f.store.pending_ops(f.account)?;
-    assert_eq!(ops.len(), 1);
-    assert_eq!(ops[0].messages, vec![b]);
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].messages, vec![a, b]);
+    assert_eq!(ops[1].messages, vec![a]);
     Ok(())
 }
 
@@ -852,11 +866,12 @@ fn kept(store: &Store, message: MessageId) -> Result<String, Box<dyn std::error:
         .local_keywords_json)
 }
 
-/// #999: a colour kept on this phone, cleared and then set again before
-/// replay (the two ops cancel), is still kept here; so after Undo, and after
-/// the server refuses the clear. One never kept here doesn't become kept.
+/// #999, #1112: a colour kept on this phone, cleared and then set again before replay, shows
+/// again at once (both ops are queued and sent in order); Undo of the set hides it again, Undo of
+/// the clear brings the kept copy back, and a refused clear does too. One never kept here doesn't
+/// become kept.
 #[test]
-fn a_kept_colour_cleared_and_set_again_before_replay_stays_kept() -> R {
+fn a_kept_colour_cleared_and_set_again_before_replay_shows_again() -> R {
     use mailcrane_store::ColourLabel::{Later, Work};
     let f = fixture(Store::open_in_memory()?)?;
     let m = f.messages[0];
@@ -864,24 +879,24 @@ fn a_kept_colour_cleared_and_set_again_before_replay_stays_kept() -> R {
     f.store.set_local_colour(f.inbox, &[m], Work, true)?;
 
     assert!(op(OpKind::RemoveKeyword(Work), 100)?.is_some());
+    assert!(!shows(&f.store, m.message_id, Work)?, "hidden at once");
     assert!(
-        !kept(&f.store, m.message_id)?.contains("$label2"),
-        "hidden at once"
+        op(OpKind::AddKeyword(Work), 101)?.is_some(),
+        "queued after the clear"
     );
+    assert!(shows(&f.store, m.message_id, Work)?, "set again");
     assert!(
-        op(OpKind::AddKeyword(Work), 101)?.is_none(),
-        "the two cancel"
+        f.store.cancel_queued(m.message_id)?.is_some(),
+        "Undo of the set"
+    );
+    assert!(!shows(&f.store, m.message_id, Work)?, "back to cleared");
+    assert!(
+        f.store.cancel_queued(m.message_id)?.is_some(),
+        "Undo of the clear"
     );
     assert!(
         kept(&f.store, m.message_id)?.contains("$label2"),
-        "set again"
-    );
-
-    op(OpKind::RemoveKeyword(Work), 102)?;
-    assert!(f.store.cancel_queued(m.message_id)?.is_some());
-    assert!(
-        kept(&f.store, m.message_id)?.contains("$label2"),
-        "after Undo"
+        "the kept copy is back"
     );
 
     let refused = op(OpKind::RemoveKeyword(Work), 103)?.ok_or("queued")?;
@@ -901,6 +916,10 @@ fn a_kept_colour_cleared_and_set_again_before_replay_stays_kept() -> R {
     assert!(
         !kept(&f.store, m.message_id)?.contains("$label5"),
         "never kept here"
+    );
+    assert!(
+        shows(&f.store, m.message_id, Later)?,
+        "the last action, set, shows"
     );
     Ok(())
 }
@@ -926,7 +945,7 @@ fn a_kept_colour_without_a_message_id_survives_a_clear_and_a_set() -> R {
         &[m],
         100,
     )?;
-    assert!(!kept(&f.store, m.message_id)?.contains("$label2"));
+    assert!(!shows(&f.store, m.message_id, Work)?);
     f.store.queue_op(
         f.account,
         OpKind::AddKeyword(Work),
@@ -935,7 +954,8 @@ fn a_kept_colour_without_a_message_id_survives_a_clear_and_a_set() -> R {
         &[m],
         101,
     )?;
-    assert!(kept(&f.store, m.message_id)?.contains("$label2"));
+    // #1112: queued after the clear, and shown at once.
+    assert!(shows(&f.store, m.message_id, Work)?);
     Ok(())
 }
 
@@ -1010,17 +1030,13 @@ fn copies_of_a_message_share_the_kept_colour_through_a_clear_and_a_set() -> R {
         &[archive_copy],
         102,
     )?;
-    assert!(
-        kept(&f.store, archive_copy.message_id)?.contains("$label2"),
-        "set again"
-    );
-    assert!(
-        kept(&f.store, inbox_copy.message_id)?.contains("$label2"),
-        "on both copies"
-    );
-    assert!(
-        f.store.cancel_queued(inbox_copy.message_id)?.is_none(),
-        "the other clear went too"
+    // #1112: the set is queued after both clears and shows on the copy it was set on; the kept
+    // copy comes back for both when replay keeps it again.
+    assert!(shows(&f.store, archive_copy.message_id, Work)?, "set again");
+    assert_eq!(
+        f.store.pending_ops(f.account)?.len(),
+        3,
+        "both clears and the set are sent"
     );
     Ok(())
 }
@@ -1125,8 +1141,7 @@ fn undoing_a_clear_restores_only_where_the_colour_was() -> R {
     check(server, true, false, "a server colour, after a refusal")?;
     check(both, true, true, "both, after a refusal")?;
 
-    // A set that cancels the clear (the same root cause): nothing reaches the server, so the
-    // mirror is as before the clear.
+    // A set after the clear (#1112): queued, not a cancel, and shown at once.
     clear(device, 300)?;
     assert!(f
         .store
@@ -1138,13 +1153,11 @@ fn undoing_a_clear_restores_only_where_the_colour_was() -> R {
             &[device],
             301
         )?
-        .is_none());
-    check(
-        device,
-        false,
-        true,
-        "a device-only colour, cleared and set again",
-    )?;
+        .is_some());
+    assert!(
+        shows(&f.store, device.message_id, Work)?,
+        "a device-only colour, cleared and set again"
+    );
     Ok(())
 }
 
@@ -1264,4 +1277,23 @@ fn kept_colour_candidates_and_their_drop() -> R {
     f.store.drop_kept_colour(alone)?;
     assert!(!kept(&f.store, headerless.message_id)?.contains("$label2"));
     Ok(())
+}
+
+/// Whether `message` shows colour `label`: in the server mirror or kept on this device.
+fn shows(
+    store: &Store,
+    message: MessageId,
+    label: mailcrane_store::ColourLabel,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let row = store.get_message_header(message)?.ok_or("exists")?;
+    let keyword = label.keyword().to_ascii_lowercase();
+    Ok(row
+        .details
+        .keywords_json
+        .to_ascii_lowercase()
+        .contains(&keyword)
+        || row
+            .local_keywords_json
+            .to_ascii_lowercase()
+            .contains(&keyword))
 }

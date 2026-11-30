@@ -491,21 +491,22 @@ async fn a_copy_fallback_interrupted_after_copy_does_not_copy_again() {
     assert_eq!(server_uids(&imap, "INBOX").await, [2, 3]);
 }
 
+/// #1112: read then unread before replay sends both, in order, so the last one wins on the
+/// server too (another client may have changed it in between).
 #[tokio::test]
-async fn read_then_unread_before_replay_sends_nothing() {
+async fn read_then_unread_before_replay_sends_both_in_order() {
     let imap = fake(&[], &[]).await;
     let s = setup(&imap, Store::open_in_memory().expect("store")).await;
     let events = Events::default();
     act(&s, 1, Action::MarkRead, &events);
     let second = act(&s, 1, Action::MarkUnread, &events);
-    assert!(!second.queued);
-    let before = imap.received_commands().await.len();
+    assert!(second.queued);
     let report = replay_now(&imap, &s, &events, NOW).await;
-    assert_eq!(report.done, 0);
-    let received = imap.received_commands().await;
+    assert_eq!(report.done, 2);
+    let flags = server_flags(&imap, "INBOX", 1).await;
     assert!(
-        !received[before..].iter().any(|c| c == "UID STORE"),
-        "{received:?}"
+        !flags.iter().any(|f| f == "\\Seen"),
+        "unread, the last action: {flags:?}"
     );
 }
 
