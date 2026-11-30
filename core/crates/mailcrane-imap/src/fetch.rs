@@ -14,11 +14,8 @@ use crate::session::{expect_ok, Session};
 /// 44 KiB, under the 64 KiB line limit. Keep it below `max_line / 11`.
 pub const SEARCH_WINDOW: u32 = 4096;
 
-/// Most keywords kept from `PERMANENTFLAGS` (#1000).
-const MAX_PERMANENT_KEYWORDS: usize = 4096;
-
 /// What `SELECT` told us about a folder (RFC 9051 §6.3.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SelectInfo {
     /// Number of messages.
@@ -35,10 +32,32 @@ pub struct SelectInfo {
     /// lists `\*`, or the server sent no `PERMANENTFLAGS`, in which case all
     /// flags can be changed permanently (RFC 9051 §7.1).
     pub custom_keywords: bool,
-    /// The keywords (not `\`-flags) `PERMANENTFLAGS` lists, lowercased: the
-    /// ones stored for good even without `\*`. Any other keyword may be
-    /// kept "for the remainder of the current session only" (RFC 9051 §7.1).
-    pub permanent_keywords: Vec<String>,
+    /// Which of the five colour keywords `$label1`..`$label5` `PERMANENTFLAGS`
+    /// lists (index 0 is `$label1`): those are stored for good even without
+    /// `\*`. Any other keyword may be kept "for the remainder of the current
+    /// session only" (RFC 9051 §7.1). Only these five are recorded (#1039), so
+    /// a long list cuts nothing off and the struct stays `Copy`.
+    pub permanent_labels: [bool; 5],
+}
+
+impl SelectInfo {
+    /// Whether `keyword` is stored for good in this folder: `\*`, or
+    /// `PERMANENTFLAGS` lists it (one of the five colour keywords; RFC 9051
+    /// keywords are case-insensitive).
+    pub fn keeps_keyword(&self, keyword: &str) -> bool {
+        self.custom_keywords
+            || label_index(keyword)
+                .and_then(|i| self.permanent_labels.get(i).copied())
+                .unwrap_or(false)
+    }
+}
+
+/// Which of `$label1`..`$label5` `keyword` is, exactly and ignoring case:
+/// `$label02` or `$label+2` is another atom (#1112 review).
+fn label_index(keyword: &str) -> Option<usize> {
+    ["$label1", "$label2", "$label3", "$label4", "$label5"]
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(keyword))
 }
 
 /// The result of fetching headers for a set of UIDs.
@@ -125,20 +144,22 @@ pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError
             .filter(|f| !f.is_empty())
     };
     let custom_keywords = permanent.is_none() || listed().any(|f| f == "\\*");
-    // Bounded, far above real lists: a server at its keyword limit lists
-    // every keyword in use (#1000 review); the line limit caps it anyway.
-    let permanent_keywords = listed()
-        .filter(|f| !f.starts_with('\\'))
-        .take(MAX_PERMANENT_KEYWORDS)
-        .map(str::to_ascii_lowercase)
-        .collect();
+    // Only the five colour keywords matter (#1039): every other one is
+    // skipped, however long the list (a server at its keyword limit lists
+    // every keyword in use, #1000 review).
+    let mut permanent_labels = [false; 5];
+    for i in listed().filter_map(label_index) {
+        if let Some(on) = permanent_labels.get_mut(i) {
+            *on = true;
+        }
+    }
     Ok(SelectInfo {
         exists,
         uidvalidity,
         uidnext,
         highestmodseq,
         custom_keywords,
-        permanent_keywords,
+        permanent_labels,
     })
 }
 
@@ -167,14 +188,14 @@ impl Session {
             .await?;
         expect_ok(&done)?;
         let info = select_info(&done.untagged)?;
-        self.selected = Some((raw_name.to_owned(), info.clone()));
+        self.selected = Some((raw_name.to_owned(), info));
         Ok(info)
     }
 
     /// What the `SELECT` of the folder selected now reported (with or without
     /// QRESYNC), or `None` when no folder is selected. No command is sent.
     pub fn selected_info(&self) -> Option<SelectInfo> {
-        self.selected.as_ref().map(|(_, info)| info.clone())
+        self.selected.as_ref().map(|(_, info)| *info)
     }
 
     /// Like [`Session::select`], but when `raw_name` is already the selected
@@ -185,7 +206,7 @@ impl Session {
     /// while the folder stays selected without ending the session.
     pub async fn select_reusing(&mut self, raw_name: &str) -> Result<SelectInfo, ImapError> {
         match &self.selected {
-            Some((name, info)) if name == raw_name => Ok(info.clone()),
+            Some((name, info)) if name == raw_name => Ok(*info),
             _ => self.select(raw_name).await,
         }
     }
@@ -645,8 +666,9 @@ mod tests {
         }
         let info = select_info(&untagged).expect("info");
         assert!(!info.custom_keywords);
-        assert_eq!(info.permanent_keywords.len(), 100);
-        assert!(info.permanent_keywords.iter().any(|k| k == "$label2"));
+        assert_eq!(info.permanent_labels, [false, true, false, false, false]);
+        assert!(info.keeps_keyword("$label2"));
+        assert!(!info.keeps_keyword("$label1"));
     }
 
     #[test]
@@ -661,14 +683,33 @@ mod tests {
         assert!(with("(\\*)"));
         assert!(!with("(\\Seen \\Flagged \\Deleted)"));
         assert!(!with("()"));
-        // #1000: the keywords listed are stored for good; others aren't.
+        // #1000, #1039: which colour keywords are stored for good.
         let listed = |flags: &str| {
             let mut u = base();
             u.push(code("PERMANENTFLAGS", Some(flags)));
-            select_info(&u).expect("info").permanent_keywords
+            select_info(&u).expect("info")
         };
-        assert_eq!(listed("(\\Seen $Label1 $junk)"), ["$label1", "$junk"]);
-        assert!(listed("(\\Seen \\Flagged \\*)").is_empty());
+        assert_eq!(
+            listed("(\\Seen $Label1 $junk)").permanent_labels,
+            [true, false, false, false, false]
+        );
+        assert!(listed("(\\Seen $LABEL2)").permanent_labels[1], "any case");
+        assert_eq!(
+            listed("(\\Seen \\Flagged \\*)").permanent_labels,
+            [false; 5]
+        );
+        assert!(
+            listed("(\\Seen \\Flagged \\*)").keeps_keyword("$label4"),
+            "\\* keeps all five"
+        );
+        assert!(!listed("($label0 $label6 $label10 $labelx)").keeps_keyword("$label1"));
+        // #1112 review: another atom with the same number isn't the label.
+        assert!(!listed("($label02 $label+1 $label0003)").keeps_keyword("$label2"));
+        assert!(!listed("($label02 $label+1)").keeps_keyword("$label1"));
+        // #1039: a listed `$label3` after 5,000 other keywords isn't cut off.
+        let junk: Vec<String> = (0..5000).map(|i| format!("$kw{i}")).collect();
+        let long = format!("({} $label3)", junk.join(" "));
+        assert!(listed(&long).keeps_keyword("$label3"));
         // Missing: every flag can be changed permanently (RFC 9051 §7.1).
         assert!(select_info(&base()).expect("info").custom_keywords);
     }

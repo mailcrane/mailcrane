@@ -82,6 +82,18 @@ struct MailboxInner {
     /// Armed by [`Mailbox::unreadable_flags_once`]: (UID, whether the broken
     /// response keeps its UID).
     unreadable: Vec<(u32, bool)>,
+    /// Folders whose new keywords the server keeps for the session only
+    /// (#1112): no `\*` in PERMANENTFLAGS, and a keyword a connection stores
+    /// is forgotten when that connection ends (RFC 9051 §7.1).
+    session_only: Vec<String>,
+    /// The keywords stored for a session only: (connection, folder, UID, keyword).
+    session_keywords: Vec<(u64, String, u32, String)>,
+    /// Whether forgetting a session's keywords bumps the messages' MODSEQ.
+    bump_on_session_end: bool,
+    /// Armed by [`Mailbox::refuse_next_keyword_store`].
+    refuse_keyword_store: bool,
+    /// Connections open now.
+    live_connections: usize,
 }
 
 impl Mailbox {
@@ -94,6 +106,11 @@ impl Mailbox {
             inner: Arc::new(Mutex::new(MailboxInner {
                 folders: map,
                 unreadable: Vec::new(),
+                session_only: Vec::new(),
+                session_keywords: Vec::new(),
+                bump_on_session_end: false,
+                refuse_keyword_store: false,
+                live_connections: 0,
             })),
             uidvalidity: Arc::new(AtomicU32::new(1)),
             notify: Arc::new(Notify::new()),
@@ -348,6 +365,137 @@ impl Mailbox {
     /// Adds (`add`) or removes `flag` on every message of `folder` whose UID
     /// `selected` accepts, raising mod-sequences of messages that changed.
     /// Returns false if the folder doesn't exist.
+    /// Makes `folder` keep new keywords for the session only (#1112): no `\*`
+    /// in its PERMANENTFLAGS, and a keyword a connection stores there is
+    /// forgotten when that connection logs out or drops (RFC 9051 §7.1).
+    pub async fn set_session_only(&self, folder: &str, on: bool) {
+        let mut inner = self.inner.lock().await;
+        inner.session_only.retain(|f| f != folder);
+        if on {
+            inner.session_only.push(folder.to_string());
+        }
+    }
+
+    /// Whether `folder` keeps new keywords for the session only.
+    pub async fn is_session_only(&self, folder: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .session_only
+            .iter()
+            .any(|f| f == folder)
+    }
+
+    /// Whether forgetting a session's keywords bumps the messages' MODSEQ. Off
+    /// by default: a keyword never stored for good doesn't "change".
+    pub async fn set_bump_modseq_on_session_end(&self, on: bool) {
+        self.inner.lock().await.bump_on_session_end = on;
+    }
+
+    /// The next `UID STORE +FLAGS ($labelN)` is answered `NO` and not carried out.
+    pub async fn refuse_next_keyword_store(&self) {
+        self.inner.lock().await.refuse_keyword_store = true;
+    }
+
+    /// Takes back an armed refusal that no STORE used: true if it was still armed.
+    pub async fn take_keyword_refusal(&self) -> bool {
+        std::mem::take(&mut self.inner.lock().await.refuse_keyword_store)
+    }
+
+    /// The flags `folder`'s message `uid` holds for good: its flags without
+    /// the keywords a connection stored for its session only (#1112).
+    pub async fn permanent_flags(&self, folder: &str, uid: u32) -> Vec<String> {
+        let inner = self.inner.lock().await;
+        let Some(message) = inner
+            .folders
+            .get(folder)
+            .and_then(|f| f.messages.iter().find(|m| m.uid == uid))
+        else {
+            return Vec::new();
+        };
+        message
+            .flags
+            .iter()
+            .filter(|flag| {
+                !inner
+                    .session_keywords
+                    .iter()
+                    .any(|(_, f, u, k)| f == folder && *u == uid && k.eq_ignore_ascii_case(flag))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// How many connections are open now.
+    pub async fn live_connections(&self) -> usize {
+        self.inner.lock().await.live_connections
+    }
+
+    pub(crate) async fn connection_opened(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.live_connections = inner.live_connections.saturating_add(1);
+    }
+
+    /// Adds `flag` for connection `conn`'s session only, to the messages of
+    /// `folder` that `selected` picks and don't have it (#1112).
+    pub(crate) async fn store_session_keyword(
+        &self,
+        conn: u64,
+        folder: &str,
+        selected: impl Fn(u32) -> bool,
+        flag: &str,
+    ) {
+        let mut inner = self.inner.lock().await;
+        let Some(target) = inner.folders.get_mut(folder) else {
+            return;
+        };
+        let mut highest = target.highest_modseq;
+        let mut added = Vec::new();
+        for message in target.messages.iter_mut().filter(|m| selected(m.uid)) {
+            if message.flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) {
+                continue;
+            }
+            message.flags.push(flag.to_string());
+            highest = highest.saturating_add(1);
+            message.modseq = highest;
+            added.push(message.uid);
+        }
+        target.highest_modseq = highest;
+        for uid in added {
+            inner
+                .session_keywords
+                .push((conn, folder.to_string(), uid, flag.to_string()));
+        }
+    }
+
+    /// Connection `conn` ended: the keywords it stored for the session only
+    /// are forgotten (#1112).
+    pub(crate) async fn end_session(&self, conn: u64) {
+        let mut inner = self.inner.lock().await;
+        inner.live_connections = inner.live_connections.saturating_sub(1);
+        let bump = inner.bump_on_session_end;
+        let (ending, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.session_keywords)
+            .into_iter()
+            .partition(|(c, ..)| *c == conn);
+        inner.session_keywords = kept;
+        for (_, folder, uid, flag) in ending {
+            let Some(target) = inner.folders.get_mut(&folder) else {
+                continue;
+            };
+            let mut highest = target.highest_modseq;
+            if let Some(message) = target.messages.iter_mut().find(|m| m.uid == uid) {
+                message.flags.retain(|f| !f.eq_ignore_ascii_case(&flag));
+                if bump {
+                    highest = highest.saturating_add(1);
+                    message.modseq = highest;
+                }
+            }
+            target.highest_modseq = highest;
+        }
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
     pub async fn store_flag(
         &self,
         folder: &str,
@@ -360,7 +508,9 @@ impl Mailbox {
             return false;
         };
         let mut highest = target.highest_modseq;
+        let mut touched = Vec::new();
         for message in target.messages.iter_mut().filter(|m| selected(m.uid)) {
+            touched.push(message.uid);
             let has = message.flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
             if add && !has {
                 message.flags.push(flag.to_string());
@@ -373,6 +523,10 @@ impl Mailbox {
             message.modseq = highest;
         }
         target.highest_modseq = highest;
+        // Stored or removed for good now: no longer the session's (#1112).
+        inner.session_keywords.retain(|(_, f, uid, k)| {
+            !(f == folder && touched.contains(uid) && k.eq_ignore_ascii_case(flag))
+        });
         true
     }
 

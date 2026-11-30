@@ -40,8 +40,10 @@ enum Outcome {
     /// The server renumbered the folder (RFC 9051 §2.3.1.1): nothing was
     /// applied, and the folder must be reset with these values.
     Renumbered { uidvalidity: u32, uidnext: u32 },
-    /// A colour flag the folder can't store: kept on this device only
-    /// (#262 part A2), and said once per account.
+    /// A colour flag the folder can't store for good: kept on this device
+    /// only (#262 part A2), and said once per account. That's a folder without
+    /// `\*` whose PERMANENTFLAGS doesn't list the keyword, where the server
+    /// may keep it for the current session only (RFC 9051 §7.1; #1000).
     KeptLocal,
 }
 
@@ -424,9 +426,10 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
         OpKind::Expunge => delete_for_good(store, session, op, &uids).await,
         // `UID STORE +FLAGS ($labelN)` / `-FLAGS` (#262; RFC 9051 §6.4.6 STORE,
         // §2.3.2 keywords): only the five fixed atoms, so no keyword text from
-        // outside reaches the command. A
-        // folder that can't store new keywords (no `\*`, RFC 9051 §7.1) gets
-        // nothing sent: the colour stays on this device only (part A2).
+        // outside reaches the command. `+FLAGS` is always sent (#1039): on a
+        // folder that can't store the keyword for good (no `\*` and not listed
+        // in PERMANENTFLAGS, RFC 9051 §7.1) the colour is also kept on this
+        // device (part A2, #1000).
         OpKind::AddKeyword(label) | OpKind::RemoveKeyword(label) => {
             if let OpKind::RemoveKeyword(_) = op.kind {
                 // Removing an existing keyword works without `\*` too (RFC
@@ -447,15 +450,14 @@ async fn run(store: &Store, session: &mut Session, op: &PendingOp) -> Result<Out
             // remainder of the current session only" (RFC 9051 §7.1), so
             // reading it back proves nothing: the colour is kept on this
             // device too (#1000).
-            let listed = info
-                .permanent_keywords
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(label.keyword()));
-            if info.custom_keywords || listed {
+            if info.keeps_keyword(label.keyword()) {
                 return Ok(Outcome::Done { expunged: false });
             }
+            // Recorded with this connection (#1023): a sync on a later one that
+            // still reads the keyword drops the copy.
+            let session_id = i64::try_from(session.id()).unwrap_or(i64::MAX);
             store
-                .set_local_colour(op.folder_id, &op.messages, label, true)
+                .set_local_colour_in_session(op.folder_id, &op.messages, label, true, session_id)
                 .map_err(|e| ChangeError::Imap(ImapError::Store(e)))?;
             Ok(Outcome::KeptLocal)
         }

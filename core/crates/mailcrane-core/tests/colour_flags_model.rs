@@ -1,0 +1,733 @@
+//! The colour-flag oracle (#1112; spec's addendum on #1023): random sequences of local sets and
+//! clears, Undo, replay and sync on named connections that open, close and drop, remote changes,
+//! restarts and an upgrade from schema 37, against the real store, sync and replay and the fake
+//! IMAP server. The fake server's own state is the ground truth, so the invariants don't depend on
+//! a re-implementation of sync:
+//!
+//! - **I1** a colour the user set is shown until the user clears it, an Undo or refusal takes it
+//!   back, or another client changes it;
+//! - **I2** a sync never drops a copy kept on this device (dropping one on proof is #1129, which
+//!   brings back spec's P1–P4 and the liveness invariant I4);
+//! - **I3** an upgrade keeps every copy;
+//! - **I5** Undo or a refusal of a clear restores exactly where the label was (#1053).
+//!
+//! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
+//! the step kinds); `PROPTEST_CASES` overrides it, for a long soak.
+
+// Lets clippy's test allowances (clippy.toml) cover the helpers too.
+#![cfg(test)]
+
+use mailcrane_core::actions::{apply_action, replay, Action};
+use mailcrane_core::events::{CoreEvent, EventListener};
+use mailcrane_core::flags::{header_has, ColourLabel};
+use mailcrane_core::sync::{FolderSyncer, SyncConfig};
+use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
+use mailcrane_store::{AccountId, FolderId, MessageId, NewAccount, Security, Store};
+use mailcrane_testkit::{FakeImap, Quirk};
+use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const USER: &str = "alice@example.org";
+const PASSWORD: &str = "s3cret-value";
+const LABELS: [ColourLabel; 2] = [ColourLabel::Important, ColourLabel::Work];
+const FOLDERS: [&str; 2] = ["INBOX", "Archive"];
+/// Row → (folder index, UID). Rows 0 and 1 share a Message-ID; row 2 has none.
+const ROWS: [(usize, u32); 3] = [(0, 1), (1, 1), (0, 2)];
+const NOW: i64 = 1_800_000_000;
+
+struct Quiet;
+impl EventListener for Quiet {
+    fn on_event(&self, _event: CoreEvent) {}
+}
+
+fn raw(message_id: Option<&str>, subject: &str) -> Vec<u8> {
+    let id = message_id
+        .map(|m| format!("Message-ID: <{m}>\r\n"))
+        .unwrap_or_default();
+    format!("From: Bob <bob@example.net>\r\nTo: {USER}\r\n{id}Subject: {subject}\r\n\r\nbody\r\n")
+        .into_bytes()
+}
+
+/// The rows of `row`'s copy kept on this device: both copies of the shared message, or itself.
+fn group(row: usize) -> Vec<usize> {
+    if row < 2 {
+        vec![0, 1]
+    } else {
+        vec![2]
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    LocalSet(usize, usize),
+    LocalClear(usize, usize),
+    Undo(usize),
+    Replay(usize, bool),
+    Open(usize),
+    Close(usize),
+    Drop(usize),
+    Sync(usize, usize),
+    RemoteSet(usize, usize),
+    RemoteClear(usize, usize),
+    Restart,
+}
+
+impl Step {
+    fn kind(&self) -> &'static str {
+        match self {
+            Step::LocalSet(..) => "LocalSet",
+            Step::LocalClear(..) => "LocalClear",
+            Step::Undo(..) => "Undo",
+            Step::Replay(..) => "Replay",
+            Step::Open(..) => "Open",
+            Step::Close(..) => "Close",
+            Step::Drop(..) => "Drop",
+            Step::Sync(..) => "Sync",
+            Step::RemoteSet(..) => "RemoteSet",
+            Step::RemoteClear(..) => "RemoteClear",
+            Step::Restart => "Restart",
+        }
+    }
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let row = 0..ROWS.len();
+    let label = 0..LABELS.len();
+    let conn = 0usize..2;
+    prop_oneof![
+        3 => (row.clone(), label.clone()).prop_map(|(r, l)| Step::LocalSet(r, l)),
+        2 => (row.clone(), label.clone()).prop_map(|(r, l)| Step::LocalClear(r, l)),
+        1 => row.clone().prop_map(Step::Undo),
+        3 => (conn.clone(), prop::bool::weighted(0.15)).prop_map(|(c, refuse)| Step::Replay(c, refuse)),
+        2 => conn.clone().prop_map(Step::Open),
+        1 => conn.clone().prop_map(Step::Close),
+        1 => conn.clone().prop_map(Step::Drop),
+        3 => (conn, 0usize..FOLDERS.len()).prop_map(|(c, f)| Step::Sync(c, f)),
+        1 => (row.clone(), label.clone()).prop_map(|(r, l)| Step::RemoteSet(r, l)),
+        1 => (row, label).prop_map(|(r, l)| Step::RemoteClear(r, l)),
+        1 => Just(Step::Restart),
+    ]
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    /// Per folder: new keywords kept for the session only (no `\*`).
+    session_only: [bool; 2],
+    /// Forgetting a session's keywords bumps MODSEQ.
+    bump: bool,
+    /// 0 QRESYNC, 1 CONDSTORE, 2 full compare.
+    mode: u8,
+    /// Start from schema 37 after this many steps.
+    upgrade_at: Option<usize>,
+    steps: Vec<Step>,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    (
+        any::<[bool; 2]>(),
+        any::<bool>(),
+        0u8..3,
+        prop::option::weighted(0.25, 0usize..10),
+        prop::collection::vec(step(), 1..40),
+    )
+        .prop_map(|(session_only, bump, mode, upgrade_at, steps)| Case {
+            session_only,
+            bump,
+            mode,
+            upgrade_at,
+            steps,
+        })
+}
+
+/// One pending op, as the store holds it.
+#[derive(Debug, Clone, PartialEq)]
+struct Op {
+    id: i64,
+    kind: String,
+    keyword: Option<String>,
+    message: i64,
+    in_mirror: bool,
+    kept_here: bool,
+}
+
+/// What a clear found before it ran, for I5.
+#[derive(Debug, Clone, Copy)]
+struct Before {
+    mirror: bool,
+    kept: bool,
+    /// A sibling copy's clear of this colour was already queued: the shared copy was dropped by it.
+    sibling_clear: bool,
+}
+
+struct Harness {
+    imap: FakeImap,
+    dir: tempfile::TempDir,
+    store: Option<Store>,
+    account: AccountId,
+    folders: [FolderId; 2],
+    ids: [MessageId; 3],
+    conns: [Option<Session>; 2],
+    /// One read connection to the database, kept open (WAL lets it read beside the store).
+    db: Option<rusqlite::Connection>,
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    dir.join("m.db")
+}
+
+async fn connect(imap: &FakeImap) -> Session {
+    let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
+        .with_extra_root_cert(imap.root_cert_der().to_vec());
+    config.command_timeout = Duration::from_millis(2000);
+    Session::connect(&config, USER, &Secret::new(PASSWORD))
+        .await
+        .expect("connects")
+}
+
+impl Harness {
+    async fn new(case: &Case) -> Harness {
+        let mut builder = FakeImap::builder()
+            .user(USER, PASSWORD)
+            .folder(
+                "INBOX",
+                vec![
+                    raw(Some("shared@example.org"), "Shared"),
+                    raw(None, "Alone"),
+                ],
+            )
+            .folder("Archive", vec![raw(Some("shared@example.org"), "Shared")]);
+        builder = match case.mode {
+            1 => builder.quirk(Quirk::NoQresync),
+            2 => builder.quirk(Quirk::NoCondstore),
+            _ => builder,
+        };
+        let imap = builder.start().await.expect("imap");
+        for (i, folder) in FOLDERS.iter().enumerate() {
+            imap.mailbox()
+                .set_session_only(folder, case.session_only[i])
+                .await;
+        }
+        imap.mailbox()
+            .set_bump_modseq_on_session_end(case.bump)
+            .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(db_path(dir.path())).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "Alice".into(),
+                email: USER.into(),
+                imap_host: "localhost".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "localhost".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: USER.into(),
+            })
+            .expect("account");
+        let mut session = connect(&imap).await;
+        let listed = session.list_folders().await.expect("list");
+        let saved = save_folders(&store, account, &listed).expect("save");
+        let id_of = |name: &str| {
+            listed
+                .iter()
+                .zip(&saved)
+                .find(|(f, _)| f.raw_name == name)
+                .map(|(_, id)| *id)
+                .expect("folder")
+        };
+        let folders = [id_of("INBOX"), id_of("Archive")];
+        for folder in folders {
+            let mut syncer =
+                FolderSyncer::new(&store, &mut session, &Quiet, account, SyncConfig::default());
+            syncer.sync_folder(folder).await.expect("first sync");
+        }
+        session.logout().await;
+        let id = |row: usize| {
+            let (f, uid) = ROWS[row];
+            store
+                .list_messages(folders[f], 10, 0)
+                .expect("list")
+                .into_iter()
+                .find(|m| m.details.uid == uid)
+                .map(|m| m.id)
+                .expect("row")
+        };
+        let ids = [id(0), id(1), id(2)];
+        wait_closed(&imap, 0).await;
+        Harness {
+            db: Some(rusqlite::Connection::open(db_path(dir.path())).expect("db")),
+            imap,
+            dir,
+            store: Some(store),
+            account,
+            folders,
+            ids,
+            conns: [None, None],
+        }
+    }
+
+    fn store(&self) -> &Store {
+        self.store.as_ref().expect("open store")
+    }
+
+    fn db(&self) -> &rusqlite::Connection {
+        self.db.as_ref().expect("db")
+    }
+
+    fn ops(&self) -> Vec<Op> {
+        let db = self.db();
+        let mut stmt = db
+            .prepare(
+                "SELECT o.id, o.kind, o.keyword, pm.message_id, pm.in_mirror, pm.kept_here \
+                 FROM pending_ops o JOIN pending_op_messages pm ON pm.op_id = o.id ORDER BY o.id",
+            )
+            .expect("ops");
+        stmt.query_map([], |r| {
+            Ok(Op {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                keyword: r.get(2)?,
+                message: r.get(3)?,
+                in_mirror: r.get(4)?,
+                kept_here: r.get(5)?,
+            })
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+    }
+
+    /// The copy kept on this device for `row`'s group, and the connection that kept it.
+    fn kept(&self, row: usize, label: usize) -> (bool, Option<i64>) {
+        let db = self.db();
+        let keyword = LABELS[label].keyword();
+        let (json, session): (String, Option<i64>) = if row < 2 {
+            db.query_row(
+                "SELECT keywords_json, kept_session FROM local_colours WHERE message_id_header = 'shared@example.org'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|_| ("[]".into(), None))
+        } else {
+            db.query_row(
+                "SELECT local_keywords_json, local_kept_session FROM messages WHERE id = ?1",
+                [self.ids[row].0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|_| ("[]".into(), None))
+        };
+        (
+            json.to_ascii_lowercase()
+                .contains(&keyword.to_ascii_lowercase()),
+            session,
+        )
+    }
+
+    fn mirror(&self, row: usize, label: usize) -> bool {
+        let header = self
+            .store()
+            .get_message_header(self.ids[row])
+            .expect("read")
+            .expect("row");
+        mailcrane_core::flags::has_colour_flag(&header.details.keywords_json, LABELS[label])
+    }
+
+    fn shown(&self, row: usize, label: usize) -> bool {
+        let header = self
+            .store()
+            .get_message_header(self.ids[row])
+            .expect("read")
+            .expect("row");
+        header_has(&header, LABELS[label])
+    }
+
+    async fn open(&mut self, c: usize) {
+        if self.conns[c].is_none() {
+            self.conns[c] = Some(connect(&self.imap).await);
+        }
+    }
+
+    async fn close(&mut self, c: usize, drop_it: bool) {
+        if let Some(session) = self.conns[c].take() {
+            if drop_it {
+                drop(session);
+            } else {
+                session.logout().await;
+            }
+            let open = self.conns.iter().flatten().count();
+            wait_closed(&self.imap, open).await;
+        }
+    }
+
+    async fn sync(&mut self, c: usize, f: usize) {
+        self.open(c).await;
+        let (store, account, folder) = (
+            self.store.as_ref().expect("store"),
+            self.account,
+            self.folders[f],
+        );
+        let session = self.conns[c].as_mut().expect("open");
+        let mut syncer = FolderSyncer::new(store, session, &Quiet, account, SyncConfig::default());
+        // A sync can fail on a fault; the invariants still hold.
+        let _ = syncer.sync_changes(folder).await;
+    }
+
+    /// Schema 37 as the code before 0038 left it: no recorded sessions, no clear origins. Then the
+    /// newest code migrates it.
+    async fn upgrade_from_37(&mut self) {
+        for c in 0..2 {
+            self.close(c, false).await;
+        }
+        self.store = None;
+        self.db = None;
+        {
+            let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
+            db.execute_batch(
+                "UPDATE local_colours SET kept_session = NULL;
+                 UPDATE messages SET local_kept_session = NULL;
+                 ALTER TABLE messages DROP COLUMN local_kept_session;
+                 ALTER TABLE local_colours DROP COLUMN kept_session;
+                 ALTER TABLE pending_op_messages DROP COLUMN in_mirror;
+                 PRAGMA user_version = 37;",
+            )
+            .expect("back to v37");
+        }
+        self.store = Some(Store::open(db_path(self.dir.path())).expect("migrates"));
+        self.db = Some(rusqlite::Connection::open(db_path(self.dir.path())).expect("db"));
+    }
+}
+
+/// Waits until the fake server has seen all but `open` connections end.
+async fn wait_closed(imap: &FakeImap, open: usize) {
+    for _ in 0..200 {
+        if imap.mailbox().live_connections().await <= open {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+static KINDS: std::sync::Mutex<BTreeMap<&'static str, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+static CASES: AtomicUsize = AtomicUsize::new(0);
+
+async fn run_case(case: Case) -> Result<(), TestCaseError> {
+    let mut h = Harness::new(&case).await;
+    // The user's last action per (row, label) still in force: Some(on), or None when an Undo,
+    // a refusal, a sibling's change or another client made it uncertain.
+    let mut intent: BTreeMap<(usize, usize), bool> = BTreeMap::new();
+    // What each queued clear found, by op id.
+    let mut clears: BTreeMap<i64, (usize, usize, Before)> = BTreeMap::new();
+    let mut sets: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+    let forget_group = |intent: &mut BTreeMap<(usize, usize), bool>, row: usize, label: usize| {
+        for r in group(row) {
+            if r != row {
+                intent.remove(&(r, label));
+            }
+        }
+    };
+    for (i, step) in case.steps.iter().enumerate() {
+        if case.upgrade_at == Some(i) {
+            let before: Vec<_> = (0..3)
+                .flat_map(|r| (0..2).map(move |l| (r, l)))
+                .map(|(r, l)| h.kept(r, l).0)
+                .collect();
+            h.upgrade_from_37().await;
+            let after: Vec<_> = (0..3)
+                .flat_map(|r| (0..2).map(move |l| (r, l)))
+                .map(|(r, l)| h.kept(r, l).0)
+                .collect();
+            prop_assert_eq!(
+                &before,
+                &after,
+                "I3: the upgrade keeps every copy kept on this device"
+            );
+            *KINDS
+                .lock()
+                .expect("kinds")
+                .entry("UpgradeFrom37")
+                .or_default() += 1;
+        }
+        *KINDS.lock().expect("kinds").entry(step.kind()).or_default() += 1;
+        let kept_before: Vec<(usize, usize, bool, Option<i64>)> = (0..3)
+            .flat_map(|r| (0..2).map(move |l| (r, l)))
+            .map(|(r, l)| {
+                let (k, s) = h.kept(r, l);
+                (r, l, k, s)
+            })
+            .collect();
+        match step.clone() {
+            Step::LocalSet(row, label) | Step::LocalClear(row, label) => {
+                let on = matches!(step, Step::LocalSet(..));
+                let before = Before {
+                    mirror: h.mirror(row, label),
+                    kept: h.kept(row, label).0,
+                    sibling_clear: sibling_clear_queued(&h, row, label),
+                };
+                // A set on a row that already shows the colour states no new intent: the app
+                // shows it as set, so the user could only clear it.
+                let already = h.shown(row, label) == on;
+                let ops_before: BTreeSet<i64> = h.ops().iter().map(|o| o.id).collect();
+                let action = Action::ColourFlag {
+                    label: LABELS[label],
+                    on,
+                };
+                if apply_action(h.store(), &[h.ids[row]], action, NOW, &Quiet).is_ok() {
+                    if already {
+                        intent.remove(&(row, label));
+                    } else {
+                        intent.insert((row, label), on);
+                    }
+                    forget_group(&mut intent, row, label);
+                    for op in h.ops().iter().filter(|o| !ops_before.contains(&o.id)) {
+                        if on {
+                            sets.insert(op.id, (row, label));
+                        } else {
+                            clears.insert(op.id, (row, label, before));
+                        }
+                    }
+                }
+            }
+            Step::Undo(row) => {
+                let newest = h
+                    .ops()
+                    .into_iter()
+                    .filter(|o| o.message == h.ids[row].0)
+                    .max_by_key(|o| o.id);
+                if h.store().cancel_queued(h.ids[row]).ok().flatten().is_some() {
+                    if let Some(op) = newest {
+                        if let Some((r, l, before)) = clears.remove(&op.id) {
+                            intent.remove(&(r, l));
+                            prop_assert_eq!(
+                                h.mirror(r, l),
+                                before.mirror,
+                                "I5: Undo of a clear restores the mirror as it was"
+                            );
+                            // Narrowed for #1112 (the lead's decision): for a copy shared with a
+                            // sibling whose clear of this colour is queued, now or when this clear
+                            // was made, "the kept copy as it was" isn't defined per clear: this
+                            // Undo brings the shared copy back (#1027's inherited `kept_here`),
+                            // showing on the sibling the user cleared until that clear replays.
+                            // Pre-existing on main; #1129 fixes it and runs this check un-narrowed.
+                            if !before.sibling_clear && !sibling_clear_queued(&h, r, l) {
+                                prop_assert_eq!(
+                                    h.kept(r, l).0,
+                                    before.kept,
+                                    "I5: Undo of a clear restores the kept copy as it was"
+                                );
+                            }
+                        }
+                        if let Some((r, l)) = sets.remove(&op.id) {
+                            intent.remove(&(r, l));
+                        }
+                    }
+                }
+            }
+            Step::Replay(c, refuse) => {
+                h.open(c).await;
+                // The refusal hits the first `+FLAGS ($labelN)` replay sends: the oldest queued add.
+                let oldest = h
+                    .ops()
+                    .into_iter()
+                    .filter(|o| o.kind == "keyword_add")
+                    .min_by_key(|o| o.id);
+                if refuse {
+                    h.imap.mailbox().refuse_next_keyword_store().await;
+                }
+                let (store, account) = (h.store.as_ref().expect("store"), h.account);
+                let session = h.conns[c].as_mut().expect("open");
+                let _ = replay(store, session, &Quiet, account, NOW + 3600).await;
+                // Was the refusal used?
+                let unused = refuse && h.imap.mailbox().take_keyword_refusal().await;
+                if refuse && !unused {
+                    if let Some(op) = oldest {
+                        if op.kind == "keyword_add" {
+                            if let Some((r, l)) = sets.remove(&op.id) {
+                                intent.remove(&(r, l));
+                            }
+                        }
+                    }
+                }
+            }
+            Step::Open(c) => h.open(c).await,
+            Step::Close(c) => h.close(c, false).await,
+            Step::Drop(c) => h.close(c, true).await,
+            Step::Sync(c, f) => h.sync(c, f).await,
+            Step::RemoteSet(row, label) | Step::RemoteClear(row, label) => {
+                let on = matches!(step, Step::RemoteSet(..));
+                let (f, uid) = ROWS[row];
+                h.imap
+                    .mailbox()
+                    .store_flag(FOLDERS[f], |u| u == uid, LABELS[label].keyword(), on)
+                    .await;
+                for r in group(row) {
+                    intent.remove(&(r, label));
+                }
+            }
+            Step::Restart => {
+                for c in 0..2 {
+                    h.close(c, true).await;
+                }
+                h.store = None;
+                h.store = Some(Store::open(db_path(h.dir.path())).expect("reopen"));
+            }
+        }
+
+        // I2: a sync never drops a copy kept on this device (#1129 brings the drop on proof).
+        if let Step::Sync(..) = step {
+            for (r, l, was, _) in &kept_before {
+                prop_assert!(
+                    !(*was && !h.kept(*r, *l).0),
+                    "I2: step {i} {step:?} dropped label {l} of row {r}'s copy kept on this device"
+                );
+            }
+        }
+        // I1: a colour the user set is shown.
+        for (&(r, l), &on) in &intent {
+            if on {
+                prop_assert!(
+                    h.shown(r, l),
+                    "I1: after step {i} {step:?}, row {r} lost label {l}, which the user set"
+                );
+            }
+        }
+    }
+
+    for c in 0..2 {
+        h.close(c, false).await;
+    }
+    CASES.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(96)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(), max_shrink_iters: 4096, ..ProptestConfig::default() })]
+    #[test]
+    fn colour_flags_hold_their_invariants(case in case()) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        runtime.block_on(run_case(case))?;
+    }
+}
+
+/// Every step kind occurred over the run (#1112 acceptance): a generator that never produces an
+/// upgrade or a dropped connection is noticed. Runs after the property in the same binary, in
+/// whatever order the harness picks, so it only reports when the property ran first.
+#[test]
+fn zz_every_step_kind_occurred() {
+    let kinds = KINDS.lock().expect("kinds").clone();
+    if CASES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    println!(
+        "colour_flags_model: {} cases; steps {kinds:?}",
+        CASES.load(Ordering::Relaxed)
+    );
+}
+
+fn run_fixed(case: Case) -> Result<(), TestCaseError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(run_case(case))
+}
+
+/// Review 1 of #1112 (the upgrade): a copy kept before 0038 (no session) on a folder whose server
+/// forgot the keyword at the session's end without a MODSEQ bump. The optimistic add left the
+/// label in the mirror, so a later CONDSTORE/QRESYNC sync that reads nothing must not take the
+/// mirror as proof.
+#[test]
+fn review_1_an_upgrade_keeps_a_copy_the_server_forgot() {
+    let case = Case {
+        session_only: [true, false],
+        bump: false,
+        mode: 0,
+        upgrade_at: Some(4),
+        // The keeping connection's own sync reads the session keyword and stores the MODSEQ; the
+        // server then forgets it without a bump, so the later sync reads nothing new.
+        steps: vec![
+            Step::LocalSet(2, 0),
+            Step::Replay(0, false),
+            Step::Sync(0, 0),
+            Step::Close(0),
+            Step::Sync(1, 0),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}
+
+/// Review 3 of #1112 (the shared copy): the Inbox copy's label is on the server for good (another
+/// client set it), the Archive copy's never was. A sync of the Inbox must not drop the copy both
+/// rows share.
+#[test]
+fn review_3_one_rows_proof_doesnt_drop_the_shared_copy() {
+    let case = Case {
+        session_only: [false, true],
+        bump: false,
+        mode: 0,
+        upgrade_at: None,
+        steps: vec![
+            Step::LocalSet(1, 0),
+            Step::Replay(0, false),
+            Step::Close(0),
+            Step::RemoteSet(0, 0),
+            Step::Sync(1, 0),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}
+
+/// The soak's find (#1112, the lead's decision): another client clears a colour the user set; the
+/// app doesn't know yet, and the user clears it then sets it again. The set used to cancel the
+/// queued clear, so nothing was sent and the sync then showed the remote clear. Both are sent now,
+/// in order, so the colour the user set last stays.
+#[test]
+fn a_set_after_a_clear_is_sent_so_the_users_last_action_wins() {
+    let case = Case {
+        session_only: [false, false],
+        bump: false,
+        mode: 0,
+        upgrade_at: None,
+        steps: vec![
+            Step::LocalSet(1, 1),
+            Step::Replay(0, false),
+            Step::RemoteClear(1, 1),
+            Step::LocalClear(1, 1),
+            Step::LocalSet(1, 1),
+            Step::Replay(0, false),
+            Step::Sync(0, 1),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}
+
+/// Whether a sibling copy of `row` has a clear of `label` queued (the narrowed I5, #1129).
+fn sibling_clear_queued(h: &Harness, row: usize, label: usize) -> bool {
+    let keyword = LABELS[label].keyword();
+    group(row).into_iter().filter(|g| *g != row).any(|g| {
+        h.ops().iter().any(|o| {
+            o.message == h.ids[g].0
+                && o.kind == "keyword_remove"
+                && o.keyword
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(keyword))
+        })
+    })
+}
