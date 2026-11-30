@@ -18,6 +18,8 @@ zola serve
 
 Open the local address printed by Zola. The checked-in `data/roadmap.json` is the latest generated progress snapshot, and `data/nightly.json` the latest nightly test build for the Download page (#425; `scripts/update_nightly.py`, run by `update_roadmap.py`). To refresh both from GitHub before building:
 
+The roadmap (`data/roadmap.json`, #1065) is built from the organisation's app board, which needs a token that can read organisation projects in `ROADMAP_TOKEN` (CI mints one from the roadmap app). Without it the script keeps the saved snapshot.
+
 ```sh
 python scripts/update_roadmap.py
 zola build

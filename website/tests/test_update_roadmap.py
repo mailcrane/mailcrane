@@ -52,18 +52,38 @@ class BoardSnapshotTests(unittest.TestCase):
         snapshot = build_snapshot([
             item(10, "A pull request", "In review", kind="PullRequest"),
             item(11, "Crash on open", "Ready", labels=["bug"]),
-            item(12, "Unfixed hole", "In progress", labels=["security"]),
-            item(13, "Account check", "Ready", labels=["needs-human"]),
+            item(12, "Unfixed hole", "In progress", labels=["security", "bug"]),
             item(14, "Ask mailbot.review", "Ready"),
+            item(21, "[M7-03] iOS app shell", "Ready"),
+            item(22, "[P-02] Launch checklist", "Ready"),
             item(15, "Fleet pipeline: rules", "Ready"),
             item(16, "Debug-only load delay", "Ready"),
             item(17, "QA-3: batch tests", "Ready"),
             item(18, "Elsewhere", "Ready", repo="someone/else"),
-            item(19, "CI tweak", "Ready", labels=["area:ci"]),
             item(20, "Fixed hole", "Done", state="CLOSED", labels=["security"], closed="2026-11-29T10:00:00Z"),
         ], NOW)
         shown = [n for c in snapshot["columns"] for n in numbers(snapshot, c["id"])]
         self.assertEqual(shown, [20], "only the closed security issue may show, in Done")
+
+    def test_lead_decisions_show_release_work(self):
+        # The lead (#1137): needs-human and security features show; only an open security bug hides; area:ci shows.
+        snapshot = build_snapshot([
+            item(44, "Gmail: OAuth and labels", "Ready", labels=["needs-human"]),
+            item(254, "Settings backup", "Ready", labels=["security"]),
+            item(70, "Release builds signed in CI", "Ready", labels=["area:ci", "needs-human"]),
+        ], NOW)
+        self.assertEqual(numbers(snapshot, "planned"), [44, 70, 254])
+
+    def test_closed_with_no_status_reaches_done(self):
+        bare = item(95, "Shipped off-board", "Ready", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="COMPLETED")
+        bare["fieldValues"] = {"nodes": []}
+        self.assertEqual(numbers(build_snapshot([bare], NOW), "done"), [95])
+
+    def test_phase_codes_read_as_names(self):
+        snapshot = build_snapshot([item(96, "Rules", "Ready", phase="M4"), item(97, "Later", "Ready", phase="M8"),
+                                   item(98, "Much later", "Ready", phase="post-1.0")], NOW)
+        planned = next(c for c in snapshot["columns"] if c["id"] == "planned")
+        self.assertEqual([g["phase"] for g in planned["groups"]], ["Everyday features", "After 1.0"])
 
     def test_fleet_label_alone_doesnt_hide(self):
         # Most app issues are labelled fleet because the fleet filed them; fleet work lives on another board.
@@ -87,7 +107,7 @@ class BoardSnapshotTests(unittest.TestCase):
             item(53, "Earlier", "Ready", phase="M3"),
         ], NOW)
         planned = next(c for c in snapshot["columns"] if c["id"] == "planned")
-        self.assertEqual([g["phase"] for g in planned["groups"]], ["M3", "M4", "After 1.0", "Not scheduled yet"])
+        self.assertEqual([g["phase"] for g in planned["groups"]], ["Providers & sign-in", "Everyday features", "After 1.0", "Not scheduled yet"])
         titles = [e["title"] for g in planned["groups"] for e in g["items"]]
         self.assertIn("Rules", titles)
         self.assertIn("About screen", titles)
@@ -122,7 +142,7 @@ class SelfReviewTests(unittest.TestCase):
         snapshot = build_snapshot([item(90, "Late", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", phase="post-1.0"),
                                    item(91, "Early", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", phase="M2")], NOW)
         done = next(c for c in snapshot["columns"] if c["id"] == "done")
-        self.assertEqual([g["phase"] for g in done["groups"]], ["M2", "After 1.0"])
+        self.assertEqual([g["phase"] for g in done["groups"]], ["Send mail", "After 1.0"])
 
 
 class NoJavaScriptTests(unittest.TestCase):

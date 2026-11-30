@@ -5,4 +5,4 @@ template = "roadmap.html"
 weight = 2
 +++
 
-Mailcrane is planned in the open on GitHub. This page lists the app's planned and current work from the project's board, refreshed at least every 6 hours and whenever an issue changes. Each item links to its issue.
+Mailcrane is planned in the open on GitHub. This page lists the app's planned and current work from the project's board, refreshed at least every 6 hours. Each item links to its issue.

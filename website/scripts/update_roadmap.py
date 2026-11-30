@@ -39,7 +39,9 @@ DONE_DAYS = 30
 PREFIX = re.compile(r"^\s*((\[[^\]]*\]|\((feat|fix|docs|chore)\))\s*)+", re.IGNORECASE)
 # Not "fleet": that label marks who filed an issue (most app issues), not fleet work, which lives on the
 # fleet board and never reaches this one.
-HIDDEN_LABELS = {"bug", "needs-human", "area:ci"}
+# The lead's decision (#1137): needs-human issues show (the headline release work), and so do security
+# features; only an unfixed vulnerability (open, labelled security and bug) is hidden, by the bug label.
+HIDDEN_LABELS = {"bug"}
 # Internal work that can sit on the app board: the fleet's own process (#474) and debug-build tools for QA.
 INTERNAL_TITLE = re.compile(r"^\s*(fleet|debug|tooling|qa(-\d+)?)\b", re.IGNORECASE)
 
@@ -50,9 +52,14 @@ COLUMNS = [
     {"id": "testing", "title": "Testing", "tag": "stage-next", "line": "Built, and being checked before it ships.", "statuses": {"In review", "QA"}},
     {"id": "done", "title": "Done", "tag": "stage-done", "line": "Finished recently. It arrives in the next test release.", "statuses": {"Done"}},
 ]
-PHASES = ["M0", "M1", "M2", "M3", "M4", "M5", "M6", "M8", "After 1.0"]
+PHASES = ["Foundations", "Read mail", "Send mail", "Providers & sign-in", "Everyday features", "Privacy & security",
+          "Release", "After 1.0"]
 # Never public (decision 0005: no iOS app before 1.0; launch checks are the maintainer's).
 HIDDEN_PHASES = {"M7", "P"}
+HIDDEN_PREFIX = re.compile(r"^\s*\[(M7|P)-\d+\]|^\s*\[(M0-16|M1-11|M6-06)\]", re.IGNORECASE)
+# The board's phase codes as the page words them (the old roadmap's milestone names); M8 is after 1.0.
+PHASE_TITLES = {"M0": "Foundations", "M1": "Read mail", "M2": "Send mail", "M3": "Providers & sign-in",
+                "M4": "Everyday features", "M5": "Privacy & security", "M6": "Release", "M8": "After 1.0"}
 UNPHASED = "Not scheduled yet"
 # The board's option names, as the page words them.
 PHASE_NAMES = {"post-1.0": "After 1.0", "post 1.0": "After 1.0", "after 1.0": "After 1.0"}
@@ -114,9 +121,10 @@ def is_public(content: dict) -> bool:
     labels = {(label or {}).get("name", "") for label in (content.get("labels") or {}).get("nodes") or []}
     if labels & HIDDEN_LABELS:
         return False
-    if "security" in labels and content.get("state") != "CLOSED":
+    if "mailbot" in (content.get("title") or "").lower():
         return False
-    if "mailbot." in (content.get("title") or "").lower():
+    # iOS (decision 0005) and the pre-launch checks, by their title prefix: the board's Phase is often unset.
+    if HIDDEN_PREFIX.match(content.get("title") or ""):
         return False
     if INTERNAL_TITLE.match(plain_title(content.get("title") or "")):
         return False
@@ -135,15 +143,17 @@ def build_snapshot(items: list[dict], now: datetime | None = None) -> dict:
         if not is_public(content) or content["number"] in seen:
             continue
         phase = field_value(item, "Phase") or UNPHASED
-        phase = PHASE_NAMES.get(phase.lower(), phase)
         if phase in HIDDEN_PHASES:
             continue
+        phase = PHASE_NAMES.get(phase.lower(), PHASE_TITLES.get(phase, phase))
         # Closed as not planned or as a duplicate isn't finished: it never shows as Done.
         finished = content.get("state") == "CLOSED" and content.get("stateReason") in (None, "COMPLETED")
         status = field_value(item, "Status")
         column = next((c for c in COLUMNS if status in c["statuses"]), None)
         if column is None:
-            continue
+            if not finished:
+                continue
+            column = COLUMNS[-1]
         if column["id"] == "done":
             closed = parse_time(content.get("closedAt"))
             if not finished or closed is None or closed < cutoff:
@@ -191,13 +201,16 @@ def fetch_items(token: str) -> list[dict]:
             "User-Agent": "mailcrane-roadmap"})
         with urlopen(request, timeout=30) as response:  # noqa: S310 - a fixed https URL
             data = json.load(response)
-        if data.get("errors") and not data.get("data"):
-            raise RuntimeError(f"GitHub GraphQL refused the board query: {data['errors'][0].get('message')}")
+        if data.get("errors"):
+            # A partial answer (null content for items the token can't read) would thin the page: keep the saved one.
+            raise RuntimeError(f"GitHub GraphQL answered with errors: {data['errors'][0].get('message')}")
         page = (((data.get("data") or {}).get("organization") or {}).get("projectV2") or {}).get("items")
         if page is None:
             raise RuntimeError("the app board couldn't be read (does the token have organisation projects: read?)")
         items.extend(page.get("nodes") or [])
         if not (page.get("pageInfo") or {}).get("hasNextPage"):
+            if items and not any(isinstance(i, dict) and (i.get("content") or {}).get("__typename") for i in items):
+                raise RuntimeError("the board has items but none could be read; the saved snapshot stays")
             return items
         after = page["pageInfo"]["endCursor"]
     # Never write a cut-short snapshot as if it were whole: the saved one stays.

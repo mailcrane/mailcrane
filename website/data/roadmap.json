@@ -1,22 +1,82 @@
 {
   "repository": "mailcrane/mailcrane",
   "source": "app board",
-  "generated_at": "2026-11-30T05:01:19Z",
+  "generated_at": "2026-11-30T05:28:39Z",
   "columns": [
     {
       "id": "planned",
       "title": "Planned",
       "tag": "stage-later",
       "line": "On the list. Not started yet.",
-      "count": 15,
+      "count": 38,
       "groups": [
         {
           "phase": "Not scheduled yet",
           "items": [
             {
+              "number": 44,
+              "title": "Gmail: OAuth, XOAUTH2, and labels mapped to folders (needs Google app verification)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/44"
+            },
+            {
+              "number": 45,
+              "title": "Microsoft 365 and Outlook.com: OAuth and XOAUTH2",
+              "url": "https://github.com/mailcrane/mailcrane/issues/45"
+            },
+            {
+              "number": 47,
+              "title": "iCloud, Yahoo and AOL guided app-password setup",
+              "url": "https://github.com/mailcrane/mailcrane/issues/47"
+            },
+            {
+              "number": 48,
+              "title": "Provider test matrix: a doc recording which providers have been tested, by whom, and when",
+              "url": "https://github.com/mailcrane/mailcrane/issues/48"
+            },
+            {
+              "number": 53,
+              "title": "Push notifications on Android: foreground IDLE service and UnifiedPush",
+              "url": "https://github.com/mailcrane/mailcrane/issues/53"
+            },
+            {
+              "number": 67,
+              "title": "Independent security review before 1.0",
+              "url": "https://github.com/mailcrane/mailcrane/issues/67"
+            },
+            {
+              "number": 68,
+              "title": "Accessibility pass on Android: TalkBack, font scaling, contrast",
+              "url": "https://github.com/mailcrane/mailcrane/issues/68"
+            },
+            {
+              "number": 69,
+              "title": "Translations through Weblate",
+              "url": "https://github.com/mailcrane/mailcrane/issues/69"
+            },
+            {
+              "number": 70,
+              "title": "Android release builds and signing in CI",
+              "url": "https://github.com/mailcrane/mailcrane/issues/70"
+            },
+            {
+              "number": 71,
+              "title": "F-Droid listing (fully free build, no Google services)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/71"
+            },
+            {
+              "number": 72,
+              "title": "Google Play beta and release",
+              "url": "https://github.com/mailcrane/mailcrane/issues/72"
+            },
+            {
               "number": 253,
               "title": "Templates and canned replies: save, insert while composing, edit and delete",
               "url": "https://github.com/mailcrane/mailcrane/issues/253"
+            },
+            {
+              "number": 254,
+              "title": "Settings backup and restore to an encrypted, password-protected file: accounts (server settings only, never passwords or tokens), signatures, rules, templates and app settings",
+              "url": "https://github.com/mailcrane/mailcrane/issues/254"
             },
             {
               "number": 261,
@@ -34,6 +94,31 @@
               "url": "https://github.com/mailcrane/mailcrane/issues/264"
             },
             {
+              "number": 437,
+              "title": "Secret store is process-wide and keyed by account ID only (same root cause as #434)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/437"
+            },
+            {
+              "number": 526,
+              "title": "OpenPGP 2/5: read PGP/MIME, decrypt, verify, inline PGP read-only",
+              "url": "https://github.com/mailcrane/mailcrane/issues/526"
+            },
+            {
+              "number": 527,
+              "title": "OpenPGP 3/5: sign and encrypt outgoing mail (PGP/MIME)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/527"
+            },
+            {
+              "number": 528,
+              "title": "OpenPGP 4/5: Autocrypt Level 1 (header, peer state, recommendation, gossip)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/528"
+            },
+            {
+              "number": 529,
+              "title": "OpenPGP 5/5: key management screen, compose toggles, message status banner",
+              "url": "https://github.com/mailcrane/mailcrane/issues/529"
+            },
+            {
               "number": 542,
               "title": "JMAP: keep queued actions across cannotCalculateChanges by Email id (#517 follow-up)",
               "url": "https://github.com/mailcrane/mailcrane/issues/542"
@@ -47,6 +132,36 @@
               "number": 610,
               "title": "Follow-ups from #592's review: waking-copy lock rule, delete-for-good count, counted notice",
               "url": "https://github.com/mailcrane/mailcrane/issues/610"
+            },
+            {
+              "number": 665,
+              "title": "S/MIME 1/5: mailcrane-smime crate, ADR, certificates and PKCS#12 parsing",
+              "url": "https://github.com/mailcrane/mailcrane/issues/665"
+            },
+            {
+              "number": 666,
+              "title": "S/MIME 2/5: Android Keystore key import and trust bridge (SmimeKeyOps + chain validation)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/666"
+            },
+            {
+              "number": 667,
+              "title": "S/MIME 3/5: reading signed and encrypted mail (CMS enveloped, signed, authEnveloped)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/667"
+            },
+            {
+              "number": 668,
+              "title": "S/MIME 4/5: sending signed and encrypted mail",
+              "url": "https://github.com/mailcrane/mailcrane/issues/668"
+            },
+            {
+              "number": 669,
+              "title": "S/MIME 5/5: UI (certificate import and list, compose toggle, message status) behind the crypto flag",
+              "url": "https://github.com/mailcrane/mailcrane/issues/669"
+            },
+            {
+              "number": 675,
+              "title": "OpenPGP: the Android KeyWrap implementation over dedicated Keystore aliases (ADR 0010)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/675"
             },
             {
               "number": 689,
@@ -139,11 +254,16 @@
       "title": "Done",
       "tag": "stage-done",
       "line": "Finished recently. It arrives in the next test release.",
-      "count": 39,
+      "count": 40,
       "groups": [
         {
           "phase": "Not scheduled yet",
           "items": [
+            {
+              "number": 75,
+              "title": "Privacy policy (short and honest: we collect nothing)",
+              "url": "https://github.com/mailcrane/mailcrane/issues/75"
+            },
             {
               "number": 252,
               "title": "Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used",
