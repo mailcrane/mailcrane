@@ -30,6 +30,8 @@ class ReleaseTagCheck(unittest.TestCase):
         self.git("config", "user.email", "test@example.org")
         self.git("config", "user.name", "Test")
         self.git("config", "commit.gpgsign", "false")
+        # Store the bytes as written: the CR tests need them, whatever the global setting.
+        self.git("config", "core.autocrlf", "false")
         self.write("android/app/build.gradle.kts", GRADLE)
         self.write("core/a.rs", "one\n")
         self.shipped = self.commit("the shipped alpha")
@@ -44,7 +46,7 @@ class ReleaseTagCheck(unittest.TestCase):
 
     def write(self, path: str, text: str) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(text, encoding="utf-8")
+        Path(path).write_bytes(text.encode("utf-8"))  # LF as written, on Windows too
 
     def commit(self, message: str) -> str:
         self.git("add", "-A")
@@ -72,7 +74,7 @@ class ReleaseTagCheck(unittest.TestCase):
         self.assertEqual(self.problems(tag), [])
 
     def test_a_commit_main_never_had_is_refused(self) -> None:
-        self.git("cherry-pick", self.fix)
+        self.git("cherry-pick", "-x", self.fix)
         self.write("core/a.rs", "something unreviewed\n")
         tag = self.commit("not on main")
         problems = self.problems(tag)
@@ -171,6 +173,159 @@ class ReleaseTagCheck(unittest.TestCase):
         self.write("core/empty.rs", "")
         tag = self.adjusted_pick(source)
         self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_an_adjusted_pick_hiding_code_after_a_lone_cr_is_refused(self) -> None:
+        # #1097 review round 4: text mode split "n2\revil()" into "n2" and "evil()"; git and
+        # Kotlin don't.
+        tag = self.adjusted_pick(self.two_file_fix(), "n1\nn2\revil()\n")
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_bump_hiding_code_after_a_lone_cr_is_refused(self) -> None:
+        self.bump()
+        self.git("reset", "-q", "--soft", "HEAD^")
+        text = Path("android/app/build.gradle.kts").read_bytes().replace(
+            b"versionCode = 1000004", b'versionCode = 1000004\r implementation("x:y:1")'
+        )
+        Path("android/app/build.gradle.kts").write_bytes(text)
+        tag = self.commit("chore(release): 1.0.0-alpha.4")
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_bump_with_something_after_the_version_is_refused(self) -> None:
+        tag = self.bump()
+        self.git("reset", "-q", "--soft", "HEAD^")
+        self.write(
+            "android/app/build.gradle.kts",
+            GRADLE.replace("1000003", "1000004; apply(from = \"x.gradle\")").replace("alpha.3", "alpha.4"),
+        )
+        tag = self.commit("chore(release): 1.0.0-alpha.4")
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    # Hostile inputs (#1097 review round 4): each is something line-by-line text handling could
+    # mistake for the source's lines.
+
+    def source_with(self, path: str, data: bytes) -> str:
+        """A commit on main that writes `data` to `path` and core/m.rs, so a pick of only `path`
+        is not the same patch."""
+        self.git("switch", "-q", "main")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(data)
+        self.write("core/m.rs", "m1\n")
+        sha = self.commit("a fix on main")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        return sha
+
+    def pick_writing(self, source: str, files: dict) -> str:
+        for path, data in files.items():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(data)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"part of the fix\n\n(cherry picked from commit {source})")
+        return self.git("rev-parse", "HEAD")
+
+    def test_a_whitespace_change_git_cherry_calls_the_same_patch_is_refused(self) -> None:
+        # git cherry's patch-ids ignore whitespace, so it took this for main's fix.
+        self.git("switch", "-q", "main")
+        self.write("core/s.rs", 'let s = "a b";\n')
+        source = self.commit("a string on main")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        self.write("core/s.rs", 'let s = "a  b";\n')
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"the string\n\n(cherry picked from commit {source})")
+        tag = self.bump()
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_without_the_x_line_is_refused(self) -> None:
+        self.git("cherry-pick", self.fix)
+        self.assertIn("neither a cherry-pick", self.problems(self.bump())[0])
+
+    def test_a_crlf_pick_of_a_crlf_source_is_accepted(self) -> None:
+        source = self.source_with("core/w.rs", b"w1\r\nw2\r\n")
+        self.pick_writing(source, {"core/w.rs": b"w1\r\nw2\r\n"})
+        self.assertEqual(self.problems(self.bump()), [])
+
+    def test_a_pick_turning_lf_into_crlf_is_refused(self) -> None:
+        source = self.source_with("core/w.rs", b"w1\nw2\n")
+        tag = self.pick_writing(source, {"core/w.rs": b"w1\r\nw2\r\n"})
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_dropping_the_final_newline_is_refused(self) -> None:
+        source = self.source_with("core/w.rs", b"w1\nw2\n")
+        tag = self.pick_writing(source, {"core/w.rs": b"w1\nw2"})
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_keeping_a_missing_final_newline_is_accepted(self) -> None:
+        source = self.source_with("core/w.rs", b"w1\nw2")
+        self.pick_writing(source, {"core/w.rs": b"w1\nw2"})
+        self.assertEqual(self.problems(self.bump()), [])
+
+    def test_a_pick_with_a_nul_byte_is_refused(self) -> None:
+        source = self.source_with("core/w.rs", b"w1\n")
+        tag = self.pick_writing(source, {"core/w.rs": b"w1\n", "core/x.bin": b"\x00evil\n"})
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_of_a_binary_file_is_refused(self) -> None:
+        # Even the source's own bytes: a binary change has no lines to compare.
+        source = self.source_with("core/x.bin", b"\x00\x01\x02")
+        tag = self.pick_writing(source, {"core/x.bin": b"\x00\x01\x02"})
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_of_text_beside_a_source_binary_file_is_accepted(self) -> None:
+        source = self.source_with("core/x.bin", b"\x00\x01\x02")
+        self.pick_writing(source, {"core/m.rs": b"m1\n"})
+        self.assertEqual(self.problems(self.bump()), [])
+
+    def test_a_pick_moving_the_lines_to_another_file_is_refused(self) -> None:
+        # Renames are read as a delete and an add, and an add under another name isn't the source's.
+        source = self.source_with("core/w.rs", b"w1\n")
+        tag = self.pick_writing(source, {"core/build.rs": b"w1\n"})
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_renaming_a_file_is_refused(self) -> None:
+        source = self.source_with("core/w.rs", b"w1\n")
+        self.git("mv", "core/a.rs", "core/z.rs")
+        tag = self.pick_writing(source, {"core/w.rs": b"w1\n"})
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_pick_moving_a_source_line_elsewhere_in_the_file_is_refused(self) -> None:
+        # #1097 self-review: the source removes `check()` from a dead helper; the pick removes the
+        # same text from the live path. Same line, another place.
+        shipped = b"fn dead() {\n    check();\n}\n\nfn live() {\n    check();\n}\n"
+        self.git("switch", "-q", "main")
+        Path("core/v.rs").write_bytes(shipped)
+        self.commit("v on main")
+        Path("core/v.rs").write_bytes(b"fn dead() {\n}\n\nfn live() {\n    check();\n}\n")
+        self.write("core/m.rs", "m1\n")
+        source = self.commit("drop the dead check")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        Path("core/v.rs").write_bytes(shipped)
+        self.commit("v on the branch")
+        tag = self.pick_writing(source, {"core/v.rs": b"fn dead() {\n    check();\n}\n\nfn live() {\n}\n"})
+        self.assertTrue(any("neither a cherry-pick" in p and tag[:9] in p for p in self.problems(tag)))
+
+    def test_a_pick_of_a_merge_on_main_is_accepted(self) -> None:
+        self.git("switch", "-q", "-c", "topic", "main")
+        self.write("core/t.rs", "t1\n")
+        self.commit("topic work")
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge topic", "topic")
+        merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        self.git("cherry-pick", "-x", "-m", "1", merge)
+        self.assertEqual(self.problems(self.bump()), [])
+
+    def test_a_bump_of_a_gradle_file_marked_binary_is_still_read(self) -> None:
+        # With `-diff` in .gitattributes, porcelain `git diff` shows no lines; the check reads them anyway.
+        Path(".gitattributes").write_bytes(b"*.kts -diff\n")
+        tag = self.bump('dependencies { implementation("x:y:1") }\n')
+        problems = self.problems(tag)
+        self.assertTrue(any("neither a cherry-pick" in p and tag[:9] in p for p in problems))
+
+    def test_a_bump_of_a_gradle_file_marked_binary_alone_is_accepted(self) -> None:
+        Path(".gitattributes").write_bytes(b"*.kts -diff\n")
+        self.commit("attributes on the branch")
+        problems = self.problems(self.bump())
+        self.assertEqual(len(problems), 1, problems)  # the attributes commit, not the bump
+        self.assertNotIn(self.git("rev-parse", "HEAD")[:9], problems[0])
 
     def test_a_bump_that_adds_a_fragment_is_refused(self) -> None:
         self.write("docs/changelog.d/9.fixed.md", "Unreviewed note.\n")

@@ -200,7 +200,7 @@ Tags are `vMAJOR.MINOR.PATCH`, with an optional pre-release suffix: `v1.0.0-alph
 3. On that branch, one commit that only sets `versionName` and `versionCode` for the hotfix and runs `python scripts/release_notes.py <version> --apply --fastlane <versionCode>`, which deletes the fragments the picks brought; the commit may not add or edit one. Push the branch, then tag that commit and push the tag as in step 2 above.
 4. Afterwards, a PR on `main` that adds the hotfix's `CHANGELOG.md` section and removes the fragments it used, so `main`'s next release doesn't list the fix again.
 
-The build accepts a tag on a `release/*` branch only when everything on it besides the shipped release is a cherry-pick of a commit on `main` or that version-bump commit. A pick that needed adjusting (a resolved conflict, other lines around it) still counts when it was made with `git cherry-pick -x`, whose `(cherry picked from commit …)` line names a commit on `main`, and every line it adds or removes is one that commit adds or removes (a partial pick or other context is fine, a new line isn't, nor a change that has no lines to compare: a binary file, a mode change or an empty file), with no merge commits (`scripts/release_tag_check.py`). So nothing `main` hasn't reviewed reaches the release key, whoever can push the branch.
+The build accepts a tag on a `release/*` branch only when everything on it besides the shipped release is a cherry-pick of a commit on `main` or that version-bump commit. A pick counts when it was made with `git cherry-pick -x`, whose `(cherry picked from commit …)` line names a commit on `main`, (for a merge on `main`, `git cherry-pick -x -m 1`), and every hunk it makes is, byte for byte, one that commit makes, with the same three lines of context. Leaving part of the fix out is fine; a new, changed or moved line isn't, even whitespace or line endings, so a pick that needed adjusting (a resolved conflict) doesn't count, and nor does a change with no lines to compare (a binary file, a mode change, a symlink or an empty file). A hotfix that needs one ships from `main` instead. The branch may have no merge commits. The build runs `scripts/release_tag_check.py` as `main` has it, so a branch can't loosen the check; it does run the tag's own `release.yml`, though, so the `release` environment's required reviewer stays the backstop for a branch that edits the workflow.
 
 If the release job fails, fix the cause on `main` and tag again with a new PATCH, or delete the tag and the draft and push the tag again. Re-running a failed sign job replaces the files on the existing draft and keeps its text.
 
@@ -235,7 +235,7 @@ For a few days before an alpha tag (#1018), `main` takes only fixes: the merge q
 - **Label an issue:** put the `release-window` label on the alpha's tracking issue. The window is open while any open issue carries it, so closing the issue or removing the label closes it.
 - **Set the variable:** Settings → Secrets and variables → Actions → Variables, `RELEASE_WINDOW` = `1`. Delete it, or set it to `0`, to close the window. The auto-queue workflow reads it.
 
-Dev seats add `bug` to a PR that fixes a bug, so it can still merge while the window is open. Close the window once the tag is pushed.
+Dev seats add `bug` to a PR that fixes a bug, so it can still merge while the window is open; the release's version PR carries `release` and merges too. Close the window once the tag is pushed.
 
 ## Checklist
 

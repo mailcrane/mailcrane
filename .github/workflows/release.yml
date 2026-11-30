@@ -104,7 +104,9 @@ jobs:
           # the version bump, so nothing main hasn't reviewed reaches the release key
           # (scripts/release_tag_check.py, docs/releasing.md).
           git fetch --no-tags origin main '+refs/heads/release/*:refs/remotes/origin/release/*'
-          python3 scripts/release_tag_check.py "$GITHUB_SHA"
+          # The check as main has it, not as the tag has it: a release branch can't loosen it.
+          git show origin/main:scripts/release_tag_check.py > "$RUNNER_TEMP/release_tag_check.py"
+          python3 "$RUNNER_TEMP/release_tag_check.py" "$GITHUB_SHA"
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:

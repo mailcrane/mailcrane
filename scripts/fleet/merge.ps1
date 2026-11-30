@@ -29,7 +29,7 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    required;
 6. into main, during the fixes-only release window (#1018: an open issue
    labelled `release-window`, or RELEASE_WINDOW=1), it lacks the `bug`
-   label.
+   label (or `release`, for the release's own version PR).
 
 It prints the diff's file list first (rule 36). If everything holds it runs
 `gh pr merge <n> --auto --match-head-commit <head>` into main (no --squash:
@@ -129,9 +129,10 @@ if ($info.baseRefName -ne 'main' -and -not $website) {
 if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fleet merges only its own PRs.' }
 # The fixes-only window before a release tag (#1018, #1072): while an open issue carries the
 # `release-window` label (the alpha tracking issue), or the RELEASE_WINDOW variable is 1 (the auto-queue
-# workflow passes it as an environment variable), only PRs labelled `bug` queue into main.
-if (-not $website -and $labels -notcontains 'bug' -and (Test-ReleaseWindow $Repo)) {
-    Exit-Refused 'release window: fixes only (#1018). It queues after the tag, or once it carries the bug label.'
+# workflow passes it as an environment variable), only PRs labelled `bug` queue into main, and the
+# release's own version PR, labelled `release`.
+if (-not $website -and $labels -notcontains 'bug' -and $labels -notcontains 'release' -and (Test-ReleaseWindow $Repo)) {
+    Exit-Refused 'release window: fixes only (#1018). It queues after the tag, or once it carries the bug label (the version PR: release).'
 }
 # The fleet's account: who gh is signed in as, or MERGE_FLEET_ACCOUNT where gh runs as an app that has
 # no user (the auto-queue workflow, #690).

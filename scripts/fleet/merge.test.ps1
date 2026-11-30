@@ -210,6 +210,7 @@ try {
     $env:FAKE_WINDOW = '1'
     Test-Merge 'release window: a feature PR' (New-Pr) 2 'release window: fixes only \(#1018\)'
     Test-Merge 'release window: a bug PR' (New-Pr -Labels @('fleet', 'bug')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    Test-Merge "release window: the release's version PR" (New-Pr -Labels @('fleet', 'release')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'release window: website is exempt' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     $env:FAKE_WINDOW = '0'
     $env:RELEASE_WINDOW = '1'
