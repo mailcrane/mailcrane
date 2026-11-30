@@ -88,9 +88,11 @@ if ($labels -contains 'area:android') { $required.Add('QA recipe') }
 # heading when it is the heading text alone, or the text then a colon, comma, bracket, question mark, full
 # stop or closing bold mark; "Files that must not change" is prose, not the Files heading.
 $lines = New-Object Collections.Generic.List[string]
-$fence = $false
+$fence = ''   # the fence character that is open, or ''
 foreach ($l in ("$($spec.body)" -split "`r?`n")) {
-    if ($l.TrimStart().StartsWith('```') -or $l.TrimStart().StartsWith('~~~')) { $fence = -not $fence; continue }
+    $t = $l.TrimStart()
+    $mark = if ($t.StartsWith('```')) { '`' } elseif ($t.StartsWith('~~~')) { '~' } else { '' }
+    if ($mark -and (-not $fence -or $fence -eq $mark)) { $fence = if ($fence) { '' } else { $mark }; continue }
     if (-not $fence) { $lines.Add((($l -replace '^[\s#*_]+', '') -replace '[\s#]+$', '').ToLowerInvariant()) }
 }
 $missing = @($required | Where-Object {
