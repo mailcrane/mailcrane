@@ -36,13 +36,16 @@ function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780) {
 try {
     # Passing tests pass, with their output in order (stderr included), and only matching names run.
     $d = New-Fakes 'pass' @{
-        'a-pass.test.ps1' = "Write-Host 'a step 1'`n[Console]::Error.WriteLine('a warns')`nWrite-Host 'a step 2'`nexit 0`n"
+        'a-pass.test.ps1' = "Write-Host 'a step 1'`n[Console]::Error.WriteLine('a warns')`nWrite-Host ''`nWrite-Host 'a step 2'`nexit 0`n"
         'test-b.ps1' = "exit 0`n"
         'not-a-test.ps1' = "exit 1`n"
     }
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 0 -and $r.Out -match '== a-pass.test.ps1' -and $r.Out -match '2 fleet test scripts passed') "passing tests pass, and only matching names run (exit $($r.Code)):`n$($r.Out)"
     Check ($r.Out -match '(?s)a step 1.*a warns.*a step 2') "stdout and stderr come out in the order written:`n$($r.Out)"
+    Check ($r.Out -match "a warns?
+?
+a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
 
     # A failure and a hang (which starts a child process): the hang and its child are ended at the limit, it's
     # named, and the next test still runs.
@@ -69,7 +72,20 @@ try {
         'g-later.test.ps1' = "exit 0`n"
     }
     $r = Invoke-Runner $d 300 15
-    Check ($r.Code -eq 1 -and $r.Out -match 'f-hang.test.ps1 timed out after 15 s' -and $r.Out -match "g-later.test.ps1 didn't run: the run's 15 s deadline") "the deadline cuts the limit and names what didn't run:`n$($r.Out)"
+    Check ($r.Code -eq 1 -and $r.Out -match "f-hang.test.ps1 stopped at the run's 15 s deadline" -and $r.Out -match "g-later.test.ps1 didn't run: the run's 15 s deadline") "the deadline cuts the limit, says so, and names what didn't run:`n$($r.Out)"
+
+    # A test that leaves a process holding its output open: the read doesn't throw, and the run goes on to its
+    # summary (#1139 review).
+    $d = New-Fakes 'orphan' @{
+        'h-orphan.test.ps1' = "Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 15' -NoNewWindow`nWrite-Host 'h left a process behind'`nexit 0`n"
+        'i-next.test.ps1' = "Write-Host 'i ran'`nexit 0`n"
+    }
+    $r = Invoke-Runner $d 20
+    Check ($r.Code -eq 0 -and $r.Out -match 'h left a process behind' -and $r.Out -match 'i ran' -and $r.Out -match '2 fleet test scripts passed') "an output file still held by a leftover process is read, and the run finishes (exit $($r.Code)):`n$($r.Out)"
+
+    # A missing folder is named.
+    $r = Invoke-Runner (Join-Path $root 'nowhere') 20
+    Check ($r.Code -eq 1 -and $r.Out -match 'no fleet test folder at') "a missing folder is named (exit $($r.Code)):`n$($r.Out)"
 
     # An empty folder fails rather than passing as "0 tests".
     $d = New-Fakes 'empty' @{ 'readme.txt' = 'x' }
