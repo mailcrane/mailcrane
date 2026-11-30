@@ -891,7 +891,7 @@ class ComposeViewModel
                 // Before the call: the outbox's wait starts inside it, so Undo must not be offered
                 // for longer than the message really waits (#679 review).
                 val sentAt = clock.now()
-                val id = core.enqueueWithDelay(draft, delay)
+                val id = core.enqueueWithDelay(draft, delay, draftId)
                 draftId?.let { deleteQuietly(it) }
                 _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
             } catch (e: CancellationException) {

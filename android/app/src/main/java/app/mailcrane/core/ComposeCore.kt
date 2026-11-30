@@ -90,10 +90,15 @@ interface ComposeCore {
     /** Makes an outbox message a draft again; returns the draft id. @throws OutboxFailure */
     suspend fun editOutbox(outboxId: Long): Long
 
-    /** Undo send: queues [draft] to go out after [delaySeconds]; returns its outbox id. @throws SendFailure */
+    /**
+     * Undo send: queues [draft] to go out after [delaySeconds]; returns its outbox id. [draftId] is the saved draft
+     * it's sent from, if any: Undo restores that same draft, so its server copy is replaced, not doubled (#1042).
+     * @throws SendFailure
+     */
     suspend fun enqueueWithDelay(
         draft: ComposeDraft,
         delaySeconds: Int,
+        draftId: Long? = null,
     ): Long
 
     /**
@@ -221,9 +226,10 @@ class UniffiComposeCore(
     override suspend fun enqueueWithDelay(
         draft: ComposeDraft,
         delaySeconds: Int,
+        draftId: Long?,
     ): Long {
         val delay = delaySeconds.coerceAtLeast(0).toUInt()
-        val id = withContext(io) { app.mailcrane.core.enqueueWithDelay(dbPath, draft, delay) }
+        val id = withContext(io) { app.mailcrane.core.enqueueWithDelay(dbPath, draft, delay, draftId) }
         // The sender waits until the delay is over, then sends (and keeps going if the app closes).
         outbox?.kick(draft.accountId)
         return id

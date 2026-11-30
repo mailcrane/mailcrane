@@ -201,6 +201,16 @@ pub(crate) fn insert_draft(
     Ok(id)
 }
 
+/// The draft a queued message was sent from, for Undo send (#1042).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftOrigin {
+    pub account_id: AccountId,
+    /// Its Message-ID, without angle brackets.
+    pub message_id: String,
+    /// Its uploaded copy, if it had one.
+    pub server_copy: Option<ServerCopy>,
+}
+
 /// Where an uploaded copy of a draft is on the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerCopy {
@@ -312,6 +322,20 @@ impl Store {
             .transpose()?;
         tx.commit()?;
         Ok(draft)
+    }
+
+    /// What Undo send needs to restore draft `id` as the same draft (#1042):
+    /// its account, Message-ID and server copy, if it exists, without reading
+    /// its files.
+    pub fn draft_origin(&self, id: DraftId) -> Result<Option<DraftOrigin>, StoreError> {
+        Ok(self.draft_row(id)?.map(|d| DraftOrigin {
+            account_id: d.account_id,
+            message_id: d.message_id_header,
+            server_copy: d
+                .server_folder_id
+                .zip(d.server_uid)
+                .map(|(folder, uid)| ServerCopy { folder, uid }),
+        }))
     }
 
     /// The account a draft belongs to, if it exists (without reading its files).
