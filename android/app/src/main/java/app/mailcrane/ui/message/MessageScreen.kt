@@ -10,7 +10,6 @@ import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
-import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -38,12 +38,17 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,18 +77,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -768,24 +774,47 @@ internal fun ReplyBar(onReply: (ReplyKind) -> Unit) {
             Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            ReplyButton(R.drawable.ic_mc_reply, R.string.message_reply) { onReply(ReplyKind.REPLY) }
-            ReplyButton(R.drawable.ic_mc_reply, R.string.message_reply_all) { onReply(ReplyKind.REPLY_ALL) }
-            ReplyButton(R.drawable.ic_mc_forward, R.string.message_forward) { onReply(ReplyKind.FORWARD) }
+            ReplyButton(R.drawable.ic_mc_reply, stringResource(R.string.message_reply)) { onReply(ReplyKind.REPLY) }
+            ReplyButton(R.drawable.ic_mc_reply, stringResource(R.string.message_reply_all)) {
+                onReply(ReplyKind.REPLY_ALL)
+            }
+            ReplyButton(R.drawable.ic_mc_forward, stringResource(R.string.message_forward)) {
+                onReply(ReplyKind.FORWARD)
+            }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReplyButton(
+internal fun ReplyButton(
     @DrawableRes icon: Int,
-    @StringRes label: Int,
+    text: String,
     onClick: () -> Unit,
+) {
+    // Set when even at its smallest the label is cut short (#1127): TalkBack and a long-press then give it whole.
+    var cut by remember(text) { mutableStateOf(false) }
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+        tooltip = { PlainTooltip { Text(text) } },
+        state = rememberTooltipState(),
+        enableUserInput = cut,
+    ) {
+        ReplyButtonContent(icon, text, onClick, onCut = { cut = it })
+    }
+}
+
+@Composable
+private fun ReplyButtonContent(
+    @DrawableRes icon: Int,
+    text: String,
+    onClick: () -> Unit,
+    onCut: (Boolean) -> Unit,
 ) {
     TextButton(onClick = onClick) {
         // The icon above the label when they don't fit side by side (a narrow screen at a large font size, or a
         // long translation): both stay, and the label is never squeezed mid-word (#1050).
         BoxWithConstraints {
-            val text = stringResource(label)
             val measurer = rememberTextMeasurer()
             val style = LocalTextStyle.current
             val density = LocalDensity.current
@@ -799,13 +828,13 @@ private fun ReplyButton(
                     Text(text, modifier = Modifier.padding(start = REPLY_GAP))
                 }
             } else {
-                // Even alone, the label can be wider than the button (a very narrow bar, a long translation): its font
-                // then shrinks just enough to fit, rather than a word breaking ("Forwa / rd", #1127).
-                val maxPx = with(density) { maxWidth.roundToPx() }
-                val fitted = remember(text, style, measurer, maxPx) { fitOnOneLine(measurer, text, style, maxPx) }
                 Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    Text(text, style = fitted, textAlign = TextAlign.Center)
+                    if (wide <= maxWidth) {
+                        Text(text, textAlign = TextAlign.Center)
+                    } else {
+                        ShrunkLabel(text, style, onCut)
+                    }
                 }
             }
         }
@@ -954,37 +983,45 @@ internal fun stacksIcon(
 ): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
 
 /**
- * [style], or a smaller copy of it, in which [text] fits on one line of [maxPx] (#1127): its own size when it already
- * fits, so text is only made smaller when the alternative is a word broken across lines.
+ * A stacked label wider than its button even on its own (#1127: "Forward" at 2.0 in a 120 dp bar, a long
+ * translation). Nothing in the layout can make room, so its font steps down just enough to fit on one line, never
+ * below [REPLY_MIN_FONT]; only past that is it shortened with an ellipsis, and then [onCut] lets the button give
+ * the whole label to TalkBack and a long-press. Never broken mid-word ("Forwa / rd", #995).
  */
-internal fun fitOnOneLine(
-    measurer: TextMeasurer,
+@Composable
+private fun ShrunkLabel(
     text: String,
     style: TextStyle,
-    maxPx: Int,
-): TextStyle {
-    val width = measurer.measure(text, style, softWrap = false).size.width
-    if (width <= maxPx || maxPx <= 0 || !style.fontSize.isSp) return style
-    // Width grows about in step with the font size; a few smaller steps cover letter spacing and rounding.
-    var scale = maxPx.toFloat() / width
-    var fitted = style.scaledBy(scale)
-    repeat(FIT_STEPS) {
-        if (measurer.measure(text, fitted, softWrap = false).size.width <= maxPx) return fitted
-        scale *= FIT_STEP
-        fitted = style.scaledBy(scale)
-    }
-    return fitted
+    onCut: (Boolean) -> Unit,
+) {
+    val full = style.fontSize
+    var cut by remember(text) { mutableStateOf(false) }
+    // Back to a label that fits (a rotation, a smaller font): the button's long-press goes with it.
+    DisposableEffect(text) { onDispose { onCut(false) } }
+    Text(
+        text,
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        autoSize =
+            if (full.isSp && full > REPLY_MIN_FONT) {
+                TextAutoSize.StepBased(minFontSize = REPLY_MIN_FONT, maxFontSize = full, stepSize = 1.sp)
+            } else {
+                null
+            },
+        onTextLayout = { layout ->
+            val now = layout.lineCount > 0 && layout.isLineEllipsized(layout.lineCount - 1)
+            if (now != cut) {
+                cut = now
+                onCut(now)
+            }
+        },
+        modifier = if (cut) Modifier.semantics { contentDescription = text } else Modifier,
+    )
 }
 
-private fun TextStyle.scaledBy(scale: Float): TextStyle =
-    copy(
-        fontSize = fontSize * scale,
-        lineHeight = if (lineHeight.isSp) lineHeight * scale else lineHeight,
-        letterSpacing = if (letterSpacing.isSp) letterSpacing * scale else letterSpacing,
-    )
-
-private const val FIT_STEPS = 5
-private const val FIT_STEP = 0.95f
+/** The smallest a reply label shrinks to before it is shortened instead (#1127). */
+private val REPLY_MIN_FONT = 10.sp
 
 /** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
 private const val MAX_DIRECT_BODY = 200

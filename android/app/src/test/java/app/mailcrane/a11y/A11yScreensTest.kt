@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -13,13 +14,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderRole
@@ -53,6 +59,7 @@ import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.REPLY_STACKED
 import app.mailcrane.ui.message.ReplyBar
+import app.mailcrane.ui.message.ReplyButton
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -213,8 +220,8 @@ class A11yScreensTest {
     /**
      * #1050: in a bar so narrow that a label doesn't fit beside its icon, every reply button stacks its icon above the
      * label at 2.0. Shown first at 1.0, so a width measured at the old font scale and kept would show here (#1106
-     * review). At 120 dp "Forward" alone is wider than its button at 2.0, so its font shrinks to fit rather than
-     * the word breaking (#1127), which [assertAccessible] checks.
+     * review). There "Forward" alone is wider than its button, so its font shrinks to fit, never below 10 sp, and
+     * no word breaks (#1127).
      */
     @Test
     fun replyButtonsStackInAVeryNarrowBar() {
@@ -224,7 +231,80 @@ class A11yScreensTest {
         compose.waitForIdle()
         // Unmerged: each button merges its content, and a merged node keeps only the button's own tag.
         assertEquals(3, compose.onAllNodesWithTag(REPLY_STACKED, useUnmergedTree = true).fetchSemanticsNodes().size)
-        compose.assertAccessible("reply bar at 120 dp, 2.0x", needsHeading = false)
+        compose.assertAccessible("reply bar at 120 dp", needsHeading = false)
+        val forward = labelSize(replyLabels[2])
+        assertTrue("Forward shrinks: $forward", forward.value < fullLabelSize.value)
+        assertTrue("never below 10 sp: $forward", forward.value >= 10f)
+        assertEveryButtonReadsItsWholeLabel()
+    }
+
+    /** #1127: on a 320 dp screen at 2.0 every reply label fits at its full size; the shrink is a last resort. */
+    @Test
+    fun replyLabelsKeepTheirSizeOnANarrowPhoneAtLargeText() {
+        show { Box(Modifier.width(320.dp)) { ReplyBar(onReply = {}) } }
+        fontScale = 2f
+        compose.waitForIdle()
+        compose.assertAccessible("reply bar at 320 dp", needsHeading = false)
+        for (label in replyLabels) assertEquals(label, fullLabelSize, labelSize(label))
+        assertEveryButtonReadsItsWholeLabel()
+    }
+
+    /** #1127: a long translation in a 240 dp bar at 2.0 breaks no word. */
+    @Test
+    fun aLongReplyLabelBreaksNoWord() {
+        show { Box(Modifier.width(240.dp)) { ReplyButton(R.drawable.ic_mc_reply, "Allen antworten", onClick = {}) } }
+        fontScale = 2f
+        compose.waitForIdle()
+        compose.assertAccessible("long reply label at 240 dp", needsHeading = false)
+        assertEveryButtonReadsItsWholeLabel(listOf("Allen antworten"))
+    }
+
+    /**
+     * #1127: a label too wide even at 10 sp is shortened with an ellipsis, never broken, and the button still reads
+     * the whole label to TalkBack.
+     */
+    @Test
+    fun aLabelTooWideEvenAtItsSmallestIsShortenedAndReadWhole() {
+        show { Box(Modifier.width(64.dp)) { ReplyButton(R.drawable.ic_mc_forward, "Forward", onClick = {}) } }
+        fontScale = 2f
+        compose.waitForIdle()
+        compose.assertAccessible("reply button at 64 dp", needsHeading = false)
+        val text = compose.onAllNodesWithText("Forward", useUnmergedTree = true).fetchSemanticsNodes().single()
+        assertEquals(listOf("Forward"), text.config.getOrNull(SemanticsProperties.ContentDescription))
+        assertEveryButtonReadsItsWholeLabel(listOf("Forward"))
+    }
+
+    private val replyLabels: List<String>
+        get() {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            return listOf(R.string.message_reply, R.string.message_reply_all, R.string.message_forward)
+                .map(app::getString)
+        }
+
+    /** The button text style's own size: labelLarge, which TextButton sets. */
+    private val fullLabelSize: TextUnit get() = Typography().labelLarge.fontSize
+
+    /** The font size [label] was last laid out at. */
+    private fun labelSize(label: String): TextUnit {
+        val node = compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes().single()
+        val layouts = mutableListOf<TextLayoutResult>()
+        node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+        return layouts
+            .single()
+            .layoutInput.style.fontSize
+    }
+
+    /** TalkBack: every label in [labels] is read whole by one of the buttons (merged text or description). */
+    private fun assertEveryButtonReadsItsWholeLabel(labels: List<String> = replyLabels) {
+        val read =
+            compose.onAllNodes(hasClickAction()).fetchSemanticsNodes().map { node ->
+                val c = node.config
+                (
+                    c.getOrNull(SemanticsProperties.ContentDescription).orEmpty() +
+                        c.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+                ).joinToString(" ")
+            }
+        for (label in labels) assertTrue("$label is read whole: $read", read.any { label in it })
     }
 
     /** #995: the remote-images banner and the reply bar wrap between words at large text. */
