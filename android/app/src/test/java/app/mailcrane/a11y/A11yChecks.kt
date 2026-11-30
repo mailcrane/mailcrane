@@ -140,12 +140,17 @@ internal fun brokenWords(layout: TextLayoutResult): List<String> {
 private const val SOFT_HYPHEN = '\u00AD'
 
 /**
- * Whether [layout] is cut off vertically: more lines than fit its height or its `maxLines`. Not when it ends in an
- * ellipsis: Compose then reports `didOverflowHeight` for text shortened on purpose (a one-line title, #340), which
- * shows no clipped line (#1106: the "cut off" compose title #1084 reported was this).
+ * Whether [layout] is cut off vertically: more lines than fit its height or its `maxLines`. Text that ends in an
+ * ellipsis on purpose (a one-line title, #340) passes on its `maxLines`, since Compose reports `didOverflowHeight` for
+ * it too, but not when its lines are taller than its box: then the shown line itself is clipped (#1084's compose
+ * title in the old fixed-height bar, #1106 review).
  */
 internal fun cutOff(layout: TextLayoutResult): Boolean =
-    layout.didOverflowHeight && layout.layoutInput.overflow != TextOverflow.Ellipsis
+    layout.didOverflowHeight &&
+        (
+            layout.layoutInput.overflow != TextOverflow.Ellipsis ||
+                layout.size.height + 0.5f < layout.multiParagraph.height
+        )
 
 /**
  * Whether [layout] is clipped sideways (#1050): one unwrapped line (`softWrap = false`) wider than the text's own box,

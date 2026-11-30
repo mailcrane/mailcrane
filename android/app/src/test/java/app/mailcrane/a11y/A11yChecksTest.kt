@@ -178,6 +178,24 @@ class A11yChecksTest {
     }
 
     @Test
+    fun anEllipsizedLineTallerThanItsBoxIsCaught() {
+        // #1084: a one-line title in a bar shorter than its line is drawn cut off, ellipsis or not (#1106 review).
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Text(
+                    "A subject far too long",
+                    fontSize = 32.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(60.dp).height(16.dp),
+                )
+            }
+        }
+        assertTrue(problems().contains("text cut off"))
+    }
+
+    @Test
     fun anAddressTooLongForTheLineMayBreak() {
         compose.setContent {
             Column {

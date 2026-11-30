@@ -691,7 +691,7 @@ private fun formatSize(
 /** Reply, Reply all and Forward, along the bottom of an open message. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReplyBar(onReply: (ReplyKind) -> Unit) {
+internal fun ReplyBar(onReply: (ReplyKind) -> Unit) {
     Surface(tonalElevation = 2.dp) {
         // A button that doesn't fit moves to a second line rather than being squeezed ("Forwa / rd", #995).
         FlowRow(
@@ -718,16 +718,18 @@ private fun ReplyButton(
             val text = stringResource(label)
             val measurer = rememberTextMeasurer()
             val style = LocalTextStyle.current
-            // Measured once per label and style, not on every pass (#1106 self-review).
-            val measured = remember(text, style) { measurer.measure(text, style).size.width }
-            val wide = with(LocalDensity.current) { measured.toDp() }
+            val density = LocalDensity.current
+            // Measured once per label, style and density (a font-scale change is a new density), not on every pass
+            // (#1106 self-review and review).
+            val measured = remember(text, style, measurer, density) { measurer.measure(text, style).size.width }
+            val wide = with(density) { measured.toDp() }
             if (!stacksIcon(wide, maxWidth)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
                     Text(text, modifier = Modifier.padding(start = REPLY_GAP))
                 }
             } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
                     Text(text, textAlign = TextAlign.Center)
                 }
@@ -863,6 +865,9 @@ private fun Modifier.messageShortcuts(
 /** A reply button's icon, and the space between it and its label side by side. */
 private val REPLY_ICON = 18.dp
 private val REPLY_GAP = 8.dp
+
+/** The test tag on a reply button whose icon is stacked above its label (#1050). */
+internal const val REPLY_STACKED = "reply-stacked"
 
 /**
  * Whether a reply button stacks its icon above its label (#1050): when the label on one line, the icon and the gap

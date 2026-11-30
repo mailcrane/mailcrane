@@ -944,10 +944,9 @@ private fun <T> KindMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Column {
-        // Grows with a long folder or action name, on up to two lines, rather than clipping it (#1050).
-        TextButton(onClick = { open = true }, modifier = Modifier.widthIn(min = 150.dp)) {
-            Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
+        // Grows with a long folder or action name and wraps it in full, rather than clipping it: two folders that
+        // share a long prefix stay told apart (#1050).
+        TextButton(onClick = { open = true }, modifier = Modifier.widthIn(min = 150.dp)) { Text(label) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { (value, text) ->
                 DropdownMenuItem(text = { Text(text) }, onClick = {

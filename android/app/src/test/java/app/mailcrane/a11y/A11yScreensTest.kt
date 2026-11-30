@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
@@ -46,6 +47,8 @@ import app.mailcrane.ui.folders.ManageFoldersContent
 import app.mailcrane.ui.folders.ManageFoldersState
 import app.mailcrane.ui.message.MessageContent
 import app.mailcrane.ui.message.MessageState
+import app.mailcrane.ui.message.REPLY_STACKED
+import app.mailcrane.ui.message.ReplyBar
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -184,7 +187,7 @@ class A11yScreensTest {
             canChange = true,
         )
 
-    /** #1050: on a 320 dp screen at 2.0, a reply button too wide for the bar stacks its icon above its label. */
+    /** #1050: on a 320 dp screen at 2.0, the reply bar's buttons wrap to a new line rather than squeezing a label. */
     @Test
     fun messageOnANarrowScreen() =
         checkAtBothScales("message at 320 dp") {
@@ -200,6 +203,20 @@ class A11yScreensTest {
                 )
             }
         }
+
+    /**
+     * #1050: in a bar so narrow that a label doesn't fit beside its icon, every reply button stacks its icon above the
+     * label at 2.0. Shown first at 1.0, so a width measured at the old font scale and kept would show here (#1106
+     * review). Not run through [assertAccessible]: at 120 dp "Forward" itself is wider than the button.
+     */
+    @Test
+    fun replyButtonsStackInAVeryNarrowBar() {
+        show { Box(Modifier.width(120.dp)) { ReplyBar(onReply = {}) } }
+        compose.waitForIdle()
+        fontScale = 2f
+        compose.waitForIdle()
+        assertEquals(3, compose.onAllNodesWithTag(REPLY_STACKED).fetchSemanticsNodes().size)
+    }
 
     /** #995: the remote-images banner and the reply bar wrap between words at large text. */
     @Test
@@ -243,7 +260,7 @@ class A11yScreensTest {
                             conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
                             actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 9)),
                         ),
-                    // A 40-character folder name: the menu shows it on up to two lines, never clipped (#1050).
+                    // A 40-character folder name: the menu shows it in full, never clipped (#1050).
                     folders = folders + longFolder,
                     onChange = {},
                     onSave = {},
