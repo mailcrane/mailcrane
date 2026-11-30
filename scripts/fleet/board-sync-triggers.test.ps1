@@ -52,7 +52,10 @@ Check ($group -notmatch 'number|github\.event\.') 'the group is not keyed by the
 Check ($code -notmatch 'BOARD_SYNC_ITEM') 'no BOARD_SYNC_ITEM: a queued run a newer event replaced would lose its item'
 Check ($code -match "-MaxWrites") 'an event run passes its own -MaxWrites'
 Check ($code -match '(?m)^\s+ref:\s*main\s*$') 'it checks out main'
-Check ($code -notmatch 'github\.event\.pull_request\.head|github\.head_ref') "nothing from the PR's head is checked out or read"
+Check ($code -notmatch 'github\.event\.pull_request\.head\.(ref|sha)|github\.head_ref') "nothing from the PR's head is checked out or read"
+# #1203 review: a fork's PR events start no run, and an event run puts its own item first.
+Check ($code -match "github\.event\.pull_request\.head\.repo\.full_name == github\.repository") "a fork's PR events start no run"
+Check ($code -match 'BOARD_SYNC_FIRST: \$\{\{ github\.event\.pull_request\.number \|\| github\.event\.issue\.number') 'an event run writes its own PR or issue first'
 # Each run: block, up to the next line indented no deeper than its `run:` (a later env: isn't inside it).
 $runs = foreach ($m in [regex]::Matches($code, '(?m)^( +)run:.*$')) {
     $rest = $code.Substring($m.Index + $m.Length)

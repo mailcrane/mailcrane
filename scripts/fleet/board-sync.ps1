@@ -62,7 +62,11 @@ param(
     # Only this item (and the issues its PR closes), from -Item or BOARD_SYNC_ITEM, for a run by hand. The
     # workflow no longer passes it (#1203): its event runs share one queued concurrency group, where a newer
     # event replaces the queued run, so a run for one item would drop the replaced run's item.
-    [int] $Item = $(if ($env:BOARD_SYNC_ITEM -match '^\d+$') { [int]$env:BOARD_SYNC_ITEM } else { 0 })
+    [int] $Item = $(if ($env:BOARD_SYNC_ITEM -match '^\d+$') { [int]$env:BOARD_SYNC_ITEM } else { 0 }),
+    # This item first (and the issues its PR closes), from -First or BOARD_SYNC_FIRST: an event run's own PR
+    # or issue (#1203). The whole board is still planned; these items' writes just come before the rest,
+    # so a 5-write event run spends them on the merge or close that started it.
+    [int] $First = $(if ($env:BOARD_SYNC_FIRST -match '^\d+$') { [int]$env:BOARD_SYNC_FIRST } else { 0 })
 )
 . (Join-Path $PSScriptRoot 'board-route.ps1')
 
@@ -388,6 +392,16 @@ if ($Item -gt 0) {
     if ($pr) { $keep += @(Get-ClosedRefs "$($pr.body)") }
     $plan = @($plan | Where-Object { $keep -contains [int]$_.Number })
     Write-Output "board-sync: a run for #${Item}: only $(($keep | ForEach-Object { "#$_" }) -join ', ')."
+}
+if ($First -gt 0 -and $Item -eq 0) {
+    # The PR's body, from the open PRs or (merged or closed) from its board item.
+    $front = @($First)
+    $body = @($data.data.repository.pullRequests.nodes | Where-Object { [int]$_.number -eq $First } | ForEach-Object { "$($_.body)" }) +
+        @(foreach ($b in $boards.Keys) { @($boards[$b]) | Where-Object { $_.Number -eq $First -and $_.Content.body } | ForEach-Object { "$($_.Content.body)" } })
+    foreach ($text in $body) { $front += @(Get-ClosedRefs $text) }
+    $front = @($front | Sort-Object -Unique)
+    $plan = @(@($plan | Where-Object { $front -contains [int]$_.Number }) + @($plan | Where-Object { $front -notcontains [int]$_.Number }))
+    Write-Output "board-sync: $(($front | ForEach-Object { "#$_" }) -join ', ') first."
 }
 # Rule 128: only real writes count and wait (GitHub's secondary limit tripped on a burst at 17:20, 29 Nov).
 function Wait-Write {

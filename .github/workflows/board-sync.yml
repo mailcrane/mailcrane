@@ -48,14 +48,17 @@ permissions: {}
 # most two runs. Event runs have their own group (#1203 review), so one never
 # replaces a queued cron or schedule-kick run, which carries a big move on with
 # its larger write cap. Not keyed by the PR or issue: that would run every
-# event at once.
+# event at once. So an event run can overlap a cron run: a short burst of at
+# most 5 more writes, and both write the same idempotent values.
 concurrency:
   group: board-sync-${{ (github.event_name == 'pull_request_target' || github.event_name == 'issues') && 'events' || 'all' }}
   cancel-in-progress: false
 
 jobs:
   sync:
-    if: github.repository == 'mailcrane/mailcrane'
+    # Not for a fork's PR (#1203 review): its close and reopen events would start
+    # runs nobody limits; the cron picks those up.
+    if: github.repository == 'mailcrane/mailcrane' && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     # Writes are paced (board-sync.ps1 -WritePauseMs) so a big move, like the first run after #1015,
     # doesn't trip GitHub's secondary limit; a run that times out carries on where the next one starts.
@@ -103,6 +106,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+          # An event run writes its own PR or issue (and the issues that PR closes) first, so its 5
+          # writes go to the merge or close that started it (#1203 review). A number only: not a filter.
+          BOARD_SYNC_FIRST: ${{ github.event.pull_request.number || github.event.issue.number || '' }}
         # Every run reconciles the whole boards, an event run too (#1203): a queued run that a newer
         # event replaced would lose its own item. Only fields that differ are written, so an event run
         # usually writes one to three (a merge: the PR and its issue to Done), and it stops at 5. The
