@@ -26,7 +26,8 @@ class UndoSendOffersTest {
     val compose = createComposeRule()
 
     private val snackbar = SnackbarHostState()
-    private var undoable by mutableStateOf<PendingSend?>(null)
+    private val offer = mutableStateOf<PendingSend?>(null)
+    private var undoable by offer
     private val undone = mutableListOf<Long>()
 
     private val first = PendingSend(outboxId = 1, seconds = 10, sentAt = 0)
@@ -34,11 +35,13 @@ class UndoSendOffersTest {
 
     private val showing: String? get() = snackbar.currentSnackbarData?.visuals?.message
 
-    // With the clock stopped nothing recomposes by itself, so a changed offer reaches UndoSendOffers only on the
-    // next frame (16 ms: far inside each 10 s offer).
+    // With the clock stopped nothing recomposes by itself: a changed offer takes a few frames (recomposition, then
+    // snapshotFlow, then the snackbar) to show. Five frames are 80 ms, far inside each 10 s offer.
     private fun frame() {
-        compose.mainClock.advanceTimeByFrame()
-        compose.waitForIdle()
+        repeat(5) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+        }
     }
 
     @Before
@@ -47,12 +50,11 @@ class UndoSendOffersTest {
         compose.mainClock.autoAdvance = false
         compose.setContent {
             UndoSendOffers(
-                undoable = undoable,
+                offer = offer,
                 snackbar = snackbar,
                 message = "Sending",
                 actionLabel = "Undo",
                 onUndo = { undone += it.outboxId },
-                onCleared = { undoable = null },
                 now = { 0 },
             )
         }

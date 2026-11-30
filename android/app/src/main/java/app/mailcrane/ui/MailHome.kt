@@ -17,6 +17,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,11 +79,11 @@ fun MailHome(
     val resources = LocalResources.current
     // A sent message still waiting while Undo is offered. It keeps when it was sent, not only how long it
     // waits: after a rotation the snackbar shows for what is left, never the full wait again (#656).
-    var undoable by rememberSaveable { mutableStateOf<PendingSend?>(null) }
+    val undoable = rememberSaveable { mutableStateOf<PendingSend?>(null) }
     val undoSnackbar = remember { SnackbarHostState() }
     val undoer: UndoSendViewModel = hiltViewModel()
     UndoSendOffers(
-        undoable = undoable,
+        offer = undoable,
         snackbar = undoSnackbar,
         message = resources.getString(R.string.undo_send_sending),
         actionLabel = resources.getString(R.string.undo_send_undo),
@@ -103,7 +104,6 @@ fun MailHome(
                 onTooLate = { notice = resources.getString(R.string.undo_send_too_late) },
             )
         },
-        onCleared = { undoable = null },
     )
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
     val showResult: (ComposeResult) -> Unit = { result ->
@@ -119,7 +119,7 @@ fun MailHome(
                 }
         }
         if (result is ComposeResult.Undoable) {
-            undoable = PendingSend(result.outboxId, result.seconds, result.sentAt)
+            undoable.value = PendingSend(result.outboxId, result.seconds, result.sentAt)
         }
         if (result is ComposeResult.Scheduled) {
             notice = resources.getString(R.string.schedule_done, formatSendAt(result.sendAt))
@@ -248,35 +248,33 @@ internal fun ComposeOrMailbox(
 }
 
 /**
- * Undo send for [undoable], offered for as long as the message waits; after that it's on its way. Like the
+ * Undo send for the send [offer] holds, offered for as long as the message waits; after that it's on its way. Like the
  * list's Undo (#656), the newest send replaces an offer still on screen, whose message then just goes, and an
  * Undo tapped in the same frame as a newer send still undoes its own message (#1113: a send's result, such as an
- * unsubscribe email's, arriving while another's Undo shows). [onCleared] runs once the offer [undoable] still holds
- * has been handled; one already replaced by a newer send leaves that newer one alone.
+ * unsubscribe email's, arriving while another's Undo shows). [offer] is cleared once the send it still holds has
+ * been handled; one already replaced by a newer send leaves that newer one alone. It is read live, not from the
+ * last composition, so a tapped Undo finishing before the newer send recomposes can't clear the newer one.
  */
 @Composable
 internal fun UndoSendOffers(
-    undoable: PendingSend?,
+    offer: MutableState<PendingSend?>,
     snackbar: SnackbarHostState,
     message: String,
     actionLabel: String,
     onUndo: (PendingSend) -> Unit,
-    onCleared: () -> Unit,
     now: () -> Long = SystemClock::elapsedRealtime,
 ) {
-    val latest by rememberUpdatedState(undoable)
     val texts by rememberUpdatedState(message to actionLabel)
     val undo by rememberUpdatedState(onUndo)
-    val cleared by rememberUpdatedState(onCleared)
     val clock by rememberUpdatedState(now)
-    LaunchedEffect(snackbar) {
+    LaunchedEffect(offer, snackbar) {
         followUndoOffers(
-            offers = snapshotFlow { latest },
+            offers = snapshotFlow { offer.value },
             timeLeft = { it.timeLeft(clock()) },
             show = { _, timeLeft -> snackbar.showUndo(texts.first, texts.second, timeLeft) },
             onUndo = { undo(it) },
             // Only that very offer: a newer send that replaced it keeps its own.
-            onDone = { if (latest == it) cleared() },
+            onDone = { if (offer.value == it) offer.value = null },
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
