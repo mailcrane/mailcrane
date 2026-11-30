@@ -5,17 +5,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -29,9 +32,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import app.mailcrane.contacts.LocalContactPhotos
+import app.mailcrane.contacts.NoContactPhotos
+import app.mailcrane.core.CoreLog
 import app.mailcrane.security.AppLock
 import app.mailcrane.security.LockScreen
 import app.mailcrane.security.LockUi
+import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.settings.ThemeMode
 import app.mailcrane.settings.WelcomeTestMailButton
 import app.mailcrane.ui.MailHome
@@ -41,6 +47,7 @@ import app.mailcrane.ui.account.DebugAccountWarning
 import app.mailcrane.ui.account.ManualSetupScreen
 import app.mailcrane.ui.components.StartReadFailedState
 import app.mailcrane.ui.components.WelcomeState
+import app.mailcrane.ui.theme.Appearance
 import app.mailcrane.ui.theme.FollowSystemBars
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
@@ -48,6 +55,7 @@ import app.mailcrane.ui.theme.LocalMailboxDensity
 import app.mailcrane.ui.theme.MailcraneTheme
 import app.mailcrane.ui.theme.ThemeViewModel
 import app.mailcrane.ui.theme.applySystemBarStyle
+import app.mailcrane.ui.theme.holdFirstFrameUntil
 import app.mailcrane.widget.EXTRA_ACCOUNT_ID
 import app.mailcrane.widget.EXTRA_MESSAGE_ID
 import app.mailcrane.widget.EXTRA_OPEN_INBOX
@@ -66,6 +74,9 @@ class MainActivity : FragmentActivity() {
     @Inject lateinit var appLock: AppLock
 
     @Inject lateinit var settings: app.mailcrane.settings.AppSettings
+
+    /** The stored appearance, density and contact photos; the first frame waits for them (#1142). */
+    private val themeModel: ThemeViewModel by viewModels()
 
     /** A message to open, from a widget tap (M4-11): (account, message). */
     private var openRequest by mutableStateOf<Pair<Long, Long>?>(null)
@@ -141,11 +152,36 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+        // The launch window stays up until the app has composed with the stored appearance, so a cold start
+        // never draws a frame in the system theme or dynamic colour before the user's own (#1142). The draw is
+        // released from the composition, not from the view model: a flow that has its value isn't yet a tree
+        // that has composed with it. At most a second: then the defaults compose, and the draw waits for them too,
+        // so a timeout never shows a blank frame (#1142 review); the reason goes to the log.
+        // The view model is read here so its stored values start loading now.
+        val theme = themeModel
+        val gaveUp = mutableStateOf(false)
+        var composed = false
+        findViewById<android.view.View>(android.R.id.content).holdFirstFrameUntil(
+            ready = { composed },
+            onTimeout = {
+                gaveUp.value = true
+                Log.w(CoreLog.TAG, "appearance not read within 1 s; first frame drawn with defaults")
+            },
+        )
         setContent {
-            val themeModel: ThemeViewModel = hiltViewModel()
-            val appearance by themeModel.appearance.collectAsStateWithLifecycle()
-            val density by themeModel.mailboxDensity.collectAsStateWithLifecycle()
-            val contactPhotos by themeModel.contactPhotos.collectAsStateWithLifecycle()
+            val stored = theme.appearance.collectAsStateWithLifecycle().value
+            val storedDensity = theme.mailboxDensity.collectAsStateWithLifecycle().value
+            val storedPhotos = theme.contactPhotos.collectAsStateWithLifecycle().value
+            if ((stored == null || storedDensity == null || storedPhotos == null) && !gaveUp.value) {
+                // Nothing composed in defaults, so nothing fades from them to the stored theme; and while the
+                // draw waits, each held frame only lays out an empty view (#1142 review).
+                return@setContent
+            }
+            // The stored values, or the defaults after the timeout: either way a whole tree, so the draw can go.
+            SideEffect { composed = true }
+            val appearance = stored ?: Appearance()
+            val density = storedDensity ?: MailboxDensity.COMFORTABLE
+            val contactPhotos = storedPhotos ?: NoContactPhotos
             val dark =
                 when (appearance.mode) {
                     ThemeMode.SYSTEM -> isSystemInDarkTheme()

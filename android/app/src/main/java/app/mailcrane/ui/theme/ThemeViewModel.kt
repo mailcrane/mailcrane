@@ -29,18 +29,20 @@ class ThemeViewModel
         settings: AppSettings,
         photos: ContactPhotos,
     ) : ViewModel() {
-        val appearance: StateFlow<Appearance> =
+        // Each starts as null, not a default, until DataStore's first read: MainActivity holds the first frame
+        // until [ready], so a cold start never flashes the system theme or dynamic colour first (#1142).
+        val appearance: StateFlow<Appearance?> =
             combine(settings.themeMode, settings.dynamicColor, settings.darkMessageBodies) { mode, dynamic, dark ->
                 Appearance(mode, dynamic, dark)
-            }.stateIn(viewModelScope, SharingStarted.Eagerly, Appearance())
+            }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         /** "Mailbox density" for every message list (M4-24). */
-        val mailboxDensity: StateFlow<MailboxDensity> =
-            settings.mailboxDensity.stateIn(viewModelScope, SharingStarted.Eagerly, MailboxDensity.COMFORTABLE)
+        val mailboxDensity: StateFlow<MailboxDensity?> =
+            settings.mailboxDensity.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         /** Contact photos only while "Use photos from your contacts" is on (M4-24). */
-        val contactPhotos: StateFlow<ContactPhotos> =
+        val contactPhotos: StateFlow<ContactPhotos?> =
             settings.contactPhotos
                 .map { on -> if (on) photos else NoContactPhotos }
-                .stateIn(viewModelScope, SharingStarted.Eagerly, NoContactPhotos)
+                .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     }
