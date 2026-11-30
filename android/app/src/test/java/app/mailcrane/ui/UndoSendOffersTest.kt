@@ -45,7 +45,7 @@ class UndoSendOffersTest {
                 message = "Sending",
                 actionLabel = "Undo",
                 onUndo = { undone += it.outboxId },
-                onDone = { if (undoable == it) undoable = null },
+                onCleared = { undoable = null },
                 now = { 0 },
             )
         }

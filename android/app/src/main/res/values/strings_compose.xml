@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Compose and sending (rule 109: one file per area). -->
+<resources>
+    <!-- Undo tapped on a second sent message while Compose already has the first one back open (#1113). -->
+    <string name="undo_send_kept_in_drafts">Unsent message kept in Drafts</string>
+</resources>

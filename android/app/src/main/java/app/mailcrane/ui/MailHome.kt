@@ -90,15 +90,20 @@ fun MailHome(
             undoer.undo(
                 outboxId = pending.outboxId,
                 onDraft = {
-                    draft = DraftRequest(draftId = it)
-                    reply = null
-                    composing = true
+                    if (composing) {
+                        // A second Undo while Compose has the first back open (#1113 review): swapping
+                        // the draft would drop what the user is typing, so this one stays in Drafts.
+                        notice = resources.getString(R.string.undo_send_kept_in_drafts)
+                    } else {
+                        draft = DraftRequest(draftId = it)
+                        reply = null
+                        composing = true
+                    }
                 },
                 onTooLate = { notice = resources.getString(R.string.undo_send_too_late) },
             )
         },
-        // Only that very offer: a newer send that replaced it keeps its own.
-        onDone = { if (undoable == it) undoable = null },
+        onCleared = { undoable = null },
     )
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
     val showResult: (ComposeResult) -> Unit = { result ->
@@ -246,7 +251,8 @@ internal fun ComposeOrMailbox(
  * Undo send for [undoable], offered for as long as the message waits; after that it's on its way. Like the
  * list's Undo (#656), the newest send replaces an offer still on screen, whose message then just goes, and an
  * Undo tapped in the same frame as a newer send still undoes its own message (#1113: a send's result, such as an
- * unsubscribe email's, arriving while another's Undo shows). [onDone] runs once an offer has been handled.
+ * unsubscribe email's, arriving while another's Undo shows). [onCleared] runs once the offer [undoable] still holds
+ * has been handled; one already replaced by a newer send leaves that newer one alone.
  */
 @Composable
 internal fun UndoSendOffers(
@@ -255,13 +261,13 @@ internal fun UndoSendOffers(
     message: String,
     actionLabel: String,
     onUndo: (PendingSend) -> Unit,
-    onDone: (PendingSend) -> Unit,
+    onCleared: () -> Unit,
     now: () -> Long = SystemClock::elapsedRealtime,
 ) {
     val latest by rememberUpdatedState(undoable)
     val texts by rememberUpdatedState(message to actionLabel)
     val undo by rememberUpdatedState(onUndo)
-    val done by rememberUpdatedState(onDone)
+    val cleared by rememberUpdatedState(onCleared)
     val clock by rememberUpdatedState(now)
     LaunchedEffect(snackbar) {
         followUndoOffers(
@@ -269,7 +275,8 @@ internal fun UndoSendOffers(
             timeLeft = { it.timeLeft(clock()) },
             show = { _, timeLeft -> snackbar.showUndo(texts.first, texts.second, timeLeft) },
             onUndo = { undo(it) },
-            onDone = { done(it) },
+            // Only that very offer: a newer send that replaced it keeps its own.
+            onDone = { if (latest == it) cleared() },
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
