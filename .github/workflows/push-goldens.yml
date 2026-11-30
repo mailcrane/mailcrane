@@ -13,9 +13,10 @@
 # was recorded.
 #
 # A compare run (record-goldens.yml with compare=true, run name "Compare goldens",
-# #1081) records nothing, so it is skipped. The name is record-goldens.yml's
-# run-name: change both together. If they ever drift apart, a compare run only
-# fails here at the download (it has no `goldens` artifact); it pushes nothing.
+# #1081) records nothing, so it is skipped by name. The name is record-goldens.yml's
+# run-name: change both together. If they ever drift apart, the first step still
+# finds the run has no `goldens` artifact, says so and stops before the app token
+# is minted (#1185); it pushes nothing.
 #
 # Third-party actions are pinned to a commit SHA; the comment gives the version
 # it was taken from.
@@ -47,8 +48,24 @@ jobs:
     env:
       HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
     steps:
+      # Before anything costs a token: a run with no `goldens` artifact (a compare run whose name drifted
+      # from the string above, or a record run that failed to upload) has nothing to push.
+      - name: The run has a goldens artifact
+        id: art
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          set -eu
+          case "$RUN" in "" | *[!0-9]*) echo "::error::the run id isn't a number"; exit 1 ;; esac
+          found="$(gh api "repos/$REPO/actions/runs/$RUN/artifacts?per_page=100"             --jq '[.artifacts[] | select(.name == "goldens" and .expired == false)] | length > 0')"
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+          if [ "$found" != true ]; then echo "Run $RUN has no goldens artifact: nothing to push."; fi
+
       - name: The run's branch is a fleet PR still at the recorded commit
         id: pr
+        if: steps.art.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -70,7 +87,7 @@ jobs:
 
       - name: Get the roadmap app's token
         id: app
-        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        if: steps.art.outputs.found == 'true' && vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.ROADMAP_APP_ID }}
@@ -78,18 +95,20 @@ jobs:
           permission-contents: write
 
       - name: The app's token is there
-        if: steps.app.outcome != 'success'
+        if: steps.art.outputs.found == 'true' && steps.app.outcome != 'success'
         run: |
           echo "::error::Pushing the goldens needs the roadmap app (ROADMAP_APP_ID, ROADMAP_APP_PRIVATE_KEY). They're in run ${{ github.event.workflow_run.id }}'s goldens artifact meanwhile."
           exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # zizmor: ignore[artipacked] the job pushes the goldens commit with these credentials; it uploads no artifact.
+        if: steps.art.outputs.found == 'true'
         with:
           ref: ${{ github.event.workflow_run.head_branch }}
           token: ${{ steps.app.outputs.token }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.art.outputs.found == 'true'
         with:
           name: goldens
           path: ${{ runner.temp }}/goldens
@@ -97,6 +116,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Commit and push the goldens
+        if: steps.art.outputs.found == 'true'
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
