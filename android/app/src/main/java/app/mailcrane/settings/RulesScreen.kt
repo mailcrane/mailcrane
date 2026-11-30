@@ -770,10 +770,9 @@ internal fun RuleEditor(
                         onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it))))
                     }
                     if (c.kind.needsText) {
-                        val fieldLabel =
-                            stringResource(
-                                if (c.kind == ConditionKind.OLDER_THAN) R.string.rules_days else R.string.rules_contains,
-                            )
+                        val labelId =
+                            if (c.kind == ConditionKind.OLDER_THAN) R.string.rules_days else R.string.rules_contains
+                        val fieldLabel = stringResource(labelId)
                         OutlinedTextField(
                             value = c.text,
                             onValueChange = {
@@ -974,7 +973,12 @@ private fun fieldWidthFor(
     val density = LocalDensity.current
     return remember(label, empty, style, density, measurer) {
         if (!empty) return@remember 96.dp
-        val width = with(density) { measurer.measure(label, style, maxLines = 1).size.width.toDp() }
+        val measured =
+            measurer
+                .measure(label, style, maxLines = 1)
+                .size
+                .width
+        val width = with(density) { measured.toDp() }
         max(96.dp, width + FIELD_LABEL_PADDING * 2 + FIELD_LABEL_SLACK)
     }
 }
