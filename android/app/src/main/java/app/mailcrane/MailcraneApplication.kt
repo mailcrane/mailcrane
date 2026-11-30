@@ -77,3 +77,5 @@ class MailcraneApplication : Application() {
         }.start()
     }
 }
+
+// Throwaway line for #1111's merge-gap replay (never merged; PR closed after).
