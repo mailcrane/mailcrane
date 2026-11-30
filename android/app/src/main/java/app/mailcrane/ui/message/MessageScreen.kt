@@ -149,18 +149,18 @@ fun MessageScreen(
     val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
     val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
     val composeTo by rememberUpdatedState(onComposeTo)
-    val shown = state as? MessageState.Ready
+    val open = state as? MessageState.Ready
     // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
-    LaunchedEffect(shown?.message?.id, unsubscribeSent) {
-        shown?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
+    LaunchedEffect(open?.message?.id, unsubscribeSent) {
+        open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
     }
-    val mailto = shown?.unsubscribe?.mailto
+    val mailto = open?.unsubscribe?.mailto
     val body = mailto?.body.orEmpty()
     val unsubscribeEmail =
         if (mailto != null &&
             accountLabel != null &&
             body.length <= MAX_DIRECT_BODY &&
-            folders.any { it.id == shown.message.folderId }
+            folders.any { it.id == open.message.folderId }
         ) {
             // A blank subject is sent and shown as "unsubscribe" (#1089 review).
             val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
@@ -169,7 +169,7 @@ fun MessageScreen(
                 from = accountLabel,
                 subject = prefill.subject,
                 body = body,
-                onSend = { unsubscriber.send(shown.message.id, accountId, prefill) },
+                onSend = { unsubscriber.send(open.message.id, accountId, prefill) },
                 onEdit = { composeTo(prefill) },
             )
         } else {
@@ -346,7 +346,7 @@ fun MessageScreen(
             ),
         onUnsubscribe = viewModel::unsubscribe,
         unsubscribeEmail = unsubscribeEmail,
-        unsubscribeSending = shown?.message?.id in unsubscribeSending,
+        unsubscribeSending = open?.message?.id in unsubscribeSending,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
         inlinePart = viewModel::inlinePart,
