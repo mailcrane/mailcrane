@@ -82,6 +82,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -702,9 +703,10 @@ private fun ReplyButton(
             val text = stringResource(label)
             val measurer = rememberTextMeasurer()
             val style = LocalTextStyle.current
-            val measured = measurer.measure(text, style).size.width
+            // Measured once per label and style, not on every pass (#1106 self-review).
+            val measured = remember(text, style) { measurer.measure(text, style).size.width }
             val wide = with(LocalDensity.current) { measured.toDp() }
-            if (wide + REPLY_ICON + REPLY_GAP <= maxWidth) {
+            if (!stacksIcon(wide, maxWidth)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
                     Text(text, modifier = Modifier.padding(start = REPLY_GAP))
@@ -846,3 +848,13 @@ private fun Modifier.messageShortcuts(
 /** A reply button's icon, and the space between it and its label side by side. */
 private val REPLY_ICON = 18.dp
 private val REPLY_GAP = 8.dp
+
+/**
+ * Whether a reply button stacks its icon above its label (#1050): when the label on one line, the icon and the gap
+ * between them are wider than the button may be. In the reply bar's `FlowRow` that is a button wider than the whole
+ * bar; one that merely doesn't fit beside the others moves to the next line instead.
+ */
+internal fun stacksIcon(
+    labelWidth: Dp,
+    maxWidth: Dp,
+): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth

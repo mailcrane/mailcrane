@@ -545,6 +545,7 @@ internal fun RulesList(
                         }
                     }
                 },
+                subtitleStyle = accountName?.let { MaterialTheme.typography.bodySmall },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

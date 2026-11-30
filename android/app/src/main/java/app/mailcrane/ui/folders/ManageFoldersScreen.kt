@@ -118,6 +118,7 @@ fun ManageFoldersContent(
                         }
                     }
                 },
+                subtitleStyle = if (accountEmail.isNullOrBlank()) null else MaterialTheme.typography.bodyMedium,
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

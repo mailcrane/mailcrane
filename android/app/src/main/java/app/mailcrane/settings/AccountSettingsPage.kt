@@ -159,6 +159,7 @@ internal fun AccountSettingsPage(
                             }
                         }
                     },
+                    subtitleStyle = if (showsAddressApart(account)) MaterialTheme.typography.bodyMedium else null,
                     navigationIcon = {
                         IconButton(onClick = onBack) {
                             Icon(
