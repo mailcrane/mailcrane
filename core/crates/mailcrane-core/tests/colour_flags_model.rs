@@ -158,6 +158,8 @@ struct Op {
 struct Before {
     mirror: bool,
     kept: bool,
+    /// A sibling copy's clear of this colour was already queued: the shared copy was dropped by it.
+    sibling_clear: bool,
 }
 
 struct Harness {
@@ -464,6 +466,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 let before = Before {
                     mirror: h.mirror(row, label),
                     kept: h.kept(row, label).0,
+                    sibling_clear: sibling_clear_queued(&h, row, label),
                 };
                 // A set on a row that already shows the colour states no new intent: the app
                 // shows it as set, so the user could only clear it.
@@ -504,11 +507,19 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                                 before.mirror,
                                 "I5: Undo of a clear restores the mirror as it was"
                             );
-                            prop_assert_eq!(
-                                h.kept(r, l).0,
-                                before.kept,
-                                "I5: Undo of a clear restores the kept copy as it was"
-                            );
+                            // Narrowed for #1112 (the lead's decision): for a copy shared with a
+                            // sibling whose clear of this colour is queued, now or when this clear
+                            // was made, "the kept copy as it was" isn't defined per clear: this
+                            // Undo brings the shared copy back (#1027's inherited `kept_here`),
+                            // showing on the sibling the user cleared until that clear replays.
+                            // Pre-existing on main; #1129 fixes it and runs this check un-narrowed.
+                            if !before.sibling_clear && !sibling_clear_queued(&h, r, l) {
+                                prop_assert_eq!(
+                                    h.kept(r, l).0,
+                                    before.kept,
+                                    "I5: Undo of a clear restores the kept copy as it was"
+                                );
+                            }
                         }
                         if let Some((r, l)) = sets.remove(&op.id) {
                             intent.remove(&(r, l));
@@ -705,4 +716,18 @@ fn a_set_after_a_clear_is_sent_so_the_users_last_action_wins() {
     if let Err(e) = run_fixed(case) {
         panic!("{e}");
     }
+}
+
+/// Whether a sibling copy of `row` has a clear of `label` queued (the narrowed I5, #1129).
+fn sibling_clear_queued(h: &Harness, row: usize, label: usize) -> bool {
+    let keyword = LABELS[label].keyword();
+    group(row).into_iter().filter(|g| *g != row).any(|g| {
+        h.ops().iter().any(|o| {
+            o.message == h.ids[g].0
+                && o.kind == "keyword_remove"
+                && o.keyword
+                    .as_deref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(keyword))
+        })
+    })
 }
