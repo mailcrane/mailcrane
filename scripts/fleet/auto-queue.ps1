@@ -12,7 +12,10 @@ fleet PR (into main or website) it checks, in order:
 3. review cleared its current head: the commit status `mailbot-review/cleared` is success on that SHA,
    set by the fleet's account. That status is the only clearance: it needs write access, so nobody
    outside can fake one on this public repository, and it belongs to the commit, so it can't go stale
-   when the head moves. The `review-cleared` label is for people to see; it decides nothing (#758);
+   when the head moves: a head pushed after clearance has no status and isn't queued (#1078; pinned by
+   auto-queue.test.ps1's node 15, "cleared at an older commit; the head moved on"). Only review carries
+   a clearance forward, with clear.ps1, after merge-check.ps1 reports an unedited merge or rebase. The
+   `review-cleared` label is for people to see; it decides nothing (#758);
 4. the merge queue hasn't ejected it since that clearance (compared by time, so a broken PR can't loop
    through the queue). A deliberate dequeue (reason `manual`) isn't an ejection: that PR is held by its
    `wip` or `hold` label and queued again once the label comes off (#927). The first run that sees the removal also takes the `review-cleared` label off
