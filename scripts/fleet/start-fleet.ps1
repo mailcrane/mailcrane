@@ -117,7 +117,7 @@ function Stop-Fleet([string] $Message) {
     exit 1
 }
 
-$loop = '/loop Follow your role instructions and docs/fleet.md: do one wake-up now, then pace yourself with ScheduleWakeup.'
+$loop = '/loop Follow your role instructions and the docs/fleet.md sections your role lists: do one wake-up now, then pace yourself with ScheduleWakeup.'
 # Appended to an unattended seat's /loop prompt, so every wake-up carries it (#984).
 $unattendedNote = ' Unattended restart (#984): this window has no live Synapse channel, so read dev_msg_history at every wake-up and keep a wake-up scheduled at most 600 s apart.'
 # Unattended restarts per seat, at most one an hour (#984): a seat that keeps crashing goes to the
