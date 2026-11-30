@@ -116,6 +116,8 @@ jobs:
         run: |
           set -eu
           shots=android/app/src/test/screenshots
+          # A PR that deletes the directory leaves find nothing to read (set -e would abort).
+          mkdir -p "$shots"
           base="$(git merge-base origin/main HEAD)"
           main_names="$(git ls-tree --name-only "$base" -- "$shots/" | sed -n 's|.*/\([^/]*\)\.png$|\1|p' | sort)"
           [ -n "$main_names" ] || { echo "::error::main has no goldens under $shots at ${base:0:7}: nothing to compare with."; exit 1; }
