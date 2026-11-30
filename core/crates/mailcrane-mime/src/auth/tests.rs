@@ -767,3 +767,155 @@ fn smtp_family_protocols_are_recognised() {
         assert!(!received_over_smtp(no), "{no}");
     }
 }
+
+// --- #1167: registrants under an unlisted multi-part suffix -----------------
+
+/// The old heuristic (last two labels, or three under a listed suffix),
+/// kept for the differential property below.
+fn old_org_domain(domain: &str) -> String {
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = d.split('.').collect();
+    let n = labels.len();
+    let take = if n >= 3 && TWO_LABEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str()) {
+        3
+    } else {
+        2
+    };
+    labels[n.saturating_sub(take)..].join(".")
+}
+
+#[test]
+fn a_signature_from_another_registrant_under_com_pl_never_aligns() {
+    assert!(!dkim_aligned("example2.com.zz", "example.com.zz"));
+    assert!(!dkim_aligned("com.zz", "example.com.zz"));
+    assert!(!dkim_aligned("com.zz", "com.zz"));
+    assert!(!dkim_aligned("example2.co.zz", "example.co.zz"));
+    assert!(dkim_aligned("mail.example.com.zz", "news.example.com.zz"));
+    let s = summarize(
+        "mx.example.org; dkim=pass header.d=example2.com.zz; dmarc=none",
+        "example.com.zz",
+    );
+    assert_eq!(s.dkim, AuthResult::Pass);
+    assert!(!s.dkim_aligned);
+}
+
+/// A provider under `com.zz` was the organisation `com.zz`, so a hop from
+/// another registrant there (matching HELO and lookup) looked internal and
+/// the walk went past the real entry point to a header the sender wrote.
+#[test]
+fn an_outside_hop_under_the_providers_suffix_ends_the_walk() {
+    let forged = "mx.example.com.zz; dkim=pass header.d=example.net; dmarc=pass";
+    let trace = [
+        rcv("from relay.example2.com.zz (relay.example2.com.zz [192.0.2.9]) by mx.example.com.zz"),
+        ar(forged),
+        rcv("from sender.example.net (sender.example.net [192.0.2.1]) by relay.example2.com.zz"),
+    ];
+    assert_eq!(trusted_results(&trace), None);
+    // (With the authserv-id setting, the header right below the real entry
+    // hop is the Postfix layout the setting accepts, as for any provider.)
+    // The provider's own internal hop still counts.
+    let own = "mx.example.com.zz; dmarc=pass header.from=example.net";
+    let trace = [
+        ar(own),
+        rcv("from mx1.example.com.zz (mx1.example.com.zz [10.0.0.1]) by mx2.example.com.zz"),
+        rcv("from out.example.net (out.example.net [192.0.2.1]) by mx1.example.com.zz"),
+        ar(forged),
+    ];
+    assert_eq!(trusted_results(&trace), Some(own));
+}
+
+/// A header above the entry hop whose authserv-id is another registrant under
+/// the provider's suffix isn't the provider's.
+#[test]
+fn an_authserv_id_from_another_registrant_is_not_the_providers() {
+    let trace = [
+        ar("mx.example2.com.zz; dmarc=pass header.from=example.net"),
+        rcv("from out.example.net (out.example.net [192.0.2.1]) by mx.example.com.zz"),
+    ];
+    assert_eq!(trusted_results(&trace), None);
+    let own = "mx.example.com.zz; dmarc=pass header.from=example.net";
+    let trace = [
+        ar(own),
+        rcv("from out.example.net (out.example.net [192.0.2.1]) by mx.example.com.zz"),
+    ];
+    assert_eq!(trusted_results(&trace), Some(own));
+}
+
+/// A bare multi-part suffix is never a provider, nor a setting that anchors one.
+#[test]
+fn a_bare_suffix_is_never_a_provider() {
+    let trace = [
+        ar("com.zz; dmarc=pass header.from=example.net"),
+        rcv("from out.example.net (out.example.net [192.0.2.1]) by com.zz"),
+    ];
+    assert_eq!(trusted_results(&trace), None);
+    let literal = "by 2001:db8::1 with SMTP id x; Thu, 26 Nov 2026 14:30:00 +0000";
+    let trace = [
+        rcv(literal),
+        rcv("from out.example.net (out.example.net [192.0.2.1]) by com.zz"),
+        ar("com.zz; dmarc=pass"),
+    ];
+    assert_eq!(trusted_results_with(&trace, Some("com.zz")), None);
+}
+
+mod org_props {
+    use super::*;
+    use crate::auth::{GENERIC_SECOND_LABELS, TWO_LABEL_SUFFIXES as LISTED};
+    use proptest::prelude::*;
+
+    fn suffix() -> impl Strategy<Value = String> {
+        prop_oneof![
+            proptest::sample::select(LISTED).prop_map(str::to_owned),
+            (proptest::sample::select(GENERIC_SECOND_LABELS), "[a-z]{2}")
+                .prop_map(|(sld, tld)| format!("{sld}.{tld}")),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn registrants_under_a_suffix_never_align(
+            s in suffix(), a in "[a-z0-9]{1,12}", b in "[a-z0-9]{1,12}", sub in "[a-z]{1,8}",
+        ) {
+            prop_assume!(a != b);
+            let (da, db) = (format!("{a}.{s}"), format!("{b}.{s}"));
+            let host = format!("{}.{}", sub, da);
+            prop_assert_eq!(org_domain(&host), da.clone());
+            prop_assert!(!dkim_aligned(&da, &db));
+            prop_assert!(!dkim_aligned(&s, &da));
+            prop_assert!(dkim_aligned(&host, &da));
+        }
+
+        /// The new function is the old one, or the old one with one more
+        /// label: it only ever splits an organisation, never merges two.
+        #[test]
+        fn only_ever_finer_than_the_old_heuristic(host in "[a-z0-9]{1,6}([.][a-z0-9]{1,4}){0,4}") {
+            // An IP address is whole now (#1169), not "3.4".
+            prop_assume!(host.parse::<std::net::IpAddr>().is_err());
+            let (old, new) = (old_org_domain(&host), org_domain(&host));
+            if old != new {
+                let dotted = format!(".{}", old);
+                prop_assert!(new.ends_with(&dotted), "{} vs {}", new, old);
+                prop_assert_eq!(new.matches('.').count(), old.matches('.').count() + 1);
+                prop_assert!(crate::auth::is_multi_part_suffix(&old));
+            }
+        }
+    }
+}
+
+/// #1167: the suffixes the sender check splits under, and registrants it
+/// doesn't.
+#[test]
+fn multi_part_suffixes() {
+    for s in [
+        "co.uk", "CO.UK", "com.pl", "co.il", "gov.au", "ac.jp", "go.jp", "com.vn", "info.pl",
+        "biz.pl",
+    ] {
+        assert!(is_multi_part_suffix(s), "{s}");
+    }
+    // Registrants under a ccTLD, a generic TLD, and malformed input.
+    for s in [
+        "dhl.de", "ibm.fr", "web.de", "abc.de", "com.com", "co.uk.x", "pl", "", ".", "com.p1",
+    ] {
+        assert!(!is_multi_part_suffix(s), "{s}");
+    }
+}

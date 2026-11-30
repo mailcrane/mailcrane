@@ -161,6 +161,7 @@ fn fixtures_show_the_expected_chip() {
         ("auth-pass", Some(Verified)),
         ("auth-fail", Some(Failed)),
         ("auth-dkim-only", Some(Verified)),
+        ("auth-dkim-other-registrant", Some(NotVerified)),
         ("auth-forged-below", Some(NotVerified)),
         ("auth-forged-foreign", Some(Failed)),
         ("auth-no-received", None),
@@ -388,4 +389,23 @@ fn a_google_account_falls_back_to_the_default_rule() {
         Some(AuthVerdict::Verified),
         "still, for a Google account"
     );
+}
+
+/// #1167: a DKIM pass from another registrant under `com.zz`, with no DMARC
+/// result, used to count as aligned and show Verified for a spoofed From.
+#[test]
+fn a_signature_from_another_registrant_under_com_pl_is_not_verified() {
+    let m = format!(
+        "Authentication-Results: mx1.example.org; dkim=pass header.d=example2.com.zz; dmarc=none\r\n\
+         {RECEIVED}From: Support <support@example.com.zz>\r\nTo: a@example.org\r\n\
+         Subject: Hi\r\n\r\nHello\r\n"
+    );
+    let c = sender_check(&parse_message(m.as_bytes()).expect("parses"), None);
+    assert!(c.trusted);
+    assert!(!c.auth.dkim_aligned);
+    assert_eq!(c.verdict, Some(AuthVerdict::NotVerified));
+    // The registrant's own signature still verifies.
+    let own = m.replace("header.d=example2.com.zz", "header.d=mail.example.com.zz");
+    let c = sender_check(&parse_message(own.as_bytes()).expect("parses"), None);
+    assert_eq!(c.verdict, Some(AuthVerdict::Verified));
 }

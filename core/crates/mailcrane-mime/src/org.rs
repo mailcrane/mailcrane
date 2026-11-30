@@ -6,9 +6,9 @@
 //! suffix in [`TWO_LABEL_SUFFIXES`]), and `None` otherwise, so an unknown
 //! suffix such as `biz.pl`, `ca.us` or `xx.yy` never joins two registrants.
 //!
-//! The sender checks in `auth.rs` still use their own `org_domain`, which
-//! shares [`TWO_LABEL_SUFFIXES`] from here; #1167 switches them over to
-//! this file.
+//! The sender checks in `auth.rs` use their own `org_domain` (#1167), which
+//! shares [`TWO_LABEL_SUFFIXES`] from here and also splits a generic second
+//! label under a two-letter TLD (`a.com.pl` and `b.com.pl` differ).
 //!
 //! This file has no dependencies: `mailcrane-jmap`, which doesn't depend on
 //! this crate, includes the same file (`#[path]`), so both crates read one

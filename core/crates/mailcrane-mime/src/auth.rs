@@ -314,14 +314,69 @@ pub fn strip_comments(text: &str) -> String {
 /// [`crate::org`], shared with mailcrane-jmap).
 pub use crate::org::TWO_LABEL_SUFFIXES;
 
+/// Second-level labels that registries use as public suffixes under a
+/// country's two-letter TLD (`com.pl`, `co.il`, `gov.au`, `ac.jp`, `go.jp`).
+/// A fixed list, not "any short label": `dhl.de` or `ibm.fr` are registrants,
+/// not suffixes. `web` is left out on purpose: `web.de` is a registrant (a
+/// large mail provider).
+pub const GENERIC_SECOND_LABELS: &[&str] = &[
+    "com", "net", "org", "edu", "gov", "mil", "ac", "co", "ne", "or", "go", "gob", "nom", "id",
+    "ltd", "sch", "gv", "info", "biz",
+];
+
+/// Whether `suffix` (two labels, any case, no trailing dot) is a multi-part
+/// public suffix: listed in [`TWO_LABEL_SUFFIXES`], or a generic
+/// second-level label under a two-letter TLD.
+pub fn is_multi_part_suffix(suffix: &str) -> bool {
+    let s = suffix.to_ascii_lowercase();
+    let Some((sld, tld)) = s.split_once('.') else {
+        return false;
+    };
+    if tld.contains('.') {
+        return false;
+    }
+    TWO_LABEL_SUFFIXES.contains(&s.as_str())
+        || (tld.len() == 2
+            && tld.bytes().all(|b| b.is_ascii_lowercase())
+            && GENERIC_SECOND_LABELS.contains(&sld))
+}
+
 /// The organisational domain of `domain` (RFC 7489 §3.2), approximated
-/// without the full Public Suffix List: the last two labels, or three under
-/// a common two-label public suffix. Lowercase, without a trailing dot.
+/// without the full Public Suffix List and failing closed (#1167): the last
+/// two labels, or three under a multi-part public suffix (see
+/// [`is_multi_part_suffix`]), so `a.com.pl` and `b.com.pl` differ.
+/// Lowercase, without a trailing dot. An IP address is its own organisation,
+/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`).
+///
+/// Known gaps, closed only by bundling the Public Suffix List (a new
+/// dependency, the maintainer's call):
+/// - Suffixes that aren't listed count as ordinary domains, so two
+///   registrants under one of them are one organisation: private-section
+///   ones (`github.io`, `blogspot.com`, `uk.com`), regional or uncommon
+///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
+///   with three labels (`*.sch.uk`: every school under one local authority,
+///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation).
+/// - The other way round, fail closed: a registrant whose own domain is a
+///   generic label under a two-letter TLD (`id.me`) counts as a suffix, so
+///   each of its hosts is an organisation of its own. Its DKIM signature
+///   alone never makes it Verified (a DMARC pass still does), one-click
+///   unsubscribe isn't offered (it checks DKIM alignment only), and link text
+///   `www.id.me` over `account.id.me`, or a From name `id.me` on
+///   `mail.id.me`, raises a warning.
+///
+/// JMAP credentials use the stricter [`crate::org::known_registrable_domain`].
 pub fn org_domain(domain: &str) -> String {
     let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    if d.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return d;
+    }
     let labels: Vec<&str> = d.split('.').collect();
     let n = labels.len();
-    let take = if n >= 3 && TWO_LABEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str()) {
+    let take = if n >= 3 && is_multi_part_suffix(&labels[n - 2..].join(".")) {
         3
     } else {
         2
@@ -334,7 +389,7 @@ pub fn org_domain(domain: &str) -> String {
 /// public suffix never aligns.
 pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     let (d, f) = (org_domain(dkim_domain), org_domain(from_domain));
-    let is_suffix = |o: &str| !o.contains('.') || TWO_LABEL_SUFFIXES.contains(&o);
+    let is_suffix = |o: &str| !o.contains('.') || is_multi_part_suffix(o);
     !d.is_empty() && d == f && !is_suffix(&d)
 }
 
@@ -466,7 +521,9 @@ pub fn trusted_results_with<'a>(
         break;
     }
     let provider = org_domain(&received_by(provider_host?)?);
-    if !provider.contains('.') {
+    // A bare public suffix (`com`, `com.pl`) is many registrants, never one
+    // provider (#1167).
+    if !provider.contains('.') || is_multi_part_suffix(&provider) {
         return None;
     }
     // Skipping is anchored to the user's setting (lead's decision on the

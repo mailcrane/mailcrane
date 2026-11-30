@@ -458,3 +458,23 @@ proptest! {
         let _ = link_text_for(&href, [(href.as_str(), "t")]);
     }
 }
+
+/// #1167: link text naming one registrant under `com.zz` over an href to
+/// another is a mismatch.
+#[test]
+fn another_registrant_under_com_pl_is_a_mismatch() {
+    assert_eq!(
+        warns(
+            "https://example2.com.zz/login",
+            Some("https://example.com.zz/login")
+        ),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "example.com.zz".into()
+        }]
+    );
+    assert!(warns(
+        "https://login.example.com.zz/x",
+        Some("https://www.example.com.zz/x")
+    )
+    .is_empty());
+}
