@@ -19,8 +19,8 @@ Order of work:
    must be 1. Never the serial: a remote emulator doesn't look like one (#575). Anything else stops the
    whole run, so a phone is never touched.
 2. PRs go to the emulators in turn (the first PR to the first emulator, the second to the next, and so on)
-   and run one after another. An emulator with "fallback": true is left out of the default run; it is
-   used only when -Emulator names it. -Emulator limits the run to the named ones.
+   and run one after another. An emulator with "fallback": true joins the default run only when it is already
+   reachable; with -Emulator, exactly the named ones are used. -Emulator limits the run to the named ones.
 3. For each PR: its head SHA (gh pr view), its APK (<ApkDir>/<sha>.apk, or the android-debug-apk artifact
    of that commit's CI run, downloaded once), then `adb install -r`.
 4. The files the PR changes (gh pr diff --name-only) go through android/maestro/screens.json: each
@@ -45,7 +45,7 @@ the exact head, and uploads the images with qa-shots.ps1.
 The PR numbers, merge-blocking first.
 
 .PARAMETER Emulator
-Only these emulator names from the config, fallback ones included. Default: every enabled one that isn't a fallback.
+Only these emulator names from the config, fallback ones included. Default: every enabled one, plus a fallback one only when it is already up.
 
 .PARAMETER Config
 The emulator config. Default: qa-emulators.json beside this script.
@@ -141,9 +141,10 @@ $Emulator = @($Emulator | ForEach-Object { $_ -split '[,\s]+' } | Where-Object {
 if (-not (Test-Path -LiteralPath $Config)) { Exit-Refused "no emulator config at $Config." }
 $cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
 $emus = @($cfg.emulators | Where-Object { $_.enabled -ne $false })
-# A "fallback": true emulator is used only when -Emulator names it; the default run uses the others.
+# With no -Emulator, a "fallback": true emulator joins only when it is already up (checked below); -Emulator
+# names exactly the ones to use, fallback or not.
 if ($Emulator) { $emus = @($emus | Where-Object { $Emulator -contains $_.name }) }
-else { $emus = @($emus | Where-Object { $_.fallback -ne $true }) }
+$fallbackNames = if ($Emulator) { @() } else { @($emus | Where-Object { $_.fallback -eq $true } | ForEach-Object { $_.name }) }
 if ($emus.Count -eq 0) { Exit-Refused 'no enabled emulator in the config (or none of the names given matches).' }
 foreach ($e in $emus) {
     if (-not ($e.port -is [int] -or $e.port -is [long]) -or $e.port -lt 1024 -or $e.port -gt 65535) {
@@ -156,6 +157,16 @@ function Get-Serial($e) {
     if ($e.local -eq $true) { return "emulator-$($e.port)" }
     $h = if ($e.host) { $e.host } else { '127.0.0.1' }
     return "${h}:$($e.port)"
+}
+# vm1 first; vm2 (a fallback) only when it is already reachable. Never started or connected by a dry run.
+if ($fallbackNames.Count -gt 0) {
+    $emus = @($emus | Where-Object {
+        if ($fallbackNames -notcontains $_.name) { return $true }
+        $ser = Get-Serial $_
+        if ($_.local -ne $true -and -not $DryRun) { Invoke-Native $adbExe @('connect', $ser) | Out-Null }
+        return ((Adb $ser @('get-state')).Out -eq 'device')
+    })
+    if ($emus.Count -eq 0) { Exit-Refused 'no emulator is up: the default one is not reachable.' }
 }
 if (-not (Test-Path -LiteralPath $mapPath)) { Exit-Refused "no screen map at $mapPath." }
 $map = Get-Content -LiteralPath $mapPath -Raw | ConvertFrom-Json

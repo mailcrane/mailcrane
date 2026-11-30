@@ -25,7 +25,7 @@ $all = $args -join ' '
 Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
 $serial = $args[1]
 $rest = @($args | Select-Object -Skip 2)
-if ($rest[0] -eq 'get-state') { 'device' }
+if ($rest[0] -eq 'get-state') { if ($env:FAKE_DOWN -and $serial -like "*$($env:FAKE_DOWN)") { exit 1 } else { 'device' } }
 elseif ($rest -join ' ' -like 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE -eq $serial) { '' } else { '1' } }
 elseif ($rest -join ' ' -like 'shell getprop ro.boot.qemu') { '' }
 elseif ($rest[0] -eq 'install') { 'Success' }
@@ -95,9 +95,14 @@ Check ((Test-Path (Join-Path $dir 'root/batch-summary.txt'))) 'the summary file 
 Check ($r.Out -match "qa-pass.ps1 -Pr 1 -Sha $sha1") 'the summary names the qa-pass command on the exact head'
 Check (-not ($r.Log -match 'qa-pass')) 'the script never records a pass itself'
 
-# 2a. the default run touches only the preferred emulator: the fallback and the disabled one are left alone
+# 2a. with the fallback emulator down, the default run uses vm1 alone and never installs on or powers off vm2
+$env:FAKE_DOWN = ':5558'
 $r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
-Check ($r.Log -match '-s 127.0.0.1:5556 install' -and -not ($r.Log -match '5558') -and -not ($r.Log -match '5560')) 'the default run uses only vm1: no call to the fallback emulator'
+Remove-Item Env:FAKE_DOWN
+Check ($r.Log -match '-s 127.0.0.1:5556 install' -and -not ($r.Log -match '5558 (install|shell)') -and -not ($r.Log -match '5560')) 'vm2 down: the default run uses vm1 alone'
+# 2a2. with both up, the default run shares the PRs: vm1 first, vm2 second
+$r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
+Check ($r.Log -match '-s 127.0.0.1:5556 install' -and $r.Log -match '-s 127.0.0.1:5558 install' -and -not ($r.Log -match '5560')) 'both up: the default run uses vm1 and vm2'
 
 # 2. with the fallback named, two emulators share the PRs; the disabled one is never used
 $r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-Emulator', 'vm1,vm2', '-ApkDir', (Join-Path $dir 'apk'))
