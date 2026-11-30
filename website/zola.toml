@@ -25,10 +25,3 @@ fdroid_url = ""
 play_url = ""
 github_url = ""
 
-# Which roadmap milestones (from data/roadmap.json) show under each heading on
-# /roadmap/. Milestones not listed here (M7 iOS, P launch checks) are not shown.
-[extra.roadmap]
-done = ["M0", "M1", "M2"]
-now = ["M3", "M5", "M6"]
-next = ["M4"]
-later = ["M8"]

@@ -33,36 +33,3 @@
 {% endif %}
 {% endcomponent store_button %}
 
-{# One stage (Now, Next, After 1.0) of /roadmap/: the listed milestones with their open tasks. #}
-{% component roadmap_stage(stage_id: string, label: string, blurb: string, cls: string, ids: array, groups: array) %}
-  <section class="roadmap-stage" id="{{ stage_id }}" aria-labelledby="{{ stage_id }}-title">
-    <h2 id="{{ stage_id }}-title"><span class="stage-tag {{ cls }}">{{ label }}</span> {{ blurb }}</h2>
-    <div class="milestone-grid">
-      {% for id in ids %}
-      {% for group in groups %}
-      {% if group.id == id %}
-      {% set open_tasks = [t for t in group.tasks if t.state == "open"] %}
-      <article class="milestone-card">
-        <div class="milestone-top">
-          <h3>{{ group.title }}</h3>
-          <span class="milestone-count">{{ group.completed }}/{{ group.total }} done</span>
-        </div>
-        <p class="milestone-description">{{ group.description }}</p>
-        <div class="progress-bar progress-small" role="progressbar" aria-label="{{ group.title }} progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ group.percent }}" aria-valuetext="{{ group.percent }}% complete">
-          <span style="width: {{ group.percent }}%"></span>
-        </div>
-        {% if open_tasks | length > 0 %}
-        <h4 class="task-heading">Still to do</h4>
-        <ul class="task-list">
-          {% for task in open_tasks %}
-          <li>{{<icon name="clock" />}} <a href="{{ task.url }}">{{ task.title }}</a></li>
-          {% endfor %}
-        </ul>
-        {% endif %}
-      </article>
-      {% endif %}
-      {% endfor %}
-      {% endfor %}
-    </div>
-  </section>
-{% endcomponent roadmap_stage %}

@@ -1,132 +1,164 @@
+"""Tests for the roadmap page built from the app board (#1065, spec #1062 part 2)."""
+
+import re
+import shutil
+import subprocess
+import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 
 from scripts.update_roadmap import build_snapshot
 
+NOW = datetime(2026, 11, 30, 5, 0, tzinfo=timezone.utc)
+SITE = Path(__file__).resolve().parents[1]
 
-class BuildSnapshotTests(unittest.TestCase):
-    def test_counts_and_sorts_milestone_tasks(self):
-        issues = [
-            {
-                "number": 12,
-                "title": "[M0-02] Second task",
-                "state": "open",
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/12",
-            },
-            {
-                "number": 11,
-                "title": "[M0-01] First task",
-                "state": "closed",
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/11",
-            },
-            {
-                "number": 40,
-                "title": "[P-01] Launch check",
-                "state": "open",
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/40",
-            },
-            {
-                "number": 99,
-                "title": "Untracked issue",
-                "state": "open",
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/99",
-            },
-        ]
 
-        snapshot = build_snapshot(issues)
+def item(number, title, status, state="OPEN", labels=(), closed=None, phase=None, kind="Issue", repo="mailcrane/mailcrane", reason=None):
+    values = [{"name": status, "field": {"name": "Status"}}]
+    if phase:
+        values.append({"name": phase, "field": {"name": "Phase"}})
+    return {
+        "content": {
+            "__typename": kind, "number": number, "title": title, "state": state, "stateReason": reason, "closedAt": closed,
+            "url": f"https://github.com/{repo}/issues/{number}",
+            "repository": {"nameWithOwner": repo},
+            "labels": {"nodes": [{"name": name} for name in labels]},
+        },
+        "fieldValues": {"nodes": values},
+    }
 
-        self.assertEqual((snapshot["completed"], snapshot["total"], snapshot["percent"]), (1, 3, 33))
-        self.assertEqual([group["id"] for group in snapshot["groups"]], ["M0", "P"])
-        self.assertEqual(
-            [task["number"] for task in snapshot["groups"][0]["tasks"]],
-            [1, 2],
-        )
 
-    def test_ios_tasks_are_not_on_the_roadmap(self):
-        titles = {
-            1: "[M7-02] iOS check on every PR",
-            2: "[M6-06] TestFlight beta and App Store release",
-            3: "[M1-11] Message list screen, iOS",
-            4: "[M7-01] Decide how iOS gets built",
-            5: "[M0-16] TestFlight internal builds from CI",
-            6: "[M7-03] Message view screen, iOS",
-            7: "[M1-10] Message list screen, Android",
-        }
-        issues = [
-            {
-                "number": number,
-                "title": title,
-                "state": "open",
-                "html_url": f"https://github.com/mailcrane/mailcrane/issues/{number}",
-            }
-            for number, title in titles.items()
-        ]
+def numbers(snapshot, column_id):
+    column = next(c for c in snapshot["columns"] if c["id"] == column_id)
+    return [entry["number"] for group in column["groups"] for entry in group["items"]]
 
-        snapshot = build_snapshot(issues)
 
-        # Decision 0005: M7 and the iOS tasks with older IDs are left out.
-        self.assertEqual([group["id"] for group in snapshot["groups"]], ["M1"])
-        self.assertEqual([task["id"] for task in snapshot["groups"][0]["tasks"]], ["M1-10"])
-        self.assertEqual(snapshot["total"], 1)
+class BoardSnapshotTests(unittest.TestCase):
+    def test_four_columns_from_the_board_statuses(self):
+        snapshot = build_snapshot([
+            item(1, "Backlog thing", "Backlog"), item(2, "Ready thing", "Ready"),
+            item(3, "Building", "In progress"), item(4, "Reviewing", "In review"), item(5, "In QA", "QA"),
+            item(6, "Shipped", "Done", state="CLOSED", closed="2026-11-29T10:00:00Z"),
+        ], NOW)
+        self.assertEqual([c["title"] for c in snapshot["columns"]], ["Planned", "Being built", "Testing", "Done"])
+        self.assertEqual(numbers(snapshot, "planned"), [1, 2])
+        self.assertEqual(numbers(snapshot, "building"), [3])
+        self.assertEqual(numbers(snapshot, "testing"), [4, 5])
+        self.assertEqual(numbers(snapshot, "done"), [6])
+        self.assertEqual(snapshot["columns"][0]["line"], "On the list. Not started yet.")
 
-    def test_empty_issue_list_has_zero_progress(self):
-        snapshot = build_snapshot([])
+    def test_never_shown(self):
+        snapshot = build_snapshot([
+            item(10, "A pull request", "In review", kind="PullRequest"),
+            item(11, "Crash on open", "Ready", labels=["bug"]),
+            item(12, "Unfixed hole", "In progress", labels=["security", "bug"]),
+            item(14, "Ask mailbot.review", "Ready"),
+            item(21, "[M7-03] iOS app shell", "Ready"),
+            item(22, "[P-02] Launch checklist", "Ready"),
+            item(15, "Fleet pipeline: rules", "Ready"),
+            item(16, "Debug-only load delay", "Ready"),
+            item(17, "QA-3: batch tests", "Ready"),
+            item(18, "Elsewhere", "Ready", repo="someone/else"),
+            item(20, "Fixed hole", "Done", state="CLOSED", labels=["security"], closed="2026-11-29T10:00:00Z"),
+        ], NOW)
+        shown = [n for c in snapshot["columns"] for n in numbers(snapshot, c["id"])]
+        self.assertEqual(shown, [20], "only the closed security issue may show, in Done")
 
-        self.assertEqual(snapshot["groups"], [])
-        self.assertEqual((snapshot["completed"], snapshot["total"], snapshot["percent"]), (0, 0, 0))
+    def test_lead_decisions_show_release_work(self):
+        # The lead (#1137): needs-human and security features show; only an open security bug hides; area:ci shows.
+        snapshot = build_snapshot([
+            item(44, "Gmail: OAuth and labels", "Ready", labels=["needs-human"]),
+            item(254, "Settings backup", "Ready", labels=["security"]),
+            item(70, "Release builds signed in CI", "Ready", labels=["area:ci", "needs-human"]),
+        ], NOW)
+        self.assertEqual(numbers(snapshot, "planned"), [44, 70, 254])
 
-    def test_bugs_never_appear_even_with_a_task_id(self):
-        issues = [
-            {
-                "number": 50,
-                "title": "[M4-24] A feature",
-                "state": "open",
-                "labels": [{"name": "m4"}],
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/50",
-            },
-            {
-                "number": 51,
-                "title": "[M4-26] Something found along the way",
-                "state": "open",
-                "labels": [{"name": "bug"}, {"name": "m4"}],
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/51",
-            },
-        ]
+    def test_closed_with_no_status_reaches_done(self):
+        bare = item(95, "Shipped off-board", "Ready", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="COMPLETED")
+        bare["fieldValues"] = {"nodes": []}
+        self.assertEqual(numbers(build_snapshot([bare], NOW), "done"), [95])
 
-        snapshot = build_snapshot(issues)
+    def test_phase_codes_read_as_names(self):
+        snapshot = build_snapshot([item(96, "Rules", "Ready", phase="M4"), item(97, "Later", "Ready", phase="M8"),
+                                   item(98, "Much later", "Ready", phase="post-1.0")], NOW)
+        planned = next(c for c in snapshot["columns"] if c["id"] == "planned")
+        self.assertEqual([g["phase"] for g in planned["groups"]], ["Everyday features", "After 1.0"])
 
-        tasks = snapshot["groups"][0]["tasks"]
-        self.assertEqual([task["issue_number"] for task in tasks], [50])
-        self.assertEqual(snapshot["total"], 1)
+    def test_fleet_label_alone_doesnt_hide(self):
+        # Most app issues are labelled fleet because the fleet filed them; fleet work lives on another board.
+        snapshot = build_snapshot([item(30, "Templates", "Ready", labels=["fleet", "agent-ready"])], NOW)
+        self.assertEqual(numbers(snapshot, "planned"), [30])
 
-    def test_after_1_0_milestone_is_listed(self):
-        issues = [
-            {
-                "number": 61,
-                "title": "[M8-01] Attachments browser",
-                "state": "open",
-                "html_url": "https://github.com/mailcrane/mailcrane/issues/61",
-            },
-        ]
+    def test_done_keeps_only_the_last_30_days(self):
+        snapshot = build_snapshot([
+            item(40, "Recent", "Done", state="CLOSED", closed="2026-11-20T00:00:00Z"),
+            item(41, "Old", "Done", state="CLOSED", closed="2026-10-01T00:00:00Z"),
+            item(42, "Closed but not moved", "In review", state="CLOSED", closed="2026-11-29T00:00:00Z"),
+        ], NOW)
+        self.assertEqual(numbers(snapshot, "done"), [40, 42])
+        self.assertEqual(numbers(snapshot, "testing"), [])
 
-        snapshot = build_snapshot(issues)
+    def test_titles_lose_prefixes_and_group_by_phase(self):
+        snapshot = build_snapshot([
+            item(50, "[M4-02] Rules", "Ready", phase="M4"),
+            item(51, "(feat) About screen", "Ready", phase="post-1.0"),
+            item(52, "No phase", "Ready"),
+            item(53, "Earlier", "Ready", phase="M3"),
+        ], NOW)
+        planned = next(c for c in snapshot["columns"] if c["id"] == "planned")
+        self.assertEqual([g["phase"] for g in planned["groups"]], ["Providers & sign-in", "Everyday features", "After 1.0", "Not scheduled yet"])
+        titles = [e["title"] for g in planned["groups"] for e in g["items"]]
+        self.assertIn("Rules", titles)
+        self.assertIn("About screen", titles)
 
-        self.assertEqual([group["id"] for group in snapshot["groups"]], ["M8"])
-        self.assertEqual(snapshot["groups"][0]["title"], "After 1.0")
 
-    def test_percentage_rounds_half_up(self):
-        issues = [
-            {
-                "number": number,
-                "title": f"[M0-{number:02}] Task {number}",
-                "state": "closed" if number == 1 else "open",
-                "html_url": f"https://github.com/mailcrane/mailcrane/issues/{number}",
-            }
-            for number in range(1, 9)
-        ]
+class SelfReviewTests(unittest.TestCase):
+    def test_closed_as_not_planned_or_duplicate_is_not_done(self):
+        snapshot = build_snapshot([
+            item(60, "OpenPGP", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="NOT_PLANNED"),
+            item(61, "Same as 60", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="DUPLICATE"),
+            item(62, "Shipped", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="COMPLETED"),
+            item(63, "Dropped in review", "In review", state="CLOSED", closed="2026-11-29T00:00:00Z", reason="NOT_PLANNED"),
+        ], NOW)
+        self.assertEqual(numbers(snapshot, "done"), [62])
+        self.assertEqual(numbers(snapshot, "testing"), [])
 
-        snapshot = build_snapshot(issues)
+    def test_ios_and_launch_phases_never_show(self):
+        snapshot = build_snapshot([item(70, "iOS app", "Ready", phase="M7"), item(71, "Launch check", "Ready", phase="P"),
+                                   item(72, "Android thing", "Ready", phase="M4")], NOW)
+        self.assertEqual(numbers(snapshot, "planned"), [72])
 
-        self.assertEqual(snapshot["percent"], 13)
+    def test_qa_tooling_and_null_nodes(self):
+        snapshot = build_snapshot([None, item(80, "QA tooling: forget bodies", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z"),
+                                   item(81, "Templates", "Ready")], NOW)
+        self.assertEqual([n for c in snapshot["columns"] for n in numbers(snapshot, c["id"])], [81])
+
+    def test_columns_carry_the_sites_pill_style(self):
+        snapshot = build_snapshot([], NOW)
+        self.assertEqual([c["tag"] for c in snapshot["columns"]], ["stage-later", "stage-now", "stage-next", "stage-done"])
+
+    def test_phases_sort_earliest_first(self):
+        snapshot = build_snapshot([item(90, "Late", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", phase="post-1.0"),
+                                   item(91, "Early", "Done", state="CLOSED", closed="2026-11-29T00:00:00Z", phase="M2")], NOW)
+        done = next(c for c in snapshot["columns"] if c["id"] == "done")
+        self.assertEqual([g["phase"] for g in done["groups"]], ["Send mail", "After 1.0"])
+
+
+class NoJavaScriptTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("zola"), "Zola isn't installed")
+    def test_the_page_is_plain_html_with_no_outside_hosts(self):
+        with tempfile.TemporaryDirectory() as out:
+            done = subprocess.run(["zola", "build", "--output-dir", out, "--force"], cwd=SITE,
+                                  capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            html = (Path(out) / "roadmap" / "index.html").read_text(encoding="utf-8")
+        main = re.search(r"<main\b.*?</main>", html, re.S | re.I)
+        self.assertIsNotNone(main)
+        self.assertNotRegex(main.group(0), r"(?i)<script", "the roadmap's content runs no script")
+        # Every src and href, quoted or not (the HTML is minified), is GitHub or this site.
+        hosts = set(re.findall(r'(?i)(?:src|href)=["\']?https?://([^/"\'\s>]+)', html))
+        self.assertTrue(hosts <= {"github.com", "mailcrane.app"}, hosts)
 
 
 if __name__ == "__main__":
