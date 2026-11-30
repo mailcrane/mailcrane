@@ -27,9 +27,11 @@ class OAuthRedirectActivity : Activity() {
         val uri = intent?.data
         if (OAuthSignIn.isRedirect(uri)) {
             val redirect = uri.toString()
-            // The sign-in this redirect answers, so its result can't land on a newer one (#1150).
-            val attempt = OAuthSignIn.attempt
-            OAuthSignIn.report(OAuthResult.Returned, attempt)
+            // The sign-in this redirect answers, found by its own `state`, so its result lands on that sign-in only
+            // (#1150). One this process didn't start is still handed to the core, which refuses it, but its result
+            // goes to no screen: nothing here is waiting for it.
+            val (attempt, owner) = OAuthSignIn.attemptFor(uri) ?: (-1L to null)
+            OAuthSignIn.report(OAuthResult.Returned, attempt, owner)
             startActivity(returnToApp(this))
             scope.launch {
                 val result =
@@ -38,7 +40,7 @@ class OAuthRedirectActivity : Activity() {
                     } catch (e: OAuthFailure) {
                         OAuthResult.Failed(e)
                     }
-                OAuthSignIn.report(result, attempt)
+                OAuthSignIn.report(result, attempt, owner)
             }
         }
         finish()

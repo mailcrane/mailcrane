@@ -147,6 +147,11 @@ private class FakeInbox : MailboxCore {
 // A plain Application: the real one loads the native core, which these tests don't need.
 @Config(sdk = [35], application = Application::class)
 class SignInAgainTest {
+    @org.junit.After
+    fun resetOAuth() =
+        app.mailcrane.oauth.OAuthSignIn
+            .resetForTest()
+
     @get:Rule
     val compose = createComposeRule()
 
@@ -180,10 +185,8 @@ class SignInAgainTest {
             vm.onResult(OAuthResult.SignedIn("signin-1"), mine)
             assertEquals(listOf("signin-1" to 7L), core.calls)
             assertEquals(SignInAgainStep.IDLE, vm.step.value)
-            // #1150: held until the screen marks it shown.
-            assertEquals(7L, vm.signedIn.value)
-            vm.signedInShown(7)
-            assertNull(vm.signedIn.value)
+            // #1150: held as an event, for each screen to act on once.
+            assertEquals(7L, vm.signedIn.value?.accountId)
             // #740 review: live updates had stopped; they start again, and the inbox syncs.
             assertEquals(listOf("stop 7", "start 7"), live.calls)
             assertEquals(listOf(10L), inbox.synced)
@@ -198,6 +201,7 @@ class SignInAgainTest {
         val vm = viewModel(core)
         vm.start(7)
         val attempt = OAuthSignIn.begin(vm.ownerFor(7))
+        vm.started(attempt)
         OAuthSignIn.report(OAuthResult.SignedIn("signin-r"), attempt)
         var shown = 0
         compose.setContent {
@@ -284,10 +288,8 @@ class SignInAgainTest {
             val vm = viewModel(core)
             vm.updatePassword(7, "new-s3cret")
             assertEquals(listOf(7L to "new-s3cret"), core.passwords)
-            // 8 (#1150): held for the screen, so one recreated after Save still sees it, once.
-            assertEquals(7L, vm.signedIn.value)
-            vm.signedInShown(7)
-            assertNull(vm.signedIn.value)
+            // 8 (#1150): held as an event, so a screen recreated after Save still sees it.
+            assertEquals(7L, vm.signedIn.value?.accountId)
             assertEquals(null, vm.passwordError.value)
             assertEquals(listOf("stop 7", "start 7"), live.calls)
             assertEquals(listOf(10L), inbox.synced)

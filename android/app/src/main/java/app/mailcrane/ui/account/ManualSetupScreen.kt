@@ -122,8 +122,11 @@ fun ManualSetupScreen(
                 onSetUpManually = viewModel::setUpManually,
                 onSignInWithGoogle = {
                     viewModel.startGoogleSignIn()?.let { (provider, email) ->
-                        if (!OAuthSignIn.start(context, provider, email)) {
+                        val attempt = OAuthSignIn.start(context, provider, email)
+                        if (attempt == null) {
                             viewModel.onGoogleResult(OAuthResult.Failed(null))
+                        } else {
+                            viewModel.googleStarted(attempt)
                         }
                     }
                 },

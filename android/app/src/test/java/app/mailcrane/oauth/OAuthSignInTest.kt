@@ -15,6 +15,11 @@ import org.robolectric.annotation.Config
 // A plain Application: the app's own loads the native core, which unit tests don't have.
 @Config(sdk = [35], application = Application::class)
 class OAuthSignInTest {
+    @org.junit.After
+    fun resetOAuth() =
+        app.mailcrane.oauth.OAuthSignIn
+            .resetForTest()
+
     @Test
     fun onlyOurRedirectIsAccepted() {
         assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b")))
@@ -77,6 +82,20 @@ class OAuthSignInTest {
         OAuthSignIn.report(OAuthResult.SignedIn("z"), attempt)
         OAuthSignIn.report(OAuthResult.Returned, attempt)
         assertEquals(OAuthResult.SignedIn("z"), OAuthSignIn.take(attempt, null))
+    }
+
+    @Test
+    fun aRedirectIsCreditedToTheSignInItsStateBelongsTo() {
+        // #1150 self-review: an older tab's redirect is that sign-in's, not whichever started last.
+        val first = OAuthSignIn.begin(null, "state-setup")
+        val second = OAuthSignIn.begin("sign-in-again-7", "state-7")
+        val setupTab = OAuthSignIn.attemptFor(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=state-setup"))
+        assertEquals(first, setupTab?.first)
+        assertNull(setupTab?.second)
+        val accountTab = OAuthSignIn.attemptFor(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=state-7"))
+        assertEquals(second, accountTab?.first)
+        assertEquals("sign-in-again-7", accountTab?.second)
+        assertNull(OAuthSignIn.attemptFor(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=forged")))
     }
 
     @Test

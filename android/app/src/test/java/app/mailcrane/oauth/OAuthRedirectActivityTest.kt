@@ -28,13 +28,15 @@ class OAuthRedirectActivityTest {
     @After
     fun tearDown() {
         OAuthRedirectActivity.complete = original
+        OAuthSignIn.resetForTest()
     }
 
     @Test
     fun theRedirectBringsTheAppBackAboveTheBrowserAndReportsTheSignIn() =
         runBlocking {
             OAuthRedirectActivity.complete = { "signin-9" }
-            val attempt = OAuthSignIn.begin(null)
+            // The redirect is credited to the sign-in its state belongs to (#1150).
+            val attempt = OAuthSignIn.begin(null, "xyz")
             val redirect = Uri.parse("app.mailcrane:/oauth2redirect?code=abc&state=xyz")
             val controller =
                 Robolectric.buildActivity(OAuthRedirectActivity::class.java, Intent(Intent.ACTION_VIEW, redirect))

@@ -86,18 +86,48 @@ object OAuthSignIn {
 
     /** For the 10-minute expiry; tests swap it. */
     @Volatile
-    internal var clock: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var clock: () -> Long = DEFAULT_CLOCK
+
+    /**
+     * Each sign-in's OAuth `state` and the attempt and owner it belongs to (#1150 self-review): a redirect is credited
+     * to the sign-in it answers, found by its own `state`, never to whichever started last. The latest few only.
+     */
+    private val byState = LinkedHashMap<String, Pair<Long, String?>>()
 
     /**
      * A new sign-in by [owner]: its own attempt, and any result still pending from an older one is cleared, so it
      * can't be applied to this one (#1150). Returns the attempt.
      */
     @Synchronized
-    internal fun begin(owner: String?): Long {
+    internal fun begin(
+        owner: String?,
+        state: String? = null,
+    ): Long {
         this.owner = owner
         attempt += 1
         pendingFlow.value = null
+        if (state != null) {
+            byState[state] = attempt to owner
+            while (byState.size > MAX_STATES) byState.remove(byState.keys.first())
+        }
         return attempt
+    }
+
+    /**
+     * The attempt and owner of the sign-in [redirect] answers, by its `state`; null for one this process didn't start
+     * (forged, or from before a restart, whose in-memory sign-in is gone too).
+     */
+    @Synchronized
+    internal fun attemptFor(redirect: Uri): Pair<Long, String?>? =
+        redirect.getQueryParameter("state")?.let { byState[it] }
+
+    /** Back to the start, for tests: the process-wide state otherwise leaks from one test into the next. */
+    @Synchronized
+    internal fun resetForTest() {
+        clock = DEFAULT_CLOCK
+        pendingFlow.value = null
+        byState.clear()
+        owner = null
     }
 
     /**
@@ -108,6 +138,7 @@ object OAuthSignIn {
     internal fun report(
         result: OAuthResult,
         forAttempt: Long = attempt,
+        forOwner: String? = owner,
     ) {
         if (forAttempt != attempt) {
             Log.i(TAG, "a result for an older sign-in was dropped")
@@ -121,7 +152,7 @@ object OAuthSignIn {
         ) {
             return
         }
-        pendingFlow.value = PendingOAuth(forAttempt, owner, result, clock())
+        pendingFlow.value = PendingOAuth(forAttempt, forOwner, result, clock())
     }
 
     /**
@@ -145,33 +176,37 @@ object OAuthSignIn {
     }
 
     private const val TAG = "mailcrane-oauth"
+    private const val MAX_STATES = 8
+    private val DEFAULT_CLOCK: () -> Long = { SystemClock.elapsedRealtime() }
 
-    /** Opens the provider's sign-in page. Returns false if no browser could be opened. */
+    /**
+     * Opens the provider's sign-in page. Returns the sign-in's attempt, which the screen keeps and takes its result
+     * by (#1150), or null if the sign-in couldn't start or no browser could be opened.
+     */
     fun start(
         context: Context,
         provider: OAuthProviderConfig,
         loginHint: String?,
         owner: String? = null,
-    ): Boolean {
-        begin(owner)
+    ): Long? {
         val url =
             try {
                 Uri.parse(oauthBegin(provider, loginHint).url)
-            } catch (e: OAuthFailure) {
-                report(OAuthResult.Failed(e))
-                return false
+            } catch (_: OAuthFailure) {
+                return null
             }
+        val attempt = begin(owner, url.getQueryParameter("state"))
         return try {
             CustomTabsIntent.Builder().build().launchUrl(context, url)
-            true
+            attempt
         } catch (_: ActivityNotFoundException) {
             try {
                 context.startActivity(
                     Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
-                true
+                attempt
             } catch (_: ActivityNotFoundException) {
-                false
+                null
             }
         }
     }

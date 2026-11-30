@@ -8,6 +8,8 @@ import app.mailcrane.core.FieldError
 import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.SetupRefusedException
+import app.mailcrane.oauth.OAuthResult
+import app.mailcrane.oauth.OAuthSignIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -22,6 +24,9 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ManualSetupViewModelTest {
+    @org.junit.After
+    fun resetOAuth() = OAuthSignIn.resetForTest()
+
     @Before
     fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
 
@@ -182,33 +187,21 @@ class ManualSetupViewModelTest {
     @Test
     fun aGoogleResultThatArrivedWhileTheScreenWasRecreatedStillAddsTheAccount() {
         // 6 (#1150): the result came back while no screen collected; the recreated setup screen takes it from
-        // pending and attaches the account, and leaves another screen's result alone.
-        app.mailcrane.oauth.OAuthSignIn.clock = { 0L }
+        // pending and attaches the account. A result this screen didn't open (left by an earlier setup screen)
+        // isn't taken.
+        OAuthSignIn.clock = { 0L }
         val core = FakeSetupCore({ 9 })
         val vm = ManualSetupViewModel(core, googleSignIn = true)
         vm.onEmailChange("ann@gmail.com")
         vm.startGoogleSignIn() ?: error("started")
-        val other =
-            app.mailcrane.oauth.OAuthSignIn
-                .begin("sign-in-again-3")
-        app.mailcrane.oauth.OAuthSignIn
-            .report(
-                app.mailcrane.oauth.OAuthResult
-                    .SignedIn("not-setup"),
-                other,
-            )
-        vm.onPending(app.mailcrane.oauth.OAuthSignIn.pending.value)
-        assertNull("another screen's result is left", vm.state.value.addedAccountId)
-        val attempt =
-            app.mailcrane.oauth.OAuthSignIn
-                .begin(null)
-        app.mailcrane.oauth.OAuthSignIn
-            .report(
-                app.mailcrane.oauth.OAuthResult
-                    .SignedIn("signin-r"),
-                attempt,
-            )
-        vm.onPending(app.mailcrane.oauth.OAuthSignIn.pending.value)
+        val earlier = OAuthSignIn.begin(null)
+        OAuthSignIn.report(OAuthResult.SignedIn("left-over"), earlier)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertNull("a result this screen didn't ask for is left", vm.state.value.addedAccountId)
+        val attempt = OAuthSignIn.begin(null)
+        vm.googleStarted(attempt)
+        OAuthSignIn.report(OAuthResult.SignedIn("signin-r"), attempt)
+        vm.onPending(OAuthSignIn.pending.value)
         assertEquals(9L, vm.state.value.addedAccountId)
         assertEquals(Triple("signin-r", "ann@gmail.com", ""), core.lastGoogle)
     }

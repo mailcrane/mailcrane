@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -77,6 +78,12 @@ enum class SignInAgainStep {
     UNREACHABLE,
 }
 
+/** A sign-in finished for [accountId]; [seq] tells events apart, so each screen acts on one once (#1150). */
+data class SignedInEvent(
+    val accountId: Long,
+    val seq: Long,
+)
+
 /**
  * Signs an account in again after its provider stopped accepting it (#663): opens the provider's page, and
  * when the browser comes back, has the core check the new sign-in against this account and keep it, then
@@ -94,28 +101,39 @@ class SignInAgainViewModel
         private val _step = MutableStateFlow(SignInAgainStep.IDLE)
         val step: StateFlow<SignInAgainStep> = _step.asStateFlow()
 
-        private val _signedIn = MutableStateFlow<Long?>(null)
+        private val _signedIn = MutableStateFlow<SignedInEvent?>(null)
+        private var signedInSeq = 0L
 
         /**
-         * An account id, once it's signed in again, until the screen marks it shown ([signedInShown]): re-read the
-         * accounts. A `StateFlow` (#1150), so a screen recreated while the check ran still sees it; a `SharedFlow`
-         * with no replay dropped it when no screen was collecting.
+         * The latest sign-in finished here ([SignedInEvent]): re-read the accounts. A `StateFlow` (#1150), so a
+         * screen recreated while the check ran still sees it (a `SharedFlow` with no replay dropped it when none was
+         * collecting). Each screen acts on an event once, by its [SignedInEvent.seq], so two screens sharing this
+         * view model (the banner and the Update password dialog) both see it, and nothing has to clear it.
          */
-        val signedIn: StateFlow<Long?> = _signedIn.asStateFlow()
+        val signedIn: StateFlow<SignedInEvent?> = _signedIn.asStateFlow()
 
-        /** The screen has acted on [accountId]'s sign-in; a newer one, for another account, stays (#1150). */
-        fun signedInShown(accountId: Long) {
-            _signedIn.compareAndSet(accountId, null)
+        private fun signedInNow(accountId: Long) {
+            signedInSeq += 1
+            _signedIn.value = SignedInEvent(accountId, signedInSeq)
+        }
+
+        /** The attempt of the browser sign-in this view model opened ([OAuthSignIn.start]); null when none is open. */
+        private var attempt: Long? = null
+
+        /** The browser opened for [forAccount]'s sign-in: only its result is taken (#1150). */
+        fun started(attempt: Long) {
+            this.attempt = attempt
         }
 
         /**
-         * A pending browser result ([OAuthSignIn.pending], #1150): taken and acted on when it's this view model's
-         * own sign-in, for the account it opened one for; left for its owner otherwise.
+         * A pending browser result ([OAuthSignIn.pending], #1150): taken and acted on only when it's the sign-in this
+         * view model opened, for its account; left for its owner otherwise.
          */
         fun onPending(pending: PendingOAuth?) {
             val account = forAccount ?: return
-            if (pending == null || pending.owner != ownerFor(account)) return
-            OAuthSignIn.take(pending.attempt, pending.owner)?.let { onResult(it, pending.owner) }
+            val mine = attempt ?: return
+            if (pending == null || pending.attempt != mine || pending.owner != ownerFor(account)) return
+            OAuthSignIn.take(mine, pending.owner)?.let { onResult(it, pending.owner) }
         }
 
         /** For the blocking live-update calls; tests swap it. */
@@ -152,7 +170,7 @@ class SignInAgainViewModel
                     return@launch
                 }
                 _step.value = SignInAgainStep.IDLE
-                _signedIn.value = accountId
+                signedInNow(accountId)
                 resume(accountId)
             }
         }
@@ -240,7 +258,7 @@ class SignInAgainViewModel
                 return
             }
             _step.value = SignInAgainStep.IDLE
-            _signedIn.value = account
+            signedInNow(account)
             resume(account)
         }
 
@@ -279,12 +297,16 @@ fun SignInAgainBanner(
     var updatingPassword by rememberSaveable(account.id) { mutableStateOf(false) }
     // A result that arrived while the screen was recreated is still there to take (#1150).
     LaunchedEffect(viewModel) { OAuthSignIn.pending.collect(viewModel::onPending) }
+    // Acted on once per event, here: the last one seen survives a recreation, and a new screen starts from the
+    // current one, so it doesn't act on an old sign-in again (#1150).
+    var seen by rememberSaveable(account.id) { mutableLongStateOf(viewModel.signedIn.value?.seq ?: 0L) }
     val done by viewModel.signedIn.collectAsStateWithLifecycle()
     LaunchedEffect(done) {
-        val accountId = done ?: return@LaunchedEffect
+        val event = done ?: return@LaunchedEffect
+        if (event.seq <= seen) return@LaunchedEffect
+        seen = event.seq
         updatingPassword = false
         signedIn()
-        viewModel.signedInShown(accountId)
     }
     SignInAgainContent(
         email = account.email,
@@ -299,9 +321,8 @@ fun SignInAgainBanner(
                 updatingPassword = true
             } else {
                 viewModel.start(account.id)?.let { provider ->
-                    if (!OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))) {
-                        viewModel.notStarted()
-                    }
+                    val attempt = OAuthSignIn.start(context, provider, account.email, viewModel.ownerFor(account.id))
+                    if (attempt == null) viewModel.notStarted() else viewModel.started(attempt)
                 }
             }
         },
