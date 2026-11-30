@@ -10,8 +10,10 @@
   },
   "paths": [
     { "match": "android/app/src/main/**/ui/message/**", "screens": ["message"], "flows": ["open-thread"] },
-    { "match": "android/app/src/main/**/ui/inbox/**", "screens": ["inbox"] },
-    { "match": "android/app/src/main/**/ui/list/**", "screens": ["inbox"] },
-    { "match": "android/app/src/main/**/ui/delete/**", "screens": ["inbox"], "flows": ["delete-for-good"] }
+    { "match": "android/app/src/main/**/ui/conversation/**", "screens": ["message"], "flows": ["open-thread"] },
+    { "match": "android/app/src/main/**/ui/messagelist/**", "screens": ["inbox"] },
+    { "match": "android/app/src/main/**/ui/messagelist/SelectionBar.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/messagelist/SwipeActions.kt", "screens": ["inbox"], "flows": ["delete-for-good"] },
+    { "match": "android/app/src/main/**/ui/message/MessageActions.kt", "screens": ["message"], "flows": ["delete-for-good"] }
   ]
 }

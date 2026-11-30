@@ -11,7 +11,7 @@ true in the config) uses laptop memory: run that one inside the heavy-job lock, 
 `scripts/fleet/heavy.ps1 powershell -File scripts/fleet/qa-batch.ps1 -Pr 1101 -Emulator local1`.
 
 Order of work:
-1. Emulators. It reads scripts/fleet/qa-emulators.json: a list of {name, port, host, local, avd, enabled}.
+1. Emulators. It reads scripts/fleet/qa-emulators.json: a list of {name, port, host, local, avd, enabled, fallback}.
    A remote emulator is the adb device <host>:<port> (host defaults to 127.0.0.1, the SSH tunnel's end;
    the tunnel and the VM are QA's to open and stop, rule 12); the script runs `adb connect` to it. A
    "local": true one is emulator-<port>, booted from the qa-ready snapshot of its "avd" (default
@@ -19,7 +19,8 @@ Order of work:
    must be 1. Never the serial: a remote emulator doesn't look like one (#575). Anything else stops the
    whole run, so a phone is never touched.
 2. PRs go to the emulators in turn (the first PR to the first emulator, the second to the next, and so on)
-   and run one after another. -Emulator limits the run to the named ones.
+   and run one after another. An emulator with "fallback": true is left out of the default run; it is
+   used only when -Emulator names it. -Emulator limits the run to the named ones.
 3. For each PR: its head SHA (gh pr view), its APK (<ApkDir>/<sha>.apk, or the android-debug-apk artifact
    of that commit's CI run, downloaded once), then `adb install -r`.
 4. The files the PR changes (gh pr diff --name-only) go through android/maestro/screens.json: each
@@ -44,7 +45,7 @@ the exact head, and uploads the images with qa-shots.ps1.
 The PR numbers, merge-blocking first.
 
 .PARAMETER Emulator
-Only these emulator names from the config. Default: every enabled one.
+Only these emulator names from the config, fallback ones included. Default: every enabled one that isn't a fallback.
 
 .PARAMETER Config
 The emulator config. Default: qa-emulators.json beside this script.
@@ -67,15 +68,19 @@ screens.json.
 param(
     [Parameter(Mandatory)] [string[]] $Pr,
     [string[]] $Emulator,
-    [string] $Config = (Join-Path $PSScriptRoot 'qa-emulators.json'),
+    [string] $Config,
     [string] $ApkDir,
     [switch] $DryRun,
     [switch] $KeepRunning,
     [string] $Repo = 'mailcrane/mailcrane'
 )
 $ErrorActionPreference = 'Stop'
+# $PSScriptRoot is empty in a param default in Windows PowerShell, so the default is set here.
+if (-not $Config) { $Config = Join-Path $PSScriptRoot 'qa-emulators.json' }
 
-function Exit-Refused([string] $Why) { Write-Error "qa-batch: $Why"; exit 1 }
+# Not Write-Error: under 'Stop' it throws, exit is never reached and the finally block would overwrite the
+# last good batch-summary.txt with an empty one.
+function Exit-Refused([string] $Why) { [Console]::Error.WriteLine("qa-batch: $Why"); exit 1 }
 function Tool([string] $Name, [string] $Default) {
     $v = [Environment]::GetEnvironmentVariable($Name)
     if ($v) { return $v } else { return $Default }
@@ -131,10 +136,14 @@ function ConvertTo-GlobRegex([string] $Glob) {
 }
 
 # ---- config and map
+# `-File ... -Emulator vm1,vm2` arrives as one string too.
+$Emulator = @($Emulator | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })
 if (-not (Test-Path -LiteralPath $Config)) { Exit-Refused "no emulator config at $Config." }
 $cfg = Get-Content -LiteralPath $Config -Raw | ConvertFrom-Json
 $emus = @($cfg.emulators | Where-Object { $_.enabled -ne $false })
+# A "fallback": true emulator is used only when -Emulator names it; the default run uses the others.
 if ($Emulator) { $emus = @($emus | Where-Object { $Emulator -contains $_.name }) }
+else { $emus = @($emus | Where-Object { $_.fallback -ne $true }) }
 if ($emus.Count -eq 0) { Exit-Refused 'no enabled emulator in the config (or none of the names given matches).' }
 foreach ($e in $emus) {
     if (-not ($e.port -is [int] -or $e.port -is [long]) -or $e.port -lt 1024 -or $e.port -gt 65535) {
@@ -172,7 +181,9 @@ function Get-Plan([int] $Number) {
     $headRaw = Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'headRefOid', '--jq', '.headRefOid')
     $sha = "$headRaw".Trim()
     if ($sha -notmatch '^[0-9a-f]{40}$') { return $null }
-    $files = @(Gh @('pr', 'diff', "$Number", '--repo', $Repo, '--name-only') | Where-Object { $_ })
+    $diff = Gh @('pr', 'diff', "$Number", '--repo', $Repo, '--name-only')
+    if ($null -eq $diff) { return $null }   # a failed diff is not a PR with no files
+    $files = @($diff | Where-Object { $_ })
     $screens = New-Object Collections.Generic.List[string]
     $flows = New-Object Collections.Generic.List[string]
     foreach ($rule in @($map.paths)) {
@@ -192,12 +203,14 @@ function Get-Apk([string] $Sha) {
     if (-not $runId) { return $null }
     $tmp = Join-Path $ApkDir "dl-$Sha"
     New-Item -ItemType Directory -Force $tmp | Out-Null
-    Gh @('run', 'download', $runId, '--repo', $Repo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
-    $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
-    if (-not $apk) { return $null }
-    Move-Item -LiteralPath $apk.FullName -Destination $path -Force
-    Remove-Item -LiteralPath $tmp -Recurse -Force
-    return $path
+    try {
+        Gh @('run', 'download', $runId, '--repo', $Repo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
+        $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
+        if (-not $apk) { return $null }
+        Move-Item -LiteralPath $apk.FullName -Destination $path -Force
+        return $path
+    }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 if ($DryRun) {
@@ -265,14 +278,14 @@ try {
             $info = Get-Plan $p.Pr
             if (-not $info) { $summary.Add("${label}: SKIPPED, head not readable"); $failed++; continue }
             $label = "#$($p.Pr) ($($info.Sha.Substring(0,7)), $($p.Emu.name))"
+            $outDir = Join-Path $root "$($p.Pr)"
+            New-Item -ItemType Directory -Force $outDir | Out-Null
+            # Nothing from an earlier run or head can be mistaken for this head's evidence, even if this PR is skipped.
+            Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.png', '.webp' } | Remove-Item -Force
             $apk = Get-Apk $info.Sha
             if (-not $apk) { $summary.Add("${label}: SKIPPED, no CI APK for that head"); $failed++; continue }
             $inst = Adb $serial @('install', '-r', $apk) -KeepErr
             if ($inst.Code -ne 0 -or $inst.Out -notmatch 'Success') { $summary.Add("${label}: FAILED, install said: $($inst.Out)"); $failed++; continue }
-            $outDir = Join-Path $root "$($p.Pr)"
-            New-Item -ItemType Directory -Force $outDir | Out-Null
-            # Nothing from an earlier run or head can be mistaken for this head's evidence.
-            Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.png', '.webp' } | Remove-Item -Force
             $shots = 0; $bad = @(); $flowOk = 0
             Push-Location -LiteralPath $outDir   # maestro's takeScreenshot writes into the current folder
             try {
@@ -280,8 +293,9 @@ try {
                     $open = $map.screens.$s.open
                     if (-not $open) { $bad += "$s (no open flow in screens.json)"; continue }
                     foreach ($m in $modes) {
-                        Adb $serial @('shell', 'cmd', 'uimode', 'night', $m.Night) | Out-Null
-                        Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', $m.Scale) | Out-Null
+                        $n1 = Adb $serial @('shell', 'cmd', 'uimode', 'night', $m.Night)
+                        $n2 = Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', $m.Scale)
+                        if ($n1.Code -ne 0 -or $n2.Code -ne 0) { $bad += "$s $($m.Name) (could not set night mode / font scale)"; continue }
                         $r = Invoke-Native $maestroExe @('--device', $serial, 'test', (Join-Path $repoRoot $open))
                         if ($r.Code -ne 0) { $bad += "$s $($m.Name) (open flow failed)"; continue }
                         $devPath = "/sdcard/qa-$s-$($m.Name).png"
@@ -320,7 +334,8 @@ finally {
     # Each emulator's cleanup is on its own, so one that throws never skips the rest.
     foreach ($e in $emus) {
         $serial = Get-Serial $e
-        if ($checked -notcontains $serial) { continue }   # never proved to be an emulator: not touched
+        # Never proved to be an emulator: not touched, unless this run booted it (then it is ours to stop).
+        if ($checked -notcontains $serial -and $started -notcontains $serial) { continue }
         try {
             Adb $serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
             Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
@@ -338,6 +353,6 @@ finally {
         }
         catch { $summary.Add("cleanup of $($e.name) failed: $($_.Exception.Message)") }
     }
-    Save-Summary
+    if ($summary.Count -gt 0) { Save-Summary }
 }
 if ($failed -gt 0) { exit 1 } else { exit 0 }
