@@ -93,30 +93,65 @@ class ReleaseTagCheck(unittest.TestCase):
         tag = self.bump("++counter\n")
         self.assertIn("neither a cherry-pick", self.problems(tag)[0])
 
-    def adjusted_pick(self, trailer_of: str) -> str:
-        """The fix by hand, with other context than main's, and a -x line naming `trailer_of`."""
-        self.write("core/a.rs", "one fixed\n// hotfix context\n")
+    def two_file_fix(self, branch: str = "main") -> str:
+        """A commit on `branch` that adds core/n.rs and core/m.rs."""
+        self.git("switch", "-q", branch)
+        self.write("core/n.rs", "n1\nn2\n")
+        self.write("core/m.rs", "m1\n")
+        sha = self.commit("a two-file fix")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        return sha
+
+    def adjusted_pick(self, trailer_of: str, n_text: str = "n1\nn2\n") -> str:
+        """Only core/n.rs of the two-file fix, so not the same patch, with a -x line naming `trailer_of`."""
+        self.write("core/n.rs", n_text)
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", f"the fix\n\n(cherry picked from commit {trailer_of})")
+        self.git("commit", "-q", "-m", f"part of the fix\n\n(cherry picked from commit {trailer_of})")
         return self.git("rev-parse", "HEAD")
 
     def test_an_adjusted_cherry_pick_of_a_main_commit_is_accepted(self) -> None:
-        self.adjusted_pick(self.fix)
+        self.adjusted_pick(self.two_file_fix())
         tag = self.bump()
         self.assertEqual(self.problems(tag), [])
 
+    def test_an_adjusted_pick_with_a_line_its_source_never_had_is_refused(self) -> None:
+        # #1097 review round 2: the -x line and the file names alone let anything through.
+        tag = self.adjusted_pick(self.two_file_fix(), "n1\nunreviewed();\n")
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_an_adjusted_pick_removing_a_line_its_source_kept_is_refused(self) -> None:
+        source = self.two_file_fix()
+        self.write("core/n.rs", "n1\nn2\n")
+        self.write("core/a.rs", "")  # removes "one", which the source never touched
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"the fix\n\n(cherry picked from commit {source})")
+        self.assertIn("neither a cherry-pick", self.problems(self.git("rev-parse", "HEAD"))[0])
+
     def test_a_pick_line_naming_a_commit_off_main_is_refused(self) -> None:
-        self.git("switch", "-q", "-c", "elsewhere", self.shipped)
-        self.write("core/a.rs", "unreviewed\n")
-        other = self.commit("never on main")
-        self.git("switch", "-q", "release/1.0.0-alpha.4")
-        tag = self.adjusted_pick(other)
+        self.git("branch", "elsewhere", self.shipped)
+        tag = self.adjusted_pick(self.two_file_fix("elsewhere"))
         self.assertIn("neither a cherry-pick", self.problems(tag)[0])
 
     def test_an_adjusted_pick_touching_other_files_is_refused(self) -> None:
+        source = self.two_file_fix()
         self.write("core/e.rs", "extra\n")
-        tag = self.adjusted_pick(self.fix)
+        tag = self.adjusted_pick(source)
         self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_bump_that_adds_a_fragment_is_refused(self) -> None:
+        self.write("docs/changelog.d/9.fixed.md", "Unreviewed note.\n")
+        tag = self.bump()
+        self.assertIn("neither a cherry-pick", self.problems(tag)[0])
+
+    def test_a_bump_that_deletes_a_used_fragment_is_accepted(self) -> None:
+        self.git("switch", "-q", "main")
+        self.write("docs/changelog.d/7.fixed.md", "A fix.\n")
+        fragment = self.commit("a fragment on main")
+        self.git("switch", "-q", "release/1.0.0-alpha.4")
+        self.git("cherry-pick", "-x", fragment)
+        Path("docs/changelog.d/7.fixed.md").unlink()
+        tag = self.bump()
+        self.assertEqual(self.problems(tag), [])
 
     def test_merge_commits_are_refused(self) -> None:
         self.git("switch", "-q", "-c", "side", self.shipped)
