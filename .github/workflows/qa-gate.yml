@@ -13,6 +13,17 @@
 # skipped at job level for any other PR, so it takes no runner); and a dispatch
 # from CI's labeller when it newly adds needs-qa, which it does with the workflow
 # token: that raises no label event, but a workflow_dispatch from it does run.
+# QA's own status (#866): `status` events too, but only for the context
+# mailbot-qa/passed set by the fleet account (checked at job level from the
+# event's sender, so any other status takes no runner). A head whose CI and labels
+# were settled before QA recorded its pass would otherwise keep qa-gate=pending
+# until the next label change. The event names a commit, not a PR, so the small
+# `from-status` job looks up the open PR whose head it is and dispatches this
+# workflow for it: the gate itself then runs in that PR's own concurrency group,
+# so it can't race a label run. A commit that is no open PR's head does nothing.
+# A status the workflow token posts (qa-gate's own) raises no event, so this
+# can't loop. To re-evaluate one PR by hand: `gh workflow run qa-gate.yml -f pr=<n>`.
+#
 # This used to run after every CI completion (about 64 runs an hour, most for
 # PRs that don't need QA).
 #
@@ -34,6 +45,7 @@ name: QA gate
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] main's scripts only; nothing from the PR is checked out or run
     types: [opened, reopened, synchronize, labeled, unlabeled]
+  status: # zizmor: ignore[dangerous-triggers] filtered to the fleet account's mailbot-qa/passed; nothing from the PR is checked out or run
   workflow_dispatch:
     inputs:
       pr:
@@ -141,6 +153,43 @@ jobs:
           if [ -z "$run" ]; then echo "CI on $head isn't failed: nothing to re-run"; exit 0; fi
           gh run rerun "$run" --failed --repo "$REPO"
           echo "re-ran the failed jobs of CI run $run"
+
+  from-status:
+    # QA's mailbot-qa/passed (#866): find the PR whose head it is and dispatch the gate for it. Only a
+    # status from the fleet account starts it, in any state: the gate itself decides whether it is still
+    # a pass, so a pass QA takes back re-runs it too. `==` ignores case on strings; the gate's own check
+    # (pr_checks.py) compares the login exactly and fails closed. A head that exists only on a fork may
+    # not be listed by the commits API: the fleet opens same-repository branches, so that isn't handled.
+    if: >-
+      github.repository == 'mailcrane/mailcrane' &&
+      github.event_name == 'status' &&
+      github.event.context == 'mailbot-qa/passed' &&
+      vars.FLEET_ACCOUNT != '' &&
+      github.event.sender.login == vars.FLEET_ACCOUNT
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Only to dispatch this workflow for one PR.
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Dispatch qa-gate for the PR whose head QA passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          STATUS_SHA: ${{ github.event.sha }}
+        run: |
+          set -eu
+          case "$STATUS_SHA" in
+            "" | *[!0-9a-f]*) echo "::error title=qa-gate::the status event's sha isn't hex"; exit 1 ;;
+          esac
+          prs="$(gh api "repos/$REPO/commits/$STATUS_SHA/pulls" \
+            --jq ".[] | select(.state == \"open\" and .head.sha == \"$STATUS_SHA\") | .number")"
+          if [ -z "$prs" ]; then echo "$STATUS_SHA is no open PR's head: nothing to do"; exit 0; fi
+          for pr in $prs; do
+            gh workflow run qa-gate.yml --repo "$REPO" --ref main -f pr="$pr"
+            echo "dispatched qa-gate for #$pr"
+          done
 
   force-qa:
     # Review or the lead overrule CI's classifier (#1080): `force-qa` takes qa-light and qa-light-ok
