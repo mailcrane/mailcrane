@@ -3,7 +3,8 @@
 Checks that an issue's spec has every heading it needs (#732). Read-only.
 
 .DESCRIPTION
-The spec is the latest comment that starts with `**mailbot.spec:**` and was written by the fleet's own
+The spec is the latest comment that starts with `**mailbot.spec:**` (or `**mailbot.spec: spec`, or holds the
+`<!-- mailcrane:spec -->` marker, as pr-sweep.ps1 and label-ready.ps1 accept) and was written by the fleet's own
 account (rule 96: the author decides, the text alone never does; anyone can type that prefix on a public
 issue). A comment by anyone else is ignored. With no such comment, the issue's own body counts when the
 fleet account wrote it and it starts the same way. If there's no spec, that's the answer.
@@ -13,8 +14,9 @@ inputs, "Who can forge or replay this input", Test oracle, Test steps, Emulator.
 - label `bug`: "Same root cause elsewhere"
 - label `area:ci`: "Which fields does this automation trust"
 - label `area:android`: "QA recipe"
-A heading matches when a line, after leading #, bold marks, underscores and spaces are dropped, starts
-with it, ignoring case. A trailing colon or more words on the line don't matter.
+A heading matches when a line outside a code fence, after leading #, bold marks, underscores and spaces
+are dropped, is the heading, or the heading then a colon, comma, bracket, question mark or full stop,
+ignoring case. A line that only starts with the same word ("Files that must not change") is prose.
 
 It only checks shape. The lead still reads the spec.
 
@@ -54,11 +56,16 @@ if ($LASTEXITCODE -ne 0 -or -not "$raw".Trim()) { Exit-Unreadable "gh issue view
 try { $data = ("$($raw -join "`n")" | ConvertFrom-Json) } catch { Exit-Unreadable 'gh sent something that is not JSON' }
 
 $prefix = '**mailbot.spec:**'
+# The same openings pr-sweep.ps1 and label-ready.ps1 accept, plus the one this lint is named for.
+function Test-SpecText([string] $Text) {
+    $t = $Text.TrimStart()
+    return ($t.StartsWith($prefix) -or $t.StartsWith('**mailbot.spec: spec') -or $Text.Contains('<!-- mailcrane:spec -->'))
+}
 $spec = $null
 foreach ($c in @($data.comments)) {
-    if ($c.author.login -eq $me -and "$($c.body)".TrimStart().StartsWith($prefix)) { $spec = $c }   # the last one wins
+    if ($c.author.login -eq $me -and (Test-SpecText "$($c.body)")) { $spec = $c }   # the last one wins
 }
-if (-not $spec -and $data.author.login -eq $me -and "$($data.body)".TrimStart().StartsWith($prefix)) {
+if (-not $spec -and $data.author.login -eq $me -and (Test-SpecText "$($data.body)")) {
     $spec = [pscustomobject]@{ body = $data.body; url = 'the issue body' }
 }
 if (-not $spec) {
@@ -74,11 +81,18 @@ if ($labels -contains 'bug') { $required.Add('Same root cause elsewhere') }
 if ($labels -contains 'area:ci') { $required.Add('Which fields does this automation trust') }
 if ($labels -contains 'area:android') { $required.Add('QA recipe') }
 
-# Each line as a heading candidate: no leading #, *, _ or spaces; lower case.
-$lines = @("$($spec.body)" -split "`r?`n" | ForEach-Object { ($_ -replace '^[\s#*_>-]+', '').ToLowerInvariant() })
+# Each line outside a code fence is a heading candidate: no leading #, *, _ or spaces; lower case. It is the
+# heading when it is the heading text alone, or the text then a colon, comma, bracket, question mark, full
+# stop or closing bold mark; "Files that must not change" is prose, not the Files heading.
+$lines = New-Object Collections.Generic.List[string]
+$fence = $false
+foreach ($l in ("$($spec.body)" -split "`r?`n")) {
+    if ($l.TrimStart().StartsWith('```')) { $fence = -not $fence; continue }
+    if (-not $fence) { $lines.Add(($l -replace '^[\s#*_>-]+', '').ToLowerInvariant()) }
+}
 $missing = @($required | Where-Object {
-        $key = $_.ToLowerInvariant()
-        -not ($lines | Where-Object { $_.StartsWith($key) })
+        $re = '^' + [regex]::Escape($_.ToLowerInvariant()) + '\s*([:,(?.*_]|$)'
+        -not ($lines | Where-Object { $_ -match $re })
     })
 
 if ($missing.Count -eq 0) {

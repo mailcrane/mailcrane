@@ -30,6 +30,7 @@ exit 1
 '@
 $env:SPEC_LINT_GH = Join-Path $dir 'gh.ps1'
 $env:FAKE_LOG = Join-Path $dir 'log.txt'
+Set-Content -LiteralPath $env:FAKE_LOG -Value ''   # one log for every run, checked at the end
 
 $full = @'
 **mailbot.spec:**
@@ -51,12 +52,12 @@ x
 ## Emulator
 no
 '@
-function Issue([string] $Name, [string[]] $Labels, [object[]] $Comments, [string] $Body = '') {
+function Issue([string] $Name, [string[]] $Labels, [object[]] $Comments, [string] $Body = '', [string] $Author = 'someone') {
     $obj = [ordered]@{
         labels = @($Labels | ForEach-Object { @{ name = $_ } })
         comments = @($Comments)
         body = $Body
-        author = @{ login = 'someone' }
+        author = @{ login = $Author }
     }
     $path = Join-Path $dir "$Name.json"
     ($obj | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $path -Encoding utf8
@@ -65,7 +66,6 @@ function Issue([string] $Name, [string[]] $Labels, [object[]] $Comments, [string
 function Comment([string] $Login, [string] $Body) { return @{ author = @{ login = $Login }; body = $Body; url = "https://example.org/c/$Login" } }
 function Lint([string] $File) {
     $env:FAKE_ISSUE = $File
-    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
     $out = & powershell -NoProfile -File $script -Issue 5 2>&1
     return [pscustomobject]@{ Code = $LASTEXITCODE; Out = "$($out -join "`n")" }
 }
@@ -99,6 +99,25 @@ Check ($r.Code -eq 1 -and $r.Out -match 'Files') 'the latest spec comment is the
 
 $r = Lint (Issue 'nospec' @() @((Comment 'fleet-account' 'just a note')))
 Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a comment without the prefix is not a spec'
+
+# the issue body counts only when the fleet account wrote it
+$r = Lint (Issue 'bodyok' @() @() $full 'fleet-account')
+Check ($r.Code -eq 0 -and $r.Out -match 'the issue body') 'a spec in the body of an issue the fleet account wrote passes'
+$r = Lint (Issue 'bodyout' @() @() $full 'outsider')
+Check ($r.Code -eq 1 -and $r.Out -match 'no spec found') 'a spec-looking body by another account is ignored'
+
+# the openings the other fleet scripts accept
+$r = Lint (Issue 'open1' @() @((Comment 'fleet-account' ($full -replace '^\*\*mailbot.spec:\*\*', '**mailbot.spec: spec.**'))))
+Check ($r.Code -eq 0) 'a comment opening "**mailbot.spec: spec" is a spec'
+$r = Lint (Issue 'open2' @() @((Comment 'fleet-account' ("Plan.`n<!-- mailcrane:spec -->`n" + ($full -replace '^\*\*mailbot.spec:\*\*', '')))))
+Check ($r.Code -eq 0) 'a comment holding the mailcrane:spec marker is a spec'
+
+# prose and code fences are not headings
+$prose = $full.Replace('## Files', 'Files that must not change are listed later.').Replace('## Emulator', "``````
+## Emulator
+``````")
+$r = Lint (Issue 'prose' @() @((Comment 'fleet-account' $prose)))
+Check ($r.Code -eq 1 -and $r.Out -match 'Files' -and $r.Out -match 'Emulator') 'a line that only starts with a heading word, or sits in a code fence, is not that heading'
 
 $r = Lint 'unreadable'
 Check ($r.Code -eq 2) 'a GitHub read failure exits 2'

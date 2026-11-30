@@ -1,6 +1,6 @@
 # Spec template
 
-The spec seat writes every spec as one issue comment that starts with `**mailbot.spec:**`. Other seats use the same headings when they write a spec. `scripts/fleet/spec-lint.ps1 -Issue <n>` checks that the headings are there (#732). It checks the shape only. The lead still reads the spec.
+Every spec is one issue comment that starts with `**mailbot.spec:**`, written by the spec seat or, when it isn't running, by the lead. Other scripts also accept `**mailbot.spec: spec` or the `<!-- mailcrane:spec -->` marker, and so does the lint. `scripts/fleet/spec-lint.ps1 -Issue <n>` checks that the headings are there (#732). It checks the shape only. The lead still reads the spec.
 
 Use each heading below, as `##`, bold or a plain line. Keep each section short. Write "none" when a section has nothing to say, so a missing heading always means a forgotten one.
 
@@ -29,7 +29,7 @@ Only for bugs (`bug`). Where else the same mistake could live, and the test for 
 How the test knows the result is right. Name the value it compares against, and say where that value comes from (not from the code under test).
 
 ## QA recipe
-Only for `android/` changes. Three lines:
+Only for specs labelled `area:android`. Three lines:
 - `needs:` the state the check starts from (an account, a message, a setting).
 - `destroys:` what it changes for good (a data clear, a removed account), or `none`.
 - `adb-testable:` `yes` when adb or Maestro can run it, otherwise `no` and why.
