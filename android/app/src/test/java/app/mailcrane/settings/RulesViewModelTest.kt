@@ -211,7 +211,7 @@ class RulesViewModelTest {
             assertEquals(R.string.rules_target_refused, vm.results.first().first)
             // Held in the view model (#502), so it outlives a configuration change; the screen clears it.
             assertEquals(draft, vm.refusedDraft.value)
-            vm.refusedDraftShown()
+            vm.refusedDraftShown(draft)
             assertNull(vm.refusedDraft.value)
         }
 
