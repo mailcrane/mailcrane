@@ -949,7 +949,7 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
+          PR: 999999999 # TEMPORARY (#1121 acceptance 3): a bad PR number, so this step fails
           TESTED: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
         run: |
