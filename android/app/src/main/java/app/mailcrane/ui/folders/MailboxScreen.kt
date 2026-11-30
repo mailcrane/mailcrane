@@ -299,6 +299,10 @@ fun MailboxScreen(
                             // Out of search (the usual way to a stale hit) too, or it'd show the results again (#979
                             // self-review).
                             toTheList()
+                            // The old folder's order isn't the new one's: J/K wait for its list (#1107 review, as
+                            // #934's notification path does).
+                            listOrder = emptyList()
+                            threadOrder = emptyList()
                             viewModel.select(id)
                             openMessage = null
                         },

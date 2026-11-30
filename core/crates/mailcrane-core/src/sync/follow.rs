@@ -12,15 +12,21 @@
 //!
 //! - a folder never synced (or synced empty): its first sync may store it;
 //! - IMAP, a found UID above the newest stored: the folder's next
-//!   incremental sync fetches it (a moved message always gets a new UID);
+//!   incremental sync fetches it (a moved message always gets a new UID,
+//!   above every UID the folder has given out: RFC 9051 §2.3.1.1, and
+//!   RFC 6851 §3.3 for MOVE);
 //! - JMAP: the folder's sync places it as `Email/changes` reports it;
 //! - otherwise (IMAP, a UID inside or below the stored range, or the folder
-//!   was renumbered) a sync wouldn't, so the folder is only named.
+//!   was renumbered, a new UIDVALIDITY: RFC 9051 §2.3.1.1) a sync wouldn't,
+//!   so the folder is only named.
+//!
+//! A folder the server refuses (`NO` or `BAD`, RFC 9051 §7.1: deleted or
+//! renamed there, or not selectable) is skipped, not the end of the search.
 //!
 //! The caller runs that sync through the engine's normal path and then looks
 //! for the copy among the stored rows again.
 
-use mailcrane_imap::ChangeError;
+use mailcrane_imap::{ChangeError, ImapError};
 use mailcrane_store::{FolderId, FolderRole, MessageHeader, MessageId, NewMessageHeader, Store};
 
 use super::convert::header_row;
@@ -59,6 +65,13 @@ pub(crate) fn same_message(gone: &MessageHeader, row: &NewMessageHeader) -> bool
         && (g.size == row.size || g.size == 0 || row.size == 0)
 }
 
+/// Whether `error` is the server refusing one folder's command (`NO` or
+/// `BAD`, RFC 9051 §7.1), which leaves the connection usable: the search goes
+/// on with the next folder (#1107 review).
+fn refused_here(error: &SyncError) -> bool {
+    matches!(error, SyncError::Imap(ImapError::CommandFailed))
+}
+
 /// Folders to search, best first, and the Trash and Spam folders with their roles.
 type SearchPlan = (Vec<FolderId>, Vec<(FolderId, FolderRole)>);
 
@@ -88,8 +101,10 @@ fn folders_to_search(store: &Store, gone: &MessageHeader) -> Result<SearchPlan, 
 
 impl FolderSyncer<'_> {
     /// Looks for `gone`'s message on the server (#979). See the module docs
-    /// for what's stored. A stored copy in Trash or Spam is named before the
-    /// server's Trash and Spam are searched. Never resets or clears a folder.
+    /// for what's stored. The server's Trash and Spam are searched before a
+    /// stored copy there is believed (it may be stale); the stored copy names
+    /// the folder only when the server's couldn't be searched (#1107 review).
+    /// Never resets or clears a folder.
     pub async fn find_moved(&mut self, gone: MessageId) -> Result<Located, SyncError> {
         let Some(header) = self.store.get_message_header(gone)? else {
             return Ok(Located::NotFound);
@@ -110,19 +125,30 @@ impl FolderSyncer<'_> {
         };
         let (targets, bins) = folders_to_search(self.store, &header)?;
         for folder in targets {
-            if let Some(found) = self.search_folder(folder, &header, &message_id).await? {
-                return Ok(found);
+            match self.search_folder(folder, &header, &message_id).await {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => {}
+                Err(e) if refused_here(&e) => {}
+                Err(e) => return Err(e),
             }
         }
-        if let Some((folder, role)) = self.store.copy_in_bin(gone)? {
-            return Ok(Located::Bin(folder, role));
-        }
+        let mut unsearched = false;
         for (folder, role) in bins {
-            if !self
-                .matching_uids(folder, &header, &message_id)
-                .await?
-                .is_empty()
-            {
+            match self.matching_uids(folder, &header, &message_id).await {
+                Ok(uids) if !uids.is_empty() => return Ok(Located::Bin(folder, role)),
+                Ok(_) => {}
+                Err(e) if refused_here(&e) => unsearched = true,
+                // The connection broke: the stored copy is the best answer left.
+                Err(e) => {
+                    return match self.store.copy_in_bin(gone)? {
+                        Some((folder, role)) => Ok(Located::Bin(folder, role)),
+                        None => Err(e),
+                    };
+                }
+            }
+        }
+        if unsearched {
+            if let Some((folder, role)) = self.store.copy_in_bin(gone)? {
                 return Ok(Located::Bin(folder, role));
             }
         }
@@ -173,8 +199,8 @@ impl FolderSyncer<'_> {
         self.session
             .select_reusing(&row.details.remote_name)
             .await?;
-        // The value goes as a quoted string or literal, so a hostile
-        // Message-ID can't change the command.
+        // SEARCH HEADER (RFC 9051 §6.4.4). The value goes as a quoted string
+        // or literal, so a hostile Message-ID can't change the command.
         let uids = match self.session.uid_search_message_id(message_id).await {
             Ok(uids) => uids,
             Err(ChangeError::Imap(e)) => return Err(SyncError::Imap(e)),

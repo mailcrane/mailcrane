@@ -158,6 +158,10 @@ impl Session {
     /// the server listed it. Fails if the server does not report
     /// `UIDVALIDITY` and `UIDNEXT`.
     pub async fn select(&mut self, raw_name: &str) -> Result<SelectInfo, ImapError> {
+        // A failed SELECT leaves no folder selected (RFC 9051 §6.3.2): forget
+        // the old one first, so `select_reusing` never skips a SELECT on its
+        // say-so (#1107 review).
+        self.selected = None;
         let done = self
             .run_command("SELECT", &[Arg::Str(raw_name.as_bytes())])
             .await?;

@@ -1727,6 +1727,40 @@ mod following {
     }
 
     #[test]
+    fn a_folder_the_server_refuses_doesnt_stop_the_search() {
+        // #1107 review: Archive is refused (deleted there, or not
+        // selectable); Trash is still searched and named.
+        let s = Setup::new(
+            "server-refused-folder",
+            vec![Fault::RefuseCommand {
+                folder: None,
+                text: "Archive".into(),
+            }],
+        );
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Trash");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageInTrash));
+        assert_eq!(got.moved_to, Some(s.trash.0));
+    }
+
+    #[test]
+    fn a_stale_stored_trash_copy_isnt_believed_over_the_server() {
+        // #1107 review: Trash was synced with the message in it, then it
+        // left Trash for a folder that isn't searched. The server's Trash is
+        // asked first, so the open says "moved or deleted", not "Trash".
+        let s = Setup::new("server-stale-trash", vec![]);
+        let original = s.only(s.work);
+        s.move_on_server("Work", "Trash");
+        s.engine.sync_folder_now(s.trash.0).expect("trash synced");
+        assert_eq!(s.uids(s.trash).len(), 1, "a stored Trash copy");
+        s.move_on_server("Trash", "Other");
+        let got = s.engine.fetch_body_following(original.0).expect("followed");
+        assert_eq!(got.failure, Some(SyncErrorKind::MessageGone));
+        assert_eq!(got.moved_to, None);
+    }
+
+    #[test]
     fn the_same_message_id_from_someone_else_or_another_date_is_not_followed() {
         // A spoof copies the Message-ID; From or Date gives it away.
         let spoof = RAW.replace("Mon, 1 Jan 2024 10:00:00", "Mon, 1 Jan 2024 11:00:00");

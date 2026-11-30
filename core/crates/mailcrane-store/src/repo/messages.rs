@@ -185,8 +185,8 @@ impl Store {
     }
 
     /// Where the gone message went if it's in Trash or Spam (#979): a stored
-    /// row there that [`Store::moved_copy`]'s rules would match but which it
-    /// never follows. Its folder and that folder's role, to say "moved to
+    /// row there that [`Store::moved_copy`]'s rules would match (size 0 on
+    /// either side is unknown, #1107 review) but which it never follows. Its folder and that folder's role, to say "moved to
     /// Trash" without opening it there, where Delete removes it for good.
     pub fn copy_in_bin(
         &self,
@@ -195,7 +195,17 @@ impl Store {
         let found: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT m.folder_id, f.role FROM messages g                  JOIN folders gf ON gf.id = g.folder_id                  JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id                  JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id                  WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != ''                    AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date                    AND m.size = g.size AND g.size != 0                    AND f.role IN ('trash', 'spam')                    AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, ''))                  ORDER BY CASE f.role WHEN 'trash' THEN 0 ELSE 1 END, m.id                  LIMIT 1",
+                "SELECT m.folder_id, f.role FROM messages g \
+                 JOIN folders gf ON gf.id = g.folder_id \
+                 JOIN messages m ON m.message_id_header = g.message_id_header AND m.id != g.id \
+                 JOIN folders f ON f.id = m.folder_id AND f.account_id = gf.account_id \
+                 WHERE g.id = ?1 AND trim(coalesce(g.message_id_header, '')) != '' \
+                   AND m.deleted = 0 AND m.hidden = 0 AND m.date = g.date \
+                   AND (m.size = g.size OR m.size = 0 OR g.size = 0) \
+                   AND f.role IN ('trash', 'spam') \
+                   AND lower(coalesce(m.from_addr, '')) = lower(coalesce(g.from_addr, '')) \
+                 ORDER BY CASE f.role WHEN 'trash' THEN 0 ELSE 1 END, m.id \
+                 LIMIT 1",
                 params![gone.0],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

@@ -712,6 +712,25 @@ impl<'a> JmapSyncer<'a> {
         Ok(stored)
     }
 
+    /// The emails with `message_id` other than `own` (a lagging replica can
+    /// still list the gone email itself), with their mailboxes.
+    async fn emails_with_message_id(
+        &self,
+        message_id: &str,
+        own: Option<&str>,
+    ) -> Result<Vec<JmapEmail>, SyncError> {
+        let ids: Vec<String> =
+            mailcrane_jmap::query_by_message_id(&self.session, &self.auth, &self.config, message_id)
+                .await?
+                .into_iter()
+                .filter(|id| Some(id.as_str()) != own)
+                .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.get_in_batches(&ids).await?)
+    }
+
     /// Looks for `gone`'s message on the server by its `Message-ID` (#979),
     /// account-wide, by [`super::follow`]'s rules. Writes nothing: found in
     /// Inbox, Archive or All Mail, it's [`Located::Syncable`], since the
@@ -737,20 +756,17 @@ impl<'a> JmapSyncer<'a> {
         };
         // A lagging replica can still list the gone email itself: not a copy.
         let own = self.store.jmap_row(gone)?.map(|r| r.email_id);
-        let ids: Vec<String> = mailcrane_jmap::query_by_message_id(
-            &self.session,
-            &self.auth,
-            &self.config,
-            &message_id,
-        )
-        .await?
-        .into_iter()
-        .filter(|id| Some(id) != own.as_ref())
-        .collect();
-        let emails = if ids.is_empty() {
-            Vec::new()
-        } else {
-            self.get_in_batches(&ids).await?
+        // One query covers every mailbox, so its answer is the whole truth; a
+        // stored copy in Trash or Spam (which may be stale) names the folder
+        // only when the server can't be asked (#1107 review).
+        let emails = match self.emails_with_message_id(&message_id, own.as_deref()).await {
+            Ok(emails) => emails,
+            Err(e) => {
+                return match self.store.copy_in_bin(gone)? {
+                    Some((folder, role)) => Ok(Located::Bin(folder, role)),
+                    None => Err(e),
+                };
+            }
         };
         let mut folders: Vec<(FolderId, String, Option<FolderRole>)> = Vec::new();
         for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
@@ -777,9 +793,6 @@ impl<'a> JmapSyncer<'a> {
                     return Ok(Located::Syncable(folder));
                 }
             }
-        }
-        if let Some((folder, role)) = self.store.copy_in_bin(gone)? {
-            return Ok(Located::Bin(folder, role));
         }
         for role in [FolderRole::Trash, FolderRole::Spam] {
             for (folder, mailbox, r) in &folders {

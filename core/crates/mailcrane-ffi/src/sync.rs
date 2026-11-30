@@ -259,7 +259,9 @@ impl SyncEngine {
     /// Where the server holds `message_id`'s message (#979), within
     /// [`SERVER_LOOKUP_LIMIT`]. Offline, a failure, a timeout or a local-only
     /// account all give [`Located::NotFound`]: the open then says "moved or
-    /// deleted", as before, never a new error.
+    /// deleted", as before, never a new error, and no `SyncError` event or
+    /// sign-out is recorded for it (#1107 review): it's a guess on the side of
+    /// an open, not the account's sync.
     fn locate_on_server(&self, message_id: i64) -> Located {
         let Ok(Some(header)) = self.open_store().and_then(|s| {
             s.get_message_header(MessageId(message_id))
@@ -274,29 +276,28 @@ impl SyncEngine {
             return Located::NotFound;
         }
         let gone = MessageId(message_id);
-        if let Some(found) = self.run_jmap_open(account, |s| {
+        if let Some(found) = self.run_jmap_lookup(account, |s| {
             Box::pin(async move {
-                Ok(
-                    tokio::time::timeout(SERVER_LOOKUP_LIMIT, s.find_moved(gone))
-                        .await
-                        .unwrap_or(Ok(Located::NotFound))
-                        .unwrap_or(Located::NotFound),
-                )
+                // An abandoned HTTP request leaves nothing behind.
+                tokio::time::timeout(SERVER_LOOKUP_LIMIT, s.find_moved(gone))
+                    .await
+                    .unwrap_or(Ok(Located::NotFound))
             })
         }) {
             return found.unwrap_or(Located::NotFound);
         }
         let config = self.config;
         // Never retried: a second run would double the wait.
-        self.pooled(account, Retry::Never, |store, session, listener| {
+        self.pooled_quietly(account, Retry::Never, |store, session, listener| {
             Box::pin(async move {
                 let mut syncer = FolderSyncer::new(store, session, listener, account, config);
-                Ok(
-                    tokio::time::timeout(SERVER_LOOKUP_LIMIT, syncer.find_moved(gone))
-                        .await
-                        .unwrap_or(Ok(Located::NotFound))
-                        .unwrap_or(Located::NotFound),
-                )
+                match tokio::time::timeout(SERVER_LOOKUP_LIMIT, syncer.find_moved(gone)).await {
+                    Ok(found) => found,
+                    // Dropped mid-command, a reply may still be due on this
+                    // connection: a Timeout error makes the pool drop it
+                    // rather than hand it to the next job (#1107 review).
+                    Err(_) => Err(CoreSyncError::Imap(ImapError::Timeout)),
+                }
             })
         })
         .unwrap_or(Located::NotFound)
@@ -558,7 +559,22 @@ impl SyncEngine {
                 // That folder's normal sync (writer lock, queued actions,
                 // threading, rules) brings it in, then it's opened like any
                 // stored copy. A failed sync is reported as a pull-to-refresh
-                // would report it; the open still names the folder.
+                // would report it; the open still names the folder. While
+                // another sync holds the account (a long first sync), the
+                // open doesn't wait behind it: it names the folder now
+                // (#1107 review), and that sync's folder pass brings it in.
+                let busy = self
+                    .folder_account(folder)
+                    .map(|account| self.account_lock(account).write_lock().try_lock().is_err())
+                    .unwrap_or(true);
+                if busy {
+                    return Ok(FollowedBody {
+                        message_id,
+                        failure: Some(SyncErrorKind::MessageMoved),
+                        stale_folders: dedup(stale),
+                        moved_to: Some(folder.0),
+                    });
+                }
                 let _ = self.sync_folder_now(folder.0);
                 let candidates = self.copies_of(snapshot.as_ref())?;
                 if let Some(done) = self.try_candidates(candidates, &mut stale, &mut tried)? {
@@ -1156,6 +1172,29 @@ impl SyncEngine {
         &self,
         account: AccountId,
         retry: Retry,
+        job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
+            + Send,
+    ) -> Result<T, SyncFailure> {
+        self.pooled_as(account, retry, true, job)
+    }
+
+    /// [`Self::pooled`] for a call whose failure the app isn't told about:
+    /// no `SyncError` event and no sign-out recorded (#1107 review).
+    pub(crate) fn pooled_quietly<T: Send>(
+        &self,
+        account: AccountId,
+        retry: Retry,
+        job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
+            + Send,
+    ) -> Result<T, SyncFailure> {
+        self.pooled_as(account, retry, false, job)
+    }
+
+    fn pooled_as<T: Send>(
+        &self,
+        account: AccountId,
+        retry: Retry,
+        report: bool,
         mut job: impl for<'a> FnMut(&'a Store, &'a mut Session, &'a dyn EventListener) -> SyncFuture<'a, T>
             + Send,
     ) -> Result<T, SyncFailure> {
@@ -1172,6 +1211,9 @@ impl SyncEngine {
                 })
                 .map_err(|e| {
                     let kind = e.kind();
+                    if !report {
+                        return failed(kind);
+                    }
                     if kind == events::SyncErrorKind::SignInAgain {
                         // A rejected login on the pool's path too (#867 review).
                         stored::record_sign_out(

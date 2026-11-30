@@ -556,6 +556,33 @@ async fn select_reusing_skips_a_repeat_select_and_noop_works() {
 }
 
 #[tokio::test]
+async fn a_refused_select_leaves_nothing_selected() {
+    // #1107 review: after a refused SELECT no folder is selected (RFC 9051
+    // §6.3.2), so a later select_reusing of the old folder must send SELECT
+    // again rather than trust the cache.
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![b"Subject: a\r\n\r\nA\r\n".to_vec()])
+        .folder("Archive", Vec::new())
+        .fault(Fault::RefuseCommand {
+            folder: None,
+            text: "Archive".into(),
+        })
+        .start()
+        .await
+        .expect("fake imap starts");
+    let mut session = connect(&config(&imap, ImapSecurity::ImplicitTls), PASSWORD)
+        .await
+        .expect("connects");
+    session.select_reusing("INBOX").await.expect("select");
+    assert!(session.select("Archive").await.is_err(), "refused");
+    assert_eq!(session.selected_info(), None);
+    session.select_reusing("INBOX").await.expect("inbox again");
+    assert_eq!(imap.selected_folders().await, ["INBOX", "INBOX"]);
+    session.logout().await;
+}
+
+#[tokio::test]
 async fn xoauth2_logs_in_with_the_token_and_refuses_a_wrong_one() {
     // M3-02: Gmail's XOAUTH2. A refused token gets Google's `+` with an
     // error, answered with an empty line, then `NO`.
