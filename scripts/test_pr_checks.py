@@ -57,7 +57,7 @@ LOGIC = "package app.mailcrane.ui.settings\n\nclass SettingsViewModel {\n    fun
 
 
 class QaClassifierTests(unittest.TestCase):
-    """QA-1 (#1080): logic-only Android changes with their own JVM test are qa-light."""
+    """QA-1 (#1080): logic-only Android changes with their own JVM test are qa-light-ok, beside needs-qa."""
 
     def verdict(self, entries, contents=None, force=False):
         return pr_checks.qa_verdict(entries, contents, force)
@@ -67,16 +67,35 @@ class QaClassifierTests(unittest.TestCase):
             [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")],
             {MAIN + "SettingsViewModel.kt": LOGIC},
         )
-        self.assertEqual(label, "qa-light")
+        self.assertEqual(label, "qa-light-ok")
         self.assertEqual(reason, "logic only; `SettingsViewModel.kt` covered by `SettingsViewModelTest.kt`")
+        # needs-qa stays beside it: QA still passes the head (lightly), and qa-light (QA's own record of
+        # that pass) is never set by the classifier beside needs-qa.
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")]
+        labels = pr_checks.labels_for([p for _, p in entries], entries, {MAIN + "SettingsViewModel.kt": LOGIC})
+        self.assertEqual(labels, {"area:android", "needs-qa", "qa-light-ok"})
 
-    def test_a_stem_prefixed_test_counts_but_an_unrelated_one_doesnt(self):
+    def test_only_the_files_own_test_in_its_package_counts(self):
         main = [("modified", MAIN + "SettingsViewModel.kt")]
         contents = {MAIN + "SettingsViewModel.kt": LOGIC}
-        self.assertEqual(self.verdict(main + [("added", TEST + "SettingsViewModelUndoTest.kt")], contents)[0], "qa-light")
-        label, reason = self.verdict(main + [("modified", TEST + "AccountViewModelTest.kt")], contents)
+        # The same package under src/test/kotlin/ is still its own test.
+        kotlin = TEST.replace("/test/java/", "/test/kotlin/") + "SettingsViewModelTest.kt"
+        self.assertEqual(self.verdict(main + [("added", kotlin)], contents)[0], "qa-light-ok")
+        for test in (
+            TEST + "AccountViewModelTest.kt",
+            # A longer class's test (#1080 review): SettingsViewModelUndoTest doesn't cover SettingsViewModel,
+            # and SettingsViewModelTest doesn't cover Settings.
+            TEST + "SettingsViewModelUndoTest.kt",
+            # The right name in another package.
+            "android/app/src/test/java/app/mailcrane/sync/SettingsViewModelTest.kt",
+        ):
+            label, reason = self.verdict(main + [("modified", test)], contents)
+            self.assertEqual(label, "needs-qa", test)
+            self.assertIn("SettingsViewModelTest.kt", reason)
+        label, _ = self.verdict(
+            [("modified", MAIN + "Settings.kt"), ("modified", TEST + "SettingsViewModelTest.kt")], {MAIN + "Settings.kt": LOGIC}
+        )
         self.assertEqual(label, "needs-qa")
-        self.assertIn("SettingsViewModelTest.kt", reason)
 
     def test_the_same_change_without_a_test_needs_qa(self):
         label, reason = self.verdict([("modified", MAIN + "SettingsViewModel.kt")], {MAIN + "SettingsViewModel.kt": LOGIC})
@@ -104,6 +123,17 @@ class QaClassifierTests(unittest.TestCase):
             "context.getString(R.string.title)\n",
             "val d = R.dimen.gap\n",
             "val p = R.plurals.n\n",
+            "val s = R.style.Theme\n",
+            "val a = R.array.choices\n",
+            "import app.mailcrane.R as AppR\n",
+            "import androidx.glance.appwidget.GlanceAppWidget\n",
+            "import android.widget.RemoteViews\n",
+            "import android.view.View\n",
+            "Toast.makeText(c, m, 0).show()\n",
+            "val b = NotificationCompat.Builder(c, id)\n",
+            "nm: NotificationManager\n",
+            "context.startActivity(i)\n",
+            "val i = Intent(Intent.ACTION_VIEW)\n",
         ):
             label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC + ui})
             self.assertEqual(label, "needs-qa", ui)
@@ -129,6 +159,11 @@ class QaClassifierTests(unittest.TestCase):
             "android/app/src/main/java/app/mailcrane/notify/MailNotifier.kt",
             "android/app/src/main/java/app/mailcrane/widget/InboxWidget.kt",
             "android/app/src/main/java/app/mailcrane/navigation/Routes.kt",
+            # Notifications, widgets and entry points by file name, outside those packages.
+            "android/app/src/main/java/app/mailcrane/sync/SyncNotifications.kt",
+            "android/app/src/main/java/app/mailcrane/inbox/InboxWidgetReceiver.kt",
+            "android/app/src/main/java/app/mailcrane/sync/SyncService.kt",
+            "android/app/src/main/java/app/mailcrane/MainActivity.kt",
             "android/app/build.gradle.kts",
             "android/app/src/debug/java/app/mailcrane/DebugOnly.kt",
         ):
@@ -146,7 +181,11 @@ class QaClassifierTests(unittest.TestCase):
         label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC}, force=True)
         self.assertEqual(label, "needs-qa")
         self.assertIn("force-qa", reason)
-        self.assertIn("needs-qa", pr_checks.labels_for([p for _, p in entries], entries, {MAIN + "SettingsViewModel.kt": LOGIC}, True))
+        labels = pr_checks.labels_for([p for _, p in entries], entries, {MAIN + "SettingsViewModel.kt": LOGIC}, True)
+        self.assertIn("needs-qa", labels)
+        self.assertNotIn("qa-light-ok", labels)
+        # Tests only, too (#1080 review): force-qa comes before the tests-only answer.
+        self.assertEqual(self.verdict([("modified", TEST + "SettingsViewModelTest.kt")], force=True)[0], "needs-qa")
 
     def test_a_deleted_or_renamed_main_file_needs_qa_and_an_unread_one_too(self):
         test = ("modified", TEST + "SettingsViewModelTest.kt")
@@ -197,11 +236,12 @@ class QaClassifierTests(unittest.TestCase):
                 f.write(LOGIC)
             self.assertEqual(self.run_main(["qa-candidates", entries]), [paths[0]])
             out = self.run_main(["labels", files, "--entries", entries, "--contents", contents, "--labels", '["fleet"]', "--reason", reason])
-            self.assertEqual(out, ["area:android", "qa-light"])
+            self.assertEqual(out, ["area:android", "needs-qa", "qa-light-ok"])
             with open(reason, encoding="utf-8") as f:
-                self.assertTrue(f.read().startswith("qa-light: logic only; "))
+                self.assertTrue(f.read().startswith("qa-light-ok: logic only; "))
             out = self.run_main(["labels", files, "--entries", entries, "--contents", contents, "--labels", '["force-qa"]'])
             self.assertIn("needs-qa", out)
+            self.assertNotIn("qa-light-ok", out)
             # A listed file that failed to fetch has no body: needs-qa.
             os.remove(os.path.join(contents, "1"))
             self.assertIn("needs-qa", self.run_main(["labels", files, "--entries", entries, "--contents", contents]))

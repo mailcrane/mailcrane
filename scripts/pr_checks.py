@@ -3,8 +3,8 @@
 
     pr_checks.py labels FILES [--entries ENTRIES] [--contents DIR] [--labels LABELS] [--reason OUT]
                                        the labels a PR's changed files call for, one per line. An
-                                       android/ change is qa-light only for tests, or logic with its own
-                                       JVM test (#1080): ENTRIES are `status<TAB>path` lines, DIR holds
+                                       android/ change is qa-light only for tests, and needs-qa with
+                                       qa-light-ok for logic with its own JVM test (#1080): ENTRIES are `status<TAB>path` lines, DIR holds
                                        the head contents qa-candidates named, `force-qa` in LABELS keeps
                                        it needs-qa, and OUT gets the `label: reason` line
     pr_checks.py qa-candidates ENTRIES the main-source Kotlin files whose head contents `labels` needs
@@ -61,6 +61,9 @@ import sys
 # Labels a run may add. A PR's other labels (fleet, bug, ...) are never touched.
 NEEDS_QA = "needs-qa"
 QA_LIGHT = "qa-light"
+# CI's classifier (#1080): a logic-only change, beside needs-qa, for which QA's light pass with no device
+# is enough. Never qa-light itself: that is QA's own record of a light pass, read by qa-gate and board-sync.
+QA_LIGHT_OK = "qa-light-ok"
 QA_VERIFIED = "qa-verified"
 NO_CHANGELOG = "no-changelog"
 
@@ -104,6 +107,13 @@ ALWAYS_QA_PATTERNS = [
     "android/**/notification*/**",
     "android/**/notify/**",
     "android/**/widget*/**",
+    # The same things outside those packages, by file name.
+    "android/**/*Notification*.kt",
+    "android/**/*Notifier*.kt",
+    "android/**/*Widget*.kt",
+    "android/**/*Receiver.kt",
+    "android/**/*Service.kt",
+    "android/**/*Activity.kt",
 ]
 # The files that hold SafeWebView and MessageScreen. A test checks each still exists, so a move can't
 # silently drop it from this list.
@@ -113,8 +123,9 @@ SENSITIVE_ANDROID_FILES = [
 ]
 # A main-source Kotlin file is UI when its head contents match this (only matched, never run or printed).
 UI_CODE = re.compile(
-    r"@Composable|import\s+androidx\.compose\.|stringResource\(|painterResource\("
-    r"|\bR\.(?:string|drawable|layout|dimen|color|plurals)\b"
+    r"@Composable|import\s+androidx\.(?:compose|glance)\.|import\s+android\.(?:widget|view)\."
+    r"|stringResource\(|painterResource\(|\bR\.\w+\.|import\s+[\w.]*\.R\b"
+    r"|\bToast\b|\bNotification(?:Compat|Manager|Channel)\b|\bstartActivity\(|\bIntent\("
 )
 # More main-source Kotlin files than this: needs-qa without reading them (fail safe, and few API calls).
 MAX_CLASSIFIED_FILES = 30
@@ -124,13 +135,25 @@ def _is_android_main_kotlin(path):
     return path.startswith("android/") and "/src/main/" in path and path.endswith(".kt")
 
 
-def _is_jvm_test_for(test_path, stem):
-    """Whether `test_path` is a JVM unit test named for `stem` (`<Stem>Test.kt` or `<Stem>*Test.kt`
-    under src/test/). An instrumented test under src/androidTest/ isn't one."""
-    if not (test_path.startswith("android/") and "/src/test/" in test_path):
+_SOURCE_ROOT = re.compile(r"/src/(?:main|test)/(?:java|kotlin)/")
+
+
+def _jvm_test_path(main_path):
+    """`main_path`'s own JVM test, `<Stem>Test.kt` in the same module and package under src/test/, with
+    the source root (java/ or kotlin/) normalised; None when the path has no such root."""
+    if not _SOURCE_ROOT.search(main_path):
+        return None
+    return _SOURCE_ROOT.sub("/src/@/", main_path, count=1)[: -len(".kt")] + "Test.kt"
+
+
+def _is_jvm_test_for(test_path, main_path):
+    """Whether `test_path` is `main_path`'s own JVM unit test: exactly `<Stem>Test.kt`, same module and
+    package, under src/test/ (#1080 review: a prefix like `SettingsViewModelTest.kt` doesn't cover
+    `Settings.kt`). An instrumented test under src/androidTest/ isn't one."""
+    want = _jvm_test_path(main_path)
+    if want is None or "/src/test/" not in test_path or not _SOURCE_ROOT.search(test_path):
         return False
-    name = test_path.rsplit("/", 1)[-1]
-    return name.startswith(stem) and name.endswith("Test.kt")
+    return _SOURCE_ROOT.sub("/src/@/", test_path, count=1) == want
 
 
 def qa_candidates(entries):
@@ -173,19 +196,20 @@ def qa_verdict(entries, contents=None, force_qa=False):
     """(label, reason) for the Android part of a PR, or (None, None) without one.
 
     `entries` are (status, path) pairs; `contents` maps a main-source Kotlin path to its head text, or to
-    None when the fetch failed. `qa-light` only when every changed file is a test, or every changed
-    non-test file is main-source Kotlin with no UI code and its own JVM test (`<Stem>Test.kt` or
-    `<Stem>*Test.kt`) added or changed in the PR. Anything else, or `force-qa`, is `needs-qa`.
+    None when the fetch failed. `qa-light` when every changed file is a test; `qa-light-ok` when every
+    changed non-test file is main-source Kotlin with no UI code and its own JVM test (`<Stem>Test.kt`,
+    same package) added or changed in the PR. Anything else, or `force-qa`, is `needs-qa`.
     """
     contents = contents or {}
     entries = [(s or "modified", p) for s, p in entries if p]
     android = [(s, p) for s, p in entries if p.startswith("android/")]
     if not android:
         return None, None
-    if all(_is_android_test(p) for _, p in android):
-        return QA_LIGHT, "only Android tests changed"
+    # force-qa first: it overrules every light answer, the tests-only one too (#1080 review).
     if force_qa:
         return NEEDS_QA, f"the `{FORCE_QA}` label is on"
+    if all(_is_android_test(p) for _, p in android):
+        return QA_LIGHT, "only Android tests changed"
     reason = _path_verdict(android)
     if reason:
         return NEEDS_QA, reason
@@ -198,18 +222,18 @@ def qa_verdict(entries, contents=None, force_qa=False):
         if UI_CODE.search(text):
             return NEEDS_QA, f"`{_shown(path)}` has UI code (Compose or a resource)"
         stem = path.rsplit("/", 1)[-1][: -len(".kt")]
-        mine = sorted(t.rsplit("/", 1)[-1] for t in tests if _is_jvm_test_for(t, stem))
-        if not mine:
-            return NEEDS_QA, f"`{_shown(path)}` has no `{_shown(stem)}Test.kt` (or `{_shown(stem)}*Test.kt`) changed under src/test/"
-        covered.append(f"`{_shown(stem)}.kt` covered by `{_shown(mine[0])}`")
-    return QA_LIGHT, "logic only; " + ", ".join(covered)
+        if not any(_is_jvm_test_for(t, path) for t in tests):
+            return NEEDS_QA, f"`{_shown(path)}` has no `{_shown(stem)}Test.kt` changed in its package under src/test/"
+        covered.append(f"`{_shown(stem)}.kt` covered by `{_shown(stem)}Test.kt`")
+    return QA_LIGHT_OK, "logic only; " + ", ".join(covered)
 
 
 def labels_for(files, entries=None, contents=None, force_qa=False):
     """The labels these changed files call for.
 
-    `needs-qa` or `qa-light` for an android/ change, from `qa_verdict` (never both, so qa-light can't let
-    a UI change through the gate); an `area:` label per part of the tree; `security` for credential and
+    For an android/ change, from `qa_verdict`: `qa-light` for tests only; `needs-qa` beside `qa-light-ok`
+    for logic with its own test (QA still passes the head, lightly); else `needs-qa`. Never qa-light
+    beside needs-qa, which would let the change past the gate; an `area:` label per part of the tree; `security` for credential and
     TLS code. Without `entries` every file counts as modified, and without `contents` no main-source
     Kotlin file can be read, so only a tests-only change is light.
     """
@@ -219,7 +243,7 @@ def labels_for(files, entries=None, contents=None, force_qa=False):
     if android:
         labels.add("area:android")
         qa, _ = qa_verdict(entries if entries is not None else [("modified", f) for f in files], contents, force_qa)
-        labels.add(qa)
+        labels.update((NEEDS_QA, QA_LIGHT_OK) if qa == QA_LIGHT_OK else (qa,))
     if any(f.startswith("core/") for f in files):
         labels.add("area:core")
     if any(_is_docs(f) for f in files):
