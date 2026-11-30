@@ -25,7 +25,7 @@ $all = $args -join ' '
 Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
 $serial = $args[1]
 $rest = @($args | Select-Object -Skip 2)
-if ($rest[0] -eq 'get-state') { 'device' }
+if ($rest[0] -eq 'get-state') { if ($env:FAKE_DOWN -and $serial -like "*$($env:FAKE_DOWN)") { exit 1 } else { 'device' } }
 elseif ($rest -join ' ' -like 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE -eq $serial) { '' } else { '1' } }
 elseif ($rest -join ' ' -like 'shell getprop ro.boot.qemu') { '' }
 elseif ($rest[0] -eq 'install') { 'Success' }
@@ -62,7 +62,7 @@ exit 0
 $cfgOne = Join-Path $dir 'one.json'
 Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557}]}'
 $cfgTwo = Join-Path $dir 'two.json'
-Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5556},{"name":"vm2","port":5558},{"name":"off","port":5560,"enabled":false}]}'
+Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5556},{"name":"vm2","port":5558,"fallback":true},{"name":"off","port":5560,"enabled":false}]}'
 
 $env:QA_BATCH_ADB = Join-Path $dir 'adb.cmd'
 $env:QA_BATCH_GH = Join-Path $dir 'gh.cmd'
@@ -95,8 +95,17 @@ Check ((Test-Path (Join-Path $dir 'root/batch-summary.txt'))) 'the summary file 
 Check ($r.Out -match "qa-pass.ps1 -Pr 1 -Sha $sha1") 'the summary names the qa-pass command on the exact head'
 Check (-not ($r.Log -match 'qa-pass')) 'the script never records a pass itself'
 
-# 2. two emulators share the PRs; the disabled one is never used
+# 2a. with the fallback emulator down, the default run uses vm1 alone and never installs on or powers off vm2
+$env:FAKE_DOWN = ':5558'
 $r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
+Remove-Item Env:FAKE_DOWN
+Check ($r.Log -match '-s 127.0.0.1:5556 install' -and -not ($r.Log -match '5558 (install|shell)') -and -not ($r.Log -match '5560')) 'vm2 down: the default run uses vm1 alone'
+# 2a2. with both up, the default run shares the PRs: vm1 first, vm2 second
+$r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
+Check ($r.Log -match '-s 127.0.0.1:5556 install' -and $r.Log -match '-s 127.0.0.1:5558 install' -and -not ($r.Log -match '5560')) 'both up: the default run uses vm1 and vm2'
+
+# 2. with the fallback named, two emulators share the PRs; the disabled one is never used
+$r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-Emulator', 'vm1,vm2', '-ApkDir', (Join-Path $dir 'apk'))
 Check ($r.Log -match '-s 127.0.0.1:5556 install' -and $r.Log -match '-s 127.0.0.1:5558 install') 'two PRs go to two emulators'
 Check (-not ($r.Log -match '127.0.0.1:5560')) 'a disabled emulator is never touched'
 Check (($r.Log -split "`n" | Where-Object { $_ -match 'shell reboot -p' }).Count -eq 2) 'both emulators are powered off'
@@ -140,6 +149,18 @@ Check ($r.Code -ne 0 -and $r.Out -match 'even console port') 'a local emulator o
 $r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
 Check ($r.Code -eq 0 -and $r.Out -match "head $sha1" -and $r.Out -match 'screencap -> qa-artifacts/1/message-dark.png') 'the dry run shows the head and the screenshot set'
 Check ([string]::IsNullOrWhiteSpace($r.Log)) 'the dry run calls no adb and no maestro'
+
+# 6. every path rule in the real screens.json matches a tracked file (a rule on a folder that doesn't exist
+#    would silently fall back to the inbox screen), and every screen and flow it names exists
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$realMap = Get-Content -LiteralPath (Join-Path $repoRoot 'android/maestro/screens.json') -Raw | ConvertFrom-Json
+$tracked = @(& git -C $repoRoot ls-files 'android/app/src/main')
+foreach ($rule in $realMap.paths) {
+    $re = '^' + [regex]::Escape($rule.match).Replace('\*\*', '.*').Replace('\*', '[^/]*') + '$'
+    Check (@($tracked | Where-Object { $_ -match $re }).Count -gt 0) "screens.json rule $($rule.match) matches a file"
+    foreach ($sc in @($rule.screens | Where-Object { $_ })) { Check ($null -ne $realMap.screens.$sc) "screen $sc is defined" }
+    foreach ($fl in @($rule.flows | Where-Object { $_ })) { Check ($null -ne $realMap.flows.$fl -and (Test-Path (Join-Path $repoRoot $realMap.flows.$fl))) "flow $fl is defined and its file exists" }
+}
 
 Remove-Item -LiteralPath $dir -Recurse -Force
 if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
