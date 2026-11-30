@@ -1,5 +1,6 @@
 package app.mailcrane.ui.components
 
+import android.app.Activity
 import android.app.Application
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -71,10 +72,18 @@ class PendingEventsRotationTest {
         compose.waitForIdle()
     }
 
-    /** Posts [event] and tears the screen down in the same frame, before its collector runs again. */
+    /**
+     * Posts [event] and tears the screen down in the same frame, as a rotation does. The collector runs on
+     * Main.immediate, so a notice has already started; the activity is marked as changing configuration, as a real
+     * rotation marks it, so the notice is held for the new screen rather than going with this one.
+     */
     private fun postAsTheScreenGoes(event: String) {
         compose.activityRule.scenario.onActivity { activity ->
             holder.events.post(event)
+            Activity::class.java.getDeclaredField("mChangingConfigurations").run {
+                isAccessible = true
+                setBoolean(activity, true)
+            }
             activity.findViewById<ViewGroup>(android.R.id.content).removeAllViews()
         }
     }
