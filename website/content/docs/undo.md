@@ -22,6 +22,8 @@ Undo works until the change reaches your mail server. If you tap it too late, Ma
 
 ## Undo send
 
-When you send a message, Mailcrane waits a few seconds before it sends it. While it shows **Sending…**, tap **Undo** to stop it: the message opens again as a draft, so you can change it or send it later. If it says **Already sent**, it was too late.
+When you send a message, Mailcrane waits a few seconds before it sends it. While it shows **Sending…**, tap **Undo** to stop it: the message opens again as a draft, with its attachments and formatting, so you can change it or send it later. If it says **Already sent**, it was too late.
+
+If you send a second message while the first one's bar is still showing, the bar switches to the second: the first goes ahead, and **Undo** now stops the second. If you undo the second while the first is already open again for editing, the second is saved in Drafts, and Mailcrane says "Unsent message kept in Drafts".
 
 To choose how long it waits, open **Settings** → **Writing** → **Undo send**: **Off**, or 5, 10, 20 or 30 seconds. It's 10 seconds unless you change it.

@@ -2,7 +2,7 @@
 title = "Settings"
 description = "Where each setting is: search, accounts, the groups, and each account's own page."
 template = "page.html"
-weight = 4
+weight = 5
 +++
 
 Open **Settings** from the menu. At the top is a search icon. Below it are your accounts, then the groups of settings, then **About Mailcrane**.

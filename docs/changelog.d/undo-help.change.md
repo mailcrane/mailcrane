@@ -1,1 +1,1 @@
-The help pages explain Undo: archive, delete and move, and Undo send (#1008).
+A help page on Undo: putting back archived, deleted or moved mail, and Undo send (#640, #989, #1040, #1130).

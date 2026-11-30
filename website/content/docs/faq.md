@@ -2,7 +2,7 @@
 title = "Frequently asked questions"
 description = "Answers about downloading Mailcrane, providers and privacy."
 template = "page.html"
-weight = 6
+weight = 7
 +++
 
 ## Can I download Mailcrane?
