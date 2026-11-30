@@ -730,7 +730,57 @@ jobs:
       # To put that step in ci-ok's own check title, which `gh pr checks`
       # shows (#746). Only this job's check run is written.
       checks: write
+      # The queue gate (#1111) reads the queued PR's labels and files, and its
+      # head's commit statuses. Read only.
+      pull-requests: read
+      statuses: read
     steps:
+      # The queue gate runs main's rules, not the group's: the group commit
+      # holds the PR's own scripts/. Sparse, into its own folder, no token kept.
+      - name: Check out main's scripts for the queue gate
+        if: github.event_name == 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          sparse-checkout: scripts
+          path: base
+          persist-credentials: false
+
+      # A fleet PR merges only with review's clearance, and for android/ QA's
+      # pass, on the head being merged (#1111, rule 100). merge.ps1 checks
+      # them when it queues, but a later head (a merge of main) keeps
+      # auto-merge armed, and #1088 and #1056 reached the queue on heads
+      # nobody had checked. ci-ok is the required check, so the queue can't
+      # skip this; a failure here takes the PR out of the queue. It reads the
+      # PR's data through the API and runs no PR code. An API error, after one
+      # retry, fails closed: the next group tries again.
+      - name: Queued head is cleared (merge queue)
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          FLEET: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          # gh-readonly-queue/<base>/pr-<n>-<sha>: the PR number, digits only.
+          if [[ ! "$HEAD_REF" =~ ^gh-readonly-queue/[A-Za-z0-9._/-]+/pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+            echo "::error::The merge group's ref isn't a queue ref with a PR number, so the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          n="${BASH_REMATCH[1]}"
+          again() { "$@" || { sleep 10; "$@"; }; }
+          again gh pr view "$n" --repo "$REPO" --json labels,files,headRefOid > "$RUNNER_TEMP/pr.json"
+          head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          # Newest first: the first page holds the newest status of each context.
+          again gh api "repos/$REPO/commits/$head/statuses?per_page=100" > "$RUNNER_TEMP/statuses.json"
+          echo "#$n head ${head:0:7}"
+          python3 base/scripts/pr_checks.py queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET"
+
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
       - name: Every needed job passed
