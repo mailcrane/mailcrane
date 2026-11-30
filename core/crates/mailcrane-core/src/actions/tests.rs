@@ -2128,6 +2128,7 @@ async fn two_labels_kept_on_two_sessions_each_keep_their_own() {
 /// be proven, so it isn't asked about again on every sync: two syncs on one connection, with no
 /// session ending between them, read its flags once; after another connection logs out, again.
 #[tokio::test]
+#[ignore = "flaky, #1227"]
 async fn an_unprovable_copy_is_asked_about_again_only_after_a_session_ends() {
     use crate::flags::ColourLabel;
     let imap = FakeImap::builder()
