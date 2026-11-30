@@ -245,7 +245,7 @@ function Add-SeatPermissions($Settings, [string] $ListFile) {
         # "permissions": null holds nothing: the list goes into a new one (#1179 review).
         $Settings.permissions = [pscustomobject]@{}
     } elseif ($Settings.permissions -isnot [pscustomobject]) {
-        Stop-Fleet "the settings' `"permissions`" is not an object; fix .claude/settings.json and start again"
+        Stop-Fleet "the settings' `"permissions`" is not an object; fix .claude\settings.local.json and start again"
     }
     $permissions = $Settings.permissions
     foreach ($kind in 'allow', 'ask', 'deny') {
@@ -435,6 +435,10 @@ function Add-Guard($Settings, [string] $Script) {
     $group = [pscustomobject]@{ matcher = 'Bash|PowerShell'; hooks = @($hook) }
     if (-not $Settings.PSObject.Properties['hooks']) {
         $Settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{})
+    } elseif ($null -eq $Settings.hooks) {
+        $Settings.hooks = [pscustomobject]@{}
+    } elseif ($Settings.hooks -isnot [pscustomobject]) {
+        Stop-Fleet "the settings' `"hooks`" is not an object; fix .claude\settings.local.json and start again"
     }
     $hooks = $Settings.hooks
     $existing = if ($hooks.PSObject.Properties['PreToolUse']) { @($hooks.PreToolUse) } else { @() }

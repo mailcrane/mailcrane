@@ -296,7 +296,7 @@ $routine = @(
     'gh pr create --draft --label fleet --title x --body-file b.md', 'gh pr view 1', 'gh pr checks 1176',
     'gh issue view 420 --json assignees', 'gh issue comment 420 --body x', 'gh run view 1 --log-failed',
     'git status', 'git status -s', 'git diff', 'git diff --stat origin/main...HEAD', 'git log --oneline -1',
-    'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git switch -c 420-x origin/main',
+    'git fetch', 'git fetch origin', 'git fetch origin main', 'git add -A', 'git diff --stat',
     'git switch --detach origin/main', 'git merge origin/main',
     'cargo fmt --all', 'zola build', 'zola check', 'lychee --offline docs',
     'adb devices', 'adb shell dumpsys window'
@@ -328,6 +328,9 @@ $bypasses = @(
     'git merge origin/main --no-verify', 'git merge -s ours origin/main', 'git merge origin/main -s ours',
     'git switch --disc main', 'git switch main --f', 'git diff --ext -p', 'git log -p --ext',
     'git difftool --extcmd=x', 'cargo check --config build.rustc-wrapper=x', 'zola build -o C:/x --force',
+    'git switch -qf main', 'git switch main -qf', 'git switch -C 420-x origin/main', 'git switch --orphan x',
+    'git switch -c 420-x origin/main', 'git diff --no-index C:/Users/x/hosts.yml NUL',
+    'git diff C:/Users/x/.credentials.json NUL', 'git diff --stat --no-index a b', 'git diff --ext-diff',
     'cargo fmtx'
 )
 foreach ($c in $bypasses) {
@@ -336,8 +339,13 @@ foreach ($c in $bypasses) {
         Check ($v -ne 'allow') "not pre-approved ($tool): $c (got $v)"
     }
 }
-foreach ($c in "git fetch --upload-pack=x .", 'git switch --disc main', 'git switch main --f', 'git diff --ext -p') {
+foreach ($c in "git fetch --upload-pack=x .", 'git switch --disc main', 'git switch main --f', 'git log -p --ext',
+    'git log --ext -p', 'git log -p --ext-d') {
     Check ((Get-Verdict $c) -eq 'deny') "refused: $c (got $(Get-Verdict $c))"
+}
+# Only the real abbreviations of --ext-diff are refused, not text that starts with --ext (#1179 self-review).
+foreach ($c in 'git log --extended-regexp --grep=x', 'git commit -m "fix: handle --extension flag"') {
+    Check ((Get-Verdict $c) -ne 'deny') "not refused: $c (got $(Get-Verdict $c))"
 }
 # Combined short flags and other forms outside the narrowed allow list ask.
 foreach ($c in 'git commit -anm x', 'git push -uf origin x', 'git push --all') {
