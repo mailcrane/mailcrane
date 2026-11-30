@@ -467,6 +467,18 @@ class QueueGateTests(unittest.TestCase):
     def test_a_pr_without_the_fleet_label_isnt_checked(self):
         self.assertIsNone(self.gate(self.pr(labels=("security",), files=("android/x.kt",)), []))
 
+    def test_taking_the_label_off_doesnt_skip_a_fleet_authors_pr(self):
+        # #1115 review: merge.ps1 decides by author, so the gate does too.
+        pr = self.pr(labels=())
+        pr["author"] = {"login": "fleet-account"}
+        self.assertIn("review clearance", self.gate(pr, []))
+
+    def test_renovate_is_gated_like_merge_ps1_takes_it(self):
+        pr = self.pr(labels=("dependencies",))
+        pr["author"] = {"login": "app/renovate"}
+        self.assertIn("review clearance", self.gate(pr, []))
+        self.assertIsNone(self.gate(pr, [self.status(self.REVIEW)]))
+
     def test_no_fleet_account_fails_closed_naming_the_variable(self):
         problem = self.gate(self.pr(), [self.status(self.REVIEW)], fleet="")
         self.assertIn("FLEET_ACCOUNT", problem)

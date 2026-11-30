@@ -193,7 +193,9 @@ jobs:
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
                 .github/workflows/*) fleet_files=true ;;
-                # CI's own helper scripts (pr_checks.py and the like); their tests run in lint.
+                # CI's own helper scripts; their tests run in lint. pr_checks.py's
+                # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
+                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
                 scripts/*.py) fleet_files=true ;;
                 */*) other=true ;;
                 *.md) ;;
@@ -218,7 +220,7 @@ jobs:
             # Skipped only for docs, fleet files and android/**.
             windows=false
             if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
-            # Its tests only cover scripts/fleet.
+            # Its tests cover scripts/fleet (and pr_checks.py's queue gate).
             fleet="$fleet_scripts"
             if [ "$workflows" = true ]; then fleet=true; fi
           fi
@@ -722,7 +724,8 @@ jobs:
     # shows its own result on the PR.
     needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The queue gate's API calls, with their retries, fit (#1115 review).
+    timeout-minutes: 10
     permissions:
       contents: read
       # To read this run's jobs and name the step that failed (#681).
@@ -751,21 +754,22 @@ jobs:
       # pass, on the head being merged (#1111, rule 100). merge.ps1 checks
       # them when it queues, but a later head (a merge of main) keeps
       # auto-merge armed, and #1088 and #1056 reached the queue on heads
-      # nobody had checked. ci-ok is the required check, so the queue can't
-      # skip this; a failure here takes the PR out of the queue, and
-      # auto-queue then waits for review to clear its head again. Every PR in
-      # the group is checked (the queue may build several together), found
-      # from the commits between main and the group's head. It reads PR data
-      # through the API and runs no PR code. An API error is retried twice,
-      # then fails closed.
-      - name: Queued heads are cleared (merge queue)
+      # nobody had checked. ci-ok is the required check, so a failure here
+      # takes the PR out of the queue. It checks the group's own PR only:
+      # every queue entry gets a group run of its own, so each is checked on
+      # its own head, and a failure is always that PR's own, never another's
+      # (#1115 review). That holds while the ruleset's merge queue requires
+      # every entry to pass (GitHub's default, "all green"). It reads PR data
+      # through the API and runs no PR code; main's pr_checks.py decides. The
+      # limit: this step itself is the group's ci.yml, so a queued PR that
+      # edits it can change it in its own group. An API error is retried
+      # twice, then fails closed.
+      - name: Queued head is cleared (merge queue)
         if: github.event_name == 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_REF: ${{ github.event.merge_group.head_ref }}
-          BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
           FLEET: ${{ vars.FLEET_ACCOUNT }}
         run: |
           set -euo pipefail
@@ -780,7 +784,7 @@ jobs:
             echo "::error::The merge group's ref isn't a queue ref with a PR number, so the queue gate fails closed (#1111)."
             exit 1
           fi
-          prs="${BASH_REMATCH[2]}"
+          n="${BASH_REMATCH[2]}"
           # fetch OUT CMD...: three tries, each writing OUT afresh (an error body never stays in it).
           fetch() {
             local out="$1"; shift
@@ -791,28 +795,17 @@ jobs:
             echo "::error::The API didn't answer after three tries, so the queue gate fails closed (#1111)."
             exit 1
           }
-          # The group's other PRs: the open PRs of each commit between main and its head.
-          fetch "$RUNNER_TEMP/commits.txt" gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" --jq '.commits[].sha'
-          while read -r sha; do
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
-            fetch "$RUNNER_TEMP/pulls.txt" gh api "repos/$REPO/commits/$sha/pulls" --jq '.[] | select(.state == "open") | .number'
-            prs="$prs $(tr '\n' ' ' < "$RUNNER_TEMP/pulls.txt")"
-          done < "$RUNNER_TEMP/commits.txt"
           # Every page of a head's statuses, as one array, newest first.
           statuses() { gh api --paginate "repos/$REPO/commits/$1/statuses?per_page=100" | jq -s add; }
-          failed=0
-          for n in $(printf '%s\n' $prs | grep -E '^[0-9]+$' | sort -un); do
-            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json labels,files,headRefOid
-            head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
-            if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
-              exit 1
-            fi
-            fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
-            echo "#$n head ${head:0:7}"
-            python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET" || failed=1
-          done
-          exit "$failed"
+          fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json author,labels,files,headRefOid
+          head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
+          echo "#$n head ${head:0:7}"
+          python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET"
 
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).

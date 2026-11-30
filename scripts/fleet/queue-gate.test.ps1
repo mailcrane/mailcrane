@@ -29,12 +29,15 @@ if (-not $bash) { Write-Host "FAIL: no Git bash next to $gitExe" -ForegroundColo
 $python = @(Get-Command python, python3 -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source }) | Select-Object -First 1
 if (-not $python) { Write-Host 'FAIL: no python on PATH' -ForegroundColor Red; exit 1 }
 
-# The step's script: the block under "Queued heads are cleared (merge queue)"'s `run: |`, dedented.
+# The step's script: the block under "Queued head is cleared (merge queue)"'s `run: |`, dedented.
 $yaml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\ci.yml')) -replace "`r", ''
 $lines = $yaml -split "`n"
-$start = [Array]::FindIndex($lines, [Predicate[string]] { param($l) $l -match '^\s+- name: Queued heads are cleared \(merge queue\)\s*$' })
+$start = [Array]::FindIndex($lines, [Predicate[string]] { param($l) $l -match '^\s+- name: Queued head is cleared \(merge queue\)\s*$' })
 Check ($start -ge 0) 'the queue gate step is in ci.yml'
+if ($start -lt 0) { exit 1 }
 $run = [Array]::FindIndex($lines, $start, [Predicate[string]] { param($l) $l -match '^\s+run: \|\s*$' })
+Check ($run -ge 0) "the queue gate step has a run block"
+if ($run -lt 0) { exit 1 }
 $indent = ($lines[$run + 1] -replace '^(\s*).*$', '$1').Length
 $body = foreach ($l in $lines[($run + 1)..($lines.Count - 1)]) {
     if ($l.Trim() -and ($l -replace '^(\s*).*$', '$1').Length -lt $indent) { break }
@@ -49,14 +52,12 @@ New-Item -ItemType Directory -Force -Path "$dir\base\scripts", "$dir\fake", "$di
 $unix = $dir -replace '\\', '/'
 $pyUnix = ($python -replace '\\', '/') -replace '^([A-Za-z]):', '/$1'
 $utf8 = New-Object Text.UTF8Encoding $false
-# The fake gh answers from files: commits.txt (compare), pulls-<sha>.txt, pr-<n>.json, statuses-<head>.json;
+# The fake gh answers from files: pr-<n>.json, statuses-<head>.json;
 # fail-statuses makes the next statuses call fail with an error body. jq and python3 stand in for what the
 # step uses (jq -r .headRefOid FILE, jq -s add).
 $prelude = (@'
 gh() {
   case "$*" in
-    *compare/*) cat "$FAKE/commits.txt" ;;
-    *"/pulls"*) sha=$(printf '%s' "$*" | sed -E 's#.*commits/([0-9a-f]{40})/pulls.*#\1#'); cat "$FAKE/pulls-$sha.txt" 2>/dev/null || true ;;
     *statuses*)
       if [ -f "$FAKE/fail-statuses" ]; then rm "$FAKE/fail-statuses"; echo '{"message":"Server Error"}'; return 1; fi
       sha=$(printf '%s' "$*" | sed -E 's#.*commits/([0-9a-f]{40})/statuses.*#\1#'); cat "$FAKE/statuses-$sha.json" ;;
@@ -74,8 +75,8 @@ python3() { "PYTHON" "$@"; }
 $mainGate = Join-Path $PSScriptRoot '..\pr_checks.py'
 
 function Set-Fake([string] $Name, [string] $Text) { [IO.File]::WriteAllText("$dir\fake\$Name", $Text, $utf8) }
-function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet')) {
-    $pr = @{ headRefOid = $Head; labels = @($Labels | ForEach-Object { @{ name = $_ } }); files = @($Files | ForEach-Object { @{ path = $_ } }) }
+function New-Pr([int] $N, [string] $Head, [string[]] $Files = @('core/src/lib.rs'), [string[]] $Labels = @('fleet'), [string] $Author = 'fleet-account') {
+    $pr = @{ headRefOid = $Head; author = @{ login = $Author }; labels = @($Labels | ForEach-Object { @{ name = $_ } }); files = @($Files | ForEach-Object { @{ path = $_ } }) }
     Set-Fake "pr-$N.json" ($pr | ConvertTo-Json -Depth 4 -Compress)
 }
 function Set-Statuses([string] $Head, [string[]] $Contexts) {
@@ -85,7 +86,7 @@ function Set-Statuses([string] $Head, [string[]] $Contexts) {
 function Invoke-Gate([string] $Ref, [string] $Gate = $mainGate) {
     Copy-Item -LiteralPath $Gate -Destination "$dir\base\scripts\pr_checks.py" -Force
     $env:FAKE = "$unix/fake"; $env:REPO = 'o/n'; $env:HEAD_REF = $Ref; $env:FLEET = 'fleet-account'
-    $env:BASE_SHA = 'a' * 40; $env:HEAD_SHA = 'f' * 40; $env:RUNNER_TEMP = "$unix/tmp"; $env:GH_TOKEN = 'unused'
+    $env:RUNNER_TEMP = "$unix/tmp"; $env:GH_TOKEN = 'unused'
     $env:QUEUE_GATE_WAITS = '0 0 0'
     Push-Location $dir
     $ErrorActionPreference = 'Continue'
@@ -96,12 +97,10 @@ function Invoke-Gate([string] $Ref, [string] $Gate = $mainGate) {
     [pscustomobject]@{ Code = $code; Out = ($out -join "`n") }
 }
 
-$h5 = '5' * 40; $h7 = '7' * 40; $c1 = 'c' * 40; $c2 = 'd' * 40
+$h5 = '5' * 40; $h7 = '7' * 40
 $ref7 = "gh-readonly-queue/main/pr-7-$('e' * 40)"
 try {
-    # A group of one: #7, a core change.
-    Set-Fake 'commits.txt' "$c1`n"
-    Set-Fake "pulls-$c1.txt" "7`n"
+    # #7, a core change.
     New-Pr 7 $h7
     Set-Statuses $h7 @('mailbot-review/cleared')
     $r = Invoke-Gate $ref7
@@ -119,23 +118,24 @@ try {
     Set-Statuses $h7 @('mailbot-qa/passed', 'mailbot-review/cleared')
     $r = Invoke-Gate $ref7
     Check ($r.Code -eq 0) "with QA it passes (exit $($r.Code): $($r.Out))"
-    # A group of two: #5 ahead of #7, with no clearance: the whole group fails, naming #5.
-    Set-Fake 'commits.txt' "$c2`n$c1`n"
-    Set-Fake "pulls-$c2.txt" "5`n"
-    New-Pr 5 $h5
-    Set-Statuses $h5 @()
-    $r = Invoke-Gate $ref7
-    Check ($r.Code -ne 0 -and $r.Out -match '#5: the queued head' -and $r.Out -match '#7 head') "every PR in the group is checked (exit $($r.Code): $($r.Out))"
-    Set-Statuses $h5 @('mailbot-review/cleared')
     # A failed statuses read is retried, and its error body never stays in the file.
     Set-Fake 'fail-statuses' 'x'
     $r = Invoke-Gate $ref7
     Check ($r.Code -eq 0) "a failed read is retried cleanly (exit $($r.Code): $($r.Out))"
-    # A PR without the fleet label isn't checked.
-    New-Pr 5 $h5 -Labels @('dependencies')
+    # Only the group's own PR: another PR's state never fails #7's group (#1115 review).
+    New-Pr 5 $h5
     Set-Statuses $h5 @()
     $r = Invoke-Gate $ref7
-    Check ($r.Code -eq 0) "a non-fleet PR in the group isn't checked (exit $($r.Code): $($r.Out))"
+    Check ($r.Code -eq 0 -and $r.Out -notmatch '#5') "another PR's missing clearance doesn't fail this group (exit $($r.Code): $($r.Out))"
+    # The fleet label taken off doesn't skip a fleet author's PR.
+    New-Pr 7 $h7 -Labels @()
+    Set-Statuses $h7 @()
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match 'no review clearance') "a fleet author's PR without the label is still gated (exit $($r.Code): $($r.Out))"
+    # A maintainer's PR without the label isn't checked.
+    New-Pr 7 $h7 -Labels @() -Author 'the-maintainer'
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "a maintainer's unlabelled PR isn't checked (exit $($r.Code): $($r.Out))"
     # Not a queue ref: fails closed.
     $r = Invoke-Gate 'main'
     Check ($r.Code -ne 0 -and $r.Out -match "isn't a queue ref") "a ref without a PR number fails closed (exit $($r.Code): $($r.Out))"
@@ -145,7 +145,7 @@ try {
     $r = Invoke-Gate $ref7 $old
     Check ($r.Code -eq 0 -and $r.Out -match 'no queue-gate yet') "main without queue-gate skips the gate (exit $($r.Code): $($r.Out))"
 } finally {
-    foreach ($v in 'FAKE', 'REPO', 'HEAD_REF', 'FLEET', 'BASE_SHA', 'HEAD_SHA', 'RUNNER_TEMP', 'GH_TOKEN', 'QUEUE_GATE_WAITS') {
+    foreach ($v in 'FAKE', 'REPO', 'HEAD_REF', 'FLEET', 'RUNNER_TEMP', 'GH_TOKEN', 'QUEUE_GATE_WAITS') {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
     Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue

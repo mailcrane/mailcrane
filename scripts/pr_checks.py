@@ -523,12 +523,15 @@ def queue_gate_problem(number, pr, statuses, fleet_account):
     of main) keeps auto-merge armed, and nothing checked it again before it merged (#1088, #1056 on 30
     Nov). ci-ok runs this on the merge group, the one place GitHub can't skip. A fleet PR needs review's
     `mailbot-review/cleared` on its current head, set by the fleet's account, and with any `android/`
-    file QA's `mailbot-qa/passed` too. A file list that may be cut short counts as touching android/. A
-    PR without the `fleet` label isn't checked: the maintainer's own PRs are theirs. Fails closed with
-    no fleet account.
+    file QA's `mailbot-qa/passed` too. A file list that may be cut short counts as touching android/.
+    Fleet PRs are those with the `fleet` label or by the fleet's account or Renovate, as merge.ps1 takes
+    them by author, so taking the label off doesn't skip the gate (#1115 review). The maintainer's own
+    unlabelled PRs are theirs. Fails closed with no fleet account.
     """
     labels = {label.get("name") for label in pr.get("labels") or []}
-    if "fleet" not in labels:
+    author = ((pr.get("author") or {}).get("login") or "").strip()
+    by_fleet = bool(fleet_account) and author == fleet_account
+    if "fleet" not in labels and not by_fleet and author != "app/renovate":
         return None
     if not fleet_account:
         return (
