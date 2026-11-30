@@ -244,11 +244,17 @@ fn parse_font_size(v: &str) -> Option<FontSize> {
         _ => None,
     };
     keyword.or_else(|| {
-        parse_len(v).map(|l| match l {
-            Len::Px(p) => FontSize::Px(p),
-            Len::Em(e) => FontSize::Times(e),
-            Len::Percent(p) => FontSize::Times(p / 100.0),
-        })
+        // A negative size is invalid: a browser drops it and keeps the inherited
+        // size (#1114). `-0` is 0, which is valid.
+        parse_len(v)
+            .map(|l| match l {
+                Len::Px(p) => FontSize::Px(p),
+                Len::Em(e) => FontSize::Times(e),
+                Len::Percent(p) => FontSize::Times(p / 100.0),
+            })
+            .filter(|s| match s {
+                FontSize::Px(n) | FontSize::Times(n) => *n >= 0.0,
+            })
     })
 }
 
@@ -512,7 +518,11 @@ impl Visibility {
                 || [f.margin_left, f.margin_right]
                     .iter()
                     .flatten()
-                    .any(|m| m.px(font_px) < 0.0 && m.far(font_px))
+                    // Far to the left, or so far to the right nobody scrolls there (#1114).
+                    .any(|m| {
+                        let px = m.px(font_px);
+                        (px < 0.0 && m.far(font_px)) || px > super::policy::MAX_REACHABLE_PX
+                    })
         });
         let collapsed = letter.is_some_and(|l| l.px(font_px) <= -3.0 || l.em(font_px) <= -0.3);
         let hidden = font_px < TINY_FONT_PX
@@ -734,6 +744,27 @@ mod tests {
         );
     }
 
+    /// #1114: text pushed past reach to the right counts as hidden; a negative font size is invalid,
+    /// so the text keeps its inherited size and shows.
+    #[test]
+    fn far_right_text_is_hidden_and_a_negative_font_size_is_ignored() {
+        assert_eq!(visible(&[("span", "margin-left:20000px")], "x"), "");
+        assert_eq!(visible(&[("span", "margin-left:9999px")], "x"), "x");
+        for size in ["-5px", "-5%", "-1em"] {
+            assert_eq!(
+                visible(&[("span", &format!("font-size:{size}"))], "x"),
+                "x",
+                "{size}"
+            );
+        }
+        assert_eq!(visible(&[("span", "font-size:-0px")], "x"), "", "-0 is 0");
+        assert_eq!(
+            visible(&[("span", "font:-5px a")], "x"),
+            "x",
+            "the shorthand too"
+        );
+    }
+
     /// #1100 review: `<font size>` by HTML's legacy font size rules.
     #[test]
     fn font_size_attributes_follow_html() {
@@ -774,7 +805,8 @@ mod tests {
         assert_eq!(parse_font_size("1%"), Some(FontSize::Times(0.01)));
         // Invalid for font-size in a browser, but kept as before (it hides
         // less than nothing, and the old branch read it the same way).
-        assert_eq!(parse_font_size("-5%"), Some(FontSize::Times(-0.05)));
+        // #1114: invalid for font-size, so no size (it was kept as before in #1096).
+        assert_eq!(parse_font_size("-5%"), None);
         assert_eq!(parse_font_size("\t1px\n"), Some(FontSize::Px(1.0)));
         assert_eq!(parse_len("\u{a0}1px"), None);
         assert_eq!(font_shorthand_size("0\u{a0}/0 a"), None);
