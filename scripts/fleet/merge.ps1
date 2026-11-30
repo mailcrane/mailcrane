@@ -198,10 +198,13 @@ if ($ciState -ne 'SUCCESS') {
 }
 # No other check failed on the head either (#890): a green ci-ok once let #850 through with zizmor and
 # fast-fail red. Per check (workflow and name), only its newest run counts, so a job re-run green clears
-# its earlier failure. Not counted: qa-gate (pending until QA, #823) and Auto-queue's queue job (#871).
+# its earlier failure. Not counted: qa-gate (pending until QA, #823), Auto-queue's queue job (#871) and
+# Board sync's job (#1203: it runs on the PR's ready, draft and close events, but syncs the whole board, so
+# its failure is never the PR's).
 $failing = @('FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE')
 $runs = @($info.statusCheckRollup | Where-Object { $_.name -and $_.name -ne $ciName -and $_.name -ne 'qa-gate' -and
-        -not ($_.name -eq 'queue' -and $_.workflowName -eq 'Auto-queue') })
+        -not ($_.name -eq 'queue' -and $_.workflowName -eq 'Auto-queue') -and
+        -not ($_.name -eq 'sync' -and $_.workflowName -eq 'Board sync') })
 foreach ($group in ($runs | Group-Object { "$($_.workflowName)/$($_.name)" })) {
     # The newest run of that check (#968's rule, shared with ci-ok's): by completion, else start.
     $newest = Select-NewestRun $group.Group

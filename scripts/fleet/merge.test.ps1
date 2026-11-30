@@ -164,10 +164,12 @@ try {
     $zizmorGreen = @{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T09:30:00Z' }
     Test-Merge 'a failure re-run green' (New-Pr -Others @($zizmorGreen, $zizmorRed)) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'green, then a newer failure' (New-Pr -Others @(@{ name = 'zizmor'; workflowName = 'Security'; conclusion = 'SUCCESS'; startedAt = '2026-11-29T08:00:00Z' }, $zizmorRed)) 2 'Security / zizmor on the head is failure'
-    # Not counted: qa-gate (pending until QA, #823), Auto-queue's queue job (#871), cancelled and skipped runs.
-    Test-Merge 'qa-gate, queue, cancelled and skipped' (New-Pr -Others @(
+    # Not counted: qa-gate (pending until QA, #823), Auto-queue's queue job (#871), Board sync's job (#1203),
+    # cancelled and skipped runs.
+    Test-Merge 'qa-gate, queue, board sync, cancelled and skipped' (New-Pr -Others @(
             @{ name = 'qa-gate'; workflowName = 'QA gate'; conclusion = 'FAILURE' },
             @{ name = 'queue'; workflowName = 'Auto-queue'; conclusion = 'FAILURE' },
+            @{ name = 'sync'; workflowName = 'Board sync'; conclusion = 'TIMED_OUT' },
             @{ name = 'lint'; workflowName = 'CI'; conclusion = 'CANCELLED' },
             @{ name = 'codeql'; workflowName = 'Security'; conclusion = 'SKIPPED' })) 0 'passes every check \(dry run' -Extra @('-DryRun')
     Test-Merge 'a job named queue elsewhere still counts' (New-Pr -Others @(@{ name = 'queue'; workflowName = 'Other'; conclusion = 'FAILURE' })) 2 'Other / queue on the head is failure'

@@ -42,12 +42,15 @@ on:
 
 permissions: {}
 
-# One run at a time: each run reconciles everything, so a queued one is enough.
-# GitHub keeps one run going and one queued, and a newer event replaces the
-# queued one, so five merges in a minute make at most two runs. Not keyed by
-# the PR or issue: that would run every event at once.
+# One run at a time in each of two groups: each run reconciles everything, so a
+# queued one is enough. GitHub keeps one run going and one queued per group,
+# and a newer run replaces the queued one, so five merges in a minute make at
+# most two runs. Event runs have their own group (#1203 review), so one never
+# replaces a queued cron or schedule-kick run, which carries a big move on with
+# its larger write cap. Not keyed by the PR or issue: that would run every
+# event at once.
 concurrency:
-  group: board-sync
+  group: board-sync-${{ (github.event_name == 'pull_request_target' || github.event_name == 'issues') && 'events' || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -101,9 +104,10 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
         # Every run reconciles the whole boards, an event run too (#1203): a queued run that a newer
-        # event replaced would lose its own item. A run with nothing to change writes nothing, and an
-        # event run stops at 25 writes (a merge needs about two: the PR and its issue to Done), so a
-        # burst of events stays inside rule 128's limits; the cron's runs keep 75.
+        # event replaced would lose its own item. Only fields that differ are written, so an event run
+        # usually writes one to three (a merge: the PR and its issue to Done), and it stops at 5. The
+        # cron's runs stop at 60: 4 an hour make at most 240 writes, which leaves rule 128's 300 an hour
+        # room for a dozen event runs that hit their cap. Bigger work waits for the cron.
         run: |
-          $max = if ($env:GITHUB_EVENT_NAME -in @('pull_request_target', 'issues')) { 25 } else { 75 }
+          $max = if ($env:GITHUB_EVENT_NAME -in @('pull_request_target', 'issues')) { 5 } else { 60 }
           scripts/fleet/board-sync.ps1 -MaxWrites $max

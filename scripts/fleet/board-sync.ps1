@@ -4,8 +4,8 @@ Keeps both project boards current from GitHub's own state (#753, #1015): each it
 with its Status and Seat, and Done once it's closed or merged. No manual step.
 
 .DESCRIPTION
-Run by .github/workflows/board-sync.yml on PR and issue events and every 30 minutes. Each run
-reconciles the whole board, so a missed event or a field changed by hand is put right on the next run.
+Run by .github/workflows/board-sync.yml every 15 minutes and on PR and issue state changes (a merge or
+close, reopen, ready or draft: #1203). Each run reconciles the whole board, so a missed event or a field changed by hand is put right on the next run.
 It's idempotent: a field is written only when it differs.
 
 For an open pull request:
@@ -27,7 +27,7 @@ item belongs on; it's added there and removed from the other. Closed issues and 
 get Done on their board (the project's built-in "closed -> Done" workflow isn't relied on: 137 closed
 items had stayed in Ready or In review by 29 Nov). An open item marked Done goes back to Ready or
 Backlog. Both boards are read in full, every page. Without a fleet board, everything stays on the app
-board. Writes follow rule 128: at least 1.1 s apart, at most -MaxWrites (150) a run, and the first refused
+board. Writes follow rule 128: at least 1.1 s apart, at most -MaxWrites (60; an event run passes 5) a run, and the first refused
 write stops the run (a secondary-limit refusal included), so a big move spreads over several runs.
 
 Every decision is printed. Exit code: 0, or 1 when the board has no option for a value. When the
@@ -51,11 +51,11 @@ param(
     # Say what would change without writing.
     [switch] $DryRun,
     # Rule 128 (#1019): writes at least 1 s apart (1.1 s keeps under 60 a minute), and at most
-    # -MaxWrites a run: the workflow's cron runs every 15 minutes (#1031), so 75 keeps it under 300 an hour, and
-    # its event runs (a merge, a close, ready or draft: #1203) pass 25. A big move (the first run after #1015)
+    # -MaxWrites a run: the workflow's cron runs every 15 minutes (#1031), so 60 keeps those under 240 an hour,
+    # and its event runs (a merge, a close, ready or draft: #1203) pass 5, inside the 300 an hour. A big move (the first run after #1015)
     # spreads over runs by itself: each run carries on from the boards' state.
     [int] $WritePauseMs = 1100,
-    [int] $MaxWrites = 75,
+    [int] $MaxWrites = 60,
     # With -DryRun and no fleet board yet: plan as if an empty one existed, to see the first move
     # before board-setup.ps1 creates it.
     [switch] $PlanFleet,
@@ -382,12 +382,12 @@ $setField = 'mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) { updateProjectV2I
 $alpha = Get-AlphaNumbers "$($data.data.repository.alphaChecklist.body)"
 $plan = Get-BoardPlan $data $boards $FleetAccount $seatOptions $alpha
 if ($Item -gt 0) {
-    # An event run: this item, and the issues it closes if it's an open PR.
+    # A run for one item (-Item, by hand): it, and the issues it closes if it's an open PR.
     $keep = @($Item)
     $pr = @($data.data.repository.pullRequests.nodes | Where-Object { [int]$_.number -eq $Item }) | Select-Object -First 1
     if ($pr) { $keep += @(Get-ClosedRefs "$($pr.body)") }
     $plan = @($plan | Where-Object { $keep -contains [int]$_.Number })
-    Write-Output "board-sync: an event run for #${Item}: only $(($keep | ForEach-Object { "#$_" }) -join ', ')."
+    Write-Output "board-sync: a run for #${Item}: only $(($keep | ForEach-Object { "#$_" }) -join ', ')."
 }
 # Rule 128: only real writes count and wait (GitHub's secondary limit tripped on a burst at 17:20, 29 Nov).
 function Wait-Write {

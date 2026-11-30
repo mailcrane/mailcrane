@@ -232,7 +232,7 @@ try {
     $out = Invoke-Sync
     Remove-Item Env:BOARD_SYNC_ITEM
     $nums = @($w | ForEach-Object { if ($_ -match 'c=(?:PR|I)(\d+)') { $Matches[1] } elseif ($_ -match 'ITEM(\d+)') { $Matches[1] } } | Sort-Object -Unique)
-    Check ((($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $out -match 'an event run for #1: only #1, #101') "an event run writes only its PR and the issue it closes (got $($nums -join ','))"
+    Check ((($nums | Where-Object { $_ -notin '1', '101' }).Count -eq 0) -and $nums -contains '1' -and $out -match 'a run for #1: only #1, #101') "a run for one item writes only its PR and the issue it closes (got $($nums -join ','))"
 
     # A field the new board has no option for: the old board's item isn't deleted, so nothing is lost.
     $noDocs = (Board 'FLEET' 2 'Mailcrane fleet')
