@@ -455,6 +455,47 @@ const AdminData = (() => {
     target.replaceChildren(ul);
   }
 
+  // The Seats card (#689): each seat's items in progress or in review, from the boards.
+  function renderSeats(doc, data) {
+    const target = doc.getElementById("admin-seats");
+    if (!target) return;
+    const rows = data.seats && Array.isArray(data.seats.rows) ? data.seats.rows : null;
+    if (!rows) {
+      // A recorded "seats: …" error means the token was there but the read failed.
+      const failed = Array.isArray(data.errors) && data.errors.some((e) => typeof e === "string" && e.startsWith("seats:"));
+      target.replaceChildren(el(doc, "p", "admin-empty", failed
+        ? "Board data couldn't be read in this build."
+        : "Board data unavailable: this build has no token that can read the boards."));
+      return;
+    }
+    if (!rows.length) {
+      target.replaceChildren(el(doc, "p", "admin-empty", "No seat has an item in progress or in review."));
+      return;
+    }
+    const ul = el(doc, "ul", "admin-list");
+    for (const row of rows) {
+      if (!row || typeof row.seat !== "string") continue;
+      const li = el(doc, "li", "admin-row");
+      const count = (n) => (isCount(n) ? n : 0);
+      li.append(el(doc, "strong", null, row.seat), doc.createTextNode(`: ${count(row.in_progress)} in progress, ${count(row.in_review)} in review or QA`));
+      const items = Array.isArray(row.items) ? row.items.filter((i) => i && Number.isInteger(i.number) && typeof i.title === "string") : [];
+      if (items.length) {
+        const sub = el(doc, "ul", "admin-list");
+        for (const item of items) {
+          const a = el(doc, "a", null, `#${item.number} ${item.title}`);
+          a.href = `${REPO}/issues/${item.number}`;
+          a.rel = "noopener noreferrer";
+          const it = el(doc, "li", "admin-row");
+          it.append(a);
+          sub.append(it);
+        }
+        li.append(sub);
+      }
+      ul.append(li);
+    }
+    target.replaceChildren(ul);
+  }
+
   // Alpha progress (#689): #917's tallies and the roadmap's columns. The M0–M6 bars return once the board's
   // Phase is filled (#1064).
   function renderAlpha(doc, data) {
@@ -637,6 +678,7 @@ const AdminData = (() => {
   function render(doc, data, now, fetcher) {
     renderNeeds(doc, data, now);
     renderCards(doc, data, now);
+    renderSeats(doc, data);
     renderAlpha(doc, data);
     renderExit(doc, data);
     renderThroughput(doc, data);

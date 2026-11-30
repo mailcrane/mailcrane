@@ -264,6 +264,31 @@ class UpdateAdminTest(unittest.TestCase):
             odd.write_text('{"columns": [{"id": null, "title": "X", "count": 1}, {"id": "in-progress", "title": "Y", "count": 2}, {"id": "done", "title": "Done", "count": 3}]}', encoding="utf-8")
             self.assertEqual([c["id"] for c in admin.alpha(FakeGitHub(ROUTES), odd)["columns"]], ["done"])
 
+    def test_seats_card_from_both_boards(self) -> None:
+        def item(number, seat, status, state="OPEN", title="A thing"):
+            values = [{"name": seat, "field": {"name": "Seat"}}, {"name": status, "field": {"name": "Status"}}]
+            return {"content": {"__typename": "Issue", "number": number, "title": title, "state": state},
+                    "fieldValues": {"nodes": values}}
+        pages = {1: [item(10, "dev1", "In progress"), item(11, "dev1", "In review"), item(12, "dev2", "QA"),
+                     item(13, "dev1", "Done"), item(14, "dev3", "In progress", state="CLOSED"), None],
+                 2: [item(20, "docs", "In progress", title="mail me at someone@example.net"), item(21, "Not-a-seat", "In progress")]}
+        def board(query, variables):
+            return {"organization": {"projectV2": {"items": {"pageInfo": {"hasNextPage": False}, "nodes": pages[variables["number"]]}}}}
+        data = admin.build(FakeGitHub(ROUTES), NOW, FLEET, SHA, None, None, None, board)
+        rows = {r["seat"]: r for r in data["seats"]["rows"]}
+        self.assertEqual(sorted(rows), ["dev1", "dev2", "docs"])
+        self.assertEqual((rows["dev1"]["in_progress"], rows["dev1"]["in_review"]), (1, 1))
+        self.assertEqual(rows["dev2"]["in_review"], 1)
+        self.assertEqual(rows["docs"]["items"], [])  # the private-looking title is dropped, the count kept
+        self.assertEqual(rows["docs"]["in_progress"], 1)
+        self.assertNotIn("example.net", str(data))
+        self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_no_board_token_means_no_seats_card(self) -> None:
+        data = build()
+        self.assertIsNone(data["seats"])
+        self.assertEqual(admin.check(data, self.schema), [])
+
     def test_owner_reports_lose_their_hidden_markup(self) -> None:
         owner = [r for r in build()["reports"] if r["issue"] == 1069][0]["body"]
         self.assertNotIn("<!--", owner)
