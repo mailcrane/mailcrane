@@ -636,3 +636,74 @@ async fn a_refused_fetch_is_that_command_not_the_login() {
         .expect_err("refused");
     assert!(matches!(err, ImapError::CommandFailed), "{err:?}");
 }
+
+async fn two_folders(faults: &[Fault]) -> FakeImap {
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![b"Subject: a\r\n\r\nA\r\n".to_vec()])
+        .folder("Archive", vec![b"Subject: b\r\n\r\nB\r\n".to_vec()]);
+    for fault in faults {
+        builder = builder.fault(fault.clone());
+    }
+    builder.start().await.expect("fake imap starts")
+}
+
+/// #1129: `in_folder` selects the folder it left again on every exit: after work that errs, the
+/// error is work's and INBOX is selected again, and nothing ran in Archive after it.
+#[tokio::test]
+async fn in_folder_comes_back_after_work_that_fails() {
+    let imap = two_folders(&[]).await;
+    let mut session = connect(&config(&imap, ImapSecurity::ImplicitTls), PASSWORD)
+        .await
+        .expect("connects");
+    session.select("INBOX").await.expect("select");
+    let result: Result<(), ImapError> = session
+        .in_folder("Archive", async |s, info| {
+            assert_eq!(s.selected_folder(), Some("Archive"));
+            assert_eq!(info.exists, 1);
+            Err(ImapError::CommandFailed)
+        })
+        .await;
+    assert!(
+        matches!(result, Err(ImapError::CommandFailed)),
+        "work's error"
+    );
+    assert_eq!(session.selected_folder(), Some("INBOX"));
+    assert_eq!(imap.selected_folders().await, ["INBOX", "Archive", "INBOX"]);
+    session.logout().await;
+}
+
+/// #1129: when the folder it left can't be selected again, nothing counts as selected and
+/// `in_folder` errs, so a caller can't go on as if it were still there. A failed SELECT leaves
+/// no folder selected either (RFC 9051 §6.3.2).
+#[tokio::test]
+async fn in_folder_leaves_nothing_selected_when_it_cant_come_back() {
+    // While Archive is selected, any command naming INBOX is refused.
+    let imap = two_folders(&[Fault::RefuseCommand {
+        folder: Some("Archive".into()),
+        text: "INBOX".into(),
+    }])
+    .await;
+    let mut session = connect(&config(&imap, ImapSecurity::ImplicitTls), PASSWORD)
+        .await
+        .expect("connects");
+    session.select("INBOX").await.expect("select");
+    let result: Result<u32, ImapError> = session
+        .in_folder("Archive", async |_, info| Ok(info.exists))
+        .await;
+    assert!(result.is_err(), "the way back failed: {result:?}");
+    assert_eq!(
+        session.selected_folder(),
+        None,
+        "nothing counts as selected"
+    );
+
+    session.select("Archive").await.expect("archive");
+    assert!(session.select("INBOX").await.is_err());
+    assert_eq!(
+        session.selected_folder(),
+        None,
+        "a failed SELECT leaves none"
+    );
+    session.logout().await;
+}

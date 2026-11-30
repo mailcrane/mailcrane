@@ -566,6 +566,19 @@ impl Conn for ImapConn<'_> {
         stop: impl Future<Output = ()>,
     ) -> Result<IdleOutcome, SyncErrorKind> {
         let session = self.session.as_mut().ok_or(SyncErrorKind::Network)?;
+        // IDLE watches the folder selected now, so the inbox is selected first rather than
+        // trusted (#1129): a best-effort step after the sync may have left none selected. No
+        // command is sent when it's still selected.
+        let inbox = self
+            .store
+            .get_folder(self.inbox)
+            .map_err(|e| SyncError::from(e).kind())?
+            .ok_or(SyncErrorKind::NotFound)?;
+        if let Err(e) = session.select_reusing(&inbox.details.remote_name).await {
+            let e = SyncError::from(e);
+            log_failure("idle", &e, session.last_command());
+            return Err(e.kind());
+        }
         match session.idle(max, debounce, stop).await {
             Ok(outcome) => Ok(outcome),
             Err(ImapError::CommandFailed) => {
