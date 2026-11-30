@@ -4,10 +4,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -30,6 +32,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+/** Where "Forget downloaded bodies" stands (#1054). */
+sealed interface ForgetBodiesState {
+    data object Idle : ForgetBodiesState
+
+    /** The confirm dialog is open. */
+    data object Confirming : ForgetBodiesState
+
+    data object Working : ForgetBodiesState
+
+    data class Done(
+        val count: Int,
+    ) : ForgetBodiesState
+
+    data object Failed : ForgetBodiesState
+}
 
 /** Where "Load test mail" stands. */
 sealed interface TestMailState {
@@ -55,6 +73,35 @@ class DebugToolsViewModel
 
         private val _state = MutableStateFlow<TestMailState>(TestMailState.Idle)
         val state: StateFlow<TestMailState> = _state.asStateFlow()
+
+        private val _forget = MutableStateFlow<ForgetBodiesState>(ForgetBodiesState.Idle)
+        val forget: StateFlow<ForgetBodiesState> = _forget.asStateFlow()
+
+        /** "Forget downloaded bodies" tapped: asks first. */
+        fun askToForgetBodies() {
+            if (!tools.available || _forget.value == ForgetBodiesState.Working) return
+            _forget.value = ForgetBodiesState.Confirming
+        }
+
+        fun cancelForgetBodies() {
+            if (_forget.value == ForgetBodiesState.Confirming) _forget.value = ForgetBodiesState.Idle
+        }
+
+        /** Confirmed: forgets every downloaded body of the real accounts (#1054). */
+        fun forgetBodies() {
+            if (!tools.available || _forget.value != ForgetBodiesState.Confirming) return
+            _forget.value = ForgetBodiesState.Working
+            viewModelScope.launch {
+                _forget.value =
+                    try {
+                        ForgetBodiesState.Done(tools.forgetBodies())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        ForgetBodiesState.Failed
+                    }
+            }
+        }
 
         /** Loads the test mail; [onLoaded] runs after a success, to refresh the account list. */
         fun loadFixtures(onLoaded: () -> Unit) {
@@ -112,7 +159,7 @@ fun WelcomeTestMailButton(
     }
 }
 
-/** "Debug tools" (#289), shown only in debug builds: "Load test mail". */
+/** "Debug tools" (#289), shown only in debug builds: "Load test mail" and "Forget downloaded bodies" (#1054). */
 @Composable
 fun DebugToolsSection(
     onAccountsChanged: () -> Unit,
@@ -151,6 +198,55 @@ fun DebugToolsSection(
                 Modifier.clickable(enabled = state != TestMailState.Loading) {
                     viewModel.loadFixtures(onAccountsChanged)
                 },
+        )
+        ForgetBodiesItem(viewModel)
+    }
+}
+
+/** "Forget downloaded bodies" (#1054), with a confirm dialog: QA reaches a never-downloaded message. */
+@Composable
+private fun ForgetBodiesItem(viewModel: DebugToolsViewModel) {
+    val forget by viewModel.forget.collectAsStateWithLifecycle()
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.settings_forget_bodies)) },
+        supportingContent = {
+            val current = forget
+            Text(
+                when (current) {
+                    is ForgetBodiesState.Done ->
+                        pluralStringResource(R.plurals.settings_forget_bodies_done, current.count, current.count)
+                    ForgetBodiesState.Failed -> stringResource(R.string.settings_forget_bodies_failed)
+                    ForgetBodiesState.Working -> stringResource(R.string.settings_forget_bodies_working)
+                    else -> stringResource(R.string.settings_forget_bodies_summary)
+                },
+                color =
+                    if (current == ForgetBodiesState.Failed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+            )
+        },
+        modifier =
+            Modifier
+                .clickable(enabled = forget != ForgetBodiesState.Working) { viewModel.askToForgetBodies() }
+                .testTag("settings-forget-bodies"),
+    )
+    if (forget == ForgetBodiesState.Confirming) {
+        AlertDialog(
+            onDismissRequest = viewModel::cancelForgetBodies,
+            title = { Text(stringResource(R.string.settings_forget_bodies_confirm_title)) },
+            text = { Text(stringResource(R.string.settings_forget_bodies_confirm_text)) },
+            confirmButton = {
+                TextButton(onClick = viewModel::forgetBodies) {
+                    Text(stringResource(R.string.settings_forget_bodies_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = viewModel::cancelForgetBodies,
+                ) { Text(stringResource(R.string.settings_forget_bodies_cancel)) }
+            },
         )
     }
 }

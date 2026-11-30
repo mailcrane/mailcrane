@@ -289,21 +289,10 @@ mod tests {
     /// gap, no duplicate number, no file left out of the list. Two PRs that
     /// both took the next free number fail here at rebase (#525, #685).
     #[test]
-    fn migration_file_numbers_match_their_place_in_the_list() -> R {
+    fn migration_file_numbers_match_their_place_in_the_list() {
+        // Through check_migrations (#1077), whose own cases are below.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_, _>>()?;
-        names.retain(|n| n.ends_with(".sql"));
-        names.sort();
-        assert_eq!(names.len(), MIGRATIONS.len(), "{names:?}");
-        for (i, (name, sql)) in names.iter().zip(MIGRATIONS).enumerate() {
-            let want = format!("{:04}_", i + 1);
-            assert!(name.starts_with(&want), "{name} should start with {want}");
-            let text = std::fs::read_to_string(dir.join(name))?;
-            assert_eq!(&text.as_str(), sql, "{name} is not MIGRATIONS[{i}]");
-        }
-        Ok(())
+        assert_eq!(check_migrations(&dir, MIGRATIONS), Ok(()));
     }
 
     #[test]
@@ -974,6 +963,94 @@ mod tests {
             size / 1_000_000,
             wal / 1_000_000
         );
+        Ok(())
+    }
+
+    /// The folder's migrations against an array of their contents (#1077): numbered exactly
+    /// `1..=N` with no gap, as many entries as files, and entry `i` byte for byte the file numbered
+    /// `i + 1`. Files that aren't `.sql` are ignored. check_migrations.py (#685) checks numbers and
+    /// edits in CI; this catches a file left out of `MIGRATIONS` or pointing at the wrong one.
+    fn check_migrations(dir: &std::path::Path, migrations: &[&str]) -> Result<(), String> {
+        let mut files: Vec<(u32, std::path::PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sql") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let number = name
+                .split('_')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .ok_or_else(|| format!("{name}: no number"))?;
+            files.push((number, path));
+        }
+        files.sort();
+        for (i, (number, path)) in files.iter().enumerate() {
+            let want = u32::try_from(i + 1).map_err(|e| e.to_string())?;
+            if *number < want {
+                return Err(format!(
+                    "a duplicate number: {number:04} ({}), as another file has",
+                    path.display()
+                ));
+            }
+            if *number != want {
+                return Err(format!(
+                    "a gap: expected {want:04}, found {number:04} ({})",
+                    path.display()
+                ));
+            }
+        }
+        if files.len() != migrations.len() {
+            return Err(format!(
+                "{} migration files but {} entries in MIGRATIONS",
+                files.len(),
+                migrations.len()
+            ));
+        }
+        for (i, ((_, path), sql)) in files.iter().zip(migrations).enumerate() {
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            if text != *sql {
+                return Err(format!("MIGRATIONS[{i}] isn't {}", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_a_missing_entry_and_a_wrong_entry_are_caught() -> R {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text);
+        write("0001_a.sql", "a")?;
+        write("0002_b.sql", "b")?;
+        write("README.md", "not a migration")?;
+        assert_eq!(
+            check_migrations(dir.path(), &["a", "b"]),
+            Ok(()),
+            "a non-.sql file is ignored"
+        );
+        let missing = check_migrations(dir.path(), &["a"])
+            .err()
+            .unwrap_or_default();
+        assert!(missing.contains("2 migration files but 1"), "{missing}");
+        let wrong = check_migrations(dir.path(), &["a", "a"])
+            .err()
+            .unwrap_or_default();
+        assert!(wrong.contains("MIGRATIONS[1]"), "{wrong}");
+        write("0004_d.sql", "d")?;
+        let gap = check_migrations(dir.path(), &["a", "b", "d"])
+            .err()
+            .unwrap_or_default();
+        assert!(gap.contains("expected 0003, found 0004"), "{gap}");
+        std::fs::remove_file(dir.path().join("0004_d.sql"))?;
+        write("0002_c.sql", "c")?;
+        let twice = check_migrations(dir.path(), &["a", "b", "c"])
+            .err()
+            .unwrap_or_default();
+        assert!(twice.contains("a duplicate number: 0002"), "{twice}");
         Ok(())
     }
 }
