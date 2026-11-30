@@ -167,9 +167,10 @@ try {
     try {
         $merge = Join-Path $copy 'merge.ps1'
         Test-Merge 'self-review.pattern missing' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
-        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value '' -Encoding ascii
-        Test-Merge 'self-review.pattern empty' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
         Test-Merge 'no pattern file, docs-only still passes' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value " `t" -Encoding ascii
+        Test-Merge 'self-review.pattern only whitespace' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
+        Test-Merge 'whitespace-only pattern file, docs-only still passes' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
     } finally { $merge = $realMerge }
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
     # #1075: the body names its issue, outside HTML comments.

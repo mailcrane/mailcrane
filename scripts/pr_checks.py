@@ -620,11 +620,12 @@ def self_review_pattern():
     """The self-review line (#981, rule 117), from the one file merge.ps1 and auto-ready read too
     (#1200). Written so ERE (grep -E), Python and .NET read it the same way: a literal tab character (ERE reads backslash-t in brackets as two characters), no backslash
     classes and no POSIX ones. Read when asked, so the other commands don't need the file checked out.
-    Empty when the file is missing or empty: the check then refuses (#1223)."""
+    Empty when the file is missing, unreadable or empty: the check then refuses (#1223). utf-8-sig drops
+    a BOM, as merge.ps1's Get-Content does."""
     try:
-        with open(SELF_REVIEW_PATTERN_FILE, encoding="utf-8") as f:
+        with open(SELF_REVIEW_PATTERN_FILE, encoding="utf-8-sig") as f:
             return f.read().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
 
 

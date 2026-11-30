@@ -984,6 +984,22 @@ class SelfReviewTests(unittest.TestCase):
                     # Exempt PRs are still not failed.
                     self.assertIsNone(self.problem("", paths=["docs/fleet.md"]))
 
+    def test_a_bom_is_dropped_and_undecodable_bytes_refuse(self):
+        # #1223 review: merge.ps1's Get-Content drops a BOM, so Python does too; bytes that aren't UTF-8
+        # refuse cleanly rather than with a traceback.
+        with open(pr_checks.SELF_REVIEW_PATTERN_FILE, encoding="utf-8") as f:
+            real = f.read()
+        with tempfile.TemporaryDirectory() as d:
+            bom, bad = os.path.join(d, "bom.pattern"), os.path.join(d, "bad.pattern")
+            with open(bom, "w", encoding="utf-8-sig") as f:
+                f.write(real)
+            with open(bad, "wb") as f:
+                f.write(b"\xff\xfe\x00junk")
+            with unittest.mock.patch.object(pr_checks, "SELF_REVIEW_PATTERN_FILE", bom):
+                self.assertIsNone(self.problem("Self-review: done (2 findings, 2 fixed)"))
+            with unittest.mock.patch.object(pr_checks, "SELF_REVIEW_PATTERN_FILE", bad):
+                self.assertIn("missing or empty", self.problem("Self-review: done (2 findings, 2 fixed)") or "")
+
     def test_letter_case_counts(self):
         # #1223: Python, grep -E and merge.ps1 (-cnotmatch) all read the pattern case-sensitively.
         self.assertIsNotNone(self.problem("self-review: done (1 finding, 1 fixed)"))

@@ -1209,9 +1209,11 @@ jobs:
           if [ "$exempt" != true ]; then
             # The pattern is main's scripts/fleet/self-review.pattern, which merge.ps1 and pr_checks.py
             # read too (#1200), fetched as data: main's, not the PR's, so a PR can't loosen it. If it
-            # can't be read, the PR stays a draft.
+            # can't be read, or holds only whitespace (trimmed as merge.ps1 and pr_checks.py trim it, #1223),
+            # the PR stays a draft.
             if ! pattern=$(gh api "repos/$REPO/contents/scripts/fleet/self-review.pattern?ref=main" \
-              -H 'Accept: application/vnd.github.raw' | tr -d '\r\n') || [ -z "$pattern" ]; then
+              -H 'Accept: application/vnd.github.raw' | tr -d '\r\n' \
+              | sed 's/^[[:space:]]*//; s/[[:space:]]*$//') || [ -z "$pattern" ]; then
               echo "Can't read main's scripts/fleet/self-review.pattern: stays a draft (#1200)."
               exit 0
             fi
