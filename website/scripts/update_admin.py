@@ -10,8 +10,8 @@ holds only the fields in data/admin-schema.json:
 - numbers, states, label names, run timings, SHAs and timestamps;
 - PR and issue titles (attacker-controlled text: the page shows them with
   textContent only);
-- report bodies from #561 and rule lines from #474, written by the fleet
-  account only (FLEET_ACCOUNT).
+- report bodies from #1069 (the owner report, #1070) and the older #561, and
+  rule lines from #474, written by the fleet account only (FLEET_ACCOUNT).
 Never other bodies or comments, emails, review text, or anything from Synapse,
 Claude Docs or seat memory. Any text with an email address, a token-shaped
 string or a Synapse message id is dropped, and the drop is counted.
@@ -52,9 +52,15 @@ SCHEMA_VERSION = 1
 RULES_ISSUE = 474
 REPORTS_ISSUE = 561
 REPORT_START = "**mailbot.lead: report"
+# The owner report (#1070, pr-sweep -Report) goes on #1069 from 30 Nov; #561 keeps the older history. Each
+# issue, with how its reports start.
+REPORT_SOURCES = ((1069, "**Mailcrane progress"), (REPORTS_ISSUE, REPORT_START))
+# An owner report's hidden parts: its data comment and any LEAD placeholder left in, and the <details> fold
+# around the merged list. The page shows report text as plain text, so they'd show as raw markup.
+HIDDEN_MARKUP = re.compile(r"<!--.*?-->|</?details>|</?summary>", re.S)
 # The data file carries the newest day or so; admin-reports.json has the rest.
 REPORTS_MAX = 24
-# Pages of 100 comments read from #561: hourly reports fill about 4 days a page.
+# Pages of 100 comments read from each reports issue: hourly reports fill about 4 days a page.
 REPORT_PAGES = 30
 # "**mailbot.lead:** 102. **A seat handing a PR ..." (the shape every new rule has used).
 RULE = re.compile(r"\A\*\*mailbot\.lead:\*\*\s+(\d{1,4})\.\s+\*\*(.+?)\*\*", re.S)
@@ -344,17 +350,19 @@ def rules(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
 
 
 def reports(get: Get, fleet: str, dropped: Dropped) -> list[dict]:
-    """Every fleet report on #561, newest first: its comment id, time and body."""
+    """Every fleet report on #1069 and #561, newest first: its issue, comment id, time and body."""
     rows = []
-    for comment in fleet_comments(get, REPORTS_ISSUE, fleet, limit=REPORT_PAGES):
-        body = comment["body"]
-        if not body.startswith(REPORT_START) or not isinstance(comment.get("id"), int):
-            continue
-        if not is_safe_text(body):
-            dropped.count += 1
-            continue
-        date = comment.get("created_at") if parse_time(comment.get("created_at")) else None
-        rows.append({"id": comment["id"], "date": date, "body": body[:20000]})
+    for issue, start in REPORT_SOURCES:
+        for comment in fleet_comments(get, issue, fleet, limit=REPORT_PAGES):
+            body = comment["body"]
+            if not body.startswith(start) or not isinstance(comment.get("id"), int):
+                continue
+            if not is_safe_text(body):
+                dropped.count += 1
+                continue
+            body = re.sub(r"\n{3,}", "\n\n", HIDDEN_MARKUP.sub("", body)).strip()
+            date = comment.get("created_at") if parse_time(comment.get("created_at")) else None
+            rows.append({"issue": issue, "id": comment["id"], "date": date, "body": body[:20000]})
     rows.sort(key=lambda row: row["date"] or "", reverse=True)
     return rows
 
