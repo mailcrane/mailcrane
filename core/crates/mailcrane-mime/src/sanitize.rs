@@ -26,6 +26,7 @@
 
 mod colour;
 mod css_number;
+mod hidden;
 mod policy;
 mod visible;
 
@@ -168,6 +169,8 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
         .clean(html.as_unsanitised_str())
         .to_string();
 
+    // Hidden subtrees go before the image stage, so nothing in them loads (#1188).
+    let cleaned = hidden::drop_hidden(&cleaned);
     let mut counts = Counts::default();
     let html = process_images(&cleaned, opts, cid_prefix.as_deref(), &mut counts);
     // The HTML parser drops a leading byte-order mark but can leave one behind
@@ -503,6 +506,10 @@ fn filter_attribute<'a>(
                 _ => cid_prefix.is_some_and(|p| value.starts_with(p)),
             };
             ok.then_some(Cow::Borrowed(value))
+        }
+        // Content its sender hid is marked here and removed after cleaning, never unhidden (#1188).
+        (_, "style") if hidden::hides_element(element, value) => {
+            Some(Cow::Borrowed(hidden::HIDDEN_MARK))
         }
         (_, "style") => {
             let filtered = filter_style(value, element == "img");

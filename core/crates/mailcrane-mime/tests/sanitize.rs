@@ -1215,3 +1215,142 @@ fn an_offset_past_reach_is_dropped() {
         assert!(out.html.contains(style), "{style} kept: {}", out.html);
     }
 }
+
+#[test]
+fn content_hidden_by_its_inline_style_is_removed_not_shown() {
+    // #1188: the CSS filter strips the hiding styles, which used to show a hidden preheader.
+    for (tag, style) in [
+        ("div", "display:none"),
+        ("div", "DISPLAY : NONE"),
+        ("div", "display:none !important"),
+        ("span", "display:none"),
+        ("td", "display:none"),
+        ("div", "visibility:hidden"),
+        ("span", "visibility:collapse"),
+        ("div", "mso-hide:all"),
+        ("div", "opacity:0"),
+        ("div", "opacity:0%"),
+        ("div", "opacity:-1"),
+        ("div", "max-height:0;overflow:hidden"),
+        ("div", "height:0px;overflow:hidden"),
+        ("p", "height:0;overflow-y:clip"),
+        ("div", "width:0;overflow:hidden"),
+        ("div", "max-width:0em;overflow-x:hidden"),
+        ("div", "overflow:visible hidden;max-height:0"),
+        ("span", "display:block;max-height:0;overflow:hidden"),
+        ("div", "display:block;display:none"),
+        ("div", "display:none !important;display:block"),
+    ] {
+        let html = format!(
+            "<table><tr><td><p>before</p><{tag} style=\"{style}\">HIDDEN<b>inner</b><br></{tag}><p>after</p></td></tr></table>"
+        );
+        let out = run(&html, false);
+        assert!(
+            !out.html.contains("HIDDEN") && !out.html.contains("inner"),
+            "{tag} {style}: {}",
+            out.html
+        );
+        assert!(
+            out.html.contains("before") && out.html.contains("after"),
+            "{tag} {style}: {}",
+            out.html
+        );
+        assert!(
+            !out.html.contains("mailcrane-hidden"),
+            "{style}: {}",
+            out.html
+        );
+    }
+}
+
+#[test]
+fn content_is_kept_when_its_style_doesnt_certainly_hide_it() {
+    // #1188 fail safe: anything not certainly hidden is shown, as before.
+    for (tag, style) in [
+        ("div", "display:block"),
+        ("div", "display:none-ish"),
+        ("div", "visibility:visible"),
+        ("div", "mso-hide:none"),
+        ("div", "opacity:0.5"),
+        ("div", "opacity:abc"),
+        ("div", "max-height:0"),
+        ("div", "overflow:hidden"),
+        ("div", "max-height:0;overflow:auto"),
+        ("div", "height:0;overflow:hidden;min-height:20px"),
+        ("div", "height:0;overflow:hidden;min-height:calc(1px)"),
+        ("div", "height:zero;overflow:hidden"),
+        ("div", "height:0deg;overflow:hidden"),
+        ("div", "height:0;overflow-x:hidden"),
+        // An inline element takes no height; a table cell's width is a minimum.
+        ("span", "max-height:0;overflow:hidden"),
+        ("td", "width:0;overflow:hidden"),
+        ("div", "display:inline;height:0;overflow:hidden"),
+        ("div", "display:block !important;display:none"),
+        ("div", "mailcrane-hidden"),
+    ] {
+        let html =
+            format!("<table><tr><td><{tag} style=\"{style}\">SHOWN</{tag}></td></tr></table>");
+        let out = run(&html, false);
+        assert!(out.html.contains("SHOWN"), "{tag} {style}: {}", out.html);
+        assert!(
+            !out.html.contains("mailcrane-hidden"),
+            "{style}: {}",
+            out.html
+        );
+    }
+}
+
+#[test]
+fn a_hidden_subtree_loads_and_counts_no_image() {
+    // #1188: an image inside a removed subtree is never fetched, blocked or counted.
+    let html = "<p>x</p><div style=\"display:none\"><img src=\"https://t.example.net/p.gif\" width=\"1\" height=\"1\"><img src=\"https://img.example.net/a.png\" width=\"300\" height=\"200\"></div>";
+    for allow in [false, true] {
+        let out = run(html, allow);
+        assert!(!out.html.contains("example.net"), "{allow}: {}", out.html);
+        assert_eq!(out.trackers_removed, 0);
+        assert_eq!(out.remote_resources_blocked, 0);
+    }
+    // An image that hides itself still goes to the tracker check.
+    let out = run(
+        "<p>x</p><img src=\"https://img.example.net/a.png\" width=\"300\" height=\"200\" style=\"display:none\">",
+        true,
+    );
+    assert_eq!(out.trackers_removed, 1, "{}", out.html);
+}
+
+#[test]
+fn a_two_column_layout_is_unchanged() {
+    // #1188: nothing visible is touched; this is the output from before the change.
+    let html = "<table width=\"600\" style=\"max-width:600px;width:100%\"><tr>\
+        <td width=\"300\" style=\"width:300px;vertical-align:top;padding:8px\"><div style=\"display:block;max-width:300px;overflow:visible\"><p style=\"margin:0\">Left column</p></div></td>\
+        <td width=\"300\" style=\"width:300px;vertical-align:top;padding:8px\"><div style=\"display:inline-block;width:100%;height:120px\"><p style=\"margin:0;font-size:14px\">Right column</p></div></td>\
+        </tr></table>";
+    let out = run(html, false);
+    assert_eq!(out.html, EXPECTED_TWO_COLUMN, "{}", out.html);
+}
+
+/// The input with the `<tbody>` the HTML parser adds.
+const EXPECTED_TWO_COLUMN: &str = concat!(
+    "<table width=\"600\" style=\"max-width:600px;width:100%\"><tbody><tr>",
+    "<td width=\"300\" style=\"width:300px;vertical-align:top;padding:8px\">",
+    "<div style=\"display:block;max-width:300px;overflow:visible\"><p style=\"margin:0\">Left column</p></div></td>",
+    "<td width=\"300\" style=\"width:300px;vertical-align:top;padding:8px\">",
+    "<div style=\"display:inline-block;width:100%;height:120px\"><p style=\"margin:0;font-size:14px\">Right column</p></div></td>",
+    "</tr></tbody></table>"
+);
+
+#[test]
+fn the_hidden_preheader_fixture_shows_only_its_main_table() -> R {
+    // AGENTS.md section 7: a fixture for the MIME change (#1188).
+    let body = layout_fixture("hidden-preheader.eml")?;
+    let out = run(&body, false);
+    for hidden in ["PREHEADER-", "&zwnj;", "\u{200c}", "pre.gif"] {
+        assert!(!out.html.contains(hidden), "{hidden}: {}", out.html);
+    }
+    assert!(out.html.contains("MAIN-TEXT"), "{}", out.html);
+    assert!(out.html.contains("See all searches"), "{}", out.html);
+    // Only the chart in the main table is blocked; the hidden pixel is gone, not counted.
+    assert_eq!(out.remote_resources_blocked, 1);
+    assert_eq!(out.trackers_removed, 0);
+    Ok(())
+}
