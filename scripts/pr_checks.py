@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Mechanical pull request checks for CI (#606).
 
-    pr_checks.py labels FILES          the labels a PR's changed files call for, one per line
+    pr_checks.py labels FILES [--entries ENTRIES] [--contents DIR] [--labels LABELS] [--reason OUT]
+                                       the labels a PR's changed files call for, one per line. An
+                                       android/ change is qa-light only for tests, and needs-qa with
+                                       qa-light-ok for logic with its own JVM test (#1080): ENTRIES are `status<TAB>path` lines, DIR holds
+                                       the head contents qa-candidates named, `force-qa` in LABELS keeps
+                                       it needs-qa, and OUT gets the `label: reason` line
+    pr_checks.py qa-candidates ENTRIES the main-source Kotlin files whose head contents `labels` needs
     pr_checks.py fragment FILES LABELS fails if code changed with no changelog fragment
     pr_checks.py qa-gate LABELS [PASSED]
                                        fails while the PR waits for QA; PASSED (true/false) is whether
@@ -48,12 +54,16 @@ Fragment names and types are checked separately by `release_notes.py check`.
 
 import fnmatch
 import json
+import os
 import re
 import sys
 
 # Labels a run may add. A PR's other labels (fleet, bug, ...) are never touched.
 NEEDS_QA = "needs-qa"
 QA_LIGHT = "qa-light"
+# CI's classifier (#1080): a logic-only change, beside needs-qa, for which QA's light pass with no device
+# is enough. Never qa-light itself: that is QA's own record of a light pass, read by qa-gate and board-sync.
+QA_LIGHT_OK = "qa-light-ok"
 QA_VERIFIED = "qa-verified"
 NO_CHANGELOG = "no-changelog"
 
@@ -73,6 +83,56 @@ def _match(path, pattern):
     return fnmatch.fnmatchcase(path, pattern.replace("**/", "*"))
 
 
+def _segment_glob(pattern):
+    """A glob where `*` stays inside one path segment, `**/` is any number of whole segments and a
+    trailing `/**` is anything below (#1080 review: `**/res/**` mustn't match `features/`)."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:[^/]+/)*", i + 3
+        elif pattern.startswith("/**", i) and i + 3 == len(pattern):
+            out, i = out + "/.*", i + 3
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def _match_segments(path, pattern):
+    return _segment_glob(pattern).match(path) is not None
+
+
+def _light_problem(text):
+    """Why a main-source Kotlin file's head text needs a device check, or None when it is logic only: no
+    UI code, every import on LIGHT_IMPORTS, no Android API by its full name. Only matched, never run
+    or printed (the reason names no import, so nothing from the PR reaches the comment)."""
+    if UI_CODE.search(text):
+        return "has UI code (Compose, a resource, an intent or a notification)"
+    # Imports are read from the text as it is and with comments stripped (`import /* c */ java.io.File`);
+    # the rest is matched on the raw text, so a `//` inside a string can't hide code after it.
+    code = _COMMENT.sub(" ", text)
+    for match in [*_IMPORT.finditer(text), *_IMPORT.finditer(code)]:
+        name = match.group(1).replace("`", "")
+        if not any(name.startswith(p) if p.endswith(".") else name == p for p in LIGHT_IMPORTS) or name.startswith(
+            NOT_LIGHT_IMPORTS
+        ):
+            return "imports something outside the logic-only list"
+        if _APP_DEVICE_PACKAGE.match(name):
+            return "imports the app's background work, notification, navigation or security code"
+    body = _PACKAGE_LINE.sub("", _IMPORT.sub("", text))
+    # Any word `import` left (an odd spelling the pattern above didn't read) isn't trusted either.
+    if re.search(r"(?<![\w.])import\b", body):
+        return "imports something outside the logic-only list"
+    if _DEVICE_NAME.search(text):
+        return "names a worker, service, notifier, credential, lock, navigation or another device-bound class"
+    if _QUALIFIED.search(body):
+        return "uses a package by its full name"
+    return None
+
+
 def _is_android_test(path):
     return path.startswith("android/") and ("/src/test/" in path or "/src/androidTest/" in path)
 
@@ -85,22 +145,263 @@ def _is_docs(path):
     )
 
 
-def labels_for(files):
+FORCE_QA = "force-qa"
+
+# QA-1 (#1080): an Android change is qa-light-ok only when it's logic covered by a JVM test. The rule
+# fails closed (#1080 review): a file is light only when it passes the path rules below AND every import
+# is on LIGHT_IMPORTS AND nothing in UI_CODE matches; anything unknown, unread or unexpected is needs-qa.
+#
+# Always needs-qa by path, before any content is read: resources, the manifest, navigation,
+# notifications, widgets, app entry points and background work, security code, and the two
+# security-sensitive viewers. Matched by whole path segments (`_match_segments`).
+ALWAYS_QA_PATTERNS = [
+    "android/**/res/**",
+    "android/**/AndroidManifest.xml",
+    "android/**/navigation/**",
+    "android/**/notification*/**",
+    "android/**/notify/**",
+    "android/**/widget*/**",
+    "android/**/work/**",
+    "android/**/security/**",
+    "android/**/auth/**",
+    "android/**/oauth/**",
+    "android/**/crypto/**",
+    "android/**/tls/**",
+    "android/**/pgp/**",
+    # The same things outside those packages, by file name.
+    "android/**/*Notification*.kt",
+    "android/**/*Notifier*.kt",
+    "android/**/*Widget*.kt",
+    "android/**/*Receiver*.kt",
+    "android/**/*Service*.kt",
+    "android/**/*Activity*.kt",
+    "android/**/*Application*.kt",
+    "android/**/*Worker*.kt",
+    "android/**/*Keystore*.kt",
+    "android/**/*KeyStore*.kt",
+    "android/**/*Secret*.kt",
+    "android/**/*Credential*.kt",
+    "android/**/*Auth*.kt",
+    "android/**/*Crypto*.kt",
+    "android/**/*Cert*.kt",
+    "android/**/*Tls*.kt",
+    "android/**/*Dns*.kt",
+    "android/**/*Pgp*.kt",
+    "android/**/*Navigation*.kt",
+    "android/**/*NavHost*.kt",
+    "android/**/*Route*.kt",
+    "android/**/*Lock*.kt",
+]
+# The class-name parts of those file-name patterns: a light file that names one (an import, a
+# same-package call, a full name) is needs-qa too (#1080 self-review), and so are SafeWebView and
+# MessageScreen, the two sensitive viewers.
+_DEVICE_NAME = re.compile(
+    r"\b[A-Za-z0-9_]*(?:"
+    + "|".join(
+        re.escape(p[len("android/**/*") : -len("*.kt")])
+        for p in ALWAYS_QA_PATTERNS
+        if p.startswith("android/**/*") and p.endswith("*.kt")
+    )
+    + r"|SafeWebView|MessageScreen)[A-Za-z0-9_]*\b"
+)
+# The only imports a light file may have (#1080 review: a list of what's light, not of what isn't). An
+# entry ending in "." is a prefix; any other is one exact name. Nothing from the Android framework but
+# logging and the clock, no WorkManager, activity, Compose, crypto, network or file APIs.
+LIGHT_IMPORTS = (
+    "kotlin.",
+    "kotlinx.coroutines.",
+    "kotlinx.serialization.",
+    "java.time.",
+    "java.util.",
+    "java.text.",
+    "java.math.",
+    "javax.inject.",
+    "dagger.assisted.",
+    "dagger.hilt.android.lifecycle.HiltViewModel",
+    "androidx.lifecycle.ViewModel",
+    "androidx.lifecycle.viewModelScope",
+    "androidx.lifecycle.SavedStateHandle",
+    "androidx.annotation.",
+    "android.util.Log",
+    "android.os.SystemClock",
+    # The app's own code and the core's bindings; `app.mailcrane.R` is caught by UI_CODE.
+    "app.mailcrane.",
+    "uniffi.",
+)
+# Prefixes inside LIGHT_IMPORTS that still aren't light: Kotlin's file, process and reflection APIs.
+NOT_LIGHT_IMPORTS = ("kotlin.io.", "kotlin.system.", "kotlin.reflect.", "kotlinx.coroutines.android.", "kotlinx.io.")
+# Every import, also after `;` on one line (read with and without comments, `_COMMENT`).
+_IMPORT = re.compile(r"(?:^|;)[ \t]*import[ \t]+([\w.*`]+)", re.MULTILINE)
+_PACKAGE_LINE = re.compile(r"^[ \t]*package[ \t]+[\w.`]+", re.MULTILINE)
+_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+# A package used by its full name in the code, needing no import (#1080 self-review): anything from
+# Java, Android or a library, Kotlin's file and process APIs, and the app's own code by full name.
+_QUALIFIED = re.compile(
+    r"(?<![\w.])(?:java|javax|android|androidx|dalvik|okhttp3|okio|org|com|io|net|sun|dagger|"
+    r"kotlin\.io|kotlin\.system|kotlin\.reflect|kotlinx\.io|app\.mailcrane)\.[A-Za-z_]"
+)
+# The app's own packages that ALWAYS_QA_PATTERNS puts on a device: importing one is needs-qa too.
+_APP_DEVICE_PACKAGE = re.compile(
+    r"^app\.mailcrane\.(?:\w+\.)*?(?:work|notify|notification\w*|widget\w*|navigation|security|auth|oauth|crypto|tls|pgp)\."
+)
+# The files that hold SafeWebView and MessageScreen. A test checks each still exists, so a move can't
+# silently drop it from this list.
+SENSITIVE_ANDROID_FILES = [
+    "android/app/src/main/java/app/mailcrane/ui/message/MessageScreen.kt",
+    "android/app/src/main/java/app/mailcrane/ui/message/SafeWebView.kt",
+]
+# A main-source Kotlin file is UI when its head contents match this (only matched, never run or printed).
+UI_CODE = re.compile(
+    r"@Composable|import\s+androidx\.(?:compose|glance|activity|work)\.|import\s+android\.(?:widget|view|app|webkit)\."
+    r"|stringResource\(|painterResource\(|\bR\.\w+\.|import\s+[\w.]*\.R\b"
+    r"|\bToast\b|\bNotification\w*(?:Compat|Manager|Channel)\w*\b|\bPendingIntent\b|\bstartActivity\("
+    r"|\bIntent\b|\bWorkManager\b|\bContext\b"
+)
+# The only main-source files that can be light, by where they are and what they're called (#1080 review:
+# an allow-list of logic-only paths, not a deny-list of UI ones): the app module's own package, a class
+# name ending in one of these. A screen, section, row, theme or anything new is needs-qa.
+LIGHT_SOURCE_ROOT = re.compile(r"^android/app/src/main/(?:java|kotlin)/app/mailcrane/(?:[a-z0-9_]+/)*[A-Za-z0-9]+\.kt\Z")
+LIGHT_FILE_SUFFIXES = (
+    "ViewModel",
+    "State",
+    "Model",
+    "Store",
+    "Repository",
+    "Parser",
+    "Formatter",
+    "Validator",
+    "Mapper",
+    "Checker",
+    "Rules",
+    "Policy",
+    "Reducer",
+)
+# More main-source Kotlin files than this: needs-qa without reading them (fail safe, and few API calls).
+MAX_CLASSIFIED_FILES = 30
+
+
+def _is_android_main_kotlin(path):
+    return path.startswith("android/") and "/src/main/" in path and path.endswith(".kt")
+
+
+_SOURCE_ROOT = re.compile(r"/src/(?:main|test)/(?:java|kotlin)/")
+
+
+def _jvm_test_path(main_path):
+    """`main_path`'s own JVM test, `<Stem>Test.kt` in the same module and package under src/test/, with
+    the source root (java/ or kotlin/) normalised; None when the path has no such root."""
+    if not _SOURCE_ROOT.search(main_path):
+        return None
+    return _SOURCE_ROOT.sub("/src/@/", main_path, count=1)[: -len(".kt")] + "Test.kt"
+
+
+def _is_jvm_test_for(test_path, main_path):
+    """Whether `test_path` is `main_path`'s own JVM unit test: exactly `<Stem>Test.kt`, same module and
+    package, under src/test/ (#1080 review: a prefix like `SettingsViewModelTest.kt` doesn't cover
+    `Settings.kt`). An instrumented test under src/androidTest/ isn't one."""
+    want = _jvm_test_path(main_path)
+    if want is None or "/src/test/" not in test_path or not _SOURCE_ROOT.search(test_path):
+        return False
+    return _SOURCE_ROOT.sub("/src/@/", test_path, count=1) == want
+
+
+def qa_candidates(entries):
+    """The main-source Kotlin files whose head contents the classifier needs, or [] when the path rules
+    already decide (`entries` are (status, path) pairs from the PR's files: added, modified, removed,
+    renamed...). CI fetches only these."""
+    android = [(s, p) for s, p in entries if p.startswith("android/")]
+    if not android or all(_is_android_test(p) for _, p in android):
+        return []
+    if _path_verdict(android) is not None:
+        return []
+    return sorted({p for _, p in android if _is_android_main_kotlin(p)})
+
+
+def _path_verdict(android):
+    """needs-qa's reason when the paths alone decide it, else None."""
+    for status, path in android:
+        if _is_android_test(path):
+            continue
+        if path in SENSITIVE_ANDROID_FILES:
+            return f"`{_shown(path)}` is a security-sensitive viewer"
+        if any(_match_segments(path, p) for p in ALWAYS_QA_PATTERNS):
+            return (
+                f"`{_shown(path)}` is a resource, the manifest, navigation, a notification, a widget, "
+                "an app component, background work or security code"
+            )
+        if not _is_android_main_kotlin(path):
+            return f"`{_shown(path)}` isn't main-source Kotlin"
+        stem = path.rsplit("/", 1)[-1][: -len(".kt")]
+        if not LIGHT_SOURCE_ROOT.match(path) or not stem.endswith(LIGHT_FILE_SUFFIXES):
+            return f"`{_shown(path)}` isn't on the logic-only list (a view model, state, store, parser and so on in the app module)"
+        if status in ("removed", "renamed"):
+            return f"`{_shown(path)}` was {status}"
+    main = {p for _, p in android if _is_android_main_kotlin(p)}
+    if len(main) > MAX_CLASSIFIED_FILES:
+        return f"{len(main)} main-source Kotlin files changed (more than {MAX_CLASSIFIED_FILES})"
+    return None
+
+
+def _shown(path):
+    # A path goes into a PR comment inside backticks: no backtick, newline or angle bracket from it.
+    return re.sub(r"[`<>\r\n]", "", path)
+
+
+def qa_verdict(entries, contents=None, force_qa=False):
+    """(label, reason) for the Android part of a PR, or (None, None) without one.
+
+    `entries` are (status, path) pairs; `contents` maps a main-source Kotlin path to its head text, or to
+    None when the fetch failed. `qa-light` when every changed file is a test; `qa-light-ok` when every
+    changed non-test file is on the logic-only path list (LIGHT_SOURCE_ROOT, LIGHT_FILE_SUFFIXES, none
+    of ALWAYS_QA_PATTERNS), was read, imports only LIGHT_IMPORTS, has no UI code, and has its own JVM
+    test (`<Stem>Test.kt`, same package) added or changed in the PR. Anything else, anything unread, or
+    `force-qa`, is `needs-qa` (fail closed, #1080 review).
+    """
+    contents = contents or {}
+    entries = [(s or "modified", p) for s, p in entries if p]
+    android = [(s, p) for s, p in entries if p.startswith("android/")]
+    if not android:
+        return None, None
+    # force-qa first: it overrules every light answer, the tests-only one too (#1080 review).
+    if force_qa:
+        return NEEDS_QA, f"the `{FORCE_QA}` label is on"
+    if all(_is_android_test(p) for _, p in android):
+        return QA_LIGHT, "only Android tests changed"
+    reason = _path_verdict(android)
+    if reason:
+        return NEEDS_QA, reason
+    tests = [p for s, p in android if s != "removed" and _is_android_test(p)]
+    covered = []
+    for path in sorted({p for _, p in android if _is_android_main_kotlin(p)}):
+        text = contents.get(path)
+        if text is None:
+            return NEEDS_QA, f"`{_shown(path)}` couldn't be read"
+        problem = _light_problem(text)
+        if problem:
+            return NEEDS_QA, f"`{_shown(path)}` {problem}"
+        stem = path.rsplit("/", 1)[-1][: -len(".kt")]
+        if not any(_is_jvm_test_for(t, path) for t in tests):
+            return NEEDS_QA, f"`{_shown(path)}` has no `{_shown(stem)}Test.kt` changed in its package under src/test/"
+        covered.append(f"`{_shown(stem)}.kt` covered by `{_shown(stem)}Test.kt`")
+    return QA_LIGHT_OK, "logic only; " + ", ".join(covered)
+
+
+def labels_for(files, entries=None, contents=None, force_qa=False):
     """The labels these changed files call for.
 
-    `needs-qa` when anything under android/ outside its tests changed; `qa-light` when only android
-    tests did (never both, so qa-light can't let a UI change through the gate); an `area:` label per
-    part of the tree; `security` for credential and TLS code.
+    For an android/ change, from `qa_verdict`: `qa-light` for tests only; `needs-qa` beside `qa-light-ok`
+    for logic with its own test (QA still passes the head, lightly); else `needs-qa`. Never qa-light
+    beside needs-qa, which would let the change past the gate; an `area:` label per part of the tree; `security` for credential and
+    TLS code. Without `entries` every file counts as modified, and without `contents` no main-source
+    Kotlin file can be read, so only a tests-only change is light.
     """
     files = [f for f in files if f]
     labels = set()
     android = [f for f in files if f.startswith("android/")]
     if android:
         labels.add("area:android")
-        if any(not _is_android_test(f) for f in android):
-            labels.add(NEEDS_QA)
-        else:
-            labels.add(QA_LIGHT)
+        qa, _ = qa_verdict(entries if entries is not None else [("modified", f) for f in files], contents, force_qa)
+        labels.update((NEEDS_QA, QA_LIGHT_OK) if qa == QA_LIGHT_OK else (qa,))
     if any(f.startswith("core/") for f in files):
         labels.add("area:core")
     if any(_is_docs(f) for f in files):
@@ -606,6 +907,35 @@ def _read_files(path):
         return [line.strip() for line in f]
 
 
+def _read_entries(path):
+    """`status<TAB>path` lines (the pulls/<n>/files API's status and filename) as pairs."""
+    entries = []
+    for line in _read_files(path):
+        if "\t" in line:
+            status, name = line.split("\t", 1)
+            entries.append((status.strip(), name.strip()))
+        elif line:
+            entries.append(("modified", line))
+    return entries
+
+
+def _read_contents(directory):
+    """Head contents fetched by CI: `manifest` lists `<n><TAB>path`, and `<n>` holds that file's text.
+    A listed path with no `<n>` file failed to fetch (None: needs-qa)."""
+    contents = {}
+    manifest = os.path.join(directory, "manifest")
+    if not os.path.exists(manifest):
+        return contents
+    for n, path in _read_entries(manifest):
+        body = os.path.join(directory, n) if n.isdigit() else None
+        if body and os.path.exists(body):
+            with open(body, encoding="utf-8", errors="replace") as f:
+                contents[path] = f.read()
+        else:
+            contents[path] = None
+    return contents
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -618,9 +948,26 @@ def main(argv=None):
             print(__doc__, file=sys.stderr)
             return 2
     command, rest = argv[0], argv[1:]
-    if command == "labels" and len(rest) == 1:
-        for label in sorted(labels_for(_read_files(rest[0]))):
+    if command == "labels" and rest and len(rest) % 2 == 1:
+        options = dict(zip(rest[1::2], rest[2::2]))
+        if set(options) - {"--entries", "--contents", "--labels", "--reason"}:
+            print(__doc__, file=sys.stderr)
+            return 2
+        files = _read_files(rest[0])
+        entries = _read_entries(options["--entries"]) if "--entries" in options else None
+        contents = _read_contents(options["--contents"]) if "--contents" in options else None
+        current = set(json.loads(options.get("--labels", "[]")))
+        force = FORCE_QA in current
+        for label in sorted(labels_for(files, entries, contents, force)):
             print(label)
+        if "--reason" in options:
+            label, reason = qa_verdict(entries if entries is not None else [("modified", f) for f in files], contents, force)
+            with open(options["--reason"], "w", encoding="utf-8") as f:
+                f.write(f"{label}: {reason}\n" if label else "")
+        return 0
+    if command == "qa-candidates" and len(rest) == 1:
+        for path in qa_candidates(_read_entries(rest[0])):
+            print(path)
         return 0
     if command == "fragment" and len(rest) == 2:
         problem = fragment_problem(_read_files(rest[0]), set(json.loads(rest[1])))

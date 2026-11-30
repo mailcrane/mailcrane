@@ -30,6 +30,10 @@ $all = $args -join ' '
 $d = $env:FAKE_DIR
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'dequeuePullRequest') { Add-Content -LiteralPath (Join-Path $d 'changes.txt') -Value "dequeue $($args[-1])"; '{}'; exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'reviewThreads') { '0'; exit 0 }
+# The fixes-only release window (#1072): closed in these tests; each call is recorded.
+if ($args[0] -eq 'issue' -and $args[1] -eq 'list' -and $all -match 'release-window') {
+    Add-Content -LiteralPath (Join-Path $d 'window.txt') -Value 'issue list release-window'; '0'; exit 0
+}
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql' -and $all -match 'query=@') { Get-Content -Raw (Join-Path $d 'list.json'); exit 0 }
 if ($args[0] -eq 'api' -and $args[1] -eq 'graphql') {
     '{"state":"OPEN","mergeQueueEntry":{"state":"QUEUED","position":1},"autoMergeRequest":null}'; exit 0
@@ -188,6 +192,8 @@ try {
     Check ($out -match '#17 skipped: the merge queue removed it \(failed_checks\)' -and @($lines -match '^pr (edit|comment) 17 ').Count -eq 0) 'an eviction already noted (label off) is skipped quietly, with no second note'
     Check (-not ($out -match '#18 ')) 'an open PR with no clearance and no label prints nothing'
     Check (-not ($out -match '#19 ')) 'a draft is skipped before any lookup'
+    $window = Join-Path $dir 'window.txt'
+    Check ((Test-Path $window) -and @(Get-Content $window).Count -eq 1) "the release window is looked up once per run, not per PR (#1097 review)"
     Check ($out -match '#4 skipped: labelled wip') 'wip is skipped'
     Check ($out -match '#5 skipped: no fleet label') 'a PR without the fleet label is skipped (GitHub filters on it too)'
     Check ($out -match '#6 \| merge: #6 refused: it depends on #99, not merged or closed yet') 'merge.ps1 checks every number in a Depends on list'

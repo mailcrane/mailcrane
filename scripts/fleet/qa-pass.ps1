@@ -95,7 +95,7 @@ function Add-Comment([string] $Body) {
 }
 
 function Get-Head {
-    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid')
+    $json = Invoke-Gh @('pr', 'view', "$Pr", '--repo', $Repo, '--json', 'state,headRefOid,labels')
     if (-not $json) { Exit-Error "#$Pr couldn't be read" }
     return ($json | ConvertFrom-Json)
 }
@@ -130,6 +130,15 @@ if (-not $head.StartsWith($Sha)) {
     Exit-Refused "its head is $($head.Substring(0, 7)), not $($Sha.Substring(0, [Math]::Min(7, $Sha.Length))): test the new head first"
 }
 $short = $head.Substring(0, 7)
+
+# force-qa (#1080 review): review or the lead want a device check, so a light pass doesn't count. The
+# labels come with the head; without them (an older gh, a cut answer) a light pass is refused too.
+if (-not $Revoke -and $Level -eq 'light') {
+    if ($null -eq $view.PSObject.Properties['labels']) { Exit-Refused "its labels couldn't be read, so a light pass can't be checked against force-qa" }
+    if (@($view.labels | ForEach-Object { "$($_.name)" }) -contains 'force-qa') {
+        Exit-Refused "it has force-qa: only -Level verified (a device check) passes it"
+    }
+}
 
 # Rule 113 (#928): QA passes only a head review has cleared. The clearance is the fleet account's
 # mailbot-review/cleared status on this exact commit, read the same way merge.ps1 and auto-queue do.

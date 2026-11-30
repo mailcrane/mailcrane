@@ -144,7 +144,10 @@ impl FakeImapBuilder {
         self
     }
 
+    /// A folder holding `messages`, each loaded as CRLF ([`crate::crlf`], #982).
+    /// A test that needs exact bytes delivers them with `Mailbox::deliver`.
     pub fn folder(mut self, name: impl Into<String>, messages: Vec<Vec<u8>>) -> Self {
+        let messages = messages.iter().map(|m| crate::crlf(m)).collect();
         self.folders.push((name.into(), messages));
         self
     }

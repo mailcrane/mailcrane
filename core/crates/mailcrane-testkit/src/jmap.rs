@@ -271,7 +271,9 @@ impl FakeJmapBuilder {
     /// Adds an email. With any, `Email/changes` from `e0` reports every
     /// email as created, from `e1` nothing, and from anything else
     /// `cannotCalculateChanges`.
-    pub fn email(mut self, email: FakeEmail) -> Self {
+    pub fn email(mut self, mut email: FakeEmail) -> Self {
+        // Loaded as CRLF (#982); only CRs are added, so it stays UTF-8.
+        email.raw = String::from_utf8(crate::crlf(email.raw.as_bytes())).unwrap_or(email.raw);
         self.emails.push(email);
         self
     }
@@ -439,7 +441,10 @@ impl FakeJmap {
     pub fn email_count(&self) -> usize {
         lock(&self.state).emails.len()
     }
-    /// Adds an email to the running server, as if it had just arrived.
+    /// Adds an email to the running server, as if it had just arrived. Its
+    /// bytes are stored as given, not made CRLF as [`FakeJmapBuilder::email`]
+    /// does (#982): a test delivering bare LF gets bare LF, as with
+    /// `Mailbox::deliver`.
     pub fn deliver(&self, e: FakeEmail) {
         let mut state = lock(&self.state);
         state.emails.push(Stored {

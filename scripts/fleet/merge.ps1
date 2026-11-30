@@ -26,7 +26,10 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    with -AllowWorkflow (the file makes the `build` check that gates the PR, so its check can't vouch for
    it), or a file list gh cut short;
 5. the head isn't -ReviewedHead (the commit review cleared), which is
-   required.
+   required;
+6. into main, during the fixes-only release window (#1018: an open issue
+   labelled `release-window`, or RELEASE_WINDOW=1), it lacks the `bug`
+   label (or `release`, for the release's own version PR).
 
 It prints the diff's file list first (rule 36). If everything holds it runs
 `gh pr merge <n> --auto --match-head-commit <head>` into main (no --squash:
@@ -80,6 +83,9 @@ function Exit-Error([string] $Why) {
 . (Join-Path $PSScriptRoot 'gh-call.ps1')
 function Invoke-Gh([string[]] $Arguments) { Invoke-GhCall $gh $Arguments }
 
+# Test-ReleaseWindow (#1018, #1072).
+. (Join-Path $PSScriptRoot 'release-window.ps1')
+
 # The first step that failed in the workflow run behind a check. A failed CI job
 # cancels the rest of the run, which marks the failed job itself cancelled too,
 # so the check alone can't say what failed (#681). $null if it can't tell.
@@ -121,6 +127,13 @@ if ($info.baseRefName -ne 'main' -and -not $website) {
     Exit-Refused "its base is '$($info.baseRefName)', not main. Merge the parent first, then retarget it (rule 42)."
 }
 if ($labels -notcontains 'fleet') { Exit-Refused 'it has no fleet label: the fleet merges only its own PRs.' }
+# The fixes-only window before a release tag (#1018, #1072): while an open issue carries the
+# `release-window` label (the alpha tracking issue), or the RELEASE_WINDOW variable is 1 (the auto-queue
+# workflow passes it as an environment variable), only PRs labelled `bug` queue into main, and the
+# release's own version PR, labelled `release`.
+if (-not $website -and $labels -notcontains 'bug' -and $labels -notcontains 'release' -and (Test-ReleaseWindow $Repo)) {
+    Exit-Refused 'release window: fixes only (#1018). It queues after the tag, or once it carries the bug label (the version PR: release).'
+}
 # The fleet's account: who gh is signed in as, or MERGE_FLEET_ACCOUNT where gh runs as an app that has
 # no user (the auto-queue workflow, #690).
 $me = if ($env:MERGE_FLEET_ACCOUNT) { $env:MERGE_FLEET_ACCOUNT } else { Invoke-Gh @('api', 'user', '--jq', '.login') }

@@ -59,6 +59,7 @@ if (-not $account) { Write-Output "auto-queue: MERGE_FLEET_ACCOUNT is empty, so 
 # -Once: no 5xx retry, for a comment, which a retry could post twice.
 function Invoke-Gh([string[]] $Arguments, [switch] $Once) { Invoke-GhCall $gh $Arguments -Once:$Once }
 . (Join-Path $PSScriptRoot 'review-clearance.ps1')
+. (Join-Path $PSScriptRoot 'release-window.ps1')
 
 $query = @'
 query($o: String!, $n: String!) {
@@ -203,6 +204,10 @@ function Test-MovedSinceArmed($Pr) {
     return ([datetime]$committed).ToUniversalTime() -gt ([datetime]$armed).ToUniversalTime()
 }
 
+# The release window is the same for every PR: one gh call per run, and merge.ps1 takes the answer. Set
+# only around each merge.ps1 call, so a local run never leaves a stale answer in the caller's shell.
+$releaseWindow = if (Test-ReleaseWindow $Repo) { '1' } else { '0' }
+
 $errors = 0
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
 $notQueued = New-Object System.Collections.Generic.List[string]
@@ -261,8 +266,17 @@ foreach ($pr in ($prs | Sort-Object number)) {
     [string[]] $mergeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $merge,
         '-Pr', "$n", '-ReviewedHead', "$($pr.headRefOid)", '-Repo', $Repo)
     if ($DryRun) { $mergeArgs += '-DryRun' }
-    $out = & $hostExe @mergeArgs
-    $code = $LASTEXITCODE
+    $savedWindow = $env:RELEASE_WINDOW
+    $savedKnown = $env:RELEASE_WINDOW_KNOWN
+    try {
+        $env:RELEASE_WINDOW = $releaseWindow
+        $env:RELEASE_WINDOW_KNOWN = '1'
+        $out = & $hostExe @mergeArgs
+        $code = $LASTEXITCODE
+    } finally {
+        $env:RELEASE_WINDOW = $savedWindow
+        $env:RELEASE_WINDOW_KNOWN = $savedKnown
+    }
     $out | ForEach-Object { Write-Output "auto-queue: #$n | $_" }
     if ($code -eq $GhRateLimitedExit) {
         # GitHub's rate limit stopped merge.ps1 (#1019, rule 128): no more calls this run, so the limit can
