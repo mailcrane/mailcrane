@@ -740,28 +740,23 @@ async fn move_uids(
         // RFC 6851: atomic. The target's UIDNEXT and step 1 are recorded
         // first, so a later sync that finds the original gone knows this
         // install may have moved it, and where to find the copy (#444).
-        let target = session.select(to).await?;
         // At step 1 with the original still here, MOVE never happened (it's
         // atomic), so it is sent again rather than degraded to a COPY
         // (#459). Unless a COPY from the fallback (a node without MOVE)
         // already made a copy: then that move is resumed below.
-        let copied = s.step == STEP_COPY_STARTED && !find_copies(session, s).await?.is_empty();
+        let (target, copied) = look_in_target(session, s, from, to).await?;
         if !copied {
             if !start_move(store, s, target.uidnext)? {
                 return Ok(false);
             }
-            session.select(from).await?;
             let copy = session.uid_move_returning(uids, to).await?;
             return advance(store, s, STEP_FLAGGED_DELETED, copy);
         }
-        session.select(from).await?;
     }
     if s.step < STEP_COPIED {
-        // The target's UIDNEXT tells our copy from older messages.
-        let target = session.select(to).await?;
-        // A COPY sent before a dropped connection may have happened.
-        let done = s.step == STEP_COPY_STARTED && !find_copies(session, s).await?.is_empty();
-        session.select(from).await?;
+        // The target's UIDNEXT tells our copy from older messages, and a COPY
+        // sent before a dropped connection may have happened.
+        let (target, done) = look_in_target(session, s, from, to).await?;
         let mut copy = None;
         if !done {
             if !start_move(store, s, target.uidnext)? {
@@ -795,6 +790,25 @@ async fn move_uids(
         }
     }
     Ok(true)
+}
+
+/// With `to` selected: its `SELECT` answer (for UIDNEXT), and whether this
+/// move's copy is already there (at step 1 only). Then `from` is selected
+/// again, on every exit, error or not, so nothing after runs in `to` by
+/// mistake (#1129).
+async fn look_in_target(
+    session: &mut Session,
+    s: &Snooze,
+    from: &str,
+    to: &str,
+) -> Result<(mailcrane_imap::SelectInfo, bool), ChangeError> {
+    session.select_reusing(from).await?;
+    session
+        .in_folder(to, async |session, target| {
+            let copied = s.step == STEP_COPY_STARTED && !find_copies(session, s).await?.is_empty();
+            Ok((target, copied))
+        })
+        .await
 }
 
 /// On the copy in `snoozed`: removes every snooze keyword but `new`, and
@@ -964,11 +978,14 @@ async fn snooze_one(
         // The original is gone. After the COPY started, look for this
         // move's copy first: if it's there, it is the message now, and the
         // move is carried forward. Refusing would roll back and lose it.
+        // Looked for in `snoozed`, then back in the source (#1129).
         let copied = s.step >= STEP_COPIED
-            || (s.step == STEP_COPY_STARTED && {
-                session.select(&snoozed.details.remote_name).await?;
-                !find_copies(session, s).await?.is_empty()
-            });
+            || (s.step == STEP_COPY_STARTED
+                && session
+                    .in_folder(&snoozed.details.remote_name, async |session, _| {
+                        Ok::<_, ChangeError>(!find_copies(session, s).await?.is_empty())
+                    })
+                    .await?);
         if copied {
             // Its keyword gets the current wake time, as after any resumed
             // move (#436).
