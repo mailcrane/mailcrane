@@ -253,7 +253,18 @@ $started = @()      # local emulators this run booted: the only ones it kills
 $checked = @()      # devices this run proved to be emulators: the only ones it touches afterwards
 New-Item -ItemType Directory -Force $root, $ApkDir | Out-Null
 $summary = New-Object Collections.Generic.List[string]
+$procs = @{}
 $failed = 0
+
+# Stops an emulator this run booted: `emu kill`, and the process itself if that didn't do it (after a boot
+# timeout adb may not know the emulator yet, so `emu kill` can fail silently).
+function Stop-Booted([string] $Serial) {
+    Adb $Serial @('emu', 'kill') | Out-Null
+    $proc = $procs[$Serial]
+    if ($proc) {
+        if (-not $proc.WaitForExit(15000)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
 
 function Save-Summary {
     $text = ($summary -join "`n")
@@ -269,7 +280,7 @@ try {
         if ($state -ne 'device' -and $e.local -eq $true) {
             $avd = if ($e.avd) { $e.avd } else { 'qa-ready' }
             Write-Output "booting $($e.name) ($serial) from the qa-ready snapshot of AVD $avd"
-            Start-Process -FilePath $emuExe -WindowStyle Hidden -ArgumentList @('-avd', $avd, '-snapshot', 'qa-ready', '-port', "$($e.port)", '-no-snapshot-save', '-memory', '2048', '-cores', '2', '-no-window', '-no-audio') | Out-Null
+            $procs[$serial] = Start-Process -PassThru -FilePath $emuExe -WindowStyle Hidden -ArgumentList @('-avd', $avd, '-snapshot', 'qa-ready', '-port', "$($e.port)", '-no-snapshot-save', '-memory', '2048', '-cores', '2', '-no-window', '-no-audio')
             $started += $serial
             $deadline = (Get-Date).AddSeconds($bootWait)
             while ((Get-Date) -lt $deadline -and -not (Test-Booted $serial)) { Start-Sleep -Seconds 3 }
@@ -286,13 +297,14 @@ try {
         $label = "#$($p.Pr)"
         try {
             $serial = (Get-Serial $p.Emu)
+            $outDir = Join-Path $root "$($p.Pr)"
+            New-Item -ItemType Directory -Force $outDir | Out-Null
+            # Nothing from an earlier run or head can be mistaken for this head's evidence, even if this PR is
+            # skipped (also when its head can't be read).
+            Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.png', '.webp' } | Remove-Item -Force
             $info = Get-Plan $p.Pr
             if (-not $info) { $summary.Add("${label}: SKIPPED, head not readable"); $failed++; continue }
             $label = "#$($p.Pr) ($($info.Sha.Substring(0,7)), $($p.Emu.name))"
-            $outDir = Join-Path $root "$($p.Pr)"
-            New-Item -ItemType Directory -Force $outDir | Out-Null
-            # Nothing from an earlier run or head can be mistaken for this head's evidence, even if this PR is skipped.
-            Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.png', '.webp' } | Remove-Item -Force
             $apk = Get-Apk $info.Sha
             if (-not $apk) { $summary.Add("${label}: SKIPPED, no CI APK for that head"); $failed++; continue }
             $inst = Adb $serial @('install', '-r', $apk) -KeepErr
@@ -345,15 +357,20 @@ finally {
     # Each emulator's cleanup is on its own, so one that throws never skips the rest.
     foreach ($e in $emus) {
         $serial = Get-Serial $e
-        # Never proved to be an emulator: not touched, unless this run booted it (then it is ours to stop).
+        # Never proved to be an emulator: not touched, unless this run booted it (then it is ours to stop,
+        # and only stopped: no setting is written to a device that wasn't checked).
         if ($checked -notcontains $serial -and $started -notcontains $serial) { continue }
         try {
+            if ($checked -notcontains $serial) {
+                Stop-Booted $serial
+                continue
+            }
             Adb $serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
             Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
             if ($KeepRunning) { continue }
             if ($e.local -eq $true) {
                 # Only an emulator this run booted; one that was already up stays up.
-                if ($started -contains $serial) { Adb $serial @('emu', 'kill') | Out-Null }
+                if ($started -contains $serial) { Stop-Booted $serial }
             }
             else {
                 # `emu kill` needs an emulator-NNNN serial and the console port, neither of which a tunnel
