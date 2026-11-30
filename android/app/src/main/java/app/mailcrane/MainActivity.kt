@@ -18,6 +18,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -151,20 +152,35 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
-        // The launch window stays up until the stored appearance is read, so a cold start never draws a frame in
-        // the system theme or dynamic colour before the user's own (#1142). At most a second: then the defaults.
-        // Read here, not lazily on the first frame, so its stored values start loading now.
+        // The launch window stays up until the app has composed with the stored appearance, so a cold start
+        // never draws a frame in the system theme or dynamic colour before the user's own (#1142). The draw is
+        // released from the composition, not from the view model: a flow that has its value isn't yet a tree
+        // that has composed with it. At most a second: then the defaults, and the reason in the log.
+        // The view model is read here so its stored values start loading now.
         val theme = themeModel
+        val gaveUp = mutableStateOf(false)
+        var composedStored = false
         findViewById<android.view.View>(android.R.id.content).holdFirstFrameUntil(
-            ready = { theme.ready.value },
-            onTimeout = { Log.w(CoreLog.TAG, "appearance not read within 1 s; first frame drawn with defaults") },
+            ready = { composedStored },
+            onTimeout = {
+                gaveUp.value = true
+                Log.w(CoreLog.TAG, "appearance not read within 1 s; first frame drawn with defaults")
+            },
         )
         setContent {
-            // Null only when the first frame stopped waiting: then today's defaults (#1142).
-            val appearance = themeModel.appearance.collectAsStateWithLifecycle().value ?: Appearance()
-            val density =
-                themeModel.mailboxDensity.collectAsStateWithLifecycle().value ?: MailboxDensity.COMFORTABLE
-            val contactPhotos = themeModel.contactPhotos.collectAsStateWithLifecycle().value ?: NoContactPhotos
+            val stored = theme.appearance.collectAsStateWithLifecycle().value
+            val storedDensity = theme.mailboxDensity.collectAsStateWithLifecycle().value
+            val storedPhotos = theme.contactPhotos.collectAsStateWithLifecycle().value
+            if (stored != null && storedDensity != null && storedPhotos != null) {
+                SideEffect { composedStored = true }
+            } else if (!gaveUp.value) {
+                // Nothing composed in defaults, so nothing fades from them to the stored theme; and while the
+                // draw waits, each held frame only lays out an empty view (#1142 review).
+                return@setContent
+            }
+            val appearance = stored ?: Appearance()
+            val density = storedDensity ?: MailboxDensity.COMFORTABLE
+            val contactPhotos = storedPhotos ?: NoContactPhotos
             val dark =
                 when (appearance.mode) {
                     ThemeMode.SYSTEM -> isSystemInDarkTheme()
