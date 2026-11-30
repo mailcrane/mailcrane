@@ -100,6 +100,7 @@ import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
+import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
@@ -127,8 +128,12 @@ fun MessageScreen(
     onLeft: (Long) -> Unit = { onBack() },
     /** The id of the message shown, as it changes: the copy once a move is followed (#1025). */
     onShownId: (Long) -> Unit = {},
+    /** Opens folder [Long], where the message was found to have moved (#979). */
+    onOpenFolder: (Long) -> Unit = {},
     onReply: (ReplyRequest) -> Unit = {},
     onComposeTo: (ComposePrefill) -> Unit = {},
+    /** The account's address, named in the unsubscribe confirm (#1057). */
+    accountLabel: String? = null,
     onCreateRule: ((String) -> Unit)? = null,
     viewModel: MessageViewModel =
         hiltViewModel<MessageViewModel, MessageViewModel.Factory>(
@@ -140,6 +145,40 @@ fun MessageScreen(
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
+    // An unsubscribe email the dialog can send straight away (#1057): only from an account this mailbox knows the
+    // message is in; otherwise the dialog's Unsubscribe opens compose as before, where the From can be chosen (in
+    // All inboxes it may be another account's message, #1089 self-review).
+    val unsubscriber: UnsubscribeSendViewModel = hiltViewModel()
+    val unsubscribeSending by unsubscriber.sending.collectAsStateWithLifecycle()
+    val unsubscribeSent by unsubscriber.sent.collectAsStateWithLifecycle()
+    val composeTo by rememberUpdatedState(onComposeTo)
+    val open = state as? MessageState.Ready
+    // Sent (to the outbox or out): its action isn't offered again, even after a refresh (#1089 review).
+    LaunchedEffect(open?.message?.id, unsubscribeSent) {
+        open?.message?.id?.let { if (it in unsubscribeSent) viewModel.emailUnsubscribeSent() }
+    }
+    val mailto = open?.unsubscribe?.mailto
+    val body = mailto?.body.orEmpty()
+    val unsubscribeEmail =
+        if (mailto != null &&
+            accountLabel != null &&
+            body.length <= MAX_DIRECT_BODY &&
+            folders.any { it.id == open.message.folderId }
+        ) {
+            // A blank subject is sent and shown as "unsubscribe" (#1089 review).
+            val subject = mailto.subject?.takeIf { it.isNotBlank() } ?: "unsubscribe"
+            val prefill = ComposePrefill(mailto.address, subject, body)
+            UnsubscribeEmail(
+                from = accountLabel,
+                subject = prefill.subject,
+                body = body,
+                onSend = { unsubscriber.send(open.message.id, accountId, prefill) },
+                onEdit = { composeTo(prefill) },
+            )
+        } else {
+            null
+        }
+
     // A Delete that would be for good, waiting for the user's yes (#1068): the view model's, per message.
     val confirmForGood by viewModel.confirmForGood.collectAsStateWithLifecycle()
     confirmForGood?.let { asked ->
@@ -282,6 +321,7 @@ fun MessageScreen(
         },
         snackbar = snackbar,
         folders = folders,
+        onOpenFolder = onOpenFolder,
         onReply = { kind ->
             val ready = state as? MessageState.Ready ?: return@MessageContent
             onReply(ReplyRequest(ready.message.id, kind, quoteHeader(resources, ready.message, kind)))
@@ -309,6 +349,8 @@ fun MessageScreen(
                     },
             ),
         onUnsubscribe = viewModel::unsubscribe,
+        unsubscribeEmail = unsubscribeEmail,
+        unsubscribeSending = open?.message?.id in unsubscribeSending,
         onRetry = viewModel::load,
         onLoadRemoteImages = viewModel::loadRemoteImages,
         inlinePart = viewModel::inlinePart,
@@ -330,9 +372,13 @@ fun MessageContent(
     actions: MessageActions = MessageActions(),
     onReply: (ReplyKind) -> Unit = {},
     onUnsubscribe: () -> Unit = {},
+    unsubscribeEmail: UnsubscribeEmail? = null,
+    unsubscribeSending: Boolean = false,
     onUnsnooze: () -> Unit = {},
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
+    /** Opens the folder the message was found to have moved to (#979). */
+    onOpenFolder: (Long) -> Unit = {},
 ) {
     Scaffold(
         modifier =
@@ -377,10 +423,26 @@ fun MessageContent(
                 is MessageState.Failed ->
                     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(errorText(state.kind)))
+                            val movedTo = state.movedTo?.let { id -> folders.find { it.id == id } }
+                            if (movedTo != null) {
+                                val name = folderName(movedTo)
+                                val text =
+                                    when (state.kind) {
+                                        SyncErrorKind.MESSAGE_IN_TRASH -> R.string.message_in_trash
+                                        SyncErrorKind.MESSAGE_IN_SPAM -> R.string.message_in_spam
+                                        else -> R.string.message_moved_to
+                                    }
+                                Text(stringResource(text, name))
+                                // Opens that folder's list, never the message there (#979, #980).
+                                TextButton(onClick = { onOpenFolder(movedTo.id) }) {
+                                    Text(stringResource(R.string.message_go_to_folder, name))
+                                }
+                            } else {
+                                Text(stringResource(errorText(state.kind)))
+                            }
                             // Moved or deleted (#748): Back first; Retry stays, as a server hiccup can look the
                             // same (#962 review).
-                            if (state.kind == SyncErrorKind.MESSAGE_GONE) {
+                            if (state.kind in GONE_KINDS) {
                                 TextButton(onClick = onBack) { Text(stringResource(R.string.message_gone_back)) }
                             }
                             TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
@@ -393,6 +455,8 @@ fun MessageContent(
                         inlinePart,
                         onOpenLink,
                         onUnsubscribe,
+                        unsubscribeEmail,
+                        unsubscribeSending,
                         onUnsnooze,
                         onOpenAttachment,
                         onSaveAttachment,
@@ -409,6 +473,8 @@ private fun Message(
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
     onUnsubscribe: () -> Unit,
+    unsubscribeEmail: UnsubscribeEmail?,
+    unsubscribeSending: Boolean,
     onUnsnooze: () -> Unit,
     onOpenAttachment: (AttachmentInfo) -> Unit = {},
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
@@ -417,7 +483,9 @@ private fun Message(
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Headers(message)
         DisplayNameBanner(message.senderCheck?.displayNameWarning)
-        state.unsubscribe?.let { UnsubscribeAction(it, state.unsubscribing, onUnsubscribe) }
+        state.unsubscribe?.let {
+            UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
+        }
         state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
         val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
         if (trackers.isNotEmpty()) TrackersIndicator(trackers)
@@ -834,6 +902,18 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
+private const val MAX_DIRECT_BODY = 200
+
+/** Failures where the message isn't where it was: Back comes first (#748, #979). */
+private val GONE_KINDS =
+    setOf(
+        SyncErrorKind.MESSAGE_GONE,
+        SyncErrorKind.MESSAGE_MOVED,
+        SyncErrorKind.MESSAGE_IN_TRASH,
+        SyncErrorKind.MESSAGE_IN_SPAM,
+    )
 
 /** "Delete this message for good?" for the open message (#1068): it's in Trash, so nothing can undo it. */
 @Composable

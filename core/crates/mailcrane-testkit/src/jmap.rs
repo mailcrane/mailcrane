@@ -656,13 +656,25 @@ fn email_json(e: &Stored) -> Value {
         "id": e.id, "blobId": e.blob_id, "threadId": format!("t-{}", e.id),
         "mailboxIds": mailboxes, "keywords": keywords,
         "size": e.raw.len(), "receivedAt": e.received_at, "sentAt": e.received_at,
-        "messageId": [format!("{}@example.org", e.id)], "inReplyTo": null, "references": null,
+        "messageId": [message_id_of(e)], "inReplyTo": null, "references": null,
         "from": [{"name": null, "email": e.from}], "to": [], "cc": [],
         "subject": e.subject, "hasAttachment": false, "preview": "",
         "header:X-Priority:asText": as_text("X-Priority"),
         "header:Importance:asText": as_text("Importance"),
         "header:Priority:asText": as_text("Priority")
     })
+}
+
+/// An email's Message-ID without angle brackets: the raw message's header when
+/// it has one (so two emails can share it, #979), else one made from its id.
+fn message_id_of(e: &Stored) -> String {
+    let raw = header(&e.raw, "Message-ID");
+    let id = raw.trim().trim_start_matches('<').trim_end_matches('>');
+    if id.is_empty() {
+        format!("{}@example.org", e.id)
+    } else {
+        id.to_owned()
+    }
 }
 
 /// A header's value from a raw message, enough for the fake.
@@ -967,6 +979,31 @@ fn method_responses(
         }, id]),
         "Email/query" if state.emails.is_empty() => {
             json!(["Email/query", {"ids": [], "position": 0, "total": 0}, id])
+        }
+        "Email/query" if args.pointer("/filter/header").is_some() => {
+            // The `header` filter condition (RFC 8621 §4.4.1), for `Message-ID` only: the header holds the value.
+            let wanted = args
+                .pointer("/filter/header/1")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = args
+                .pointer("/filter/header/0")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let ids: Vec<&str> = state
+                .emails
+                .iter()
+                .filter(|e| {
+                    !wanted.is_empty()
+                        && name.eq_ignore_ascii_case("Message-ID")
+                        && format!("<{}>", message_id_of(e)).contains(wanted)
+                })
+                .map(|e| e.id.as_str())
+                .collect();
+            json!(["Email/query", {
+                "accountId": "A1", "queryState": "q1", "canCalculateChanges": false,
+                "position": 0, "ids": ids, "total": ids.len()
+            }, id])
         }
         "Email/query" => {
             let mailbox = args

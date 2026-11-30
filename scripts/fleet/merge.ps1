@@ -31,6 +31,9 @@ It prints the diff's file list first (rule 36). If everything holds it runs
 the merge queue sets the method), or `gh pr merge <n> --squash
 --match-head-commit <head>` into website (no queue there), then prints the
 state GitHub reports, never a fixed line (rule 46).
+`--match-head-commit` binds only the moment auto-merge is switched on: a later
+head (a merge of main) keeps it armed. ci-ok's queue gate checks review and QA
+on the head actually merged (#1111).
 
 Exit codes: 0 queued (or merged), 2 refused (the reason is printed), 1 an
 error (gh failed, or the PR doesn't exist).

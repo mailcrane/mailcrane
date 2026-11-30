@@ -293,6 +293,40 @@ pub async fn query_mailbox(
     })
 }
 
+/// The ids of the account's emails whose `Message-ID` header holds
+/// `message_id` (without angle brackets), at most [`MAX_PAGE`] (RFC 8621
+/// §4.4.1, the `header` filter condition), for following a moved message
+/// (#979). The value is sent as JSON, so it can't change the request.
+pub async fn query_by_message_id(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+    message_id: &str,
+) -> Result<Vec<String>, JmapError> {
+    let calls = [MethodCall {
+        name: "Email/query".into(),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "filter": {"header": ["Message-ID", format!("<{message_id}>")]},
+            "limit": MAX_PAGE,
+        }),
+        id: "q0".into(),
+    }];
+    let args = take(call(session, auth, config, &calls).await?, "q0")?;
+    let ids = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or(JmapError::Malformed)?;
+    if ids.len() > MAX_PAGE as usize {
+        return Err(JmapError::TooLarge);
+    }
+    Ok(ids
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
+}
+
 /// The list properties of these emails (RFC 8621 §4.2), and the email state.
 pub async fn get_emails(
     session: &Session,

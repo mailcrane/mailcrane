@@ -193,7 +193,9 @@ jobs:
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
                 .github/workflows/*) fleet_files=true ;;
-                # CI's own helper scripts (pr_checks.py and the like); their tests run in lint.
+                # CI's own helper scripts; their tests run in lint. pr_checks.py's
+                # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
+                scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
                 scripts/*.py) fleet_files=true ;;
                 */*) other=true ;;
                 *.md) ;;
@@ -218,7 +220,7 @@ jobs:
             # Skipped only for docs, fleet files and android/**.
             windows=false
             if [ "$core" = true ] || [ "$other" = true ]; then windows=true; fi
-            # Its tests only cover scripts/fleet.
+            # Its tests cover scripts/fleet (and pr_checks.py's queue gate).
             fleet="$fleet_scripts"
             if [ "$workflows" = true ]; then fleet=true; fi
           fi
@@ -722,7 +724,8 @@ jobs:
     # shows its own result on the PR.
     needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The queue gate's API calls, with their retries, fit (#1115 review).
+    timeout-minutes: 10
     permissions:
       contents: read
       # To read this run's jobs and name the step that failed (#681).
@@ -730,7 +733,100 @@ jobs:
       # To put that step in ci-ok's own check title, which `gh pr checks`
       # shows (#746). Only this job's check run is written.
       checks: write
+      # The queue gate (#1111) reads the queued PR's labels and files, and its
+      # head's commit statuses. Read only.
+      pull-requests: read
+      statuses: read
     steps:
+      # The queue gate runs main's rules, not the group's: the group commit
+      # holds the PR's own scripts/, and so may base_sha for a PR queued
+      # behind others. main itself, sparse, into its own folder, no token kept.
+      - name: Check out main's scripts for the queue gate
+        if: github.event_name == 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_ref }}
+          sparse-checkout: scripts
+          path: base
+          persist-credentials: false
+
+      # A fleet PR merges only with review's clearance, and for android/ QA's
+      # pass, on the head being merged (#1111, rule 100). merge.ps1 checks
+      # them when it queues, but a later head (a merge of main) keeps
+      # auto-merge armed, and #1088 and #1056 reached the queue on heads
+      # nobody had checked. ci-ok is the required check, so a failure here
+      # takes the group out of the queue. It checks every PR the group holds:
+      # the queue's own entries, read from the merge queue (never guessed from
+      # commits, which a squash queue makes anew), up to and including the
+      # group's PR, so it's safe whatever the queue's merge mode (#1115 review,
+      # the lead: neither can read the ruleset). Each PR that fails is named,
+      # so it's the one taken out even if a neighbour's group takes the blame.
+      # It reads PR data through the API and runs no PR code; main's
+      # pr_checks.py decides. The limit: this step itself is the group's
+      # ci.yml, so a queued PR that edits it can change it in its own group
+      # (the maintainer's list: a required workflow from main). An API error
+      # is retried twice, then fails closed.
+      - name: Queued head is cleared (merge queue)
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          FLEET: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          gate=base/scripts/pr_checks.py
+          if ! grep -q 'queue-gate' "$gate"; then
+            # Only until the PR that adds it has merged.
+            echo "::warning::main's pr_checks.py has no queue-gate yet, so the queue gate is skipped (#1111)."
+            exit 0
+          fi
+          # [refs/heads/]gh-readonly-queue/<base>/pr-<n>-<sha>: the base branch and the group's own PR.
+          if [[ ! "$HEAD_REF" =~ ^(refs/heads/)?gh-readonly-queue/([A-Za-z0-9._/-]+)/pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
+            echo "::error::The merge group's ref isn't a queue ref with a PR number, so the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          base="${BASH_REMATCH[2]}"
+          own="${BASH_REMATCH[3]}"
+          # fetch OUT CMD...: three tries, each writing OUT afresh (an error body never stays in it).
+          fetch() {
+            local out="$1"; shift
+            for wait in ${QUEUE_GATE_WAITS:-10 30 0}; do
+              if "$@" > "$out"; then return 0; fi
+              [ "$wait" = 0 ] || sleep "$wait"
+            done
+            echo "::error::The API didn't answer after three tries, so the queue gate fails closed (#1111)."
+            exit 1
+          }
+          # Every page of a head's statuses, as one array, newest first.
+          statuses() { gh api --paginate "repos/$REPO/commits/$1/statuses?per_page=100" | jq -s add; }
+          # The group's PRs: the queue's entries up to and including its own, in queue order.
+          entries() {
+            gh api graphql -f query='query($o: String!, $n: String!, $b: String!) { repository(owner: $o, name: $n) { mergeQueue(branch: $b) { entries(first: 100) { nodes { position pullRequest { number } } } } } }' \
+              -f o="${REPO%%/*}" -f n="${REPO#*/}" -f b="$base" \
+              --jq '.data.repository.mergeQueue.entries.nodes[] | "\(.position) \(.pullRequest.number)"'
+          }
+          fetch "$RUNNER_TEMP/entries.txt" entries
+          at=$(awk -v n="$own" '$2 == n { print $1 }' "$RUNNER_TEMP/entries.txt")
+          if [[ ! "$at" =~ ^[0-9]+$ ]]; then
+            echo "::error::#$own isn't in the merge queue's entries, so the group's PRs can't be known and the queue gate fails closed (#1111)."
+            exit 1
+          fi
+          prs=$(awk -v at="$at" '$1 <= at { print $2 }' "$RUNNER_TEMP/entries.txt" | grep -E '^[0-9]+$' | sort -un)
+          failed=0
+          for n in $prs; do
+            fetch "$RUNNER_TEMP/pr.json" gh pr view "$n" --repo "$REPO" --json author,labels,files,changedFiles,headRefOid
+            head=$(jq -r .headRefOid "$RUNNER_TEMP/pr.json")
+            if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::#$n's head couldn't be read, so the queue gate fails closed (#1111)."
+              exit 1
+            fi
+            fetch "$RUNNER_TEMP/statuses.json" statuses "$head"
+            echo "#$n head ${head:0:7}"
+            python3 "$gate" queue-gate "$n" "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/statuses.json" "$FLEET" || failed=1
+          done
+          exit "$failed"
+
       # Fails if any job failed or was cancelled, or was skipped although
       # `changes` said this change needs it (or `changes` itself failed).
       - name: Every needed job passed
