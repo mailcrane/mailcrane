@@ -557,9 +557,14 @@ impl Store {
     /// error from it, or from any write, leaves the outbox row as it was.
     ///
     /// Only a queued message when `only_if_queued` (undo send, M4-08: one
-    /// whose sending has started is too late), otherwise any message not
-    /// being sent (edit from the outbox). `None` when there's no such
-    /// message: then nothing changed.
+    /// whose sending has started is too late), otherwise a queued or failed
+    /// one (edit from the outbox): never one being sent or already sent,
+    /// which a stale Outbox list would otherwise send again (#1168 review).
+    /// `None` when there's no such message: then nothing changed.
+    ///
+    /// `draft` runs before the write lock is taken, since it may parse a
+    /// large message: it must only read. A message that changes state
+    /// meanwhile is then simply not taken.
     pub fn outbox_to_draft<E: From<StoreError>>(
         &self,
         id: OutboxId,
@@ -567,23 +572,26 @@ impl Store {
         now: i64,
         draft: impl FnOnce(&OutboxMessage) -> Result<(DraftFields, String), E>,
     ) -> Result<Option<DraftId>, E> {
+        let Some(message) = self.get_outbox(id)? else {
+            return Ok(None);
+        };
+        // Outside the lock: parsing a message of up to 35 MB mustn't keep
+        // sync waiting on its busy timeout (#1168 review). The raw message
+        // never changes once queued, so this stays valid.
+        let (fields, message_id_header) = draft(&message)?;
         // BEGIN IMMEDIATE: a deferred transaction that reads and then
         // deletes fails at once with SQLITE_BUSY if the sender wrote in
         // between, and the message would go out (#1151 review). Dropped
         // without a commit on every early return, which rolls back.
         let tx = self.write_tx()?;
-        let Some(message) = self.get_outbox(id)? else {
-            return Ok(None);
-        };
         let taken = if only_if_queued {
             "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'"
         } else {
-            "DELETE FROM outbox WHERE id = ?1 AND state != 'sending'"
+            "DELETE FROM outbox WHERE id = ?1 AND state IN ('queued', 'failed')"
         };
         if tx.execute(taken, params![id.0]).map_err(StoreError::from)? == 0 {
             return Ok(None);
         }
-        let (fields, message_id_header) = draft(&message)?;
         let draft_id =
             super::drafts::insert_draft(&tx, message.account_id, &fields, &message_id_header, now)?;
         tx.commit().map_err(StoreError::from)?;

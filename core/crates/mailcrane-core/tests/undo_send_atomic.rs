@@ -316,8 +316,9 @@ proptest! {
                 }
                 Op::Edit(i) => {
                     if let Some(m) = pick(&db, i) {
-                        let busy = m.state == OutboxState::Sending;
-                        prop_assert_eq!(Way::Edit.run(&db.store, m.id).expect("edit"), !busy);
+                        // Queued or failed only: never one being sent or a sent record (#1168 review).
+                        let editable = matches!(m.state, OutboxState::Queued | OutboxState::Failed);
+                        prop_assert_eq!(Way::Edit.run(&db.store, m.id).expect("edit"), editable);
                     }
                 }
                 Op::Claim(i) => {

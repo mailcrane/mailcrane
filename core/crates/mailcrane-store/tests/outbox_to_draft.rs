@@ -103,3 +103,35 @@ fn a_message_being_sent_is_left_alone_either_way() -> R {
     assert!(store.list_drafts(account)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_sent_message_cannot_be_edited_or_undone() -> R {
+    // #1168 review: a message whose Sent copy is pending (or one the server
+    // holds) is `sent`; Edit from a stale Outbox list mustn't send it again.
+    let (store, account, id) = store_with_message()?;
+    store.set_outbox_state(id, OutboxState::Sent)?;
+    for only_if_queued in [true, false] {
+        let taken =
+            store.outbox_to_draft(id, only_if_queued, NOW, |m| same_fields(m, "x@example.org"))?;
+        assert_eq!(taken, None);
+    }
+    assert_eq!(
+        store.get_outbox(id)?.map(|m| m.state),
+        Some(OutboxState::Sent)
+    );
+    assert!(store.list_drafts(account)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_message_can_be_edited_but_not_undone() -> R {
+    let (store, account, id) = store_with_message()?;
+    store.set_outbox_state(id, OutboxState::Failed)?;
+    let undone = store.outbox_to_draft(id, true, NOW, |m| same_fields(m, "u@example.org"))?;
+    assert_eq!(undone, None);
+    let edited = store.outbox_to_draft(id, false, NOW, |m| same_fields(m, "e@example.org"))?;
+    assert!(edited.is_some());
+    assert!(store.get_outbox(id)?.is_none());
+    assert_eq!(store.list_drafts(account)?.len(), 1);
+    Ok(())
+}

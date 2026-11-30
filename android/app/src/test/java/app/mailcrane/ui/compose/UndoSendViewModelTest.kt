@@ -175,18 +175,20 @@ class UndoSendViewModelTest {
             assertEquals("no draft made", emptyList<ComposeDraft>(), core.saved)
         }
 
-    /** #1151 review: the message is still queued after a failed Undo, so a second tap tries again. */
+    /**
+     * #1168 review: a failed Undo isn't run again by the snackbar's second ask (#1135), which would otherwise open the
+     * draft after "It will be sent" or say it twice.
+     */
     @Test
-    fun aFailedUndoCanBeTriedAgain() =
+    fun aFailedUndoIsNotRunAgainBySecondAsk() =
         runTest {
             val core = FakeUndoCore(waiting, failure = OutboxFailure.Storage())
             val vm = UndoSendViewModel(core)
             vm.undo(77, 1)
-            vm.resultShown()
             core.failure = null
             vm.undo(77, 1)
-            assertEquals(listOf(UndoResult.Draft(1, 31)), vm.results.value)
-            assertEquals(listOf(waiting), core.saved)
+            assertEquals("one result only", listOf(UndoResult.Failed(1)), vm.results.value)
+            assertEquals("no draft made", emptyList<ComposeDraft>(), core.saved)
         }
 
     /** #1135: the tap's click and the snackbar's coroutine both ask; the message is taken back once. */

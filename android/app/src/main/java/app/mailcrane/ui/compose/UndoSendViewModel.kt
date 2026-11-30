@@ -76,8 +76,9 @@ class UndoSendViewModel
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        // Nothing changed and the message is still queued, so another tap may try again (#1151 review).
-                        undone.remove(outboxId)
+                        // Nothing changed and the message will be sent. The key stays taken: the snackbar's own
+                        // second ask (#1135) mustn't run a second undo, and tapping Undo has dismissed it, so
+                        // there's no retry to allow (#1168 review).
                         UndoResult.Failed(accountId)
                     }
                 _results.update { it + result }
