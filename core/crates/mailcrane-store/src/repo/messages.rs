@@ -115,7 +115,8 @@ impl Store {
     }
 
     /// Every copy [`Store::moved_copy`] would consider, best first: the
-    /// exact-size ones, or else the single one of unknown size. The caller
+    /// exact-size ones, or, when there are none, the single candidate of
+    /// unknown size if it's alone. The caller
     /// tries them in turn, since a stored copy can be stale too (#1030 review:
     /// the gone original itself, still stored, can be a candidate when
     /// following from its copy).
@@ -147,6 +148,9 @@ impl Store {
         if !exact.is_empty() {
             return Ok(exact);
         }
+        // With no exact match, the one copy of unknown size, if it's the only
+        // candidate: Message-ID, From and Date are all sender-written, so it's
+        // never tried beside a copy the size confirms (#986; #1058 review).
         Ok(match candidates.as_slice() {
             [(id, _)] => vec![MessageId(*id)],
             _ => Vec::new(),

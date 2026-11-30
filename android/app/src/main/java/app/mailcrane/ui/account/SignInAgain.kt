@@ -3,7 +3,9 @@ package app.mailcrane.ui.account
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -375,7 +377,8 @@ internal fun UpdatePasswordContent(
         onDismissRequest = { if (!checking) onDismiss() },
         title = { Text(stringResource(R.string.update_password_title)) },
         text = {
-            Column {
+            // Scrolls at large text with the keyboard open, so the long error isn't cut off (#1001, as #594).
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     if (server != null) {
                         stringResource(R.string.update_password_for_on, username, server)

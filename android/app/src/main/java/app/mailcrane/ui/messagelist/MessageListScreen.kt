@@ -2,6 +2,9 @@ package app.mailcrane.ui.messagelist
 
 import android.content.res.Resources
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,6 +69,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -557,8 +562,9 @@ private fun Messages(
             for (entry in threadEntries) {
                 when (entry) {
                     is ListEntry.Header ->
-                        stickyHeader(key = entry.key, contentType = "header") {
-                            DateHeader(entry.group, today, locale)
+                        // Its own keys: switching to the message list replaces its headers, not slides them (#1036 review).
+                        stickyHeader(key = "t-${entry.key}", contentType = "header") {
+                            DateHeader(entry.group, today, locale, slidingHeader(listState, "t-${entry.key}"))
                         }
                     is ListEntry.Row ->
                         item(key = "t${entry.item.threadId}", contentType = "thread") {
@@ -584,7 +590,7 @@ private fun Messages(
                 when (entry) {
                     is ListEntry.Header ->
                         stickyHeader(key = entry.key, contentType = "header") {
-                            DateHeader(entry.group, today, locale)
+                            DateHeader(entry.group, today, locale, slidingHeader(listState, entry.key))
                         }
                     is ListEntry.Row -> {
                         val message = entry.item
@@ -994,3 +1000,46 @@ internal fun swipeA11yLabel(
         SwipeAction.MOVE -> R.string.message_move
         SwipeAction.NONE -> R.string.swipe_none
     }
+
+/**
+ * A date header slides with the rows when one above it leaves or comes back (#1010), but never fades in or out,
+ * and doesn't slide while it is pinned over a later row or pushing the pinned one off the top (they'd part
+ * company). The animation stays attached throughout, with only its placement turned off, so a slide in progress
+ * isn't cut off when pinning changes (#1036 review).
+ */
+@Composable
+private fun LazyItemScope.slidingHeader(
+    listState: LazyListState,
+    key: Any,
+): Modifier {
+    val still by remember(listState, key) {
+        derivedStateOf {
+            val items = listState.layoutInfo.visibleItemsInfo
+            val first = listState.firstVisibleItemIndex
+            val me = items.firstOrNull { it.key == key } ?: return@derivedStateOf false
+            val pinned = items.lastOrNull { it.contentType == "header" && it.index < first }
+            when {
+                me.index < first -> true
+                // The next header after a pinned one, while it pushes that one up.
+                pinned != null -> {
+                    val next = items.firstOrNull { it.contentType == "header" && it.index > pinned.index }
+                    next?.key == key && me.offset < pinned.size
+                }
+                else -> false
+            }
+        }
+    }
+    return Modifier.animateItem(
+        fadeInSpec = null,
+        placementSpec = if (still) null else HEADER_SLIDE,
+        fadeOutSpec = null,
+    )
+}
+
+/** Compose's own placement spring for a lazy item, so headers move as the rows do. */
+private val HEADER_SLIDE =
+    spring(
+        dampingRatio = Spring.DampingRatioNoBouncy,
+        stiffness = Spring.StiffnessMediumLow,
+        visibilityThreshold = IntOffset.VisibilityThreshold,
+    )

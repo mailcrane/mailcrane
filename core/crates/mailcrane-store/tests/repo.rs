@@ -601,3 +601,35 @@ fn downloaded_bodies_can_be_forgotten_except_local_ones() -> R {
     );
     Ok(())
 }
+
+/// #441: which accounts are Gmail for the sender check: signed in with Google, or on Gmail's
+/// IMAP host; never a local-only account.
+#[test]
+fn gmail_accounts_are_recognised_for_the_sender_check() -> R {
+    let s = Store::open_in_memory()?;
+    let mut gmail = account();
+    gmail.imap_host = "IMAP.gmail.com.".into();
+    let by_host = s.insert_account(&gmail)?;
+    let mut other = account();
+    other.email = "b@example.org".into();
+    let plain = s.insert_account(&other)?;
+    let mut google = account();
+    google.email = "c@example.org".into();
+    let by_oauth = s.insert_account(&google)?;
+    s.set_oauth_provider(by_oauth, Some("google"))?;
+    let message = |acc| -> Result<MessageId, Box<dyn std::error::Error>> {
+        let f = s.upsert_folder(&folder(acc, "INBOX"))?;
+        Ok(s.upsert_message_header(&header(f, 1, 10))?)
+    };
+    assert!(s.is_gmail_for_message(message(by_host)?)?);
+    assert!(s.is_gmail_for_message(message(by_oauth)?)?);
+    assert!(!s.is_gmail_for_message(message(plain)?)?);
+    assert!(!s.is_gmail_for_message(MessageId(9999))?);
+    // A local-only account is never Gmail, even with Gmail's host.
+    let mut local = account();
+    local.email = "fixtures@example.org".into();
+    local.imap_host = "imap.gmail.com".into();
+    let local = s.insert_local_account(&local)?;
+    assert!(!s.is_gmail_for_message(message(local)?)?);
+    Ok(())
+}
