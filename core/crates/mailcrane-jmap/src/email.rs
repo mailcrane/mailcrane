@@ -1,7 +1,7 @@
 //! Emails (RFC 8621 §4): listing a mailbox newest first, reading the list
 //! properties, following changes, and downloading the raw message.
 
-use crate::http::{org, send, Auth, ClientConfig};
+use crate::http::{send, sends_blob_credentials, Auth, ClientConfig};
 use crate::request::{call, take, MethodCall};
 use crate::session::Session;
 use crate::JmapError;
@@ -410,19 +410,19 @@ pub fn download_url(session: &Session, blob_id: &str) -> Result<url::Url, JmapEr
         .replace("{blobId}", &enc(blob_id))
         .replace("{name}", "message.eml")
         .replace("{type}", "message%2Frfc822");
-    same_org_url(session, &filled)
+    credential_url(session, &filled)
 }
 
-/// Resolves a server-given URL against the API URL. Templates come from the
-/// server, so credentials only go to the API's own organisation, as for
-/// redirects, and only over `https:`.
-pub(crate) fn same_org_url(session: &Session, given: &str) -> Result<url::Url, JmapError> {
+/// Resolves a server-given template URL against the API URL. Templates come
+/// from the server, so the credentials go only where the entered URL's may
+/// ([`crate::http::sends_credentials`]) or to a blob host a named quirk
+/// allows ([`sends_blob_credentials`], #1172), and only over `https:`.
+pub(crate) fn credential_url(session: &Session, given: &str) -> Result<url::Url, JmapError> {
     let url = session
         .api_url
         .join(given)
         .map_err(|_| JmapError::InvalidUrl)?;
-    let host = |u: &url::Url| org(u.host_str().unwrap_or_default());
-    if url.scheme() != "https" || host(&url) != host(&session.api_url) {
+    if url.scheme() != "https" || !sends_blob_credentials(&session.entered_url, &url) {
         return Err(JmapError::InvalidUrl);
     }
     Ok(url)
@@ -507,18 +507,27 @@ mod tests {
         assert_eq!(parse_emails(&json!({})), Err(JmapError::Malformed));
     }
 
-    #[test]
-    fn download_urls_are_filled_and_encoded() {
-        let session = Session {
-            api_url: url::Url::parse("https://mail.example.org/api/").expect("url"),
-            download_url: "https://mail.example.org/d/{accountId}/{blobId}/{name}?type={type}"
-                .into(),
-            upload_url: String::new(),
+    fn session(entered: &str, api: &str, download: &str, upload: &str) -> Session {
+        Session {
+            entered_url: url::Url::parse(entered).expect("url"),
+            api_url: url::Url::parse(api).expect("url"),
+            download_url: download.into(),
+            upload_url: upload.into(),
             username: String::new(),
             mail_account_id: "A 1".into(),
             state: String::new(),
             max_objects_in_get: None,
-        };
+        }
+    }
+
+    #[test]
+    fn download_urls_are_filled_and_encoded() {
+        let session = session(
+            "https://mail.example.org/.well-known/jmap",
+            "https://mail.example.org/api/",
+            "https://mail.example.org/d/{accountId}/{blobId}/{name}?type={type}",
+            "",
+        );
         assert_eq!(
             download_url(&session, "b/../x").expect("url").as_str(),
             "https://mail.example.org/d/A%201/b%2F..%2Fx/message.eml?type=message%2Frfc822"
@@ -535,39 +544,80 @@ mod tests {
         assert_eq!(download_url(&plain, "b"), Err(JmapError::InvalidUrl));
     }
 
-    /// #1169: a download or upload template on another registrant under a
-    /// multi-part suffix is refused; the same registrant's is allowed.
+    /// #1172 (and #1169): download and upload templates go to the entered
+    /// host, its subdomains or siblings under a suffix we positively know,
+    /// never another registrant or a sibling under an unknown suffix,
+    /// whatever host the API is on.
     #[test]
-    fn templates_stay_with_the_registrant() {
-        let session = Session {
-            api_url: url::Url::parse("https://api.example.com.pl/jmap/").expect("url"),
-            download_url: "https://blobs.other.com.pl/{blobId}".into(),
-            upload_url: "https://blobs.other.com.pl/up/".into(),
-            username: String::new(),
-            mail_account_id: "A1".into(),
-            state: String::new(),
-            max_objects_in_get: None,
-        };
-        assert_eq!(download_url(&session, "b"), Err(JmapError::InvalidUrl));
-        assert_eq!(
-            same_org_url(&session, &session.upload_url),
-            Err(JmapError::InvalidUrl)
+    fn templates_stay_with_the_entered_host() {
+        let entered = "https://example.co.uk/.well-known/jmap";
+        let api = "https://api.example.co.uk/jmap/";
+        let own = session(
+            entered,
+            api,
+            "https://blobs.example.co.uk/{blobId}",
+            "/up/{accountId}/",
         );
-        let uk = Session {
-            api_url: url::Url::parse("https://api.example.co.uk/jmap/").expect("url"),
-            download_url: "https://x.other.co.uk/{blobId}".into(),
-            ..session.clone()
-        };
-        assert_eq!(download_url(&uk, "b"), Err(JmapError::InvalidUrl));
-        let own = Session {
-            download_url: "https://blobs.example.co.uk/{blobId}".into(),
-            upload_url: "https://blobs.example.co.uk/up/".into(),
-            ..uk
-        };
         assert_eq!(
-            download_url(&own, "b").expect("same registrant").as_str(),
+            download_url(&own, "b").expect("a subdomain").as_str(),
             "https://blobs.example.co.uk/b"
         );
-        assert!(same_org_url(&own, &own.upload_url).is_ok());
+        assert_eq!(
+            credential_url(&own, &own.upload_url)
+                .expect("relative")
+                .as_str(),
+            "https://api.example.co.uk/up/%7BaccountId%7D/"
+        );
+        for bad in [
+            "https://x.other.co.uk/{blobId}",
+            "https://co.uk/{blobId}",
+            "https://badexample.co.uk/{blobId}",
+        ] {
+            let s = session(entered, api, bad, bad);
+            assert_eq!(download_url(&s, "b"), Err(JmapError::InvalidUrl), "{bad}");
+            assert_eq!(credential_url(&s, bad), Err(JmapError::InvalidUrl), "{bad}");
+        }
+        // A sibling blob host under a known suffix is the same registrant.
+        let sibling = session(
+            "https://api.example.com/jmap/session",
+            "https://api.example.com/jmap/",
+            "https://blobs.example.com/{blobId}",
+            "https://blobs.example.com/up/",
+        );
+        assert!(download_url(&sibling, "b").is_ok());
+        // Under com.pl, which isn't on our list, it might not be.
+        let narrow = session(
+            "https://api.example.com.pl/jmap/session",
+            "https://api.example.com.pl/jmap/",
+            "https://blobs.example.com.pl/{blobId}",
+            "https://blobs.example.com.pl/up/",
+        );
+        assert_eq!(download_url(&narrow, "b"), Err(JmapError::InvalidUrl));
+        assert_eq!(
+            credential_url(&narrow, &narrow.upload_url),
+            Err(JmapError::InvalidUrl)
+        );
+    }
+
+    /// #1172: Fastmail's downloads on www.fastmailusercontent.com pass
+    /// through the named quirk; the same host for another server doesn't.
+    #[test]
+    fn fastmail_downloads_use_the_named_quirk() {
+        let download = "https://www.fastmailusercontent.com/jmap/download/{accountId}/{blobId}/{name}?type={type}";
+        let fastmail = session(
+            "https://fastmail.com/.well-known/jmap",
+            "https://api.fastmail.com/jmap/api/",
+            download,
+            "https://api.fastmail.com/jmap/upload/{accountId}/",
+        );
+        assert!(download_url(&fastmail, "b").is_ok());
+        assert!(credential_url(&fastmail, &fastmail.upload_url).is_ok());
+        let other = session(
+            "https://example.org/.well-known/jmap",
+            "https://example.org/api/",
+            download,
+            "",
+        );
+        assert_eq!(download_url(&other, "b"), Err(JmapError::InvalidUrl));
     }
 }

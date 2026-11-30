@@ -30,7 +30,8 @@ pub fn generate() -> Result<TestTls, String> {
 
 fn make() -> Result<TestTls, String> {
     let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["localhost".into()]).map_err(|error| error.to_string())?;
+        generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .map_err(|error| error.to_string())?;
     TestTls::from_der(cert.der().to_vec(), signing_key.serialize_der())
 }
 

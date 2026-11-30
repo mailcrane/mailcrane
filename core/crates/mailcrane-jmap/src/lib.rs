@@ -12,9 +12,9 @@ pub mod actions;
 pub mod email;
 mod error;
 mod http;
-// One copy of the organisational-domain lists, shared with mailcrane-mime
-// without a dependency on it (#1169).
 pub mod mailbox;
+// One copy of the public-suffix lists, shared with mailcrane-mime without a
+// dependency on it (#1169, #1172).
 #[path = "../../mailcrane-mime/src/org.rs"]
 mod org;
 pub mod push;
@@ -28,7 +28,7 @@ pub use email::{
     EmailPage, JmapAddress, JmapEmail,
 };
 pub use error::JmapError;
-pub use http::{Auth, ClientConfig, MAX_RESPONSE_BYTES};
+pub use http::{Auth, ClientConfig, ServerQuirk, MAX_RESPONSE_BYTES};
 pub use mailbox::{
     create_mailbox, destroy_mailbox, get_mailboxes, update_mailbox, JmapMailbox, MailboxRole,
     MailboxSetError,

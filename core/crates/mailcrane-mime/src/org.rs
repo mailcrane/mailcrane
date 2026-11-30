@@ -1,17 +1,24 @@
-//! The organisational domain of a host, approximated without the Public
-//! Suffix List and failing closed (#1169, #1167): when a host's last two
-//! labels are a multi-part public suffix (`co.uk`, `com.pl`), two
-//! registrants under it are different organisations.
+//! Registrable domains without the Public Suffix List (#1169, #1172).
+//!
+//! [`known_registrable_domain`] decides where JMAP credentials may go, and
+//! fails closed: it names a host's registrable domain only when the suffix
+//! above it is one we positively know (a TLD in [`SINGLE_LABEL_TLDS`], or a
+//! suffix in [`TWO_LABEL_SUFFIXES`]), and `None` otherwise, so an unknown
+//! suffix such as `biz.pl`, `ca.us` or `xx.yy` never joins two registrants.
+//!
+//! The sender checks in `auth.rs` still use their own `org_domain`, which
+//! shares [`TWO_LABEL_SUFFIXES`] from here; #1167 switches them over to
+//! this file.
 //!
 //! This file has no dependencies: `mailcrane-jmap`, which doesn't depend on
-//! this crate, includes the same file (`#[path]`), so the sender checks and
-//! the decision where JMAP credentials go use one copy of the lists.
+//! this crate, includes the same file (`#[path]`), so both crates read one
+//! copy of the lists.
 //!
-//! Known gap: private-section suffixes that aren't listed (`github.io`,
-//! `blogspot.com`, `herokuapp.com`, `uk.com`) count as ordinary domains, so
-//! two sites under one of them are one organisation. Bundling the Public
-//! Suffix List would close it; that's a new dependency (the maintainer's
-//! call).
+//! Known gap: private-section suffixes under a listed TLD or suffix
+//! (`eu.org`, `uk.com`, `blogspot.com`, `service.gov.uk`) count as ordinary
+//! registrable domains, so two sites under one of them are one registrant.
+//! Bundling the Public Suffix List would close it; that's a new dependency
+//! (the maintainer's call).
 
 /// Public suffixes with two labels that are common in mail. A domain
 /// directly under one of these is an organisational domain of its own.
@@ -21,87 +28,109 @@ pub const TWO_LABEL_SUFFIXES: &[&str] = &[
     "co.kr", "com.ar", "com.tw",
 ];
 
-/// Second-level labels that registries use as public suffixes under a
-/// country's two-letter TLD (`com.pl`, `co.il`, `gov.au`, `ac.jp`, `go.jp`).
-/// A fixed list, not "any short label": `dhl.de` or `ibm.fr` are registrants,
-/// not suffixes.
-pub const GENERIC_SECOND_LABELS: &[&str] = &[
-    "com", "net", "org", "edu", "gov", "mil", "ac", "co", "ne", "or", "go", "gob", "nom", "id",
-    "ltd", "sch", "gv",
+/// Top-level domains with no public suffix below them in the Public Suffix
+/// List's ICANN section, so every name directly under one is a registrant.
+/// Each was checked against that list; a TLD is added only after the same
+/// check (`fr`, `se`, `int` or `me` have suffixes below them, so they aren't
+/// here).
+pub const SINGLE_LABEL_TLDS: &[&str] = &[
+    "com", "net", "org", "edu", "gov", "mil", "info", "biz", "app", "dev", "de", "nl", "ch", "eu",
 ];
 
-/// Whether `suffix` (two labels, any case, no trailing dot) is a multi-part
-/// public suffix: listed in [`TWO_LABEL_SUFFIXES`], or a generic
-/// second-level label under a two-letter TLD.
-pub fn is_multi_part_suffix(suffix: &str) -> bool {
-    let s = suffix.to_ascii_lowercase();
-    let Some((sld, tld)) = s.split_once('.') else {
-        return false;
-    };
-    if tld.contains('.') {
-        return false;
-    }
-    TWO_LABEL_SUFFIXES.contains(&s.as_str())
-        || (tld.len() == 2
-            && tld.bytes().all(|b| b.is_ascii_lowercase())
-            && GENERIC_SECOND_LABELS.contains(&sld))
-}
-
-/// The organisational domain of `host` (RFC 7489 §3.2), lowercase and
-/// without a trailing dot: the last two labels, or three when the last two
-/// are a multi-part public suffix. An IP address is its own organisation,
-/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`).
-pub fn org_domain(host: &str) -> String {
-    let d = host.trim_end_matches('.').to_ascii_lowercase();
+/// The registrable domain of `host`, lowercase and without a trailing dot,
+/// but only when the public suffix above it is positively known (#1172): a
+/// name directly under a TLD in [`SINGLE_LABEL_TLDS`], or directly under a
+/// suffix in [`TWO_LABEL_SUFFIXES`]. `None` for anything else: an IP
+/// address, a bare suffix, an empty label, or a suffix we don't know, which
+/// may hide more labels (`a.biz.pl` is a registrant, not part of `biz.pl`).
+pub fn known_registrable_domain(host: &str) -> Option<String> {
+    let d = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     if d.trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
         .is_ok()
     {
-        return d;
+        return None;
     }
     let labels: Vec<&str> = d.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
     let n = labels.len();
-    let take = if n >= 3 && is_multi_part_suffix(&labels[n - 2..].join(".")) {
-        3
-    } else {
-        2
-    };
-    labels[n.saturating_sub(take)..].join(".")
+    let last = |k: usize| labels.get(n.checked_sub(k)?..).map(|l| l.join("."));
+    if last(2).is_some_and(|s| TWO_LABEL_SUFFIXES.contains(&s.as_str())) {
+        return last(3);
+    }
+    if last(1).is_some_and(|t| SINGLE_LABEL_TLDS.contains(&t.as_str())) {
+        return last(2);
+    }
+    None
 }
 
 #[cfg(test)]
 mod org_tests {
     use super::*;
 
+    /// #1172: a registrable domain only under a suffix we positively know.
     #[test]
-    fn multi_part_suffixes() {
-        for s in [
-            "co.uk", "CO.UK", "com.pl", "co.il", "gov.au", "ac.jp", "go.jp", "com.vn",
+    fn registrable_domains_only_under_known_suffixes() {
+        let r = |h: &str| known_registrable_domain(h);
+        assert_eq!(r("jmap.Example.COM.").as_deref(), Some("example.com"));
+        assert_eq!(r("example.com").as_deref(), Some("example.com"));
+        assert_eq!(r("a.b.example.co.uk").as_deref(), Some("example.co.uk"));
+        assert_eq!(r("mail.dhl.de").as_deref(), Some("dhl.de"));
+        // A bare suffix, an unknown suffix, unknown TLDs, IPs and malformed names.
+        for none in [
+            "com",
+            "co.uk",
+            "api.a.biz.pl",
+            "a.biz.pl",
+            "a.xx.yy",
+            "x.a.ca.us",
+            "x.a.com.pl",
+            "api.id.me",
+            "www.fastmail.fr",
+            "localhost",
+            "10.0.0.1",
+            "[::1]",
+            "",
+            ".",
+            "a..com",
+            "example.com..",
         ] {
-            assert!(is_multi_part_suffix(s), "{s}");
-        }
-        // Registrants under a ccTLD, a generic TLD, and malformed input.
-        for s in [
-            "dhl.de", "ibm.fr", "abc.de", "com.com", "co.uk.x", "pl", "", ".", "com.p1",
-        ] {
-            assert!(!is_multi_part_suffix(s), "{s}");
+            assert_eq!(r(none), None, "{none}");
         }
     }
 
-    #[test]
-    fn organisational_domains() {
-        assert_eq!(org_domain("api.fastmail.com"), "fastmail.com");
-        assert_eq!(org_domain("Mail.Example.CO.UK."), "example.co.uk");
-        assert_eq!(org_domain("x.a.com.pl"), "a.com.pl");
-        assert_eq!(org_domain("a.com.pl"), "a.com.pl");
-        assert_eq!(org_domain("com.pl"), "com.pl");
-        assert_eq!(org_domain("mail.dhl.de"), "dhl.de");
-        assert_eq!(org_domain("localhost"), "localhost");
-        assert_eq!(org_domain("10.0.0.1"), "10.0.0.1");
-        assert_eq!(org_domain("[::1]"), "[::1]");
-        for odd in ["", ".", "..", "a..b", "1.2.3.4.5"] {
-            let _ = org_domain(odd);
+    proptest::proptest! {
+        /// #1169, #1172: for every listed suffix S and labels a != b, x.a.S
+        /// is a.S's, and y.b.S is another registrant's. Under a suffix we
+        /// don't list (a generic label under `.pl`), there's no answer.
+        #[test]
+        fn registrants_under_a_suffix_differ(
+            i in 0usize..64,
+            a in "[a-z0-9]{1,12}",
+            b in "[a-z0-9]{1,12}",
+            x in "[a-z0-9]{1,12}",
+            y in "[a-z0-9]{1,12}",
+        ) {
+            match TWO_LABEL_SUFFIXES.get(i).or(SINGLE_LABEL_TLDS.get(i.saturating_sub(TWO_LABEL_SUFFIXES.len()))) {
+                Some(s) => {
+                    let ra = known_registrable_domain(&format!("{x}.{a}.{s}"));
+                    proptest::prop_assert_eq!(ra.clone(), Some(format!("{a}.{s}")));
+                    if a != b {
+                        proptest::prop_assert_ne!(ra, known_registrable_domain(&format!("{y}.{b}.{s}")));
+                    }
+                }
+                None => {
+                    for sld in ["com", "biz", "co", "gov"] {
+                        proptest::prop_assert_eq!(
+                            known_registrable_domain(&format!("{x}.{a}.{sld}.pl")),
+                            None
+                        );
+                    }
+                }
+            }
         }
     }
 }
