@@ -94,7 +94,7 @@ try {
         '{"context":"mailbot-review/cleared","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]')
     Test-Merge 'another context is not a clearance' (New-Pr) 2 "review hasn't cleared" -Statuses '[{"context":"ci/other","state":"success","created_at":"2026-11-28T20:00:00Z","creator":{"login":"fleet-account"}}]'
     # Into website: the build check, only site files, squash-merged.
-    Test-Merge 'website: outside the site' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'core/x.rs')) 2 'outside website/ and docs/changelog.d/ \(core/x.rs\)' -Statuses $cleared
+    Test-Merge 'website: outside the site' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'core/x.rs')) 2 'outside website/, docs/changelog.d/ and \.github/workflows/website\.yml \(core/x.rs\)' -Statuses $cleared
     Test-Merge 'website: no build check' (New-Pr -Base 'website' -Files @('website/index.html')) 2 'build on the head is missing'
     Test-Merge 'website: merged' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', 'docs/changelog.d/9.docs.md')) 0 'is merged' -State '{"state":"MERGED","mergeQueueEntry":null,"autoMergeRequest":null}'
     $call = Get-Content -LiteralPath (Join-Path $dir 'merged.txt') -ErrorAction SilentlyContinue
@@ -103,10 +103,13 @@ try {
         $failed++
     }
     # #1145: the site's own build workflow (only on the website branch) may change with the site; no other workflow.
-    Test-Merge 'website: the site build workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 0 'passes every check \(dry run' -Extra @('-DryRun')
-    Test-Merge 'website: another workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/ci.yml')) 2 'outside website/ and docs/changelog.d/ \(\.github/workflows/ci\.yml\)'
-    Test-Merge 'website: a lookalike path' (New-Pr -Base 'website' -Checks 'build' -Files @('.github/workflows/website.yml.bak')) 2 'outside website/ and docs/changelog.d/'
-    Test-Merge 'main: the site build workflow is unaffected' (New-Pr -Files @('.github/workflows/website.yml', 'docs/changelog.d/1145.internal.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    # Its own build check can't vouch for it, so only the lead's -AllowWorkflow lets it merge (auto-queue never does).
+    Test-Merge 'website: the site build workflow, by the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 0 'passes every check \(dry run' -Extra @('-DryRun', '-AllowWorkflow')
+    Test-Merge 'website: the site build workflow, without the lead' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/website.yml')) 2 'the lead reads it and merges with -AllowWorkflow'
+    Test-Merge 'website: another workflow' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html', '.github/workflows/ci.yml')) 2 'and \.github/workflows/website\.yml \(\.github/workflows/ci\.yml\)' -Extra @('-AllowWorkflow')
+    Test-Merge 'website: a lookalike path' (New-Pr -Base 'website' -Checks 'build' -Files @('.github/workflows/website.yml.bak')) 2 'website\.yml \(\.github/workflows/website\.yml\.bak\)' -Extra @('-AllowWorkflow')
+    Test-Merge 'website: another case is outside' (New-Pr -Base 'website' -Checks 'build' -Files @('Website/index.html')) 2 '\(Website/index\.html\)'
+    Test-Merge 'website: a cut-short file list' (New-Pr -Base 'website' -Checks 'build' -Files @('website/index.html') -ChangedFiles 120) 2 "more than the 1 gh listed"
     # #647: every "Depends on" number must be a merged PR or a closed issue.
     # #981: no self-review line, no queue; docs-only PRs are exempt; the template's placeholder isn't a value.
     Test-Merge 'no self-review line' (New-Pr -Body "Closes #50`nOwner: mailbot.dev1") 2 "its body has no 'Self-review: done"

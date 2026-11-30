@@ -22,7 +22,9 @@ Read-only except the final `gh pr merge`. In order, it refuses when:
    unresolved;
 4. its diff touches `android/` without QA's `mailbot-qa/passed` status
    on the head (rule 53, #762; the labels are display); into website, anything outside `website/` and
-   `docs/changelog.d/` but the site's own build, `.github/workflows/website.yml` (#1145);
+   `docs/changelog.d/` but the site's own build, `.github/workflows/website.yml` (#1145), and that only
+   with -AllowWorkflow (the file makes the `build` check that gates the PR, so its check can't vouch for
+   it), or a file list gh cut short;
 5. the head isn't -ReviewedHead (the commit review cleared), which is
    required.
 
@@ -52,7 +54,10 @@ param(
     [Parameter(Mandatory)] [string] $ReviewedHead,
     [string] $Repo = 'mailcrane/mailcrane',
     # Check everything, print what it would do, and don't queue.
-    [switch] $DryRun
+    [switch] $DryRun,
+    # Into website: the lead has read a change to .github/workflows/website.yml and lets it merge (#1145).
+    # auto-queue never passes it, so a change to the site's build never merges on its own `build` check.
+    [switch] $AllowWorkflow
 )
 
 # Not 'Stop': in Windows PowerShell that turns any stderr line from gh into a
@@ -206,17 +211,26 @@ if ([int]$threads -gt 0) { Exit-Refused "$threads review thread(s) are unresolve
 #    website branch (GitHub reads it from there), so a change to it can only merge this way (#1145). android/
 #    needs QA (rule 53). Both are checked against the files, not the title.
 if ($website) {
+    # Case-sensitive, as the branch's paths are (#1145 self-review).
     $outside = @($files | Where-Object {
-            $_ -notlike 'website/*' -and $_ -notlike 'docs/changelog.d/*' -and $_ -cne '.github/workflows/website.yml'
+            $_ -cnotlike 'website/*' -and $_ -cnotlike 'docs/changelog.d/*' -and $_ -cne '.github/workflows/website.yml'
         })
     if ($outside.Count -gt 0) {
-        Exit-Refused "it goes into website but changes $($outside.Count) file(s) outside website/ and docs/changelog.d/ ($($outside[0]))."
+        Exit-Refused "it goes into website but changes $($outside.Count) file(s) outside website/, docs/changelog.d/ and .github/workflows/website.yml ($($outside[0]))."
+    }
+    # gh lists at most 100 files: the rule above can't vouch for files it didn't see.
+    if ([int]$info.changedFiles -gt $files.Count) {
+        Exit-Refused "it goes into website and changes $($info.changedFiles) files, more than the $($files.Count) gh listed, so the site-only rule can't be checked."
+    }
+    # The workflow makes the `build` check this merge trusts, so its own check can't vouch for a change to it.
+    if (-not $AllowWorkflow -and ($files -ccontains '.github/workflows/website.yml')) {
+        Exit-Refused "it changes .github/workflows/website.yml, the site's build, whose own build check can't vouch for it: the lead reads it and merges with -AllowWorkflow."
     }
 }
 $android = @($files | Where-Object { $_ -like 'android/*' })
 # gh lists at most 100 files: a list cut short (changedFiles above the files listed) may hide android/ ones,
 # so it needs QA too, as auto-queue's re-check counts it (#1111), or a PR would be queued and dequeued in
-# turn. Never into website, whose rule above keeps a PR to website/ and changelog fragments.
+# turn. Never into website, whose rule above refuses a cut-short list.
 $cutShort = -not $website -and [int]$info.changedFiles -gt $files.Count
 if ($android.Count -gt 0 -or $cutShort) {
     # QA's pass on this exact head (#762): a label belongs to the PR, not to the commit QA tested.
