@@ -368,7 +368,9 @@ root=`$(git rev-parse --show-toplevel)
 script="`$root/scripts/fleet/prepush.sh"
 # A branch from before the script existed has nothing to run.
 [ -f "`$script" ] || exit 0
-exec sh "`$script"
+# git's arguments (the remote's name and URL) go on, so prepush.sh knows it's the hook and reads the pushed
+# refs on stdin only then (#1146).
+exec sh "`$script" "`$@"
 "@
 $hookPath = Join-Path (& git -C $root rev-parse --path-format=absolute --git-common-dir) 'hooks\pre-push'
 $hookState = if (-not (Test-Path $hookPath)) {

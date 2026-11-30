@@ -16,17 +16,24 @@
 # MAILCRANE_PREPUSH_FORCE=1 overrides, for a fix review asked for.
 #
 # Usage: scripts/fleet/prepush.sh [base]   (base defaults to origin/main)
+# As the git pre-push hook it gets git's two arguments, the remote's name and URL, and the pushed refs on
+# stdin; only then is stdin read (#1146: a run by hand, in the background or by an agent may have an open
+# stdin pipe that never closes, and reading it would wait forever).
 set -eu
 
+hook=0
+[ "$#" -eq 2 ] && hook=1
+
 # Rule 130 (#1051): one read of each pushed branch's newest CI run. As the git
-# pre-push hook, the branches are the refs git is pushing (on stdin): a tag or
-# a branch deletion checks nothing. Run by hand, it's the checked-out branch.
+# pre-push hook (two arguments), the branches are the refs git is pushing (on
+# stdin): a tag or a branch deletion checks nothing. Run by hand, it's the
+# checked-out branch, and stdin is never read (#1146).
 # A run that can't be read (no gh, no network, a detached HEAD) never blocks.
 if [ "${MAILCRANE_PREPUSH_FORCE:-}" != 1 ]; then
     gh_cmd=${PREPUSH_GH:-gh}
     branches=""
     had_refs=0
-    if [ ! -t 0 ]; then
+    if [ "$hook" = 1 ]; then
         while read -r _lref lsha rref _rsha; do
             [ -n "${rref:-}" ] || continue
             had_refs=1
@@ -59,7 +66,8 @@ KTLINT_VERSION=1.5.0
 KTLINT_SHA256=a27854622198800f50971a049dcdba38f2105d47e7e7258786c7d28045c5735d
 KTLINT_URL="https://repo1.maven.org/maven2/com/pinterest/ktlint/ktlint-cli/$KTLINT_VERSION/ktlint-cli-$KTLINT_VERSION-all.jar"
 
-base=${1:-origin/main}
+# The hook's arguments are the remote, not a base.
+if [ "$hook" = 1 ]; then base=origin/main; else base=${1:-origin/main}; fi
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
