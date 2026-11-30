@@ -102,6 +102,7 @@ import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.compose.ComposePrefill
@@ -213,34 +214,34 @@ fun MessageScreen(
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { viewModel.markReadAfterDelay() }
         }
     }
-    LaunchedEffect(viewModel) {
-        viewModel.effects.collect { effect ->
-            when (effect) {
-                MessageEffect.Close -> back()
-                is MessageEffect.Left -> left(effect.messageId)
-                is MessageEffect.ActionRefused ->
-                    snackbar.showSnackbar(
-                        resources.getString(
-                            when (effect.reason) {
-                                ActionRefusal.NO_ARCHIVE_FOLDER -> R.string.action_no_archive_folder
-                                ActionRefusal.ALREADY_ARCHIVED -> R.string.conversation_already_archived
-                                ActionRefusal.CANNOT_SNOOZE -> R.string.snooze_no_message_id
-                                ActionRefusal.WAKING -> R.string.snooze_waking_try_again
-                                ActionRefusal.LEAVING_WHILE_WAKING -> R.string.action_waking
-                                ActionRefusal.FAILED -> R.string.action_not_applied
-                            },
-                        ),
-                    )
-                is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
-                is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
-                is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
-                is MessageEffect.Unsubscribed ->
-                    snackbar.showSnackbar(
-                        resources.getString(
-                            if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed,
-                        ),
-                    )
-            }
+    // Held until acted on (#1149): a notice cut short by a rotation shows again on the next screen, while what
+    // navigates or opens another app happens exactly once.
+    CollectPending(viewModel.effects, once = { it.onlyOnce }) { effect ->
+        when (effect) {
+            MessageEffect.Close -> back()
+            is MessageEffect.Left -> left(effect.messageId)
+            is MessageEffect.ActionRefused ->
+                snackbar.showSnackbar(
+                    resources.getString(
+                        when (effect.reason) {
+                            ActionRefusal.NO_ARCHIVE_FOLDER -> R.string.action_no_archive_folder
+                            ActionRefusal.ALREADY_ARCHIVED -> R.string.conversation_already_archived
+                            ActionRefusal.CANNOT_SNOOZE -> R.string.snooze_no_message_id
+                            ActionRefusal.WAKING -> R.string.snooze_waking_try_again
+                            ActionRefusal.LEAVING_WHILE_WAKING -> R.string.action_waking
+                            ActionRefusal.FAILED -> R.string.action_not_applied
+                        },
+                    ),
+                )
+            is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
+            is MessageEffect.OpenLink -> openLink(context, Uri.parse(effect.url))
+            is MessageEffect.OpenUnsubscribePage -> openLink(context, Uri.parse(effect.url))
+            is MessageEffect.Unsubscribed ->
+                snackbar.showSnackbar(
+                    resources.getString(
+                        if (effect.success) R.string.unsubscribe_done else R.string.unsubscribe_failed,
+                    ),
+                )
         }
     }
     // Attachments (M2-04): open in another app (asking first for risky types) or save a copy.

@@ -25,6 +25,8 @@ import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.first
+import app.mailcrane.ui.components.taken
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -559,6 +561,26 @@ class MessageListViewModelTest {
         }
 
     @Test
+    fun aTooLateNoticeIsHeldUntilAScreenHasShownIt() =
+        runTest {
+            // #1149: with no screen to take it (one torn down by a rotation), the notice waits for the next one.
+            val core = FakeMailbox(stored = 3).apply { undoResult = false }
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.undo(1)
+            assertEquals(
+                listOf(app.mailcrane.R.string.swipe_undo_too_late),
+                vm.notices.items.value
+                    .map { it.value },
+            )
+            assertEquals(app.mailcrane.R.string.swipe_undo_too_late, vm.notices.first())
+            assertTrue(
+                "shown once, then gone",
+                vm.notices.items.value
+                    .isEmpty(),
+            )
+        }
+
+    @Test
     fun undoTooLateAndRefusedSwipesAreExplained() =
         runTest {
             val core = FakeMailbox(stored = 3).apply { undoResult = false }
@@ -650,7 +672,11 @@ class MessageListViewModelTest {
                         )
                 }
             val vm = MessageListViewModel(core, FakeAppSettings(), UNIFIED_FOLDER_ID, TestUndoClock())
-            val reported = vm.accountFailures.take(2).toList()
+            val reported =
+                vm.accountFailures
+                    .taken()
+                    .take(2)
+                    .toList()
             assertEquals(
                 listOf(
                     AccountSyncFailure(1, "a.user@example.com", SyncErrorKind.SIGN_IN_AGAIN),

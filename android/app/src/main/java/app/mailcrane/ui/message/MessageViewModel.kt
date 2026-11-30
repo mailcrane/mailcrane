@@ -28,6 +28,7 @@ import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.MARK_READ_DELAY_MS
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.undoTimeLeft
 import app.mailcrane.ui.compose.ComposePrefill
@@ -41,7 +42,6 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -50,7 +50,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -59,6 +58,12 @@ import kotlinx.coroutines.sync.withLock
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
+    /**
+     * Whether acting on it twice would be wrong (it navigates, or opens compose or another app), so the screen acts
+     * on it exactly once; a snackbar is shown again rather than lost if a rotation cuts it short (#1149).
+     */
+    val onlyOnce: Boolean get() = this !is ActionRefused && this !is Unsubscribed
+
     /** The message was marked unread or snoozed: close it. */
     data object Close : MessageEffect
 
@@ -273,10 +278,8 @@ class MessageViewModel
         /** The link waiting for the user's confirmation, if any. */
         val linkPreview: StateFlow<LinkPreview?> = _linkPreview.asStateFlow()
 
-        private val _effects = Channel<MessageEffect>(Channel.BUFFERED)
-
-        /** Closing the screen, or explaining a refused action. */
-        val effects: Flow<MessageEffect> = _effects.receiveAsFlow()
+        /** Closing the screen, or explaining a refused action; held until the screen has acted on it (#1149). */
+        val effects = PendingEvents<MessageEffect>()
 
         private var remoteAllowed = false
         private var markedRead = false
@@ -352,7 +355,7 @@ class MessageViewModel
                     core.snoozeInfo(messageId)
                 } catch (_: SnoozeFailure.NotFound) {
                     // The wake landed and took this row with it: the message is back in its folder.
-                    _effects.send(MessageEffect.Close)
+                    effects.post(MessageEffect.Close)
                     return
                 } catch (_: SnoozeFailure) {
                     return
@@ -551,7 +554,7 @@ class MessageViewModel
                     val offer = UndoOffer(id, swipe, offeredAt)
                     val left = undoTimeLeft(offeredAt, clock.now(), UNDO_WINDOW_MS)
                     if (left > 0) handOff.handToList(offer, accountId)
-                    _effects.send(MessageEffect.Left(id))
+                    effects.post(MessageEffect.Left(id))
                 } catch (e: ActionFailure) {
                     leaving = false
                     refused(e)
@@ -621,13 +624,13 @@ class MessageViewModel
                             val left = if (ok) null else it.unsubscribe?.copy(oneClick = false)
                             _state.value = it.copy(unsubscribing = false, unsubscribe = left)
                         }
-                        _effects.send(MessageEffect.Unsubscribed(ok))
+                        effects.post(MessageEffect.Unsubscribed(ok))
                     }
                 }
                 UnsubscribeMethod.EMAIL -> {
                     val m = info.mailto ?: return
                     viewModelScope.launch {
-                        _effects.send(
+                        effects.post(
                             MessageEffect.ComposeUnsubscribe(
                                 ComposePrefill(
                                     to = m.address,
@@ -640,7 +643,7 @@ class MessageViewModel
                 }
                 UnsubscribeMethod.WEB -> {
                     val url = info.webUrl ?: return
-                    viewModelScope.launch { _effects.send(MessageEffect.OpenUnsubscribePage(url)) }
+                    viewModelScope.launch { effects.post(MessageEffect.OpenUnsubscribePage(url)) }
                 }
                 null -> {}
             }
@@ -668,7 +671,7 @@ class MessageViewModel
             viewModelScope.launch {
                 try {
                     block()
-                    _effects.send(MessageEffect.Close)
+                    effects.post(MessageEffect.Close)
                 } catch (e: SnoozeFailure) {
                     val reason =
                         when (e) {
@@ -678,7 +681,7 @@ class MessageViewModel
                         }
                     // Waking: the message now shows as waking, with snoozing disabled until it lands.
                     if (e is SnoozeFailure.Waking) snoozeRefresh.trySend(Unit)
-                    _effects.send(MessageEffect.ActionRefused(reason))
+                    effects.post(MessageEffect.ActionRefused(reason))
                 }
             }
         }
@@ -758,7 +761,7 @@ class MessageViewModel
                     } else {
                         core.applyAction(id, action)
                     }
-                    if (effect != null) _effects.send(effect)
+                    if (effect != null) effects.post(effect)
                 } catch (e: ActionFailure) {
                     if (effect is MessageEffect.Left) leaving = false
                     onRefused()
@@ -778,7 +781,7 @@ class MessageViewModel
                 }
             // Waking: the message now shows as waking, with these actions disabled until it lands.
             if (e is ActionFailure.Waking) snoozeRefresh.trySend(Unit)
-            _effects.send(MessageEffect.ActionRefused(reason))
+            effects.post(MessageEffect.ActionRefused(reason))
         }
 
         /**
@@ -820,7 +823,7 @@ class MessageViewModel
         ) {
             val scheme = url.substringBefore(':', "").lowercase()
             if (scheme != "http" && scheme != "https") {
-                if (scheme == "mailto") _effects.trySend(MessageEffect.OpenLink(url))
+                if (scheme == "mailto") effects.post(MessageEffect.OpenLink(url))
                 return
             }
             val target = linkToOpen(url)
@@ -833,7 +836,7 @@ class MessageViewModel
             if (stop) {
                 _linkPreview.value = LinkPreview(target, check)
             } else {
-                _effects.trySend(MessageEffect.OpenLink(target))
+                effects.post(MessageEffect.OpenLink(target))
             }
         }
 
@@ -841,7 +844,7 @@ class MessageViewModel
         fun openPreviewedLink() {
             val preview = _linkPreview.getAndUpdate { null } ?: return
             if (LinkWarning.UnsupportedScheme !in preview.check.warnings) {
-                _effects.trySend(MessageEffect.OpenLink(preview.url))
+                effects.post(MessageEffect.OpenLink(preview.url))
             }
         }
 
