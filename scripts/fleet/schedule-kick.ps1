@@ -15,6 +15,9 @@ its last success is stale. The cron stays as the backup.
 | advisories.yml  | the newest success finished over 120 min ago, or none        | 30 min                   |
 | nightly.yml     | never dispatched; a MISSED row after 04:00 UTC with no success created today (UTC) | n/a |
 
+For board-sync only its `schedule` and `workflow_dispatch` runs count (#1203): a run started by a PR or
+issue event writes at most 5 items, so it doesn't make the 60-write backstop look fresh.
+
 The stale times are the cron period plus one more period, so a run that is only late isn't doubled. The
 nightly publishes a test-build pre-release, and no agent publishes anything without the maintainer
 (AGENTS.md, nightly.yml's header), so a missed nightly is only reported.
@@ -51,7 +54,10 @@ $Now = $Now.ToUniversalTime()
 
 $jobs = @(
     # Stale = the cron period plus one more, so a run that is only late isn't doubled.
-    [pscustomobject]@{ Workflow = 'board-sync.yml'; Name = 'BOARD-SYNC'; StaleMinutes = 35; GapMinutes = 10; StuckMinutes = 60; Daily = $false; CanDispatch = $true },
+    # Only its cron and dispatched runs count (#1203): a run started by a PR or issue event writes at most 5,
+    # so it doesn't stand in for the 60-write backstop, and frequent merges mustn't keep that from running.
+    # 100 runs, not 20, so a busy hour of event runs can't push every cron and dispatched run off the list.
+    [pscustomobject]@{ Workflow = 'board-sync.yml'; Name = 'BOARD-SYNC'; StaleMinutes = 35; GapMinutes = 10; StuckMinutes = 60; Daily = $false; CanDispatch = $true; Events = @('schedule', 'workflow_dispatch'); Limit = 100 },
     [pscustomobject]@{ Workflow = 'advisories.yml'; Name = 'ADVISORIES'; StaleMinutes = 120; GapMinutes = 30; StuckMinutes = 60; Daily = $false; CanDispatch = $true },
     # The nightly's cron is 02:30 UTC; 04:00 leaves it time to start. It publishes a pre-release, so it is
     # reported, never dispatched (AGENTS.md: publishing is the maintainer's call).
@@ -114,8 +120,8 @@ $script:flagged = 0
 foreach ($job in $jobs) {
     try {
       & {
-        $text = Invoke-GhCall $gh @('run', 'list', '--repo', $Repo, '--workflow', $job.Workflow, '--limit', '20',
-            '--json', 'status,conclusion,createdAt,updatedAt')
+        $text = Invoke-GhCall $gh @('run', 'list', '--repo', $Repo, '--workflow', $job.Workflow, '--limit', "$(if ($job.PSObject.Properties['Limit']) { $job.Limit } else { 20 })",
+            '--json', 'status,conclusion,createdAt,updatedAt,event')
         $runs = $null
         # Windows PowerShell's ConvertFrom-Json emits a JSON list as one object: the ForEach-Object unrolls it.
         if ($null -ne $text) { try { $runs = @(($text | ConvertFrom-Json) | ForEach-Object { $_ }) } catch { $runs = $null } }
@@ -123,6 +129,7 @@ foreach ($job in $jobs) {
             Write-Output "$($job.Name) WARNING: can't read $($job.Workflow)'s runs; nothing dispatched."
             return
         }
+        if ($job.PSObject.Properties['Events']) { $runs = @($runs | Where-Object { "$($_.event)" -in $job.Events }) }
         $decision = Get-KickDecision $job $runs $Now
         if ($decision.Failing) { Write-Output $decision.Failing; $script:flagged++ }
         if ($decision.Stuck) { Write-Output $decision.Stuck; $script:flagged++ }
