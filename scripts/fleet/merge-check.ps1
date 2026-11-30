@@ -107,9 +107,17 @@ if (-not $Head) {
     if ($null -eq (Invoke-Git @('fetch', '--quiet', $remote, "+refs/pull/$Pr/head:refs/merge-check/pr-$Pr"))) { Exit-Error "the PR head couldn't be fetched" }
     if ($null -eq (Invoke-Git @('fetch', '--quiet', $remote, (($Main -split '/', 2)[1])))) { Exit-Error "$Main couldn't be fetched" }
     # The reviewed commit, by SHA, when it isn't here: a force-push may have left it reachable only on
-    # GitHub (#1078). A full SHA is needed to fetch one.
-    if (-not (Resolve-Commit $ReviewedHead) -and $ReviewedHead -match '^[0-9a-fA-F]{40}$') {
-        Invoke-Git @('fetch', '--quiet', $remote, $ReviewedHead) | Out-Null
+    # GitHub (#1078). Fetching needs the full SHA, so a short one is expanded through GitHub first
+    # (#1103 review).
+    if (-not (Resolve-Commit $ReviewedHead)) {
+        $full = $ReviewedHead
+        if ($full -notmatch '^[0-9a-fA-F]{40}$') {
+            $full = "$(& $gh api "repos/$Repo/commits/$ReviewedHead" --jq .sha 2>$null)".Trim()
+        }
+        if ($full -match '^[0-9a-fA-F]{40}$') {
+            Invoke-Git @('fetch', '--quiet', $remote, $full) | Out-Null
+            if (Resolve-Commit $full) { $ReviewedHead = $full }
+        }
     }
 }
 
@@ -130,18 +138,21 @@ $kind = if ($headSha -eq $reviewed) { 'none' } elseif (Test-Ancestor $reviewed $
 
 if ($kind -eq 'rebase') {
     $versionText = if ($env:MERGE_CHECK_GIT_VERSION) { $env:MERGE_CHECK_GIT_VERSION } else { Get-First (Invoke-Git @('version')) }
-    if ($versionText -match '(\d+)\.(\d+)') {
-        $gitMajor, $gitMinor = [int]$Matches[1], [int]$Matches[2]
-        if ($gitMajor -lt 2 -or ($gitMajor -eq 2 -and $gitMinor -lt 40)) {
-            Exit-Error "$versionText is older than 2.40, which checking a rebase needs (git merge-tree --merge-base)"
-        }
+    if ($versionText -notmatch '(\d+)\.(\d+)') {
+        # Unreadable: no telling whether --merge-base works (#1103 review).
+        Exit-Error "can't read git's version ('$versionText'); checking a rebase needs git 2.40 or later"
+    }
+    $gitMajor, $gitMinor = [int]$Matches[1], [int]$Matches[2]
+    if ($gitMajor -lt 2 -or ($gitMajor -eq 2 -and $gitMinor -lt 40)) {
+        Exit-Error "$versionText is older than 2.40, which checking a rebase needs (git merge-tree --merge-base)"
     }
     $bOld = Get-First (Invoke-Git @('merge-base', $reviewed, $mainSha))
     $bNew = Get-First (Invoke-Git @('merge-base', $headSha, $mainSha))
     if (-not $bOld -or -not $bNew) { Exit-Error "the reviewed commit or the head shares no history with $Main" }
     $onto = $bNew
-    # The report: the commit lines only, not the patches' differences under them.
-    $rdText = Invoke-Git @('range-diff', '--no-color', "$bOld..$reviewed", "$bNew..$headSha")
+    # The report: the commit lines only (--no-patch: no patches' differences to compute or to scan,
+    # where an inner line could look like a commit line; #1103 review).
+    $rdText = Invoke-Git @('range-diff', '--no-color', '--no-patch', "$bOld..$reviewed", "$bNew..$headSha")
     $paired = @()
     foreach ($line in @("$rdText" -split "`n")) {
         if ($line -match '^\s*(\d+|-):\s+(\S+)\s+([=!<>])\s+(\d+|-):\s+(\S+)') {
@@ -155,6 +166,9 @@ if ($kind -eq 'rebase') {
     $first = $chain | Where-Object { $c = $_; @($paired | Where-Object { $c.StartsWith($_) }).Count -gt 0 } | Select-Object -First 1
     if ($first) {
         $base = Get-First (Invoke-Git @('rev-parse', "$first^"))
+        # The commit it was rebased onto, for the report and review's clear.ps1 note: B_new is the
+        # newest main merged in, which differs after a rebase and a later merge (#1103 review).
+        if ($base) { $onto = $base }
         if ($base -and -not (Test-Ancestor $base $mainSha)) {
             $verdict = 'EDITED'
             $why += "rebased onto $(& $short $base), which isn't on $Main"
@@ -162,7 +176,10 @@ if ($kind -eq 'rebase') {
     }
     $mt = if ($RepoDir) { @('-C', $RepoDir) } else { @() }
     $expected = @(& git @mt merge-tree --write-tree --name-only --no-messages "--merge-base=$bOld" $reviewed $bNew 2>$null)
-    $conflict = ($LASTEXITCODE -ne 0)
+    # merge-tree exits 1 on a conflict; anything else is an error, not a hand resolution (#1103 review).
+    $mtExit = $LASTEXITCODE
+    if ($mtExit -ne 0 -and $mtExit -ne 1) { Exit-Error "git merge-tree failed (exit $mtExit) replaying $(& $short $reviewed) onto $(& $short $bNew)" }
+    $conflict = ($mtExit -eq 1)
     $expectedTree = if ($expected.Count -gt 0) { "$($expected[0])".Trim() } else { '' }
     $actualTree = Get-First (Invoke-Git @('rev-parse', "$headSha^{tree}"))
     if ($conflict) {

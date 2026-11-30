@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
 Tests merge-check.ps1 (#717) on a scratch git repository: a clean merge of main is UNEDITED, a hand-edited
-merge is EDITED and names its file, two merges in a row are walked, a rebase is EDITED, a crafted merge
+merge is EDITED and names its file, two merges in a row are walked, a crafted merge
 with the right parents but another tree is EDITED, and a branch that undoes a main commit through a merge
 is flagged REVERTS. A rebase (#1078) is checked against the mechanical rebase (`merge-tree --merge-base`):
 clean, squashed or followed by a merge of main it's UNEDITED; with a hand-resolved conflict, an extra
@@ -160,11 +160,11 @@ try {
     # A rebase that resolved a conflict by hand: R changes shared.txt's first line, which main 3 changed.
     G switch -q -c rc $main1 | Out-Null
     Write-File 'shared.txt' "line 1 by the pr`nline 2`n"
-    $Rc = Commit 'pr touches shared'
+    $rcReviewed = Commit 'pr touches shared'
     G switch -q -c rcRebased main | Out-Null
     Write-File 'shared.txt' "line 1 fixed on main, and by the pr`nline 2`n"
     $rcH = Commit 'pr touches shared'
-    $r = Run $rcH $Rc
+    $r = Run $rcH $rcReviewed
     Check ($r.Code -eq 1 -and $r.Out -match 'conflicts, resolved by hand in: shared\.txt') "R5 a hand-resolved rebase conflict is EDITED and names shared.txt (got: $($r.Out))"
 
     # A rebase onto another PR's branch: EDITED, its base isn't on main.
@@ -202,6 +202,10 @@ try {
     $r = Run $twice $reviewed
     Remove-Item Env:MERGE_CHECK_GIT_VERSION
     Check ($r.Code -eq 0) 'R9 a merge needs no newer git'
+    $env:MERGE_CHECK_GIT_VERSION = 'git version unknown'
+    $r = Run $rA $rTwo
+    Remove-Item Env:MERGE_CHECK_GIT_VERSION
+    Check ($r.Code -eq 2 -and $r.Out -match "can't read git's version") "R9 an unreadable git version is exit 2 for a rebase (got: $($r.Out))"
 
     # Read-only for a rebase too.
     $before = "$(G rev-parse HEAD) $(G branch --show-current)"
@@ -217,6 +221,7 @@ try {
     $rE = "$(G rev-parse HEAD)".Trim()
     $r = Run $rE $rTwo
     Check ($r.Code -eq 0 -and $r.Out -match 'UNEDITED') "R11 a rebase then a clean merge of main is UNEDITED (got: $($r.Out))"
+    Check ($r.Out -match "rebase onto $($main3.Substring(0, 7))") "R11 names the commit it was rebased onto (main 3), not the newest main merged in (got: $($r.Out))"
 
     # 9. -Json for review's routine: clearable only for UNEDITED without REVERTS.
     $j = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check -Head $twice -ReviewedHead $reviewed -Main main -RepoDir $repo -Json 2>$null | ConvertFrom-Json
