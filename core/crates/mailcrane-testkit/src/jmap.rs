@@ -125,6 +125,7 @@ struct State {
     refused: BTreeSet<String>,
     /// Blobs whose download answers HTTP 403 (#814).
     refused_blobs: BTreeSet<String>,
+    lost_blobs: BTreeSet<String>,
     /// Whether uploads answer HTTP 403 (#814).
     refuse_uploads: bool,
     /// Whether API requests answer HTTP 403, as for a refused account (#886).
@@ -494,6 +495,13 @@ impl FakeJmap {
     /// refusing that one file would (RFC 8620 §6.2, #814).
     pub fn refuse_download(&self, blob_id: &str) {
         lock(&self.state).refused_blobs.insert(blob_id.to_owned());
+    }
+
+    /// From now on, downloading blob `blob_id` answers HTTP 404 while the
+    /// email itself stays listed and unchanged, as a lagging replica would
+    /// (#1026: one missing download isn't proof the email is gone).
+    pub fn lose_blob(&self, blob_id: &str) {
+        lock(&self.state).lost_blobs.insert(blob_id.to_owned());
     }
 
     /// From now on, every upload answers HTTP 403 (RFC 8620 §6.1, #814).
@@ -1091,6 +1099,9 @@ async fn jmap_response(
             let state = lock(&config.state);
             if blob.is_some_and(|b| state.refused_blobs.contains(b)) {
                 return Ok(reply(StatusCode::FORBIDDEN, String::new(), None));
+            }
+            if blob.is_some_and(|b| state.lost_blobs.contains(b)) {
+                return Ok(reply(StatusCode::NOT_FOUND, String::new(), None));
             }
             let raw = state
                 .emails

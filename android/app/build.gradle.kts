@@ -148,6 +148,12 @@ android {
         unitTests.all {
             it.maxHeapSize = "1g"
             it.maxParallelForks = 1
+            // A failure's message in the CI log, not just its line: assertAccessible lists every problem in
+            // it, and CI keeps no test reports (#1048).
+            it.testLogging {
+                events("failed")
+                exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+            }
         }
     }
 

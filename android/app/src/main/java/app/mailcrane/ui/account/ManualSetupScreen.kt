@@ -65,6 +65,7 @@ import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.ui.theme.outlinedButtonBorder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -279,6 +280,8 @@ internal fun ManualFormContent(
                 OutlinedButton(
                     onClick = actions.onSignInWithGoogle,
                     enabled = enabled,
+                    // The 3:1 outline the other setup buttons have (WCAG 1.4.11, #395, #1001).
+                    border = outlinedButtonBorder(enabled),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.setup_google_sign_in)) }
             }

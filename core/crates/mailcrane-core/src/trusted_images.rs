@@ -13,7 +13,7 @@
 //! domains as A-labels, and CR, LF, NUL or more than [`MAX_VALUE_LEN`]
 //! characters refused. Nothing about the list is logged.
 
-use mailcrane_mime::auth::{parse, summarize, trusted_results_with, AuthResult};
+use mailcrane_mime::auth::{parse, summarize, AuthResult};
 use mailcrane_mime::ParsedMessage;
 use mailcrane_store::{AccountId, Store, StoreError, TrustKind, TrustedImageSender};
 
@@ -91,12 +91,23 @@ pub fn image_trust_offer(
     parsed: &ParsedMessage,
     provider_authserv_id: Option<&str>,
 ) -> Option<TrustOffer> {
+    image_trust_offer_for(parsed, provider_authserv_id, false)
+}
+
+/// [`image_trust_offer`] for an account that may be Gmail (#441): the trusted
+/// header is chosen as the sender check chooses it
+/// (`crate::phishing::trusted_header`), so the chip and trusted images agree.
+pub fn image_trust_offer_for(
+    parsed: &ParsedMessage,
+    provider_authserv_id: Option<&str>,
+    gmail: bool,
+) -> Option<TrustOffer> {
     let [from] = parsed.from.as_slice() else {
         return None;
     };
     let address = normalize(TrustKind::Address, &from.email)?;
     let domain = address.rsplit_once('@')?.1.to_owned();
-    let header = trusted_results_with(&parsed.trace, provider_authserv_id)?;
+    let header = crate::phishing::trusted_header(&parsed.trace, provider_authserv_id, gmail)?;
     let auth = summarize(header, &domain);
     let same = |d: &Option<String>| {
         d.as_deref()
@@ -131,7 +142,18 @@ pub fn images_allowed(
     parsed: &ParsedMessage,
     provider_authserv_id: Option<&str>,
 ) -> Result<bool, StoreError> {
-    match image_trust_offer(parsed, provider_authserv_id) {
+    images_allowed_for(store, account, parsed, provider_authserv_id, false)
+}
+
+/// [`images_allowed`] for an account that may be Gmail (#441).
+pub fn images_allowed_for(
+    store: &Store,
+    account: AccountId,
+    parsed: &ParsedMessage,
+    provider_authserv_id: Option<&str>,
+    gmail: bool,
+) -> Result<bool, StoreError> {
+    match image_trust_offer_for(parsed, provider_authserv_id, gmail) {
         Some(offer) => store.image_sender_trusted(account, &offer.address, &offer.domain),
         None => Ok(false),
     }

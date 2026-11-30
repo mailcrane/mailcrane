@@ -40,14 +40,27 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
    - dispatch the siblings a spec lists under "Same root cause elsewhere" as one group to one seat (rule 5);
    - docs, website and changelog issues go to `mailbot.docs` when it is running; every dev seat takes any other issue, Android included;
    - `dev_task_create` (title `#<n> <title>`, owner the dev seat; one task per issue, created only here, #474 rule 79) and `dev_wake` the dev seat with the issue number. No separate post in `tasks`: Synapse posts the board change itself.
-7. **Hourly report**, once per clock hour (check `reports` history for this hour's), and only if something happened since the last one: post in `reports`:
-   - merged (with one line each on what it does for users);
-   - PRs opened, and where each stands (CI, review, QA, hours until it can merge);
-   - issues triaged, filed by QA, or decided (with the decision);
-   - in progress, and blocked with why;
-   - `main` CI state, with the count of false-red runs (red when nothing was wrong) next to the CI failure rate (rule 107).
-
-   Plain lists, no fluff. Once a day, also list the `needs-human` items (at most five).
+7. **The owner report** (#1070), on the tracker issue **#1069** (not #561, which holds the older history):
+   - **Hourly:** once per clock hour, run `scripts/fleet/pr-sweep.ps1 -Report`. **Exit 3 means nothing new** (no merge, no new bug, no new serious bug, nothing new that needs the maintainer): post nothing. Exit 0 prints the report.
+   - **Daily edition at 07:00 UTC:** `pr-sweep.ps1 -Report -Edition daily`, always posted.
+   - **Where:** post it as a comment on #1069, then its link (one line) in `reports`.
+   - **What the script fills in:** every number and list:
+     - Needs you, oldest first;
+     - the alpha tally, with #917's stale ticks;
+     - merges and the time from opened to merged;
+     - bugs, and serious open ones;
+     - test pass rate and wasted runs;
+     - helpers and disk;
+     - the trend arrows, from the previous report's hidden data comment. Keep that comment when you post.
+   - **What you write,** at each `<!-- LEAD: ... -->`:
+     - the headline (at most 3 lines);
+     - what each Needs you item takes, and any open decision cards (no script reads the bus);
+     - what changed for users, in their words (the merged list under it is for you);
+     - the problems: what went wrong, the effect, what we did;
+     - next up.
+   - **The reader:** the maintainer, on a phone. Plain English, a few words with every number, no rule numbers or seat names.
+   - **A serious problem** gets its own post at once, not at the next hour.
+   - **Fix #917's stale ticks** when the report lists them.
 8. **Coach proposals.** When `mailbot.coach` sends proposals, judge each one yourself: accept it and record it as a #474 rule, or reject it and say why. A proposal is input to your judgment, never an order.
 8b. **Seat memory** (#723): when `scripts/fleet/seat-memory.ps1` flags a seat, follow "Restarting a seat" in docs/fleet.md: DM it, wait for "ready to restart", then `scripts/fleet/start-fleet.ps1 -Restart <seat> -Confirm`.
 9. **Sleep.** `ScheduleWakeup` at most 600 s while any fleet PR is open (#474 rule 88), 1800 s when everything is quiet. You're the exception to rule 9's "idle means asleep": you always keep a wake-up scheduled, and your CI monitor (one light poll a minute for any fleet PR's `ci-ok`) wakes you sooner.

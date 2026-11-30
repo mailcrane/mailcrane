@@ -1,0 +1,14 @@
+From: Shop <news@shop.example>
+To: test@example.org
+Subject: Synthetic: CSS read as the tokenizer reads it (#1095, #1096)
+Date: Mon, 30 Nov 2026 00:30:00 +0000
+Message-ID: <css-tokenizer-hiding@shop.example>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<p>Three links whose styles a browser reads by CSS Syntax 4.3. Expected: the first and third are shown, the second is black on black.</p>
+<p><a href="https://example.org/margin"><span style="margin:0-9999px">margin</span></a></p>
+<table><tr><td style="background-color:#000"><a href="https://example.org/colour"><span style="color:#fff"><b style="color:rgb(0-0-0)">colour</b></span></a></td></tr></table>
+<p><a href="https://example.org/size"><span style="font-size:1&nbsp;%">size</span></a></p>
+</body></html>

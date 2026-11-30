@@ -877,12 +877,26 @@ fn an_image_shrunk_by_its_own_style_in_any_unit_is_a_tracker() {
         );
         assert_eq!(out.trackers_removed, 1, "{style}: {}", out.html);
     }
-    // A fractional size attribute too (#1013 review).
-    let out = run(
-        "<img src=\"https://t.example.net/p.gif\" width=\"0.5\" height=\"0.5\">",
-        true,
-    );
-    assert_eq!(out.trackers_removed, 1, "{}", out.html);
+    // A fractional size attribute too (#1013 review), read by HTML's dimension rules, which ignore
+    // what follows the number (#1100 review: `0.5&nbsp;` is still 0.5px).
+    for size in ["0.5", "0.5&nbsp;", " 1px", "2pt", "+1", "1.", "0.5\u{2003}"] {
+        let out = run(
+            &format!(
+                "<img src=\"https://t.example.net/p.gif\" width=\"{size}\" height=\"{size}\">"
+            ),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 1, "{size:?}: {}", out.html);
+    }
+    for size in ["3", "1%", "x1", ""] {
+        let out = run(
+            &format!(
+                "<img src=\"https://img.example.net/p.gif\" width=\"{size}\" height=\"{size}\">"
+            ),
+            true,
+        );
+        assert_eq!(out.trackers_removed, 0, "{size:?}: {}", out.html);
+    }
     // A larger `min-` wins over a tiny `max-`, and a `%` height can resolve to `auto` (#1013 review).
     for style in ["max-width:0;min-width:600px", "height:0%", "max-height:0%"] {
         let out = run(
@@ -929,5 +943,86 @@ fn the_hidden_image_fixture_keeps_no_hiding_style() -> R {
         assert!(!out.html.contains(hiding), "{hiding}: {}", out.html);
     }
     assert_eq!(out.trackers_removed, 1, "the image shrunk by its own style");
+    Ok(())
+}
+
+/// #1095: a `margin` side without a space before a negative number. The
+/// sanitiser drops the declaration (`pulls_out_of_reach`), so the reader sees
+/// the text and the link check reads it as shown: today's safe outcome.
+#[test]
+fn sanitize_drops_a_margin_without_spaces_and_shows_its_text() {
+    let out = run(
+        r#"<a href="https://example.org/"><p style="margin:0-9999px">x</p></a>"#,
+        false,
+    );
+    assert!(!out.html.contains("margin"), "{}", out.html);
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("x"),
+        "{:?}",
+        out.links
+    );
+}
+
+/// #1095 (same root cause): `rgb(0-0-0)` is black to a browser (CSS Syntax
+/// §4.3), and the sanitiser keeps it, so black-on-black link text counts as
+/// hidden; the full text still goes to the link check as the second part.
+/// Not confirmed in a WebView: it rests on the tokenizer rules.
+#[test]
+fn sanitize_reads_a_colour_without_separators_as_the_browser_does() {
+    let out = run(
+        r#"<table><tr><td style="background-color:#000"><a href="https://example.org/"><span style="color:#fff"><b style="color:rgb(0-0-0)">x</b></span></a></td></tr></table>"#,
+        false,
+    );
+    assert!(out.html.contains("rgb(0-0-0)"), "kept: {}", out.html);
+    let text = out
+        .links
+        .first()
+        .map(|l| l.text.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        text,
+        format!("{}x", mailcrane_mime::LINK_TEXT_PARTS),
+        "nothing visible, then the full text"
+    );
+}
+
+/// #1096: `&nbsp;` in the middle of a value comes back as U+00A0, which
+/// isn't CSS whitespace: `1 %` (with U+00A0) is no font size, so the text
+/// is shown.
+#[test]
+fn sanitize_a_unicode_space_inside_a_font_size_is_no_size() {
+    let out = run(
+        r#"<a href="https://example.org/"><span style="font-size:1&nbsp;%">x</span></a>"#,
+        false,
+    );
+    assert_eq!(
+        out.links.first().map(|l| l.text.as_str()),
+        Some("x"),
+        "shown, no second part: {:?} / {}",
+        out.links,
+        out.html
+    );
+}
+
+/// #1095/#1096, AGENTS.md section 7: the fixture with all three tokenizer cases, through the
+/// sanitiser: a margin without spaces is dropped (shown), `rgb(0-0-0)` is black on black (hidden,
+/// with the full text second), and `font-size:1&nbsp;%` is no size (shown).
+#[test]
+fn the_css_tokenizer_fixture_reads_as_a_browser_does() -> R {
+    let body = layout_fixture("css-tokenizer-hiding.eml")?;
+    let out = run(&body, false);
+    assert!(!out.html.contains("margin:"), "{}", out.html);
+    let text = |href: &str| {
+        out.links
+            .iter()
+            .find(|l| l.href == href)
+            .map(|l| l.text.clone())
+            .unwrap_or_default()
+    };
+    let sep = mailcrane_mime::LINK_TEXT_PARTS;
+    assert_eq!(text("https://example.org/margin"), "margin");
+    assert_eq!(text("https://example.org/colour"), format!("{sep}colour"));
+    assert_eq!(text("https://example.org/size"), "size");
     Ok(())
 }

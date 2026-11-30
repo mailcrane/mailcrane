@@ -52,7 +52,7 @@ PR bodies follow the template, tick **AI-assisted** with `Claude Code (<model>)`
 
 | Seat | Role file | Worktree | Job |
 |---|---|---|---|
-| `mailbot.lead` | `.claude/agents/mailcrane-lead.md` | the main checkout (read-only) | Watches GitHub, triages, decides, dispatches, merges, writes the hourly report |
+| `mailbot.lead` | `.claude/agents/mailcrane-lead.md` | the main checkout (read-only) | Watches GitHub, triages, decides, dispatches, merges, writes the owner report (#1069) |
 | `mailbot.dev1`, `mailbot.dev2`, `mailbot.dev3` | `.claude/agents/mailcrane-dev.md` | `.worktrees/dev1`, `.worktrees/dev2`, `.worktrees/dev3` | One issue at a time, from claim to ready PR, Android and emulator work included |
 | `mailbot.review` | `.claude/agents/mailcrane-review.md` | `.worktrees/review` | Code review of every `fleet` PR marked ready |
 | `mailbot.qa` | `.claude/agents/mailcrane-qa.md` | `.worktrees/qa` | Emulator checks and screenshots of UI PRs; exploratory passes that file bugs |
@@ -121,7 +121,7 @@ Triage: the spec seat reads each unlabelled issue and the code, and writes the s
 | `build` | CI results on agent PRs and on `main` |
 | `qa` | QA results, screenshots (`dev_send_file`), new bugs filed |
 | `alerts` | `main` is red, a flaky test, a seat stuck for over an hour |
-| `reports` | The lead's hourly report (only for hours with activity) |
+| `reports` | The owner report's link when it's posted on #1069 (hourly only when something changed, plus the 07:00 UTC daily edition; `pr-sweep.ps1 -Report`, #1070) |
 
 Plain channel posts do not reach the maintainer's phone. When they must act, use `dev_notify_human` (or `dev_ask` for a choice).
 
