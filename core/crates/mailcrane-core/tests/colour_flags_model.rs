@@ -188,7 +188,8 @@ struct Harness {
     db: Option<rusqlite::Connection>,
     /// How far the model's clock is ahead of the real one (#1129).
     ahead: Duration,
-    /// Connections that logged out cleanly: the server ended their session.
+    /// Connections whose session the server ended: a clean logout, or a drop before the
+    /// upgrade's restart (#1230).
     logged_out: BTreeSet<i64>,
     /// Connections dropped without LOGOUT, with the model's clock at the drop: half-open on the
     /// server until its autologout, at least 30 minutes later (RFC 9051 §5.4).
@@ -479,6 +480,15 @@ impl Harness {
         for c in 0..2 {
             self.close(c, false).await;
         }
+        // The upgrade is a restart: copies from before 0038 count as kept by an earlier run,
+        // which the code takes as ended 30 minutes after this process's first connection
+        // (`earlier_run_ended`). That clock is per process and isn't restarted here, so it can
+        // already be past, and the earlier run's half-open sessions must be past the server's
+        // autologout too; otherwise one of them still shows a session-only keyword to a new
+        // connection, which proves nothing (#1230).
+        self.imap.mailbox().server_autologout().await;
+        let dropped = std::mem::take(&mut self.dropped_at);
+        self.logged_out.extend(dropped.into_keys());
         self.store = None;
         self.db = None;
         {

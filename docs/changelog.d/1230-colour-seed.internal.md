@@ -1,0 +1,1 @@
+The colour-flag model test's upgrade from schema 37 now ends the half-open sessions of the run before it, as a real restart does, so a seed that saw an earlier run's session-only keyword no longer fails (#1230).
