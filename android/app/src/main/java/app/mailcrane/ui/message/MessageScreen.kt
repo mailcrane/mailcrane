@@ -831,15 +831,16 @@ private fun ReplyButtonContent(
                     Text(text, modifier = Modifier.padding(start = REPLY_GAP))
                 }
             } else {
+                // Wrapping between words at full size reads better than shrinking (#1127 self-review): only a word
+                // that doesn't fit on its own shrinks the label. Read here: maxWidth isn't reachable inside Column.
+                val longestWord =
+                    remember(text, style, measurer, density) {
+                        text.split(' ').maxOf { measurer.measure(it, style).size.width }
+                    }
+                val wordsFit = with(density) { longestWord.toDp() } <= maxWidth
                 Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    // Wrapping between words at full size reads better than shrinking (#1127 self-review): only a
-                    // word that doesn't fit on its own shrinks the label.
-                    val longestWord =
-                        remember(text, style, measurer, density) {
-                            text.split(' ').maxOf { measurer.measure(it, style).size.width }
-                        }
-                    if (with(density) { longestWord.toDp() } <= maxWidth) {
+                    if (wordsFit) {
                         Text(text, textAlign = TextAlign.Center)
                     } else {
                         ShrunkLabel(text, style, onCut)
