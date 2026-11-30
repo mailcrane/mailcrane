@@ -731,6 +731,36 @@ class MessageListViewModelTest {
             assertEquals(listOf(offer.messageIds), core.undoBulkCalls)
         }
 
+    /** #1135: asked twice for one offer (the tap's click, then the snackbar's coroutine), Undo runs once. */
+    @Test
+    fun aSwipesUndoAskedTwiceRunsOnceAndIsNoLongerOffered() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.swipe(summary(2), SwipeAction.ARCHIVE)
+            val offer = vm.undoOffer.value!!
+            vm.undoOnce(offer)
+            vm.undoOnce(offer)
+            assertEquals(listOf(2L), core.undoAsked)
+            assertNull("not offered again after a rotation", vm.undoOffer.value)
+        }
+
+    @Test
+    fun aBulkUndoAskedTwiceRunsOnce() =
+        runTest {
+            val core = FakeMailbox(stored = 3)
+            val vm = MessageListViewModel(core, FakeAppSettings(), FOLDER, TestUndoClock())
+            vm.toggleMessage(3)
+            vm.toggleMessage(2)
+            vm.bulk(BulkAction.ARCHIVE)
+            val offer = vm.bulkOffer()
+            core.undoBulkResult = BulkUndo(2u, 0u)
+            vm.undoOnce(offer)
+            vm.undoOnce(offer)
+            assertEquals(listOf(offer.messageIds), core.undoBulkCalls)
+            assertNull(vm.undoOffer.value)
+        }
+
     @Test
     fun undoThatCameTooLateForSomeSaysSo() =
         runTest {

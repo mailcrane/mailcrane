@@ -25,7 +25,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -81,6 +80,7 @@ import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.EmptyFolderState
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
@@ -167,12 +167,8 @@ fun MessageListScreen(
             offers = viewModel.undoOffer,
             timeLeft = viewModel::undoTimeLeft,
             show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
-            onUndo = { offer ->
-                when (offer) {
-                    is UndoOffer -> viewModel.undo(offer.messageId)
-                    is BulkUndoOffer -> viewModel.undoBulk(offer.messageIds)
-                }
-            },
+            // Once per offer: the tap's click may have undone it already (#1135).
+            onUndo = viewModel::undoOnce,
             onDone = viewModel::undoOfferDone,
             dismissShowing = snackbar::dismissShownUndo,
         )
@@ -310,6 +306,7 @@ fun MessageListScreen(
         state = state,
         title = title,
         snackbar = snackbar,
+        onUndoTapped = { if (it is ListUndoOffer) viewModel.undoOnce(it) },
         onRefresh = viewModel::refresh,
         onLoadMore = viewModel::loadMore,
         onOpenMessage = onOpenMessage,
@@ -338,6 +335,8 @@ fun MessageListContent(
     title: String,
     snackbar: SnackbarHostState,
     onRefresh: () -> Unit,
+    /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
+    onUndoTapped: (offer: Any) -> Unit = {},
     onLoadMore: () -> Unit,
     onOpenMessage: (Long) -> Unit = {},
     onOpenFolders: (() -> Unit)? = null,
@@ -395,7 +394,7 @@ fun MessageListContent(
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         floatingActionButton = {
             if (onCompose != null && fabShown) {
                 val label = stringResource(R.string.compose_fab)
@@ -812,7 +811,7 @@ internal suspend fun showListUndo(
                 resources.getQuantityString(bulkUndoLabel(offer.kind), count, count)
             }
         }
-    return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs)
+    return snackbar.showUndo(text, resources.getString(R.string.undo_send_undo), timeLeftMs, offer)
 }
 
 /** Whether swiping [action] takes the message out of the list it's in (archive, delete). */

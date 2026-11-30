@@ -14,7 +14,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,7 +49,9 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
@@ -154,6 +155,9 @@ class ConversationViewModel
 
         private var loading: Job? = null
 
+        // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
+        private val undone = RecentKeys<UndoOffer>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -187,6 +191,17 @@ class ConversationViewModel
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
+
+        /**
+         * The snackbar's Undo for [offer], run once however often it's asked: the tap's click asks first, so a
+         * rotation in the same frame can't lose it, and the snackbar's coroutine asks again when not cancelled
+         * (#1135). [offer] is no longer offered, so the screen after a rotation doesn't show it again.
+         */
+        fun undoOnce(offer: UndoOffer) {
+            if (!undone.add(offer)) return
+            offerDone(offer)
+            undo(offer.messageId)
+        }
 
         /**
          * Runs [action] on [message] through the core, as a swipe in the list does. Move asks for a folder.
@@ -384,7 +399,8 @@ fun ConversationScreen(
             offers = viewModel.undo.map { it.offer }.distinctUntilChanged(),
             timeLeft = viewModel::undoTimeLeft,
             show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
-            onUndo = { viewModel.undo(it.messageId) },
+            // Once per offer: the tap's click may have undone it already (#1135).
+            onUndo = viewModel::undoOnce,
             onDone = viewModel::offerDone,
             dismissShowing = snackbar::dismissShownUndo,
         )
@@ -419,6 +435,7 @@ fun ConversationScreen(
                 onSwipe = viewModel::swipe,
             ),
         snackbar = snackbar,
+        onUndoTapped = { if (it is UndoOffer) viewModel.undoOnce(it) },
     )
 }
 
@@ -432,6 +449,8 @@ fun ConversationContent(
     /** Swipes on the messages, as in the list (#552). */
     swipe: SwipeHandlers = SwipeHandlers(),
     snackbar: SnackbarHostState = remember { SnackbarHostState() },
+    /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
+    onUndoTapped: (offer: Any) -> Unit = {},
     /** The first read failed (#798 review): said with Try again instead of loading forever. */
     loadFailed: Boolean = false,
     onRetry: () -> Unit = {},
@@ -439,7 +458,7 @@ fun ConversationContent(
     val locale = LocalConfiguration.current.locales[0]
     val now by currentMinute()
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
             MailcraneTopBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
