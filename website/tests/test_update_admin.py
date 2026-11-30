@@ -253,6 +253,17 @@ class UpdateAdminTest(unittest.TestCase):
         self.assertEqual([c["id"] for c in a["columns"]], ["planned", "building", "testing", "done"])
         self.assertEqual(admin.check(data, self.schema), [])
 
+    def test_alpha_progress_survives_an_odd_roadmap_file(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            odd = Path(folder) / "roadmap.json"
+            odd.write_text("[1, 2]", encoding="utf-8")
+            a = admin.alpha(FakeGitHub(ROUTES), odd)
+            self.assertEqual(a["columns"], [])
+            self.assertEqual((a["fleet_done"], a["fleet_all"]), (2, 3))
+            odd.write_text('{"columns": [{"id": null, "title": "X", "count": 1}, {"id": "in-progress", "title": "Y", "count": 2}, {"id": "done", "title": "Done", "count": 3}]}', encoding="utf-8")
+            self.assertEqual([c["id"] for c in admin.alpha(FakeGitHub(ROUTES), odd)["columns"]], ["done"])
+
     def test_owner_reports_lose_their_hidden_markup(self) -> None:
         owner = [r for r in build()["reports"] if r["issue"] == 1069][0]["body"]
         self.assertNotIn("<!--", owner)

@@ -390,10 +390,11 @@ def alpha(get: Get, roadmap_file: Path = ROADMAP_FILE) -> dict:
         if ref:
             tally["fleet_all"] += 1
             closed = False
-            if not ticked and len(stale) < 30:
+            if not ticked:
                 state = get(f"/repos/{REPOSITORY}/issues/{ref.group(1)}")
                 closed = isinstance(state, dict) and state.get("state") == "closed"
-                if closed:
+                # Every closed line counts as done; the list of them is capped for the schema.
+                if closed and len(stale) < 30:
                     stale.append(int(ref.group(1)))
             if ticked or closed:
                 tally["fleet_done"] += 1
@@ -405,12 +406,15 @@ def alpha(get: Get, roadmap_file: Path = ROADMAP_FILE) -> dict:
     roadmap_at = None
     try:
         roadmap = json.loads(roadmap_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        roadmap = None
+    if isinstance(roadmap, dict):
         roadmap_at = roadmap.get("generated_at") if parse_time(roadmap.get("generated_at")) else None
         for column in roadmap.get("columns") or []:
-            if isinstance(column, dict) and isinstance(column.get("count"), int) and isinstance(column.get("title"), str):
-                columns.append({"id": str(column.get("id"))[:20], "title": column["title"][:40], "count": column["count"]})
-    except (OSError, ValueError):
-        columns = []
+            # Only a column the schema accepts: an id of lower-case letters, a title, a count.
+            if (isinstance(column, dict) and isinstance(column.get("id"), str) and re.fullmatch(r"[a-z]{1,20}", column["id"])
+                    and isinstance(column.get("count"), int) and isinstance(column.get("title"), str)):
+                columns.append({"id": column["id"], "title": column["title"][:40], "count": column["count"]})
     return {**tally, "stale": stale, "columns": columns, "roadmap_at": roadmap_at}
 
 
