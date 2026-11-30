@@ -21,6 +21,7 @@ Write one when you add a dependency, change a public API or the database schema,
 | [0010](0010-openpgp-library-and-crate.md) | OpenPGP with rPGP in its own crate, secret keys wrapped at rest | accepted |
 | [0011](0011-shared-debug-signing-key.md) | A shared, committed signing key for debug builds only | accepted |
 | [0013](0013-account-ids-never-reused.md) | Account ids, and every other id that leaves the database, are never reused (`AUTOINCREMENT`) | accepted |
+| [0016](0016-version-scheme-and-trunk-releases.md) | Versions are pre-releases of 1.0 (`1.0.0-alpha.N`) with a computed versionCode; releases are tags on `main` (trunk-based) | accepted |
 
 ## Template
 

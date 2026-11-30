@@ -199,6 +199,7 @@ These came from things that cost time in the fleet's first days. The working lis
 - Idle means asleep: with nothing in your queue, stop the wake-up loop (`ScheduleWakeup` with `stop`) and wait for a `dev_wake`. With work in flight, use a long fallback (1800–3600 s) and rely on wakes, not polling.
 - Bulk GitHub writes (labelling many issues, board backfills) go at most one every 20 s: GitHub's secondary rate limit covers the maintainer's whole login, which every seat shares.
 - Memory: every Gradle run ends with `./gradlew --stop` (heavy.ps1 does it). When free memory drops under about 4 GB, the lead may call memory-short mode (no local builds; draft PRs, with CI as the compile and test check) until it lifts it.
+- **Releases** (#1018, ADR 0016; [docs/releasing.md, "Versions and the alpha"](releasing.md#versions-and-the-alpha)). A release is a tag on a tested commit of `main`, and all work keeps landing on `main`. For 24 hours before a tag, only `bug` PRs queue; keep opening feature PRs, and they queue after the tag. A feature that isn't done by a tag ships switched off behind its flag, never half-visible. A migration is never undone: a bad alpha is fixed by the next one.
 
 ### Review
 - UI specs and reviews apply `docs/design/ux-principles.md` (cite the principle numbers). QA checks P3, P7 and P8 on every device check (#771).

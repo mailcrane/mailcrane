@@ -1,0 +1,56 @@
+name: Alpha bug report
+description: Something went wrong in a Mailcrane test release (alpha or beta)
+title: "[alpha] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Mailcrane.
+
+        **Never paste real email addresses, message content, passwords or sign-in codes.** Write `someone@example.com` or `[removed]` instead. Screenshots must not show real mail.
+        A security problem goes to private reporting instead (see SECURITY.md), not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: In the app, open **Settings → About**. Copy the line that starts with "Version", for example "Version 1.0.0-alpha.1 (1000001)".
+      placeholder: Version 1.0.0-alpha.1 (1000001)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: The steps, one per line, so someone else can try the same.
+      placeholder: |
+        1. Open the Inbox
+        2. Swipe a message to archive it
+        3. Tap Undo
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect to happen instead?
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Phone and Android version
+      placeholder: Pixel 8, Android 15
+  - type: input
+    id: provider
+    attributes:
+      label: Email provider
+      description: The kind of account, never the address.
+      placeholder: Gmail, Outlook, Fastmail, a company server…
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you send
+      options:
+        - label: I checked that this report has no real email addresses, messages or passwords.
+          required: true
