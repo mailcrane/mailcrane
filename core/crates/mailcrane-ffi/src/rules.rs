@@ -216,9 +216,9 @@ pub fn list_rules(db_path: String) -> Result<Vec<RuleInfo>, RulesFailure> {
 #[uniffi::export]
 pub fn save_rule(db_path: String, id: Option<i64>, rule: RuleInput) -> Result<i64, RulesFailure> {
     let store = open(&db_path)?;
-    let new = to_store(&rule)?;
     // A rule deleted meanwhile says so first, whatever else is wrong with it,
-    // so the app doesn't ask to fix a rule that's gone (#502).
+    // incomplete or a folder that can't take messages, so the app doesn't ask
+    // to fix a rule that's gone (#502, #1110 review).
     if let Some(id) = id {
         match store.get_rule(RuleId(id)) {
             Ok(Some(_)) => {}
@@ -226,6 +226,7 @@ pub fn save_rule(db_path: String, id: Option<i64>, rule: RuleInput) -> Result<i6
             Err(_) => return Err(RulesFailure::Storage),
         }
     }
+    let new = to_store(&rule)?;
     // Nothing moves into a virtual folder such as Gmail's Starred (#390).
     match mailcrane_core::rules::targets_take_moves(&store, &new) {
         Ok(true) => {}
@@ -544,6 +545,12 @@ mod tests {
         r.actions[1] = RuleActionInfo::Move {
             folder_id: starred.0,
         };
+        assert_eq!(
+            save_rule(path.clone(), Some(id), r.clone()),
+            Err(RulesFailure::RuleGone)
+        );
+        // And when it's incomplete too (a name the core trims to nothing).
+        r.name = "\u{85}".into();
         assert_eq!(save_rule(path, Some(id), r), Err(RulesFailure::RuleGone));
     }
 
