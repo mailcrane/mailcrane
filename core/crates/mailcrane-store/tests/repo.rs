@@ -535,6 +535,73 @@ fn still_listed_asks_about_the_ids_themselves() -> R {
     Ok(())
 }
 
+/// #1054 (a debug tool for QA): downloaded bodies are forgotten, per folder or all, so the next
+/// open fetches again; a local-only account's are kept, having no server to fetch from.
+#[test]
+fn downloaded_bodies_can_be_forgotten_except_local_ones() -> R {
+    let s = Store::open_in_memory()?;
+    let acc = s.insert_account(&account())?;
+    let inbox = s.upsert_folder(&folder(acc, "INBOX"))?;
+    let work = s.upsert_folder(&folder(acc, "Work"))?;
+    let mut local_account = account();
+    local_account.email = "fixtures@example.org".into();
+    let local = s.insert_local_account(&local_account)?;
+    let local_inbox = s.upsert_folder(&folder(local, "INBOX"))?;
+    let a = s.upsert_message_header(&header(inbox, 1, 10))?;
+    let b = s.upsert_message_header(&header(work, 1, 10))?;
+    let c = s.upsert_message_header(&header(local_inbox, 1, 10))?;
+    let never = s.upsert_message_header(&header(inbox, 2, 20))?;
+    for id in [a, b, c] {
+        assert!(s.store_body(id, b"raw", 7)?);
+    }
+    // #1056 review: the body's words leave the search index with it.
+    assert!(s.index_body_text(a, "zebracrossing")?);
+    let finds = |s: &Store| -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(s.search_messages(&SearchFilter {
+            account: Some(acc),
+            account_name: None,
+            folder: None,
+            folder_name: None,
+            fts: Some("zebracrossing".into()),
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            labels: Vec::new(),
+            after: None,
+            before: None,
+            limit: 10,
+        })?
+        .len())
+    };
+    assert_eq!(finds(&s)?, 1, "found by its body before");
+    let state = |id| -> Result<BodyState, Box<dyn std::error::Error>> {
+        Ok(s.get_message_header(id)?.ok_or("missing")?.body_state)
+    };
+
+    assert_eq!(s.forget_downloaded_bodies(Some(work))?, 1, "one folder");
+    assert_eq!(state(b)?, BodyState::None);
+    assert!(s.get_body(b)?.is_none());
+    assert_eq!(state(a)?, BodyState::Fetched, "other folders keep theirs");
+
+    assert_eq!(s.forget_downloaded_bodies(None)?, 1, "the rest");
+    assert_eq!(finds(&s)?, 0, "not found by words it no longer holds");
+    assert_eq!(state(a)?, BodyState::None);
+    assert!(s.get_body(a)?.is_none());
+    assert_eq!(state(never)?, BodyState::None);
+    assert_eq!(
+        state(c)?,
+        BodyState::Fetched,
+        "a local-only account keeps its bodies"
+    );
+    assert_eq!(s.get_body(c)?.as_deref(), Some(&b"raw"[..]));
+    assert_eq!(
+        s.forget_downloaded_bodies(None)?,
+        0,
+        "nothing left to forget"
+    );
+    Ok(())
+}
+
 /// #441: which accounts are Gmail for the sender check: signed in with Google, or on Gmail's
 /// IMAP host; never a local-only account.
 #[test]

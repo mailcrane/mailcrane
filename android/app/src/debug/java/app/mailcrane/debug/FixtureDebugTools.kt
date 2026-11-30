@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.AssetManager
 import app.mailcrane.core.FixtureFile
 import app.mailcrane.core.databasePath
+import app.mailcrane.core.forgetDownloadedBodies
 import app.mailcrane.core.loadTestMail
 import dagger.Binds
 import dagger.Module
@@ -34,6 +35,11 @@ class FixtureDebugTools
                 val files = mutableListOf<FixtureFile>()
                 collect(context.assets, FIXTURES_ROOT, files)
                 loadTestMail(databasePath(context), files).imported.toInt()
+            }
+
+        override suspend fun forgetBodies(): Int =
+            withContext(Dispatchers.IO) {
+                forgetDownloadedBodies(databasePath(context), null).toInt()
             }
 
         private fun collect(
