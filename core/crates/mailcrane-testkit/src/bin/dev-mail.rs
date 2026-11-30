@@ -191,6 +191,12 @@ fn fixtures(dir: &Path) -> Result<(Messages, Messages), String> {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
+        // An LF-only checkout read as LF was "(No subject)" (#982).
+        let bytes = mailcrane_testkit::crlf(&bytes);
+        // The cap holds for what's served: CRLF can make an LF file twice as long.
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FIXTURE_BYTES {
+            continue;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -377,6 +383,40 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #982: a fixture checked out with LF line endings loads as CRLF, so the
+    /// client reads its subject instead of "(No subject)".
+    #[test]
+    fn an_lf_only_fixture_loads_with_its_subject() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailcrane-dev-mail-lf-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let crlf_fixture = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tests/fixtures/mime/auth-fail.eml"
+        ))
+        .expect("fixture");
+        let lf: Vec<u8> = String::from_utf8(crlf_fixture.clone())
+            .expect("utf-8")
+            .replace("\r\n", "\n")
+            .into_bytes();
+        assert!(!lf.contains(&b'\r'), "really LF only");
+        std::fs::write(dir.join("lf.eml"), &lf).expect("write");
+        let (inbox, _) = fixtures(&dir).expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            inbox,
+            vec![crlf_fixture.clone()],
+            "the same bytes as the CRLF file"
+        );
+        let parsed = mailcrane_mime::parse_message(&inbox[0]).expect("parses");
+        let want = mailcrane_mime::parse_message(&crlf_fixture).expect("parses");
+        assert!(parsed.subject.is_some());
+        assert_eq!(parsed.subject, want.subject);
+    }
 
     /// A restart must change UIDVALIDITY, because UIDs start again at 1
     /// (RFC 9051 §2.3.1.1); the value is never 0.
