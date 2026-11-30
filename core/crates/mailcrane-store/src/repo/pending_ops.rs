@@ -517,6 +517,32 @@ fn local_colour_by_header(
     Ok(())
 }
 
+/// A row with a kept colour, as the candidates query reads it: its id, Message-ID, the shared
+/// copy's keeping session, the row's own keeping session, and its account.
+type CandidateRow = (i64, Option<String>, Option<i64>, Option<i64>, i64);
+
+/// One row of a [`KeptCandidate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptRow {
+    pub message_id: MessageId,
+    pub folder: FolderId,
+    pub uid: u32,
+}
+
+/// A colour kept on this device that a sync may prove the server stores for
+/// good (#1112): see [`Store::kept_colour_candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptCandidate {
+    pub label: ColourLabel,
+    pub account: AccountId,
+    /// The shared copy's Message-ID; `None` for a row without one.
+    pub header: Option<String>,
+    /// The connection that kept it; `None` for a copy from before 0038.
+    pub kept_session: Option<i64>,
+    /// Every row the copy shows on: all must read the label (P4).
+    pub rows: Vec<KeptRow>,
+}
+
 impl Store {
     /// Keeps (`on`) or drops colour flag `label` on this device only for
     /// `messages` (#262 part A2): where the server can't store it.
@@ -550,6 +576,128 @@ impl Store {
         let tx = self.write_tx()?;
         for m in messages {
             local_colour_in_session(&tx, folder, *m, label, on, Some(session))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The colours kept on this device that a sync of `folder` may prove the
+    /// server stores for good (#1023, #1112). One per copy and label: a copy
+    /// shared by Message-ID lists every row with that Message-ID in the account
+    /// (all of them must be read, P4), a row without one lists itself. Left
+    /// out, as not provable now (P3): a copy with an op queued for that label
+    /// on any of its rows, or a row owed a flags re-read. The connection that
+    /// kept it (`None` for a copy from before 0038) is for the caller to check
+    /// has ended (P2).
+    pub fn kept_colour_candidates(
+        &self,
+        folder: FolderId,
+    ) -> Result<Vec<KeptCandidate>, StoreError> {
+        const VALID: &str =
+            "CASE WHEN json_valid(m.local_keywords_json) THEN m.local_keywords_json ELSE '[]' END";
+        let mut out: Vec<KeptCandidate> = Vec::new();
+        for label in ColourLabel::ALL {
+            let rows: Vec<CandidateRow> = {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT m.id, nullif(m.message_id_header, ''), lc.kept_session, m.local_kept_session, \
+                     f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id \
+                     LEFT JOIN local_colours lc ON lc.account_id = f.account_id \
+                       AND lc.message_id_header = m.message_id_header \
+                     WHERE m.folder_id = ?1 \
+                     AND EXISTS (SELECT 1 FROM json_each({VALID}) WHERE lower(value) = lower(?2))"
+                ))?;
+                let found = stmt.query_map(params![folder.0, label.keyword()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?;
+                found.collect::<Result<_, _>>()?
+            };
+            for (id, header, shared_session, row_session, account) in rows {
+                if out.iter().any(|c| {
+                    c.label == label
+                        && match (&c.header, &header) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => c.rows.iter().any(|r| r.message_id.0 == id),
+                        }
+                }) {
+                    continue;
+                }
+                let members: Vec<KeptRow> = match &header {
+                    Some(h) => {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT m.id, m.folder_id, m.uid FROM messages m \
+                             JOIN folders f ON f.id = m.folder_id \
+                             WHERE f.account_id = ?1 AND m.message_id_header = ?2",
+                        )?;
+                        let found = stmt.query_map(params![account, h], |r| {
+                            Ok(KeptRow {
+                                message_id: MessageId(r.get(0)?),
+                                folder: FolderId(r.get(1)?),
+                                uid: r.get(2)?,
+                            })
+                        })?;
+                        found.collect::<Result<_, _>>()?
+                    }
+                    None => {
+                        let uid: u32 = self.conn.query_row(
+                            "SELECT uid FROM messages WHERE id = ?1",
+                            params![id],
+                            |r| r.get(0),
+                        )?;
+                        vec![KeptRow {
+                            message_id: MessageId(id),
+                            folder,
+                            uid,
+                        }]
+                    }
+                };
+                let mut busy = false;
+                for row in &members {
+                    busy |= self.conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM pending_op_messages pm \
+                           JOIN pending_ops o ON o.id = pm.op_id \
+                           WHERE pm.message_id = ?1 AND lower(o.keyword) = lower(?2)) \
+                         OR EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
+                        params![row.message_id.0, label.keyword()],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                }
+                if busy {
+                    continue;
+                }
+                out.push(KeptCandidate {
+                    label,
+                    account: AccountId(account),
+                    kept_session: if header.is_some() {
+                        shared_session
+                    } else {
+                        row_session
+                    },
+                    header,
+                    rows: members,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drops `candidate`'s copy kept on this device, once its caller proved
+    /// every row of it (#1023, #1112): from the shared `local_colours` row and
+    /// every row with its Message-ID, or from the one row.
+    pub fn drop_kept_colour(&self, candidate: &KeptCandidate) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        match &candidate.header {
+            Some(header) => {
+                local_colour_by_header(&tx, candidate.account.0, header, candidate.label, false)?
+            }
+            None => {
+                for row in &candidate.rows {
+                    let m = OpMessage {
+                        message_id: row.message_id,
+                        uid: row.uid,
+                    };
+                    local_colour_in(&tx, row.folder, m, candidate.label, false)?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())

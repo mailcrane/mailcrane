@@ -1193,6 +1193,92 @@ fn a_clears_origin_survives_a_restart() -> R {
     Ok(())
 }
 
+/// #1112 at the store: the copies a sync may prove (P3 left to the store), each listing every row
+/// it shows on (P4) and the connection that kept it (P2, for the caller); a malformed keyword list
+/// on one row breaks neither the candidates nor a clear (review 7); dropping one clears every row.
+#[test]
+fn kept_colour_candidates_and_their_drop() -> R {
+    use mailcrane_store::ColourLabel::{Personal, Work};
+    let f = fixture(Store::open_in_memory()?)?;
+    let [shared, headerless, busy] = [f.messages[0], f.messages[1], f.messages[2]];
+    // A second copy of `shared` in the archive, with the same Message-ID.
+    let mut copy = header(f.archive, 7);
+    copy.message_id_header = header(f.inbox, shared.uid).message_id_header;
+    let copy_id = f.store.upsert_message_header(&copy)?;
+    let mut h = header(f.inbox, headerless.uid);
+    h.message_id_header = None;
+    f.store.upsert_message_header(&h)?;
+    f.store
+        .set_local_colour_in_session(f.inbox, &[shared], Work, true, 7)?;
+    f.store
+        .set_local_colour(f.inbox, &[headerless], Work, true)?; // before 0038: no session
+    f.store
+        .set_local_colour_in_session(f.inbox, &[busy], Personal, true, 9)?;
+    // P3: a clear of Personal queued on `busy`, so it isn't a candidate.
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Personal),
+        f.inbox,
+        None,
+        &[busy],
+        100,
+    )?;
+    f.store
+        .set_local_colour_in_session(f.inbox, &[busy], Personal, true, 9)?;
+    // Review 7: a malformed list on another row.
+    let mut broken = header(f.inbox, 9);
+    broken.keywords_json = "not json [".into();
+    let broken_id = f.store.upsert_message_header(&broken)?;
+
+    let candidates = f.store.kept_colour_candidates(f.inbox)?;
+    let shared_c = candidates
+        .iter()
+        .find(|c| c.header.is_some())
+        .ok_or("the shared copy")?;
+    assert_eq!(shared_c.label, Work);
+    assert_eq!(shared_c.kept_session, Some(7));
+    let mut rows: Vec<_> = shared_c.rows.iter().map(|r| r.message_id).collect();
+    rows.sort();
+    let mut want = vec![shared.message_id, copy_id];
+    want.sort();
+    assert_eq!(rows, want, "both copies, in both folders (P4)");
+    let alone = candidates
+        .iter()
+        .find(|c| c.header.is_none())
+        .ok_or("the headerless copy")?;
+    assert_eq!((alone.kept_session, alone.rows.len()), (None, 1));
+    assert!(
+        !candidates.iter().any(|c| c.label == Personal),
+        "a copy with an op queued for its label isn't a candidate (P3)"
+    );
+    // A clear on the malformed row still queues.
+    let broken_m = OpMessage {
+        message_id: broken_id,
+        uid: 9,
+    };
+    assert!(f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::RemoveKeyword(Work),
+            f.inbox,
+            None,
+            &[broken_m],
+            101
+        )?
+        .is_some());
+
+    f.store.drop_kept_colour(shared_c)?;
+    assert!(!kept(&f.store, shared.message_id)?.contains("$label2"));
+    assert!(
+        !kept(&f.store, copy_id)?.contains("$label2"),
+        "every row of the shared copy"
+    );
+    f.store.drop_kept_colour(alone)?;
+    assert!(!kept(&f.store, headerless.message_id)?.contains("$label2"));
+    Ok(())
+}
+
 /// Whether `message` shows colour `label`: in the server mirror or kept on this device.
 fn shows(
     store: &Store,
