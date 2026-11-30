@@ -314,21 +314,21 @@ impl Harness {
             .unwrap_or(false)
     }
 
-    /// The copy kept on this device for `row`'s group, and the connection that kept it.
+    /// The copy kept on this device for `row`'s group, and the connection that kept this label.
     fn kept(&self, row: usize, label: usize) -> (bool, Option<i64>) {
         let db = self.db();
         let keyword = LABELS[label].keyword();
         let (json, session): (String, Option<i64>) = if row < 2 {
             db.query_row(
-                "SELECT keywords_json, kept_session FROM local_colours WHERE message_id_header = 'shared@example.org'",
-                [],
+                "SELECT keywords_json, json_extract(kept_sessions_json, '$.\"' || lower(?1) || '\"')                  FROM local_colours WHERE message_id_header = 'shared@example.org'",
+                [keyword],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or_else(|_| ("[]".into(), None))
         } else {
             db.query_row(
-                "SELECT local_keywords_json, local_kept_session FROM messages WHERE id = ?1",
-                [self.ids[row].0],
+                "SELECT local_keywords_json,                  json_extract(local_kept_sessions_json, '$.\"' || lower(?2) || '\"')                  FROM messages WHERE id = ?1",
+                rusqlite::params![self.ids[row].0, keyword],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap_or_else(|_| ("[]".into(), None))
@@ -418,10 +418,8 @@ impl Harness {
         {
             let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
             db.execute_batch(
-                "UPDATE local_colours SET kept_session = NULL;
-                 UPDATE messages SET local_kept_session = NULL;
-                 ALTER TABLE messages DROP COLUMN local_kept_session;
-                 ALTER TABLE local_colours DROP COLUMN kept_session;
+                "ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
+                 ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
                  ALTER TABLE pending_op_messages DROP COLUMN in_mirror;
                  PRAGMA user_version = 37;",
             )

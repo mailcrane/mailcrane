@@ -242,7 +242,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              DROP TABLE local_colour_notice;
              DROP TABLE local_colours;
              ALTER TABLE messages DROP COLUMN local_keywords_json;
-             ALTER TABLE messages DROP COLUMN local_kept_session;
+             ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
              ALTER TABLE pending_op_messages DROP COLUMN in_mirror;
              ALTER TABLE pending_op_messages DROP COLUMN kept_here;
              ALTER TABLE pending_op_messages DROP COLUMN kept_header;

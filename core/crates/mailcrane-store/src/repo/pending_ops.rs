@@ -465,9 +465,12 @@ fn local_colour_in_session(
             local_colour_by_header(tx, account, &header, label, on)?;
             if let (true, Some(session)) = (on, session) {
                 tx.execute(
-                    "UPDATE local_colours SET kept_session = ?3 \
-                     WHERE account_id = ?1 AND message_id_header = ?2",
-                    params![account, header, session],
+                    &format!(
+                        "UPDATE local_colours SET kept_sessions_json = {} \
+                         WHERE account_id = ?1 AND message_id_header = ?2",
+                        session_set("kept_sessions_json")
+                    ),
+                    params![account, header, label.keyword(), session],
                 )?;
             }
         }
@@ -481,13 +484,40 @@ fn local_colour_in_session(
             )?;
             if let (true, Some(session)) = (on, session) {
                 tx.execute(
-                    &format!("UPDATE messages SET local_kept_session = ?4 {SAME_MESSAGE}"),
-                    params![m.message_id.0, folder.0, m.uid, session],
+                    &format!(
+                        "UPDATE messages SET local_kept_sessions_json = {} {SAME_MESSAGE}",
+                        session_set_at("local_kept_sessions_json", 4, 5)
+                    ),
+                    params![m.message_id.0, folder.0, m.uid, label.keyword(), session],
                 )?;
             }
         }
     }
     Ok(())
+}
+
+/// SQL for `column` (a JSON object, keyword to session) with key `?3` set to `?4` (#1129).
+fn session_set(column: &str) -> String {
+    session_set_at(column, 3, 4)
+}
+
+/// [`session_set`] with the keyword and the session at parameters `key` and `value`. The key is
+/// lowercase, as every keyword this app writes; a malformed column starts again empty.
+fn session_set_at(column: &str, key: usize, value: usize) -> String {
+    format!(
+        "json_set(CASE WHEN json_valid({column}) AND json_type({column}) = 'object' \
+         THEN {column} ELSE '{{}}' END, '$.\"' || lower(?{key}) || '\"', ?{value})"
+    )
+}
+
+/// SQL reading `label`'s keeping session from `column` (a JSON object), NULL when none is
+/// recorded or the column is malformed (#1129).
+fn session_of(column: &str, label: ColourLabel) -> String {
+    format!(
+        "CASE WHEN json_valid({column}) AND json_type({column}) = 'object' \
+         THEN json_extract({column}, '$.\"{}\"') END",
+        label.keyword().to_ascii_lowercase()
+    )
 }
 
 /// Keeps (`on`) or drops `label` on this device for the message with Message-ID
@@ -537,7 +567,7 @@ pub struct KeptCandidate {
     pub account: AccountId,
     /// The shared copy's Message-ID; `None` for a row without one.
     pub header: Option<String>,
-    /// The connection that kept it; `None` for a copy from before 0038.
+    /// The connection that kept this label; `None` for a copy from before 0038.
     pub kept_session: Option<i64>,
     /// Every row the copy shows on: all must read the label (P4).
     pub rows: Vec<KeptRow>,
@@ -599,12 +629,14 @@ impl Store {
         for label in ColourLabel::ALL {
             let rows: Vec<CandidateRow> = {
                 let mut stmt = self.conn.prepare(&format!(
-                    "SELECT m.id, nullif(m.message_id_header, ''), lc.kept_session, m.local_kept_session, \
+                    "SELECT m.id, nullif(m.message_id_header, ''), {}, {}, \
                      f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id \
                      LEFT JOIN local_colours lc ON lc.account_id = f.account_id \
                        AND lc.message_id_header = m.message_id_header \
                      WHERE m.folder_id = ?1 \
-                     AND EXISTS (SELECT 1 FROM json_each({VALID}) WHERE lower(value) = lower(?2))"
+                     AND EXISTS (SELECT 1 FROM json_each({VALID}) WHERE lower(value) = lower(?2))",
+                    session_of("lc.kept_sessions_json", label),
+                    session_of("m.local_kept_sessions_json", label),
                 ))?;
                 let found = stmt.query_map(params![folder.0, label.keyword()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -650,18 +682,7 @@ impl Store {
                         }]
                     }
                 };
-                let mut busy = false;
-                for row in &members {
-                    busy |= self.conn.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM pending_op_messages pm \
-                           JOIN pending_ops o ON o.id = pm.op_id \
-                           WHERE pm.message_id = ?1 AND lower(o.keyword) = lower(?2)) \
-                         OR EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
-                        params![row.message_id.0, label.keyword()],
-                        |r| r.get::<_, bool>(0),
-                    )?;
-                }
-                if busy {
+                if any_busy(&self.conn, &members, label)? {
                     continue;
                 }
                 out.push(KeptCandidate {
@@ -682,9 +703,18 @@ impl Store {
 
     /// Drops `candidate`'s copy kept on this device, once its caller proved
     /// every row of it (#1023, #1112): from the shared `local_colours` row and
-    /// every row with its Message-ID, or from the one row.
-    pub fn drop_kept_colour(&self, candidate: &KeptCandidate) -> Result<(), StoreError> {
+    /// every row with its Message-ID, or from the one row. Returns whether it
+    /// did: in the same transaction it first checks nothing changed since the
+    /// candidate was read (#1129 item 4), a compare-and-swap: the label's
+    /// keeping session is the same (a replay on another open connection may
+    /// have kept it again), no op is queued and no flags owed for it, and the
+    /// copy still holds the label. Otherwise it skips, and a later sync looks
+    /// again.
+    pub fn drop_kept_colour(&self, candidate: &KeptCandidate) -> Result<bool, StoreError> {
         let tx = self.write_tx()?;
+        if !still_candidate(&tx, candidate)? {
+            return Ok(false);
+        }
         match &candidate.header {
             Some(header) => {
                 local_colour_by_header(&tx, candidate.account.0, header, candidate.label, false)?
@@ -700,7 +730,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Records that `account` is to be told its server keeps colour flags on
@@ -1441,4 +1471,64 @@ impl Store {
         )?;
         narrow(n, "count")
     }
+}
+
+/// Whether any of `rows` has an op queued for `label`, or a flags re-read owed (P3, #1112).
+fn any_busy(
+    conn: &rusqlite::Connection,
+    rows: &[KeptRow],
+    label: ColourLabel,
+) -> Result<bool, StoreError> {
+    for row in rows {
+        let busy: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_op_messages pm \
+               JOIN pending_ops o ON o.id = pm.op_id \
+               WHERE pm.message_id = ?1 AND lower(o.keyword) = lower(?2)) \
+             OR EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
+            params![row.message_id.0, label.keyword()],
+            |r| r.get(0),
+        )?;
+        if busy {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// #1129 item 4: whether `c` is still what it was when read, inside the drop's transaction:
+/// the same keeping session for its label, nothing queued or owed, and the label still kept.
+fn still_candidate(tx: &Transaction<'_>, c: &KeptCandidate) -> Result<bool, StoreError> {
+    if any_busy(tx, &c.rows, c.label)? {
+        return Ok(false);
+    }
+    let now: Option<(Option<i64>, bool)> = match &c.header {
+        Some(header) => tx
+            .query_row(
+                &format!(
+                    "SELECT {}, EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
+                     THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?3)) \
+                     FROM local_colours WHERE account_id = ?1 AND message_id_header = ?2",
+                    session_of("kept_sessions_json", c.label)
+                ),
+                params![c.account.0, header, c.label.keyword()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        None => match c.rows.first() {
+            Some(row) => tx
+                .query_row(
+                    &format!(
+                        "SELECT {}, EXISTS (SELECT 1 FROM json_each(CASE WHEN \
+                         json_valid(local_keywords_json) THEN local_keywords_json ELSE '[]' END) \
+                         WHERE lower(value) = lower(?2)) FROM messages WHERE id = ?1",
+                        session_of("local_kept_sessions_json", c.label)
+                    ),
+                    params![row.message_id.0, c.label.keyword()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?,
+            None => None,
+        },
+    };
+    Ok(matches!(now, Some((session, true)) if session == c.kept_session))
 }

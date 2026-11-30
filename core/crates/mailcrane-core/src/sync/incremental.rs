@@ -209,6 +209,7 @@ impl FolderSyncer<'_> {
                 })
             });
             if proven {
+                // Skipped if anything changed since it was read (#1129 item 4).
                 self.store.drop_kept_colour(c)?;
             }
         }
