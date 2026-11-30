@@ -13,7 +13,9 @@
 # was recorded.
 #
 # A compare run (record-goldens.yml with compare=true, run name "Compare goldens",
-# #1081) records nothing, so it is skipped.
+# #1081) records nothing, so it is skipped. The name is record-goldens.yml's
+# run-name: change both together. If they ever drift apart, a compare run only
+# fails here at the download (it has no `goldens` artifact); it pushes nothing.
 #
 # Third-party actions are pinned to a commit SHA; the comment gives the version
 # it was taken from.
