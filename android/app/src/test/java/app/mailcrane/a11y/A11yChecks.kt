@@ -7,6 +7,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import java.text.BreakIterator
@@ -41,7 +42,9 @@ private fun SemanticsNode.all(): List<SemanticsNode> = listOf(this) + children.f
  * - every clickable control has a label (text, content description or state);
  * - every clickable control's touch area is at least [MIN_TOUCH] in both directions;
  * - there is at least one heading, unless [needsHeading] is false;
- * - no text is cut off vertically (its layout overflows its height), which large font sizes cause;
+ * - no text is cut off vertically (its layout overflows its height), which large font sizes cause, unless it ends
+ *   in an ellipsis on purpose (#1106);
+ * - no text is clipped sideways, unless it ends in an ellipsis on purpose (#1050);
  * - no line breaks inside a word ([brokenWords]), which a squeezed layout causes at large text (#995, #728).
  *
  * [known] lists problems already filed, as reported, to leave out until their fix lands. Returns the ones that
@@ -75,7 +78,12 @@ fun ComposeContentTestRule.assertAccessible(
         }
         val layouts = mutableListOf<TextLayoutResult>()
         c.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
-        if (layouts.any { it.didOverflowHeight }) problems += "text cut off: ${node.describe()}"
+        if (layouts.any(::cutOff)) problems += "text cut off: ${node.describe()}"
+        // Clipped sideways (#1050). An ellipsis is on purpose (one-line subjects and senders) and isn't counted in
+        // either direction.
+        if (layouts.any(::clippedSideways)) {
+            problems += "text clipped sideways: ${node.describe()}"
+        }
         for (broken in layouts.flatMap(::brokenWords)) {
             problems += "word broken across lines: \"$broken\" in ${node.describe()}"
         }
@@ -130,3 +138,29 @@ internal fun brokenWords(layout: TextLayoutResult): List<String> {
 }
 
 private const val SOFT_HYPHEN = '\u00AD'
+
+/**
+ * Whether [layout] is cut off vertically: more lines than fit its height or its `maxLines`. Text that ends in an
+ * ellipsis on purpose (a one-line title, #340) passes on its `maxLines`, since Compose reports `didOverflowHeight` for
+ * it too, but not when its lines are taller than its box: then the shown line itself is clipped (#1084's compose
+ * title in the old fixed-height bar, #1106 review).
+ */
+internal fun cutOff(layout: TextLayoutResult): Boolean =
+    layout.didOverflowHeight &&
+        (
+            layout.layoutInput.overflow !in ELLIPSES ||
+                layout.size.height + 0.5f < layout.multiParagraph.height
+        )
+
+/** Every way text ends in an ellipsis on purpose, at its end, start or middle (#1106 review). */
+private val ELLIPSES = setOf(TextOverflow.Ellipsis, TextOverflow.StartEllipsis, TextOverflow.MiddleEllipsis)
+
+/**
+ * Whether [layout] is clipped sideways (#1050): one unwrapped line (`softWrap = false`) wider than the text's own box,
+ * with `Clip` overflow. Measured by the text's own width (its max intrinsic width), not `didOverflowWidth` or the
+ * laid-out lines, which a test's layout result can report against the full width it was offered.
+ */
+internal fun clippedSideways(layout: TextLayoutResult): Boolean =
+    !layout.layoutInput.softWrap &&
+        layout.layoutInput.overflow == TextOverflow.Clip &&
+        layout.multiParagraph.intrinsics.maxIntrinsicWidth > layout.size.width + 0.5f

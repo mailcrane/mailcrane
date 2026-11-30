@@ -14,6 +14,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,6 +35,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
@@ -42,7 +44,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -65,6 +66,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -77,7 +79,10 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -98,6 +103,7 @@ import app.mailcrane.core.TrackerInfo
 import app.mailcrane.core.sanitizeFilename
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.ui.components.ColourFlagSheet
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.compose.ReplyRequest
 import app.mailcrane.ui.folders.folderName
@@ -390,7 +396,7 @@ fun MessageContent(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = { if (state is MessageState.Ready) ReplyBar(onReply) },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {},
                 actions = {
                     if (state is MessageState.Ready) {
@@ -753,7 +759,7 @@ private fun formatSize(
 /** Reply, Reply all and Forward, along the bottom of an open message. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReplyBar(onReply: (ReplyKind) -> Unit) {
+internal fun ReplyBar(onReply: (ReplyKind) -> Unit) {
     Surface(tonalElevation = 2.dp) {
         // A button that doesn't fit moves to a second line rather than being squeezed ("Forwa / rd", #995).
         FlowRow(
@@ -774,8 +780,29 @@ private fun ReplyButton(
     onClick: () -> Unit,
 ) {
     TextButton(onClick = onClick) {
-        Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(18.dp))
-        Text(stringResource(label), modifier = Modifier.padding(start = 8.dp))
+        // The icon above the label when they don't fit side by side (a narrow screen at a large font size, or a
+        // long translation): both stay, and the label is never squeezed mid-word (#1050).
+        BoxWithConstraints {
+            val text = stringResource(label)
+            val measurer = rememberTextMeasurer()
+            val style = LocalTextStyle.current
+            val density = LocalDensity.current
+            // Measured once per label, style and density (a font-scale change is a new density), not on every pass
+            // (#1106 self-review and review).
+            val measured = remember(text, style, measurer, density) { measurer.measure(text, style).size.width }
+            val wide = with(density) { measured.toDp() }
+            if (!stacksIcon(wide, maxWidth)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
+                    Text(text, modifier = Modifier.padding(start = REPLY_GAP))
+                }
+            } else {
+                Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
+                    Text(text, textAlign = TextAlign.Center)
+                }
+            }
+        }
     }
 }
 
@@ -902,6 +929,23 @@ private fun Modifier.messageShortcuts(
         }
         true
     }
+
+/** A reply button's icon, and the space between it and its label side by side. */
+private val REPLY_ICON = 18.dp
+private val REPLY_GAP = 8.dp
+
+/** The test tag on a reply button whose icon is stacked above its label (#1050). */
+internal const val REPLY_STACKED = "reply-stacked"
+
+/**
+ * Whether a reply button stacks its icon above its label (#1050): when the label on one line, the icon and the gap
+ * between them are wider than the button may be. In the reply bar's `FlowRow` that is a button wider than the whole
+ * bar; one that merely doesn't fit beside the others moves to the next line instead.
+ */
+internal fun stacksIcon(
+    labelWidth: Dp,
+    maxWidth: Dp,
+): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
 
 /** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
 private const val MAX_DIRECT_BODY = 200

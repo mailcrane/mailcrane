@@ -34,7 +34,6 @@ import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -81,6 +80,7 @@ import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.EmptyFolderState
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.showUndo
@@ -371,7 +371,7 @@ fun MessageListContent(
                 SelectionTopBar(state, selection)
                 return@Scaffold
             }
-            TopAppBar(
+            MailcraneTopBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 actions = {
                     if (onOpenSearch != null) {

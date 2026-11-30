@@ -22,7 +22,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -41,6 +40,7 @@ import app.mailcrane.R
 import app.mailcrane.core.Field
 import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SettingsSource
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.theme.outlinedButtonBorder
 
 /** Step one of setup (M1-15): just the address and password. */
@@ -220,7 +220,7 @@ private fun ServerSummary(
 @Composable
 private fun StepScaffold(content: @Composable () -> Unit) {
     Scaffold(
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.setup_title)) }) },
+        topBar = { MailcraneTopBar(title = { Text(stringResource(R.string.setup_title)) }) },
     ) { padding ->
         Column(
             modifier =

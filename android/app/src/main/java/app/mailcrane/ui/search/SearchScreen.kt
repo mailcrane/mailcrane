@@ -33,7 +33,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -76,6 +75,7 @@ import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.AccountDot
 import app.mailcrane.ui.components.ColourFlagDots
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.NoResultsState
 import app.mailcrane.ui.components.colourFlagName
 import app.mailcrane.ui.components.tapThroughFling
@@ -391,7 +391,7 @@ fun SearchContent(
     SideEffect { if (typed != field) typed = field }
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(

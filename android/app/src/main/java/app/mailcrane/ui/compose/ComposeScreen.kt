@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -37,7 +38,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,12 +60,14 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientField
+import app.mailcrane.ui.components.MailcraneTopBar
 import kotlinx.coroutines.launch
 
 /** Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. */
@@ -172,13 +174,20 @@ fun ComposeContent(
     Scaffold(
         modifier = modifier,
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
-                    // One line, shortened if it must be: never broken mid-word under the actions (#340).
+                    // One line, never broken mid-word under the actions (#340). At large text "New message" doesn't
+                    // fit beside them, so it shrinks just enough to show whole (#1084, #1106 QA), never below 16 sp
+                    // (still larger than the normal-size title at 2.0); only past that is it shortened.
                     Text(
                         stringResource(R.string.compose_title),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        autoSize =
+                            TextAutoSize.StepBased(
+                                minFontSize = 16.sp,
+                                maxFontSize = MaterialTheme.typography.titleLarge.fontSize,
+                            ),
                         modifier = Modifier.semantics { heading() },
                     )
                 },

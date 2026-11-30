@@ -12,7 +12,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -26,6 +25,7 @@ import app.mailcrane.core.AccountDetails
 import app.mailcrane.core.AccountProtocol
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.ServerConfig
+import app.mailcrane.ui.components.MailcraneTopBar
 
 /**
  * One account's servers, read-only (#775, D6): host, port, security and username, as the account was added.
@@ -40,7 +40,7 @@ internal fun ServerSettingsView(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = { Text(stringResource(R.string.account_page_server_header)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {

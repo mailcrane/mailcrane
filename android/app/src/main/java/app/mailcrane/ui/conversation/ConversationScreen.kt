@@ -18,7 +18,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +49,7 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.components.dismissShownUndo
 import app.mailcrane.ui.components.followUndoOffers
@@ -441,7 +441,7 @@ fun ConversationContent(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {

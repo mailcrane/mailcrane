@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -37,7 +38,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -49,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -59,8 +60,11 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.max
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -79,6 +83,7 @@ import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
@@ -599,11 +604,12 @@ internal fun RulesList(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     // Which account's rules these are (#500): "this account only" rules are saved to it.
                     Column {
-                        Text(stringResource(R.string.rules_title))
+                        // The screen's heading for TalkBack (#1106: found by A11yScreensTest).
+                        Text(stringResource(R.string.rules_title), modifier = Modifier.semantics { heading() })
                         accountName?.let {
                             Text(
                                 text = it,
@@ -616,6 +622,7 @@ internal fun RulesList(
                         }
                     }
                 },
+                subtitleStyle = accountName?.let { MaterialTheme.typography.bodySmall },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -778,7 +785,7 @@ internal fun RuleEditor(
     Scaffold(
         snackbarHost = { snackbar?.let { SnackbarHost(it) } },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     Text(
                         stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit),
@@ -835,6 +842,9 @@ internal fun RuleEditor(
                         onChange(draft.copy(conditions = draft.conditions.replace(i, c.copy(kind = it))))
                     }
                     if (c.kind.needsText) {
+                        val labelId =
+                            if (c.kind == ConditionKind.OLDER_THAN) R.string.rules_days else R.string.rules_contains
+                        val fieldLabel = stringResource(labelId)
                         OutlinedTextField(
                             value = c.text,
                             onValueChange = {
@@ -843,22 +853,12 @@ internal fun RuleEditor(
                                 )
                             },
                             singleLine = true,
-                            label = {
-                                Text(
-                                    stringResource(
-                                        if (c.kind ==
-                                            ConditionKind.OLDER_THAN
-                                        ) {
-                                            R.string.rules_days
-                                        } else {
-                                            R.string.rules_contains
-                                        },
-                                    ),
-                                )
-                            },
-                            // A fixed intrinsic width the weight then widens: Material's 280 dp default
-                            // would make FlowRow put it on its own line at normal size (#1048 review).
-                            modifier = Modifier.weight(1f).width(96.dp),
+                            label = { Text(fieldLabel) },
+                            // An intrinsic width the weight then widens: Material's 280 dp default would make
+                            // FlowRow put it on its own line at normal size (#1048 review). It is at least its
+                            // label's, so at large text the field takes its own line rather than breaking the
+                            // label mid-word ("Cont/ains", #1106 QA), with text in it or not.
+                            modifier = Modifier.weight(1f).width(fieldWidthFor(fieldLabel)),
                         )
                     } else {
                         Text("", Modifier.weight(1f))
@@ -1013,7 +1013,9 @@ private fun <T> KindMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Column {
-        TextButton(onClick = { open = true }, modifier = Modifier.width(150.dp)) { Text(label, maxLines = 1) }
+        // Grows with a long folder or action name and wraps it in full, rather than clipping it: two folders that
+        // share a long prefix stay told apart (#1050).
+        TextButton(onClick = { open = true }, modifier = Modifier.widthIn(min = 150.dp)) { Text(label) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { (value, text) ->
                 DropdownMenuItem(text = { Text(text) }, onClick = {
@@ -1022,5 +1024,30 @@ private fun <T> KindMenu(
                 })
             }
         }
+    }
+}
+
+/** Material's text field pads its label 16 dp each side; 4 dp more covers pixel rounding. */
+private val FIELD_LABEL_PADDING = 16.dp
+private val FIELD_LABEL_SLACK = 4.dp
+
+/**
+ * A condition field's width: 96 dp, or its [label]'s full-size width at the current font size if wider. The same with
+ * text in the field: its floating label is smaller, but a field that narrowed as text was typed would still break
+ * that label at large text ("Contai/ns", #1106 QA round 2) and move the row under the user's finger.
+ */
+@Composable
+private fun fieldWidthFor(label: String): Dp {
+    val measurer = rememberTextMeasurer()
+    val style = MaterialTheme.typography.bodyLarge
+    val density = LocalDensity.current
+    return remember(label, style, density, measurer) {
+        val measured =
+            measurer
+                .measure(label, style, maxLines = 1)
+                .size
+                .width
+        val width = with(density) { measured.toDp() }
+        max(96.dp, width + FIELD_LABEL_PADDING * 2 + FIELD_LABEL_SLACK)
     }
 }

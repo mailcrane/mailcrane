@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.mailcrane.R
@@ -140,6 +141,78 @@ class A11yChecksTest {
         }
         // The cut word itself is reported ("hid|den." or wherever it breaks), not only "Images" (#1048 review).
         assertTrue(problems().replace("|", "").contains("\"hidden.\""))
+    }
+
+    // #1050: text clipped sideways is caught; an ellipsis isn't.
+
+    @Test
+    fun textClippedSidewaysIsCaught() {
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Text(
+                    "A label far too long",
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                    modifier = Modifier.width(60.dp),
+                )
+            }
+        }
+        assertTrue(problems().contains("text clipped sideways"))
+    }
+
+    @Test
+    fun anEllipsisIsOnPurpose() {
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Text(
+                    "A subject far too long",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(60.dp),
+                )
+            }
+        }
+        compose.assertAccessible("ellipsis")
+    }
+
+    @Test
+    fun anEllipsizedLineTallerThanItsBoxIsCaught() {
+        // #1084: a one-line title in a bar shorter than its line is drawn cut off, ellipsis or not (#1106 review).
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                Text(
+                    "A subject far too long",
+                    fontSize = 32.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(60.dp).height(16.dp),
+                )
+            }
+        }
+        assertTrue(problems().contains("text cut off"))
+    }
+
+    @Test
+    fun aLineEllipsizedAtItsStartOrMiddleThatFitsPasses() {
+        // #1106 review: shortened on purpose like an end ellipsis, so not cut off.
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                for (overflow in listOf(TextOverflow.StartEllipsis, TextOverflow.MiddleEllipsis)) {
+                    Text(
+                        "averylongaddress@example.org",
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = overflow,
+                        modifier = Modifier.width(80.dp),
+                    )
+                }
+            }
+        }
+        compose.assertAccessible("start and middle ellipsis")
     }
 
     @Test

@@ -27,7 +27,6 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +49,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.mailcrane.R
 import app.mailcrane.core.FolderSummary
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 
 /** Indent per folder level, as in the drawer. */
@@ -103,7 +103,7 @@ fun ManageFoldersContent(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                         Text(stringResource(R.string.folders_manage_title))
@@ -118,6 +118,7 @@ fun ManageFoldersContent(
                         }
                     }
                 },
+                subtitleStyle = if (accountEmail.isNullOrBlank()) null else MaterialTheme.typography.bodyMedium,
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
