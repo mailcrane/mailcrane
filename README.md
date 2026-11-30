@@ -123,6 +123,8 @@ Mailcrane collects nothing and has no servers of its own: your mail goes only to
 
 Mail logic is written in Rust; the app has a native UI on top. Details and reasons: [docs/architecture.md](docs/architecture.md).
 
+**mailcrane-core** is the shared Rust code behind the app that handles the mail. It connects to your mail servers over IMAP or JMAP, fetches and sends messages, keeps them in a local database on the device so the app works offline and can search, and reads each message safely: HTML is sanitised and remote images are blocked until you allow them. The Android app never talks to a mail server itself. It asks the core and gets change notifications back.
+
 | Folder | What's in it |
 |---|---|
 | `core/` | Rust workspace: the mail engine, the FFI layer, fake test servers, fuzz targets (`core/fuzz/`) and `xtask` |
