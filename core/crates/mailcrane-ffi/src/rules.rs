@@ -21,6 +21,11 @@ pub enum RulesFailure {
     /// (and a folder for "move"); or the rule doesn't exist.
     #[error("invalid rule")]
     Invalid,
+    /// A folder the rule moves mail to can't take messages: a virtual folder
+    /// such as Gmail's Starred (#390). Apart from [`RulesFailure::Invalid`],
+    /// so the apps say this only when it's true (#502).
+    #[error("a target folder can't take messages")]
+    TargetCantTakeMessages,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -210,7 +215,7 @@ pub fn save_rule(db_path: String, id: Option<i64>, rule: RuleInput) -> Result<i6
     // Nothing moves into a virtual folder such as Gmail's Starred (#390).
     match mailcrane_core::rules::targets_take_moves(&store, &new) {
         Ok(true) => {}
-        Ok(false) => return Err(RulesFailure::Invalid),
+        Ok(false) => return Err(RulesFailure::TargetCantTakeMessages),
         Err(_) => return Err(RulesFailure::Storage),
     }
     match id {
@@ -506,14 +511,17 @@ mod tests {
         ];
         assert_eq!(
             save_rule(path.clone(), None, r.clone()),
-            Err(RulesFailure::Invalid)
+            Err(RulesFailure::TargetCantTakeMessages)
         );
         assert!(
             list_rules(path.clone()).expect("list").is_empty(),
             "nothing saved"
         );
         r.actions[1] = RuleActionInfo::Move { folder_id: bills.0 };
-        assert!(save_rule(path, None, r).is_ok());
+        let id = save_rule(path.clone(), None, r.clone()).expect("saved");
+        // #502: a rule deleted meanwhile is Invalid, never "can't take messages".
+        delete_rule(path.clone(), id).expect("deleted");
+        assert_eq!(save_rule(path, Some(id), r), Err(RulesFailure::Invalid));
     }
 
     #[test]

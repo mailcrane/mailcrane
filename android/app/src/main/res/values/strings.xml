@@ -466,6 +466,7 @@
     <string name="rules_on_device">On this device</string>
     <string name="rules_missing_folder">Turned off: the folder “%1$s” it moved mail to was removed. Edit the rule to choose another.</string>
     <string name="rules_target_refused">A folder this rule moves mail to can’t take messages. Pick another one.</string>
+    <string name="rules_gone">This rule was deleted, so your changes weren’t saved.</string>
     <string name="rules_virtual_target">Moves nothing: “%1$s” can’t take messages. Edit the rule to choose another folder.</string>
     <string name="rules_enable_no_actions">This rule has nothing to do. Edit it and add an action first.</string>
     <string name="rules_other_script">Your server already runs another filter, “%1$s”, so these rules run on this device.</string>

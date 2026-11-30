@@ -197,18 +197,38 @@ class RulesViewModelTest {
         runTest {
             // #465 review: a move target the editor couldn't see as virtual (another account's Starred) is
             // refused by the core. The user's edits come back, with a message that says what to fix.
-            val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
+            val core = FakeRules().apply { saveFailure = RulesFailure.TargetCantTakeMessages() }
             val vm = RulesViewModel(core, FakeMailbox(), 7)
-            var reopened = false
             val draft =
                 RuleDraft(
                     name = "Old",
                     conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
                     actions = listOf(ActionDraft(ActionKind.MOVE, 99)),
                 )
-            assertEquals(true, vm.save(draft) { reopened = true })
+            assertEquals(true, vm.save(draft))
             assertEquals(R.string.rules_target_refused, vm.results.first().first)
-            assertEquals(true, reopened)
+            // Held in the view model (#502), so it outlives a configuration change; the screen clears it.
+            assertEquals(draft, vm.refusedDraft.value)
+            vm.refusedDraftShown()
+            assertNull(vm.refusedDraft.value)
+        }
+
+    @Test
+    fun aRuleDeletedMeanwhileSaysSoAndDoesntReopen() =
+        runTest {
+            // #502: the core's Invalid on save is a rule that no longer exists, never "can't take messages".
+            val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            val draft =
+                RuleDraft(
+                    id = 5,
+                    name = "Old",
+                    conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                    actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                )
+            assertEquals(true, vm.save(draft))
+            assertEquals(R.string.rules_gone, vm.results.first().first)
+            assertNull(vm.refusedDraft.value)
         }
 
     @Test
