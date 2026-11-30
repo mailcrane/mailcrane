@@ -22,7 +22,6 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +37,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.mailcrane.BuildConfig
 import app.mailcrane.R
+import app.mailcrane.ui.components.MailcraneTopBar
 
 /** The pages the About screen links to. They open in the browser, and only when tapped. */
 object AboutLinks {
@@ -123,7 +123,7 @@ internal fun AboutContent(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = { Text(stringResource(R.string.about_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {

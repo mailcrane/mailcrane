@@ -1,6 +1,8 @@
 package app.mailcrane.a11y
 
 import android.app.Application
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -8,9 +10,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.AttachmentInfo
 import app.mailcrane.core.FolderRole
@@ -20,12 +24,16 @@ import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
+import app.mailcrane.settings.AboutContent
 import app.mailcrane.settings.ActionDraft
 import app.mailcrane.settings.ActionKind
+import app.mailcrane.settings.AppVersion
 import app.mailcrane.settings.ConditionDraft
 import app.mailcrane.settings.ConditionKind
 import app.mailcrane.settings.RuleDraft
 import app.mailcrane.settings.RuleEditor
+import app.mailcrane.settings.RulesList
+import app.mailcrane.settings.RulesState
 import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
 import app.mailcrane.settings.groups.GroupSections
@@ -165,6 +173,34 @@ class A11yScreensTest {
             }
         }
 
+    /** A folder with a 40-character name (#1050). */
+    private val longFolder =
+        FolderSummary(
+            id = 9,
+            displayName = "Quarterly reports from the regional teams",
+            role = null,
+            depth = 0u,
+            unreadCount = 0u,
+            canChange = true,
+        )
+
+    /** #1050: on a 320 dp screen at 2.0, a reply button too wide for the bar stacks its icon above its label. */
+    @Test
+    fun messageOnANarrowScreen() =
+        checkAtBothScales("message at 320 dp") {
+            Box(Modifier.width(320.dp)) {
+                MessageContent(
+                    state = MessageState.Ready(detail, remoteAllowed = false),
+                    onBack = {},
+                    onRetry = {},
+                    onLoadRemoteImages = {},
+                    inlinePart = { null },
+                    onOpenLink = {},
+                    folders = folders,
+                )
+            }
+        }
+
     /** #995: the remote-images banner and the reply bar wrap between words at large text. */
     @Test
     fun messageWithTheRemoteImagesBanner() =
@@ -205,9 +241,10 @@ class A11yScreensTest {
                         RuleDraft(
                             name = "Projects",
                             conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
-                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 3)),
+                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 9)),
                         ),
-                    folders = folders,
+                    // A 40-character folder name: the menu shows it on up to two lines, never clipped (#1050).
+                    folders = folders + longFolder,
                     onChange = {},
                     onSave = {},
                     onCancel = {},
@@ -215,13 +252,39 @@ class A11yScreensTest {
             }
         }
 
+    /** #1084: a top bar's title isn't cut off at 2.0 (MailcraneTopBar grows with the font). */
+    @Test
+    fun about() =
+        checkAtBothScales("about") {
+            run {
+                AboutContent(
+                    version = AppVersion(name = "1.0.0-alpha.1", code = 1, commit = "abc1234"),
+                    onBack = {},
+                    onOpen = {},
+                )
+            }
+        }
+
+    @Test
+    fun rules() =
+        checkAtBothScales("rules") {
+            run {
+                RulesList(
+                    state = RulesState(loading = false),
+                    snackbar = SnackbarHostState(),
+                    onBack = {},
+                    onAdd = {},
+                    onOpen = {},
+                    onEnabled = { _, _ -> },
+                    onMove = { _, _ -> },
+                    accountName = "ana@example.org",
+                )
+            }
+        }
+
     @Test
     fun compose() =
-        checkAtBothScales(
-            "compose",
-            // #1084: the top bar's title is cut off at 2.0.
-            known = setOf("text cut off: label=New message at (56.0,9.0 203.0x45.0)"),
-        ) {
+        checkAtBothScales("compose") {
             run {
                 ComposeContent(
                     ComposeUiState(accounts = listOf(AccountSummary(1, "ann@example.org", "Ann")), fromAccountId = 1),

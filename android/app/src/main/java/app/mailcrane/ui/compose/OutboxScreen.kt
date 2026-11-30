@@ -15,7 +15,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,6 +33,7 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.OutboxEntryState
 import app.mailcrane.core.ScheduledBy
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -135,7 +135,7 @@ fun OutboxContent(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = { Text(stringResource(R.string.outbox_title)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {

@@ -37,7 +37,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,6 +65,7 @@ import app.mailcrane.R
 import app.mailcrane.contacts.RecipientSuggestion
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.core.RecipientField
+import app.mailcrane.ui.components.MailcraneTopBar
 import kotlinx.coroutines.launch
 
 /** Writes a new message from account [accountId]. [onDone] is called once it is sent or closed. */
@@ -172,7 +172,7 @@ fun ComposeContent(
     Scaffold(
         modifier = modifier,
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     // One line, shortened if it must be: never broken mid-word under the actions (#340).
                     Text(

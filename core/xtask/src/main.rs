@@ -12,6 +12,7 @@ mod licences;
 mod prepush;
 mod release;
 mod strings;
+mod top_bar;
 
 use std::env;
 use std::ffi::OsStr;
@@ -440,6 +441,13 @@ fn lint(ctx: &Ctx) -> Result<Outcome, Error> {
             "init order: {n} Kotlin file(s) checked, no property below an `init`"
         )),
         Err(problem) => return Ok(Outcome::Failed(format!("init order: {problem}"))),
+    }
+    // Every top bar is MailcraneTopBar, which grows with the font (#1084).
+    match top_bar::check_dir(&ctx.root.join("android/app/src/main")) {
+        Ok(n) => say(format_args!(
+            "top bars: {n} Kotlin file(s) checked, no direct TopAppBar("
+        )),
+        Err(problem) => return Ok(Outcome::Failed(format!("top bars: {problem}"))),
     }
     let args = [
         "clippy",

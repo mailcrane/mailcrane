@@ -32,7 +32,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,6 +64,7 @@ import app.mailcrane.core.FieldProblem
 import app.mailcrane.core.MailServer
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.theme.outlinedButtonBorder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -173,7 +173,7 @@ internal fun ManualFormContent(
 ) {
     val enabled = !state.checking
     Scaffold(
-        topBar = { TopAppBar(title = { Text(stringResource(R.string.setup_title)) }) },
+        topBar = { MailcraneTopBar(title = { Text(stringResource(R.string.setup_title)) }) },
     ) { padding ->
         Column(
             modifier =

@@ -21,7 +21,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +62,7 @@ import app.mailcrane.settings.groups.LocalSettingsHighlight
 import app.mailcrane.ui.account.SignInAgainBanner
 import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
@@ -144,7 +144,7 @@ internal fun AccountSettingsPage(
         }
         Scaffold(
             topBar = {
-                TopAppBar(
+                MailcraneTopBar(
                     title = {
                         Column(Modifier.semantics(mergeDescendants = true) { heading() }) {
                             Text(accountName(account), maxLines = 1, overflow = TextOverflow.Ellipsis)

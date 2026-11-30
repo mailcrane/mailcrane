@@ -7,6 +7,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import java.text.BreakIterator
@@ -42,6 +43,7 @@ private fun SemanticsNode.all(): List<SemanticsNode> = listOf(this) + children.f
  * - every clickable control's touch area is at least [MIN_TOUCH] in both directions;
  * - there is at least one heading, unless [needsHeading] is false;
  * - no text is cut off vertically (its layout overflows its height), which large font sizes cause;
+ * - no text is clipped sideways, unless it ends in an ellipsis on purpose (#1050);
  * - no line breaks inside a word ([brokenWords]), which a squeezed layout causes at large text (#995, #728).
  *
  * [known] lists problems already filed, as reported, to leave out until their fix lands. Returns the ones that
@@ -76,6 +78,10 @@ fun ComposeContentTestRule.assertAccessible(
         val layouts = mutableListOf<TextLayoutResult>()
         c.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
         if (layouts.any { it.didOverflowHeight }) problems += "text cut off: ${node.describe()}"
+        // Clipped sideways (#1050); an ellipsis is on purpose (one-line subjects and senders) and isn't counted.
+        if (layouts.any { it.didOverflowWidth && it.layoutInput.overflow == TextOverflow.Clip }) {
+            problems += "text clipped sideways: ${node.describe()}"
+        }
         for (broken in layouts.flatMap(::brokenWords)) {
             problems += "word broken across lines: \"$broken\" in ${node.describe()}"
         }

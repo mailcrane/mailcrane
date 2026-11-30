@@ -19,7 +19,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -42,6 +41,7 @@ import app.mailcrane.settings.AppearanceSettings
 import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwipeSettings
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -110,7 +110,7 @@ internal fun GroupScaffold(
 ) {
     Scaffold(
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 // The screen's first heading for TalkBack (#394).
                 title = { Text(stringResource(title), Modifier.semantics { heading() }) },
                 navigationIcon = {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -36,7 +37,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -77,6 +77,7 @@ import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
@@ -527,7 +528,7 @@ internal fun RulesList(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     // Which account's rules these are (#500): "this account only" rules are saved to it.
                     Column {
@@ -706,7 +707,7 @@ internal fun RuleEditor(
     Scaffold(
         snackbarHost = { snackbar?.let { SnackbarHost(it) } },
         topBar = {
-            TopAppBar(
+            MailcraneTopBar(
                 title = {
                     Text(
                         stringResource(if (draft.id == null) R.string.rules_new else R.string.rules_edit),
@@ -941,7 +942,10 @@ private fun <T> KindMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Column {
-        TextButton(onClick = { open = true }, modifier = Modifier.width(150.dp)) { Text(label, maxLines = 1) }
+        // Grows with a long folder or action name, on up to two lines, rather than clipping it (#1050).
+        TextButton(onClick = { open = true }, modifier = Modifier.widthIn(min = 150.dp)) {
+            Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             options.forEach { (value, text) ->
                 DropdownMenuItem(text = { Text(text) }, onClick = {
