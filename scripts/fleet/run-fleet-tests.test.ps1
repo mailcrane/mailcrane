@@ -1,0 +1,99 @@
+<#
+.SYNOPSIS
+Tests run-fleet-tests.ps1 (#1128): each fleet test runs in its own process, and one that hangs is ended at
+the time limit with its whole process tree, named, counted as failed, and the next test still runs; the
+run's deadline ends it before the job's timeout.
+.DESCRIPTION
+Runs the runner on folders of fake tests. Limits are short so it takes seconds, but generous enough (20 s)
+for a cold powershell.exe on a busy CI runner wherever a fake is meant to pass.
+.EXAMPLE
+scripts/fleet/run-fleet-tests.test.ps1
+Prints "ok" and exits 0, or the failed checks and exits 1.
+#>
+$ErrorActionPreference = 'Stop'
+$failed = 0
+function Check([bool] $Ok, [string] $What) {
+    if ($Ok) { return }
+    Write-Host "FAIL: $What" -ForegroundColor Red
+    $script:failed++
+}
+$runner = Join-Path $PSScriptRoot 'run-fleet-tests.ps1'
+$root = Join-Path ([IO.Path]::GetTempPath()) "run-fleet-tests-$PID"
+$utf8 = New-Object Text.UTF8Encoding $false
+function New-Fakes([string] $Name, [hashtable] $Files) {
+    $d = Join-Path $root $Name
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k], $utf8) }
+    return $d
+}
+function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780) {
+    $ErrorActionPreference = 'Continue'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -TimeoutSeconds $Timeout -DeadlineSeconds $Deadline 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    [pscustomobject]@{ Code = $code; Out = ($out -join "`n"); Seconds = $clock.Elapsed.TotalSeconds }
+}
+try {
+    # Passing tests pass, with their output in order (stderr included), and only matching names run.
+    $d = New-Fakes 'pass' @{
+        'a-pass.test.ps1' = "Write-Host 'a step 1'`n[Console]::Error.WriteLine('a warns')`nWrite-Host ''`nWrite-Host 'a step 2'`nexit 0`n"
+        'test-b.ps1' = "exit 0`n"
+        'not-a-test.ps1' = "exit 1`n"
+    }
+    $r = Invoke-Runner $d 20
+    Check ($r.Code -eq 0 -and $r.Out -match '== a-pass.test.ps1' -and $r.Out -match '2 fleet test scripts passed') "passing tests pass, and only matching names run (exit $($r.Code)):`n$($r.Out)"
+    Check ($r.Out -match '(?s)a step 1.*a warns.*a step 2') "stdout and stderr come out in the order written:`n$($r.Out)"
+    Check ($r.Out -match "a warns?
+?
+a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
+
+    # A failure and a hang (which starts a child process): the hang and its child are ended at the limit, it's
+    # named, and the next test still runs.
+    $pidFile = Join-Path $root 'child.pid'
+    $hang = "`$c = Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 600' -PassThru -WindowStyle Hidden`n" +
+        "Set-Content -LiteralPath '$pidFile' -Value `$c.Id`nStart-Sleep -Seconds 600`n"
+    $d = New-Fakes 'hang' @{
+        'c-fail.test.ps1' = "Write-Host 'c is broken'`nexit 1`n"
+        'd-hang.test.ps1' = $hang
+        'e-after.test.ps1' = "Write-Host 'e ran after the hang'`nexit 0`n"
+    }
+    $r = Invoke-Runner $d 20
+    Check ($r.Code -eq 1) "a failure or a hang fails the run (exit $($r.Code))"
+    Check ($r.Out -match '::error title=Fleet script tests::d-hang.test.ps1 timed out after 20 s') "the hung test is named:`n$($r.Out)"
+    Check ($r.Out -match 'e ran after the hang') "the next test runs after a hang:`n$($r.Out)"
+    Check ($r.Out -match 'c is broken' -and $r.Out -match '::error title=Fleet script tests::failed: c-fail.test.ps1, d-hang.test.ps1') "the summary names the failed and the hung test:`n$($r.Out)"
+    Check ($r.Seconds -lt 120) "a hang ends at the limit, not after its 10-minute sleep (took $([math]::Round($r.Seconds)) s)"
+    $child = if (Test-Path -LiteralPath $pidFile) { [int](Get-Content -LiteralPath $pidFile) } else { 0 }
+    Check ($child -gt 0 -and -not (Get-Process -Id $child -ErrorAction SilentlyContinue)) "the hung test's child process is killed with it (pid $child)"
+
+    # The run's deadline: once it's spent, the rest don't run and are named, so the job ends with its log.
+    $d = New-Fakes 'deadline' @{
+        'f-hang.test.ps1' = "Start-Sleep -Seconds 600`n"
+        'g-later.test.ps1' = "exit 0`n"
+    }
+    $r = Invoke-Runner $d 300 15
+    Check ($r.Code -eq 1 -and $r.Out -match "f-hang.test.ps1 stopped at the run's 15 s deadline" -and $r.Out -match "g-later.test.ps1 didn't run: the run's 15 s deadline") "the deadline cuts the limit, says so, and names what didn't run:`n$($r.Out)"
+
+    # A test that leaves a process holding its output open: the read doesn't throw, and the run goes on to its
+    # summary (#1139 review).
+    $d = New-Fakes 'orphan' @{
+        'h-orphan.test.ps1' = "Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 15' -NoNewWindow`nWrite-Host 'h left a process behind'`nexit 0`n"
+        'i-next.test.ps1' = "Write-Host 'i ran'`nexit 0`n"
+    }
+    $r = Invoke-Runner $d 20
+    Check ($r.Code -eq 0 -and $r.Out -match 'h left a process behind' -and $r.Out -match 'i ran' -and $r.Out -match '2 fleet test scripts passed') "an output file still held by a leftover process is read, and the run finishes (exit $($r.Code)):`n$($r.Out)"
+
+    # A missing folder is named.
+    $r = Invoke-Runner (Join-Path $root 'nowhere') 20
+    Check ($r.Code -eq 1 -and $r.Out -match 'no fleet test folder at') "a missing folder is named (exit $($r.Code)):`n$($r.Out)"
+
+    # An empty folder fails rather than passing as "0 tests".
+    $d = New-Fakes 'empty' @{ 'readme.txt' = 'x' }
+    $r = Invoke-Runner $d 20
+    Check ($r.Code -eq 1 -and $r.Out -match 'no fleet test scripts found') "an empty folder fails (exit $($r.Code)):`n$($r.Out)"
+} finally {
+    Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
+}
+if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
+Write-Host 'ok'
+exit 0
