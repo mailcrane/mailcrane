@@ -52,12 +52,14 @@ New-Item -ItemType Directory -Force -Path "$dir\base\scripts", "$dir\fake", "$di
 $unix = $dir -replace '\\', '/'
 $pyUnix = ($python -replace '\\', '/') -replace '^([A-Za-z]):', '/$1'
 $utf8 = New-Object Text.UTF8Encoding $false
-# The fake gh answers from files: pr-<n>.json, statuses-<head>.json;
+# The fake gh answers from files: entries.txt (the merge queue, "<position> <number>" lines), pr-<n>.json,
+# statuses-<head>.json;
 # fail-statuses makes the next statuses call fail with an error body. jq and python3 stand in for what the
 # step uses (jq -r .headRefOid FILE, jq -s add).
 $prelude = (@'
 gh() {
   case "$*" in
+    *mergeQueue*) cat "$FAKE/entries.txt" ;;
     *statuses*)
       if [ -f "$FAKE/fail-statuses" ]; then rm "$FAKE/fail-statuses"; echo '{"message":"Server Error"}'; return 1; fi
       sha=$(printf '%s' "$*" | sed -E 's#.*commits/([0-9a-f]{40})/statuses.*#\1#'); cat "$FAKE/statuses-$sha.json" ;;
@@ -100,7 +102,8 @@ function Invoke-Gate([string] $Ref, [string] $Gate = $mainGate) {
 $h5 = '5' * 40; $h7 = '7' * 40
 $ref7 = "gh-readonly-queue/main/pr-7-$('e' * 40)"
 try {
-    # #7, a core change.
+    # #7, a core change, alone in the queue.
+    Set-Fake 'entries.txt' "1 7`n"
     New-Pr 7 $h7
     Set-Statuses $h7 @('mailbot-review/cleared')
     $r = Invoke-Gate $ref7
@@ -122,11 +125,20 @@ try {
     Set-Fake 'fail-statuses' 'x'
     $r = Invoke-Gate $ref7
     Check ($r.Code -eq 0) "a failed read is retried cleanly (exit $($r.Code): $($r.Out))"
-    # Only the group's own PR: another PR's state never fails #7's group (#1115 review).
+    # Every PR in the group (the queue's entries up to #7), whatever the queue's mode; the one that fails is named.
+    Set-Fake 'entries.txt' "1 5`n2 7`n3 9`n"
     New-Pr 5 $h5
     Set-Statuses $h5 @()
     $r = Invoke-Gate $ref7
-    Check ($r.Code -eq 0 -and $r.Out -notmatch '#5') "another PR's missing clearance doesn't fail this group (exit $($r.Code): $($r.Out))"
+    Check ($r.Code -ne 0 -and $r.Out -match '#5: the queued head 5555555 has no review clearance' -and $r.Out -match '#7 head' -and $r.Out -notmatch '#9') "every PR up to the group's own is checked, and the one failing named (exit $($r.Code): $($r.Out))"
+    Set-Statuses $h5 @('mailbot-review/cleared')
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -eq 0) "with #5 cleared the group passes; #9, behind it, isn't this group's (exit $($r.Code): $($r.Out))"
+    # The group's own PR not among the entries: fails closed.
+    Set-Fake 'entries.txt' "1 5`n"
+    $r = Invoke-Gate $ref7
+    Check ($r.Code -ne 0 -and $r.Out -match "#7 isn't in the merge queue's entries") "an unknown group fails closed (exit $($r.Code): $($r.Out))"
+    Set-Fake 'entries.txt' "1 7`n"
     # The fleet label taken off doesn't skip a fleet author's PR.
     New-Pr 7 $h7 -Labels @()
     Set-Statuses $h7 @()
