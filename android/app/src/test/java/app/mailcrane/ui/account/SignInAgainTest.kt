@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -213,6 +214,45 @@ class SignInAgainTest {
         assertNull(OAuthSignIn.pending.value)
         vm.onPending(OAuthSignIn.pending.value)
         assertEquals(listOf("signin-r" to 7L), core.calls)
+    }
+
+    @Test
+    fun eachScreenActsOnceOnASignInFinishedAfterItAppeared() {
+        // #1150 self-review: the banner and the Update password dialog share a view model; both act on a new
+        // sign-in, once each, and neither replays one that finished before it appeared.
+        val vm = viewModel(SignInAgainCore())
+        vm.updatePassword(7, "old")
+        var banner = 0
+        var dialog = 0
+        compose.setContent {
+            OnSignedIn(vm, 7) { banner++ }
+            OnSignedIn(vm, 7) { dialog++ }
+        }
+        compose.waitForIdle()
+        assertEquals("an earlier sign-in isn't replayed", 0 to 0, banner to dialog)
+        vm.updatePassword(7, "new")
+        compose.waitForIdle()
+        assertEquals(1 to 1, banner to dialog)
+        compose.waitForIdle()
+        assertEquals("once each", 1 to 1, banner to dialog)
+    }
+
+    @Test
+    fun aSignInIsActedOnOnceAcrossARecreation() {
+        // #1150: the last event seen is saved, so a recreated dialog acts on a newer sign-in but never again on
+        // the one it already closed for.
+        val vm = viewModel(SignInAgainCore())
+        var acted = 0
+        val restore = StateRestorationTester(compose)
+        restore.setContent { OnSignedIn(vm, 7) { acted++ } }
+        compose.waitForIdle()
+        vm.updatePassword(7, "new")
+        restore.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
+        assertEquals("not replayed after the restore", 1, acted)
+        vm.updatePassword(7, "newer")
+        compose.waitForIdle()
+        assertEquals(2, acted)
     }
 
     @Test

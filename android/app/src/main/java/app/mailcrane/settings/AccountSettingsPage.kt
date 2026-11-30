@@ -28,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -59,6 +58,7 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.notify.MailNotifier
 import app.mailcrane.settings.groups.Highlightable
 import app.mailcrane.settings.groups.LocalSettingsHighlight
+import app.mailcrane.ui.account.OnSignedIn
 import app.mailcrane.ui.account.SignInAgainBanner
 import app.mailcrane.ui.account.SignInAgainViewModel
 import app.mailcrane.ui.account.UpdatePasswordDialog
@@ -268,12 +268,10 @@ private fun AccountPageScope.AccountRows(
     var updatingPassword by rememberSaveable { mutableStateOf(false) }
     if (updatingPassword) {
         val signIn = hiltViewModel<SignInAgainViewModel>(key = "sign-in-again-${account.id}")
-        val changed by rememberUpdatedState(onChanged)
-        LaunchedEffect(signIn) {
-            signIn.signedIn.collect {
-                updatingPassword = false
-                changed()
-            }
+        // Closes once a sign-in finishes after it opened, even across a recreation (#1150).
+        OnSignedIn(signIn, account.id) {
+            updatingPassword = false
+            onChanged()
         }
         UpdatePasswordDialog(
             account = account,

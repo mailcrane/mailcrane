@@ -78,6 +78,28 @@ enum class SignInAgainStep {
     UNREACHABLE,
 }
 
+/**
+ * Runs [action] once for each sign-in [viewModel] finishes after this first appears (#1150). The last one acted on
+ * survives a recreation, so one that finished meanwhile still runs it; one that finished before this appeared
+ * doesn't. Each caller keeps its own, so the banner and the Update password dialog sharing a view model both act.
+ */
+@Composable
+fun OnSignedIn(
+    viewModel: SignInAgainViewModel,
+    accountId: Long,
+    action: () -> Unit,
+) {
+    val current by rememberUpdatedState(action)
+    var seen by rememberSaveable(accountId) { mutableLongStateOf(viewModel.signedIn.value?.seq ?: 0L) }
+    val done by viewModel.signedIn.collectAsStateWithLifecycle()
+    LaunchedEffect(done) {
+        val event = done ?: return@LaunchedEffect
+        if (event.seq <= seen) return@LaunchedEffect
+        seen = event.seq
+        current()
+    }
+}
+
 /** A sign-in finished for [accountId]; [seq] tells events apart, so each screen acts on one once (#1150). */
 data class SignedInEvent(
     val accountId: Long,
@@ -297,14 +319,7 @@ fun SignInAgainBanner(
     var updatingPassword by rememberSaveable(account.id) { mutableStateOf(false) }
     // A result that arrived while the screen was recreated is still there to take (#1150).
     LaunchedEffect(viewModel) { OAuthSignIn.pending.collect(viewModel::onPending) }
-    // Acted on once per event, here: the last one seen survives a recreation, and a new screen starts from the
-    // current one, so it doesn't act on an old sign-in again (#1150).
-    var seen by rememberSaveable(account.id) { mutableLongStateOf(viewModel.signedIn.value?.seq ?: 0L) }
-    val done by viewModel.signedIn.collectAsStateWithLifecycle()
-    LaunchedEffect(done) {
-        val event = done ?: return@LaunchedEffect
-        if (event.seq <= seen) return@LaunchedEffect
-        seen = event.seq
+    OnSignedIn(viewModel, account.id) {
         updatingPassword = false
         signedIn()
     }
