@@ -449,8 +449,6 @@ class RulesViewModel
         }
     }
 
-/** The rules list (M4-09); [startWith] opens the editor at once (e.g. "Create rule from this message"). */
-
 /**
  * The draft to open again after a refused save (#502): [refused], with any virtual move target cleared against
  * the current [folders] (#465), but only while no editor is open ([editing] is null); otherwise null, and it waits.
@@ -461,6 +459,7 @@ internal fun refusedToReopen(
     folders: List<FolderSummary>,
 ): RuleDraft? = if (editing == null) refused?.withoutVirtualTargets(folders) else null
 
+/** The rules list (M4-09); [startWith] opens the editor at once (e.g. "Create rule from this message"). */
 @Composable
 fun RulesScreen(
     accountId: Long,
