@@ -1292,6 +1292,14 @@ fn content_is_kept_when_its_style_doesnt_certainly_hide_it() {
         // An inline element takes no height; a table cell's width is a minimum.
         ("span", "max-height:0;overflow:hidden"),
         ("td", "width:0;overflow:hidden"),
+        // #1197 review: a table part or list item hidden but in place goes only on display:none.
+        ("td", "opacity:0"),
+        ("th", "visibility:hidden"),
+        ("tr", "visibility:collapse"),
+        ("li", "display:block;max-height:0;overflow:hidden"),
+        // #1197 review: a ';' in a comment or a string is no declaration break.
+        ("div", "color:red;/*;display:none;*/"),
+        ("div", "font-family:\"a;display:none\""),
         ("div", "display:inline;height:0;overflow:hidden"),
         ("div", "display:block !important;display:none"),
         ("div", "mailcrane-hidden"),
@@ -1367,6 +1375,28 @@ fn a_hidden_subtree_loads_and_counts_no_image() {
         true,
     );
     assert_eq!(out.trackers_removed, 1, "{}", out.html);
+}
+
+#[test]
+fn a_cell_hidden_but_in_place_keeps_the_row_aligned() {
+    // #1197 review: removing it would move the price under "Item".
+    let out = run(
+        "<table><tr><td>Item</td><td style=\"opacity:0\">gap</td><td>Price</td></tr></table>",
+        false,
+    );
+    assert_eq!(out.html.matches("<td").count(), 3, "{}", out.html);
+    // display:none drops it from the layout in a browser too.
+    let out = run(
+        "<table><tr><td>Item</td><td style=\"display:none\">gap</td><td>Price</td></tr></table>",
+        false,
+    );
+    assert_eq!(out.html.matches("<td").count(), 2, "{}", out.html);
+    // A list keeps its numbering.
+    let out = run(
+        "<ol><li style=\"visibility:hidden\">a</li><li>b</li></ol>",
+        false,
+    );
+    assert_eq!(out.html.matches("<li").count(), 2, "{}", out.html);
 }
 
 #[test]

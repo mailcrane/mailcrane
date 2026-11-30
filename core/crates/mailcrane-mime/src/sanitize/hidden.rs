@@ -22,8 +22,13 @@
 //! when no style in the whole message sets `visibility` to anything else;
 //! otherwise it keeps its filtered style, as before.
 //!
+//! A table part or list item goes only on `display:none`: hidden any other
+//! way it still holds its place, and removing it would shift the row's cells
+//! or renumber the list (#1197 review).
+//!
 //! **Fail safe:** anything this can't read (a value it can't parse, a display
-//! it doesn't know) counts as not hidden, which is the behaviour from before.
+//! it doesn't know, a style with a comment or a block) counts as not hidden,
+//! which is the behaviour from before.
 //! If the second stage can't read the output, it keeps every element and only
 //! takes the marks off. An `<img>` is never marked: its own hiding styles go to
 //! the tracker check. `mso-hide:all` alone isn't hiding: only Outlook reads it
@@ -102,18 +107,60 @@ const LENGTH_UNITS: &[&str] = &[
     "vmax",
 ];
 
+/// Table parts and list items: hidden other than by `display:none`, they still
+/// take their place in the layout, so they're never removed for it (#1197).
+const PLACE_HOLDING_TAGS: &[&str] = &[
+    "caption", "col", "colgroup", "li", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+
+/// CSS whitespace (CSS Syntax §4.2); other Unicode spaces aren't.
+fn css_trim(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+}
+
+/// The declarations of a style split on `;` outside quoted strings. `None`
+/// when it holds a comment or a block, which this doesn't read (fail safe).
+fn split_declarations(style: &str) -> Option<Vec<&str>> {
+    if style.contains("/*") || style.contains('{') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in style.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (c, quote) {
+            ('\\', _) => escaped = true,
+            ('"' | '\'', None) => quote = Some(c),
+            (q, Some(open)) if q == open => quote = None,
+            (';', None) => {
+                out.push(style.get(start..i)?);
+                start = i.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    out.push(style.get(start..)?);
+    Some(out)
+}
+
 /// The declarations of one inline style, the winning value per property:
 /// the last one, unless an earlier one is `!important` and it isn't. One
-/// lookup per declaration, so a huge style costs linear time.
-fn declarations(style: &str) -> HashMap<String, (String, bool)> {
+/// lookup per declaration, so a huge style costs linear time. `None` when
+/// the style can't be read (fail safe).
+fn declarations(style: &str) -> Option<HashMap<String, (String, bool)>> {
     let mut out: HashMap<String, (String, bool)> = HashMap::new();
-    for declaration in style.split(';') {
+    for declaration in split_declarations(style)? {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
-        let name = name.trim().to_ascii_lowercase();
-        let (value, important) = split_important(value.trim());
-        let value = value.trim().to_ascii_lowercase();
+        let name = css_trim(name).to_ascii_lowercase();
+        let (value, important) = split_important(css_trim(value));
+        let value = css_trim(value).to_ascii_lowercase();
         if name.is_empty() || value.is_empty() {
             continue;
         }
@@ -121,7 +168,7 @@ fn declarations(style: &str) -> HashMap<String, (String, bool)> {
             out.insert(name, (value, important));
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether `value` is a zero length. `None` when it can't be read.
@@ -139,10 +186,18 @@ pub(super) fn hides_element(element: &str, style: &str) -> Hiding {
     if element.eq_ignore_ascii_case("img") {
         return Hiding::No;
     }
-    let decls = declarations(style);
+    let Some(decls) = declarations(style) else {
+        return Hiding::No;
+    };
     let get = |name: &str| decls.get(name).map(|(v, _)| v.as_str());
     if get("display") == Some("none") {
         return Hiding::Yes;
+    }
+    // A table part or list item hidden any other way still holds its place:
+    // removing it would shift the row's cells or renumber the list (#1197).
+    let lower = element.to_ascii_lowercase();
+    if PLACE_HOLDING_TAGS.contains(&lower.as_str()) {
+        return Hiding::No;
     }
     // A browser takes a percentage and clamps below 0 to 0 (#1105).
     if get("opacity")
@@ -164,7 +219,11 @@ pub(super) fn hides_element(element: &str, style: &str) -> Hiding {
 /// hidden by `visibility`: any `visibility` but `hidden` or `collapse`, or a
 /// property name with a CSS escape, which this doesn't read (fail safe).
 pub(super) fn may_unhide(style: &str) -> bool {
-    declarations(style).iter().any(|(name, (value, _))| {
+    let Some(decls) = declarations(style) else {
+        // Unreadable, so it might (fail safe).
+        return true;
+    };
+    decls.iter().any(|(name, (value, _))| {
         name.contains('\\')
             || (name == "visibility" && !matches!(value.as_str(), "hidden" | "collapse"))
     })
@@ -356,6 +415,45 @@ mod tests {
             hides_element("div", "visibility:hidden"),
             Hiding::Visibility
         );
+    }
+
+    #[test]
+    fn a_semicolon_in_a_comment_or_string_hides_nothing() {
+        // #1197 review: a browser reads these as one declaration, or skips a comment.
+        for style in [
+            "color:red;/*;display:none;*/",
+            "font-family:\"a;display:none\"",
+            "font-family:'a\\';display:none'",
+            "color:red{display:none}",
+        ] {
+            assert_eq!(hides_element("div", style), Hiding::No, "{style}");
+        }
+        // An unreadable style may unhide (fail safe).
+        assert!(may_unhide("color:red/*x*/"));
+        // Only CSS whitespace is trimmed: U+00A0 makes the value unknown.
+        assert_eq!(hides_element("div", "display:\u{a0}none"), Hiding::No);
+        assert_eq!(hides_element("div", "display:\tnone ;"), Hiding::Yes);
+        assert_eq!(
+            hides_element("div", "content:\";\";display:none"),
+            Hiding::Yes
+        );
+    }
+
+    #[test]
+    fn a_table_part_or_list_item_goes_only_on_display_none() {
+        // #1197 review: hidden any other way, it holds its place in the layout.
+        for tag in [
+            "td", "TH", "tr", "col", "colgroup", "tbody", "li", "caption",
+        ] {
+            assert_eq!(hides_element(tag, "opacity:0"), Hiding::No, "{tag}");
+            assert_eq!(hides_element(tag, "visibility:hidden"), Hiding::No, "{tag}");
+            assert_eq!(
+                hides_element(tag, "display:block;max-height:0;overflow:hidden"),
+                Hiding::No,
+                "{tag}"
+            );
+            assert_eq!(hides_element(tag, "display:none"), Hiding::Yes, "{tag}");
+        }
     }
 
     #[test]
