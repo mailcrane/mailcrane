@@ -137,6 +137,14 @@ Check ($back -and (@($back.needs) -contains '917:Decide A --> B') -and ([regex]:
 $mixed = @($comments[1], [pscustomobject]@{ user = @{ login = $fleet }; created_at = '2026-11-29T21:00:00Z'; body = '<!-- report-data: {"edition":"daily","to":"2026-11-29T21:00:00Z","merged":96} -->' })
 Check ((Get-PreviousReportData $mixed $fleet $at 'hourly').merged -eq 4 -and (Get-PreviousReportData $mixed $fleet $at).merged -eq 96) "trends compare with the last report of the same edition; the window with the last of either"
 
+# Review round 1 on #1102: HTML in a title; the daily window's end; a closed maintainer item.
+$html = ConvertTo-PlainTitle 'fix(ui): a <br> in the quote and a <pre> keeps its lines (#460)'
+Check ($html -eq 'A &lt;br> in the quote and a &lt;pre> keeps its lines' -and $html -notmatch '<') "G10: '<' is escaped, so HTML in a title stays text (got '$html')"
+Check ((Get-OwnerWindowEnd 'daily' $at) -eq [datetime]::SpecifyKind([datetime]'2026-11-29T07:00:00', 'Utc') -and (Get-OwnerWindowEnd 'hourly' $at) -eq $at) "G1: a daily window ends at the latest 07:00, so it's always 24 hours; an hourly ends now"
+$closedStates = [pscustomobject]@{ '70' = [pscustomobject]@{ state = 'CLOSED'; createdAt = '2026-11-24T09:00:00Z' } }
+$closedAlpha = Get-AlphaTally "- [ ] **Add the release signing key** (#70)`n- [ ] **Google sign-in client**" $closedStates
+Check ((@($closedAlpha.MaintainerOpen | ForEach-Object { $_.Title }) -join '|') -eq 'Google sign-in client') "G9: a maintainer line whose issue is closed isn't listed under Needs you"
+
 if ($failed -gt 0) { Write-Host "$failed check(s) failed"; exit 1 }
 Write-Host 'all checks passed'
 exit 0

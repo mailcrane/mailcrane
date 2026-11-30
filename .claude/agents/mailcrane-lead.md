@@ -43,6 +43,7 @@ Work through these in order. Skip a step that has nothing to do. Keep each wake-
 7. **The owner report** (#1070), on the tracker issue **#1069** (not #561, which holds the older history):
    - **Hourly:** once per clock hour, run `scripts/fleet/pr-sweep.ps1 -Report`. **Exit 3 means nothing new** (no merge, no new bug, no new serious bug, nothing new that needs the maintainer): post nothing. Exit 0 prints the report.
    - **Daily edition at 07:00 UTC:** `pr-sweep.ps1 -Report -Edition daily`, always posted.
+   - **Where:** post it as a comment on #1069, then its link (one line) in `reports`.
    - **What the script fills in:** every number and list:
      - Needs you, oldest first;
      - the alpha tally, with #917's stale ticks;

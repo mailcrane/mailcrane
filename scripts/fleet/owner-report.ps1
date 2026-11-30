@@ -37,7 +37,8 @@ function ConvertTo-PlainTitle([string] $Title) {
     $t = $t -replace '^(feat|fix|docs|chore|ci|test|refactor|perf|build|style|fleet|revert|deps)(\([^)]*\))?!?:\s*', ''
     $t = $t -replace '\s*\((#\d+[^)]*)\)\s*$', ''
     $t = $t -replace '\s*\((#\d+[^)]*)\)\s*$', ''
-    $t = ($t -replace '[\r\n]+', ' ' -replace '\|', '\|' -replace '@', "@$([char]0x200B)").Trim()
+    # '<' as &lt;: a title's <pre>, <!-- or </details> would otherwise turn the rest of the report into markup.
+    $t = ($t -replace '[\r\n]+', ' ' -replace '\|', '\|' -replace '@', "@$([char]0x200B)" -replace '<', '&lt;').Trim()
     if ($t.Length -gt 0) { $t = $t.Substring(0, 1).ToUpperInvariant() + $t.Substring(1) }
     return $t
 }
@@ -60,8 +61,14 @@ function Get-PreviousReportData($Comments, [string] $Fleet, [datetime] $At, [str
     return ($found | Sort-Object At | Select-Object -Last 1).Data
 }
 
-# G1: the window. Hourly: since the previous report's end (any edition), else an hour. Daily: since 07:00
-# UTC the day before the most recent 07:00.
+# G1: the window's start. Hourly: since the previous report's end (any edition), else an hour. Daily: the
+# 24 hours that end at the most recent 07:00 UTC (Get-OwnerWindowEnd), so every daily covers the same span.
+function Get-OwnerWindowEnd([string] $Edition, [datetime] $At) {
+    $at = $At.ToUniversalTime()
+    if ($Edition -ne 'daily') { return $at }
+    $today7 = [datetime]::SpecifyKind($at.Date.AddHours(7), [DateTimeKind]::Utc)
+    if ($at -ge $today7) { return $today7 } else { return $today7.AddDays(-1) }
+}
 function Get-OwnerWindow([string] $Edition, [datetime] $At, $Previous) {
     $at = $At.ToUniversalTime()
     if ($Edition -eq 'daily') {
@@ -99,6 +106,8 @@ function Get-AlphaTally([string] $Body, $States) {
             $title = $title -replace '^#\d+\s+', ''
             $ref = if ($text -match '#(\d+)') { $Matches[1] } else { '' }
             $since = if ($ref -and $States -and $States.PSObject.Properties[$ref]) { ConvertTo-OwnerUtc $States.$ref.createdAt } else { $null }
+            # Its issue already closed or merged: done in fact, only the tick is missing, so it isn't asked of anyone.
+            if ($ref -and $States -and $States.PSObject.Properties[$ref] -and "$($States.$ref.state)" -in 'CLOSED', 'MERGED') { continue }
             $t.MaintainerOpen += [pscustomobject]@{ Title = (ConvertTo-PlainTitle $title); Ref = $ref; Since = $since }
         }
     }

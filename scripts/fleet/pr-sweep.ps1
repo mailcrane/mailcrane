@@ -936,7 +936,16 @@ if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
     try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
     $at = $Now.ToUniversalTime()
-    $sinceOverride = if ($Since) { ConvertTo-OwnerUtc $Since } else { $null }
+    $sinceOverride = $null
+    if ($Since) {
+        $parsed = [datetime]::MinValue
+        $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+        if (-not [datetime]::TryParse($Since, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref] $parsed)) {
+            Write-Output "pr-sweep: -Since '$Since' isn't a date and time (for example 2026-11-29T00:00:00Z)."
+            exit 2
+        }
+        $sinceOverride = $parsed
+    }
     $diskGB = $null
     if ($Json) {
         $rep = $data.report
@@ -973,21 +982,29 @@ if ($Report) {
         $issueRaw = Invoke-Gh @('api', "repos/$Repo/issues/917")
         $checklist = if ($issueRaw) { "$(($issueRaw | ConvertFrom-Json).body)" } else { '' }
         # The state and age of every issue or PR #917 names, in one query.
-        $refs = @([regex]::Matches($checklist, '#(\d+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique | Select-Object -First 100)
+        # The first number of each checkbox line, as Get-AlphaTally reads it; numbers in prose are left out.
+        $refs = @($checklist -split "`r?`n" | Where-Object { $_ -match '^\s*[-*]\s+\[[ xX]\]\s+.*?#(\d+)' } |
+            ForEach-Object { if ($_ -match '#(\d+)') { $Matches[1] } } | Sort-Object -Unique | Select-Object -First 100)
         $states = [pscustomobject]@{}
         $stateRaw = 'none needed'
         if ($refs.Count -gt 0) {
             $fields = ($refs | ForEach-Object { "i${_}: issueOrPullRequest(number: $_) { ... on Issue { state createdAt } ... on PullRequest { state createdAt } }" }) -join ' '
-            $stateRaw = Invoke-Gh @('api', 'graphql', '-f', "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }", '-f', "o=$owner", '-f', "n=$name")
-            if ($stateRaw) {
-                $repoNode = ($stateRaw | ConvertFrom-Json).data.repository
+            # Read directly, not through Invoke-Gh: one number that resolves to nothing (a deleted or moved issue)
+            # makes GraphQL answer with errors and a non-zero exit, yet the other numbers' data is still there.
+            $ErrorActionPreference = 'Continue'
+            $stateRaw = (& $gh api graphql -f "query=query(`$o: String!, `$n: String!) { repository(owner: `$o, name: `$n) { $fields } }" -f "o=$owner" -f "n=$name" 2>$null) -join "`n"
+            $ErrorActionPreference = 'Stop'
+            $repoNode = $null
+            if ($stateRaw) { try { $repoNode = ($stateRaw | ConvertFrom-Json).data.repository } catch { $repoNode = $null } }
+            if (-not $repoNode) { $stateRaw = $null }
+            if ($repoNode) {
                 # Built as a hashtable: Add-Member refuses a number such as '70' as a property name.
                 $found = [ordered]@{}
                 foreach ($r in $refs) { $v = $repoNode."i$r"; if ($v) { $found[$r] = $v } }
                 $states = [pscustomobject]$found
             }
         }
-        if ($env:GITHUB_ACTIONS) { } elseif ($DiskFreeGB -ge 0) { $diskGB = $DiskFreeGB } else {
+        if ($env:GITHUB_ACTIONS -or $NoDisk) { } elseif ($DiskFreeGB -ge 0) { $diskGB = $DiskFreeGB } else {
             $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
             if ($drive) { $diskGB = $drive.Free / 1GB }
         }
@@ -1004,7 +1021,9 @@ if ($Report) {
     $previous = Get-PreviousReportData $comments $fleetLogin $at $Edition
     # Not a variable named since: PowerShell names ignore case, and it would write into the [string] -Since parameter.
     $windowStart = if ($sinceOverride) { $sinceOverride } else { Get-OwnerWindow $Edition $at $previousAny }
-    $inWindow = { param($v) $t = ConvertTo-OwnerUtc $v; $null -ne $t -and $t -ge $windowStart -and $t -le $at }
+    # A daily ends at the latest 07:00 (a dry run with -Since ends now).
+    $windowEnd = if ($sinceOverride) { $at } else { Get-OwnerWindowEnd $Edition $at }
+    $inWindow = { param($v) $t = ConvertTo-OwnerUtc $v; $null -ne $t -and $t -ge $windowStart -and $t -le $windowEnd }
     $mergedIn = @($merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-OwnerUtc $_.mergedAt })
     $alpha = Get-AlphaTally $checklist $states
     # G7: helpers are the seats Get-SeatRows judges ($Seats: the dev seats, docs and qa); busy = not idle and
@@ -1016,16 +1035,17 @@ if ($Report) {
     }
     $figures = [pscustomobject]@{
         Merged = $mergedIn.Count; MergedList = $mergedIn; Alpha = $alpha
-        Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $at); Times = (Get-MergeTimes $mergedIn)
+        Bugs = (Get-BugFigures $bugs $dataLoss $windowStart $windowEnd); Times = (Get-MergeTimes $mergedIn)
         Pipeline = (Get-PipelineFigures @($runs | Where-Object { $_ -and (& $inWindow $(if ($_.updatedAt) { $_.updatedAt } else { $_.createdAt })) }))
         Busy = $busy; Helpers = $helpers.Count; DiskGB = $diskGB
         NeedsYou = (Get-NeedsYou $alpha.MaintainerOpen $needsHuman)
     }
-    if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previous)) {
+    # News is anything since the last report of either edition, so an hourly doesn't repeat the daily's.
+    if ($Edition -eq 'hourly' -and -not (Test-OwnerNews $figures $previousAny)) {
         Write-Output "pr-sweep: nothing new since $(Format-OwnerTime $windowStart 'HH:mm') UTC: no report to post."
         exit 3
     }
-    Format-OwnerReport $Edition $windowStart $at $figures $previous | Write-Output
+    Format-OwnerReport $Edition $windowStart $windowEnd $figures $previous | Write-Output
     exit 0
 }
 

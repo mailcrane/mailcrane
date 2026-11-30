@@ -248,6 +248,10 @@ try {
     Check ($emptyCode -eq 3 -and ($emptyOut -join "`n") -match 'nothing new since 14:40') "-Report exits 3 for an hour with nothing new (exit $emptyCode): $($emptyOut -join ' ')"
     $dailyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Edition daily -NoBoard -NoBus -NoDisk -Now '2026-11-29T07:00:00Z'
     Check ($LASTEXITCODE -eq 0 -and "$(@($dailyOut)[0])" -match '\(daily edition\)') "the daily edition is always printed, even with nothing new"
+    Check (($dailyOut -join "`n") -match '28 Nov 07:00 to 29 Nov 07:00 UTC') "the daily window is the 24 hours to the latest 07:00"
+    $badSince = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $repFixture -Report -Since 'yesterday-ish' -NoBoard -NoBus -NoDisk -Now '2026-11-29T15:40:00Z'
+    Check ($LASTEXITCODE -eq 2 -and ($badSince -join ' ') -match "isn't a date") "an unreadable -Since stops with exit 2 instead of being dropped"
+
 } finally {
     Remove-Item Env:MERGE_FLEET_ACCOUNT, $repFixture -ErrorAction SilentlyContinue
 }
