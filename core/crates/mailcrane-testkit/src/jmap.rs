@@ -440,7 +440,10 @@ impl FakeJmap {
     pub fn email_count(&self) -> usize {
         lock(&self.state).emails.len()
     }
-    /// Adds an email to the running server, as if it had just arrived.
+    /// Adds an email to the running server, as if it had just arrived. Its
+    /// bytes are stored as given, not made CRLF as [`FakeJmapBuilder::email`]
+    /// does (#982): a test delivering bare LF gets bare LF, as with
+    /// `Mailbox::deliver`.
     pub fn deliver(&self, e: FakeEmail) {
         let mut state = lock(&self.state);
         state.emails.push(Stored {

@@ -71,8 +71,9 @@ pub enum FixtureError {
     Store(#[from] SyncError),
 }
 
-/// Replaces the fixtures account's Inbox and Sent with `files` (`.eml` as
-/// they are, `.html` wrapped in a simple message; `*.sent.eml` in Sent),
+/// Replaces the fixtures account's Inbox and Sent with `files` (`.eml` with
+/// every bare LF made CRLF (#982), `.html` wrapped in a simple message;
+/// `*.sent.eml` in Sent),
 /// creating the local-only account and its folders the first time. Running
 /// it again replaces the messages rather than adding to them. `now` is the
 /// current time in Unix seconds.
@@ -87,7 +88,12 @@ pub fn import_fixtures(
 ) -> Result<ImportReport, FixtureError> {
     let mut wanted: Vec<&FixtureFile> = files
         .iter()
-        .filter(|f| kind_of(&f.path).is_some() && f.bytes.len() <= MAX_FILE_BYTES)
+        .filter(|f| match kind_of(&f.path) {
+            // The cap is on what's stored: CRLF can make an LF file twice as long.
+            Some(Kind::Eml) => crlf_len(&f.bytes) <= MAX_FILE_BYTES,
+            Some(Kind::Html) => f.bytes.len() <= MAX_FILE_BYTES,
+            None => false,
+        })
         .collect();
     wanted.sort_by(|a, b| a.path.cmp(&b.path));
     wanted.truncate(MAX_FILES);
@@ -167,6 +173,16 @@ fn crlf(raw: &[u8]) -> Vec<u8> {
         previous = b;
     }
     out
+}
+
+/// The length of [`crlf`]'s output, without building it.
+fn crlf_len(raw: &[u8]) -> usize {
+    let mut previous = 0u8;
+    raw.iter().fold(raw.len(), |len, &b| {
+        let bare = b == b'\n' && previous != b'\r';
+        previous = b;
+        len + usize::from(bare)
+    })
 }
 
 fn kind_of(path: &str) -> Option<Kind> {

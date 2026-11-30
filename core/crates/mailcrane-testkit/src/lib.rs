@@ -29,12 +29,14 @@ pub use tls::{DevCertificates, TestTls};
 
 /// `raw` with every bare LF made CRLF (#982): a fixture checked out with LF
 /// line endings (a Windows checkout, or a file saved that way) loads as the
-/// message it is. Mail on the wire is CRLF (RFC 5322 §2.1, RFC 9051 §2.2), and
-/// a real server never sends bare LF, so this is done only where a fake server
-/// loads a fixture, never in the parser. CRLF already there is kept, and so is
-/// every other byte. It doesn't look at `Content-Transfer-Encoding`, so a
-/// `binary` part holding bare 0x0A bytes would change: a test that needs such
-/// bytes exactly must deliver them another way (`Mailbox::deliver`).
+/// message it is. Mail on the wire is CRLF (RFC 5322 §2.1, RFC 9051 §2.2), so
+/// this is done where a fake server is built with a message (a fixture or any
+/// bytes a test passes in), never in the parser. CRLF already there is kept,
+/// and so is every other byte. It doesn't look at `Content-Transfer-Encoding`,
+/// so a `binary` part holding bare 0x0A bytes would change: a test that needs
+/// exact bytes, such as a server sending bare LF, delivers them to the running
+/// server instead (`Mailbox::deliver`, `FakeJmap::deliver`), which stores them
+/// as given.
 pub fn crlf(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + raw.len() / 32);
     let mut previous = 0u8;

@@ -182,6 +182,23 @@ fn oversized_and_unparseable_files() {
     assert!(subjects.iter().any(|s| s == "empty.html"), "{subjects:?}");
 }
 
+/// #1035 review: the cap holds for what's stored, so an LF file under it that
+/// CRLF takes over it is skipped.
+#[test]
+fn the_size_cap_counts_the_crlf_added() {
+    let store = Store::open_in_memory().expect("store");
+    let files = [
+        file("grows.eml", &vec![b'\n'; MAX_FILE_BYTES / 2 + 1]),
+        file("fits.eml", &vec![b'\n'; MAX_FILE_BYTES / 2]),
+    ];
+    let report = import_fixtures(&store, &files, NOW).expect("import");
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 1);
+    for raw in [&b"a\nb\r\nc\n\n"[..], b"", b"\r\r\n\n", b"no newline"] {
+        assert_eq!(crlf_len(raw), crlf(raw).len(), "{raw:?}");
+    }
+}
+
 /// Every file under the repository's `tests/fixtures`.
 fn repository_fixtures() -> Vec<FixtureFile> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures");

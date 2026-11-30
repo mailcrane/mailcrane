@@ -193,6 +193,10 @@ fn fixtures(dir: &Path) -> Result<(Messages, Messages), String> {
         };
         // An LF-only checkout read as LF was "(No subject)" (#982).
         let bytes = mailcrane_testkit::crlf(&bytes);
+        // The cap holds for what's served: CRLF can make an LF file twice as long.
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FIXTURE_BYTES {
+            continue;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
