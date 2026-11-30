@@ -36,9 +36,10 @@ class UndoSendOffersTest {
     private val showing: String? get() = snackbar.currentSnackbarData?.visuals?.message
 
     // With the clock stopped nothing recomposes by itself: a changed offer takes a few frames (recomposition, then
-    // snapshotFlow, then the snackbar) to show. Five frames are 80 ms, far inside each 10 s offer.
+    // snapshotFlow, then the snackbar) to show. Ten frames (160 ms, far inside each 10 s offer) leave room for a
+    // step more than today's Compose takes, so the test doesn't hang on its exact count (#1130 self-review).
     private fun frame() {
-        repeat(5) {
+        repeat(10) {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
         }

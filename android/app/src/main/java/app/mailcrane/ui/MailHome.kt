@@ -264,17 +264,19 @@ internal fun UndoSendOffers(
     onUndo: (PendingSend) -> Unit,
     now: () -> Long = SystemClock::elapsedRealtime,
 ) {
+    // A new holder doesn't restart the effect (that would cancel the offer being handled): it is followed instead.
+    val holder by rememberUpdatedState(offer)
     val texts by rememberUpdatedState(message to actionLabel)
     val undo by rememberUpdatedState(onUndo)
     val clock by rememberUpdatedState(now)
-    LaunchedEffect(offer, snackbar) {
+    LaunchedEffect(snackbar) {
         followUndoOffers(
-            offers = snapshotFlow { offer.value },
+            offers = snapshotFlow { holder.value },
             timeLeft = { it.timeLeft(clock()) },
             show = { _, timeLeft -> snackbar.showUndo(texts.first, texts.second, timeLeft) },
             onUndo = { undo(it) },
             // Only that very offer: a newer send that replaced it keeps its own.
-            onDone = { if (offer.value == it) offer.value = null },
+            onDone = { if (holder.value == it) holder.value = null },
             dismissShowing = snackbar::dismissShownUndo,
         )
     }
