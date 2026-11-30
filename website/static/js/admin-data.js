@@ -461,7 +461,11 @@ const AdminData = (() => {
     if (!target) return;
     const rows = data.seats && Array.isArray(data.seats.rows) ? data.seats.rows : null;
     if (!rows) {
-      target.replaceChildren(el(doc, "p", "admin-empty", "Board data unavailable: this build has no token that can read the boards."));
+      // A recorded "seats: …" error means the token was there but the read failed.
+      const failed = Array.isArray(data.errors) && data.errors.some((e) => typeof e === "string" && e.startsWith("seats:"));
+      target.replaceChildren(el(doc, "p", "admin-empty", failed
+        ? "Board data couldn't be read in this build."
+        : "Board data unavailable: this build has no token that can read the boards."));
       return;
     }
     if (!rows.length) {
