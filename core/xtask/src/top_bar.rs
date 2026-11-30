@@ -23,12 +23,21 @@ const BARS: [&str; 4] = [
 
 /// `source` with `//` and `/* */` comments blanked out (newlines kept, so
 /// line numbers stay right). String and char literals (`"..."` with escapes,
-/// raw `"""..."""`, `'.'`) are copied through unchanged, so a `/*` or `//`
-/// inside one (`"*/*"`, `"https://..."`) doesn't hide the code after it
+/// raw `"""..."""`, `'.'`) and backtick names (`` `doesn't wrap` ``) are
+/// copied through unchanged, so a `/*` or `//` inside one (`"*/*"`,
+/// `"https://..."`) doesn't hide the code after it, and the code of a string
+/// template (`"${f("*/*")}"`) is read as code, its own literals included
 /// (#1106 review).
 fn without_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
+    copy_code(&mut source.chars().peekable(), &mut out, false);
+    out
+}
+
+/// Copies code with its comments blanked. In a string template
+/// (`in_template`), stops after the `}` that closes the template.
+fn copy_code(chars: &mut Peekable<Chars>, out: &mut String, in_template: bool) {
+    let mut depth = 0usize;
     while let Some(c) = chars.next() {
         match (c, chars.peek()) {
             ('/', Some('/')) => {
@@ -59,24 +68,44 @@ fn without_comments(source: &str) -> String {
                     // `""` is an empty string; `"""` opens a raw one.
                     if chars.next_if_eq(&'"').is_some() {
                         out.push('"');
-                        copy_raw(&mut chars, &mut out);
+                        copy_raw(chars, out);
                     }
                 } else {
-                    copy_quoted(&mut chars, &mut out, '"');
+                    copy_quoted(chars, out, '"');
                 }
             }
             ('\'', _) => {
                 out.push(c);
-                copy_quoted(&mut chars, &mut out, '\'');
+                copy_quoted(chars, out, '\'');
+            }
+            ('`', _) => {
+                out.push(c);
+                for next in chars.by_ref() {
+                    out.push(next);
+                    if next == '`' || next == '\n' {
+                        break;
+                    }
+                }
+            }
+            ('{', _) => {
+                out.push(c);
+                depth += 1;
+            }
+            ('}', _) => {
+                out.push(c);
+                if in_template && depth == 0 {
+                    return;
+                }
+                depth = depth.saturating_sub(1);
             }
             _ => out.push(c),
         }
     }
-    out
 }
 
 /// Copies a quoted literal's rest, up to and including its closing `quote`,
-/// with escaped characters skipped. Stops at a newline (an unclosed literal).
+/// with escaped characters skipped and a `${...}` template's code copied as
+/// code. Stops at a newline (an unclosed literal).
 fn copy_quoted(chars: &mut Peekable<Chars>, out: &mut String, quote: char) {
     while let Some(next) = chars.next() {
         out.push(next);
@@ -84,19 +113,33 @@ fn copy_quoted(chars: &mut Peekable<Chars>, out: &mut String, quote: char) {
             if let Some(escaped) = chars.next() {
                 out.push(escaped);
             }
+        } else if next == '$' && quote == '"' && chars.next_if_eq(&'{').is_some() {
+            out.push('{');
+            copy_code(chars, out, true);
         } else if next == quote || next == '\n' {
             break;
         }
     }
 }
 
-/// Copies a raw `"""` string's rest, up to and including its closing `"""`.
+/// Copies a raw `"""` string's rest, up to and including its closing `"""`:
+/// the last three of a run of quotes, as Kotlin reads it (`"""say "hi""""`),
+/// with a `${...}` template's code copied as code.
 fn copy_raw(chars: &mut Peekable<Chars>, out: &mut String) {
     let mut quotes = 0;
-    for next in chars.by_ref() {
+    while let Some(next) = chars.next() {
         out.push(next);
+        if next == '$' && chars.next_if_eq(&'{').is_some() {
+            out.push('{');
+            copy_code(chars, out, true);
+            quotes = 0;
+            continue;
+        }
         quotes = if next == '"' { quotes + 1 } else { 0 };
         if quotes == 3 {
+            while let Some(more) = chars.next_if_eq(&'"') {
+                out.push(more);
+            }
             break;
         }
     }
@@ -105,21 +148,25 @@ fn copy_raw(chars: &mut Peekable<Chars>, out: &mut String) {
 /// The 1-based lines of `source` that call one of Material's top bars
 /// directly: its whole name (not part of a longer one), then optional
 /// whitespace or newlines, then `(`. Also any import of a Material
-/// `*TopAppBar`, aliased (`as AppBar`) or not, so a renamed or newer bar
-/// (`*FlexibleTopAppBar`) is caught too (#1106 review); `TopAppBarDefaults`
-/// and the like don't end in `TopAppBar`. Comments don't count.
+/// `*TopAppBar` (Material 3 or 2), aliased (`as AppBar`) or not, so a renamed
+/// or newer bar (`*FlexibleTopAppBar`) is caught too, and a reference to one
+/// (`::TopAppBar`) (#1106 review); `TopAppBarDefaults` and the like don't end
+/// in `TopAppBar`. Comments don't count.
 pub fn direct_calls(source: &str) -> Vec<usize> {
     let code = without_comments(source);
     let mut lines = Vec::new();
     for (index, line) in code.lines().enumerate() {
-        let Some(name) = line
-            .trim()
-            .strip_prefix("import androidx.compose.material3.")
-        else {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("import") {
+            continue;
+        }
+        let path = words.next().unwrap_or_default().trim_end_matches(';');
+        let Some((package, name)) = path.rsplit_once('.') else {
             continue;
         };
-        let name = name.split_whitespace().next().unwrap_or_default();
-        if name.ends_with("TopAppBar") {
+        let material =
+            package == "androidx.compose.material3" || package == "androidx.compose.material";
+        if material && name.ends_with("TopAppBar") {
             lines.push(index + 1);
         }
     }
@@ -138,7 +185,8 @@ pub fn direct_calls(source: &str) -> Vec<usize> {
         if !BARS.contains(&&code[start..end]) {
             continue;
         }
-        if !code[end..].trim_start().starts_with('(') {
+        // A call, or a reference passed on (`::TopAppBar`).
+        if !code[end..].trim_start().starts_with('(') && !code[..start].ends_with("::") {
             continue;
         }
         let line = code[..start].matches('\n').count() + 1;
@@ -227,13 +275,45 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_inside_a_string_template_is_still_a_literal() {
+        // #1106 review: the inner `"` once closed the outer string, so `*/*`
+        // opened a comment and `//` hid the rest of the line.
+        let source = "val t = \"${mime ?: \"*/*\"}\"\n\
+                      TopAppBar(title = {})\n\
+                      val u = \"${f(\"https://x\")}\"; TopAppBar(title = {})\n\
+                      val n = \"${mapOf(1 to 2).map { \"//\" }}\"; TopAppBar(title = {})\n\
+                      val r = \"\"\"${g(\"*/*\")} \"\"\"\n\
+                      TopAppBar(title = {})\n\
+                      /* still a comment: TopAppBar( */\n";
+        assert_eq!(direct_calls(source), [2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn a_raw_string_closes_at_the_last_quotes_of_a_run() {
+        // `"""a "b""""` ends after its fourth quote, not its third.
+        let source = "val s = \"\"\"a \"b\"\"\"\"; val u = \"https://x\"; TopAppBar(title = {})\n";
+        assert_eq!(direct_calls(source), [1]);
+    }
+
+    #[test]
+    fn an_apostrophe_in_a_backtick_name_opens_no_literal() {
+        let source = "fun `doesn't wrap`() { } /* old: TopAppBar(title = {})\n\
+                      TopAppBar(title = {}) */\n\
+                      fun `it's fine`() { TopAppBar(title = {}) }\n";
+        assert_eq!(direct_calls(source), [3]);
+    }
+
+    #[test]
     fn an_import_of_a_material_top_bar_counts_aliased_or_not() {
         let source = "import androidx.compose.material3.TopAppBar as AppBar\n\
                       import androidx.compose.material3.TopAppBarDefaults\n\
                       import androidx.compose.material3.CenterAlignedFlexibleTopAppBar\n\
                       import androidx.compose.material3.TopAppBarScrollBehavior\n\
-                      AppBar(title = {})\n";
-        assert_eq!(direct_calls(source), [1, 3]);
+                      AppBar(title = {})\n\
+                      import androidx.compose.material.TopAppBar as Bar\n\
+                      import  androidx.compose.material3.TopAppBar  as  Bar;\n\
+                      val bar = ::TopAppBar\n";
+        assert_eq!(direct_calls(source), [1, 3, 6, 7, 8]);
     }
 
     #[test]

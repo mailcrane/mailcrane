@@ -196,6 +196,26 @@ class A11yChecksTest {
     }
 
     @Test
+    fun aLineEllipsizedAtItsStartOrMiddleThatFitsPasses() {
+        // #1106 review: shortened on purpose like an end ellipsis, so not cut off.
+        compose.setContent {
+            Column {
+                Text("Title", modifier = Modifier.semantics { heading() })
+                for (overflow in listOf(TextOverflow.StartEllipsis, TextOverflow.MiddleEllipsis)) {
+                    Text(
+                        "averylongaddress@example.org",
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = overflow,
+                        modifier = Modifier.width(80.dp),
+                    )
+                }
+            }
+        }
+        compose.assertAccessible("start and middle ellipsis")
+    }
+
+    @Test
     fun anAddressTooLongForTheLineMayBreak() {
         compose.setContent {
             Column {

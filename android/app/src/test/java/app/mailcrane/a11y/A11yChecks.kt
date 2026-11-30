@@ -148,9 +148,12 @@ private const val SOFT_HYPHEN = '\u00AD'
 internal fun cutOff(layout: TextLayoutResult): Boolean =
     layout.didOverflowHeight &&
         (
-            layout.layoutInput.overflow != TextOverflow.Ellipsis ||
+            layout.layoutInput.overflow !in ELLIPSES ||
                 layout.size.height + 0.5f < layout.multiParagraph.height
         )
+
+/** Every way text ends in an ellipsis on purpose, at its end, start or middle (#1106 review). */
+private val ELLIPSES = setOf(TextOverflow.Ellipsis, TextOverflow.StartEllipsis, TextOverflow.MiddleEllipsis)
 
 /**
  * Whether [layout] is clipped sideways (#1050): one unwrapped line (`softWrap = false`) wider than the text's own box,

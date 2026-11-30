@@ -13,7 +13,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.mailcrane.core.AccountSummary
@@ -53,6 +56,8 @@ import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -268,6 +273,44 @@ class A11yScreensTest {
                 )
             }
         }
+
+    /**
+     * #1106 review: a folder name too long for two lines at 2.0 on 320 dp is shown in full in the rule editor's menu,
+     * never ellipsized (the menu had a two-line cap).
+     */
+    @Test
+    fun aVeryLongFolderNameIsShownInFullInTheRuleEditor() {
+        val name = "Quarterly reports from the regional teams in the northern and southern offices"
+        show {
+            Box(Modifier.width(320.dp)) {
+                RuleEditor(
+                    draft =
+                        RuleDraft(
+                            name = "Projects",
+                            conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "report")),
+                            actions = listOf(ActionDraft(ActionKind.MOVE, folderId = 9)),
+                        ),
+                    folders = folders + longFolder.copy(displayName = name),
+                    onChange = {},
+                    onSave = {},
+                    onCancel = {},
+                )
+            }
+        }
+        fontScale = 2f
+        compose.waitForIdle()
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose
+            .onNodeWithText(name, substring = true, useUnmergedTree = true)
+            .fetchSemanticsNode()
+            .config[SemanticsActions.GetTextLayoutResult]
+            .action
+            ?.invoke(layouts)
+        val layout = layouts.single()
+        assertTrue("more than two lines: ${layout.lineCount}", layout.lineCount > 2)
+        assertFalse("not ellipsized", layout.isLineEllipsized(layout.lineCount - 1))
+        assertFalse("not cut off", layout.didOverflowHeight)
+    }
 
     /** #1084: a top bar's title isn't cut off at 2.0 (MailcraneTopBar grows with the font). */
     @Test
