@@ -103,7 +103,7 @@ fun NotificationsSection(
         viewModel.setEnabled(wanted)
     }
 
-    // Null until read: the row shows no switch and a tap does nothing (#921).
+    // Null until read: the row shows an invisible switch and a tap does nothing (#921).
     val read = enabled != null
     val on = enabled == true && allowed
     val blocked = enabled == true && !allowed
@@ -135,7 +135,7 @@ fun NotificationsSection(
                         },
                 )
             },
-            trailingContent = { if (read) Switch(checked = on, onCheckedChange = null) },
+            trailingContent = { LoadingSwitch(if (read) on else null) },
             modifier =
                 if (read) {
                     Modifier.toggleable(value = on, role = Role.Switch, onValueChange = { toggle(it) })
@@ -149,7 +149,7 @@ fun NotificationsSection(
             val alwaysOnRead = alwaysOn != null
             ListItem(
                 supportingContent = { Text(stringResource(R.string.settings_always_on_summary)) },
-                trailingContent = { if (alwaysOnRead) Switch(checked = alwaysOn == true, onCheckedChange = null) },
+                trailingContent = { LoadingSwitch(alwaysOn) },
                 modifier =
                     if (alwaysOnRead) {
                         Modifier.toggleable(value = alwaysOn == true, role = Role.Switch, onValueChange = { turnOn ->

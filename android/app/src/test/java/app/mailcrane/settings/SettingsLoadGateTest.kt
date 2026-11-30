@@ -294,7 +294,10 @@ class SettingsLoadGateTest {
     @Test
     fun notificationsAndAppLockShowNoSwitchUntilRead() {
         val settings = GatedAppSettings()
-        runBlocking { settings.stored.setAppLockEnabled(true) }
+        runBlocking {
+            settings.stored.setAppLockEnabled(true)
+            settings.stored.setNotificationsEnabled(true)
+        }
         val app = ApplicationProvider.getApplicationContext<Application>()
         val notifications = NotificationSettingsViewModel(settings, MailNotifier(app))
         val lock = AppLockSettingsViewModel(settings, AppLock(settings))
@@ -312,6 +315,6 @@ class SettingsLoadGateTest {
         settings.open()
         compose.waitForIdle()
         // Notifications and always-on sync; the app lock, and with it on, screenshots.
-        assertTrue(toggles().fetchSemanticsNodes().size >= 3)
+        toggles().assertCountEquals(4)
     }
 }

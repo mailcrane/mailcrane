@@ -31,11 +31,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -545,7 +547,7 @@ internal fun SectionHeading(text: Int) {
 
 /**
  * One switch as a whole row, for touch and TalkBack; the Switch itself stays silent. [checked] is null until the
- * setting is read: the row then shows no switch and a tap does nothing, so no default reads as the user's (#921).
+ * setting is read: the row then shows an invisible switch and a tap does nothing, so no default reads as the user's (#921).
  */
 @Composable
 internal fun SwitchRow(
@@ -556,7 +558,7 @@ internal fun SwitchRow(
 ) {
     ListItem(
         supportingContent = { Text(stringResource(summary)) },
-        trailingContent = { checked?.let { Switch(checked = it, onCheckedChange = null) } },
+        trailingContent = { LoadingSwitch(checked) },
         modifier =
             checked?.let { Modifier.toggleable(value = it, role = Role.Switch, onValueChange = onChange) } ?: Modifier,
     ) {
@@ -582,3 +584,16 @@ fun swipeLabel(action: SwipeAction): Int =
         SwipeAction.FLAG -> R.string.swipe_flag
         SwipeAction.MOVE -> R.string.swipe_move
     }
+
+/**
+ * A row's switch. While its value is unread ([checked] null) an invisible, silent one holds its place, so the row's
+ * text doesn't reflow when the value comes (#921 review); the row itself ignores a tap until then.
+ */
+@Composable
+internal fun LoadingSwitch(checked: Boolean?) {
+    Switch(
+        checked = checked == true,
+        onCheckedChange = null,
+        modifier = if (checked == null) Modifier.alpha(0f).clearAndSetSemantics {} else Modifier,
+    )
+}

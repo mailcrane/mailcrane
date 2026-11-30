@@ -117,8 +117,8 @@ fun AppLockSection(viewModel: AppLockSettingsViewModel = hiltViewModel()) {
                         },
                 )
             },
-            // Null until read: no switch, and a tap does nothing (#921).
-            trailingContent = { enabled?.let { Switch(checked = it, onCheckedChange = null) } },
+            // Null until read: the switch only holds its place, and a tap does nothing (#921).
+            trailingContent = { LoadingSwitch(enabled) },
             modifier =
                 enabled?.let { on ->
                     Modifier.toggleable(value = on, role = Role.Switch, onValueChange = { toggle(it) })
@@ -147,7 +147,7 @@ fun AppLockSection(viewModel: AppLockSettingsViewModel = hiltViewModel()) {
             }
             ListItem(
                 supportingContent = { Text(stringResource(R.string.app_lock_screenshots_summary)) },
-                trailingContent = { screenshots?.let { Switch(checked = it, onCheckedChange = null) } },
+                trailingContent = { LoadingSwitch(screenshots) },
                 modifier =
                     screenshots?.let { allowed ->
                         Modifier.toggleable(
