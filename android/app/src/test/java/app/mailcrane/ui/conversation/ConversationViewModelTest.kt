@@ -17,12 +17,12 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.first
 import app.mailcrane.ui.messagelist.TestUndoClock
 import app.mailcrane.ui.messagelist.UndoOffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -336,6 +336,25 @@ class ConversationViewModelTest {
         clock.now = 1_000 + UNDO_WINDOW_MS
         assertEquals(0L, vm.undoTimeLeft(offer))
     }
+
+    @Test
+    fun aNoticeIsHeldUntilAScreenHasShownIt() =
+        runTest {
+            // #1149: a notice posted while no screen is collecting (a rotation) is still there for the next one.
+            val core = FakeThreadCore().apply { actionFailure = ActionFailure.NoArchiveFolder() }
+            val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock())
+            vm.swipe(threadMessage(1), SwipeAction.ARCHIVE)
+            assertEquals(
+                listOf(R.string.action_no_archive_folder),
+                vm.notices.items.value
+                    .map { it.value },
+            )
+            vm.notices.first()
+            assertTrue(
+                vm.notices.items.value
+                    .isEmpty(),
+            )
+        }
 
     @Test
     fun aRefusedSwipeSaysWhyAndOffersNoUndo() =

@@ -16,10 +16,10 @@ import app.mailcrane.core.RuleRunsOn
 import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
+import app.mailcrane.ui.components.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest

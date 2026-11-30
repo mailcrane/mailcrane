@@ -77,6 +77,7 @@ import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagSheet
 import app.mailcrane.ui.components.EmptyFolderState
 import app.mailcrane.ui.components.MailcraneTopBar
@@ -139,27 +140,23 @@ fun MessageListScreen(
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
     val signInExpired by rememberUpdatedState(onSignInExpired)
-    LaunchedEffect(viewModel) {
-        viewModel.errors.collect { kind ->
-            if (kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
-            snackbar.showSnackbar(resources.getString(errorText(kind)))
-        }
+    // One-off events are held until shown, and shown again by the next screen if a rotation cuts one short
+    // (#1149). Re-reading the accounts for an expired sign-in is safe twice.
+    CollectPending(viewModel.errors) { kind ->
+        if (kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
+        snackbar.showSnackbar(resources.getString(errorText(kind)))
     }
-    LaunchedEffect(viewModel) {
-        viewModel.notices.collect { snackbar.showSnackbar(resources.getString(it)) }
-    }
+    CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
     // The Unified Inbox: one account that couldn't sync (#770), named.
-    LaunchedEffect(viewModel) {
-        viewModel.accountFailures.collect { failure ->
-            if (failure.kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
-            snackbar.showSnackbar(
-                resources.getString(
-                    R.string.sync_error_for_account,
-                    failure.email,
-                    resources.getString(errorText(failure.kind)),
-                ),
-            )
-        }
+    CollectPending(viewModel.accountFailures) { failure ->
+        if (failure.kind == SyncErrorKind.SIGN_IN_AGAIN) signInExpired()
+        snackbar.showSnackbar(
+            resources.getString(
+                R.string.sync_error_for_account,
+                failure.email,
+                resources.getString(errorText(failure.kind)),
+            ),
+        )
     }
     // Swipes' and bulk actions' Undo: only the newest shows, for what is left of its own window (#656).
     LaunchedEffect(viewModel) {
@@ -237,11 +234,9 @@ fun MessageListScreen(
     }
     // Multi-select (M4-14): its Undo offers come with the swipes' above. A permanent delete is said, with
     // no Undo it couldn't keep.
-    LaunchedEffect(viewModel) {
-        viewModel.deletedForGood.collect { count ->
-            val text = resources.getQuantityString(bulkUndoLabel(BulkUndoKind.DELETED_FOR_GOOD), count, count)
-            snackbar.showSnackbar(text)
-        }
+    CollectPending(viewModel.deletedForGood) { count ->
+        val text = resources.getQuantityString(bulkUndoLabel(BulkUndoKind.DELETED_FOR_GOOD), count, count)
+        snackbar.showSnackbar(text)
     }
     val moveTargets by viewModel.moveTargets.collectAsStateWithLifecycle()
     moveTargets?.let { targets ->

@@ -37,6 +37,7 @@ import app.mailcrane.settings.GatedAppSettings
 import app.mailcrane.settings.MarkReadMode
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.first
 import app.mailcrane.ui.compose.ComposePrefill
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.UndoHandOff
@@ -47,7 +48,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -1079,6 +1079,24 @@ class MessageViewModelTest {
             assertEquals(ID, vm.confirmForGood.value)
             vm.onHidden()
             assertNull(vm.confirmForGood.value)
+        }
+
+    @Test
+    fun leavingTheMessageForGoodDropsALinkNotOpenedYet() =
+        runTest {
+            // #1149 review: a link waiting behind a snackbar mustn't open by itself at a later open (#696).
+            val vm = messageViewModel(FakeMessageCore())
+            val refused = MessageEffect.ActionRefused(ActionRefusal.FAILED)
+            vm.effects.post(refused)
+            vm.effects.post(MessageEffect.OpenLink("https://example.com/"))
+            vm.onHidden(leftForGood = false)
+            assertEquals("a rotation keeps both", 2, vm.effects.items.value.size)
+            vm.onHidden()
+            assertEquals(
+                listOf(refused),
+                vm.effects.items.value
+                    .map { it.value },
+            )
         }
 
     @Test

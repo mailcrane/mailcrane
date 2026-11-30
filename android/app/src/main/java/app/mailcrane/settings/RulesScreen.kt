@@ -83,7 +83,9 @@ import app.mailcrane.core.RulesCore
 import app.mailcrane.core.RulesFailure
 import app.mailcrane.core.ServerRulesNotice
 import app.mailcrane.core.SyncFailure
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.folderName
 import app.mailcrane.ui.folders.takesMoves
@@ -92,14 +94,11 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.Serializable
@@ -271,9 +270,8 @@ class RulesViewModel
         private val _state = MutableStateFlow(RulesState())
         val state: StateFlow<RulesState> = _state.asStateFlow()
 
-        /** Results to show in a snackbar: a string resource and a count (or -1). */
-        private val _results = Channel<Pair<Int, Int>>(Channel.BUFFERED)
-        val results: Flow<Pair<Int, Int>> = _results.receiveAsFlow()
+        /** Results to show in a snackbar: a string resource and a count (or -1), held until shown (#1149). */
+        val results = PendingEvents<Pair<Int, Int>>()
 
         private val _refusedDraft = MutableStateFlow<RuleDraft?>(null)
 
@@ -342,7 +340,7 @@ class RulesViewModel
                 try {
                     core.listRules()
                 } catch (_: RulesFailure) {
-                    _results.send(R.string.rules_failed to -1)
+                    results.post(R.string.rules_failed to -1)
                     _state.value.rules
                 }
             // Where rules run is extra information: without it, nothing is marked.
@@ -388,14 +386,14 @@ class RulesViewModel
                     block()
                 } catch (_: RulesFailure.TargetCantTakeMessages) {
                     onRefused()
-                    _results.send(R.string.rules_target_refused to -1)
+                    results.post(R.string.rules_target_refused to -1)
                 } catch (_: RulesFailure.RuleGone) {
-                    _results.send(R.string.rules_gone to -1)
+                    results.post(R.string.rules_gone to -1)
                 } catch (_: RulesFailure.Invalid) {
                     onRefused()
-                    _results.send(refused to -1)
+                    results.post(refused to -1)
                 } catch (_: RulesFailure) {
-                    _results.send(R.string.rules_failed to -1)
+                    results.post(R.string.rules_failed to -1)
                 }
                 reload()
             }
@@ -448,7 +446,7 @@ class RulesViewModel
                 try {
                     core.useServerRules(accountId)
                 } catch (_: RulesFailure) {
-                    _results.send(R.string.rules_failed to -1)
+                    results.post(R.string.rules_failed to -1)
                     return@launch
                 }
                 reload()
@@ -468,9 +466,9 @@ class RulesViewModel
             viewModelScope.launch {
                 try {
                     val changed = mailbox.runRuleOnExisting(id, inbox.id, accountId)
-                    _results.send(R.plurals.rules_ran to changed)
+                    results.post(R.plurals.rules_ran to changed)
                 } catch (_: RulesFailure) {
-                    _results.send(R.string.rules_failed to -1)
+                    results.post(R.string.rules_failed to -1)
                 }
             }
         }
@@ -506,12 +504,10 @@ fun RulesScreen(
     var editing by rememberSaveable { mutableStateOf(startWith) }
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current
-    LaunchedEffect(viewModel) {
-        viewModel.results.collect { (res, n) ->
-            val text =
-                if (n >= 0) resources.getQuantityString(res, n, n) else resources.getString(res)
-            snackbar.showSnackbar(text)
-        }
+    CollectPending(viewModel.results) { (res, n) ->
+        val text =
+            if (n >= 0) resources.getQuantityString(res, n, n) else resources.getString(res)
+        snackbar.showSnackbar(text)
     }
     // Folders that arrive after the rule was opened (#465 review): a move into one that can't take messages
     // is cleared then too, so the editor never shows "Pick folder" while the draft still holds it.

@@ -20,6 +20,7 @@ import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
+import app.mailcrane.ui.components.PendingEvents
 import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.folders.takesMoves
@@ -27,9 +28,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -37,7 +36,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -134,21 +132,20 @@ class MessageListViewModel
         private val _state = MutableStateFlow(MessageListState())
         val state: StateFlow<MessageListState> = _state.asStateFlow()
 
-        private val _errors = Channel<SyncErrorKind>(Channel.BUFFERED)
-
         /**
-         * One-off sync failures, shown in a snackbar. [SyncErrorKind.BUSY] is left out: another sync
-         * was saving mail at the same time and fetches it anyway (issue #282).
+         * One-off sync failures, shown in a snackbar; held until shown, so a rotation can't drop one (#1149).
+         * [SyncErrorKind.BUSY] is left out: another sync was saving mail at the same time and fetches it anyway
+         * (issue #282). One equal to a failure still waiting isn't added again, so syncs failing while the list is away
+         * give one snackbar, not one per sync.
          */
-        val errors: Flow<SyncErrorKind> = _errors.receiveAsFlow().filter { it != SyncErrorKind.BUSY }
-
-        private val _accountFailures = Channel<AccountSyncFailure>(Channel.BUFFERED)
+        val errors = PendingEvents<SyncErrorKind>(collapseEqual = true)
 
         /**
          * In the Unified Inbox, one account that couldn't sync while others did (#770): a sign-in to re-read the
-         * accounts for, or a notice naming the account. [SyncErrorKind.BUSY] is left out, as for [errors].
+         * accounts for, or a notice naming the account. [SyncErrorKind.BUSY] is left out, and repeats collapse, as for
+         * [errors].
          */
-        val accountFailures: Flow<AccountSyncFailure> = _accountFailures.receiveAsFlow()
+        val accountFailures = PendingEvents<AccountSyncFailure>(collapseEqual = true)
 
         // In order, so a later notice never replaces an earlier one (#541), and each once while waiting, as
         // when a folder reset drops several changes at once. State, not a one-shot event: a notice whose
@@ -230,17 +227,14 @@ class MessageListViewModel
             }
         }
 
-        private val _notices = Channel<Int>(Channel.BUFFERED)
+        /** One-off messages from swipes, as string resources, held until shown (#1149). */
+        val notices = PendingEvents<Int>()
 
-        // Said, never silent, but not an Undo offer: it mustn't replace a live Undo, nor be replaced by
-        // a newer one (#679 review).
-        private val _deletedForGood = Channel<Int>(Channel.BUFFERED)
-
-        /** "3 deleted for good" after a bulk Delete that couldn't go to Trash: how many. */
-        val deletedForGood: Flow<Int> = _deletedForGood.receiveAsFlow()
-
-        /** One-off messages from swipes, as string resources. */
-        val notices: Flow<Int> = _notices.receiveAsFlow()
+        /**
+         * "3 deleted for good" after a bulk Delete that couldn't go to Trash: how many. Said, never silent, but not an
+         * Undo offer: it mustn't replace a live Undo, nor be replaced by a newer one (#679 review).
+         */
+        val deletedForGood = PendingEvents<Int>()
 
         /** The row the last tap, long-press or drag started from: "Select to here" counts from it (#554). */
         private var anchor: RowTarget? = null
@@ -325,7 +319,7 @@ class MessageListViewModel
                     )
                 }
             } catch (e: SyncFailure.Failed) {
-                _errors.send(e.kind)
+                if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
             }
         }
 
@@ -472,14 +466,14 @@ class MessageListViewModel
             val account = accounts.singleOrNull()
             viewModelScope.launch {
                 if (account == null) {
-                    _notices.send(R.string.bulk_move_one_account)
+                    notices.post(R.string.bulk_move_one_account)
                     return@launch
                 }
                 try {
                     _moveTargets.value =
                         core.listFolders(account).filter { it.role != FolderRole.INBOX && it.takesMoves }
                 } catch (_: SyncFailure) {
-                    _notices.send(R.string.action_not_applied)
+                    notices.post(R.string.action_not_applied)
                 }
             }
         }
@@ -510,7 +504,7 @@ class MessageListViewModel
         ) {
             if (deleteAsked) {
                 // A swiped delete is still being counted: say so rather than doing nothing (#882 review).
-                if (fromSelection) viewModelScope.launch { _notices.send(R.string.delete_wait_for_other) }
+                if (fromSelection) viewModelScope.launch { notices.post(R.string.delete_wait_for_other) }
                 return
             }
             deleteAsked = true
@@ -521,7 +515,7 @@ class MessageListViewModel
                         core.countDeletedForGood(selection)
                     } catch (_: ActionFailure) {
                         deleteDone()
-                        _notices.send(R.string.action_not_applied)
+                        notices.post(R.string.action_not_applied)
                         return@launch
                     }
                 if (forGood > 0) {
@@ -608,23 +602,23 @@ class MessageListViewModel
                     when {
                         applied.messageIds.isEmpty() -> Unit
                         // Said, never silent, but with no Undo: it can't be promised for a permanent delete.
-                        applied.deletedForGood -> _deletedForGood.send(applied.messageIds.size)
+                        applied.deletedForGood -> deletedForGood.post(applied.messageIds.size)
                         undo != null -> _undoOffer.value = BulkUndoOffer(applied.messageIds, undo, offeredAt)
                     }
                     // Messages a wake is moving right now were left out (#544): say so, never silently.
-                    if (applied.skippedWaking > 0u) _notices.send(R.string.bulk_skipped_waking)
+                    if (applied.skippedWaking > 0u) notices.post(R.string.bulk_skipped_waking)
                     changed = applied.messageIds.isNotEmpty()
                 } catch (e: ActionFailure.NoArchiveFolder) {
-                    _notices.send(R.string.action_no_archive_folder)
+                    notices.post(R.string.action_no_archive_folder)
                 } catch (e: ActionFailure.AlreadyArchived) {
-                    _notices.send(R.string.bulk_already_archived)
+                    notices.post(R.string.bulk_already_archived)
                 } catch (e: ActionFailure.MixedAccounts) {
-                    _notices.send(R.string.bulk_move_one_account)
+                    notices.post(R.string.bulk_move_one_account)
                 } catch (e: ActionFailure.Waking) {
                     // A message in the selection is coming back from snooze (#504); nothing was changed.
-                    _notices.send(R.string.action_waking)
+                    notices.post(R.string.action_waking)
                 } catch (e: ActionFailure) {
-                    _notices.send(R.string.action_not_applied)
+                    notices.post(R.string.action_not_applied)
                 }
                 onSettled(changed)
             }
@@ -640,9 +634,9 @@ class MessageListViewModel
                         null
                     }
                 when {
-                    result == null -> _notices.send(R.string.action_not_applied)
-                    result.undone == 0u -> _notices.send(R.string.swipe_undo_too_late)
-                    result.tooLate > 0u -> _notices.send(R.string.bulk_undo_partly_late)
+                    result == null -> notices.post(R.string.action_not_applied)
+                    result.undone == 0u -> notices.post(R.string.swipe_undo_too_late)
+                    result.tooLate > 0u -> notices.post(R.string.bulk_undo_partly_late)
                 }
             }
         }
@@ -712,7 +706,7 @@ class MessageListViewModel
                     } catch (_: ActionFailure) {
                         false
                     }
-                if (!undone) _notices.send(R.string.swipe_undo_too_late)
+                if (!undone) notices.post(R.string.swipe_undo_too_late)
             }
         }
 
@@ -727,7 +721,7 @@ class MessageListViewModel
                 val offeredAt = clock.now()
                 val refused = runSwipeAction(core, messageId, action, undoable)
                 when {
-                    refused != null -> _notices.send(refused)
+                    refused != null -> notices.post(refused)
                     undoable -> _undoOffer.value = UndoOffer(messageId, swipe, offeredAt)
                 }
             }
@@ -842,21 +836,17 @@ class MessageListViewModel
                         // One sign-in, so the accounts are read again, and one other failure: not a notice each.
                         val failures = report.failures.filter { it.kind != SyncErrorKind.BUSY }
                         failures.firstOrNull { it.kind == SyncErrorKind.SIGN_IN_AGAIN }?.let {
-                            _accountFailures.send(
-                                it,
-                            )
+                            accountFailures.post(it)
                         }
                         failures.firstOrNull { it.kind != SyncErrorKind.SIGN_IN_AGAIN }?.let {
-                            _accountFailures.send(
-                                it,
-                            )
+                            accountFailures.post(it)
                         }
                     } else {
                         core.syncFolder(folderId)
                         reload()
                     }
                 } catch (e: SyncFailure.Failed) {
-                    _errors.send(e.kind)
+                    if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
                 } finally {
                     _state.update { it.copy(isRefreshing = false) }
                 }
@@ -886,7 +876,7 @@ class MessageListViewModel
                         }
                     }
                 } catch (e: SyncFailure.Failed) {
-                    _errors.send(e.kind)
+                    if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
                 } finally {
                     _state.update { it.copy(isLoadingOlder = false) }
                 }
@@ -927,7 +917,7 @@ class MessageListViewModel
                     if (_state.value.messages.isEmpty()) {
                         _state.update { it.copy(isLoading = false, loadError = e.kind) }
                     } else {
-                        _errors.send(e.kind)
+                        if (e.kind != SyncErrorKind.BUSY) errors.post(e.kind)
                     }
                 }
             }
