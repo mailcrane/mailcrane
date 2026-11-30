@@ -2,6 +2,7 @@ package app.mailcrane.a11y
 
 import android.app.Application
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
@@ -22,9 +23,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -65,6 +64,7 @@ import app.mailcrane.ui.message.MessageState
 import app.mailcrane.ui.message.REPLY_STACKED
 import app.mailcrane.ui.message.ReplyBar
 import app.mailcrane.ui.message.ReplyButton
+import app.mailcrane.ui.message.ShrunkLabel
 import app.mailcrane.ui.messagelist.MessageListContent
 import app.mailcrane.ui.messagelist.MessageListState
 import app.mailcrane.ui.theme.MailcraneTheme
@@ -77,8 +77,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.text.BreakIterator
 import java.time.ZonedDateTime
-import kotlin.math.round
+import java.util.Locale
 
 /**
  * The main screens pass [assertAccessible] at normal size and at the largest font scale, 200 %
@@ -270,6 +271,8 @@ class A11yScreensTest {
         compose.waitForIdle()
         compose.assertAccessible("long reply label at 240 dp", needsHeading = false)
         assertEquals(fullLabelSize, labelSize("Allen antworten"))
+        assertTrue("on at most one line per word", layoutOf("Allen antworten").lineCount <= 2)
+        assertBreaksNoWord("Allen antworten")
         assertEveryButtonReadsItsWholeLabel(listOf("Allen antworten"))
     }
 
@@ -289,6 +292,26 @@ class A11yScreensTest {
         assertEveryButtonReadsItsWholeLabel(listOf("Forward"))
     }
 
+    /**
+     * #1155 review: when one word is too wide even at 10 sp, only that word is shortened; the other words stay
+     * whole on their own lines ("Allen" / "antwo…"), so "Reply all" never looks like "Reply". The label alone: the
+     * cut button hides its children from TalkBack, which reads its description instead (tested above).
+     */
+    @Test
+    fun aShortenedLabelKeepsTheWordsThatFit() {
+        var cut = false
+        showLabels {
+            Box(Modifier.width(64.dp)) {
+                Column { ShrunkLabel("Allen antworten", listOf("Allen", "antworten"), 10.sp, onCut = { cut = it }) }
+            }
+        }
+        fontScale = 2f
+        compose.waitForIdle()
+        assertFalse("'Allen' is whole", layoutOf("Allen").isLineEllipsized(0))
+        assertTrue("only 'antworten' is cut", layoutOf("antworten").isLineEllipsized(0))
+        assertTrue("the button is told the label is cut", cut)
+    }
+
     private val replyLabels: List<String>
         get() {
             val app = ApplicationProvider.getApplicationContext<Application>()
@@ -298,40 +321,50 @@ class A11yScreensTest {
 
     private var fullLabelSize: TextUnit = TextUnit.Unspecified
     private var fullStyle: TextStyle = TextStyle.Default
-    private var measurer: TextMeasurer? = null
 
     /**
-     * [show], noting the theme's button text style (labelLarge, which TextButton sets) as [fullStyle], its size as
-     * [fullLabelSize], and a [measurer] at the current font scale.
+     * [show], noting the theme's button text style (labelLarge, which TextButton sets) as [fullStyle] and its size
+     * as [fullLabelSize].
      */
     private fun showLabels(content: @Composable () -> Unit) =
         show {
             fullStyle = MaterialTheme.typography.labelLarge
             fullLabelSize = fullStyle.fontSize
-            measurer = rememberTextMeasurer()
             content()
         }
 
-    /**
-     * The font size [label] is drawn at, to the nearest half sp: its width on screen against its width at
-     * [fullLabelSize]. Not the text layout's style, which keeps the size given, not the one autoSize picked (#1127).
-     * Only for a label shown whole (not shortened).
-     */
-    private fun labelSize(label: String): TextUnit {
+    /** The layout of the Text showing exactly [label] (unmerged), as drawn. */
+    private fun layoutOf(label: String): TextLayoutResult {
         val node = compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes().single()
-        val full = measurer!!.measure(label, fullStyle).size.width
-        return (round(fullLabelSize.value * node.size.width / full * 2) / 2).sp
+        val results = mutableListOf<TextLayoutResult>()
+        node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(results)
+        return results.single()
+    }
+
+    /**
+     * The font size [label] is drawn at: its layout's, as the reply button passes the size it picked as fontSize
+     * (#1155 review: a width ratio is wrong for a Text that wraps, whose width is the button's).
+     */
+    private fun labelSize(label: String): TextUnit = layoutOf(label).layoutInput.style.fontSize
+
+    /** [label]'s lines end only where a line may break (#1155 review): no word is split across two lines. */
+    private fun assertBreaksNoWord(label: String) {
+        val layout = layoutOf(label)
+        val breaks = BreakIterator.getLineInstance(Locale.getDefault()).apply { setText(label) }
+        for (line in 0 until layout.lineCount - 1) {
+            val end = layout.getLineEnd(line)
+            assertTrue("line $line of '$label' ends at $end, inside a word", breaks.isBoundary(end))
+        }
     }
 
     /** TalkBack: every label in [labels] is read whole by one of the buttons (merged text or description). */
     private fun assertEveryButtonReadsItsWholeLabel(labels: List<String> = replyLabels) {
+        // Whole labels, not substrings: "Reply" isn't read by a button that says "Reply all" (#1155 review).
         val read =
             compose.onAllNodes(hasClickAction()).fetchSemanticsNodes().map { node ->
                 val c = node.config
-                (
-                    c.getOrNull(SemanticsProperties.ContentDescription).orEmpty() +
-                        c.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
-                ).joinToString(" ")
+                c.getOrNull(SemanticsProperties.ContentDescription).orEmpty() +
+                    c.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
             }
         for (label in labels) assertTrue("$label is read whole: $read", read.any { label in it })
     }

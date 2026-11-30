@@ -48,4 +48,31 @@ class ReplyButtonTest {
         assertEquals("not in sp: kept when it fits", 1.em, labelFontSize(1.em, 20, widest))
         assertNull("not in sp and too wide", labelFontSize(1.em, 5, widest))
     }
+
+    /**
+     * #1155 review: a shortened label wraps at its break points, and only a piece too wide for any line is cut, so
+     * "Responder a todos" never reads "Responder…" beside "Responder".
+     */
+    @Test
+    fun aShortenedLabelKeepsEveryWordThatFits() {
+        // One px per character.
+        val width = { line: String -> line.length }
+        val spanish = lineSegments("Responder a todos", Locale.forLanguageTag("es"))
+        assertEquals(listOf("Responder", "a todos"), cutLabelLines(spanish, 10, width))
+        val german = lineSegments("Allen antworten", Locale.GERMAN)
+        assertEquals("the too-wide word on its own line", listOf("Allen", "antworten"), cutLabelLines(german, 6, width))
+        assertEquals("fits on one line", listOf("Allen antworten"), cutLabelLines(german, 15, width))
+        val hyphen = lineSegments("Weiter-leiten", Locale.GERMAN)
+        assertEquals("a hyphen stays with its piece", listOf("Weiter-", "leiten"), cutLabelLines(hyphen, 7, width))
+        assertEquals(listOf("Forward"), cutLabelLines(lineSegments("Forward", Locale.ENGLISH), 3, width))
+    }
+
+    /** #1155 review: cutting never draws a label larger than the theme's size. */
+    @Test
+    fun aShortenedLabelIsNeverLarger() {
+        assertEquals(10.sp, cutFontSize(14.sp))
+        assertEquals("already smaller", 9.sp, cutFontSize(9.sp))
+        assertEquals("not in sp: as the theme has it", 0.8.em, cutFontSize(0.8.em))
+        assertEquals(10.sp, cutFontSize(TextUnit.Unspecified))
+    }
 }
