@@ -49,6 +49,12 @@ ALPHA_ISSUE = 917
 # The Seats card (#689): the app board and the fleet board (board-setup.ps1 made it project 2).
 BOARDS = (1, 2)
 SEAT_STATUSES = ("In progress", "In review", "QA")
+# The pipeline board (#689, #852): pr-sweep.ps1 -Out json -NoBoard, run by an earlier step of the website
+# build, writes its rows to the file this names; the rules stay in one place (pr-sweep).
+SWEEP_FILE_ENV = "PR_SWEEP_JSON"
+PIPELINE_COLUMNS = (("progress", "In progress"), ("review", "Review"), ("qa", "QA"), ("queue", "Merge queue"))
+STUCK_MINUTES = 15
+FLAG = re.compile(r"[A-Z][A-Z-]{1,30}( \([^()]{0,40}\))?")
 BOARD_QUERY = """
 query($org: String!, $number: Int!, $after: String) {
   organization(login: $org) {
@@ -477,6 +483,61 @@ def seats(board: Query, dropped: Dropped) -> dict:
     return {"rows": sorted(rows.values(), key=lambda r: r["seat"])[:20]}
 
 
+def pipeline_column(waiting: str) -> str:
+    """The board column for a sweep row's 'Waiting': review, QA, the merge queue, or in progress (the owner,
+    CI)."""
+    if waiting == "review":
+        return "review"
+    if waiting == "QA":
+        return "qa"
+    if waiting in ("queue", "lead"):
+        return "queue"
+    return "progress"
+
+
+def pipeline(sweep_file: Path, now: datetime, dropped: Dropped) -> dict:
+    """The pipeline board (#689): pr-sweep's open fleet PRs in columns, each card with its number, title,
+    base, minutes since its last push and pr-sweep's flags."""
+    sweep = json.loads(sweep_file.read_text(encoding="utf-8-sig"))
+    if not isinstance(sweep, dict) or not isinstance(sweep.get("prs"), list):
+        raise ValueError("pr-sweep's output has no prs")
+    columns = {key: [] for key, _ in PIPELINE_COLUMNS}
+    stuck = []
+    for row in sweep["prs"]:
+        if not isinstance(row, dict) or not isinstance(row.get("PR"), int):
+            continue
+        title = " ".join(str(row.get("Title") or "").split())[:200]
+        if not is_safe_text(title):
+            # Keep the row (a stuck PR must still count); only the text is withheld.
+            dropped.count += 1
+            title = "(title withheld)"
+        pushed = None
+        match = re.fullmatch(r"/Date\((\d+)\)/", str(row.get("PushedAt") or ""))
+        if match:
+            pushed = datetime.fromtimestamp(int(match.group(1)) / 1000, tz=timezone.utc)
+        else:
+            pushed = parse_time(row.get("PushedAt"))
+        if pushed and pushed.tzinfo is None:
+            pushed = pushed.replace(tzinfo=timezone.utc)
+        age = max(0, int((now - pushed).total_seconds() // 60)) if pushed else None
+        raw_flags = [part.strip() for part in str(row.get("Flags") or "").split(";") if part.strip()]
+        flags = [f for f in raw_flags if FLAG.fullmatch(f)][:6]
+        base = row.get("Base") if row.get("Base") in ("main", "website") else "main"
+        # The exit card's "conflicts or ejections waiting over 15 min" (lead's decision on #689): a CONFLICT or
+        # QUEUE-EJECTED flag on a PR with no activity for over 15 minutes (pr-sweep's Idle).
+        idle = row.get("Idle")
+        if (any(f.startswith(("CONFLICT", "QUEUE-EJECTED")) for f in raw_flags)
+                and isinstance(idle, int) and not isinstance(idle, bool) and idle > STUCK_MINUTES):
+            stuck.append(row["PR"])
+        columns[pipeline_column(str(row.get("Waiting") or ""))].append(
+            {"number": row["PR"], "title": title, "base": base, "draft": bool(row.get("Draft")), "age_min": age,
+             "flags": flags})
+    return {"columns": [{"id": key, "title": name, "count": len(columns[key]),
+                         "cards": sorted(columns[key], key=lambda c: -c["number"])[:20]}
+                        for key, name in PIPELINE_COLUMNS],
+            "stuck": sorted(stuck)[:20]}
+
+
 def fleet_status_times(contexts: list, name: str, fleet: str) -> list[datetime]:
     """When the fleet account set status `name` to success on a commit (rule 96: only its own count)."""
     times = [
@@ -643,6 +704,11 @@ def build(
     section("merged", lambda: merged(get, now))
     section("ci", lambda: ci(get, now))
     section("alpha", lambda: alpha(get))
+    sweep_file = os.environ.get(SWEEP_FILE_ENV)
+    if sweep_file and Path(sweep_file).is_file():
+        section("pipeline", lambda: pipeline(Path(sweep_file), now, dropped))
+    else:
+        data["pipeline"] = None  # no pr-sweep output in this build (a local build, or before website.yml runs it)
     if board is not None:
         section("seats", lambda: seats(board, dropped))
     else:
@@ -718,6 +784,8 @@ def check(value: object, spec: dict, where: str = "$", defs: dict | None = None)
     if kind == "number":
         ok = isinstance(value, (int, float)) and not isinstance(value, bool)
         return [] if ok else [f"{where}: not a number"]
+    if kind == "bool":
+        return [] if isinstance(value, bool) else [f"{where}: not a bool"]
     return [f"{where}: unknown schema type {kind!r}"]
 
 

@@ -264,6 +264,50 @@ class UpdateAdminTest(unittest.TestCase):
             odd.write_text('{"columns": [{"id": null, "title": "X", "count": 1}, {"id": "in-progress", "title": "Y", "count": 2}, {"id": "done", "title": "Done", "count": 3}]}', encoding="utf-8")
             self.assertEqual([c["id"] for c in admin.alpha(FakeGitHub(ROUTES), odd)["columns"]], ["done"])
 
+    def test_pipeline_board_from_pr_sweep(self) -> None:
+        import json
+        import os
+        import tempfile
+        rows = [
+            {"PR": 1, "Title": "In review", "Waiting": "review", "Base": "main", "Draft": False, "Flags": "", "PushedAt": "/Date(1795953600000)/"},
+            {"PR": 2, "Title": "Needs QA", "Waiting": "QA", "Base": "main", "Draft": False, "Flags": "QA-STALL", "PushedAt": None},
+            {"PR": 7, "Title": "Conflicted", "Waiting": "owner", "Base": "main", "Draft": False, "Flags": "CONFLICT", "Idle": 40, "PushedAt": None},
+            {"PR": 8, "Title": "Ejected a minute ago", "Waiting": "owner", "Base": "main", "Draft": False, "Flags": "QUEUE-EJECTED (checks failed at 12:00 UTC)", "Idle": 3, "PushedAt": None},
+            {"PR": 9, "Title": "Ejected long ago", "Waiting": "owner", "Base": "main", "Draft": False, "Flags": "QUEUE-EJECTED (conflict at 09:00 UTC)", "Idle": 120, "PushedAt": None},
+            {"PR": 3, "Title": "Queued", "Waiting": "queue", "Base": "website", "Draft": False, "Flags": "", "PushedAt": "2026-11-29T09:00:00"},
+            {"PR": 4, "Title": "Fixing", "Waiting": "owner (wip)", "Base": "main", "Draft": True, "Flags": "CI-FAIL (lint > fmt); IDLE", "PushedAt": None},
+            {"PR": 5, "Title": "write to someone@example.net", "Waiting": "review", "Base": "main", "Draft": False, "Flags": "", "PushedAt": None},
+            {"PR": 6, "Title": "Odd flags", "Waiting": "CI", "Base": "evil", "Draft": False, "Flags": "<script>; READY-TO-QUEUE", "PushedAt": None},
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sweep.json"
+            path.write_text(json.dumps({"prs": rows}), encoding="utf-8")
+            os.environ["PR_SWEEP_JSON"] = str(path)
+            try:
+                data = build()
+            finally:
+                del os.environ["PR_SWEEP_JSON"]
+        cols = {c["id"]: c for c in data["pipeline"]["columns"]}
+        self.assertEqual([c["number"] for c in cols["review"]["cards"]], [5, 1])  # newest first, unsafe title kept
+        self.assertEqual([c["number"] for c in cols["qa"]["cards"]], [2])
+        self.assertEqual([c["number"] for c in cols["queue"]["cards"]], [3])
+        self.assertEqual([c["number"] for c in cols["progress"]["cards"]], [9, 8, 7, 6, 4])
+        self.assertEqual(data["pipeline"]["stuck"], [7, 9])  # idle over 15 min, conflict or ejection only
+        by_number = {c["number"]: c for c in cols["progress"]["cards"]}
+        self.assertEqual(by_number[4]["flags"], ["CI-FAIL (lint > fmt)", "IDLE"])
+        self.assertEqual(by_number[6]["flags"], ["READY-TO-QUEUE"])  # markup refused
+        self.assertEqual(by_number[6]["base"], "main")  # an odd base falls back
+        self.assertEqual(by_number[9]["flags"], ["QUEUE-EJECTED (conflict at 09:00 UTC)"])
+        self.assertEqual(cols["review"]["cards"][0]["title"], "(title withheld)")
+        self.assertEqual(cols["queue"]["cards"][0]["age_min"], 180)  # an offset-less time is UTC
+        self.assertEqual(cols["queue"]["cards"][0]["base"], "website")
+        self.assertEqual(cols["review"]["cards"][1]["age_min"], 0)  # pushed at NOW
+        self.assertNotIn("example.net", str(data))
+        self.assertEqual(admin.check(data, self.schema), [])
+
+    def test_no_sweep_output_means_no_pipeline(self) -> None:
+        self.assertIsNone(build()["pipeline"])
+
     def test_seats_card_from_both_boards(self) -> None:
         def item(number, seat, status, state="OPEN", title="A thing"):
             values = [{"name": seat, "field": {"name": "Seat"}}, {"name": status, "field": {"name": "Status"}}]

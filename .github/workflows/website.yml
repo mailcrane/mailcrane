@@ -65,6 +65,7 @@ jobs:
           sparse-checkout: |
             docs/privacy.md
             android/app/src/test/screenshots
+            scripts/fleet
           sparse-checkout-cone-mode: false
       - name: Install Zola
         run: |
@@ -120,10 +121,19 @@ jobs:
         run: python3 scripts/build_privacy.py .policy/docs/privacy.md
       - name: Copy the feature screenshots from main's goldens
         run: python3 scripts/export_screens.py .policy/android/app/src/test/screenshots
+      # The pipeline board's rows: pr-sweep.ps1 from main (its rules stay in one place), read-only, with the
+      # workflow token and without the board it can't read. If it fails, /admin shows no pipeline card.
+      - name: Read the PR sweep for /admin's pipeline board
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
+        run: |
+          pwsh -NoProfile -File .policy/scripts/fleet/pr-sweep.ps1 -Out json -NoBoard -NoBoardSync > "$RUNNER_TEMP/pr-sweep.json" || { echo "::warning::pr-sweep failed; /admin has no pipeline card"; rm -f "$RUNNER_TEMP/pr-sweep.json"; }
       # Public data only, from an allow-list (data/admin-schema.json); never committed (#689).
       - name: Generate the /admin data
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PR_SWEEP_JSON: ${{ runner.temp }}/pr-sweep.json
           FLEET_ACCOUNT: ${{ vars.FLEET_ACCOUNT }}
           # The same read-only roadmap-app token, for /admin's Seats card (the board's Seat field, #689).
           ROADMAP_TOKEN: ${{ steps.roadmap-app.outputs.token }}

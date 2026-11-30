@@ -419,3 +419,18 @@ h4.admin-report-heading {
 .admin-block {
   display: block;
 }
+
+.admin-pipeline {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.admin-pipeline-column h3 {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+}
+
+.admin-pipeline-column .admin-list {
+  gap: 8px;
+}

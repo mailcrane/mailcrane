@@ -377,7 +377,18 @@ test("exit criteria: each against its target, with met or missed", () => {
   assert.ok(texts[0].includes("for Android, QA passed"), texts[0]);
   assert.ok(texts[1].includes("51 min") && texts[1].includes("missed") && texts[1].includes("≤ 30 min"), texts[1]);
   assert.ok(texts[2].includes("4 %") && texts[2].includes("met") && texts[2].includes("can't tell avoidable"), texts[2]);
-  assert.ok(texts[3].includes("no data") && texts[3].includes("#852"), texts[3]);
+  assert.ok(texts[3].includes("no data") && texts[3].includes("pipeline data"), texts[3]);
+});
+
+test("exit criteria: PRs stuck over 15 min come from the pipeline data", () => {
+  const data = fixture();
+  data.exit = null;
+  data.pipeline = { columns: [], stuck: [1210, "x", 1208] };
+  const text = rendered(data).roots["admin-exit"].children[0].children.map((r) => r.textContent).join(" | ");
+  assert.ok(text.includes("Conflicts or ejections waiting over 15 min: 2") && text.includes("missed") && text.includes("#1210, #1208"), text);
+  data.pipeline = { columns: [], stuck: [] };
+  const clear = rendered(data).roots["admin-exit"].children[0].children.map((r) => r.textContent).join(" | ");
+  assert.ok(clear.includes("min: 0") && clear.includes("None at the last sweep."), clear);
 });
 
 test("exit criteria: missing data says so instead of claiming a pass", () => {

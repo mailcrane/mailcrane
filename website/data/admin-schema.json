@@ -111,6 +111,40 @@
         }
       }
     },
+    "pipeline": {
+      "nullable": true,
+      "type": "object",
+      "fields": {
+        "stuck": { "type": "list", "max": 20, "items": { "type": "int" } },
+        "columns": {
+          "type": "list",
+          "max": 4,
+          "items": {
+            "type": "object",
+            "fields": {
+              "id": { "type": "string", "pattern": "progress|review|qa|queue" },
+              "title": { "type": "string", "max": 20, "text": true },
+              "count": { "type": "int" },
+              "cards": {
+                "type": "list",
+                "max": 20,
+                "items": {
+                  "type": "object",
+                  "fields": {
+                    "number": { "type": "int" },
+                    "title": { "type": "string", "max": 200, "text": true },
+                    "base": { "type": "string", "pattern": "main|website" },
+                    "draft": { "type": "bool" },
+                    "age_min": { "type": "int", "nullable": true },
+                    "flags": { "type": "list", "max": 6, "items": { "type": "string", "max": 80, "text": true } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "seats": {
       "nullable": true,
       "type": "object",
