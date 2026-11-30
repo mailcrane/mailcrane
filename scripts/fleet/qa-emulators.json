@@ -1,0 +1,6 @@
+{
+  "emulators": [
+    { "name": "vm1", "port": 5557 },
+    { "name": "vm2", "port": 5558 }
+  ]
+}
