@@ -16,10 +16,10 @@
 #   cancel-on-*   one per build job: runs only when that job failed, and
 #                 cancels the rest of the run (#842, #1108); skipped otherwise
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
-#   ci-ok         passes only if every job above passed or was rightly skipped;
-#                 its last step marks a green fleet draft ready for review,
-#                 unless it has the wip label (#639) or lacks its self-review
-#                 line (#981) or its issue (#1075) (auto-ready, #1108)
+#   ci-ok         passes only if every job above passed or was rightly skipped
+#   auto-ready    marks a green fleet draft ready for review, unless it has the
+#                 wip label (#639) or lacks its self-review line (#981) or its
+#                 issue (#1075)
 #
 # Whether QA passed a PR's head is the qa-gate status, set by qa-gate.yml
 # (#823), not a job here: merge.ps1 and auto-queue check QA's pass themselves.
@@ -698,6 +698,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: lint::lint failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -718,6 +723,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "test failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: test::test failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -738,6 +748,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "android-lint failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: android-lint::android-lint failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -758,6 +773,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "android-test failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: android-test::android-test failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -778,6 +798,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "android-apk failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: android-apk::android-apk failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -798,6 +823,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "windows failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: windows::windows failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -818,6 +848,11 @@ jobs:
           REPO: ${{ github.repository }}
           RUN: ${{ github.run_id }}
         run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "fleet failed, and no other build is still running: nothing to cancel."; exit 0; fi
           # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
           echo "::error title=Failed: fleet::fleet failed; cancelling the rest of the run to save time"
           gh run cancel "$RUN" --repo "$REPO" ||
@@ -838,21 +873,16 @@ jobs:
     # The queue gate's API calls, with their retries, fit (#1115 review).
     timeout-minutes: 10
     permissions:
+      contents: read
       # To read this run's jobs and name the step that failed (#681).
       actions: read
       # To put that step in ci-ok's own check title, which `gh pr checks`
       # shows (#746). Only this job's check run is written.
       checks: write
-      # Auto-ready, the last step: GitHub's "mark ready for review" mutation
-      # needs pull-requests and contents write (with only pull-requests it
-      # answers "Resource not accessible by integration"). The job holds them
-      # on every event, a trade for auto-ready's own queue wait (#1108). Safe
-      # here: ci-ok checks out nothing and runs only gh and jq, and the step
-      # keeps forks out. (contents: write covers the read its steps need.)
-      pull-requests: write
-      contents: write
-      # The queue gate (#1111) reads the queued PR's labels and files (pull-requests:
-      # write above covers that), and its head's commit statuses.
+      # The queue gate (#1111) reads the queued PR's labels and files, and its
+      # head's commit statuses. Read only: ci-ok runs main's pr_checks.py on PR
+      # data in merge groups, so it holds no write scope (#1121 review).
+      pull-requests: read
       statuses: read
     steps:
       # The queue gate runs main's rules, not the group's: the group commit
@@ -1002,7 +1032,7 @@ jobs:
           # The failed job keeps "failure" (its sibling cancels only after it
           # ended); it's left out of this list in any case.
           failed_job="${first%% > *}"
-          cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed) | .name] | join(", ")' <<< "$jobs")
+          cancelled=$(jq -r --arg failed "$failed_job" '[.[] | select(.conclusion == "cancelled" and .name != $failed and (.name | startswith("cancel-on-") | not)) | .name] | join(", ")' <<< "$jobs")
           if [ -n "$first" ]; then
             title="failed: $first"
             echo "First failed step: $first"
@@ -1025,23 +1055,32 @@ jobs:
               || echo "::warning::Couldn't set ci-ok's check title."
           fi
 
-      # Auto-ready (#639, #1108): marks a fleet draft ready for review as soon as
-      # ci-ok passes on its head, so a green draft doesn't wait for someone to
-      # notice it, and with no second queue wait for a job of its own. Only for
-      # pull requests from this repository (a fork's token can't, and its PRs
-      # aren't the fleet's), only with the `fleet` label, and never with `wip`
-      # (a dev who is still pushing adds it). It reads the PR's current state
-      # with gh and checks out nothing.
+  # Marks a fleet draft ready for review as soon as ci-ok passes on its head
+  # (#639), so a green draft doesn't wait for someone to notice it. Only for
+  # pull requests from this repository (a fork's token can't, and its PRs aren't
+  # the fleet's), only with the `fleet` label, and never with `wip` (a dev who is
+  # still pushing adds it). It reads the PR's current state with gh and checks
+  # out nothing. Its own job, not a step of ci-ok (#1121 review): the write
+  # scopes the mutation needs stay off ci-ok, which runs pr_checks.py on PR data
+  # in merge groups. Its failure is its own check, never ci-ok's.
+  auto-ready:
+    needs: ci-ok
+    if: >-
+      !cancelled() &&
+      needs.ci-ok.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      # GitHub's "mark ready for review" mutation also needs contents: write
+      # (with only pull-requests it answers "Resource not accessible by
+      # integration"). Safe here: the job checks out nothing and runs only gh,
+      # and the condition above already keeps forks out.
+      contents: write
+    steps:
       - name: Mark a green fleet draft ready
-        id: ready
-        if: >-
-          success() &&
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        # ci-ok is the merge gate: a failure to mark the PR ready (a gh 5xx)
-        # must never turn it red, nor a hang time the job out.
-        continue-on-error: true
-        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
@@ -1096,6 +1135,3 @@ jobs:
 
       # A failed auto-ready leaves ci-ok green (above), so it says so here, where
       # the run's annotations show it, rather than leave a green draft unseen.
-      - name: Say auto-ready failed
-        if: steps.ready.outcome == 'failure'
-        run: echo "::warning title=auto-ready::Couldn't mark this PR ready for review; mark it ready by hand once ci-ok is green (#1108)."

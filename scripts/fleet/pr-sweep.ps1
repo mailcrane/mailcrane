@@ -279,7 +279,7 @@ function Get-FirstFailedStep([string] $DetailsUrl, [string] $JobName = '') {
     $raw = Invoke-Gh @('api', "repos/$Repo/actions/runs/$($Matches[1])/jobs?filter=latest")
     if (-not $raw) { return $null }
     foreach ($job in ($raw | ConvertFrom-Json).jobs) {
-        if ($JobName) { if ("$($job.name)" -ne $JobName) { continue } } elseif ("$($job.name)" -in $CiHelperJobs) { continue }
+        if ($JobName) { if ("$($job.name)" -ne $JobName) { continue } } elseif (Test-CiHelperJob "$($job.name)") { continue }
         foreach ($step in $job.steps) {
             if ($step.conclusion -eq 'failure') { return "$($job.name) > $($step.name)" }
         }

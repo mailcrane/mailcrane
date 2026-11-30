@@ -41,6 +41,7 @@ foreach ($job in $builds) {
     Check ($sibling -match '(?m)^      actions: write\s*$') "cancel-on-$job may cancel the run"
     Check ($sibling -notmatch 'actions/checkout' -and $sibling -notmatch 'cargo|gradle|pwsh -File') "cancel-on-$job checks out and runs nothing of the PR's"
     Check ($sibling -match '(?s)::error title=Failed: .*?gh run cancel "\$RUN" --repo "\$REPO" \|\|\s*echo "::warning::') "cancel-on-$job says it before cancelling (the cancel stops it), and a fork's refusal is a warning"
+    Check ($sibling -match 'if \[ "\$left" = 0 \]; then') "cancel-on-$job skips the cancel when no other build is running"
 }
 # No permissions map repeats a key: GitHub rejects the whole workflow then, and CI doesn't run at all
 # (#1108 self-review).
@@ -52,13 +53,14 @@ foreach ($block in [regex]::Matches($yaml, '(?m)^(\s+)permissions:\s*\n((?:\1  (
 # The old watcher is gone: no job polls the jobs API in a loop.
 Check ($null -eq (Get-Job 'fast-fail')) 'the polling fast-fail job is gone'
 Check ($yaml -notmatch 'while :; do') 'no job loops polling'
-# Auto-ready is ci-ok's last step, and can never turn ci-ok red.
-Check ($null -eq (Get-Job 'auto-ready')) 'auto-ready is no longer a job of its own'
-$ready = [regex]::Match("$ciOk", '(?ms)- name: Mark a green fleet draft ready\n(.*)')
-Check $ready.Success "ci-ok has the auto-ready step"
-Check ($ready.Groups[1].Value -match '(?m)^        continue-on-error: true\s*$') "a failed auto-ready step leaves ci-ok green"
-Check ($ready.Groups[1].Value -match "github\.event_name == 'pull_request'" -and $ready.Groups[1].Value -match 'success\(\)') 'auto-ready runs only for a green pull_request run'
-Check ($ready.Success -and $ready.Groups[1].Value -match '(?m)^        timeout-minutes: \d+\s*$') 'auto-ready has its own time limit inside the job'
+# Auto-ready is its own job, so ci-ok, which runs pr_checks.py on PR data in merge groups, holds no write
+# scope (#1121 review).
+$autoReady = Get-Job 'auto-ready'
+Check ($null -ne $autoReady -and $autoReady -match '(?m)^    needs: ci-ok\s*$') 'auto-ready is a job of its own after ci-ok'
+Check ("$autoReady" -match '- name: Mark a green fleet draft ready') 'the auto-ready job has its step'
+$ciOkPerms = [regex]::Match("$ciOk", '(?ms)^    permissions:\n(.*?)^    steps:')
+Check ($ciOkPerms.Success -and $ciOkPerms.Groups[1].Value -notmatch '(?m)^      (contents|pull-requests): write') "ci-ok holds no contents or pull-requests write"
+Check ($yaml -match "startswith\(`"cancel-on-`"\) \| not") "ci-ok's cancelled list leaves the cancel jobs out"
 if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'ok'
 exit 0
