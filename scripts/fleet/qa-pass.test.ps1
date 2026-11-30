@@ -38,7 +38,9 @@ if ($args[0] -eq 'pr' -and $args[1] -eq 'view') {
     $n = if (Test-Path $count) { [int](Get-Content $count) } else { 0 }
     Set-Content -LiteralPath $count -Value ($n + 1)
     $h = if ($n -ge 1 -and $env:FAKE_HEAD2) { $env:FAKE_HEAD2 } else { $env:FAKE_HEAD }
-    '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}'
+    $labels = if ($env:FAKE_LABELS) { $env:FAKE_LABELS } else { '[]' }
+    if ($env:FAKE_NO_LABELS) { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '"}' }
+    else { '{"state":"' + $env:FAKE_STATE + '","headRefOid":"' + $h + '","labels":' + $labels + '}' }
     exit 0
 }
 # FAKE_FLAKY: the first add-label and the first comment fail (a transient error); FAKE_BROKEN: they always fail.
@@ -56,7 +58,9 @@ exit 0
 '@
 
 function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $Head2 = '', [string] $State = 'OPEN',
-        [string] $Cleared = 'fleet-bot') {
+        [string] $Cleared = 'fleet-bot', [string] $Labels = '', [switch] $NoLabels) {
+    $env:FAKE_LABELS = $Labels
+    $env:FAKE_NO_LABELS = $(if ($NoLabels) { '1' } else { '' })
     $env:QA_PASS_GH = $fake
     $env:FAKE_USER = 'fleet-bot'
     $env:FAKE_CLEARED = $Cleared
@@ -71,6 +75,16 @@ function Invoke-QaPass([string[]] $Arguments, [string] $Head = $old, [string] $H
     $calls = if (Test-Path (Join-Path $dir 'calls.txt')) { Get-Content (Join-Path $dir 'calls.txt') -Raw } else { '' }
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = ($out -join "`n"); Calls = $calls }
 }
+
+# force-qa (#1080 review): a light pass is refused, a verified one isn't, and unread labels refuse light.
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light') -Labels '[{"name":"needs-qa"},{"name":"force-qa"}]'
+Check ($r.Code -eq 2 -and $r.Out -match 'it has force-qa' -and $r.Calls -notmatch 'context=mailbot-qa/passed') 'force-qa refuses a light pass, and no status is set'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light', '-Force') -Labels '[{"name":"force-qa"}]'
+Check ($r.Code -eq 2 -and $r.Calls -notmatch 'context=mailbot-qa/passed') "-Force doesn't get a light pass past force-qa"
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Labels '[{"name":"force-qa"}]'
+Check ($r.Code -eq 0 -and $r.Calls -match 'description=verified') 'force-qa still takes a verified pass'
+$r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'light') -NoLabels
+Check ($r.Code -eq 2 -and $r.Out -match "labels couldn't be read" -and $r.Calls -notmatch 'context=mailbot-qa/passed') 'unread labels refuse a light pass'
 
 # Rule 113 (#928): only a head review has cleared.
 $r = Invoke-QaPass @('-Pr', '7', '-Sha', 'aaaaaaa', '-Level', 'verified') -Cleared ''

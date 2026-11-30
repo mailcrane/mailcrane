@@ -1,5 +1,7 @@
 """Tests for scripts/pr_checks.py (#606). Run by `cargo xtask ci`'s design step."""
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -139,6 +141,204 @@ class QaClassifierTests(unittest.TestCase):
             self.assertEqual(label, "needs-qa", ui)
             self.assertIn("has UI code", reason)
 
+    def test_device_apis_the_review_named_need_qa(self):
+        # #1080 review: notifications by their compat names, pending intents, choosers, and the
+        # android.app, android.webkit, androidx.activity and androidx.work packages.
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")]
+        for code in (
+            "val m = NotificationManagerCompat.from(c)\n",
+            "val ch = NotificationChannelCompat.Builder(id, 3)\n",
+            "val p = PendingIntent.getActivity(c, 0, i, 0)\n",
+            "val c = Intent.createChooser(i, null)\n",
+            "import android.app.AlarmManager\n",
+            "import android.webkit.CookieManager\n",
+            "import androidx.activity.result.ActivityResultLauncher\n",
+            "import androidx.work.OneTimeWorkRequest\n",
+            "WorkManager.getInstance(c)\n",
+            "class X(private val context: Context)\n",
+        ):
+            self.assertEqual(self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC + code})[0], "needs-qa", code)
+
+    def test_only_imports_on_the_logic_list_are_light(self):
+        # #1080 review: an allow-list, so any import nobody listed is needs-qa.
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")]
+        for imp in (
+            "import kotlinx.coroutines.flow.StateFlow",
+            "import androidx.lifecycle.ViewModel",
+            "import androidx.lifecycle.viewModelScope",
+            "import dagger.hilt.android.lifecycle.HiltViewModel",
+            "import javax.inject.Inject",
+            "import java.time.Instant",
+            "import app.mailcrane.core.MailCore",
+            "import android.util.Log",
+            "import uniffi.mailcrane_core.Folder",
+        ):
+            text = LOGIC.replace("\n\n", f"\n\n{imp}\n", 1)
+            self.assertEqual(self.verdict(entries, {MAIN + "SettingsViewModel.kt": text})[0], "qa-light-ok", imp)
+        for imp in (
+            "import androidx.datastore.core.DataStore",
+            "import androidx.biometric.BiometricPrompt",
+            "import java.io.File",
+            "import java.net.URL",
+            "import java.security.KeyStore",
+            "import javax.crypto.Cipher",
+            "import okhttp3.OkHttpClient",
+            "import android.net.Uri",
+            "import android.provider.Settings",
+            "import androidx.lifecycle.LiveData",
+            "import android.util.LogPrinter",
+            "  import org.unifiedpush.android.connector.UnifiedPush",
+            "import `java`.io.File",
+        ):
+            text = LOGIC.replace("\n\n", f"\n\n{imp}\n", 1)
+            label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": text})
+            self.assertEqual(label, "needs-qa", imp)
+            self.assertIn("outside the logic-only list", reason)
+        # The app's own device-bound packages, by import.
+        for imp in ("import app.mailcrane.work.SyncScheduler", "import app.mailcrane.notify.MailNotifier",
+                    "import app.mailcrane.ui.navigation.Routes", "import app.mailcrane.security.AppLock"):
+            text = LOGIC.replace("\n\n", f"\n\n{imp}\n", 1)
+            label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": text})
+            self.assertEqual(label, "needs-qa", imp)
+            self.assertIn("background work, notification", reason)
+        # An Android API by its full name, without an import.
+        text = LOGIC + "val u = android.net.Uri.parse(s)\n"
+        label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": text})
+        self.assertEqual(label, "needs-qa")
+        self.assertIn("full name", reason)
+
+    def test_hidden_imports_full_names_and_device_classes_need_qa(self):
+        # #1080 self-review: each of these got qa-light-ok before.
+        entries = [("modified", MAIN + "SettingsViewModel.kt"), ("modified", TEST + "SettingsViewModelTest.kt")]
+        for extra in (
+            "import kotlin.Int; import java.io.File",
+            "import /* c */ java.io.File",
+            "import kotlin.io.path.writeText",
+            "import kotlin.system.exitProcess",
+            'val f = java.io.File("x")',
+            "val c = okhttp3.OkHttpClient()",
+            "fun go() = app.mailcrane.work.SyncScheduler.run()",
+            'val u = "https://x"; val f = java.io.File("a")',
+            "import app.mailcrane.sync.SyncWorker",
+            "import app.mailcrane.ui.message.SafeWebView",
+            "import app.mailcrane.ui.setup.CredentialStore",
+            "fun show() = MessageScreen()",
+            "fun lock() = AppLockState()",
+            "fun go() = SettingsRoute.Main",
+        ):
+            text = LOGIC + extra + "\n"
+            label, reason = self.verdict(entries, {MAIN + "SettingsViewModel.kt": text})
+            self.assertEqual(label, "needs-qa", extra)
+        # The plain logic file still passes, a comment and a URL string in it too.
+        text = LOGIC + '// see https://example.com\nval u = "https://example.com/a"\nval n = kotlin.math.abs(-1)\n'
+        self.assertEqual(self.verdict(entries, {MAIN + "SettingsViewModel.kt": text})[0], "qa-light-ok")
+        # Navigation and lock state holders are needs-qa by name, without reading them.
+        for name in ("NavigationState", "LockScreenState", "SettingsRouteModel", "AppNavHostState"):
+            path = MAIN + "ui/settings/" + name + ".kt"
+            label, _ = self.verdict([("modified", path), ("modified", TEST + name + "Test.kt")], {path: LOGIC})
+            self.assertEqual(label, "needs-qa", name)
+
+    def test_only_logic_only_paths_can_be_light(self):
+        # #1080 review: an allow-list of paths. A screen, a section, a helper with another name, or a
+        # file outside the app module's package is needs-qa without reading it.
+        for name in ("SettingsScreen", "SettingsSection", "SettingsRow", "Theme", "Helpers", "SettingsViewModelImpl2x"):
+            path = MAIN + name + ".kt"
+            entries = [("modified", path), ("modified", TEST + name + "Test.kt")]
+            label, reason = self.verdict(entries, {path: LOGIC})
+            self.assertEqual(label, "needs-qa", name)
+            self.assertIn("logic-only list", reason)
+            self.assertEqual(pr_checks.qa_candidates(entries), [], name)
+        for path in (
+            "android/core/src/main/java/app/mailcrane/ui/settings/SettingsViewModel.kt",
+            "android/app/src/main/java/com/other/SettingsViewModel.kt",
+        ):
+            test = path.replace("/src/main/", "/src/test/")[: -len(".kt")] + "Test.kt"
+            self.assertEqual(self.verdict([("modified", path), ("modified", test)], {path: LOGIC})[0], "needs-qa", path)
+        for name in ("SettingsState", "RulesParser", "DateFormatter", "AddressValidator", "ComposeModel"):
+            path = MAIN + name + ".kt"
+            entries = [("modified", path), ("modified", TEST + name + "Test.kt")]
+            self.assertEqual(self.verdict(entries, {path: LOGIC})[0], "qa-light-ok", name)
+
+    def test_app_components_work_and_security_code_need_qa_without_reading(self):
+        # #1080 review: the application, workers, receivers and services, and security code.
+        app = "android/app/src/main/java/app/mailcrane/"
+        for path in (
+            app + "MailcraneApplication.kt",
+            app + "sync/SyncWorker.kt",
+            app + "work/SyncScheduleState.kt",
+            app + "push/PushReceiverState.kt",
+            app + "sync/ForegroundServiceState.kt",
+            app + "security/LockState.kt",
+            app + "auth/TokenStore.kt",
+            app + "oauth/OAuthState.kt",
+            app + "crypto/KeyModel.kt",
+            app + "pgp/PgpKeyState.kt",
+            app + "tls/PinState.kt",
+            app + "ui/setup/KeystoreState.kt",
+            app + "ui/setup/CredentialStore.kt",
+            app + "ui/setup/CertificateModel.kt",
+            app + "ui/setup/DnsChecker.kt",
+            app + "ui/setup/AuthState.kt",
+            app + "ui/settings/SecretStore.kt",
+        ):
+            test = path.replace("/src/main/", "/src/test/")[: -len(".kt")] + "Test.kt"
+            entries = [("modified", path), ("modified", test)]
+            self.assertEqual(self.verdict(entries, {path: LOGIC})[0], "needs-qa", path)
+            self.assertEqual(pr_checks.qa_candidates(entries), [], path)
+
+    def test_path_patterns_match_whole_segments(self):
+        # #1080 review: `**/res/**` isn't `features/`, and `**/work/**` isn't `network/`.
+        self.assertTrue(pr_checks._match_segments("android/app/src/main/res/values/strings.xml", "android/**/res/**"))
+        self.assertFalse(pr_checks._match_segments("android/app/src/main/java/app/mailcrane/features/X.kt", "android/**/res/**"))
+        self.assertFalse(pr_checks._match_segments("android/app/src/main/java/app/mailcrane/stores/X.kt", "android/**/res/**"))
+        self.assertFalse(pr_checks._match_segments("android/app/src/main/java/app/mailcrane/network/X.kt", "android/**/work/**"))
+        self.assertTrue(pr_checks._match_segments("android/app/src/main/java/app/mailcrane/work/X.kt", "android/**/work/**"))
+        self.assertTrue(pr_checks._match_segments("android/app/src/main/AndroidManifest.xml", "android/**/AndroidManifest.xml"))
+        self.assertTrue(pr_checks._match_segments("android/app/src/main/java/a/MailNotifier.kt", "android/**/*Notifier*.kt"))
+        # `*` stays inside one segment: a directory named like a file pattern doesn't match.
+        self.assertFalse(pr_checks._match_segments("android/app/src/main/java/a/Widgets/X.kt", "android/**/*Widget*.kt"))
+        # Under a path that only looks alike, nothing matches by accident.
+        ok = MAIN.replace("/ui/settings/", "/features/stores/") + "FeatureViewModel.kt"
+        test = ok.replace("/src/main/", "/src/test/")[: -len(".kt")] + "Test.kt"
+        self.assertEqual(self.verdict([("modified", ok), ("modified", test)], {ok: LOGIC})[0], "qa-light-ok")
+
+    def test_the_labels_cli_fails_closed_on_force_qa_and_unread_contents(self):
+        # The CI step's inputs: force-qa from --labels, and a contents directory with no body for a file.
+        with tempfile.TemporaryDirectory() as d:
+            files = os.path.join(d, "files.txt")
+            entries = os.path.join(d, "entries.txt")
+            contents = os.path.join(d, "contents")
+            reason = os.path.join(d, "reason.txt")
+            os.mkdir(contents)
+            main, test = MAIN + "SettingsViewModel.kt", TEST + "SettingsViewModelTest.kt"
+            with open(files, "w", encoding="utf-8") as f:
+                f.write(f"{main}\n{test}\n")
+            with open(entries, "w", encoding="utf-8") as f:
+                f.write(f"modified\t{main}\nmodified\t{test}\n")
+            with open(os.path.join(contents, "manifest"), "w", encoding="utf-8") as f:
+                f.write(f"1\t{main}\n")
+
+            def run(labels):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = pr_checks.main(["labels", files, "--entries", entries, "--contents", contents, "--labels", labels, "--reason", reason])
+                with open(reason, encoding="utf-8") as f:
+                    return code, set(out.getvalue().split()), f.read()
+
+            # The fetch failed: no body file, so needs-qa.
+            code, labels, why = run("[]")
+            self.assertEqual(code, 0)
+            self.assertNotIn("qa-light-ok", labels)
+            self.assertTrue(why.startswith("needs-qa: "), why)
+            with open(os.path.join(contents, "1"), "w", encoding="utf-8") as f:
+                f.write(LOGIC)
+            code, labels, why = run("[]")
+            self.assertIn("qa-light-ok", labels)
+            self.assertTrue(why.startswith("qa-light-ok: "), why)
+            code, labels, why = run('["force-qa"]')
+            self.assertNotIn("qa-light-ok", labels)
+            self.assertTrue(why.startswith("needs-qa: "), why)
+
     def test_an_instrumented_test_alone_isnt_a_jvm_test(self):
         label, _ = self.verdict(
             [
@@ -202,8 +402,8 @@ class QaClassifierTests(unittest.TestCase):
         self.assertEqual(self.verdict(entries, {MAIN + "SettingsViewModel.kt": LOGIC})[0], "needs-qa")
 
     def test_more_than_thirty_files_need_qa_without_fetching(self):
-        entries = [("modified", f"{MAIN}Logic{n}.kt") for n in range(31)]
-        entries += [("modified", f"{TEST}Logic{n}Test.kt") for n in range(31)]
+        entries = [("modified", f"{MAIN}Logic{n}ViewModel.kt") for n in range(31)]
+        entries += [("modified", f"{TEST}Logic{n}ViewModelTest.kt") for n in range(31)]
         contents = {p: LOGIC for s, p in entries}
         self.assertEqual(self.verdict(entries, contents)[0], "needs-qa")
         self.assertEqual(pr_checks.qa_candidates(entries), [])

@@ -144,7 +144,9 @@ jobs:
 
   force-qa:
     # Review or the lead overrule CI's classifier (#1080): `force-qa` takes qa-light and qa-light-ok
-    # off, puts needs-qa on, and starts the gate again, since a label added with the workflow token
+    # off, puts needs-qa on, takes back a light QA pass already on the head (a newer failure status on
+    # mailbot-qa/passed: the gate, merge.ps1 and auto-queue read only the newest one, and qa-pass.ps1
+    # refuses a new light pass while force-qa is on), and starts the gate again, since a label added with the workflow token
     # raises no event. CI's labeller never answers either while force-qa is on. Taking force-qa off changes nothing until
     # the next push, when the labeller decides again. Its own job, outside the gate's concurrency group.
     if: >-
@@ -155,8 +157,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      # Only to swap qa-light and qa-light-ok for needs-qa, and to start this workflow's gate for the PR.
+      # Only to swap qa-light and qa-light-ok for needs-qa, take back a light QA pass on the head, and
+      # start this workflow's gate for the PR.
       pull-requests: write
+      statuses: write
       actions: write
     steps:
       - name: Swap the light labels for needs-qa and start the gate
@@ -164,12 +168,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eu
-          gh pr edit "$PR" --repo "$REPO" --add-label needs-qa --remove-label qa-light,qa-light-ok
-          echo "#$PR: force-qa, so needs-qa (and no qa-light or qa-light-ok)"
+          # Twice, 10 s apart: a transient error must not skip a step (#1080 self-review).
+          retry() { "$@" || { sleep 10; "$@"; }; }
+          failed=false
+          # First, on its own: the newest mailbot-qa/passed on the head decides everywhere, so a light
+          # success is taken back with a newer failure; a verified pass stays. A failed lookup takes it
+          # back too (fail closed: a failure status over no pass, or over a verified one, only means QA
+          # passes the head again). A failed label edit below can't skip this.
+          level="$(retry gh api "repos/$REPO/commits/$HEAD/statuses?per_page=100" \
+            --jq '[.[] | select(.context == "mailbot-qa/passed")][0] | if . == null then "none" elif .state == "success" then .description else .state end')" \
+            || level=unknown
+          case "$level" in
+            none | failure | error | pending) echo "no QA pass on ${HEAD:0:7} to take back" ;;
+            verified) echo "QA verified ${HEAD:0:7} on a device: that pass stays" ;;
+            *)
+              if retry gh api -X POST "repos/$REPO/statuses/$HEAD" -f state=failure -f context=mailbot-qa/passed \
+                -f description="force-qa: a light pass doesn't count, QA checks on a device" > /dev/null; then
+                echo "took back the QA pass on ${HEAD:0:7} (it was: $level)"
+              else
+                echo "::error title=force-qa::couldn't take back the light QA pass on ${HEAD:0:7}"; failed=true
+              fi ;;
+          esac
+          if retry gh pr edit "$PR" --repo "$REPO" --add-label needs-qa --remove-label qa-light,qa-light-ok; then
+            echo "#$PR: force-qa, so needs-qa (and no qa-light or qa-light-ok)"
+          else
+            echo "::error title=force-qa::couldn't swap the labels on #$PR"; failed=true
+          fi
           for try in 1 2; do
-            if gh workflow run qa-gate.yml --repo "$REPO" -f pr="$PR"; then echo "QA gate started for #$PR"; exit 0; fi
+            if gh workflow run qa-gate.yml --repo "$REPO" -f pr="$PR"; then
+              echo "QA gate started for #$PR"
+              [ "$failed" = false ] || exit 1
+              exit 0
+            fi
             echo "::warning title=QA gate::couldn't start it for #$PR (try $try)"
             [ "$try" = 1 ] && sleep 10
           done
