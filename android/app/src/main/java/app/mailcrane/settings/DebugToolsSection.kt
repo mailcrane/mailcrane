@@ -4,10 +4,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -16,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -76,6 +79,17 @@ class DebugToolsViewModel
 
         private val _forget = MutableStateFlow<ForgetBodiesState>(ForgetBodiesState.Idle)
         val forget: StateFlow<ForgetBodiesState> = _forget.asStateFlow()
+
+        private val _holdComposeLoads = MutableStateFlow(tools.composeLoadHoldMs > 0)
+
+        /** Whether compose holds back draft and reply loads (#453). */
+        val holdComposeLoads: StateFlow<Boolean> = _holdComposeLoads.asStateFlow()
+
+        /** "Hold compose loads" turned on or off (#453). */
+        fun setHoldComposeLoads(on: Boolean) {
+            tools.setComposeLoadHold(on)
+            _holdComposeLoads.value = tools.composeLoadHoldMs > 0
+        }
 
         /** "Forget downloaded bodies" tapped: asks first. */
         fun askToForgetBodies() {
@@ -159,7 +173,10 @@ fun WelcomeTestMailButton(
     }
 }
 
-/** "Debug tools" (#289), shown only in debug builds: "Load test mail" and "Forget downloaded bodies" (#1054). */
+/**
+ * "Debug tools" (#289), shown only in debug builds: "Load test mail", "Forget downloaded bodies" (#1054) and "Hold
+ * compose loads" (#453).
+ */
 @Composable
 fun DebugToolsSection(
     onAccountsChanged: () -> Unit,
@@ -200,7 +217,28 @@ fun DebugToolsSection(
                 },
         )
         ForgetBodiesItem(viewModel)
+        HoldComposeLoadsItem(viewModel)
     }
+}
+
+/** "Hold compose loads" (#453): opening a draft or a reply waits a few seconds, so its loading state can be checked. */
+@Composable
+private fun HoldComposeLoadsItem(viewModel: DebugToolsViewModel) {
+    val on by viewModel.holdComposeLoads.collectAsStateWithLifecycle()
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.settings_hold_compose_loads)) },
+        supportingContent = {
+            Text(
+                stringResource(R.string.settings_hold_compose_loads_summary),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        trailingContent = { Switch(checked = on, onCheckedChange = null) },
+        modifier =
+            Modifier
+                .toggleable(value = on, role = Role.Switch, onValueChange = viewModel::setHoldComposeLoads)
+                .testTag("settings-hold-compose-loads"),
+    )
 }
 
 /** "Forget downloaded bodies" (#1054), with a confirm dialog: QA reaches a never-downloaded message. */

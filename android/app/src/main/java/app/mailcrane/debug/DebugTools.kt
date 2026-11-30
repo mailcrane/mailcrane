@@ -22,6 +22,16 @@ interface DebugTools {
      * nothing where there are no debug tools.
      */
     suspend fun forgetBodies(): Int = 0
+
+    /**
+     * How long compose holds back loading a saved draft or a reply's quote (#453), so QA can see and screenshot the
+     * locked form and hear its TalkBack announcement, which a local load is otherwise too fast to show. 0 where
+     * there are no debug tools: release builds never wait.
+     */
+    val composeLoadHoldMs: Long get() = 0
+
+    /** Turns that hold on or off (#453). Does nothing where there are no debug tools. */
+    fun setComposeLoadHold(on: Boolean) {}
 }
 
 /** Release builds: no debug tools. */

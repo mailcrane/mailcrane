@@ -20,6 +20,8 @@ import app.mailcrane.core.RecipientField
 import app.mailcrane.core.RecipientProblem
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendFailure
+import app.mailcrane.debug.DebugTools
+import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.UndoClock
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -223,6 +225,7 @@ class ComposeViewModel
         private val settings: AppSettings,
         private val deviceContacts: DeviceContacts = NoDeviceContacts,
         private val clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
+        private val debugTools: DebugTools = NoDebugTools,
     ) : ViewModel() {
         private var suggesting: Job? = null
         private val _state = MutableStateFlow(ComposeUiState())
@@ -332,6 +335,9 @@ class ComposeViewModel
             loadJob =
                 viewModelScope.launch {
                     try {
+                        // Debug builds only (#453): held back so QA can see the locked form; outside the timeout,
+                        // which is for the load itself. Release builds hold for 0.
+                        debugTools.composeLoadHoldMs.takeIf { it > 0 }?.let { delay(it) }
                         if (withTimeoutOrNull(LOAD_TIMEOUT_MS) { load() } == null) {
                             _state.update { it.copy(error = onTimeout) }
                         }

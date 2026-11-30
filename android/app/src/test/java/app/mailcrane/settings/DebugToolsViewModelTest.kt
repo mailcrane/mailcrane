@@ -121,4 +121,33 @@ class DebugToolsViewModelTest {
             assertFalse(refreshed)
             assertTrue(vm.available)
         }
+
+    @Test
+    fun holdComposeLoadsTurnsTheToolsHoldOnAndOff() {
+        // #453: the switch reaches the tools, and shows what they say.
+        class HoldTools : DebugTools {
+            var hold = 0L
+            override val available = true
+
+            override suspend fun loadFixtures() = 0
+
+            override val composeLoadHoldMs get() = hold
+
+            override fun setComposeLoadHold(on: Boolean) {
+                hold = if (on) 5_000L else 0L
+            }
+        }
+        val tools = HoldTools()
+        val vm = DebugToolsViewModel(tools)
+        assertFalse(vm.holdComposeLoads.value)
+        vm.setHoldComposeLoads(true)
+        assertTrue(vm.holdComposeLoads.value)
+        assertEquals(5_000L, tools.hold)
+        vm.setHoldComposeLoads(false)
+        assertFalse(vm.holdComposeLoads.value)
+        // Release builds: nothing to turn on.
+        val none = DebugToolsViewModel(NoDebugTools)
+        none.setHoldComposeLoads(true)
+        assertFalse(none.holdComposeLoads.value)
+    }
 }

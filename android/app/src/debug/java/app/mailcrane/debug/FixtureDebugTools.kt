@@ -37,6 +37,12 @@ class FixtureDebugTools
                 loadTestMail(databasePath(context), files).imported.toInt()
             }
 
+        override val composeLoadHoldMs: Long get() = composeHold
+
+        override fun setComposeLoadHold(on: Boolean) {
+            composeHold = if (on) COMPOSE_LOAD_HOLD_MS else 0
+        }
+
         override suspend fun forgetBodies(): Int =
             withContext(Dispatchers.IO) {
                 forgetDownloadedBodies(databasePath(context), null).toInt()
@@ -57,6 +63,15 @@ class FixtureDebugTools
                     out += FixtureFile(path.removePrefix("$FIXTURES_ROOT/"), bytes)
                 }
             }
+        }
+
+        companion object {
+            /** How long the hold is when it's on (#453): long enough to look, short of the 30 s load timeout. */
+            const val COMPOSE_LOAD_HOLD_MS = 5_000L
+
+            /** Process-wide: the binding makes an instance per user, and settings and compose must agree. */
+            @Volatile
+            private var composeHold = 0L
         }
     }
 
