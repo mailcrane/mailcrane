@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ActionFailure
@@ -190,20 +191,35 @@ class MessageViewModel
         private val clock: UndoClock,
         private val handOff: UndoHandOff,
         private val folderRefresher: FolderRefresher,
-        @Assisted openedId: Long,
+        private val saved: SavedStateHandle,
+        @Assisted private val openedId: Long,
     ) : ViewModel() {
+        // Where a follow found the opened message (#1120): the copy it opened, or where it went. Kept in the
+        // saved state, so a re-created view model (a configuration change) shows the same, and the gone original
+        // is never followed again: its stale row is gone by then (#1026), and a second follow would say only
+        // "moved or deleted". Keyed by the opened id.
+        private val copyKey = "follow-$openedId-copy"
+        private val kindKey = "follow-$openedId-kind"
+        private val movedToKey = "follow-$openedId-movedTo"
+
+        /** The saved failure of a follow, when it found where the message went. */
+        private fun savedFailure(): MessageState.Failed? {
+            val kind = saved.get<String>(kindKey)?.let { name -> SyncErrorKind.entries.firstOrNull { it.name == name } }
+            return kind?.let { MessageState.Failed(it, saved.get<Long>(movedToKey)) }
+        }
+
         /**
          * The message shown: the one opened, or where it moved to (#748). Volatile: the web view's thread reads
          * it for inline images (#962 self-review).
          */
         @Volatile
-        private var messageId: Long = openedId
+        private var messageId: Long = saved.get<Long>("follow-$openedId-copy") ?: openedId
             set(value) {
                 field = value
                 _shownId.value = value
             }
 
-        private val _shownId = MutableStateFlow(openedId)
+        private val _shownId = MutableStateFlow(messageId)
 
         /** The message shown: the one opened until a move is followed, then the copy (#1025). */
         val shownId: StateFlow<Long> = _shownId.asStateFlow()
@@ -282,7 +298,9 @@ class MessageViewModel
         private val colourOrder = Mutex()
 
         init {
-            load()
+            // A follow already found where it went (#1120): shown as it was, with no second follow.
+            val known = savedFailure()
+            if (known != null) _state.value = known else load()
             viewModelScope.launch {
                 // A provider server name was saved or cleared: read the sender check again at once.
                 senderTrust.version.drop(1).collect { refresh() }
@@ -353,11 +371,30 @@ class MessageViewModel
                             followed.staleFolders.forEach(folderRefresher::refreshSoon)
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
+                            saved[copyKey] = followed.messageId
                             followed.failure?.let { kind ->
-                                // Where it went, when the core found that out (#979).
-                                _state.value = MessageState.Failed(kind, followed.movedTo)
+                                val known = savedFailure()
+                                _state.value =
+                                    if (kind == SyncErrorKind.MESSAGE_GONE &&
+                                        followed.movedTo == null &&
+                                        known != null
+                                    ) {
+                                        // A retry that finds nothing more: the stale row is gone by design (#1026),
+                                        // so where it went before still stands (#1120).
+                                        known
+                                    } else {
+                                        // Where it went, when the core found that out (#979), kept (#1120).
+                                        if (followed.movedTo != null) {
+                                            saved[kindKey] = kind.name
+                                            saved[movedToKey] = followed.movedTo
+                                        }
+                                        MessageState.Failed(kind, followed.movedTo)
+                                    }
                                 return@launch
                             }
+                            // The copy opened: no failure to keep.
+                            saved.remove<String>(kindKey)
+                            saved.remove<Long>(movedToKey)
                             message = core.getMessage(messageId, remoteAllowed)
                         }
                         _state.value =
