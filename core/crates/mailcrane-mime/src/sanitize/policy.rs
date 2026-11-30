@@ -265,3 +265,8 @@ pub(super) const CSS_FUNCTIONS: &[&str] = &["rgb", "rgba", "hsl", "hsla"];
 /// A tracking pixel is an image this many pixels or smaller in either
 /// direction.
 pub(super) const TRACKER_MAX_PX: u32 = 2;
+
+/// Past this many pixels away, even to the right or down, content is out of
+/// reach (#1114): browsers clamp layout to about 33.5 million px, and no real
+/// email lays out further than 25 phone screens, so nobody scrolls there.
+pub(super) const MAX_REACHABLE_PX: f32 = 10_000.0;
