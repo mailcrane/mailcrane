@@ -35,18 +35,19 @@ import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SignInKind
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.oauth.OAuthResult
+import app.mailcrane.oauth.OAuthSignIn
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -171,8 +172,6 @@ class SignInAgainTest {
             // #663: Re-auth updates the stored token for the same account id.
             val core = SignInAgainCore()
             val vm = viewModel(core)
-            val signedIn = mutableListOf<Long>()
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
             assertEquals("google", vm.start(7)?.id)
             assertEquals(SignInAgainStep.WAITING, vm.step.value)
             val mine = vm.ownerFor(7)
@@ -181,11 +180,36 @@ class SignInAgainTest {
             vm.onResult(OAuthResult.SignedIn("signin-1"), mine)
             assertEquals(listOf("signin-1" to 7L), core.calls)
             assertEquals(SignInAgainStep.IDLE, vm.step.value)
-            assertEquals(listOf(7L), signedIn)
+            // #1150: held until the screen marks it shown.
+            assertEquals(7L, vm.signedIn.value)
+            vm.signedInShown(7)
+            assertNull(vm.signedIn.value)
             // #740 review: live updates had stopped; they start again, and the inbox syncs.
             assertEquals(listOf("stop 7", "start 7"), live.calls)
             assertEquals(listOf(10L), inbox.synced)
         }
+
+    @Test
+    fun aResultThatArrivedWhileTheScreenWasRecreatedIsTakenOnce() {
+        // 7 (#1150): the browser's result came back while no screen was collecting; the recreated banner takes it
+        // from pending, finishes the sign-in, and a second screen showing it doesn't act again.
+        OAuthSignIn.clock = { 0L }
+        val core = SignInAgainCore()
+        val vm = viewModel(core)
+        vm.start(7)
+        val attempt = OAuthSignIn.begin(vm.ownerFor(7))
+        OAuthSignIn.report(OAuthResult.SignedIn("signin-r"), attempt)
+        var shown = 0
+        compose.setContent {
+            SignInAgainBanner(AccountSummary(7, "a.user@example.com", "A"), onSignedIn = { shown++ }, viewModel = vm)
+        }
+        compose.waitForIdle()
+        assertEquals(listOf("signin-r" to 7L), core.calls)
+        assertEquals("onSignedIn once", 1, shown)
+        assertNull(OAuthSignIn.pending.value)
+        vm.onPending(OAuthSignIn.pending.value)
+        assertEquals(listOf("signin-r" to 7L), core.calls)
+    }
 
     @Test
     fun aSignInNobodyAskedForIsIgnored() {
@@ -258,11 +282,12 @@ class SignInAgainTest {
             // #766 part 3: Update password; the core checks it, then live updates restart and the inbox syncs.
             val core = SignInAgainCore()
             val vm = viewModel(core)
-            val signedIn = mutableListOf<Long>()
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.signedIn.collect { signedIn += it } }
             vm.updatePassword(7, "new-s3cret")
             assertEquals(listOf(7L to "new-s3cret"), core.passwords)
-            assertEquals(listOf(7L), signedIn)
+            // 8 (#1150): held for the screen, so one recreated after Save still sees it, once.
+            assertEquals(7L, vm.signedIn.value)
+            vm.signedInShown(7)
+            assertNull(vm.signedIn.value)
             assertEquals(null, vm.passwordError.value)
             assertEquals(listOf("stop 7", "start 7"), live.calls)
             assertEquals(listOf(10L), inbox.synced)

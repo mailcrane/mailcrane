@@ -18,6 +18,7 @@ import app.mailcrane.core.ServerConfig
 import app.mailcrane.core.SetupRefusedException
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.oauth.PendingOAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -285,6 +286,15 @@ class ManualSetupViewModel
             _state.update {
                 if (it.waitingForGoogle) it.copy(checking = false, waitingForGoogle = false) else it
             }
+        }
+
+        /**
+         * A pending browser result ([OAuthSignIn.pending], #1150): setup's own (no owner) is taken and acted on;
+         * another screen's is left for it.
+         */
+        fun onPending(pending: PendingOAuth?) {
+            if (pending == null || pending.owner != null) return
+            OAuthSignIn.take(pending.attempt, null)?.let(::onGoogleResult)
         }
 
         /** How Sign in with Google ended in the browser: on success, the account is checked and saved. */

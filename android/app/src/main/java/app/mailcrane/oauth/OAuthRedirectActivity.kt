@@ -27,7 +27,9 @@ class OAuthRedirectActivity : Activity() {
         val uri = intent?.data
         if (OAuthSignIn.isRedirect(uri)) {
             val redirect = uri.toString()
-            OAuthSignIn.report(OAuthResult.Returned)
+            // The sign-in this redirect answers, so its result can't land on a newer one (#1150).
+            val attempt = OAuthSignIn.attempt
+            OAuthSignIn.report(OAuthResult.Returned, attempt)
             startActivity(returnToApp(this))
             scope.launch {
                 val result =
@@ -36,7 +38,7 @@ class OAuthRedirectActivity : Activity() {
                     } catch (e: OAuthFailure) {
                         OAuthResult.Failed(e)
                     }
-                OAuthSignIn.report(result)
+                OAuthSignIn.report(result, attempt)
             }
         }
         finish()

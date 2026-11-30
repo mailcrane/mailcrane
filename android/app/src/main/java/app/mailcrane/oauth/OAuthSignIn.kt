@@ -4,14 +4,16 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
+import android.util.Log
 import androidx.browser.customtabs.CustomTabsIntent
 import app.mailcrane.BuildConfig
 import app.mailcrane.core.OAuthFailure
 import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.oauthBegin
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** How a sign-in in the browser ended (M3-01). */
 sealed interface OAuthResult {
@@ -29,9 +31,21 @@ sealed interface OAuthResult {
 }
 
 /**
+ * A sign-in's result, held until the screen that asked for it takes it (#1150): [attempt] is the sign-in it
+ * belongs to, [owner] who started it, [at] when it arrived ([OAuthSignIn.clock]). Memory only: [result] holds a
+ * handle to the core's in-memory sign-in, never a token, and is never saved in a bundle or on disk.
+ */
+data class PendingOAuth(
+    val attempt: Long,
+    val owner: String?,
+    val result: OAuthResult,
+    val at: Long,
+)
+
+/**
  * Sign-in with OAuth in the system browser (RFC 8252): a Custom Tab, or the default browser if none
  * supports them. Never an in-app web view, so the app never sees the user's provider password.
- * The redirect comes back to [OAuthRedirectActivity], which reports on [results].
+ * The redirect comes back to [OAuthRedirectActivity], which reports the result into [pending].
  */
 object OAuthSignIn {
     /**
@@ -44,20 +58,93 @@ object OAuthSignIn {
     /** Whether this build offers Sign in with Google: release only, see [REDIRECT_URI] (#405). */
     val AVAILABLE: Boolean = BuildConfig.GOOGLE_SIGN_IN
 
-    private val resultsFlow = MutableSharedFlow<OAuthResult>(extraBufferCapacity = 4)
-    val results: SharedFlow<OAuthResult> = resultsFlow.asSharedFlow()
+    /** How long a result waits to be taken before it's dropped (#1150). */
+    const val PENDING_TTL_MS = 10 * 60 * 1000L
+
+    private val pendingFlow = MutableStateFlow<PendingOAuth?>(null)
 
     /**
-     * Who started the sign-in now open in the browser (#740 review): results are broadcast, so each listener
-     * acts only on its own. Null for one started without an owner (adding an account).
+     * The latest sign-in result not yet taken (#1150), or null. A `StateFlow`, so a screen recreated while the
+     * browser was in front (a rotation, a theme or font change) still sees a result that arrived meanwhile:
+     * results used to go on a `SharedFlow` with no replay, which dropped them when no screen was collecting, so
+     * the provider said "signed in" and the app did nothing. A screen [take]s the one meant for it.
+     */
+    val pending: StateFlow<PendingOAuth?> = pendingFlow.asStateFlow()
+
+    /** The current sign-in, one more each [start]: a result for an older one is dropped (#1150). */
+    @Volatile
+    var attempt: Long = 0
+        private set
+
+    /**
+     * Who started the sign-in now open in the browser (#740 review): each screen takes only its own result.
+     * Null for one started without an owner (adding an account).
      */
     @Volatile
     var owner: String? = null
         private set
 
-    internal fun report(result: OAuthResult) {
-        resultsFlow.tryEmit(result)
+    /** For the 10-minute expiry; tests swap it. */
+    @Volatile
+    internal var clock: () -> Long = { SystemClock.elapsedRealtime() }
+
+    /**
+     * A new sign-in by [owner]: its own attempt, and any result still pending from an older one is cleared, so it
+     * can't be applied to this one (#1150). Returns the attempt.
+     */
+    @Synchronized
+    internal fun begin(owner: String?): Long {
+        this.owner = owner
+        attempt += 1
+        pendingFlow.value = null
+        return attempt
     }
+
+    /**
+     * Holds [result] for [forAttempt]'s screen to take (#1150). One for an older sign-in is dropped (logged with no
+     * values). A final result replaces the interim [OAuthResult.Returned]; never the other way round.
+     */
+    @Synchronized
+    internal fun report(
+        result: OAuthResult,
+        forAttempt: Long = attempt,
+    ) {
+        if (forAttempt != attempt) {
+            Log.i(TAG, "a result for an older sign-in was dropped")
+            return
+        }
+        val current = pendingFlow.value
+        if (result is OAuthResult.Returned &&
+            current != null &&
+            current.attempt == forAttempt &&
+            current.result !is OAuthResult.Returned
+        ) {
+            return
+        }
+        pendingFlow.value = PendingOAuth(forAttempt, owner, result, clock())
+    }
+
+    /**
+     * The pending result for [attempt] and [owner], taken so no other screen acts on it: null when there's none
+     * for them, or it's older than [PENDING_TTL_MS] (then it's dropped). Atomic (compare-and-set), so of two
+     * screens showing at once only one gets it.
+     */
+    fun take(
+        attempt: Long,
+        owner: String?,
+    ): OAuthResult? {
+        while (true) {
+            val current = pendingFlow.value ?: return null
+            if (current.attempt != attempt || current.owner != owner) return null
+            if (clock() - current.at !in 0..PENDING_TTL_MS) {
+                pendingFlow.compareAndSet(current, null)
+                return null
+            }
+            if (pendingFlow.compareAndSet(current, null)) return current.result
+        }
+    }
+
+    private const val TAG = "mailcrane-oauth"
 
     /** Opens the provider's sign-in page. Returns false if no browser could be opened. */
     fun start(
@@ -66,7 +153,7 @@ object OAuthSignIn {
         loginHint: String?,
         owner: String? = null,
     ): Boolean {
-        this.owner = owner
+        begin(owner)
         val url =
             try {
                 Uri.parse(oauthBegin(provider, loginHint).url)

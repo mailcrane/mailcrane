@@ -48,15 +48,13 @@ import app.mailcrane.core.OAuthProviderConfig
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.oauth.OAuthResult
 import app.mailcrane.oauth.OAuthSignIn
+import app.mailcrane.oauth.PendingOAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,10 +94,29 @@ class SignInAgainViewModel
         private val _step = MutableStateFlow(SignInAgainStep.IDLE)
         val step: StateFlow<SignInAgainStep> = _step.asStateFlow()
 
-        private val _signedIn = MutableSharedFlow<Long>(extraBufferCapacity = 1)
+        private val _signedIn = MutableStateFlow<Long?>(null)
 
-        /** An account id, once it is signed in again: re-read the accounts. */
-        val signedIn: SharedFlow<Long> = _signedIn.asSharedFlow()
+        /**
+         * An account id, once it's signed in again, until the screen marks it shown ([signedInShown]): re-read the
+         * accounts. A `StateFlow` (#1150), so a screen recreated while the check ran still sees it; a `SharedFlow`
+         * with no replay dropped it when no screen was collecting.
+         */
+        val signedIn: StateFlow<Long?> = _signedIn.asStateFlow()
+
+        /** The screen has acted on [accountId]'s sign-in; a newer one, for another account, stays (#1150). */
+        fun signedInShown(accountId: Long) {
+            _signedIn.compareAndSet(accountId, null)
+        }
+
+        /**
+         * A pending browser result ([OAuthSignIn.pending], #1150): taken and acted on when it's this view model's
+         * own sign-in, for the account it opened one for; left for its owner otherwise.
+         */
+        fun onPending(pending: PendingOAuth?) {
+            val account = forAccount ?: return
+            if (pending == null || pending.owner != ownerFor(account)) return
+            OAuthSignIn.take(pending.attempt, pending.owner)?.let { onResult(it, pending.owner) }
+        }
 
         /** For the blocking live-update calls; tests swap it. */
         internal var io: CoroutineDispatcher = Dispatchers.IO
@@ -135,7 +152,7 @@ class SignInAgainViewModel
                     return@launch
                 }
                 _step.value = SignInAgainStep.IDLE
-                _signedIn.tryEmit(accountId)
+                _signedIn.value = accountId
                 resume(accountId)
             }
         }
@@ -183,7 +200,7 @@ class SignInAgainViewModel
             _step.value = SignInAgainStep.FAILED
         }
 
-        /** How a browser sign-in ended ([OAuthSignIn.results]); [owner] is who started it. */
+        /** How a browser sign-in ended (taken from [OAuthSignIn.pending] by [onPending]); [owner] is who started it. */
         fun onResult(
             result: OAuthResult,
             owner: String? = OAuthSignIn.owner,
@@ -223,7 +240,7 @@ class SignInAgainViewModel
                 return
             }
             _step.value = SignInAgainStep.IDLE
-            _signedIn.tryEmit(account)
+            _signedIn.value = account
             resume(account)
         }
 
@@ -260,12 +277,14 @@ fun SignInAgainBanner(
     val context = LocalContext.current
     val signedIn by rememberUpdatedState(onSignedIn)
     var updatingPassword by rememberSaveable(account.id) { mutableStateOf(false) }
-    LaunchedEffect(viewModel) { OAuthSignIn.results.collect(viewModel::onResult) }
-    LaunchedEffect(viewModel) {
-        viewModel.signedIn.collect {
-            updatingPassword = false
-            signedIn()
-        }
+    // A result that arrived while the screen was recreated is still there to take (#1150).
+    LaunchedEffect(viewModel) { OAuthSignIn.pending.collect(viewModel::onPending) }
+    val done by viewModel.signedIn.collectAsStateWithLifecycle()
+    LaunchedEffect(done) {
+        val accountId = done ?: return@LaunchedEffect
+        updatingPassword = false
+        signedIn()
+        viewModel.signedInShown(accountId)
     }
     SignInAgainContent(
         email = account.email,

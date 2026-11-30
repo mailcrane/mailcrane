@@ -180,6 +180,40 @@ class ManualSetupViewModelTest {
     }
 
     @Test
+    fun aGoogleResultThatArrivedWhileTheScreenWasRecreatedStillAddsTheAccount() {
+        // 6 (#1150): the result came back while no screen collected; the recreated setup screen takes it from
+        // pending and attaches the account, and leaves another screen's result alone.
+        app.mailcrane.oauth.OAuthSignIn.clock = { 0L }
+        val core = FakeSetupCore({ 9 })
+        val vm = ManualSetupViewModel(core, googleSignIn = true)
+        vm.onEmailChange("ann@gmail.com")
+        vm.startGoogleSignIn() ?: error("started")
+        val other =
+            app.mailcrane.oauth.OAuthSignIn
+                .begin("sign-in-again-3")
+        app.mailcrane.oauth.OAuthSignIn
+            .report(
+                app.mailcrane.oauth.OAuthResult
+                    .SignedIn("not-setup"),
+                other,
+            )
+        vm.onPending(app.mailcrane.oauth.OAuthSignIn.pending.value)
+        assertNull("another screen's result is left", vm.state.value.addedAccountId)
+        val attempt =
+            app.mailcrane.oauth.OAuthSignIn
+                .begin(null)
+        app.mailcrane.oauth.OAuthSignIn
+            .report(
+                app.mailcrane.oauth.OAuthResult
+                    .SignedIn("signin-r"),
+                attempt,
+            )
+        vm.onPending(app.mailcrane.oauth.OAuthSignIn.pending.value)
+        assertEquals(9L, vm.state.value.addedAccountId)
+        assertEquals(Triple("signin-r", "ann@gmail.com", ""), core.lastGoogle)
+    }
+
+    @Test
     fun googleSignInNeedsAnAddressAndReportsFailures() {
         val vm = ManualSetupViewModel(FakeSetupCore({ 9 }), googleSignIn = true)
         assertNull(vm.startGoogleSignIn())

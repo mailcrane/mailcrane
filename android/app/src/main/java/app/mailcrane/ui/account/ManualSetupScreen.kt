@@ -81,7 +81,8 @@ fun ManualSetupScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     // Sign in with Google (M3-02): the browser's answer comes back through the redirect activity.
-    LaunchedEffect(viewModel) { OAuthSignIn.results.collect(viewModel::onGoogleResult) }
+    // A result that arrived while the screen was recreated is still there to take (#1150).
+    LaunchedEffect(viewModel) { OAuthSignIn.pending.collect(viewModel::onPending) }
     // Back from the browser with no redirect (the tab was closed): after a moment, stop waiting.
     val scope = rememberCoroutineScope()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {

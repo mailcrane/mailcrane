@@ -2,7 +2,9 @@ package app.mailcrane.oauth
 
 import android.app.Application
 import android.net.Uri
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -25,5 +27,65 @@ class OAuthSignInTest {
     fun theRedirectUriIsAPrivateUseScheme() {
         // RFC 8252 §7.1: reverse domain of the app, single slash.
         assertTrue(OAuthSignIn.isRedirect(Uri.parse(OAuthSignIn.REDIRECT_URI)))
+    }
+
+    // #1150: a result is held until the screen that asked for it takes it, exactly once.
+    private var now = 0L
+
+    private fun fresh(owner: String?): Long {
+        OAuthSignIn.clock = { now }
+        return OAuthSignIn.begin(owner)
+    }
+
+    @Test
+    fun aResultWithNoScreenCollectingIsTakenByTheNextOne() {
+        // 1: reported while the screen was recreated; the new screen takes it once.
+        val attempt = fresh("setup-x")
+        OAuthSignIn.report(OAuthResult.SignedIn("x"), attempt)
+        val pending = OAuthSignIn.pending.value
+        assertEquals(OAuthResult.SignedIn("x"), pending?.result)
+        assertEquals(OAuthResult.SignedIn("x"), OAuthSignIn.take(attempt, "setup-x"))
+        assertNull("exactly once", OAuthSignIn.take(attempt, "setup-x"))
+    }
+
+    @Test
+    fun theOwnerIsRespected() {
+        // 2: account 7's result isn't setup's (no owner), and stays for account 7.
+        val attempt = fresh("account-7")
+        OAuthSignIn.report(OAuthResult.SignedIn("y"), attempt)
+        assertNull(OAuthSignIn.take(attempt, null))
+        assertEquals(OAuthResult.SignedIn("y"), OAuthSignIn.take(attempt, "account-7"))
+    }
+
+    @Test
+    fun aResultForAnOlderSignInIsDropped() {
+        // 3: a new sign-in clears the old one's result, and a late report for it lands nowhere.
+        val first = fresh(null)
+        val second = OAuthSignIn.begin(null)
+        OAuthSignIn.report(OAuthResult.SignedIn("late"), first)
+        assertNull(OAuthSignIn.pending.value)
+        assertNull(OAuthSignIn.take(second, null))
+        OAuthSignIn.report(OAuthResult.SignedIn("mine"), second)
+        assertEquals(OAuthResult.SignedIn("mine"), OAuthSignIn.take(second, null))
+    }
+
+    @Test
+    fun returnedNeverReplacesTheFinalResult() {
+        // 4: Returned then SignedIn ends on SignedIn; a late Returned doesn't undo it.
+        val attempt = fresh(null)
+        OAuthSignIn.report(OAuthResult.Returned, attempt)
+        OAuthSignIn.report(OAuthResult.SignedIn("z"), attempt)
+        OAuthSignIn.report(OAuthResult.Returned, attempt)
+        assertEquals(OAuthResult.SignedIn("z"), OAuthSignIn.take(attempt, null))
+    }
+
+    @Test
+    fun aResultNotTakenInTenMinutesIsGone() {
+        // 5: the result expires.
+        val attempt = fresh(null)
+        OAuthSignIn.report(OAuthResult.SignedIn("old"), attempt)
+        now += OAuthSignIn.PENDING_TTL_MS + 1
+        assertNull(OAuthSignIn.take(attempt, null))
+        assertNull(OAuthSignIn.pending.value)
     }
 }
