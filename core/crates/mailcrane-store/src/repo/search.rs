@@ -87,31 +87,15 @@ impl Store {
         if filter.has_attachment {
             sql.push_str(" AND m.has_attachments = 1");
         }
-        // A colour flag: its keyword in the server's keywords or in those kept
-        // on this device, ignoring case. Only a JSON array counts, as for the
-        // row's dots (`flags::colour_flags`); `instr` first skips the JSON for
-        // rows without it (#262, #1055 self-review).
+        // A colour flag: on the server or kept on this device, read by the same
+        // scanner as the row's dots (`colour_mask`, #1059), so a message matches
+        // `label:N` exactly when its row shows colour N.
         for label in &filter.labels {
-            let keyword = Value::Text(label.keyword().to_ascii_lowercase());
-            for (n, column) in ["m.keywords_json", "m.local_keywords_json"]
-                .into_iter()
-                .enumerate()
-            {
-                let clause = if n == 0 { " AND ((" } else { " OR (" };
-                bind(
-                    &mut sql,
-                    &format!("{clause}instr(lower({column}), ?) > 0"),
-                    keyword.clone(),
-                );
-                bind(
-                    &mut sql,
-                    &format!(
-                        " AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid({column})                          AND json_type({column}) = 'array' THEN {column} ELSE '[]' END)                          WHERE lower(value) = ?))"
-                    ),
-                    keyword.clone(),
-                );
-            }
-            sql.push(')');
+            bind(
+                &mut sql,
+                " AND ((colour_mask(m.keywords_json) | colour_mask(m.local_keywords_json)) & ?) <> 0",
+                Value::Integer(i64::from(crate::colour_bit(*label))),
+            );
         }
         if let Some(after) = filter.after {
             bind(&mut sql, " AND m.date >= ?", Value::Integer(after));

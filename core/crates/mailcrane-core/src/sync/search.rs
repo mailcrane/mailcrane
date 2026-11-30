@@ -46,7 +46,10 @@ impl FolderSyncer<'_> {
         if keys.is_empty() {
             return Ok(0);
         }
-        let result = self.search_server_inner(folder, &keys).await;
+        // A colour, unread or flagged state changed elsewhere since the last flag sync: the
+        // stored messages the server finds get their flags read again first (#1059).
+        let refresh = !query.labels.is_empty() || query.unread || query.flagged;
+        let result = self.search_server_inner(folder, &keys, refresh).await;
         self.report(result)
     }
 
@@ -54,6 +57,7 @@ impl FolderSyncer<'_> {
         &mut self,
         folder: FolderId,
         keys: &[SearchKey],
+        refresh: bool,
     ) -> Result<usize, SyncError> {
         if !self.selectable(folder)? {
             return Ok(0);
@@ -68,6 +72,17 @@ impl FolderSyncer<'_> {
             .session
             .uid_search_newest(info.exists, 1, u32::MAX, keys, want)
             .await?;
+        if refresh {
+            let stored: Vec<u32> = found
+                .iter()
+                .copied()
+                .filter(|uid| known.contains(uid))
+                .collect();
+            // Best effort: the local search still runs on what's stored.
+            if let Err(e) = self.refresh_flags_of(folder, &stored).await {
+                tracing::warn!(folder = folder.0, error = %e, "flags not refreshed before the search");
+            }
+        }
         let mut missing: Vec<u32> = found
             .into_iter()
             .filter(|uid| !known.contains(uid))

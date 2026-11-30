@@ -175,6 +175,39 @@ impl FolderSyncer<'_> {
         Ok(applied.changed)
     }
 
+    /// Reads the flags of `folder`'s stored messages `uids` again and stores the server's, through
+    /// the normal flag path (#1059): a change held back for a queued action stays as it is here
+    /// and is owed (#632, #961). In UID sets of up to [`OWED_PER_FETCH`], never one range across
+    /// far-apart UIDs (#612). Returns how many messages changed.
+    pub(super) async fn refresh_flags_of(
+        &mut self,
+        folder: FolderId,
+        uids: &[u32],
+    ) -> Result<usize, SyncError> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted = uids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut fetched = FetchedFlags::default();
+        for chunk in sorted.chunks(OWED_PER_FETCH) {
+            let part = self.session.uid_fetch_flags_of(chunk).await?;
+            fetched.updates.extend(part.updates);
+            fetched.skipped.extend(part.skipped);
+        }
+        let wanted: HashSet<u32> = sorted.iter().copied().collect();
+        let rows: Vec<RemoteFlags> = to_rows(&fetched, u32::MAX)
+            .into_iter()
+            .filter(|row| wanted.contains(&row.uid))
+            .collect();
+        let applied = self.apply(folder, &[], &rows)?;
+        if !applied.held_ids.is_empty() {
+            self.store.owe_flags(&applied.held_ids)?;
+        }
+        Ok(applied.changed)
+    }
+
     /// Owes a re-read (`flags_owed`) to every message whose change this sync couldn't take
     /// (#961, #971): one held back for a queued action, or a stored one whose FETCH response
     /// couldn't be read (`skipped` with a UID up to `high`). The debt is paid once nothing is

@@ -579,8 +579,8 @@ private fun SearchChips(
                         { ColourFlagDots(listOf(chosen)) }
                     },
                 label = {
-                    val name = label?.let { colourFlagName(it) } ?: R.string.search_chip_colour
-                    Text(stringResource(name), maxLines = 1)
+                    val (name, count) = colourChipText(filters)
+                    Text(if (count != null) stringResource(name, count) else stringResource(name), maxLines = 1)
                 },
                 modifier = Modifier.testTag("chip-colour"),
             )
@@ -738,5 +738,18 @@ private fun SearchFailed(onRetry: () -> Unit) {
     ) {
         Text(stringResource(R.string.search_failed))
         TextButton(onClick = onRetry) { Text(stringResource(R.string.message_list_retry)) }
+    }
+}
+
+/**
+ * The Colour chip's text (#1059): the colour's name for one, "Colours: N" for several (picking from
+ * the menu replaces them all), or "Colour" for none. The string and, for several, the count.
+ */
+internal fun colourChipText(filters: SearchFilters): Pair<Int, Int?> {
+    val chosen = filters.label
+    return when {
+        filters.labelCount > 1u -> R.string.search_chip_colours to filters.labelCount.toInt()
+        chosen != null -> colourFlagName(chosen) to null
+        else -> R.string.search_chip_colour to null
     }
 }
