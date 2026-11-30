@@ -96,8 +96,11 @@ interface ComposeCore {
         delaySeconds: Int,
     ): Long
 
-    /** Undo send: the draft back if it hasn't started sending, else null ("Already sent"). */
-    suspend fun cancelPending(outboxId: Long): ComposeDraft?
+    /**
+     * Undo send: takes the message out of the outbox and saves it as a draft in one transaction (#1151), or says
+     * it had already started sending. @throws OutboxFailure if that failed; then nothing changed and it will be sent.
+     */
+    suspend fun undoSend(outboxId: Long): UndoSendOutcome
 
     /**
      * Scheduled send: queues [draft] to go out at [sendAt] (Unix seconds); returns its outbox id.
@@ -226,8 +229,8 @@ class UniffiComposeCore(
         return id
     }
 
-    override suspend fun cancelPending(outboxId: Long): ComposeDraft? =
-        withContext(io) { app.mailcrane.core.cancelPending(dbPath, outboxId) }
+    override suspend fun undoSend(outboxId: Long): UndoSendOutcome =
+        withContext(io) { app.mailcrane.core.undoSend(dbPath, outboxId) }
 
     override suspend fun scheduleMessage(
         draft: ComposeDraft,

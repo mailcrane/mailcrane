@@ -11,6 +11,7 @@ import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendResult
+import app.mailcrane.core.UndoSendOutcome
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -113,7 +114,7 @@ private class FakeOutboxCore : ComposeCore {
 
     val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
 
-    override suspend fun cancelPending(outboxId: Long): ComposeDraft? = null
+    override suspend fun undoSend(outboxId: Long): UndoSendOutcome = UndoSendOutcome.TooLate
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

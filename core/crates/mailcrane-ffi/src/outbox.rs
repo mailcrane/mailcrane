@@ -197,7 +197,7 @@ pub(crate) async fn send_via_outbox_with(
 
 /// Undo send (M4-08): validates and queues the draft to go out after
 /// `delay_secs` seconds (0: at once, for the background sender). Returns the
-/// outbox id for `cancel_pending`. Invalid drafts fail here, as with Send.
+/// outbox id for `undo_send`. Invalid drafts fail here, as with Send.
 #[uniffi::export]
 pub fn enqueue_with_delay(
     db_path: String,
@@ -211,19 +211,31 @@ pub fn enqueue_with_delay(
     Ok(outbox::enqueue(&store, &draft, not_before, now)?.0)
 }
 
-/// Undo send: the draft back, if the message hasn't started sending; then
-/// it is no longer in the outbox. `None` means it's too late ("Already
-/// sent").
+/// What became of an Undo send.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum UndoSendOutcome {
+    /// Taken back and saved as draft `draft_id`, every field as it was
+    /// (attachments too), to reopen in compose.
+    Draft { draft_id: i64 },
+    /// It had already started sending ("Already sent").
+    TooLate,
+}
+
+/// Undo send: takes the message back out of the outbox, if it hasn't
+/// started sending, and saves it as a draft, in one step (#1151). An error
+/// means neither happened: the message is still queued and will be sent.
 #[uniffi::export]
-pub fn cancel_pending(
-    db_path: String,
-    outbox_id: i64,
-) -> Result<Option<ComposeDraft>, OutboxFailure> {
+pub fn undo_send(db_path: String, outbox_id: i64) -> Result<UndoSendOutcome, OutboxFailure> {
     let store = open(&db_path)?;
-    let draft =
-        outbox::cancel_pending(&store, OutboxId(outbox_id)).map_err(|_| OutboxFailure::Storage)?;
-    // Attachments come back too (taken out of the built message).
-    Ok(draft.map(ComposeDraft::from))
+    Ok(
+        match outbox::undo_send(&store, OutboxId(outbox_id), now()).map_err(|e| match e {
+            // Not "too late": the message is still queued (#1151).
+            OutboxError::NotFound | OutboxError::Store(_) => OutboxFailure::Storage,
+        })? {
+            Some(draft) => UndoSendOutcome::Draft { draft_id: draft.0 },
+            None => UndoSendOutcome::TooLate,
+        },
+    )
 }
 
 /// Scheduled send (M4-07): validates and queues the draft to go out at

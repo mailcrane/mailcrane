@@ -113,6 +113,7 @@ fun MailHome(
             }
         },
         onTooLate = { undoNotes.value += resources.getString(R.string.undo_send_too_late) },
+        onFailed = { undoNotes.value += resources.getString(R.string.undo_send_failed) },
     )
     // What a send gave, said the same way from compose and from an unsubscribe email (#1057).
     val showResult: (ComposeResult) -> Unit = { result ->
@@ -356,9 +357,11 @@ internal fun UndoSendResults(
     accountId: Long,
     onDraft: (Long) -> Unit,
     onTooLate: () -> Unit,
+    onFailed: () -> Unit,
 ) {
     val draft by rememberUpdatedState(onDraft)
     val tooLate by rememberUpdatedState(onTooLate)
+    val failed by rememberUpdatedState(onFailed)
     LaunchedEffect(undoer, accountId) {
         undoer.results.collect { pending ->
             // Applied and marked in one go, with no suspension between: a rotation can't drop one half done.
@@ -367,6 +370,7 @@ internal fun UndoSendResults(
                 when (next) {
                     is UndoResult.Draft -> draft(next.draftId)
                     is UndoResult.TooLate -> tooLate()
+                    is UndoResult.Failed -> failed()
                 }
             }
             undoer.resultShown()

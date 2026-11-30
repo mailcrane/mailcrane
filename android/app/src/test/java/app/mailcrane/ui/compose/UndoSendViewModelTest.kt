@@ -6,10 +6,12 @@ import app.mailcrane.core.ComposeDraft
 import app.mailcrane.core.DraftKind
 import app.mailcrane.core.DraftSummary
 import app.mailcrane.core.OutboxEntry
+import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.Priority
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendResult
+import app.mailcrane.core.UndoSendOutcome
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -22,12 +24,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 
-/** [cancelPending] gives [waiting], or what [gate] completes with once it does; [saveDraft] gives [newDraftId]. */
+/**
+ * [undoSend] takes back [waiting], or what [gate] completes with once it does, as draft [newDraftId] (recorded in
+ * [saved]); null is too late. With [failure] it throws that instead, as the core does when nothing could change.
+ */
 internal class FakeUndoCore(
     val waiting: ComposeDraft?,
     private val newDraftId: Long = 31,
     private val gate: CompletableDeferred<ComposeDraft?>? = null,
+    private val failure: Exception? = null,
 ) : ComposeCore {
+    /** The drafts Undo made. */
     val saved = mutableListOf<ComposeDraft>()
 
     /** The outbox ids Undo was asked for. */
@@ -48,18 +55,22 @@ internal class FakeUndoCore(
 
     val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
 
-    override suspend fun cancelPending(outboxId: Long): ComposeDraft? {
+    override suspend fun undoSend(outboxId: Long): UndoSendOutcome {
         cancelled += outboxId
-        return if (gate != null) gate.await() else waiting
+        val draft = if (gate != null) gate.await() else waiting
+        failure?.let { throw it }
+        return if (draft == null) {
+            UndoSendOutcome.TooLate
+        } else {
+            saved += draft
+            UndoSendOutcome.Draft(newDraftId)
+        }
     }
 
     override suspend fun saveDraft(
         draftId: Long?,
         draft: ComposeDraft,
-    ): Long {
-        saved += draft
-        return newDraftId
-    }
+    ): Long = error("Undo send saves the draft in the core, with the outbox change (#1151)")
 
     override suspend fun enqueueWithDelay(
         draft: ComposeDraft,
@@ -151,6 +162,17 @@ class UndoSendViewModelTest {
             val vm = UndoSendViewModel(FakeUndoCore(null))
             vm.undo(77, 1)
             assertEquals(listOf(UndoResult.TooLate(1)), vm.results.value)
+        }
+
+    /** #1151: when the core couldn't take it back, nothing changed: the user hears it will be sent, never "Already sent". */
+    @Test
+    fun aFailedUndoSaysTheMessageWillBeSent() =
+        runTest {
+            val core = FakeUndoCore(waiting, failure = OutboxFailure.Storage())
+            val vm = UndoSendViewModel(core)
+            vm.undo(77, 1)
+            assertEquals(listOf(UndoResult.Failed(1)), vm.results.value)
+            assertEquals("no draft made", emptyList<ComposeDraft>(), core.saved)
         }
 
     /** #1135: the tap's click and the snackbar's coroutine both ask; the message is taken back once. */

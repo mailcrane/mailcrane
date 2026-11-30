@@ -24,6 +24,7 @@ import app.mailcrane.core.RichDoc
 import app.mailcrane.core.RichSpan
 import app.mailcrane.core.SendFailure
 import app.mailcrane.core.SendResult
+import app.mailcrane.core.UndoSendOutcome
 import app.mailcrane.debug.DebugTools
 import app.mailcrane.debug.NoDebugTools
 import app.mailcrane.settings.FakeAppSettings
@@ -181,7 +182,7 @@ class ComposeViewModelTest {
 
         val scheduled = mutableListOf<Pair<ComposeDraft, Long>>()
 
-        override suspend fun cancelPending(outboxId: Long): ComposeDraft? = null
+        override suspend fun undoSend(outboxId: Long): UndoSendOutcome = UndoSendOutcome.TooLate
 
         override suspend fun listOutbox(accountId: Long): List<OutboxEntry> = emptyList()
 

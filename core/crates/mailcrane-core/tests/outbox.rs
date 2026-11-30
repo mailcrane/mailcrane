@@ -75,6 +75,15 @@ async fn setup(faults: &[Fault]) -> Setup {
     setup_with(faults, Store::open_in_memory().expect("store")).await
 }
 
+/// Undo send (#1151): the draft it saved, read back as compose fields, or
+/// `None` when it was too late.
+fn undo(s: &Setup, id: OutboxId) -> Option<ComposeDraft> {
+    undo_send(&s.store, id, NOW).expect("undo").map(|draft| {
+        let draft = s.store.get_draft(draft).expect("read").expect("saved");
+        mailcrane_core::drafts::compose_of_fields(draft.account_id, draft.fields)
+    })
+}
+
 fn options(s: &Setup) -> SendOptions {
     SendOptions {
         timeout: HANG_GUARD,
@@ -368,9 +377,7 @@ async fn undo_within_the_delay_returns_the_whole_draft_and_sends_nothing() {
         assert_eq!(send_due_at(&s, t).await.sent, 0);
     }
     assert!(s.smtp.sent().await.is_empty());
-    let back = cancel_pending(&s.store, id)
-        .expect("read")
-        .expect("still undoable");
+    let back = undo(&s, id).expect("still undoable");
     assert_eq!(back, d, "exactly as it was");
     assert!(s.store.get_outbox(id).expect("read").is_none());
     send_due_at(&s, NOW + 60).await;
@@ -382,7 +389,7 @@ async fn undo_after_sending_started_is_too_late() {
     let s = setup(&[]).await;
     let id = enqueue(&s.store, &draft(&s, "Gone"), NOW + 10, NOW).expect("queued");
     assert_eq!(send_due_at(&s, NOW + 10).await.sent, 1);
-    assert_eq!(cancel_pending(&s.store, id).expect("read"), None);
+    assert_eq!(undo(&s, id), None);
     assert_eq!(
         state(&s, id).state,
         OutboxState::Sent,
@@ -391,8 +398,8 @@ async fn undo_after_sending_started_is_too_late() {
 
     let busy = enqueue(&s.store, &draft(&s, "Busy"), 0, NOW).expect("queued");
     assert!(s.store.claim_outbox(busy).expect("claim"));
-    assert_eq!(cancel_pending(&s.store, busy).expect("read"), None);
-    assert_eq!(cancel_pending(&s.store, OutboxId(999)).expect("read"), None);
+    assert_eq!(undo(&s, busy), None);
+    assert_eq!(undo(&s, OutboxId(999)), None);
 }
 
 #[tokio::test]
@@ -441,7 +448,7 @@ async fn with_futurerelease_the_server_holds_it_from_the_start() {
     assert_eq!(m.schedule_mode, mailcrane_store::ScheduleMode::Server);
     assert_eq!(m.state, OutboxState::Sent);
     // The server has it: it can't be cancelled or moved from here.
-    assert_eq!(cancel_pending(&s.store, id).expect("read"), None);
+    assert_eq!(undo(&s, id), None);
     assert!(reschedule(&s.store, id, NOW + 60).is_err());
     send_due_at(&s, NOW + 3_600).await;
     assert_eq!(s.smtp.sent().await.len(), 1, "never sent a second time");
@@ -482,9 +489,7 @@ async fn a_scheduled_message_can_be_moved_or_cancelled_before_it_goes() {
     );
 
     let other = schedule(&s.store, &draft(&s, "Cancel me"), NOW + 600, NOW).expect("scheduled");
-    let back = cancel_pending(&s.store, other)
-        .expect("read")
-        .expect("cancelled");
+    let back = undo(&s, other).expect("cancelled");
     assert_eq!(back.subject, "Cancel me");
     send_due_at(&s, NOW + 3_600).await;
     assert_eq!(s.smtp.sent().await.len(), 1);
@@ -528,9 +533,7 @@ async fn undo_keeps_the_chosen_priority() {
     let queued = s.store.get_outbox(id).expect("read").expect("queued");
     let raw = String::from_utf8_lossy(&queued.raw).into_owned();
     assert!(raw.contains("\r\nX-Priority: 1 (Highest)\r\n"), "{raw}");
-    let back = cancel_pending(&s.store, id)
-        .expect("read")
-        .expect("still undoable");
+    let back = undo(&s, id).expect("still undoable");
     assert_eq!(back.priority, mailcrane_mime::Priority::High);
     assert_eq!(back, d, "exactly as it was");
 }

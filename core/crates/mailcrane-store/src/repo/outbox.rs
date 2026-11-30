@@ -5,7 +5,7 @@
 //! message.
 
 use super::narrow;
-use crate::{AccountId, DraftFields, Store, StoreError};
+use crate::{AccountId, DraftFields, DraftId, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Row};
 
 /// Row id of an outbox message.
@@ -551,18 +551,43 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Removes a message only if it is still queued (sending hasn't
-    /// started). Returns it, or `None` if it's being sent, was sent, failed
-    /// or doesn't exist. For undo send (M4-08).
-    pub fn take_queued_outbox(&self, id: OutboxId) -> Result<Option<OutboxMessage>, StoreError> {
+    /// Turns outbox message `id` back into a draft in one transaction
+    /// (#1151): the row goes and the draft comes, or neither does. `draft`
+    /// gives the draft's fields and fresh Message-ID from the message; an
+    /// error from it, or from any write, leaves the outbox row as it was.
+    ///
+    /// Only a queued message when `only_if_queued` (undo send, M4-08: one
+    /// whose sending has started is too late), otherwise any message not
+    /// being sent (edit from the outbox). `None` when there's no such
+    /// message: then nothing changed.
+    pub fn outbox_to_draft<E: From<StoreError>>(
+        &self,
+        id: OutboxId,
+        only_if_queued: bool,
+        now: i64,
+        draft: impl FnOnce(&OutboxMessage) -> Result<(DraftFields, String), E>,
+    ) -> Result<Option<DraftId>, E> {
+        // Dropped without a commit on every early return, which rolls back.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::from)?;
         let Some(message) = self.get_outbox(id)? else {
             return Ok(None);
         };
-        let n = self.conn.execute(
-            "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'",
-            params![id.0],
-        )?;
-        Ok((n > 0).then_some(message))
+        let taken = if only_if_queued {
+            "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'"
+        } else {
+            "DELETE FROM outbox WHERE id = ?1 AND state != 'sending'"
+        };
+        if tx.execute(taken, params![id.0]).map_err(StoreError::from)? == 0 {
+            return Ok(None);
+        }
+        let (fields, message_id_header) = draft(&message)?;
+        let draft_id =
+            super::drafts::insert_draft(&tx, message.account_id, &fields, &message_id_header, now)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(Some(draft_id))
     }
 
     /// Removes a message that isn't being sent. Returns it, or `None` if it
