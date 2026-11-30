@@ -318,7 +318,21 @@ fn apply_and_queue_in_tx(
                 )
                 .optional()?;
             if let Some((op, latest_kind)) = latest {
-                if OpKind::parse(&latest_kind)? == opposite {
+                // A set doesn't cancel a clear that found the colour in neither
+                // place (#1112 review): undoing it would show nothing and send
+                // nothing, so the set is queued as usual after it.
+                let empty_clear = match (kind, OpKind::parse(&latest_kind)?) {
+                    (OpKind::AddKeyword(label), OpKind::RemoveKeyword(_)) => {
+                        let (mine, _, was_mirrored) = op_record(tx, op, m.message_id)?;
+                        let sibling = match row_header(tx, folder, *m)? {
+                            Some(h) => sibling_kept(tx, account, &h, label)?,
+                            None => false,
+                        };
+                        !mine && !was_mirrored && !sibling
+                    }
+                    _ => false,
+                };
+                if !empty_clear && OpKind::parse(&latest_kind)? == opposite {
                     // A set cancelling a clear: the copy the clear dropped
                     // comes back (#999), and the other copies' queued clears
                     // of it go too, or one replaying later would drop it
@@ -579,6 +593,28 @@ fn local_colour_by_header(
     Ok(())
 }
 
+/// One row of a [`KeptCandidate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptRow {
+    pub message_id: MessageId,
+    pub folder: FolderId,
+    pub uid: u32,
+}
+
+/// A colour kept on this device that a sync may prove the server stores for
+/// good (#1112): see [`Store::kept_colour_candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptCandidate {
+    pub label: ColourLabel,
+    pub account: AccountId,
+    /// The shared copy's Message-ID; `None` for a row without one.
+    pub header: Option<String>,
+    /// The connection that kept it; `None` for a copy from before 0038.
+    pub kept_session: Option<i64>,
+    /// Every row the copy shows on: all must read the label (P4).
+    pub rows: Vec<KeptRow>,
+}
+
 impl Store {
     /// Keeps (`on`) or drops colour flag `label` on this device only for
     /// `messages` (#262 part A2): where the server can't store it.
@@ -617,51 +653,126 @@ impl Store {
         Ok(())
     }
 
-    /// Drops the colours kept on this device for `folder`'s messages that the
-    /// server proved it stores for good (#1023): a sync on connection
-    /// `session`, a different one from the connection that kept the copy (or
-    /// an unknown one, for a copy from before 0038), reads the same `$labelN`
-    /// from the server. In the session that kept it, the server may keep it for
-    /// that session only (RFC 9051 §7.1), so nothing is dropped. From then on
-    /// the server's keyword is the colour, and a clear in another client shows
-    /// here; the "kept on this device only" notice for it goes with the copy.
-    /// Returns how many copies were dropped.
-    pub fn reconcile_kept_colours(
+    /// The colours kept on this device that a sync of `folder` may prove the
+    /// server stores for good (#1023, #1112). One per copy and label: a copy
+    /// shared by Message-ID lists every row with that Message-ID in the account
+    /// (all of them must be read, P4), a row without one lists itself. Left
+    /// out, as not provable now (P3): a copy with an op queued for that label
+    /// on any of its rows, or a row owed a flags re-read. The connection that
+    /// kept it (`None` for a copy from before 0038) is for the caller to check
+    /// has ended (P2).
+    pub fn kept_colour_candidates(
         &self,
         folder: FolderId,
-        session: i64,
-    ) -> Result<usize, StoreError> {
-        let tx = self.write_tx()?;
-        let mut dropped = 0;
+    ) -> Result<Vec<KeptCandidate>, StoreError> {
+        const VALID: &str =
+            "CASE WHEN json_valid(m.local_keywords_json) THEN m.local_keywords_json ELSE '[]' END";
+        let mut out: Vec<KeptCandidate> = Vec::new();
         for label in ColourLabel::ALL {
-            let rows: Vec<(i64, u32)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT m.id, m.uid FROM messages m \
-                     JOIN folders f ON f.id = m.folder_id \
+            let rows: Vec<(i64, Option<String>, Option<i64>, Option<i64>, i64)> = {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT m.id, nullif(m.message_id_header, ''), lc.kept_session, m.local_kept_session, \
+                     f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id \
                      LEFT JOIN local_colours lc ON lc.account_id = f.account_id \
                        AND lc.message_id_header = m.message_id_header \
                      WHERE m.folder_id = ?1 \
-                     AND EXISTS (SELECT 1 FROM json_each(m.local_keywords_json) WHERE lower(value) = lower(?2)) \
-                     AND EXISTS (SELECT 1 FROM json_each(m.keywords_json) WHERE lower(value) = lower(?2)) \
-                     AND coalesce(CASE WHEN coalesce(m.message_id_header, '') = '' \
-                         THEN m.local_kept_session ELSE lc.kept_session END, -1) <> ?3",
-                )?;
-                let found = stmt.query_map(params![folder.0, label.keyword(), session], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
+                     AND EXISTS (SELECT 1 FROM json_each({VALID}) WHERE lower(value) = lower(?2))"
+                ))?;
+                let found = stmt.query_map(params![folder.0, label.keyword()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?;
                 found.collect::<Result<_, _>>()?
             };
-            for (id, uid) in rows {
-                let m = OpMessage {
-                    message_id: MessageId(id),
-                    uid,
+            for (id, header, shared_session, row_session, account) in rows {
+                if out.iter().any(|c| {
+                    c.label == label
+                        && match (&c.header, &header) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => c.rows.iter().any(|r| r.message_id.0 == id),
+                        }
+                }) {
+                    continue;
+                }
+                let members: Vec<KeptRow> = match &header {
+                    Some(h) => {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT m.id, m.folder_id, m.uid FROM messages m \
+                             JOIN folders f ON f.id = m.folder_id \
+                             WHERE f.account_id = ?1 AND m.message_id_header = ?2",
+                        )?;
+                        let found = stmt.query_map(params![account, h], |r| {
+                            Ok(KeptRow {
+                                message_id: MessageId(r.get(0)?),
+                                folder: FolderId(r.get(1)?),
+                                uid: r.get(2)?,
+                            })
+                        })?;
+                        found.collect::<Result<_, _>>()?
+                    }
+                    None => {
+                        let uid: u32 = self.conn.query_row(
+                            "SELECT uid FROM messages WHERE id = ?1",
+                            params![id],
+                            |r| r.get(0),
+                        )?;
+                        vec![KeptRow {
+                            message_id: MessageId(id),
+                            folder,
+                            uid,
+                        }]
+                    }
                 };
-                local_colour_in(&tx, folder, m, label, false)?;
-                dropped += 1;
+                let mut busy = false;
+                for row in &members {
+                    busy |= self.conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM pending_op_messages pm \
+                           JOIN pending_ops o ON o.id = pm.op_id \
+                           WHERE pm.message_id = ?1 AND lower(o.keyword) = lower(?2)) \
+                         OR EXISTS (SELECT 1 FROM flags_owed WHERE message_id = ?1)",
+                        params![row.message_id.0, label.keyword()],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                }
+                if busy {
+                    continue;
+                }
+                out.push(KeptCandidate {
+                    label,
+                    account: AccountId(account),
+                    kept_session: if header.is_some() {
+                        shared_session
+                    } else {
+                        row_session
+                    },
+                    header,
+                    rows: members,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drops `candidate`'s copy kept on this device, once its caller proved
+    /// every row of it (#1023, #1112): from the shared `local_colours` row and
+    /// every row with its Message-ID, or from the one row.
+    pub fn drop_kept_colour(&self, candidate: &KeptCandidate) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        match &candidate.header {
+            Some(header) => {
+                local_colour_by_header(&tx, candidate.account.0, header, candidate.label, false)?
+            }
+            None => {
+                for row in &candidate.rows {
+                    let m = OpMessage {
+                        message_id: row.message_id,
+                        uid: row.uid,
+                    };
+                    local_colour_in(&tx, row.folder, m, candidate.label, false)?;
+                }
             }
         }
         tx.commit()?;
-        Ok(dropped)
+        Ok(())
     }
 
     /// Records that `account` is to be told its server keeps colour flags on
@@ -783,8 +894,9 @@ fn in_mirror(
     let found: Option<bool> = tx
         .query_row(
             &format!(
-                "SELECT EXISTS (SELECT 1 FROM json_each(keywords_json) \
-                 WHERE lower(value) = lower(?4)) FROM messages {SAME_MESSAGE}"
+                "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
+                 THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?4)) \
+                 FROM messages {SAME_MESSAGE}"
             ),
             params![m.message_id.0, folder.0, m.uid, label.keyword()],
             |r| r.get(0),

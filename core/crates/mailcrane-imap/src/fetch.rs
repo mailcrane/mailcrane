@@ -45,15 +45,19 @@ impl SelectInfo {
     /// `PERMANENTFLAGS` lists it (one of the five colour keywords; RFC 9051
     /// keywords are case-insensitive).
     pub fn keeps_keyword(&self, keyword: &str) -> bool {
-        self.custom_keywords || label_index(keyword).is_some_and(|i| self.permanent_labels[i])
+        self.custom_keywords
+            || label_index(keyword)
+                .and_then(|i| self.permanent_labels.get(i).copied())
+                .unwrap_or(false)
     }
 }
 
-/// Which of `$label1`..`$label5` `keyword` is, case-insensitively.
+/// Which of `$label1`..`$label5` `keyword` is, exactly and ignoring case:
+/// `$label02` or `$label+2` is another atom (#1112 review).
 fn label_index(keyword: &str) -> Option<usize> {
-    let lower = keyword.to_ascii_lowercase();
-    let n: usize = lower.strip_prefix("$label")?.parse().ok()?;
-    (1..=5).contains(&n).then(|| n - 1)
+    ["$label1", "$label2", "$label3", "$label4", "$label5"]
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(keyword))
 }
 
 /// The result of fetching headers for a set of UIDs.
@@ -145,7 +149,9 @@ pub(crate) fn select_info(untagged: &[Untagged]) -> Result<SelectInfo, ImapError
     // every keyword in use, #1000 review).
     let mut permanent_labels = [false; 5];
     for i in listed().filter_map(label_index) {
-        permanent_labels[i] = true;
+        if let Some(on) = permanent_labels.get_mut(i) {
+            *on = true;
+        }
     }
     Ok(SelectInfo {
         exists,
@@ -693,6 +699,9 @@ mod tests {
             "\\* keeps all five"
         );
         assert!(!listed("($label0 $label6 $label10 $labelx)").keeps_keyword("$label1"));
+        // #1112 review: another atom with the same number isn't the label.
+        assert!(!listed("($label02 $label+1 $label0003)").keeps_keyword("$label2"));
+        assert!(!listed("($label02 $label+1)").keeps_keyword("$label1"));
         // #1039: a listed `$label3` after 5,000 other keywords isn't cut off.
         let junk: Vec<String> = (0..5000).map(|i| format!("$kw{i}")).collect();
         let long = format!("({} $label3)", junk.join(" "));

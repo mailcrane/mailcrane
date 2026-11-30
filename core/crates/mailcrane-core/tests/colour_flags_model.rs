@@ -14,7 +14,8 @@
 //!   gone, and a remote clear then shows;
 //! - **I5** Undo or a refusal of a clear restores exactly where the label was (#1053).
 //!
-//! `PROPTEST_CASES` overrides the case count, for a long soak.
+//! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
+//! the step kinds); `PROPTEST_CASES` overrides it, for a long soak.
 
 // Lets clippy's test allowances (clippy.toml) cover the helpers too.
 #![cfg(test)]
@@ -170,6 +171,8 @@ struct Harness {
     folders: [FolderId; 2],
     ids: [MessageId; 3],
     conns: [Option<Session>; 2],
+    /// One read connection to the database, kept open (WAL lets it read beside the store).
+    db: Option<rusqlite::Connection>,
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -257,6 +260,7 @@ impl Harness {
         let ids = [id(0), id(1), id(2)];
         wait_closed(&imap, 0).await;
         Harness {
+            db: Some(rusqlite::Connection::open(db_path(dir.path())).expect("db")),
             imap,
             dir,
             store: Some(store),
@@ -271,8 +275,8 @@ impl Harness {
         self.store.as_ref().expect("open store")
     }
 
-    fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(db_path(self.dir.path())).expect("db")
+    fn db(&self) -> &rusqlite::Connection {
+        self.db.as_ref().expect("db")
     }
 
     fn ops(&self) -> Vec<Op> {
@@ -408,8 +412,9 @@ impl Harness {
             self.close(c, false).await;
         }
         self.store = None;
+        self.db = None;
         {
-            let db = self.db();
+            let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
             db.execute_batch(
                 "UPDATE local_colours SET kept_session = NULL;
                  UPDATE messages SET local_kept_session = NULL;
@@ -421,6 +426,7 @@ impl Harness {
             .expect("back to v37");
         }
         self.store = Some(Store::open(db_path(self.dir.path())).expect("migrates"));
+        self.db = Some(rusqlite::Connection::open(db_path(self.dir.path())).expect("db"));
     }
 }
 
@@ -491,13 +497,20 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                     mirror: h.mirror(row, label),
                     kept: h.kept(row, label).0,
                 };
+                // A set on a row that already shows the colour states no new intent: the app
+                // shows it as set, so the user could only clear it.
+                let already = h.shown(row, label) == on;
                 let ops_before: BTreeSet<i64> = h.ops().iter().map(|o| o.id).collect();
                 let action = Action::ColourFlag {
                     label: LABELS[label],
                     on,
                 };
                 if apply_action(h.store(), &[h.ids[row]], action, NOW, &Quiet).is_ok() {
-                    intent.insert((row, label), on);
+                    if already {
+                        intent.remove(&(row, label));
+                    } else {
+                        intent.insert((row, label), on);
+                    }
                     forget_group(&mut intent, row, label);
                     for op in h.ops().iter().filter(|o| !ops_before.contains(&o.id)) {
                         if on {
@@ -537,14 +550,19 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
             }
             Step::Replay(c, refuse) => {
                 h.open(c).await;
-                let oldest = h.ops().into_iter().min_by_key(|o| o.id);
+                // The refusal hits the first `+FLAGS ($labelN)` replay sends: the oldest queued add.
+                let oldest = h
+                    .ops()
+                    .into_iter()
+                    .filter(|o| o.kind == "keyword_add")
+                    .min_by_key(|o| o.id);
                 if refuse {
                     h.imap.mailbox().refuse_next_keyword_store().await;
                 }
                 let (store, account) = (h.store.as_ref().expect("store"), h.account);
                 let session = h.conns[c].as_mut().expect("open");
                 let _ = replay(store, session, &Quiet, account, NOW + 3600).await;
-                // Was the refusal used, and on which op (the oldest goes first)?
+                // Was the refusal used?
                 let unused = refuse && h.imap.mailbox().take_keyword_refusal().await;
                 if refuse && !unused {
                     if let Some(op) = oldest {
@@ -655,14 +673,14 @@ fn cases() -> u32 {
     std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(256)
+        .unwrap_or(96)
 }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: cases(), max_shrink_iters: 4096, ..ProptestConfig::default() })]
     #[test]
     fn colour_flags_hold_their_invariants(case in case()) {
-        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
         runtime.block_on(run_case(case))?;
     }
 }
@@ -683,7 +701,7 @@ fn zz_every_step_kind_occurred() {
 }
 
 fn run_fixed(case: Case) -> Result<(), TestCaseError> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");

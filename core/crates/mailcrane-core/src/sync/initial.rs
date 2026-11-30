@@ -247,7 +247,7 @@ impl<'a> FolderSyncer<'a> {
     pub async fn sync_folder(&mut self, folder: FolderId) -> Result<usize, SyncError> {
         let result = self.sync_folder_inner(folder).await;
         if result.is_ok() {
-            self.reconcile_kept_colours(folder);
+            self.reconcile_kept_colours(folder).await;
         }
         self.report(result)
     }
