@@ -1,0 +1,4 @@
+# Leaves the debug app on the Fixtures inbox (#1082): qa-batch.ps1 screenshots it in light, dark and 2.0x.
+appId: app.mailcrane.debug
+---
+- runFlow: ../common/start-with-test-mail.yaml

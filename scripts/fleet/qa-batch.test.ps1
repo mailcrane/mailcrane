@@ -1,0 +1,109 @@
+<#
+.SYNOPSIS
+Tests qa-batch.ps1 (#1082) against a fake adb, gh and maestro: the emulator check comes first, each PR
+installs its own head's APK, the mapped screens get light, dark and 2.0x screenshots, two emulators share
+the PRs, and the emulators are always put back and killed.
+
+.EXAMPLE
+scripts/fleet/qa-batch.test.ps1
+Prints one line per check and exits 0, or 1 when any check failed.
+#>
+$script = Join-Path $PSScriptRoot 'qa-batch.ps1'
+$dir = Join-Path ([IO.Path]::GetTempPath()) "qa-batch-test-$PID"
+New-Item -ItemType Directory -Force $dir, (Join-Path $dir 'apk'), (Join-Path $dir 'root') | Out-Null
+$failed = 0
+function Check([bool] $ok, [string] $what) {
+    if ($ok) { Write-Output "ok   $what" } else { Write-Output "FAIL $what"; $script:failed++ }
+}
+$sha1 = 'a' * 40
+$sha2 = 'b' * 40
+foreach ($s in $sha1, $sha2) { Set-Content -LiteralPath (Join-Path $dir "apk/$s.apk") -Value 'apk' }
+
+# adb: logs every call; FAKE_PHONE=<serial> makes that device answer like a phone (no qemu property).
+Set-Content -LiteralPath (Join-Path $dir 'adb.ps1') -Encoding utf8 -Value @'
+$all = $args -join ' '
+Add-Content -LiteralPath $env:FAKE_LOG -Value "adb $all"
+$serial = $args[1]
+$rest = @($args | Select-Object -Skip 2)
+if ($rest[0] -eq 'get-state') { 'device' }
+elseif ($rest -join ' ' -like 'shell getprop ro.kernel.qemu') { if ($env:FAKE_PHONE -eq $serial) { '' } else { '1' } }
+elseif ($rest -join ' ' -like 'shell getprop ro.boot.qemu') { '' }
+elseif ($rest[0] -eq 'install') { 'Success' }
+elseif ($rest[0] -eq 'pull') { Set-Content -LiteralPath $rest[2] -Value 'png' }
+'@
+Set-Content -LiteralPath (Join-Path $dir 'gh.ps1') -Encoding utf8 -Value @'
+$all = $args -join ' '
+if ($all -like 'pr view 1 *') { 'a' * 40 }
+elseif ($all -like 'pr view 2 *') { 'b' * 40 }
+elseif ($all -like 'pr diff 1 *') { 'android/app/src/main/java/app/mailcrane/ui/message/MessageScreen.kt' }
+elseif ($all -like 'pr diff 2 *') { 'docs/readme.md' }
+'@
+Set-Content -LiteralPath (Join-Path $dir 'maestro.ps1') -Encoding utf8 -Value @'
+Add-Content -LiteralPath $env:FAKE_LOG -Value ("maestro " + ($args -join ' '))
+exit 0
+'@
+$cfgOne = Join-Path $dir 'one.json'
+Set-Content -LiteralPath $cfgOne -Value '{"emulators":[{"name":"vm1","port":5557}]}'
+$cfgTwo = Join-Path $dir 'two.json'
+Set-Content -LiteralPath $cfgTwo -Value '{"emulators":[{"name":"vm1","port":5556},{"name":"vm2","port":5558},{"name":"off","port":5560,"enabled":false}]}'
+
+$env:QA_BATCH_ADB = Join-Path $dir 'adb.ps1'
+$env:QA_BATCH_GH = Join-Path $dir 'gh.ps1'
+$env:QA_BATCH_MAESTRO = Join-Path $dir 'maestro.ps1'
+$env:QA_BATCH_ROOT = Join-Path $dir 'root'
+$env:FAKE_LOG = Join-Path $dir 'log.txt'
+
+function Run([string[]] $ScriptArgs) {
+    Set-Content -LiteralPath $env:FAKE_LOG -Value ''
+    $out = & powershell -NoProfile -File $script @ScriptArgs 2>&1
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = "$($out -join "`n")"; Log = (Get-Content -LiteralPath $env:FAKE_LOG -Raw) }
+}
+
+# 1. one emulator, two PRs
+$r = Run @('-Pr', '1,2', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+Check ($r.Code -eq 0) "a clean run exits 0 (got $($r.Code)): $($r.Out)"
+Check ($r.Log -match "install -r .*$sha1\.apk" -and $r.Log -match "install -r .*$sha2\.apk") 'each PR installs the APK of its own head'
+$q = $r.Log.IndexOf('getprop ro.kernel.qemu'); $i = $r.Log.IndexOf('install -r')
+Check ($q -ge 0 -and $q -lt $i) 'the emulator check comes before the first install'
+foreach ($m in 'light', 'dark', '2.0x') {
+    Check (Test-Path (Join-Path $dir "root/1/message-$m.png")) "PR 1 gets message-$m.png (its path maps to the message screen)"
+}
+Check (Test-Path (Join-Path $dir 'root/2/inbox-light.png')) 'a PR with no mapped path gets the inbox smoke screenshots'
+Check ($r.Log -match 'font_scale 2.0' -and $r.Log -match 'uimode night yes') 'the dark and 2.0x settings are applied'
+Check ($r.Log -match 'maestro --device 127.0.0.1:5557 test .*open-thread.yaml') 'PR 1 runs the mapped open-thread flow'
+Check (($r.Log -split "`n" | Where-Object { $_ -match 'emu kill' }).Count -eq 1) 'the emulator is killed once at the end'
+Check ($r.Log.TrimEnd() -match 'emu kill\s+adb disconnect \S+$') 'the kill is followed only by the disconnect'
+Check ($r.Out -match "qa-pass.ps1 -Pr 1 -Sha $sha1") 'the summary names the qa-pass command on the exact head'
+Check (-not ($r.Log -match 'qa-pass')) 'the script never records a pass itself'
+
+# 2. two emulators share the PRs; the disabled one is never used
+$r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
+Check ($r.Log -match '-s 127.0.0.1:5556 install' -and $r.Log -match '-s 127.0.0.1:5558 install') 'two PRs go to two emulators'
+Check (-not ($r.Log -match '127.0.0.1:5560')) 'a disabled emulator is never touched'
+Check (($r.Log -split "`n" | Where-Object { $_ -match 'emu kill' }).Count -eq 2) 'both emulators are killed'
+
+# 3. a device that isn't an emulator stops everything before any change
+$env:FAKE_PHONE = '127.0.0.1:5557'
+$r = Run @('-Pr', '1', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+Remove-Item Env:FAKE_PHONE
+Check ($r.Code -ne 0 -and $r.Out -match 'not an emulator') 'a device without the qemu property is refused'
+Check (-not ($r.Log -match 'install' -or $r.Log -match 'settings put' -or $r.Log -match 'emu kill')) 'a refused device gets no install, no setting and no kill'
+
+# 4. a bad port is refused, and a local emulator needs an even console port
+$bad = Join-Path $dir 'bad.json'
+Set-Content -LiteralPath $bad -Value '{"emulators":[{"name":"x","port":80}]}'
+$r = Run @('-Pr', '1', '-Config', $bad)
+Check ($r.Code -ne 0 -and $r.Out -match 'port from 1024') 'a port below 1024 is refused'
+Set-Content -LiteralPath $bad -Value '{"emulators":[{"name":"l","port":5555,"local":true}]}'
+$r = Run @('-Pr', '1', '-Config', $bad)
+Check ($r.Code -ne 0 -and $r.Out -match 'even console port') 'a local emulator on an odd port is refused'
+
+# 5. a dry run runs nothing
+$r = Run @('-Pr', '1', '-Config', $cfgOne, '-DryRun')
+Check ($r.Code -eq 0 -and $r.Out -match "head $sha1" -and $r.Out -match 'screencap -> qa-artifacts/1/message-dark.png') 'the dry run shows the head and the screenshot set'
+Check ([string]::IsNullOrWhiteSpace($r.Log)) 'the dry run calls no adb and no maestro'
+
+Remove-Item -LiteralPath $dir -Recurse -Force
+if ($failed -gt 0) { Write-Output "$failed check(s) failed"; exit 1 }
+Write-Output 'all checks passed'
+exit 0

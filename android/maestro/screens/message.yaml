@@ -1,0 +1,10 @@
+# Leaves the debug app on an open conversation (#1082): qa-batch.ps1 screenshots it in light, dark and 2.0x.
+appId: app.mailcrane.debug
+---
+- runFlow: ../common/start-with-test-mail.yaml
+- scrollUntilVisible:
+    element: ".*Release plans.*"
+    direction: DOWN
+    timeout: 60000
+- tapOn: ".*Release plans.*"
+- assertVisible: ".*Dana Example.*"
