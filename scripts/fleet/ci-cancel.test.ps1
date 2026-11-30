@@ -40,7 +40,8 @@ foreach ($job in $builds) {
     Check ($sibling -match "(?m)^    if: failure\(\) && needs\.$([regex]::Escape($job))\.result == 'failure' && github\.event_name != 'push'\s*$") "cancel-on-$job runs only when $job itself failed, never on a push"
     Check ($sibling -match '(?m)^      actions: write\s*$') "cancel-on-$job may cancel the run"
     Check ($sibling -notmatch 'actions/checkout' -and $sibling -notmatch 'cargo|gradle|pwsh -File') "cancel-on-$job checks out and runs nothing of the PR's"
-    Check ($sibling -match 'if gh run cancel "\$RUN" --repo "\$REPO"; then' -and $sibling -match '::warning::') "cancel-on-$job claims a cancel only when it happened, and a fork's refusal is a warning"
+    Check ($sibling -match '(?s)::error title=Failed: .*?gh run cancel "\$RUN" --repo "\$REPO" \|\|\s*
+\s*echo "::warning::') "cancel-on-$job says it before cancelling (the cancel stops it), and a fork's refusal is a warning"
 }
 # No permissions map repeats a key: GitHub rejects the whole workflow then, and CI doesn't run at all
 # (#1108 self-review).
@@ -58,7 +59,6 @@ $ready = [regex]::Match("$ciOk", '(?ms)- name: Mark a green fleet draft ready\n(
 Check $ready.Success "ci-ok has the auto-ready step"
 Check ($ready.Groups[1].Value -match '(?m)^        continue-on-error: true\s*$') "a failed auto-ready step leaves ci-ok green"
 Check ($ready.Groups[1].Value -match "github\.event_name == 'pull_request'" -and $ready.Groups[1].Value -match 'success\(\)') 'auto-ready runs only for a green pull_request run'
-Check $false 'TEMPORARY: proves cancel-on-fleet on #1108, reverted before ready'
 Check ($ready.Success -and $ready.Groups[1].Value -match '(?m)^        timeout-minutes: \d+\s*$') 'auto-ready has its own time limit inside the job'
 if ($failed -gt 0) { Write-Host "$failed check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'ok'
