@@ -3,8 +3,8 @@ package app.mailcrane.a11y
 import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -225,7 +225,7 @@ class A11yScreensTest {
      */
     @Test
     fun replyButtonsStackInAVeryNarrowBar() {
-        show { Box(Modifier.width(120.dp)) { ReplyBar(onReply = {}) } }
+        showLabels { Box(Modifier.width(120.dp)) { ReplyBar(onReply = {}) } }
         compose.waitForIdle()
         fontScale = 2f
         compose.waitForIdle()
@@ -241,7 +241,7 @@ class A11yScreensTest {
     /** #1127: on a 320 dp screen at 2.0 every reply label fits at its full size; the shrink is a last resort. */
     @Test
     fun replyLabelsKeepTheirSizeOnANarrowPhoneAtLargeText() {
-        show { Box(Modifier.width(320.dp)) { ReplyBar(onReply = {}) } }
+        showLabels { Box(Modifier.width(320.dp)) { ReplyBar(onReply = {}) } }
         fontScale = 2f
         compose.waitForIdle()
         compose.assertAccessible("reply bar at 320 dp", needsHeading = false)
@@ -249,13 +249,21 @@ class A11yScreensTest {
         assertEveryButtonReadsItsWholeLabel()
     }
 
-    /** #1127: a long translation in a 240 dp bar at 2.0 breaks no word. */
+    /**
+     * #1127: a long translation in a 240 dp bar at 2.0 breaks no word, and wraps between its words at full size
+     * rather than shrinking (#1127 self-review).
+     */
     @Test
     fun aLongReplyLabelBreaksNoWord() {
-        show { Box(Modifier.width(240.dp)) { ReplyButton(R.drawable.ic_mc_reply, "Allen antworten", onClick = {}) } }
+        showLabels {
+            Box(
+                Modifier.width(240.dp),
+            ) { ReplyButton(R.drawable.ic_mc_reply, "Allen antworten", onClick = {}) }
+        }
         fontScale = 2f
         compose.waitForIdle()
         compose.assertAccessible("long reply label at 240 dp", needsHeading = false)
+        assertEquals(fullLabelSize, labelSize("Allen antworten"))
         assertEveryButtonReadsItsWholeLabel(listOf("Allen antworten"))
     }
 
@@ -265,7 +273,7 @@ class A11yScreensTest {
      */
     @Test
     fun aLabelTooWideEvenAtItsSmallestIsShortenedAndReadWhole() {
-        show { Box(Modifier.width(64.dp)) { ReplyButton(R.drawable.ic_mc_forward, "Forward", onClick = {}) } }
+        showLabels { Box(Modifier.width(64.dp)) { ReplyButton(R.drawable.ic_mc_forward, "Forward", onClick = {}) } }
         fontScale = 2f
         compose.waitForIdle()
         compose.assertAccessible("reply button at 64 dp", needsHeading = false)
@@ -281,8 +289,14 @@ class A11yScreensTest {
                 .map(app::getString)
         }
 
-    /** The button text style's own size: labelLarge, which TextButton sets. */
-    private val fullLabelSize: TextUnit get() = Typography().labelLarge.fontSize
+    private var fullLabelSize: TextUnit = TextUnit.Unspecified
+
+    /** [show], noting the theme's button text size (labelLarge, which TextButton sets) as [fullLabelSize]. */
+    private fun showLabels(content: @Composable () -> Unit) =
+        show {
+            fullLabelSize = MaterialTheme.typography.labelLarge.fontSize
+            content()
+        }
 
     /** The font size [label] was last laid out at. */
     private fun labelSize(label: String): TextUnit {

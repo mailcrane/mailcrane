@@ -794,10 +794,13 @@ internal fun ReplyButton(
 ) {
     // Set when even at its smallest the label is cut short (#1127): TalkBack and a long-press then give it whole.
     var cut by remember(text) { mutableStateOf(false) }
+    val tooltip = rememberTooltipState()
+    // One left open when the label stops being cut (a rotation) goes with it (#1127 self-review).
+    LaunchedEffect(cut) { if (!cut) tooltip.dismiss() }
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text(text) } },
-        state = rememberTooltipState(),
+        state = tooltip,
         enableUserInput = cut,
     ) {
         ReplyButtonContent(icon, text, onClick, onCut = { cut = it })
@@ -830,7 +833,13 @@ private fun ReplyButtonContent(
             } else {
                 Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    if (wide <= maxWidth) {
+                    // Wrapping between words at full size reads better than shrinking (#1127 self-review): only a
+                    // word that doesn't fit on its own shrinks the label.
+                    val longestWord =
+                        remember(text, style, measurer, density) {
+                            text.split(' ').maxOf { measurer.measure(it, style).size.width }
+                        }
+                    if (with(density) { longestWord.toDp() } <= maxWidth) {
                         Text(text, textAlign = TextAlign.Center)
                     } else {
                         ShrunkLabel(text, style, onCut)
