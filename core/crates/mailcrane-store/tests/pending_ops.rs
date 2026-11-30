@@ -1054,3 +1054,128 @@ fn a_refused_clear_restores_the_other_copies_when_its_row_is_gone() -> R {
     assert!(kept(&f.store, archive_copy.message_id)?.contains("$label2"));
     Ok(())
 }
+
+/// The server mirror (`keywords_json`) of `message`.
+fn mirror(store: &Store, message: MessageId) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(store
+        .get_message_header(message)?
+        .ok_or("exists")?
+        .details
+        .keywords_json)
+}
+
+/// #1053: undoing, refusing or cancelling a colour clear restores exactly where the keyword was:
+/// the copy kept on this device, the server mirror, or both. A colour that lived only on this
+/// device never appears in the mirror.
+#[test]
+fn undoing_a_clear_restores_only_where_the_colour_was() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let [device, server, both] = [f.messages[0], f.messages[1], f.messages[2]];
+    let on_server = |uid: u32| -> Result<(), StoreError> {
+        let mut h = header(f.inbox, uid);
+        h.keywords_json = r#"["$label2"]"#.into();
+        f.store.upsert_message_header(&h)?;
+        Ok(())
+    };
+    on_server(server.uid)?;
+    on_server(both.uid)?;
+    f.store
+        .set_local_colour(f.inbox, &[device, both], Work, true)?;
+    let clear = |m: OpMessage, at| {
+        f.store.queue_op(
+            f.account,
+            OpKind::RemoveKeyword(Work),
+            f.inbox,
+            None,
+            &[m],
+            at,
+        )
+    };
+    let check = |m: OpMessage, server: bool, here: bool, when: &str| -> R {
+        assert_eq!(
+            mirror(&f.store, m.message_id)?.contains("$label2"),
+            server,
+            "mirror, {when}"
+        );
+        assert_eq!(
+            kept(&f.store, m.message_id)?.contains("$label2"),
+            here,
+            "kept here, {when}"
+        );
+        Ok(())
+    };
+
+    // Undo.
+    for (i, m) in [device, server, both].into_iter().enumerate() {
+        clear(m, 100 + i as i64)?;
+        check(m, false, false, "cleared")?;
+        assert!(f.store.cancel_queued(m.message_id)?.is_some(), "undone");
+    }
+    check(device, false, true, "a device-only colour, after Undo")?;
+    check(server, true, false, "a server colour, after Undo")?;
+    check(both, true, true, "both, after Undo")?;
+
+    // The server refusing the clear.
+    for (i, m) in [device, server, both].into_iter().enumerate() {
+        let op = clear(m, 200 + i as i64)?.ok_or("queued")?;
+        f.store.fail_op(op)?;
+    }
+    check(device, false, true, "a device-only colour, after a refusal")?;
+    check(server, true, false, "a server colour, after a refusal")?;
+    check(both, true, true, "both, after a refusal")?;
+
+    // A set that cancels the clear (the same root cause): nothing reaches the server, so the
+    // mirror is as before the clear.
+    clear(device, 300)?;
+    assert!(f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::AddKeyword(Work),
+            f.inbox,
+            None,
+            &[device],
+            301
+        )?
+        .is_none());
+    check(
+        device,
+        false,
+        true,
+        "a device-only colour, cleared and set again",
+    )?;
+    Ok(())
+}
+
+/// #1053: the origin is stored with the queued clear, so an Undo after a restart restores the same.
+#[test]
+fn a_clears_origin_survives_a_restart() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let m = f.messages[0];
+    f.store.set_local_colour(f.inbox, &[m], Work, true)?;
+    f.store.queue_op(
+        f.account,
+        OpKind::RemoveKeyword(Work),
+        f.inbox,
+        None,
+        &[m],
+        100,
+    )?;
+    drop(f);
+    let store = Store::open(dir.path().join("m.db"))?;
+    assert!(
+        store.cancel_queued(m.message_id)?.is_some(),
+        "undone after the restart"
+    );
+    assert!(
+        !mirror(&store, m.message_id)?.contains("$label2"),
+        "not in the mirror"
+    );
+    assert!(
+        kept(&store, m.message_id)?.contains("$label2"),
+        "kept here again"
+    );
+    Ok(())
+}

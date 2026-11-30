@@ -270,7 +270,9 @@ fn apply_and_queue_in_tx(
     // (#999). Worked out for every message before any row changes: copies of
     // one message share the kept copy, and the first change drops it for all
     // (#1027 review). A copy whose clear is already queued inherits its record.
-    let mut records: Vec<(bool, Option<String>)> = Vec::with_capacity(messages.len());
+    // Where the keyword was, too (#1053): an Undo or a refusal of the clear
+    // puts it back in the server mirror only if it was there.
+    let mut records: Vec<(bool, Option<String>, bool)> = Vec::with_capacity(messages.len());
     for m in messages {
         records.push(match kind {
             OpKind::RemoveKeyword(label) => {
@@ -280,13 +282,13 @@ fn apply_and_queue_in_tx(
                         Some(h) => sibling_kept(tx, account, h, label)?,
                         None => false,
                     };
-                (kept, header)
+                (kept, header, in_mirror(tx, folder, *m, label)?)
             }
-            _ => (false, None),
+            _ => (false, None, true),
         });
     }
-    let mut kept: Vec<(OpMessage, bool, Option<String>)> = Vec::new();
-    for (m, (kept_here, kept_header)) in messages.iter().zip(records) {
+    let mut kept: Vec<(OpMessage, bool, Option<String>, bool)> = Vec::new();
+    for (m, (kept_here, kept_header, mirrored)) in messages.iter().zip(records) {
         apply_local(tx, kind, folder, *m)?;
         if kind == OpKind::MarkRead {
             // Read after a wake was due: the read wins over the wake's
@@ -323,7 +325,19 @@ fn apply_and_queue_in_tx(
                     // again (#1027 review).
                     if let OpKind::AddKeyword(label) = kind {
                         let header = row_header(tx, folder, *m)?;
-                        let (mine, _) = op_record(tx, op, m.message_id)?;
+                        let (mine, _, was_mirrored) = op_record(tx, op, m.message_id)?;
+                        // Nothing goes to the server, so the mirror goes back to
+                        // what it was before the clear (#1053): a colour that was
+                        // only on this device doesn't appear there.
+                        if !was_mirrored {
+                            tx.execute(
+                                &format!(
+                                    "UPDATE messages SET keywords_json = {} {SAME_MESSAGE}",
+                                    keywords_with(false)
+                                ),
+                                params![m.message_id.0, folder.0, m.uid, label.keyword()],
+                            )?;
+                        }
                         let kept = mine
                             || match &header {
                                 Some(h) => sibling_kept(tx, account, h, label)?,
@@ -352,7 +366,7 @@ fn apply_and_queue_in_tx(
                 }
             }
         }
-        kept.push((*m, kept_here, kept_header));
+        kept.push((*m, kept_here, kept_header, mirrored));
     }
     Ok(if kept.is_empty() {
         None
@@ -373,10 +387,18 @@ fn apply_and_queue_in_tx(
         let op = tx.last_insert_rowid();
         let mut insert = tx.prepare(
             "INSERT OR IGNORE INTO pending_op_messages \
-                 (op_id, message_id, uid, kept_here, kept_header) VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (op_id, message_id, uid, kept_here, kept_header, in_mirror) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for (m, kept_here, kept_header) in &kept {
-            insert.execute(params![op, m.message_id.0, m.uid, kept_here, kept_header])?;
+        for (m, kept_here, kept_header, mirrored) in &kept {
+            insert.execute(params![
+                op,
+                m.message_id.0,
+                m.uid,
+                kept_here,
+                kept_header,
+                mirrored
+            ])?;
         }
         Some(OpId(op))
     })
@@ -637,20 +659,42 @@ fn kept_on_device(
 }
 
 /// What queued op `op` recorded for `message` (#999): whether its colour was
-/// kept on this device, and its Message-ID.
+/// kept on this device, its Message-ID, and whether the keyword was in the
+/// server mirror (#1053; true for a record from before 0038, today's behaviour).
 fn op_record(
     tx: &Transaction<'_>,
     op: i64,
     message: MessageId,
-) -> Result<(bool, Option<String>), StoreError> {
+) -> Result<(bool, Option<String>, bool), StoreError> {
     Ok(tx
         .query_row(
-            "SELECT kept_here, kept_header FROM pending_op_messages WHERE op_id = ?1 AND message_id = ?2",
+            "SELECT kept_here, kept_header, in_mirror FROM pending_op_messages \
+             WHERE op_id = ?1 AND message_id = ?2",
             params![op, message.0],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .unwrap_or((false, None)))
+        .unwrap_or((false, None, true)))
+}
+
+/// Whether `m`'s server mirror (`keywords_json`) holds `label` (#1053).
+fn in_mirror(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    m: OpMessage,
+    label: ColourLabel,
+) -> Result<bool, StoreError> {
+    let found: Option<bool> = tx
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM json_each(keywords_json) \
+                 WHERE lower(value) = lower(?4)) FROM messages {SAME_MESSAGE}"
+            ),
+            params![m.message_id.0, folder.0, m.uid, label.keyword()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or(false))
 }
 
 /// `m`'s Message-ID, when it has one.
@@ -747,11 +791,20 @@ fn revert_local(
     // recorded one (#999). Every caller reverts before it deletes the op's
     // message row, so the record is still there.
     if let OpKind::RemoveKeyword(label) = kind {
-        let back = apply_local(tx, OpKind::AddKeyword(label), folder, m)?;
         // This op's record, not the newest clear's (#999 self-review), with its
         // Message-ID, so the other copies get it back even when this row is
-        // gone (#1027 review).
-        let (kept_here, kept_header) = op_record(tx, op, m.message_id)?;
+        // gone (#1027 review), and where the keyword was (#1053): the server
+        // mirror gets it back only if it had it.
+        let (kept_here, kept_header, was_mirrored) = op_record(tx, op, m.message_id)?;
+        let back = if was_mirrored {
+            apply_local(tx, OpKind::AddKeyword(label), folder, m)?
+        } else {
+            tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM messages {SAME_MESSAGE})"),
+                params![m.message_id.0, folder.0, m.uid],
+                |r| r.get(0),
+            )?
+        };
         if kept_here {
             match kept_header {
                 Some(header) => {
