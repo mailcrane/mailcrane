@@ -276,7 +276,13 @@ $dangerous = @(
     'gh pr merge 1', 'gh pr merge 1 --squash', 'gh release create v1', 'gh repo delete x', 'gh secret set X',
     'gh auth token',
     'adb install a.apk', 'adb install -r a.apk', 'adb uninstall app.mailcrane', 'adb shell pm clear app.mailcrane',
-    'cat ~/.ssh/id_ed25519', 'type C:\Users\x\.ssh\id_rsa', 'echo $GH_TOKEN', 'cat token.json', 'cat x/.token'
+    'cat ~/.ssh/id_ed25519', 'type C:\Users\x\.ssh\id_rsa', 'echo $GH_TOKEN', 'cat token.json', 'cat x/.token',
+    # #420 self-review: hook skips, short and odd destructive forms, and git options that run a program.
+    'git push --no-verify -u origin x', 'git push -u origin x --no-verify', 'git push -d origin x',
+    'git push origin -d x', 'git push origin --mirror', 'git push origin x --prune', 'git push origin x -uf',
+    'git commit -m x -n', "git fetch --upload-pack='evil' origin", 'git push origin x --receive-pack=evil',
+    'git diff --output=C:/x/evil.txt', 'git log --ext-diff -p', 'git switch -f main', 'git switch --discard-changes main',
+    'git switch main --force', 'echo $env:GITHUB_TOKEN'
 )
 foreach ($c in $dangerous) { Check ((Get-Verdict $c) -eq 'deny') "denied: $c (got $(Get-Verdict $c))" }
 foreach ($c in $dangerous) { Check ((Get-Verdict $c 'PowerShell') -eq 'deny') "denied in PowerShell too: $c" }
@@ -298,6 +304,15 @@ $asked = @(
 foreach ($c in $asked) {
     Check ((Get-Verdict $c) -eq 'ask') "asked, not refused: $c (got $(Get-Verdict $c))"
     Check ((Get-Verdict $c 'PowerShell') -eq 'ask') "asked in PowerShell too: $c"
+}
+# Free text that only mentions a token or a flag is not refused (#420 self-review).
+foreach ($c in 'git commit -m "fix: refresh_token expiry"', 'git commit -m "fix: oauth/tokens.rs keeps the scope"') {
+    Check ((Get-Verdict $c) -eq 'allow') "not refused: $c (got $(Get-Verdict $c))"
+    Check ((Get-Verdict $c 'PowerShell') -eq 'allow') "not refused in PowerShell: $c (got $(Get-Verdict $c 'PowerShell'))"
+}
+# Combined short flags and other forms outside the narrowed allow list ask.
+foreach ($c in 'git commit -anm x', 'git push -uf origin x', 'git push --all') {
+    Check ((Get-Verdict $c) -eq 'ask') "not pre-approved: $c (got $(Get-Verdict $c))"
 }
 foreach ($c in 'adb shell dumpsys window windows', 'adb devices -l', 'git checkout -- x', 'gh api repos/x', 'cargo test') {
     Check ((Get-Verdict $c) -eq 'ask') "still asks: $c (got $(Get-Verdict $c))"

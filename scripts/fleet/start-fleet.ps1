@@ -221,11 +221,12 @@ function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $Pr
 # Single-quoted for the window's script.
 function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "''") + "'" }
 
-# The seats' pre-approved commands (#420): $ListFile's allow and deny lists added to $Settings'
-# permissions.allow / permissions.deny. Only for a seat worktree's settings.local.json, never the main
+# The seats' pre-approved commands (#420): $ListFile's allow, ask and deny lists added to $Settings'
+# permissions.allow / ask / deny. Only for a seat worktree's settings.local.json, never the main
 # checkout's or the lead's, so contributors who are people get no pre-approval. What's there stays, in its
-# order, and a pattern already there isn't added again, so a second run changes nothing. Deny wins over allow
-# in Claude Code, which is how the destructive forms of an allowed prefix (git push --force) stay asking.
+# order, and a pattern already there isn't added again, so a second run changes nothing. Claude Code checks
+# deny, then ask, then allow: the destructive forms of an allowed prefix (git push --force) are refused, and an
+# ask rule (a lease push) prompts though an allow rule matches.
 # A missing or unreadable list file adds nothing, with a warning: a seat then asks as before.
 function Add-SeatPermissions($Settings, [string] $ListFile) {
     if (-not ($ListFile -and (Test-Path -LiteralPath $ListFile))) {
