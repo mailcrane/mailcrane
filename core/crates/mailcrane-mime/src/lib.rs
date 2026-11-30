@@ -15,6 +15,7 @@ pub mod filename;
 mod headers;
 pub mod limits;
 mod model;
+pub mod org;
 pub mod richtext;
 mod sanitize;
 mod snippet;

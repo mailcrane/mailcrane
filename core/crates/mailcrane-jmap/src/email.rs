@@ -534,4 +534,40 @@ mod tests {
         };
         assert_eq!(download_url(&plain, "b"), Err(JmapError::InvalidUrl));
     }
+
+    /// #1169: a download or upload template on another registrant under a
+    /// multi-part suffix is refused; the same registrant's is allowed.
+    #[test]
+    fn templates_stay_with_the_registrant() {
+        let session = Session {
+            api_url: url::Url::parse("https://api.example.com.pl/jmap/").expect("url"),
+            download_url: "https://blobs.other.com.pl/{blobId}".into(),
+            upload_url: "https://blobs.other.com.pl/up/".into(),
+            username: String::new(),
+            mail_account_id: "A1".into(),
+            state: String::new(),
+            max_objects_in_get: None,
+        };
+        assert_eq!(download_url(&session, "b"), Err(JmapError::InvalidUrl));
+        assert_eq!(
+            same_org_url(&session, &session.upload_url),
+            Err(JmapError::InvalidUrl)
+        );
+        let uk = Session {
+            api_url: url::Url::parse("https://api.example.co.uk/jmap/").expect("url"),
+            download_url: "https://x.other.co.uk/{blobId}".into(),
+            ..session.clone()
+        };
+        assert_eq!(download_url(&uk, "b"), Err(JmapError::InvalidUrl));
+        let own = Session {
+            download_url: "https://blobs.example.co.uk/{blobId}".into(),
+            upload_url: "https://blobs.example.co.uk/up/".into(),
+            ..uk
+        };
+        assert_eq!(
+            download_url(&own, "b").expect("same registrant").as_str(),
+            "https://blobs.example.co.uk/b"
+        );
+        assert!(same_org_url(&own, &own.upload_url).is_ok());
+    }
 }

@@ -245,18 +245,24 @@ async fn send_inner(
     })
 }
 
-/// A GET that follows up to three redirects to other `https:` URLs. The
-/// credentials go along only to the same host or a subdomain of the same
-/// organisation's domain (the last two labels), never to an unrelated host.
+/// Whether a request to `to` may carry the credentials meant for `origin`:
+/// only within the same organisational domain ([`org`]), so never to another
+/// registrant under a multi-part suffix such as `co.uk` (#1169).
+pub(crate) fn sends_credentials(origin: &url::Url, to: &url::Url) -> bool {
+    org(to.host_str().unwrap_or_default()) == org(origin.host_str().unwrap_or_default())
+}
+
+/// A GET that follows up to three redirects to other `https:` URLs. Each hop
+/// is checked again: the credentials go along only to the same organisation
+/// ([`sends_credentials`]), never to an unrelated host.
 pub(crate) async fn get_following(
     url: &url::Url,
     auth: &Auth,
     config: &ClientConfig,
 ) -> Result<(url::Url, Vec<u8>), JmapError> {
     let mut current = url.clone();
-    let origin = org(url.host_str().unwrap_or_default());
     for _ in 0..=MAX_REDIRECTS {
-        let same_org = org(current.host_str().unwrap_or_default()) == origin;
+        let same_org = sends_credentials(url, &current);
         let r = send(
             Method::GET,
             &current,
@@ -282,12 +288,11 @@ pub(crate) async fn get_following(
     Err(JmapError::Http(310))
 }
 
-/// The last two labels of a host (`api.fastmail.com` → `fastmail.com`).
+/// The organisational domain of a host (`api.fastmail.com` → `fastmail.com`,
+/// `api.example.co.uk` → `example.co.uk`), failing closed under a multi-part
+/// public suffix (#1169; the shared [`crate::org::org_domain`]).
 pub(crate) fn org(host: &str) -> String {
-    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
-    labels[labels.len().saturating_sub(2)..]
-        .join(".")
-        .to_ascii_lowercase()
+    crate::org::org_domain(host)
 }
 
 /// Standard base64 with padding (RFC 4648 §4).
@@ -362,5 +367,57 @@ mod tests {
         assert_eq!(org("api.fastmail.com"), "fastmail.com");
         assert_eq!(org("fastmail.com."), "fastmail.com");
         assert_eq!(org("localhost"), "localhost");
+    }
+
+    fn u(s: &str) -> url::Url {
+        url::Url::parse(s).expect("url")
+    }
+
+    /// #1169: a redirect to another registrant under a multi-part suffix
+    /// gets no `Authorization` header; the same registrant does.
+    #[test]
+    fn credentials_stay_with_the_registrant() {
+        let api = u("https://api.example.co.uk/.well-known/jmap");
+        assert!(!sends_credentials(&api, &u("https://x.other.co.uk/jmap")));
+        assert!(!sends_credentials(&api, &u("https://co.uk/jmap")));
+        assert!(sends_credentials(&api, &u("https://blobs.example.co.uk/x")));
+        assert!(sends_credentials(&api, &u("https://example.co.uk/x")));
+        let pl = u("https://api.example.com.pl/");
+        assert!(!sends_credentials(&pl, &u("https://blobs.other.com.pl/")));
+        assert!(sends_credentials(&pl, &u("https://blobs.example.com.pl/")));
+        // IP hosts are whole: 10.0.0.1 and 192.168.0.1 don't share "0.1".
+        assert!(!sends_credentials(
+            &u("https://10.0.0.1/"),
+            &u("https://192.168.0.1/")
+        ));
+        assert!(sends_credentials(
+            &u("https://api.fastmail.com/"),
+            &u("https://www.fastmail.com/")
+        ));
+    }
+
+    proptest::proptest! {
+        /// #1169: for every multi-part suffix S and labels a != b, x.a.S and
+        /// y.b.S are different organisations, and x.a.S is a.S's.
+        #[test]
+        fn registrants_under_a_suffix_differ(
+            i in 0usize..64,
+            a in "[a-z0-9]{1,12}",
+            b in "[a-z0-9]{1,12}",
+            x in "[a-z0-9]{1,12}",
+            y in "[a-z0-9]{1,12}",
+        ) {
+            let listed = crate::org::TWO_LABEL_SUFFIXES;
+            let generic = crate::org::GENERIC_SECOND_LABELS;
+            let s = if i < listed.len() {
+                listed[i].to_owned()
+            } else {
+                format!("{}.pl", generic[i % generic.len()])
+            };
+            proptest::prop_assert_eq!(org(&format!("{x}.{a}.{s}")), format!("{a}.{s}"));
+            if a != b {
+                proptest::prop_assert_ne!(org(&format!("{x}.{a}.{s}")), org(&format!("{y}.{b}.{s}")));
+            }
+        }
     }
 }

@@ -12,7 +12,11 @@ pub mod actions;
 pub mod email;
 mod error;
 mod http;
+// One copy of the organisational-domain lists, shared with mailcrane-mime
+// without a dependency on it (#1169).
 pub mod mailbox;
+#[path = "../../mailcrane-mime/src/org.rs"]
+mod org;
 pub mod push;
 pub mod request;
 pub mod session;
