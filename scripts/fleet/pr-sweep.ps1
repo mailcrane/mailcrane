@@ -100,6 +100,11 @@ heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass t
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
 
+.PARAMETER NoBoardSync
+Don't run schedule-kick.ps1 (#1166). Without it, a table sweep on this machine dispatches board-sync.yml,
+advisories.yml or nightly.yml when GitHub dropped their scheduled runs (a BOARD-SYNC, ADVISORIES or NIGHTLY
+row says so); it's never run with -Json, -Out json, -Report or in GitHub Actions.
+
 .PARAMETER NoBoard
 Leave the organisation's project board out of the query (GITHUB_TOKEN can't read it) and so the seat
 and board-gap tables, which need it: `seats` and `boardGaps` are empty, not every seat shown idle.
@@ -122,6 +127,8 @@ param(
     # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoDisk,
     [double] $DiskFreeGB = -1,
+    # Skip the schedule kick (schedule-kick.ps1, #1166). It's skipped anyway with -Json, -Out json, -Report and in CI.
+    [switch] $NoBoardSync,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach'),
     [string] $ProcessFile,
     [string] $SeatStateFile
@@ -1155,6 +1162,14 @@ if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -
     # 10 is low; any other failure is the check itself breaking, shown as such rather than as a silent flag.
     if ($diskCode -eq 10) { $diskLow = $true }
     elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
+}
+# Dropped schedules (#1166): board-sync, advisories or the nightly dispatched when GitHub skipped their cron.
+# Only a table sweep on this machine; a failure is a warning row, never a failed sweep.
+if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS) {
+    $kickOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'schedule-kick.ps1') -Repo $Repo
+    $kickCode = $LASTEXITCODE
+    $kickOut | ForEach-Object { Write-Output $_ }
+    if ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep." }
 }
 Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0) { exit 1 }
