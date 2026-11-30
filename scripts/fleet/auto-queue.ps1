@@ -63,8 +63,9 @@ query($o: String!, $n: String!) {
   repository(owner: $o, name: $n) {
     pullRequests(states: OPEN, labels: ["fleet"], first: 100) {
       nodes {
-        number baseRefName headRefOid isDraft
+        id number baseRefName headRefOid isDraft
         labels(first: 30) { nodes { name } }
+        files(first: 100) { nodes { path } }
         mergeQueueEntry { state }
         autoMergeRequest { enabledAt }
         timelineItems(last: 5, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
@@ -111,6 +112,40 @@ function Add-HeadNote([int] $Number, [string] $Head, [string] $Reason) {
     Add-Comment $Number "**auto-queue:** cleared at $($Head.Substring(0, 7)), but not queued: $Reason It's tried again on every run; this note isn't repeated for this head (#871).`n`n$marker"
 }
 
+# Why a PR that's queued or armed for auto-merge mustn't stay so, or $null (#1111): review's clearance and,
+# for an android/ diff, QA's pass must be on its current head, as merge.ps1 checked them on the head it
+# queued. A later head (a merge of main) keeps auto-merge armed; this re-checks it every run, as a backstop
+# for the head-moved job, and ci-ok's queue gate is the last word. A file list of 100 may be cut short, so
+# it counts as touching android/.
+function Get-ArmedProblem($Pr) {
+    $short = "$($Pr.headRefOid)".Substring(0, 7)
+    if (-not (Get-ReviewClearance $Repo $Pr.headRefOid $account)) { return "review hasn't cleared its head $short" }
+    $paths = @($Pr.files.nodes | ForEach-Object { "$($_.path)" })
+    $android = $paths.Count -ge 100 -or @($paths | Where-Object { $_ -like 'android/*' }).Count -gt 0
+    if ($android -and -not (Get-QaPass $Repo $Pr.headRefOid $account)) { return "QA hasn't passed its head $short" }
+    return $null
+}
+
+# Takes a PR out of auto-merge and the queue, with one note per head (#1111). The note's marker only stops a
+# repeat (rule 96).
+function Clear-Armed($Pr, [string] $Why) {
+    $n = $Pr.number
+    if ($Pr.autoMergeRequest -and $null -eq (Invoke-Gh @('pr', 'merge', "$n", '--repo', $Repo, '--disable-auto'))) {
+        Write-Output "auto-queue: #$n | can't turn auto-merge off."; $script:errors++
+    }
+    if ($Pr.mergeQueueEntry) {
+        $mutation = 'mutation($id: ID!) { dequeuePullRequest(input: { id: $id }) { clientMutationId } }'
+        if ($null -eq (Invoke-Gh @('api', 'graphql', '-f', "query=$mutation", '-f', "id=$($Pr.id)"))) {
+            Write-Output "auto-queue: #$n | can't take it out of the queue."; $script:errors++
+        }
+    }
+    $marker = "<!-- auto-queue-disarmed $($Pr.headRefOid) -->"
+    $raw = Invoke-Gh @('pr', 'view', "$n", '--repo', $Repo, '--json', 'comments')
+    if ($null -eq $raw) { return }
+    if (@((($raw | ConvertFrom-Json).comments) | Where-Object { "$($_.body)".Contains($marker) }).Count -gt 0) { return }
+    Add-Comment $n "**auto-queue:** new head $("$($Pr.headRefOid)".Substring(0, 7)): $Why, so auto-merge is off and it's out of the queue until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).`n`n$marker"
+}
+
 $errors = 0
 # One row per PR not queued, for the job summary: the coach counts refusals per PR from it (#871).
 $notQueued = New-Object System.Collections.Generic.List[string]
@@ -122,7 +157,14 @@ foreach ($pr in ($prs | Sort-Object number)) {
     if ($labels -notcontains 'fleet') { Write-Output "auto-queue: #$n skipped: no fleet label."; continue }
     $hold = @($labels | Where-Object { $_ -in 'wip', 'hold' })
     if ($hold.Count -gt 0) { Write-Output "auto-queue: #$n skipped: labelled $($hold -join ', ')."; continue }
-    if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) { Write-Output "auto-queue: #$n skipped: already queued."; continue }
+    if ($pr.mergeQueueEntry -or $pr.autoMergeRequest) {
+        # Re-checked on its current head, not skipped (#1111).
+        $why = Get-ArmedProblem $pr
+        if (-not $why) { Write-Output "auto-queue: #$n skipped: already queued."; continue }
+        Write-Output "auto-queue: #$n disarmed: $why."
+        if (-not $DryRun) { Clear-Armed $pr $why }
+        continue
+    }
     # A draft can't be queued; it isn't worth a status lookup.
     if ($pr.isDraft) { continue }
 

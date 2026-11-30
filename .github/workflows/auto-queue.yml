@@ -1,11 +1,16 @@
 # Queues a fleet PR as soon as review has cleared its head and every merge
 # guard passes, so a green, cleared PR doesn't wait for the lead (#690).
 #
-#   uncleared  A push to a PR makes its clearance stale: it removes the
-#              `review-cleared` label. Built-in token, nothing checked out.
+#   head-moved A push to a fleet PR makes its clearance and QA pass stale
+#              (#1111): it removes the `review-cleared` label, turns
+#              auto-merge off and takes the PR out of the merge queue, with
+#              one note per head. Nothing checked out. auto-queue re-queues it
+#              once review (and QA, for android/) cover the new head.
 #   queue      Runs scripts/fleet/auto-queue.ps1 from main: for each open PR
 #              with `review-cleared`, it checks the fleet label, no wip/hold,
-#              not already queued, review's `mailbot-review/cleared` commit
+#              not already queued (a queued or armed PR is re-checked on its
+#              current head and disarmed if it lost review or QA, #1111),
+#              review's `mailbot-review/cleared` commit
 #              status on the current head (only a writer can set one; a
 #              comment on this public repository proves nothing), no
 #              merge-queue removal since that clearance, and closed "Depends
@@ -32,7 +37,8 @@ name: Auto-queue
 
 on:
   # The trigger has to see label events on PRs. It checks out no PR code and
-  # runs nothing from the PR (see above); the uncleared job only edits a label.
+  # runs nothing from the PR (see above); the head-moved job only edits a
+  # label, turns auto-merge off, dequeues and comments.
   pull_request_target: # zizmor: ignore[dangerous-triggers]
     types: [labeled, synchronize]
   # Review sets mailbot-review/cleared with the fleet's own token, so this fires.
@@ -47,22 +53,75 @@ on:
 permissions: {}
 
 jobs:
-  uncleared:
+  head-moved:
     if: >-
       github.event_name == 'pull_request_target' &&
       github.event.action == 'synchronize' &&
-      contains(github.event.pull_request.labels.*.name, 'review-cleared')
+      contains(github.event.pull_request.labels.*.name, 'fleet')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      # The label and the note. Turning auto-merge off and dequeuing use the
+      # app's token below (the queue job's), not a wider built-in one.
       pull-requests: write
+    env:
+      HAS_APP_KEY: ${{ secrets.ROADMAP_APP_PRIVATE_KEY != '' }}
     steps:
+      - name: Get the roadmap app's token
+        id: app
+        if: vars.ROADMAP_APP_ID != '' && env.HAS_APP_KEY == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.ROADMAP_APP_ID }}
+          private-key: ${{ secrets.ROADMAP_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # merge.ps1 queued (or armed) the head review and QA covered; a later
+      # push keeps auto-merge armed, so it's turned off here and the PR taken
+      # out of the queue until they cover the new head (#1111). ci-ok's queue
+      # gate stops it in any case; this makes that rare. Data only: the PR's
+      # state is read through the API, nothing is checked out or run.
       - name: A new head isn't cleared yet
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
           PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          CLEARED: ${{ contains(github.event.pull_request.labels.*.name, 'review-cleared') }}
           REPO: ${{ github.repository }}
-        run: gh pr edit "$PR" --repo "$REPO" --remove-label review-cleared
+        run: |
+          set -euo pipefail
+          if [ "$CLEARED" = true ]; then
+            gh pr edit "$PR" --repo "$REPO" --remove-label review-cleared
+          fi
+          owner="${REPO%%/*}"; name="${REPO#*/}"
+          state=$(gh api graphql -f query='query($o: String!, $n: String!, $p: Int!) { repository(owner: $o, name: $n) { pullRequest(number: $p) { id autoMergeRequest { enabledAt } mergeQueueEntry { state } } } }' \
+            -f o="$owner" -f n="$name" -F p="$PR" --jq '.data.repository.pullRequest')
+          id=$(jq -r .id <<< "$state")
+          armed=$(jq -r '.autoMergeRequest != null' <<< "$state")
+          queued=$(jq -r '.mergeQueueEntry != null' <<< "$state")
+          echo "#$PR head ${HEAD:0:7}: armed=$armed queued=$queued"
+          if [ "$armed" != true ] && [ "$queued" != true ]; then exit 0; fi
+          if [ -z "$APP_TOKEN" ]; then
+            echo "::warning::#$PR is armed or queued on a new head, but without the app's token it can't be disarmed here; ci-ok's queue gate and auto-queue's re-check still stop it (#1111)."
+            exit 0
+          fi
+          did=""
+          if [ "$armed" = true ]; then
+            GH_TOKEN="$APP_TOKEN" gh pr merge "$PR" --repo "$REPO" --disable-auto && did="auto-merge off"
+          fi
+          if [ "$queued" = true ]; then
+            GH_TOKEN="$APP_TOKEN" gh api graphql -f query='mutation($id: ID!) { dequeuePullRequest(input: { id: $id }) { clientMutationId } }' -f id="$id" >/dev/null \
+              && did="${did:+$did, }out of the queue"
+          fi
+          [ -n "$did" ] || exit 1
+          # One note per head; the marker only stops a repeat (rule 96).
+          marker="<!-- auto-queue-head-moved $HEAD -->"
+          if gh pr view "$PR" --repo "$REPO" --json comments --jq '.comments[].body' | grep -qF "$marker"; then exit 0; fi
+          gh pr comment "$PR" --repo "$REPO" --body "**auto-queue:** new head ${HEAD:0:7}; $did until review and QA cover it. auto-queue re-queues it by itself (#1111, #690).
+
+          $marker"
 
   queue:
     if: >-
