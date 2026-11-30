@@ -5,23 +5,49 @@
 # Run it ON THE PR'S BRANCH (the ref matters):
 #   gh workflow run record-goldens.yml --ref <pr-branch>
 #
+# Compare mode (QA-2, #1081) records nothing: it renders the PR's screens against
+# main's goldens (at the branch's merge-base with main, so main's later changes
+# don't show) and uploads only the screens that changed, as before/after
+# images, so QA can judge a visual-only change without an emulator session:
+#   gh workflow run record-goldens.yml --ref <pr-branch> -f compare=true -f pr=<number>
+# Each image in the `golden-compare` artifact is named main_vs_pr_<screen>.png and
+# shows three panels labelled Reference (main's golden), Diff, and New (this PR).
+# No image means nothing visual changed. QA downloads it with
+#   gh run download <run id> -n golden-compare -D .worktrees/qa-artifacts/<pr>-<sha7>-goldens
+# and posts the images with qa-shots.ps1 after its dry-run review (#915, #936).
+# Run on demand only, by QA or the lead: never per push (#474 rule 130). Its run
+# is named "Compare goldens", which push-goldens.yml skips.
+#
 # Why on the branch, not on main: a run's caches belong to its ref. A run on main
 # that builds a PR's code could write main's caches (the PR's Gradle reaches the
 # runner's cache token), and main's CI and debug-latest would restore them. On the
 # PR's branch the caches are the branch's own. This job has no secrets and only
 # contents: read, and it refuses to run on main.
 #
-# It records the goldens and uploads them as the `goldens` artifact; nothing is
-# pushed from here.
+# It records the goldens and uploads them as the `goldens` artifact (or the
+# compare images as `golden-compare`); nothing is pushed from here.
 name: Record goldens
+# push-goldens.yml skips a run by this exact name: change both together.
+run-name: ${{ inputs.compare && 'Compare goldens' || 'Record goldens' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      compare:
+        description: Compare the PR's screens with main's goldens instead of recording (#1081)
+        type: boolean
+        default: false
+      pr:
+        description: The PR number this branch must belong to (optional; QA passes it so the wrong branch fails)
+        type: string
+        default: ''
 
 permissions: {}
 
 concurrency:
-  group: record-goldens-${{ github.ref }}
+  # GitHub keeps one pending run per group, so the mode is in the key: a QA
+  # compare never cancels a queued recording, nor the other way round.
+  group: record-goldens-${{ github.ref }}-${{ inputs.compare && 'compare' || 'record' }}
   cancel-in-progress: false
 
 env:
@@ -43,29 +69,106 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BRANCH: ${{ github.ref_name }}
+          WANT_PR: ${{ inputs.pr }}
         run: |
           set -eu
-          n="$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number,isCrossRepository,labels \
-            --jq '[.[] | select(.isCrossRepository == false and ([.labels[].name] | index("fleet") != null))] | length')"
-          [ "$n" = 1 ] || { echo "::error::$BRANCH isn't the branch of exactly one open fleet PR from this repository."; exit 1; }
+          prs="$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number,isCrossRepository,labels \
+            --jq '[.[] | select(.isCrossRepository == false and ([.labels[].name] | index("fleet") != null)) | .number]')"
+          [ "$(jq length <<< "$prs")" = 1 ] || { echo "::error::$BRANCH isn't the branch of exactly one open fleet PR from this repository."; exit 1; }
+          if [ -n "$WANT_PR" ]; then
+            have="$(jq -r '.[0]' <<< "$prs")"
+            [ "$WANT_PR" = "$have" ] || { echo "::error::$BRANCH is the branch of #$have, not of the requested PR."; exit 1; }
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Compare mode needs main's history for the merge-base.
+          fetch-depth: ${{ inputs.compare && '0' || '1' }}
 
       - uses: ./.github/actions/android-setup
         with:
           cache-key: record-goldens
 
       - name: Record the goldens
+        if: ${{ !inputs.compare }}
         working-directory: android
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
         run: ./gradlew --no-daemon :app:recordRoborazziDebug
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.compare }}
         with:
           name: goldens
           path: android/app/src/test/screenshots/*.png
           retention-days: 3
           if-no-files-found: error
+
+      # Compare mode (#1081). The reference is main's goldens at the commit the
+      # branch is based on (the merge-base), read with git as data only (PNGs,
+      # nothing runs), so a screen main changed after the branch point isn't
+      # shown as the PR's change.
+      - name: Compare the PR's screens with main's goldens
+        if: ${{ inputs.compare }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+        run: |
+          set -eu
+          shots=android/app/src/test/screenshots
+          base="$(git merge-base origin/main HEAD)"
+          main_names="$(git ls-tree --name-only "$base" -- "$shots/" | sed -n 's|.*/\([^/]*\)\.png$|\1|p' | sort)"
+          [ -n "$main_names" ] || { echo "::error::main has no goldens under $shots at ${base:0:7}: nothing to compare with."; exit 1; }
+          pr_names="$(find "$shots" -maxdepth 1 -name '*.png' -printf '%f\n' | sed 's/\.png$//' | sort)"
+          # The PR's own goldens go: a screen main has no golden for comes out with an empty Reference.
+          rm -f "$shots"/*.png
+          while IFS= read -r name; do
+            git show "$base:$shots/$name.png" > "$shots/$name.png"
+          done <<< "$main_names"
+          (cd android && ./gradlew --no-daemon :app:compareRoborazziDebug)
+          # Roborazzi writes <screen>_compare.png only for a screen that differs from its golden.
+          out="$RUNNER_TEMP/golden-compare"
+          mkdir -p "$out"
+          odd=0
+          while IFS= read -r -d '' f; do
+            screen="$(basename "$f" _compare.png)"
+            if printf '%s' "$screen" | grep -Eq '^[a-z0-9_]+$'; then
+              cp "$f" "$out/main_vs_pr_$screen.png"
+            else
+              echo "::warning::left out $f: not a plain screen name"
+              odd=$((odd + 1))
+            fi
+          done < <(find android/app/build/outputs/roborazzi -name '*_compare.png' -print0 2>/dev/null)
+          n="$(find "$out" -name '*.png' | wc -l)"
+          # A screen the PR stopped rendering leaves no image: main has its golden, the PR's goldens don't.
+          removed="$(comm -23 <(printf '%s\n' "$main_names") <(printf '%s\n' "$pr_names") | sed '/^$/d')"
+          {
+            echo "### Golden compare for ${GITHUB_SHA:0:7} against main at ${base:0:7}"
+            if [ "$n" = 0 ] && [ "$odd" = 0 ] && [ -z "$removed" ]; then
+              echo "No screen differs from main's goldens: nothing visual changed, and no artifact is uploaded."
+            else
+              if [ "$n" != 0 ]; then
+                echo "$n screen(s) differ from main's goldens. Each image: **Reference** = main, **Diff**, **New** = this PR."
+                echo
+                find "$out" -name '*.png' -printf '%f\n' | sort | sed 's/^main_vs_pr_\(.*\)\.png$/- `\1`/'
+              fi
+              if [ "$odd" != 0 ]; then
+                echo
+                echo "**$odd changed screen(s) were left out** because their names aren't plain (see the run's warnings): check them on the emulator."
+              fi
+              if [ -n "$removed" ]; then
+                echo
+                echo "**Main has goldens this PR's goldens don't** (a screen removed or renamed): check that it's meant."
+                printf '%s\n' "$removed" | sed 's/^\(.*\)$/- `\1`/'
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$n screen(s) differ from main, $odd left out, $(printf '%s' "$removed" | grep -c . || true) removed"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.compare }}
+        with:
+          name: golden-compare
+          path: ${{ runner.temp }}/golden-compare/*.png
+          retention-days: 3
+          if-no-files-found: ignore

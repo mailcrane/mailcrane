@@ -2,7 +2,9 @@ package app.mailcrane.oauth
 
 import android.app.Application
 import android.net.Uri
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -13,6 +15,11 @@ import org.robolectric.annotation.Config
 // A plain Application: the app's own loads the native core, which unit tests don't have.
 @Config(sdk = [35], application = Application::class)
 class OAuthSignInTest {
+    @org.junit.After
+    fun resetOAuth() =
+        app.mailcrane.oauth.OAuthSignIn
+            .resetForTest()
+
     @Test
     fun onlyOurRedirectIsAccepted() {
         assertTrue(OAuthSignIn.isRedirect(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=b")))
@@ -25,5 +32,79 @@ class OAuthSignInTest {
     fun theRedirectUriIsAPrivateUseScheme() {
         // RFC 8252 §7.1: reverse domain of the app, single slash.
         assertTrue(OAuthSignIn.isRedirect(Uri.parse(OAuthSignIn.REDIRECT_URI)))
+    }
+
+    // #1150: a result is held until the screen that asked for it takes it, exactly once.
+    private var now = 0L
+
+    private fun fresh(owner: String?): Long {
+        OAuthSignIn.clock = { now }
+        return OAuthSignIn.begin(owner)
+    }
+
+    @Test
+    fun aResultWithNoScreenCollectingIsTakenByTheNextOne() {
+        // 1: reported while the screen was recreated; the new screen takes it once.
+        val attempt = fresh("setup-x")
+        OAuthSignIn.report(OAuthResult.SignedIn("x"), attempt)
+        val pending = OAuthSignIn.pending.value
+        assertEquals(OAuthResult.SignedIn("x"), pending?.result)
+        assertEquals(OAuthResult.SignedIn("x"), OAuthSignIn.take(attempt, "setup-x"))
+        assertNull("exactly once", OAuthSignIn.take(attempt, "setup-x"))
+    }
+
+    @Test
+    fun theOwnerIsRespected() {
+        // 2: account 7's result isn't setup's (no owner), and stays for account 7.
+        val attempt = fresh("account-7")
+        OAuthSignIn.report(OAuthResult.SignedIn("y"), attempt)
+        assertNull(OAuthSignIn.take(attempt, null))
+        assertEquals(OAuthResult.SignedIn("y"), OAuthSignIn.take(attempt, "account-7"))
+    }
+
+    @Test
+    fun aResultForAnOlderSignInIsDropped() {
+        // 3: a new sign-in clears the old one's result, and a late report for it lands nowhere.
+        val first = fresh(null)
+        val second = OAuthSignIn.begin(null)
+        OAuthSignIn.report(OAuthResult.SignedIn("late"), first)
+        assertNull(OAuthSignIn.pending.value)
+        assertNull(OAuthSignIn.take(second, null))
+        OAuthSignIn.report(OAuthResult.SignedIn("mine"), second)
+        assertEquals(OAuthResult.SignedIn("mine"), OAuthSignIn.take(second, null))
+    }
+
+    @Test
+    fun returnedNeverReplacesTheFinalResult() {
+        // 4: Returned then SignedIn ends on SignedIn; a late Returned doesn't undo it.
+        val attempt = fresh(null)
+        OAuthSignIn.report(OAuthResult.Returned, attempt)
+        OAuthSignIn.report(OAuthResult.SignedIn("z"), attempt)
+        OAuthSignIn.report(OAuthResult.Returned, attempt)
+        assertEquals(OAuthResult.SignedIn("z"), OAuthSignIn.take(attempt, null))
+    }
+
+    @Test
+    fun aRedirectIsCreditedToTheSignInItsStateBelongsTo() {
+        // #1150 self-review: an older tab's redirect is that sign-in's, not whichever started last.
+        val first = OAuthSignIn.begin(null, "state-setup")
+        val second = OAuthSignIn.begin("sign-in-again-7", "state-7")
+        val setupTab = OAuthSignIn.attemptFor(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=state-setup"))
+        assertEquals(first, setupTab?.first)
+        assertNull(setupTab?.second)
+        val accountTab = OAuthSignIn.attemptFor(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=state-7"))
+        assertEquals(second, accountTab?.first)
+        assertEquals("sign-in-again-7", accountTab?.second)
+        assertNull(OAuthSignIn.attemptFor(Uri.parse("app.mailcrane:/oauth2redirect?code=a&state=forged")))
+    }
+
+    @Test
+    fun aResultNotTakenInTenMinutesIsGone() {
+        // 5: the result expires.
+        val attempt = fresh(null)
+        OAuthSignIn.report(OAuthResult.SignedIn("old"), attempt)
+        now += OAuthSignIn.PENDING_TTL_MS + 1
+        assertNull(OAuthSignIn.take(attempt, null))
+        assertNull(OAuthSignIn.pending.value)
     }
 }
