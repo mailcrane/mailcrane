@@ -17,7 +17,7 @@ name: self-review
 # the same file). Read-only token; it writes nothing.
 
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] main's scripts only; nothing from the PR is checked out or run (body, labels and files are read with gh as data)
     types: [opened, edited, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
 
 permissions: {}
