@@ -652,11 +652,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # Each test in its own process with a 5-minute limit (#1128): a hang ends there, names itself and
+      # Each test in its own process with a 5-minute limit, and the run ends by 13 minutes, inside the job's
+      # 15 (#1128): a hang ends there, names itself and
       # fails, and the job still finishes with its log (#1122's hang left none).
       - name: Fleet script tests
         shell: powershell
-        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300
+        run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780
 
   # Fast fail (#842, #1108): when a build job fails, its cancel-on-<job> sibling
   # cancels the rest of the run, except on a push to main, where every merge
