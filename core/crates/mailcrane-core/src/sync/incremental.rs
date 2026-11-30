@@ -142,15 +142,20 @@ impl FolderSyncer<'_> {
     ///   add writes it before the server answers.
     async fn reconcile_kept_colours_inner(&mut self, folder: FolderId) -> Result<(), SyncError> {
         let me = self.session.id();
+        // P2, as #1129 corrects it: the server has surely ended the session that kept the copy
+        // (a clean LOGOUT, or 30 minutes after a drop: RFC 9051 §5.4), never this one.
+        let now = std::time::Instant::now() + self.config.session_clock_ahead;
         let candidates: Vec<_> = self
             .store
             .kept_colour_candidates(folder)?
             .into_iter()
-            .filter(|c| {
-                c.kept_session.is_none_or(|k| {
+            .filter(|c| match c.kept_session {
+                // Kept before 0038: by an earlier run of the app.
+                None => mailcrane_imap::earlier_run_ended(now),
+                Some(k) => {
                     let k = u64::try_from(k).unwrap_or(u64::MAX);
-                    k != me && !mailcrane_imap::session_is_open(k)
-                })
+                    k != me && mailcrane_imap::session_ended(k, now)
+                }
             })
             .collect();
         if candidates.is_empty() {

@@ -7,7 +7,7 @@ use crate::parser::{Code, Condition, Limits, RespText, Response, StatusKind, Unt
 use crate::{b64, mutf7, roles, tls, ImapAuth, Secret, ServerQuirk};
 use mailcrane_store::{AccountId, FolderId, FolderRole, NewFolder, Store, VirtualRole};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// The longest personal namespace prefix kept.
@@ -100,26 +100,83 @@ pub struct Session {
     pub(crate) selected: Option<(String, crate::fetch::SelectInfo)>,
     /// This connection's number (see [`Session::id`]).
     id: u64,
+    /// Its `LOGOUT` was answered `OK` (#1129).
+    logged_out: bool,
+    /// How far ahead of the system clock this connection records its drop
+    /// (see [`Session::set_clock_ahead`]).
+    clock_ahead: Duration,
 }
 
-/// The connections of this process that are open now, by [`Session::id`]
-/// (#1112): what a server keeps for a session only lasts while that session
-/// does, so a colour kept on this device is proven only once the connection
-/// that kept it has ended.
-static OPEN_SESSIONS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// How long a server keeps a session after its connection dropped without
+/// `LOGOUT`: RFC 9051 §5.4 says an autologout timer, if a server has one, must
+/// be at least 30 minutes (#1129). It's the RFC's floor, not a promise: a server
+/// with no autologout timer can hold a half-open session longer, a documented
+/// residual risk, as the server keeps a session-only keyword for that long.
+pub const SERVER_AUTOLOGOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Whether the connection numbered `id` is open in this process now. An id
-/// from an earlier run of the app is never open.
-pub fn session_is_open(id: u64) -> bool {
-    OPEN_SESSIONS
+/// What this process knows of its connections, by [`Session::id`] (#1112,
+/// #1129): what a server keeps for a session only lasts while that session
+/// does, so a colour kept on this device is proven only once the server has
+/// ended the session that kept it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// The connection is open.
+    Open,
+    /// Dropped without a clean `LOGOUT` at this instant: the server may hold
+    /// the session until its autologout.
+    Dropped(Instant),
+    /// `LOGOUT` answered `OK`: the server ended the session.
+    LoggedOut,
+}
+
+/// At most this many connections are remembered; the oldest go first. A
+/// forgotten id counts as an earlier run's.
+const KNOWN_MAX: usize = 4096;
+
+static KNOWN: std::sync::Mutex<Vec<(u64, Known)>> = std::sync::Mutex::new(Vec::new());
+
+/// When this process made its first connection: every connection of an
+/// earlier run died no later than that, without `LOGOUT`.
+static FIRST_CONNECTION: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn note(id: u64, known: Known) {
+    if let Ok(mut all) = KNOWN.lock() {
+        all.retain(|(k, _)| *k != id);
+        if all.len() >= KNOWN_MAX {
+            all.remove(0);
+        }
+        all.push((id, known));
+    }
+}
+
+/// Whether the server has surely ended the session of connection `id` at
+/// `now` (#1129): its `LOGOUT` was answered `OK`, or it dropped at least
+/// [`SERVER_AUTOLOGOUT`] ago. An id this process doesn't know is an earlier
+/// run's: see [`earlier_run_ended`]. An open connection hasn't ended.
+pub fn session_ended(id: u64, now: Instant) -> bool {
+    let known = KNOWN
         .lock()
-        .map(|open| open.contains(&id))
-        .unwrap_or(true)
+        .ok()
+        .and_then(|all| all.iter().find(|(k, _)| *k == id).map(|(_, s)| *s));
+    match known {
+        Some(Known::Open) => false,
+        Some(Known::Dropped(at)) => now.saturating_duration_since(at) >= SERVER_AUTOLOGOUT,
+        Some(Known::LoggedOut) => true,
+        None => earlier_run_ended(now),
+    }
+}
+
+/// Whether every session of an earlier run of the app has surely ended at
+/// `now`: [`SERVER_AUTOLOGOUT`] after this process's first connection (#1129).
+pub fn earlier_run_ended(now: Instant) -> bool {
+    let first = *FIRST_CONNECTION.get_or_init(Instant::now);
+    now.saturating_duration_since(first) >= SERVER_AUTOLOGOUT
 }
 
 /// A number for a new connection: different from every other connection this
 /// process makes and, with the start time mixed in, from a past run's (#1023).
-/// It fits in an `i64`. The connection counts as open until it's dropped.
+/// It fits in an `i64`. The connection counts as open until it logs out or
+/// drops.
 fn next_session_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::OnceLock;
@@ -132,18 +189,18 @@ fn next_session_id() -> u64 {
             .unwrap_or(0);
         u64::try_from(micros).unwrap_or(0).wrapping_shl(12)
     });
+    FIRST_CONNECTION.get_or_init(Instant::now);
     let id = base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) & (i64::MAX as u64);
-    if let Ok(mut open) = OPEN_SESSIONS.lock() {
-        open.push(id);
-    }
+    note(id, Known::Open);
     id
 }
 
 impl Drop for Session {
-    /// The connection ends (logout consumes the session too): no longer open.
+    /// The connection is gone. Unless its `LOGOUT` was answered `OK`, the
+    /// server may keep the session until its autologout (#1129).
     fn drop(&mut self) {
-        if let Ok(mut open) = OPEN_SESSIONS.lock() {
-            open.retain(|id| *id != self.id);
+        if !self.logged_out {
+            note(self.id, Known::Dropped(Instant::now() + self.clock_ahead));
         }
     }
 }
@@ -185,6 +242,12 @@ impl Session {
     /// the current session only" (RFC 9051 §7.1) is told apart by it.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Tests: this connection records its drop `ahead` of the system clock, the
+    /// clock [`session_ended`] is then asked with (#1129). Zero by default.
+    pub fn set_clock_ahead(&mut self, ahead: Duration) {
+        self.clock_ahead = ahead;
     }
 
     /// Connects over TLS and logs in.
@@ -262,6 +325,8 @@ impl Session {
             last_command: None,
             selected: None,
             id: next_session_id(),
+            logged_out: false,
+            clock_ahead: Duration::ZERO,
         };
         let (condition, greeting_text) = greeting;
         // RFC 9051 §6.2.1: after STARTTLS, forget anything learned before;
@@ -292,6 +357,8 @@ impl Session {
             last_command: None,
             selected: None,
             id: next_session_id(),
+            logged_out: false,
+            clock_ahead: Duration::ZERO,
         }
     }
 
@@ -582,7 +649,11 @@ impl Session {
     /// Logs out and closes the connection, ignoring errors (RFC 9051 §6.1.3).
     pub async fn logout(mut self) {
         let _ = within(Duration::from_secs(5), async {
-            let _ = self.run("LOGOUT", &[]).await;
+            // Only an `OK` proves the server ended the session (#1129).
+            if matches!(self.run("LOGOUT", &[]).await, Ok(done) if expect_ok(&done).is_ok()) {
+                self.logged_out = true;
+                note(self.id, Known::LoggedOut);
+            }
             self.conn.shutdown().await;
         })
         .await;

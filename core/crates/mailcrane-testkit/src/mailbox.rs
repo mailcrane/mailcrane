@@ -94,6 +94,14 @@ struct MailboxInner {
     refuse_keyword_store: bool,
     /// Connections open now.
     live_connections: usize,
+    /// A connection that drops without `LOGOUT` leaves its session half-open,
+    /// keeping its session-only keywords until [`Mailbox::server_autologout`]
+    /// (#1129, RFC 9051 §5.4). Off: a drop ends the session at once.
+    half_open_on_drop: bool,
+    /// Connections whose `LOGOUT` was answered: their session ended cleanly.
+    logged_out: Vec<u64>,
+    /// Connections dropped without `LOGOUT` whose session the server still holds.
+    half_open: Vec<u64>,
 }
 
 impl Mailbox {
@@ -111,6 +119,9 @@ impl Mailbox {
                 bump_on_session_end: false,
                 refuse_keyword_store: false,
                 live_connections: 0,
+                half_open_on_drop: false,
+                logged_out: Vec::new(),
+                half_open: Vec::new(),
             })),
             uidvalidity: Arc::new(AtomicU32::new(1)),
             notify: Arc::new(Notify::new()),
@@ -451,8 +462,10 @@ impl Mailbox {
         };
         let mut highest = target.highest_modseq;
         let mut added = Vec::new();
+        let mut shared = Vec::new();
         for message in target.messages.iter_mut().filter(|m| selected(m.uid)) {
             if message.flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) {
+                shared.push(message.uid);
                 continue;
             }
             message.flags.push(flag.to_string());
@@ -461,24 +474,85 @@ impl Mailbox {
             added.push(message.uid);
         }
         target.highest_modseq = highest;
-        for uid in added {
+        // Already there: held for good (no session holds it), or by other sessions too, and
+        // then this one holds it as well, so it stays until the last of them ends (#1129).
+        let held = |inner: &MailboxInner, uid: u32| {
             inner
                 .session_keywords
-                .push((conn, folder.to_string(), uid, flag.to_string()));
+                .iter()
+                .any(|(_, f, u, k)| f == folder && *u == uid && k.eq_ignore_ascii_case(flag))
+        };
+        let shared: Vec<u32> = shared
+            .into_iter()
+            .filter(|uid| held(&inner, *uid))
+            .collect();
+        for uid in added.into_iter().chain(shared) {
+            if !inner.session_keywords.iter().any(|(c, f, u, k)| {
+                *c == conn && f == folder && *u == uid && k.eq_ignore_ascii_case(flag)
+            }) {
+                inner
+                    .session_keywords
+                    .push((conn, folder.to_string(), uid, flag.to_string()));
+            }
         }
+    }
+
+    /// Connections that drop without `LOGOUT` leave their session half-open until
+    /// [`Mailbox::server_autologout`] (#1129).
+    pub async fn set_half_open_on_drop(&self, on: bool) {
+        self.inner.lock().await.half_open_on_drop = on;
+    }
+
+    /// Sessions the server still holds for connections that dropped without `LOGOUT`.
+    pub async fn half_open_sessions(&self) -> usize {
+        self.inner.lock().await.half_open.len()
+    }
+
+    /// The server's autologout timer fires for every half-open session: their
+    /// session-only keywords are forgotten (#1129, RFC 9051 §5.4).
+    pub async fn server_autologout(&self) {
+        let ending = std::mem::take(&mut self.inner.lock().await.half_open);
+        for conn in ending {
+            self.forget_session(conn).await;
+        }
+    }
+
+    /// Connection `conn`'s `LOGOUT` was answered: its session ends cleanly.
+    pub(crate) async fn connection_logged_out(&self, conn: u64) {
+        self.inner.lock().await.logged_out.push(conn);
     }
 
     /// Connection `conn` ended: the keywords it stored for the session only
     /// are forgotten (#1112).
     pub(crate) async fn end_session(&self, conn: u64) {
+        {
+            let mut inner = self.inner.lock().await;
+            inner.live_connections = inner.live_connections.saturating_sub(1);
+            if inner.half_open_on_drop && !inner.logged_out.contains(&conn) {
+                inner.half_open.push(conn);
+                return;
+            }
+        }
+        self.forget_session(conn).await;
+    }
+
+    /// The server ends `conn`'s session: the keywords it alone held for the session are
+    /// forgotten; one another session still holds stays (#1129).
+    async fn forget_session(&self, conn: u64) {
         let mut inner = self.inner.lock().await;
-        inner.live_connections = inner.live_connections.saturating_sub(1);
         let bump = inner.bump_on_session_end;
         let (ending, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.session_keywords)
             .into_iter()
             .partition(|(c, ..)| *c == conn);
         inner.session_keywords = kept;
         for (_, folder, uid, flag) in ending {
+            let still_held = inner
+                .session_keywords
+                .iter()
+                .any(|(_, f, u, k)| *f == folder && *u == uid && k.eq_ignore_ascii_case(&flag));
+            if still_held {
+                continue;
+            }
             let Some(target) = inner.folders.get_mut(&folder) else {
                 continue;
             };

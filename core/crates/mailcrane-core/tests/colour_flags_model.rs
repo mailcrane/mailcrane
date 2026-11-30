@@ -76,6 +76,8 @@ enum Step {
     RemoteSet(usize, usize),
     RemoteClear(usize, usize),
     Restart,
+    /// 31 minutes pass: the server's autologout ends every half-open session (#1129).
+    AdvanceTime,
 }
 
 impl Step {
@@ -92,6 +94,7 @@ impl Step {
             Step::RemoteSet(..) => "RemoteSet",
             Step::RemoteClear(..) => "RemoteClear",
             Step::Restart => "Restart",
+            Step::AdvanceTime => "AdvanceTime",
         }
     }
 }
@@ -112,6 +115,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (row.clone(), label.clone()).prop_map(|(r, l)| Step::RemoteSet(r, l)),
         1 => (row, label).prop_map(|(r, l)| Step::RemoteClear(r, l)),
         1 => Just(Step::Restart),
+        1 => Just(Step::AdvanceTime),
     ]
 }
 
@@ -175,7 +179,17 @@ struct Harness {
     conns: [Option<Session>; 2],
     /// One read connection to the database, kept open (WAL lets it read beside the store).
     db: Option<rusqlite::Connection>,
+    /// How far the model's clock is ahead of the real one (#1129).
+    ahead: Duration,
+    /// Connections that logged out cleanly: the server ended their session.
+    logged_out: BTreeSet<i64>,
+    /// Connections dropped without LOGOUT, with the model's clock at the drop: half-open on the
+    /// server until its autologout, at least 30 minutes later (RFC 9051 §5.4).
+    dropped_at: BTreeMap<i64, Duration>,
 }
+
+/// What [`Step::AdvanceTime`] moves the clock by: past the server's autologout.
+const ADVANCE: Duration = Duration::from_secs(31 * 60);
 
 fn db_path(dir: &Path) -> PathBuf {
     dir.join("m.db")
@@ -208,6 +222,8 @@ impl Harness {
             _ => builder,
         };
         let imap = builder.start().await.expect("imap");
+        // A drop without LOGOUT leaves the session half-open until AdvanceTime (#1129).
+        imap.mailbox().set_half_open_on_drop(true).await;
         for (i, folder) in FOLDERS.iter().enumerate() {
             imap.mailbox()
                 .set_session_only(folder, case.session_only[i])
@@ -270,6 +286,9 @@ impl Harness {
             folders,
             ids,
             conns: [None, None],
+            ahead: Duration::ZERO,
+            logged_out: BTreeSet::new(),
+            dropped_at: BTreeMap::new(),
         }
     }
 
@@ -368,22 +387,52 @@ impl Harness {
             .any(|k| k.eq_ignore_ascii_case(LABELS[label].keyword()))
     }
 
-    fn open_ids(&self) -> BTreeSet<i64> {
-        self.conns
+    /// Whether the server has surely ended the session that kept a copy (#1129's P2): `None`
+    /// is a copy from before 0038, kept by an earlier run of the app.
+    fn ended(&self, kept: Option<i64>) -> bool {
+        let earlier = || mailcrane_imap::earlier_run_ended(std::time::Instant::now() + self.ahead);
+        let Some(k) = kept else {
+            return earlier();
+        };
+        if self.logged_out.contains(&k) {
+            return true;
+        }
+        if let Some(at) = self.dropped_at.get(&k) {
+            return self.ahead.saturating_sub(*at) >= mailcrane_imap::SERVER_AUTOLOGOUT;
+        }
+        let open = self
+            .conns
             .iter()
             .flatten()
-            .map(|s| i64::try_from(s.id()).unwrap_or(i64::MAX))
-            .collect()
+            .any(|s| i64::try_from(s.id()).ok() == Some(k));
+        !open && earlier()
+    }
+
+    /// The model's clock moves past the server's autologout, which ends every half-open session.
+    async fn advance_time(&mut self) {
+        self.ahead += ADVANCE;
+        for session in self.conns.iter_mut().flatten() {
+            session.set_clock_ahead(self.ahead);
+        }
+        self.imap.mailbox().server_autologout().await;
     }
 
     async fn open(&mut self, c: usize) {
         if self.conns[c].is_none() {
-            self.conns[c] = Some(connect(&self.imap).await);
+            let mut session = connect(&self.imap).await;
+            session.set_clock_ahead(self.ahead);
+            self.conns[c] = Some(session);
         }
     }
 
     async fn close(&mut self, c: usize, drop_it: bool) {
         if let Some(session) = self.conns[c].take() {
+            let id = i64::try_from(session.id()).unwrap_or(i64::MAX);
+            if drop_it {
+                self.dropped_at.insert(id, self.ahead);
+            } else {
+                self.logged_out.insert(id);
+            }
             if drop_it {
                 drop(session);
             } else {
@@ -402,7 +451,11 @@ impl Harness {
             self.folders[f],
         );
         let session = self.conns[c].as_mut().expect("open");
-        let mut syncer = FolderSyncer::new(store, session, &Quiet, account, SyncConfig::default());
+        let config = SyncConfig {
+            session_clock_ahead: self.ahead,
+            ..SyncConfig::default()
+        };
+        let mut syncer = FolderSyncer::new(store, session, &Quiet, account, config);
         // A sync can fail on a fault; the invariants still hold.
         let _ = syncer.sync_changes(folder).await;
     }
@@ -489,7 +542,6 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 (r, l, k, s)
             })
             .collect();
-        let open_before = h.open_ids();
         match step.clone() {
             Step::LocalSet(row, label) | Step::LocalClear(row, label) => {
                 let on = matches!(step, Step::LocalSet(..));
@@ -598,6 +650,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                     intent.remove(&(r, label));
                 }
             }
+            Step::AdvanceTime => h.advance_time().await,
             Step::Restart => {
                 for c in 0..2 {
                     h.close(c, true).await;
@@ -624,12 +677,10 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                         });
                         prop_assert!(!queued, "I2/P3: step {i} {step:?} dropped label {l} of row {r}'s copy with an op queued on row {g}");
                     }
-                    if let Some(k) = session {
-                        prop_assert!(
-                            !open_before.contains(k),
-                            "I2/P2: step {i} {step:?} dropped label {l} of row {r}'s copy while the connection that kept it ({k}) was still open"
-                        );
-                    }
+                    prop_assert!(
+                        h.ended(*session),
+                        "I2/P2: step {i} {step:?} dropped label {l} of row {r}'s copy before the server surely ended the session that kept it ({session:?}): open, or dropped under 30 minutes ago"
+                    );
                 }
             }
         }
@@ -649,6 +700,8 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
     for c in 0..2 {
         h.close(c, false).await;
     }
+    // Past the autologout of every session dropped during the case (#1129).
+    h.advance_time().await;
     for round in 0..2 {
         h.open(0).await;
         for f in 0..FOLDERS.len() {

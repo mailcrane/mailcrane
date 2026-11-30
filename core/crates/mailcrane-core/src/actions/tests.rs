@@ -1899,3 +1899,140 @@ async fn a_refused_fetch_in_another_folder_never_files_its_messages_here() {
     );
     session.logout().await;
 }
+
+/// Syncs `folder` on a new connection, judging keeping sessions `ahead` of the clock (#1129).
+async fn sync_one_ahead(
+    imap: &FakeImap,
+    s: &Setup,
+    events: &Events,
+    folder: FolderId,
+    ahead: std::time::Duration,
+) {
+    let mut session = connect(imap).await;
+    {
+        let config = SyncConfig {
+            session_clock_ahead: ahead,
+            ..SyncConfig::default()
+        };
+        let mut syncer = FolderSyncer::new(&s.store, &mut session, events, s.account, config);
+        syncer.sync_folder(folder).await.expect("sync");
+    }
+    session.logout().await;
+}
+
+/// #1129 item 3: a connection that drops without LOGOUT isn't an ended server session. The
+/// server keeps its session-only keyword until its autologout (at least 30 minutes, RFC 9051
+/// §5.4), so a new connection reading the keyword back proves nothing, and the kept copy stays.
+/// Once 30 minutes have passed and the server has forgotten it, the copy still stays (not proven);
+/// stored for good by another client, it then goes.
+#[tokio::test]
+async fn a_dropped_connection_proves_nothing_for_30_minutes() {
+    use crate::flags::{header_has, ColourLabel};
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    imap.mailbox().set_half_open_on_drop(true).await;
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    act(
+        &s,
+        1,
+        Action::ColourFlag {
+            label: ColourLabel::Work,
+            on: true,
+        },
+        &events,
+    );
+    {
+        // Kept on a connection that then drops (a network switch): no LOGOUT.
+        let mut session = connect(&imap).await;
+        replay(&s.store, &mut session, &events, s.account, NOW + 3600)
+            .await
+            .expect("replay");
+        drop(session);
+    }
+    // Let the fake notice the drop.
+    for _ in 0..50 {
+        if imap.mailbox().half_open_sessions().await == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(imap.mailbox().half_open_sessions().await, 1);
+    let thirty = mailcrane_imap::SERVER_AUTOLOGOUT;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(
+        kept_here(&s).contains("$label2"),
+        "the half-open session still holds it: no proof"
+    );
+    // Thirty minutes on, the server's autologout has forgotten it: still not proven.
+    imap.mailbox().server_autologout().await;
+    sync_one_ahead(&imap, &s, &events, s.inbox, thirty).await;
+    assert!(kept_here(&s).contains("$label2"), "forgotten: kept here");
+    // Stored for good by another client: now it goes.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", true)
+        .await;
+    sync_one_ahead(&imap, &s, &events, s.inbox, thirty).await;
+    assert!(
+        !kept_here(&s).contains("$label2"),
+        "proven after 30 minutes"
+    );
+    let row = s
+        .store
+        .list_messages(s.inbox, 10, 0)
+        .expect("list")
+        .into_iter()
+        .find(|m| m.details.uid == 1)
+        .expect("message");
+    assert!(header_has(&row, ColourLabel::Work), "shown from the server");
+}
+
+/// #1129 item 2: two colours kept on two connections each keep their own. B (still open) keeps
+/// Personal, A keeps Work and logs out. A sync on a third connection may drop Work (A ended, the
+/// server holds it for good) but never Personal, whose keeping connection B is still open.
+#[tokio::test]
+async fn two_labels_kept_on_two_sessions_each_keep_their_own() {
+    use crate::flags::ColourLabel;
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw(1)])
+        .quirk(Quirk::SessionOnlyKeywords)
+        .start()
+        .await
+        .expect("fake imap");
+    let s = setup(&imap, Store::open_in_memory().expect("store")).await;
+    let events = Events::default();
+    let colour = |label| Action::ColourFlag { label, on: true };
+    act(&s, 1, colour(ColourLabel::Personal), &events);
+    let mut b = connect(&imap).await;
+    replay(&s.store, &mut b, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay on B");
+    act(&s, 1, colour(ColourLabel::Work), &events);
+    let mut a = connect(&imap).await;
+    replay(&s.store, &mut a, &events, s.account, NOW + 3600)
+        .await
+        .expect("replay on A");
+    a.logout().await;
+    // Work is on the server for good now; Personal only for B's session.
+    imap.mailbox()
+        .store_flag("INBOX", |uid| uid == 1, "$label2", true)
+        .await;
+    sync_one(&imap, &s, &events, s.inbox).await;
+    let kept = kept_here(&s);
+    assert!(!kept.contains("$label2"), "Work: A ended, proven, dropped");
+    assert!(
+        kept.contains("$label3"),
+        "Personal: B is open, so kept: {kept}"
+    );
+    b.logout().await;
+    // B ended: the server forgot Personal; the copy is what shows it.
+    sync_one(&imap, &s, &events, s.inbox).await;
+    assert!(kept_here(&s).contains("$label3"), "never lost");
+}

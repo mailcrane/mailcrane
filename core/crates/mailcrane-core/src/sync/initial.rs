@@ -23,6 +23,9 @@ pub struct SyncConfig {
     pub initial_count: usize,
     /// Headers fetched and stored per batch. Default 50.
     pub batch_size: usize,
+    /// How far ahead of the system clock the reconcile judges whether a keeping session has
+    /// ended (#1129): tests move time past the server's autologout with it. Default zero.
+    pub session_clock_ahead: std::time::Duration,
 }
 
 impl Default for SyncConfig {
@@ -30,6 +33,7 @@ impl Default for SyncConfig {
         Self {
             initial_count: 200,
             batch_size: 50,
+            session_clock_ahead: std::time::Duration::ZERO,
         }
     }
 }
@@ -227,7 +231,7 @@ pub struct FolderSyncer<'a> {
     pub(super) session: &'a mut Session,
     pub(super) listener: &'a dyn EventListener,
     account: AccountId,
-    config: SyncConfig,
+    pub(super) config: SyncConfig,
 }
 
 impl<'a> FolderSyncer<'a> {
