@@ -18,9 +18,19 @@ use mailcrane_store::{
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum RulesFailure {
     /// A rule needs a name, at least one condition and at least one action
-    /// (and a folder for "move"); or the rule doesn't exist.
+    /// (and a folder for "move"); or, outside `save_rule`, the rule doesn't
+    /// exist.
     #[error("invalid rule")]
     Invalid,
+    /// `save_rule` was given the id of a rule that no longer exists: deleted
+    /// meanwhile, on another screen (#502).
+    #[error("the rule no longer exists")]
+    RuleGone,
+    /// A folder the rule moves mail to can't take messages: a virtual folder
+    /// such as Gmail's Starred (#390). Apart from [`RulesFailure::Invalid`],
+    /// so the apps say this only when it's true (#502).
+    #[error("a target folder can't take messages")]
+    TargetCantTakeMessages,
     /// The local database failed.
     #[error("storage failure")]
     Storage,
@@ -206,11 +216,21 @@ pub fn list_rules(db_path: String) -> Result<Vec<RuleInfo>, RulesFailure> {
 #[uniffi::export]
 pub fn save_rule(db_path: String, id: Option<i64>, rule: RuleInput) -> Result<i64, RulesFailure> {
     let store = open(&db_path)?;
+    // A rule deleted meanwhile says so first, whatever else is wrong with it,
+    // incomplete or a folder that can't take messages, so the app doesn't ask
+    // to fix a rule that's gone (#502, #1110 review).
+    if let Some(id) = id {
+        match store.get_rule(RuleId(id)) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(RulesFailure::RuleGone),
+            Err(_) => return Err(RulesFailure::Storage),
+        }
+    }
     let new = to_store(&rule)?;
     // Nothing moves into a virtual folder such as Gmail's Starred (#390).
     match mailcrane_core::rules::targets_take_moves(&store, &new) {
         Ok(true) => {}
-        Ok(false) => return Err(RulesFailure::Invalid),
+        Ok(false) => return Err(RulesFailure::TargetCantTakeMessages),
         Err(_) => return Err(RulesFailure::Storage),
     }
     match id {
@@ -220,7 +240,8 @@ pub fn save_rule(db_path: String, id: Option<i64>, rule: RuleInput) -> Result<i6
             .map_err(|_| RulesFailure::Storage),
         Some(id) => match store.update_rule(RuleId(id), &new) {
             Ok(true) => Ok(id),
-            Ok(false) => Err(RulesFailure::Invalid),
+            // Deleted between the check above and here.
+            Ok(false) => Err(RulesFailure::RuleGone),
             Err(_) => Err(RulesFailure::Storage),
         },
     }
@@ -447,7 +468,7 @@ mod tests {
         assert_eq!(save_rule(path.clone(), Some(a), changed.clone()), Ok(a));
         assert_eq!(
             save_rule(path.clone(), Some(999), changed),
-            Err(RulesFailure::Invalid)
+            Err(RulesFailure::RuleGone)
         );
         delete_rule(path.clone(), b).expect("delete");
         let listed = list_rules(path).expect("list");
@@ -506,14 +527,31 @@ mod tests {
         ];
         assert_eq!(
             save_rule(path.clone(), None, r.clone()),
-            Err(RulesFailure::Invalid)
+            Err(RulesFailure::TargetCantTakeMessages)
         );
         assert!(
             list_rules(path.clone()).expect("list").is_empty(),
             "nothing saved"
         );
         r.actions[1] = RuleActionInfo::Move { folder_id: bills.0 };
-        assert!(save_rule(path, None, r).is_ok());
+        let id = save_rule(path.clone(), None, r.clone()).expect("saved");
+        // #502: a rule deleted meanwhile is RuleGone, never "can't take
+        // messages", even when it also moves into a virtual folder.
+        delete_rule(path.clone(), id).expect("deleted");
+        assert_eq!(
+            save_rule(path.clone(), Some(id), r.clone()),
+            Err(RulesFailure::RuleGone)
+        );
+        r.actions[1] = RuleActionInfo::Move {
+            folder_id: starred.0,
+        };
+        assert_eq!(
+            save_rule(path.clone(), Some(id), r.clone()),
+            Err(RulesFailure::RuleGone)
+        );
+        // And when it's incomplete too (a name the core trims to nothing).
+        r.name = "\u{85}".into();
+        assert_eq!(save_rule(path, Some(id), r), Err(RulesFailure::RuleGone));
     }
 
     #[test]

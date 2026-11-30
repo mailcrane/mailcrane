@@ -27,6 +27,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -197,19 +198,136 @@ class RulesViewModelTest {
         runTest {
             // #465 review: a move target the editor couldn't see as virtual (another account's Starred) is
             // refused by the core. The user's edits come back, with a message that says what to fix.
-            val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
+            val core = FakeRules().apply { saveFailure = RulesFailure.TargetCantTakeMessages() }
             val vm = RulesViewModel(core, FakeMailbox(), 7)
-            var reopened = false
+            vm.screenAttached(true)
             val draft =
                 RuleDraft(
                     name = "Old",
                     conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
                     actions = listOf(ActionDraft(ActionKind.MOVE, 99)),
                 )
-            assertEquals(true, vm.save(draft) { reopened = true })
+            assertEquals(true, vm.save(draft))
             assertEquals(R.string.rules_target_refused, vm.results.first().first)
-            assertEquals(true, reopened)
+            // Held in the view model (#502), so it outlives a configuration change; the screen clears it.
+            assertEquals(draft, vm.refusedDraft.value)
+            vm.refusedDraftShown(draft)
+            assertNull(vm.refusedDraft.value)
         }
+
+    @Test
+    fun aRuleDeletedMeanwhileSaysSoAndDoesntReopen() =
+        runTest {
+            // #502: a rule that no longer exists says so, never "can't take messages", and has nothing to reopen.
+            val core = FakeRules().apply { saveFailure = RulesFailure.RuleGone() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            val draft =
+                RuleDraft(
+                    id = 5,
+                    name = "Old",
+                    conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                    actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                )
+            assertEquals(true, vm.save(draft))
+            assertEquals(R.string.rules_gone, vm.results.first().first)
+            assertNull(vm.refusedDraft.value)
+        }
+
+    @Test
+    fun aNewRuleTheCoreFindsIncompleteKeepsItsEdits() =
+        runTest {
+            // #502 self-review: the core's own check (its trim is wider than Kotlin's) is a generic failure, and
+            // the edits come back; a new rule can't have been deleted.
+            val core = FakeRules().apply { saveFailure = RulesFailure.Invalid() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(true)
+            val draft =
+                RuleDraft(
+                    name = "\u0085",
+                    conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "sale")),
+                    actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                )
+            assertEquals(true, vm.save(draft))
+            assertEquals(R.string.rules_incomplete, vm.results.first().first)
+            assertEquals(draft, vm.refusedDraft.value)
+        }
+
+    @Test
+    fun aRefusalLandingAfterTheScreenWentIsntHeld() =
+        runTest {
+            // #1110 review: Save then Back at once; the late refusal is said, never shown on a later visit.
+            val core = FakeRules().apply { saveFailure = RulesFailure.TargetCantTakeMessages() }
+            val vm = RulesViewModel(core, FakeMailbox(), 7)
+            vm.screenAttached(false)
+            val draft =
+                RuleDraft(
+                    name = "A",
+                    conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "x")),
+                    actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+                )
+            assertEquals(true, vm.save(draft))
+            assertEquals(R.string.rules_target_refused, vm.results.first().first)
+            assertNull(vm.refusedDraft.value)
+        }
+
+    @Test
+    fun showingADraftKeepsANewerOne() {
+        // #1110 review: compare-and-clear, so a refusal that landed meanwhile isn't lost.
+        val vm =
+            RulesViewModel(FakeRules().apply { saveFailure = RulesFailure.TargetCantTakeMessages() }, FakeMailbox(), 7)
+        vm.screenAttached(true)
+        val a =
+            RuleDraft(
+                id = 1,
+                name = "A",
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "x")),
+                actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+            )
+        val c = a.copy(id = 3, name = "C")
+        vm.save(c)
+        assertEquals(c, vm.refusedDraft.value)
+        vm.refusedDraftShown(a)
+        assertEquals(c, vm.refusedDraft.value)
+        vm.refusedDraftShown(c)
+        assertNull(vm.refusedDraft.value)
+    }
+
+    @Test
+    fun openingOrSavingTheSameRuleDropsItsOlderRefusal() {
+        // #1110 review: a stale refused draft never reopens over a newer edit of the same rule.
+        val core = FakeRules().apply { saveFailure = RulesFailure.TargetCantTakeMessages() }
+        val vm = RulesViewModel(core, FakeMailbox(), 7)
+        vm.screenAttached(true)
+        val a =
+            RuleDraft(
+                id = 1,
+                name = "A",
+                conditions = listOf(ConditionDraft(ConditionKind.SUBJECT, "x")),
+                actions = listOf(ActionDraft(ActionKind.MARK_READ)),
+            )
+        vm.save(a)
+        assertEquals(a, vm.refusedDraft.value)
+        vm.supersede(2)
+        assertEquals(a, vm.refusedDraft.value)
+        vm.supersede(1)
+        assertNull(vm.refusedDraft.value)
+    }
+
+    @Test
+    fun aRefusedDraftWaitsWhileAnotherRuleIsOpen() {
+        // #502: the screen's guard. A refusal never replaces a rule opened since (or Add); it opens once the
+        // editor is closed, with a virtual target cleared against the folders known then.
+        val refused = RuleDraft(id = 1, name = "A", actions = listOf(ActionDraft(ActionKind.MOVE, 99)))
+        val other = RuleDraft(name = "B")
+        assertNull(refusedToReopen(other, refused, emptyList()))
+        assertEquals(refused, refusedToReopen(null, refused, emptyList()))
+        assertNull(refusedToReopen(null, null, emptyList()))
+        val starred =
+            FolderSummary(99, "Starred", FolderRole.STARRED, 0u, 0u, canTakeMoves = false, canHoldSubfolders = false)
+        val cleared = refusedToReopen(null, refused, listOf(starred))
+        assertNotNull(cleared)
+        assertNull(cleared!!.actions.single().folderId)
+    }
 
     @Test
     fun withoutServerRulesNothingIsMarked() {

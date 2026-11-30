@@ -1,6 +1,7 @@
 package app.mailcrane.settings
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -268,6 +270,40 @@ class RulesViewModel
         private val _results = Channel<Pair<Int, Int>>(Channel.BUFFERED)
         val results: Flow<Pair<Int, Int>> = _results.receiveAsFlow()
 
+        private val _refusedDraft = MutableStateFlow<RuleDraft?>(null)
+
+        /**
+         * A draft the core refused (a folder it moves mail to can't take messages, #465, or something it found
+         * missing), for the screen to open again with the user's edits. Held here, not in a callback, so it
+         * outlives a configuration change and waits while another rule is open (#502).
+         */
+        val refusedDraft: StateFlow<RuleDraft?> = _refusedDraft.asStateFlow()
+
+        /**
+         * Whether the rules screen is showing (#1110 review): a refusal that lands after it has gone is said, but
+         * not held, so it never pops up on a later visit.
+         */
+        private var attached = false
+
+        /** The screen came or went: not on a configuration change, which keeps it ([refusedDraft] waits). */
+        fun screenAttached(on: Boolean) {
+            attached = on
+            if (!on) _refusedDraft.value = null
+        }
+
+        /** The screen has shown [shown]; a newer refusal that landed meanwhile stays (#1110 review). */
+        fun refusedDraftShown(shown: RuleDraft) {
+            _refusedDraft.compareAndSet(shown, null)
+        }
+
+        /**
+         * The user opened rule [id] again, or saved it: a refusal of an older edit of it is dropped, so it never
+         * reopens over the newer one (#1110 review).
+         */
+        fun supersede(id: Long?) {
+            if (id != null && _refusedDraft.value?.id == id) _refusedDraft.value = null
+        }
+
         init {
             viewModelScope.launch { reloadAll() }
             viewModelScope.launch {
@@ -334,7 +370,8 @@ class RulesViewModel
 
         /**
          * Runs [block], then re-reads the rules. [refused] is what to say when the core says `Invalid`, and
-         * [onRefused] runs then too.
+         * [onRefused] runs then too. A move into a folder that can't take messages is said as such, and a rule
+         * deleted meanwhile too; [onRefused] runs for the first, not the second, whose rule is gone (#502).
          */
         private fun act(
             refused: Int = R.string.rules_failed,
@@ -344,6 +381,11 @@ class RulesViewModel
             viewModelScope.launch {
                 try {
                     block()
+                } catch (_: RulesFailure.TargetCantTakeMessages) {
+                    onRefused()
+                    _results.send(R.string.rules_target_refused to -1)
+                } catch (_: RulesFailure.RuleGone) {
+                    _results.send(R.string.rules_gone to -1)
                 } catch (_: RulesFailure.Invalid) {
                     onRefused()
                     _results.send(refused to -1)
@@ -355,16 +397,17 @@ class RulesViewModel
         }
 
         /**
-         * Saves [draft]; returns false (nothing saved) when something is missing. Once the draft is complete only
-         * a move into a folder that can't take messages makes the core refuse it (#465): [onRefused] then runs, so
-         * the editor can open again with the user's edits.
+         * Saves [draft]; returns false (nothing saved) when something is missing. A draft the core refuses (a
+         * move into a folder that can't take messages, #465, or something it finds missing) becomes
+         * [refusedDraft], so the editor can open again with the user's edits. One whose rule was deleted
+         * meanwhile says so, with nothing to reopen (#502).
          */
-        fun save(
-            draft: RuleDraft,
-            onRefused: () -> Unit = {},
-        ): Boolean {
+        fun save(draft: RuleDraft): Boolean {
             val input = draft.toInput(accountId) ?: return false
-            act(refused = R.string.rules_target_refused, onRefused = onRefused) { core.saveRule(draft.id, input) }
+            supersede(draft.id)
+            act(refused = R.string.rules_incomplete, onRefused = { if (attached) _refusedDraft.value = draft }) {
+                core.saveRule(draft.id, input)
+            }
             return true
         }
 
@@ -428,6 +471,16 @@ class RulesViewModel
         }
     }
 
+/**
+ * The draft to open again after a refused save (#502): [refused], with any virtual move target cleared against
+ * the current [folders] (#465), but only while no editor is open ([editing] is null); otherwise null, and it waits.
+ */
+internal fun refusedToReopen(
+    editing: RuleDraft?,
+    refused: RuleDraft?,
+    folders: List<FolderSummary>,
+): RuleDraft? = if (editing == null) refused?.withoutVirtualTargets(folders) else null
+
 /** The rules list (M4-09); [startWith] opens the editor at once (e.g. "Create rule from this message"). */
 @Composable
 fun RulesScreen(
@@ -458,6 +511,22 @@ fun RulesScreen(
     // Folders that arrive after the rule was opened (#465 review): a move into one that can't take messages
     // is cleared then too, so the editor never shows "Pick folder" while the draft still holds it.
     LaunchedEffect(state.folders) { editing = editing?.withoutVirtualTargets(state.folders) }
+    // A refused save opens the editor again with the user's edits, but never over a rule opened since, or Add:
+    // it waits until that editor closes (#502). One left over when the screen goes isn't shown later.
+    val refused by viewModel.refusedDraft.collectAsStateWithLifecycle()
+    LaunchedEffect(refused, editing == null) {
+        val shown = refused ?: return@LaunchedEffect
+        val reopen = refusedToReopen(editing, shown, state.folders) ?: return@LaunchedEffect
+        editing = reopen
+        viewModel.refusedDraftShown(shown)
+    }
+    // Held only while the screen is there; a configuration change (rotation, dark mode, font size) keeps it,
+    // since the view model, and the waiting draft, outlive it (#1110 review).
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel) {
+        viewModel.screenAttached(true)
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.screenAttached(false) }
+    }
     val draft = editing
     if (draft != null) {
         // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
@@ -466,7 +535,7 @@ fun RulesScreen(
             draft = draft,
             folders = state.folders,
             onChange = { editing = it },
-            onSave = { d -> if (viewModel.save(d) { editing = d }) editing = null },
+            onSave = { d -> if (viewModel.save(d)) editing = null },
             snackbar = snackbar,
             onCancel = { editing = null },
             onDelete =
@@ -485,7 +554,10 @@ fun RulesScreen(
         snackbar = snackbar,
         onBack = onBack,
         onAdd = { editing = RuleDraft() },
-        onOpen = { editing = RuleDraft.of(it).withoutVirtualTargets(state.folders) },
+        onOpen = {
+            viewModel.supersede(it.id)
+            editing = RuleDraft.of(it).withoutVirtualTargets(state.folders)
+        },
         onEnabled = viewModel::setEnabled,
         onMove = viewModel::move,
         onUseServerRules = viewModel::useServerRules,

@@ -99,14 +99,20 @@ class FolderDrawerTest {
                 depth = 0u,
                 unreadCount = 0u,
                 canTakeMoves = false,
+                canHoldSubfolders = false,
             )
         val important = starred.copy(id = 8, role = FolderRole.IMPORTANT)
         assertEquals(false, starred.takesMoves)
         assertEquals(false, important.takesMoves)
-        // #461: nor can a folder be created under them; ordinary folders can hold one.
-        assertEquals(false, starred.canHoldSubfolders)
-        assertEquals(false, important.canHoldSubfolders)
-        assertEquals(true, starred.copy(id = 9, role = null, canTakeMoves = true).canHoldSubfolders)
+        // #461: nor can a folder be created under them, as the core says (#502); so they have no menu at all,
+        // being system folders too, while an ordinary folder has one.
+        assertEquals(false, starred.hasFolderMenu)
+        assertEquals(false, important.hasFolderMenu)
+        assertEquals(
+            true,
+            starred.copy(id = 9, role = null, canTakeMoves = true, canHoldSubfolders = true).hasFolderMenu,
+        )
+        assertEquals(true, starred.copy(id = 10, role = null, canChange = true).hasFolderMenu)
         assertEquals(true, folders.all { it.takesMoves })
     }
 
