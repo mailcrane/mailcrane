@@ -1,61 +1,42 @@
 {% extends "base.html" %}
 {% block content %}
+{# Built from data/roadmap.json, which scripts/update_roadmap.py writes from the app board (#1065). No JS. #}
 {% set roadmap = load_data(path="data/roadmap.json") %}
-{% set stages = config.extra.roadmap %}
-{% set shown_ids = [...config.extra.roadmap.done, ...config.extra.roadmap.now, ...config.extra.roadmap.next, ...config.extra.roadmap.later] %}
-{% set_global shown_done = 0 %}
-{% set_global shown_total = 0 %}
-{% for group in roadmap.groups %}{% if group.id in shown_ids %}{% set_global shown_done = shown_done + group.completed %}{% set_global shown_total = shown_total + group.total %}{% endif %}{% endfor %}
 <main class="page-wrap section-wrap page-wide" id="main">
   <p class="eyebrow">Roadmap</p>
   <h1 class="page-title">What’s <span>coming.</span></h1>
   <div class="page-intro">{{ page.content | safe }}</div>
+  <p class="overview-copy"><span>Updated {{ roadmap.generated_at | date(format="%-d %B %Y, %H:%M UTC") }}</span></p>
 
-  <div class="progress-overview">
-    <p class="overview-copy"><strong>{{ shown_done }} of {{ shown_total }} tasks done</strong> <span>Snapshot from {{ roadmap.generated_at | date(format="%-d %B %Y") }}</span></p>
-    <div class="progress-bar" role="progressbar" aria-label="Overall roadmap progress" aria-valuemin="0" aria-valuemax="100" {% set shown_percent = (shown_done * 100) // shown_total if shown_total > 0 else 0 %}aria-valuenow="{{ shown_percent }}" aria-valuetext="{{ shown_percent }}% complete">
-      <span style="width: {{ shown_percent }}%"></span>
-    </div>
-  </div>
-
-  <nav class="chip-nav" aria-label="Roadmap stages">
-    <a class="chip" href="#now">Now</a>
-    <a class="chip" href="#next">Next</a>
-    <a class="chip" href="#later">After 1.0</a>
-    <a class="chip" href="#done">Already built</a>
+  <nav class="chip-nav" aria-label="Roadmap columns">
+    {% for column in roadmap.columns %}<a class="chip" href="#{{ column.id }}">{{ column.title }} ({{ column.count }})</a>
+    {% endfor %}
   </nav>
 
-  {{<roadmap_stage stage_id="now" label="Now" blurb="Being built for the first release." cls="stage-now" ids={stages.now} groups={roadmap.groups} />}}
-  {{<roadmap_stage stage_id="next" label="Next" blurb="More everyday tools, once the release work is done." cls="stage-next" ids={stages.next} groups={roadmap.groups} />}}
-  {{<roadmap_stage stage_id="later" label="After 1.0" blurb="Good ideas that wait until the first release is out." cls="stage-later" ids={stages.later} groups={roadmap.groups} />}}
-
-  <section class="roadmap-stage" id="done" aria-labelledby="done-title">
-    <h2 id="done-title"><span class="stage-tag stage-done">Done</span> Already built</h2>
+  {% for column in roadmap.columns %}
+  <section class="roadmap-stage" id="{{ column.id }}" aria-labelledby="{{ column.id }}-title">
+    <h2 id="{{ column.id }}-title"><span class="stage-tag {{ column.tag }}">{{ column.title }}</span> {{ column.line }}</h2>
+    {% if column.count == 0 %}
+    <p class="milestone-description">Nothing here right now.</p>
+    {% else %}
     <div class="milestone-grid">
-      {% for id in stages.done %}
-      {% for group in roadmap.groups %}
-      {% if group.id == id %}
-      <article class="milestone-card is-done">
-        <div class="milestone-top">
-          <h3>{{<icon name="check" />}} {{ group.title }}</h3>
-          <span class="milestone-count">{{ group.completed }}/{{ group.total }} done</span>
-        </div>
-        <p class="milestone-description">{{ group.description }}</p>
-        <details class="milestone-details">
-          <summary>Show the {{ group.total }} tasks</summary>
-          <ul class="task-list">
-            {% for task in group.tasks %}
-            <li>{% if task.state == "closed" %}{{<icon name="check" />}}{% else %}{{<icon name="clock" />}}{% endif %} <a href="{{ task.url }}">{{ task.title }}</a></li>
-            {% endfor %}
-          </ul>
-        </details>
+      {% for group in column.groups %}
+      <article class="milestone-card{% if column.id == "done" %} is-done{% endif %}">
+        {% if column.groups | length > 1 or group.phase != "Not scheduled yet" %}
+        <div class="milestone-top"><h3>{{ group.phase }}</h3><span class="milestone-count">{{ group.items | length }}</span></div>
+        {% endif %}
+        <ul class="task-list">
+          {% for item in group.items %}
+          <li>{% if column.id == "done" %}{{<icon name="check" />}}{% else %}{{<icon name="clock" />}}{% endif %} <a href="{{ item.url }}">{{ item.title }}</a></li>
+          {% endfor %}
+        </ul>
       </article>
-      {% endif %}
-      {% endfor %}
       {% endfor %}
     </div>
+    {% endif %}
   </section>
+  {% endfor %}
 
-  <p class="roadmap-footer">Closed issues count as done. Bugs aren’t listed here; <a href="{{ config.extra.github_url }}/issues">browse every issue on GitHub</a>.</p>
+  <p class="roadmap-footer">Bugs are tracked on GitHub, not listed here. <a href="{{ config.extra.github_url }}/issues">Follow the work on GitHub</a>.</p>
 </main>
 {% endblock content %}

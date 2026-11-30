@@ -256,6 +256,9 @@
     "report": {
       "type": "object",
       "fields": {
+        "issue": {
+          "type": "int"
+        },
         "id": {
           "type": "int"
         },

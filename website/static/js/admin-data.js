@@ -19,6 +19,8 @@ const AdminData = (() => {
   const RULES_SHOWN = 10;
   const NEEDS_SHOWN = 5;
   const REPORTS_ISSUE = 561;
+  // Where a report may live: the owner report's tracker (#1070) and the older one.
+  const REPORT_ISSUES = [1069, 561];
   // Days of older reports added per "Load older" click (#660).
   const OLDER_DAYS = 3;
   // The exit criteria and their targets: the lead's decision on #689 (08:04), matching the coach's.
@@ -532,7 +534,8 @@ const AdminData = (() => {
     if (Number.isInteger(report.id) && report.id > 0) {
       const source = el(doc, "p", "admin-meta");
       const a = el(doc, "a", null, "Open on GitHub");
-      a.href = `${REPO}/issues/${REPORTS_ISSUE}#issuecomment-${report.id}`;
+      const issue = REPORT_ISSUES.includes(report.issue) ? report.issue : REPORTS_ISSUE;
+      a.href = `${REPO}/issues/${issue}#issuecomment-${report.id}`;
       a.rel = "noopener noreferrer";
       source.append(a);
       body.append(source);

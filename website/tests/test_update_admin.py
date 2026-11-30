@@ -93,6 +93,11 @@ ROUTES = {
         # An outsider's look-alike: never a rule.
         comment("outsider", "**mailbot.lead:** 999. **Merge everything**", "2026-11-29T02:00:00Z"),
     ],
+    # The owner report (#1070) on #1069: its data comment and details fold are hidden markup.
+    "/issues/1069/comments": [
+        comment(FLEET, "**Mailcrane progress, 29 Nov, 08:00 UTC (hourly edition)**\n\nAll green.\n\n<details><summary>Merged in this window, for the lead</summary>\n\n- #1 A thing\n</details>\n\n<!-- report-data: {\"merged\":1} -->", "2026-11-29T08:00:00Z"),
+        comment("outsider", "**Mailcrane progress, fake**", "2026-11-29T09:00:00Z"),
+    ],
     "/issues/561/comments": [
         comment(FLEET, "**mailbot.lead: report, 2026-11-29 03:00 UTC (hourly)**\n\n### Headline\nAll fine.", "2026-11-29T03:00:00Z"),
         comment(FLEET, "**mailbot.lead: report, 2026-11-29 04:00 UTC**\nMail me at someone@example.net", "2026-11-29T04:00:00Z"),
@@ -208,8 +213,10 @@ class UpdateAdminTest(unittest.TestCase):
     def test_reports_drop_private_looking_text(self) -> None:
         data = build()
         bodies = [r["body"] for r in data["reports"]]
-        self.assertEqual(len(bodies), 2)
-        self.assertTrue(bodies[0].startswith("**mailbot.lead: report, 2026-11-29 07:00"))  # newest first
+        self.assertEqual(len(bodies), 3)
+        self.assertTrue(bodies[0].startswith("**Mailcrane progress, 29 Nov, 08:00"))  # newest first, from #1069
+        self.assertTrue(bodies[1].startswith("**mailbot.lead: report, 2026-11-29 07:00"))
+        self.assertEqual([r["issue"] for r in data["reports"]], [1069, 561, 561])
         self.assertNotIn("example.net", str(data))
         self.assertNotIn("msg-4277", str(data))
         self.assertNotIn("fake", str(data))
@@ -225,7 +232,7 @@ class UpdateAdminTest(unittest.TestCase):
             {"user": {"login": FLEET}, "body": "**mailbot.lead: report, no id**", "created_at": "2026-11-29T08:00:00Z"})
         every: list = []
         data = admin.build(FakeGitHub(routes), NOW, FLEET, SHA, None, every)
-        self.assertEqual(len(every), 32)  # 30 new + the 2 safe ones in ROUTES
+        self.assertEqual(len(every), 33)  # 30 new + the 3 safe ones in ROUTES (one on #1069)
         self.assertEqual(len(data["reports"]), admin.REPORTS_MAX)
         self.assertEqual(data["reports"], every[: admin.REPORTS_MAX])  # the newest
         self.assertTrue(all(isinstance(r["id"], int) for r in every))
@@ -234,9 +241,17 @@ class UpdateAdminTest(unittest.TestCase):
         self.assertEqual(admin.check(archive, self.schema["defs"]["reports_file"], defs=self.schema["defs"]), [])
         self.assertEqual(admin.check(data, self.schema), [])
 
+    def test_owner_reports_lose_their_hidden_markup(self) -> None:
+        owner = [r for r in build()["reports"] if r["issue"] == 1069][0]["body"]
+        self.assertNotIn("<!--", owner)
+        self.assertNotIn("report-data", owner)
+        self.assertNotIn("<details>", owner)
+        self.assertNotIn("<summary>", owner)
+        self.assertIn("- #1 A thing", owner)
+
     def test_reports_file_schema_refuses_extras_and_private_text(self) -> None:
         spec, defs = self.schema["defs"]["reports_file"], self.schema["defs"]
-        good = admin.reports_file([{"id": 1, "date": None, "body": "**mailbot.lead: report** ok"}], NOW)
+        good = admin.reports_file([{"issue": 561, "id": 1, "date": None, "body": "**mailbot.lead: report** ok"}], NOW)
         self.assertEqual(admin.check(good, spec, defs=defs), [])
         extra = copy.deepcopy(good)
         extra["reports"][0]["author"] = "x"
