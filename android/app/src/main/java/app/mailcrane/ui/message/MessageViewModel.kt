@@ -1,5 +1,6 @@
 package app.mailcrane.ui.message
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.core.ActionFailure
@@ -174,6 +175,9 @@ sealed interface MessageState {
     ) : MessageState
 }
 
+/** How long where a follow found a message is kept for the screen's return (#1120, #1133 review). */
+internal const val WHERE_IT_WENT_MS = 10 * 60 * 1000L
+
 /**
  * One open message. Downloads the body if it isn't stored yet, marks the message as read as the
  * "Mark as read" setting says (M4-15), and re-reads it with remote images allowed when the user asks, for this message only.
@@ -190,20 +194,60 @@ class MessageViewModel
         private val clock: UndoClock,
         private val handOff: UndoHandOff,
         private val folderRefresher: FolderRefresher,
-        @Assisted openedId: Long,
+        private val saved: SavedStateHandle,
+        @Assisted private val openedId: Long,
     ) : ViewModel() {
+        // Where a follow found the opened message (#1120): the copy it opened, or where it went. Kept in the
+        // saved state, and shown at once when the screen comes back (a rotation, a theme or font change, a
+        // re-created view model). It stands only where the core can't say anything new: once the gone
+        // original's stale row is dropped (#1026), the core answers MESSAGE_GONE for it. While the row is there,
+        // a follow searches again and its answer replaces it, a "found nothing" included. It lasts
+        // [WHERE_IT_WENT_MS], so it never outlives what it describes for long. Keyed by the opened id.
+        private val copyKey = "follow-$openedId-copy"
+        private val kindKey = "follow-$openedId-kind"
+        private val movedToKey = "follow-$openedId-movedTo"
+        private val atKey = "follow-$openedId-at"
+
+        /** Forgets where it went: the message opened, or a follow said something new. */
+        private fun forgetWhereItWent() {
+            saved.remove<String>(kindKey)
+            saved.remove<Long>(movedToKey)
+            saved.remove<Long>(atKey)
+        }
+
+        private fun keepWhereItWent(
+            kind: SyncErrorKind,
+            movedTo: Long,
+        ) {
+            saved[kindKey] = kind.name
+            saved[movedToKey] = movedTo
+            saved[atKey] = clock.now()
+        }
+
+        /** The saved failure of a follow, when it found where the message went, within [WHERE_IT_WENT_MS]. */
+        private fun savedFailure(): MessageState.Failed? {
+            val at = saved.get<Long>(atKey)
+            // Older than its lifetime, or from before a reboot (the clock started again): forgotten.
+            if (at == null || clock.now() - at !in 0..WHERE_IT_WENT_MS) {
+                forgetWhereItWent()
+                return null
+            }
+            val kind = saved.get<String>(kindKey)?.let { name -> SyncErrorKind.entries.firstOrNull { it.name == name } }
+            return kind?.let { MessageState.Failed(it, saved.get<Long>(movedToKey)) }
+        }
+
         /**
          * The message shown: the one opened, or where it moved to (#748). Volatile: the web view's thread reads
          * it for inline images (#962 self-review).
          */
         @Volatile
-        private var messageId: Long = openedId
+        private var messageId: Long = saved.get<Long>(copyKey) ?: openedId
             set(value) {
                 field = value
                 _shownId.value = value
             }
 
-        private val _shownId = MutableStateFlow(openedId)
+        private val _shownId = MutableStateFlow(messageId)
 
         /** The message shown: the one opened until a move is followed, then the copy (#1025). */
         val shownId: StateFlow<Long> = _shownId.asStateFlow()
@@ -257,7 +301,7 @@ class MessageViewModel
                 return
             }
             markedRead = false
-            load()
+            reload()
         }
 
         /** Asks for the snooze to be read again; conflated, so an older read never wins over a newer one. */
@@ -282,7 +326,8 @@ class MessageViewModel
         private val colourOrder = Mutex()
 
         init {
-            load()
+            // Shows where a follow found it before, at once (#1120), and checks again.
+            reload()
             viewModelScope.launch {
                 // A provider server name was saved or cleared: read the sender check again at once.
                 senderTrust.version.drop(1).collect { refresh() }
@@ -335,10 +380,19 @@ class MessageViewModel
                 }
         }
 
-        /** Loads the message, downloading the body first if needed. Also the retry after a failure. */
-        fun load() {
+        /** Retry after a failure: loads the message, with the loading state as Retry's feedback (#1133 review). */
+        fun load() = loadFrom(savedFailure = null)
+
+        /**
+         * The screen came back (a rotation, a theme or font change, a re-created view model): where a follow found
+         * the message is shown at once, never a spinner over its Go to button, while this checks again (#1120).
+         */
+        private fun reload() = loadFrom(savedFailure())
+
+        /** Loads the message, downloading the body first if needed, showing [savedFailure] or the loading state. */
+        private fun loadFrom(savedFailure: MessageState.Failed?) {
             loading?.cancel()
-            _state.value = MessageState.Loading
+            _state.value = savedFailure ?: MessageState.Loading
             loading =
                 viewModelScope.launch {
                     try {
@@ -353,13 +407,20 @@ class MessageViewModel
                             followed.staleFolders.forEach(folderRefresher::refreshSoon)
                             // The copy, even when its body failed: Retry loads it, not the gone original (#986).
                             messageId = followed.messageId
-                            followed.failure?.let { kind ->
-                                // Where it went, when the core found that out (#979).
-                                _state.value = MessageState.Failed(kind, followed.movedTo)
+                            saved[copyKey] = followed.messageId
+                            // The follow's answer is the news, whatever was kept: where it went (#979), kept for the
+                            // screen's return (#1120), or nothing found, or another failure, which forget it.
+                            val movedTo = followed.movedTo
+                            val kind = followed.failure
+                            if (kind != null && movedTo != null) keepWhereItWent(kind, movedTo) else forgetWhereItWent()
+                            if (kind != null) {
+                                _state.value = MessageState.Failed(kind, movedTo)
                                 return@launch
                             }
                             message = core.getMessage(messageId, remoteAllowed)
                         }
+                        // It opened (the copy, or the message itself after all): nothing to keep.
+                        forgetWhereItWent()
                         _state.value =
                             MessageState.Ready(
                                 message,
@@ -371,7 +432,12 @@ class MessageViewModel
                             (_state.value as? MessageState.Ready)?.let { markShownRead(it) }
                         }
                     } catch (e: SyncFailure.Failed) {
-                        _state.value = MessageState.Failed(e.kind)
+                        // The gone original's row was dropped (#1026), so the core can say nothing new: where a
+                        // follow found it still stands (#1120), as kept now (read afresh, not at the start).
+                        // Any other failure replaces it, as on the follow's own path.
+                        val kept = if (e.kind == SyncErrorKind.MESSAGE_GONE) savedFailure() else null
+                        if (kept == null) forgetWhereItWent()
+                        _state.value = kept ?: MessageState.Failed(e.kind)
                     }
                 }
         }
