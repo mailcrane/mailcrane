@@ -134,7 +134,9 @@ try {
             @{ Body = "Closes #50`nSelf-review: done (<n> findings, <m> fixed)"; Ok = $false },
             @{ Body = "Closes #50`nNotes. Self-review: done (2 findings, 2 fixed)"; Ok = $false },
             @{ Body = "Closes #50`n<!--`nSelf-review: done (4 findings, 4 fixed)`n-->"; Ok = $false },
-            @{ Body = "Closes #50`nSelf-review: done (2 findings, 2 fixed)`n<!-- remarks go below -->"; Ok = $true }
+            @{ Body = "Closes #50`nSelf-review: done (2 findings, 2 fixed)`n<!-- remarks go below -->"; Ok = $true },
+            # #1223: letter case counts in all three readers.
+            @{ Body = "Closes #50`nself-review: done (2 findings, 2 fixed)"; Ok = $false }
         )
         $files = Join-Path $dir 'sr-files.txt'
         Set-Content -LiteralPath $files -Value 'core/src/lib.rs' -Encoding ascii
@@ -156,6 +158,20 @@ try {
             }
         }
     }
+    # #1223: a missing or empty self-review.pattern refuses instead of matching any body. Run from a copy of
+    # the scripts without the real file.
+    $copy = Join-Path $dir 'no-pattern'
+    New-Item -ItemType Directory -Force $copy | Out-Null
+    Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $copy
+    $realMerge = $merge
+    try {
+        $merge = Join-Path $copy 'merge.ps1'
+        Test-Merge 'self-review.pattern missing' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
+        Test-Merge 'no pattern file, docs-only still passes' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+        Set-Content -LiteralPath (Join-Path $copy 'self-review.pattern') -Value " `t" -Encoding ascii
+        Test-Merge 'self-review.pattern only whitespace' (New-Pr -Body "Closes #50`nSelf-review: done (2 findings, 2 fixed)") 2 'self-review.pattern is missing or empty'
+        Test-Merge 'whitespace-only pattern file, docs-only still passes' (New-Pr -Body 'Closes #50' -Files @('docs/fleet.md')) 0 'passes every check \(dry run' -Extra @('-DryRun')
+    } finally { $merge = $realMerge }
     Test-Merge 'an open dependency' (New-Pr -Body "Closes #50`n`nDepends on #98, #99 and #96") 2 'it depends on #99, not merged or closed yet'
     # #1075: the body names its issue, outside HTML comments.
     Test-Merge 'no issue named' (New-Pr -RawBody -Body "Tidies the parser.`nSelf-review: done (1 finding, 1 fixed)") 2 'its body names no issue'

@@ -198,17 +198,21 @@ pub(crate) async fn send_via_outbox_with(
 /// Undo send (M4-08): validates and queues the draft to go out after
 /// `delay_secs` seconds (0: at once, for the background sender). Returns the
 /// outbox id for `undo_send`. Invalid drafts fail here, as with Send.
+/// `draft_id` is the saved draft it's sent from, if any: Undo restores that
+/// same draft, so its server copy is replaced rather than doubled (#1042).
 #[uniffi::export]
 pub fn enqueue_with_delay(
     db_path: String,
     draft: ComposeDraft,
     delay_secs: u32,
+    draft_id: Option<i64>,
 ) -> Result<i64, SendFailure> {
     let store = Store::open(&db_path).map_err(|_| SendFailure::Storage)?;
     let draft: core::ComposeDraft = draft.into();
     let now = now();
     let not_before = now.saturating_add(i64::from(delay_secs));
-    Ok(outbox::enqueue(&store, &draft, not_before, now)?.0)
+    let from = draft_id.map(mailcrane_store::DraftId);
+    Ok(outbox::enqueue_from_draft(&store, &draft, from, not_before, now)?.0)
 }
 
 /// What became of an Undo send.

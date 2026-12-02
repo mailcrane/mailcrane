@@ -99,7 +99,30 @@ pub fn enqueue(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, SendError> {
+    enqueue_from_draft(store, draft, None, not_before, now)
+}
+
+/// [`enqueue`] for a message sent from saved draft `from` (if any): the
+/// outbox keeps that draft's Message-ID, so Undo restores the same draft
+/// and its next upload replaces the draft's server copy instead of adding
+/// a second one (#1042). A draft that no longer exists, or belongs to
+/// another account, is ignored.
+pub fn enqueue_from_draft(
+    store: &Store,
+    draft: &ComposeDraft,
+    from: Option<DraftId>,
+    not_before: i64,
+    now: i64,
+) -> Result<OutboxId, SendError> {
     let built = build_for_sending(store, draft)?;
+    // Kept only for a draft of the account it is sent from: a draft whose
+    // account was switched in compose is sent as a new message, so Undo
+    // gives it a fresh Message-ID and the old account's copy stays alone.
+    let origin = match from {
+        Some(id) => store.draft_origin(id).map_err(|_| SendError::Storage)?,
+        None => None,
+    }
+    .filter(|o| o.account_id == draft.account_id);
     store
         .insert_outbox(
             &NewOutboxMessage {
@@ -113,6 +136,8 @@ pub fn enqueue(
                 fields: crate::drafts::text_fields_of_compose(draft),
                 not_before,
                 scheduled: false,
+                draft_message_id: origin.as_ref().map(|o| o.message_id.clone()),
+                draft_server_copy: origin.and_then(|o| o.server_copy),
             },
             now,
         )
@@ -354,16 +379,19 @@ pub async fn recover_interrupted(
 }
 
 /// Undo send (M4-08): takes message `id` back out of the outbox if it
-/// hasn't started sending, and saves it as a new draft exactly as it was
-/// (recipients, subject, body, thread headers, attachments). `None` if it's
-/// too late. Both happen or neither does (#1151): on an error the message
+/// hasn't started sending, and saves it as a draft exactly as it was
+/// (recipients, subject, body, thread headers, attachments): the draft it
+/// was sent from, under its Message-ID, when there was one (#1042). `None`
+/// if it's too late. Both happen or neither does (#1151): on an error the message
 /// is still queued, and will be sent.
 pub fn undo_send(store: &Store, id: OutboxId, now: i64) -> Result<Option<DraftId>, OutboxError> {
     to_draft(store, id, true, now)
 }
 
-/// Turns outbox message `id` into a new draft with a fresh Message-ID (the
-/// new version is a new message), in one store transaction (#1151).
+/// Turns outbox message `id` into a draft, in one store transaction
+/// (#1151). Edit gives it a fresh Message-ID (the new version is a new
+/// message); Undo gives back the Message-ID of the draft it was sent from,
+/// if it had one and no draft holds it now (#1042).
 fn to_draft(
     store: &Store,
     id: OutboxId,

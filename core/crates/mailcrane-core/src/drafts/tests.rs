@@ -221,6 +221,200 @@ async fn deleting_a_sent_draft_removes_it_locally_and_on_the_server() {
     ));
 }
 
+/// #1042: save, upload, send with a delay, Undo, upload again: one server
+/// copy, with the restored content, under the draft's own Message-ID.
+#[tokio::test]
+async fn undoing_a_send_restores_the_same_draft_with_one_server_copy() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let typed = DraftFields {
+        to: vec!["Bob <bob@example.net>".into()],
+        ..fields("Undo me")
+    };
+    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+    let message_id = store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .message_id_header;
+    upload(&imap, &store, account, NOW).await;
+    assert_eq!(live_drafts(&imap).await.len(), 1);
+
+    // Send with a delay, as compose does: queue it, then delete the draft.
+    let compose = compose_of_fields(account, typed.clone());
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW)
+        .expect("queued");
+    delete_draft(&store, id, NOW).expect("deleted");
+
+    let restored = crate::outbox::undo_send(&store, queued, NOW + 1)
+        .expect("undo")
+        .expect("in time");
+    let draft = store.get_draft(restored).expect("read").expect("restored");
+    assert_eq!(draft.message_id_header, message_id);
+    assert_eq!(draft.fields.body, "Undo me");
+
+    let mut session = connect(&imap).await;
+    replay(&store, &mut session, &Events::default(), account, NOW + 2)
+        .await
+        .expect("replay");
+    session.logout().await;
+    upload(&imap, &store, account, NOW + 2).await;
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 1, "one server copy, not two: {live:?}");
+    assert!(live[0].1.contains("Undo me"));
+    assert!(live[0].1.contains(&message_id));
+}
+
+/// Undo after another device saved its own version of the draft (same
+/// Message-ID, a new UID): that version is kept as a conflict draft, not
+/// expunged as a stale copy of ours (#1042 self-review).
+#[tokio::test]
+async fn undo_keeps_a_version_saved_on_another_device() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let typed = DraftFields {
+        to: vec!["Bob <bob@example.net>".into()],
+        ..fields("Mine")
+    };
+    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+    upload(&imap, &store, account, NOW).await;
+    let draft = store.get_draft(id).expect("read").expect("kept");
+
+    // Another device replaces our copy with its own version, same id.
+    let theirs = format!(
+        "From: alice@example.org\r\nTo: dan@example.org\r\nSubject: Plans\r\nMessage-ID: <{}>\r\n\r\nTheirs\r\n",
+        draft.message_id_header
+    );
+    imap.mailbox()
+        .append("Drafts", theirs.into_bytes(), vec!["\\Draft".into()])
+        .await
+        .expect("appended");
+    imap.mailbox()
+        .store_flag(
+            "Drafts",
+            |uid| Some(uid) == draft.server_uid,
+            "\\Deleted",
+            true,
+        )
+        .await;
+    imap.mailbox()
+        .expunge_deleted("Drafts", |uid| Some(uid) == draft.server_uid)
+        .await;
+
+    let compose = compose_of_fields(account, typed);
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW)
+        .expect("queued");
+    delete_draft(&store, id, NOW).expect("deleted");
+    crate::outbox::undo_send(&store, queued, NOW + 1)
+        .expect("undo")
+        .expect("in time");
+    let report = upload(&imap, &store, account, NOW + 2).await;
+    assert_eq!(report.conflicts, 1);
+
+    let live = live_drafts(&imap).await;
+    assert_eq!(live.len(), 2, "theirs is kept beside ours: {live:?}");
+    assert!(live.iter().any(|(_, t)| t.contains("Theirs")));
+    assert!(live.iter().any(|(_, t)| t.contains("Mine")));
+    assert!(store
+        .list_drafts(account)
+        .expect("list")
+        .iter()
+        .any(|d| d.is_conflict));
+}
+
+/// Undo keeps the Message-ID only for a draft of the same account: one sent
+/// after From was switched to another account gets a fresh one (#1042).
+#[tokio::test]
+async fn undo_after_switching_account_gives_a_new_message_id() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let other = store
+        .insert_account(&NewAccount {
+            display_name: "Carol".into(),
+            email: "carol@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 587,
+            smtp_security: Security::Starttls,
+            username: "carol@example.org".into(),
+        })
+        .expect("second account");
+    let typed = DraftFields {
+        to: vec!["Bob <bob@example.net>".into()],
+        ..fields("Switched")
+    };
+    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+    let message_id = store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .message_id_header;
+    let compose = compose_of_fields(other, typed);
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW)
+        .expect("queued");
+    delete_draft(&store, id, NOW).expect("deleted");
+    let restored = crate::outbox::undo_send(&store, queued, NOW + 1)
+        .expect("undo")
+        .expect("in time");
+    let draft = store.get_draft(restored).expect("read").expect("restored");
+    assert_ne!(draft.message_id_header, message_id);
+}
+
+/// Undo still works when the draft it was sent from is still there (the
+/// send never deleted it): the restored copy is a new draft with a fresh
+/// Message-ID, beside the old one (#1042).
+#[tokio::test]
+async fn undo_beside_a_draft_that_was_kept_gives_a_new_message_id() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let typed = DraftFields {
+        to: vec!["Bob <bob@example.net>".into()],
+        ..fields("Kept")
+    };
+    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+    let compose = compose_of_fields(account, typed);
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW)
+        .expect("queued");
+    let restored = crate::outbox::undo_send(&store, queued, NOW + 1)
+        .expect("undo")
+        .expect("in time");
+    assert_ne!(restored, id);
+    let old = store.get_draft(id).expect("read").expect("kept");
+    let new = store.get_draft(restored).expect("read").expect("restored");
+    assert_ne!(new.message_id_header, old.message_id_header);
+}
+
+/// Edit is a new version: it never takes the old draft's Message-ID (#1042).
+#[tokio::test]
+async fn editing_a_queued_message_gives_a_new_message_id() {
+    let imap = fake(&[], true).await;
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let typed = DraftFields {
+        to: vec!["Bob <bob@example.net>".into()],
+        ..fields("Edit me")
+    };
+    let id = save_draft(&store, account, None, &typed, NOW).expect("saved");
+    let message_id = store
+        .get_draft(id)
+        .expect("read")
+        .expect("kept")
+        .message_id_header;
+    let compose = compose_of_fields(account, typed);
+    let queued = crate::outbox::enqueue_from_draft(&store, &compose, Some(id), NOW + 10, NOW)
+        .expect("queued");
+    delete_draft(&store, id, NOW).expect("deleted");
+    let edited = crate::outbox::edit(&store, queued, NOW + 1).expect("edit");
+    let draft = store.get_draft(edited).expect("read").expect("draft");
+    assert_ne!(draft.message_id_header, message_id);
+}
+
 #[tokio::test]
 async fn a_version_changed_elsewhere_is_kept_as_a_second_draft() {
     let imap = fake(&[], true).await;

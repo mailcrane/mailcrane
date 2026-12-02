@@ -512,6 +512,9 @@ impl Harness {
                 "ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
                  ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
                  ALTER TABLE pending_op_messages DROP COLUMN in_mirror;
+                 ALTER TABLE outbox DROP COLUMN draft_message_id;
+                 ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
+                 ALTER TABLE outbox DROP COLUMN draft_server_uid;
                  PRAGMA user_version = 37;",
             )
             .expect("back to v37");

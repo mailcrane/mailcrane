@@ -613,13 +613,20 @@ def is_exempt(paths, author):
     return 0 < len(paths) < 100 and all(_DOCS_ONLY.match(p) for p in paths)
 
 
+SELF_REVIEW_PATTERN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet", "self-review.pattern")
+
+
 def self_review_pattern():
     """The self-review line (#981, rule 117), from the one file merge.ps1 and auto-ready read too
     (#1200). Written so ERE (grep -E), Python and .NET read it the same way: a literal tab character (ERE reads backslash-t in brackets as two characters), no backslash
-    classes and no POSIX ones. Read when asked, so the other commands don't need the file checked out."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet", "self-review.pattern")
-    with open(path, encoding="utf-8") as f:
-        return f.read().strip()
+    classes and no POSIX ones. Read when asked, so the other commands don't need the file checked out.
+    Empty when the file is missing, unreadable or empty: the check then refuses (#1223). utf-8-sig drops
+    a BOM, as merge.ps1's Get-Content does."""
+    try:
+        with open(SELF_REVIEW_PATTERN_FILE, encoding="utf-8-sig") as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 SELF_REVIEW_FORM = "Self-review: done (<n> findings, <m> fixed)"
@@ -631,7 +638,11 @@ def self_review_problem(body, draft, labels, paths, author):
     dropped first, as merge.ps1 and auto-ready drop them."""
     if draft or "fleet" not in labels or is_exempt(paths, author):
         return None
-    if re.search(self_review_pattern(), _strip_comments(body), flags=re.M):
+    pattern = self_review_pattern()
+    if not pattern:
+        # An empty pattern matches any body: refuse, as auto-ready and merge.ps1 do (#1223).
+        return "scripts/fleet/self-review.pattern is missing or empty, so the self-review line can't be checked (#1223)."
+    if re.search(pattern, _strip_comments(body), flags=re.M):
         return None
     return (
         f"The body has no line of its own in exactly this form: '{SELF_REVIEW_FORM}', for example "
