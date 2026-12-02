@@ -15,6 +15,10 @@ $env:START_FLEET_LIB = '1'
 . (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Remove-Item Env:START_FLEET_LIB
 
+# #1234: four always-on seats by default; the other roles stay startable with -Seats and -Restart.
+Check (($Seats -join ',') -eq 'lead,dev1,review,qa') "the default seats are lead, dev1, review and qa (got '$($Seats -join ',')')"
+foreach ($seat in 'dev2', 'dev3', 'spec', 'docs', 'coach') { Check ($roles.ContainsKey($seat)) "$seat is still a role -Seats and -Restart take" }
+
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "start-fleet-test-$PID"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false

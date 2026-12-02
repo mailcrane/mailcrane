@@ -18,13 +18,18 @@ Every seat acts on GitHub as you, through your existing `gh` and git sign-in, an
 
 .EXAMPLE
 scripts/fleet/start-fleet.ps1
+Starts the four default seats: lead, dev1, review and qa (#1234). The other roles (dev2, dev3, spec,
+docs, coach) run as sub-agents: dev1 spawns mailcrane-dev sub-agents in .worktrees/dev2 and
+.worktrees/dev3, and the lead spawns mailcrane-spec, mailcrane-docs and mailcrane-coach (docs/fleet.md,
+"The seats"). -Seats and -Restart still take every role.
 
 .EXAMPLE
 scripts/fleet/start-fleet.ps1 -Seats lead,dev1
 
 .EXAMPLE
 scripts/fleet/start-fleet.ps1 -Seats spec,docs,coach
-Starts the spec writer, the docs seat and the coach alongside a running fleet.
+Starts the spec writer, the docs seat and the coach as seats of their own, alongside a running fleet
+(by default they run as the lead's sub-agents instead).
 
 .EXAMPLE
 scripts/fleet/start-fleet.ps1 -Seats spec -DryRun
@@ -54,7 +59,8 @@ with the maintainer present brings back live delivery.
 # otherwise bind the stray 'dev1' to -PermissionMode.
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [string[]] $Seats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa'),
+    # The four always-on seats (#1234); the other roles run as sub-agents unless named here.
+    [string[]] $Seats = @('lead', 'dev1', 'review', 'qa'),
     [string] $PermissionMode = 'auto',
     [string] $Model = '',
     # Check and print the plan only: no fetch, no worktrees, no windows.
@@ -71,11 +77,12 @@ $ErrorActionPreference = 'Stop'
 $roles = @{
     lead   = 'mailcrane-lead'
     dev1   = 'mailcrane-dev'
-    dev2   = 'mailcrane-dev'
-    dev3   = 'mailcrane-dev'
     review = 'mailcrane-review'
     qa     = 'mailcrane-qa'
-    # Not in the default -Seats (#582).
+    # Not in the default -Seats (#582, #1234): they normally run as sub-agents (dev2 and dev3 under
+    # dev1, the rest under the lead). -Seats and -Restart still take them.
+    dev2   = 'mailcrane-dev'
+    dev3   = 'mailcrane-dev'
     spec   = 'mailcrane-spec'
     docs   = 'mailcrane-docs'
     coach  = 'mailcrane-coach'

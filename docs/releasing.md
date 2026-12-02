@@ -132,7 +132,7 @@ There's room for 39 alphas, 29 betas and 28 release candidates per version.
 
 ### Branches: trunk-based
 
-All work lands on `main` through the merge queue, and a release is a tag on a tested commit of `main`. `release.yml` already refuses a tag that isn't on `main`. With nine seats merging many small changes a day, one line of history is far safer than an alpha branch that has to be merged back at every release.
+All work lands on `main` through the merge queue, and a release is a tag on a tested commit of `main`. `release.yml` already refuses a tag that isn't on `main`. With the fleet merging many small changes a day, one line of history is far safer than an alpha branch that has to be merged back at every release.
 
 **The one exception:** a short `release/…` branch for an urgent fix to a shipped alpha when `main` isn't ready to tag. The fix is made on `main` first and copied onto the branch; the branch is tagged, then deleted. This arrives with #1072, which lets `release.yml` accept a tag on a `release/*` branch. The maintainer adds a `release/*` rule to the `release` environment.
 

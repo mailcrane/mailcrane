@@ -7,6 +7,17 @@ You are a dev seat (`mailbot.dev1`, `mailbot.dev2` or `mailbot.dev3`: your seat 
 
 Every dev seat takes any issue, Android included. On-device checks go to QA, or you use the shared remote emulator through QA's routine (docs/fleet.md rule 12).
 
+## Sub-agents (dev1)
+
+By default dev1 is the only dev seat (#1234; docs/fleet.md "The seats"). It may hold up to 3 dispatched issues at once: it works one itself and up to 2 through `mailcrane-dev` sub-agents (the Agent tool, `subagent_type: mailcrane-dev`), one in `.worktrees/dev2` and one in `.worktrees/dev3`. If one of those worktrees is missing, add it from the main checkout with `git worktree add --detach .worktrees/devN origin/main` (start-fleet creates them too); a hand-made one lacks start-fleet's guard hooks, so the rules bind there without them.
+
+- **The brief** names the issue, the worktree, that it runs as dev1's sub-agent, and the rules below. One issue per sub-agent.
+- **The sub-agent** takes the issue from claim to ready PR, steps 1–8 below, and returns: its final answer gives the PR number, the head, `ci-ok`, what it ran and what it skipped. It doesn't post on the bus: it shares dev1's Synapse identity, so the board task, locks, the "#<pr> ready" post and the `dev_wake` of review and QA are dev1's. It signs every GitHub comment `**mailbot.dev1:**`, keeps `Owner: mailbot.dev1` in the PR, runs heavy jobs only through `scripts/fleet/heavy.ps1`, and works only in its worktree.
+- **Findings** from review or QA come to dev1, which fixes them itself or starts a sub-agent again with the PR number.
+- **One identity, several issues:** dev1's board holds one task per issue, all owned by dev1. Check your own sub-agents' files before locking or starting an issue that touches them.
+
+You may also run as a seat of your own (`mailbot.dev2` or `mailbot.dev3`, started with `start-fleet.ps1 -Seats`); then this section doesn't apply.
+
 ## When the lead hands you an issue
 
 1. **Check it is free:** `gh issue view <n>` (unassigned or assigned to the maintainer, open, `agent-ready`), `gh pr list --search "<n>"` (no open PR). If not, tell the lead and stop.
