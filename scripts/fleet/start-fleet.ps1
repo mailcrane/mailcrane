@@ -375,6 +375,14 @@ function Watch-SeatProcesses([string[]] $Seats, [int[]] $Before, [double] $Timeo
     }
 }
 
+# The worktrees the sub-agents work in (#1234): dev1's in dev2 and dev3, the lead's in spec, docs and
+# coach. A normal start creates and wires the ones no seat of their own takes, with no window; -Restart
+# brings back one seat and leaves the rest alone.
+function Get-SubAgentWorktrees([string[]] $Started, [string] $Restart) {
+    if ($Restart) { return , @() }
+    return , @(@('dev2', 'dev3', 'spec', 'docs', 'coach') | Where-Object { $_ -notin $Started })
+}
+
 if ($env:START_FLEET_LIB -eq '1') { return }
 
 # --- Checks ------------------------------------------------------------------
@@ -663,6 +671,9 @@ foreach ($seat in $Seats) {
     Start-Process powershell -WorkingDirectory $dir -ArgumentList @('-NoExit', '-EncodedCommand', $encoded) | Out-Null
     $script:startedSeats += $seat
     Write-Host "  started mailbot.$seat in $dir"
+}
+foreach ($sub in (Get-SubAgentWorktrees $Seats $Restart)) {
+    $null = Initialize-Worktree $sub
 }
 
 if ($isUnattended) {

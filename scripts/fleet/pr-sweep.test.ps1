@@ -565,9 +565,9 @@ try {
     # A stale board task: dev2 has an item in progress but no process. The task is reported, not a missing seat.
     $staleFixture = Join-Path $offDir 'stale.json'
     @{ data = @{ repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
-            organization = @{ projectV2 = @{ items = @{ nodes = @((Item 950 'dev2' 'In progress'), (Item 951 'windows' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $staleFixture -Encoding utf8
+            organization = @{ projectV2 = @{ items = @{ nodes = @((Item 950 'dev2' 'In progress'), (Item 951 'windows' 'In progress'), (Item 952 'docs' 'In review'), (Item 953 'spec' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $staleFixture -Encoding utf8
     $staleOut = & $sweep $fourProcs $staleFixture
-    Check ($staleOut -notmatch 'SEATS OFFLINE' -and $staleOut -match 'STALE SEAT TASKS \(not an expected seat, not running\): dev2 #950 In progress' -and $staleOut -match '1 stale seat task\(s\)') "dev2's stale board task is reported, not a missing seat, and a board-only Seat isn't:`n$staleOut"
+    Check ($staleOut -notmatch 'SEATS OFFLINE' -and $staleOut -match 'STALE SEAT TASKS \(not an expected seat, not running\): dev2 #950 In progress' -and $staleOut -match '1 stale seat task\(s\)') "dev2's stale board task is reported, not a missing seat, and neither a board-only Seat nor a docs or spec sub-agent's item is:`n$staleOut"
     $staleRunning = & $sweep $withDev2Procs $staleFixture
     Check ($staleRunning -notmatch 'STALE SEAT TASKS' -and $staleRunning -match 'SEATS AT WORK: .*dev2: #950 In progress') "a running dev2 with an item in progress is at work, not stale:`n$staleRunning"
 } finally {

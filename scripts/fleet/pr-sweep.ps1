@@ -471,6 +471,10 @@ $Seats = @('dev1', 'lead', 'qa')
 # Seats outside the defaults that have an idle signal (#1234): judged only while one runs as a seat of
 # its own, and never given a suggestion, since no lane names them.
 $OptionalSeats = @('dev2', 'dev3', 'docs')
+# The lead's sub-agents (#1234), which sign their PRs with their own role (`Owner: mailbot.docs`), so the
+# board gives their items that Seat while no such process ever runs. Never stale. dev1's sub-agents sign
+# `Owner: mailbot.dev1`, so an item on dev2 or dev3 is still work a closed seat left behind.
+$LeadSubAgentSeats = @('docs', 'spec', 'coach')
 # An issue with one of these labels is never suggested.
 $NotNow = @('blocked', 'needs-human', 'post-1.0', 'needs-lead')
 
@@ -638,7 +642,7 @@ function Get-StaleSeatTasks($Data, [string[]] $Expected, [string[]] $Running) {
     foreach ($it in @($Data.data.organization.projectV2.items.nodes | Where-Object { $_.content.state -eq 'OPEN' })) {
         $seat = Get-BoardField $it 'Seat'
         $status = Get-BoardField $it 'Status'
-        if (-not $seat -or $seat -in $Expected -or $seat -in $Running) { continue }
+        if (-not $seat -or $seat -in $Expected -or $seat -in $Running -or $seat -in $LeadSubAgentSeats) { continue }
         if ($seat -notin (@($OptionalSeats) + @('spec', 'coach', 'review', 'lead', 'dev1', 'qa'))) { continue }
         $working = if ($seat -eq 'qa') { $status -eq 'QA' } else { $status -in 'In progress', 'In review' }
         if ($working) { $rows += [pscustomobject]@{ Seat = $seat; Item = "#$($it.content.number)"; Status = $status } }
