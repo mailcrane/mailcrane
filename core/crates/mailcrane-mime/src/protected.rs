@@ -273,8 +273,11 @@ fn is_plain_text(part: &MessagePart<'_>) -> bool {
 ///
 /// Binary OpenPGP data starts with a packet tag, whose top bit is always set
 /// (RFC 9580 §4.2); armor, with or without text before its BEGIN line,
-/// starts with text.
+/// starts with text. A UTF-8 byte-order mark before armor is left out: its
+/// first byte, 0xEF, would be a new-format tag 47, which RFC 9580 §5 doesn't
+/// assign, so no binary data starts with it.
 fn armor_lf(bytes: &[u8]) -> Vec<u8> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     if bytes.first().is_none_or(|&b| b & 0x80 != 0) {
         return bytes.to_vec();
     }
@@ -303,83 +306,81 @@ fn canonical_crlf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The first complete armored block in `body`: a BEGIN line, then its END
-/// line, each a line of its own (trailing whitespace allowed). A BEGIN with
-/// no END is skipped, so a quoted, cut-off block can't hide a later one.
+/// The first complete armored block in `body` that may be opened: a BEGIN
+/// line, then the first END line of its kind, each a line of its own
+/// (trailing whitespace allowed). An END closes the closest BEGIN of its kind
+/// before it, so a quoted, cut-off block (a BEGIN with no END of its own)
+/// neither hides a later block nor hands verification a span that starts in
+/// the middle of someone else's text.
 ///
-/// An encrypted block with other text around it isn't returned: like an
+/// An encrypted block with other text around it is passed over: like an
 /// encrypted part beside other parts, it isn't the message's own, and opening
 /// it would show the plaintext inside text an attacker wrote (the
-/// decryption-oracle rule, see the module docs).
+/// decryption-oracle rule, see the module docs). A later block is then still
+/// found, so the result doesn't depend on which block comes first.
+///
+/// One pass over the lines, so the time grows with the size of `body`
+/// however many markers it holds (#1310 review).
 fn inline(body: &[u8]) -> Option<Inline> {
-    const BLOCKS: [(&[u8], &[u8], InlineKind); 2] = [
+    const MARKERS: [(&[u8], InlineKind, bool); 4] = [
         (
             b"-----BEGIN PGP SIGNED MESSAGE-----",
-            b"-----END PGP SIGNATURE-----",
             InlineKind::Signed,
+            true,
         ),
-        (
-            b"-----BEGIN PGP MESSAGE-----",
-            b"-----END PGP MESSAGE-----",
-            InlineKind::Encrypted,
-        ),
+        (b"-----END PGP SIGNATURE-----", InlineKind::Signed, false),
+        (b"-----BEGIN PGP MESSAGE-----", InlineKind::Encrypted, true),
+        (b"-----END PGP MESSAGE-----", InlineKind::Encrypted, false),
     ];
-    let mut begins: Vec<(usize, &[u8], InlineKind)> = BLOCKS
-        .iter()
-        .flat_map(|&(begin, end, kind)| {
-            marker_lines(body, begin, 0).map(move |line| (line.start, end, kind))
-        })
-        .collect();
-    begins.sort_unstable_by_key(|(at, _, _)| *at);
-    let (start, stop, kind) = begins.into_iter().find_map(|(start, end, kind)| {
-        marker_lines(body, end, start)
-            .next()
-            .map(|line| (start, line.end, kind))
-    })?;
     let blank = |s: Option<&[u8]>| s.is_none_or(|s| s.trim_ascii().is_empty());
-    let coverage = if blank(body.get(..start)) && blank(body.get(stop..)) {
-        Coverage::Whole
-    } else {
-        Coverage::Partial
-    };
-    if kind == InlineKind::Encrypted && coverage == Coverage::Partial {
-        return None;
+    // The start of the latest BEGIN line of each kind still waiting for its END.
+    let mut open_signed: Option<usize> = None;
+    let mut open_encrypted: Option<usize> = None;
+    let mut line_start = 0;
+    while line_start < body.len() {
+        let rest = body.get(line_start..)?;
+        let line_len = rest.iter().position(|&b| b == b'\n');
+        let line_end = match line_len {
+            Some(n) => line_start.checked_add(n)?.checked_add(1)?,
+            None => body.len(),
+        };
+        let line = rest.get(..line_len.unwrap_or(rest.len()))?;
+        let text = trim_line_end(line);
+        let marker = MARKERS.iter().find(|(m, _, _)| *m == text);
+        if let Some(&(_, kind, is_begin)) = marker {
+            let open = match kind {
+                InlineKind::Signed => &mut open_signed,
+                InlineKind::Encrypted => &mut open_encrypted,
+            };
+            if is_begin {
+                *open = Some(line_start);
+            } else if let Some(start) = open.take() {
+                let coverage = if blank(body.get(..start)) && blank(body.get(line_end..)) {
+                    Coverage::Whole
+                } else {
+                    Coverage::Partial
+                };
+                if !(kind == InlineKind::Encrypted && coverage == Coverage::Partial) {
+                    return Some(Inline {
+                        kind,
+                        armored: armor_lf(body.get(start..line_end)?),
+                        coverage,
+                    });
+                }
+            }
+        }
+        line_start = line_end;
     }
-    Some(Inline {
-        kind,
-        armored: armor_lf(body.get(start..stop)?),
-        coverage,
-    })
+    None
 }
 
-/// Each line of `body`, at or after `from`, that is `marker` alone (trailing
-/// spaces and tabs allowed), as the range from its start to just after its
-/// line end (or the end of `body`).
-fn marker_lines<'a>(
-    body: &'a [u8],
-    marker: &'a [u8],
-    from: usize,
-) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
-    let mut search = from;
-    std::iter::from_fn(move || loop {
-        let found = body
-            .get(search..)?
-            .windows(marker.len())
-            .position(|w| w == marker)?;
-        let at = search.checked_add(found)?;
-        let after = at.checked_add(marker.len())?;
-        search = after;
-        let starts_line = at == 0 || body.get(at.checked_sub(1)?) == Some(&b'\n');
-        let rest = body.get(after..)?;
-        let line_len = rest.iter().position(|&b| b == b'\n');
-        let tail = rest.get(..line_len.unwrap_or(rest.len()))?;
-        let ends_line = tail.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r'));
-        if starts_line && ends_line {
-            let end =
-                line_len.map_or(Some(body.len()), |n| after.checked_add(n)?.checked_add(1))?;
-            return Some(at..end);
-        }
-    })
+/// `line` without the spaces, tabs and CRs at its end.
+fn trim_line_end(line: &[u8]) -> &[u8] {
+    let kept = line
+        .iter()
+        .rposition(|&b| !matches!(b, b' ' | b'\t' | b'\r'))
+        .map_or(0, |i| i.saturating_add(1));
+    line.get(..kept).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -458,6 +459,10 @@ mod tests {
             b"Comment line\n-----BEGIN PGP MESSAGE-----\n"
         );
         assert_eq!(armor_lf(b"\x85\r\n\x01"), b"\x85\r\n\x01");
+        assert_eq!(
+            armor_lf(b"\xef\xbb\xbf-----BEGIN PGP MESSAGE-----\r\n"),
+            b"-----BEGIN PGP MESSAGE-----\n"
+        );
         assert_eq!(armor_lf(b""), b"");
     }
 
@@ -471,5 +476,54 @@ mod tests {
         let found = inline(b"\n  \n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----\n\n")
             .expect("block");
         assert_eq!(found.coverage, Coverage::Whole);
+    }
+
+    const ENCRYPTED: &[u8] = b"-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----\n";
+
+    /// #1310 review: a cut-off BEGIN before a whole block of its kind isn't
+    /// paired with that block's END, so the span checked is the block alone.
+    #[test]
+    fn a_cut_off_block_of_the_same_kind_doesnt_join_the_next_one() {
+        let mut body = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\ncut\n".to_vec();
+        body.extend_from_slice(SIGNED);
+        let found = inline(&body).expect("the signed block");
+        assert_eq!(found.armored, SIGNED);
+        assert_eq!(found.coverage, Coverage::Partial);
+
+        let mut body = b"-----BEGIN PGP MESSAGE-----\ncut\n".to_vec();
+        body.extend_from_slice(ENCRYPTED);
+        // The whole block has text (the cut-off one) before it, so it isn't opened.
+        assert_eq!(inline(&body), None);
+    }
+
+    /// #1310 review: an encrypted block with text around it doesn't hide a
+    /// later signed block, so the order of the blocks doesn't change the result.
+    #[test]
+    fn a_signed_block_is_found_on_either_side_of_a_quoted_encrypted_one() {
+        let mut first = ENCRYPTED.to_vec();
+        first.extend_from_slice(SIGNED);
+        let mut second = SIGNED.to_vec();
+        second.extend_from_slice(ENCRYPTED);
+        for body in [first, second] {
+            let found = inline(&body).expect("the signed block");
+            assert_eq!(found.kind, InlineKind::Signed);
+            assert_eq!(found.armored, SIGNED);
+        }
+    }
+
+    /// #1310 review: many BEGIN lines with no END, or many markers on one
+    /// line, take time that grows with the body, not with its square.
+    #[test]
+    fn many_markers_scan_quickly() {
+        let lines = b"-----BEGIN PGP MESSAGE-----\n".repeat(40_000);
+        let one_line = b"-----BEGIN PGP MESSAGE-----".repeat(40_000);
+        let started = std::time::Instant::now();
+        assert_eq!(inline(&lines), None);
+        assert_eq!(inline(&one_line), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
