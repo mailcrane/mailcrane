@@ -326,8 +326,8 @@ impl SyncEngine {
             &store,
             &ids,
             action.into(),
-            now(),
-            actions::undo_due(now_ms()),
+            self.now(),
+            actions::undo_due(self.now_ms()),
             &listener,
         )?;
         Ok(applied.filter(|a| a.queued).map(|a| a.account.0))
@@ -347,8 +347,8 @@ impl SyncEngine {
             &store,
             &ids,
             action.into(),
-            now(),
-            actions::undo_due(now_ms()),
+            self.now(),
+            actions::undo_due(self.now_ms()),
             &listener,
         )?;
         Ok(BulkApplied {
@@ -463,7 +463,7 @@ impl SyncEngine {
             // Only the ops that are due: one still in its Undo window stays
             // queued, so Undo works in a local account too (#644 review).
             let store = self.open_store()?;
-            let at = now();
+            let at = self.now();
             let mut held = 0u32;
             for op in store.pending_ops(account).map_err(storage)? {
                 if op.next_attempt_at > at {
@@ -496,33 +496,30 @@ impl SyncEngine {
         if ops == 0 && drafts == 0 {
             return Ok(0);
         }
+        // Read once, on the engine's clock (#1389): what's due is compared with it.
+        let now = self.now();
         // JMAP accounts (M3-04): actions only. Drafts stay on this device and
         // snoozes are local until JMAP gets its own way to share them.
         if let Some(r) = self.run_jmap(account, |s| {
-            Box::pin(async move { s.replay_actions(now()).await.map(|r| r.remaining) })
+            Box::pin(async move { s.replay_actions(now).await.map(|r| r.remaining) })
         }) {
             return r.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
         let remaining = self.with_session(account, |store, session, listener| {
             Box::pin(async move {
-                let replayed = actions::replay(store, session, listener, account, now()).await?;
+                let replayed = actions::replay(store, session, listener, account, now).await?;
                 let uploaded =
-                    mailcrane_core::drafts::upload_drafts(store, session, account, now()).await?;
+                    mailcrane_core::drafts::upload_drafts(store, session, account, now).await?;
                 let drafts_left = if uploaded.no_drafts_folder {
                     0
                 } else {
                     uploaded.remaining
                 };
                 let copies =
-                    mailcrane_core::outbox::save_sent_copies(store, session, account, now())
-                        .await?;
+                    mailcrane_core::outbox::save_sent_copies(store, session, account, now).await?;
                 // Boxed: the snooze sync's future is large (#459 review).
                 let snoozes = Box::pin(mailcrane_core::snooze::sync_snoozes(
-                    store,
-                    session,
-                    listener,
-                    account,
-                    now(),
+                    store, session, listener, account, now,
                 ))
                 .await?;
                 Ok(replayed
