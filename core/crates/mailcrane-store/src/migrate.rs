@@ -47,6 +47,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0039_kept_session_per_label.sql"),
     include_str!("../migrations/0040_outbox_draft_message_id.sql"),
     include_str!("../migrations/0041_local_colour_hidden.sql"),
+    include_str!("../migrations/0042_orphan_hide_age.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference
@@ -361,7 +362,7 @@ mod tests {
     fn normalized(sql: &str) -> String {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
-        // per-copy session columns are dropped again), 0040's (#1042).
+        // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(", rich_json TEXT, forward_of INTEGER", "")
@@ -382,6 +383,7 @@ mod tests {
                 "",
             )
             .replace(", kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
+            .replace(", synced_at INTEGER", "")
             .replace(", local_kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
             .replace(
                 ", draft_message_id TEXT, draft_server_folder_id INTEGER, draft_server_uid INTEGER",

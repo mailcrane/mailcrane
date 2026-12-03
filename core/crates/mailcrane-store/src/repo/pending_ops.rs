@@ -761,6 +761,7 @@ fn drop_unshown(tx: &Transaction<'_>, account: i64, header: &str) -> Result<(), 
 /// This device's move carries what its rows hid in `from` to `to` (#1156 review), unless `to`
 /// already hides something for the message: a copy already there keeps what the user chose for
 /// it (the override is per folder). What `from` hid goes once it has no row of the message.
+/// A hide carried to a folder with no row of it yet waits there as orphaned (#1261).
 fn carry_hidden(
     tx: &Transaction<'_>,
     account: i64,
@@ -770,7 +771,16 @@ fn carry_hidden(
 ) -> Result<(), StoreError> {
     for header in headers {
         tx.execute(
-            "INSERT OR IGNORE INTO local_colour_hidden              (account_id, folder_id, message_id_header, label)              SELECT account_id, ?2, message_id_header, label FROM local_colour_hidden              WHERE folder_id = ?1 AND message_id_header = ?3              AND NOT EXISTS (SELECT 1 FROM local_colour_hidden y WHERE y.folder_id = ?2                AND y.message_id_header = ?3)",
+            "INSERT OR IGNORE INTO local_colour_hidden \
+             (account_id, folder_id, message_id_header, label, orphaned_at) \
+             SELECT account_id, ?2, message_id_header, label, \
+             CASE WHEN EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = ?2 \
+               AND m.message_id_header = ?3) THEN NULL \
+             ELSE CAST(strftime('%s', 'now') AS INTEGER) END \
+             FROM local_colour_hidden \
+             WHERE folder_id = ?1 AND message_id_header = ?3 \
+             AND NOT EXISTS (SELECT 1 FROM local_colour_hidden y WHERE y.folder_id = ?2 \
+               AND y.message_id_header = ?3)",
             params![from.0, to.0, header],
         )?;
         tx.execute(
@@ -1169,9 +1179,17 @@ fn revert_local(
         let (was_hidden, header, _) = op_record(tx, op, m.message_id)?;
         if let (true, Some(header)) = (was_hidden, header) {
             let account = op_account(tx, op)?;
+            // Only while the kept copy still holds it: a hide of a label it no longer has would
+            // hide a later set from another copy (#1261, from #1156's review).
+            if !shared_has(tx, account, &header, label)? {
+                return Ok(n > 0);
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO local_colour_hidden \
-                 (account_id, folder_id, message_id_header, label) VALUES (?1, ?3, ?2, ?4)",
+                 (account_id, folder_id, message_id_header, label, orphaned_at) \
+                 VALUES (?1, ?3, ?2, ?4, CASE WHEN EXISTS (SELECT 1 FROM messages m \
+                   WHERE m.folder_id = ?3 AND m.message_id_header = ?2) THEN NULL \
+                 ELSE CAST(strftime('%s', 'now') AS INTEGER) END)",
                 params![
                     account,
                     header,
@@ -1904,4 +1922,141 @@ fn still_candidate(tx: &Transaction<'_>, c: &KeptCandidate) -> Result<bool, Stor
         },
     };
     Ok(matches!(now, Some((session, true)) if session == c.kept_session))
+}
+
+/// How long a colour hide may stay with no row of its message in its folder before it is
+/// dropped, even if some folder never syncs again (#1261): 30 days, in seconds.
+///
+/// Accepted: a device offline for longer (say 40 days) drops the hide on its first sync of
+/// the folder that lost the row, before it syncs the folder another client moved the message
+/// to, so that copy shows the colour again. Without the limit, a folder that stopped syncing
+/// would keep every orphan hide for good.
+pub const ORPHAN_HIDE_MAX_AGE: i64 = 30 * 24 * 60 * 60;
+
+/// Seconds since the Unix epoch, now.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl Store {
+    /// Records that `folder` finished a sync now, and ages out the account's orphan colour
+    /// hides (#1261). See [`Store::folder_synced_at`].
+    pub fn folder_synced(&self, folder: FolderId) -> Result<(), StoreError> {
+        self.folder_synced_at(folder, unix_now())
+    }
+
+    /// Records that `folder` synced as of `now` (Unix seconds): pass the time its sync
+    /// started (SELECT), since what it read can be older than the end. Then ages out the
+    /// account's orphan colour hides (#1261): hides kept in a folder that lost its last row of
+    /// the message (migration 0042 stamps when). One is dropped once every loaded folder
+    /// (selectable, first sync done) of the account synced after that, so the message turned
+    /// up nowhere a move could have taken it, or [`ORPHAN_HIDE_MAX_AGE`] after it; one a folder
+    /// reset left, whose message may only not be loaded again yet, only after the latter. Not
+    /// while a queued action names the message: its refusal can still need the hide. The copy kept on this device is then
+    /// settled: a label no row shows any more is dropped from it.
+    pub fn folder_synced_at(&self, folder: FolderId, now: i64) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        let account: Option<i64> = tx
+            .query_row(
+                "UPDATE folders SET synced_at = ?2 WHERE id = ?1 RETURNING account_id",
+                params![folder.0, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(account) = account {
+            age_orphan_hides(&tx, account, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records that every folder of `account` synced now: a JMAP account's `Email/changes`
+    /// covers them all at once (#1261). A mailbox not loaded yet (no first sync) isn't
+    /// stamped, and isn't waited for either: a copy moved there before its first sync shows
+    /// a colour cleared on its old folder again (accepted, #1261 review: a mailbox never
+    /// opened would otherwise keep every orphan hide for the whole age limit).
+    pub fn account_synced(&self, account: AccountId) -> Result<(), StoreError> {
+        self.account_synced_at(account, unix_now())
+    }
+
+    /// [`Store::account_synced`] as of `now` (Unix seconds): pass the time the read of the
+    /// changes started.
+    pub fn account_synced_at(&self, account: AccountId, now: i64) -> Result<(), StoreError> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE folders SET synced_at = ?2 \
+             WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL",
+            params![account.0, now],
+        )?;
+        age_orphan_hides(&tx, account.0, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Drops `account`'s orphan colour hides that are old enough at `now` (#1261; see
+/// [`Store::folder_synced_at`]), and settles the copy kept on this device.
+fn age_orphan_hides(tx: &Transaction<'_>, account: i64, now: i64) -> Result<(), StoreError> {
+    const HAS_ROW: &str = "EXISTS (SELECT 1 FROM messages m \
+         WHERE m.folder_id = local_colour_hidden.folder_id \
+         AND m.message_id_header = local_colour_hidden.message_id_header)";
+    // A hide whose folder has a row again (a copy moved back, or adopted) waits no more.
+    tx.execute(
+        &format!(
+            "UPDATE local_colour_hidden SET orphaned_at = NULL, reset_orphan = 0 \
+             WHERE account_id = ?1 AND orphaned_at IS NOT NULL AND {HAS_ROW}"
+        ),
+        params![account],
+    )?;
+    // A stamp more than a day ahead came from a clock that ran fast: it counts from now,
+    // or it would outlive both rules below until the clock caught up with it.
+    tx.execute(
+        "UPDATE local_colour_hidden SET orphaned_at = ?2 \
+         WHERE account_id = ?1 AND orphaned_at > ?2 + 86400",
+        params![account, now],
+    )?;
+    let stale: Vec<(i64, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT folder_id, message_id_header, label FROM local_colour_hidden \
+             WHERE account_id = ?1 AND orphaned_at IS NOT NULL \
+             AND (orphaned_at <= ?2 - ?3 OR (reset_orphan = 0 \
+               AND orphaned_at < (SELECT min(coalesce(synced_at, 0)) FROM folders \
+                 WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL))) \
+             AND NOT EXISTS (SELECT 1 FROM pending_op_messages pm \
+               JOIN pending_ops p ON p.id = pm.op_id \
+               WHERE p.account_id = ?1 AND pm.kept_header = local_colour_hidden.message_id_header)",
+        )?;
+        let rows = stmt.query_map(params![account, now, ORPHAN_HIDE_MAX_AGE], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mut headers: Vec<&str> = Vec::new();
+    for (folder, header, label) in &stale {
+        tx.execute(
+            "DELETE FROM local_colour_hidden WHERE account_id = ?1 AND folder_id = ?2 \
+             AND message_id_header = ?3 AND label = ?4",
+            params![account, folder, header, label],
+        )?;
+        if !headers.contains(&header.as_str()) {
+            headers.push(header);
+        }
+    }
+    for header in headers {
+        let any_row: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE f.account_id = ?1 AND m.message_id_header = ?2)",
+            params![account, header],
+            |r| r.get(0),
+        )?;
+        // Copies left elsewhere: a label every one of them hides goes. With no copy loaded
+        // anywhere the kept labels stay: a folder holds only its newest messages, so a copy
+        // may still be on the server, and shows the colour the user never cleared there.
+        if any_row {
+            drop_unshown(tx, account, header)?;
+        }
+    }
+    Ok(())
 }
