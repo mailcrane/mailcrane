@@ -239,6 +239,7 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE snoozes DROP COLUMN rollback_since;
              ALTER TABLE snoozes DROP COLUMN copy_uid;
              DROP TRIGGER messages_local_colours;
+             DROP TABLE local_colour_hidden;
              DROP TABLE local_colour_notice;
              DROP TABLE local_colours;
              ALTER TABLE messages DROP COLUMN local_keywords_json;
