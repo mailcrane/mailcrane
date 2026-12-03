@@ -4,8 +4,9 @@
 #
 # Runs on every pull request, merge queue group and push to main:
 #   changes       which of the jobs below this change needs (#530), and the
-#                 changelog fragments' names and types (scripts/release_notes.py)
-#   lint          design, fmt, clippy and xtask's lints, cargo deny
+#                 changelog fragments' names and types (scripts/release_notes.py);
+#                 actionlint when a workflow file changed (#1201)
+#   lint         design, fmt, clippy and xtask's lints, cargo deny
 #   test          the core's tests
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
@@ -108,6 +109,8 @@ jobs:
       windows: ${{ steps.pick.outputs.windows }}
       fleet: ${{ steps.pick.outputs.fleet }}
       prior: ${{ steps.pick.outputs.prior }}
+      # Whether a workflow file changed, for actionlint below (#1201).
+      actionlint: ${{ steps.pick.outputs.actionlint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,6 +173,9 @@ jobs:
           apk=true
           windows=true
           fleet=true
+          # Only for a change to a workflow file (#1201): a push to main or a hand-started run doesn't
+          # lint, so a new actionlint or runner shellcheck can never stop main's APK build.
+          actionlint=false
           if [ -n "$base" ]; then
             # --no-renames: a move out of android/ lists its old path too.
             files="$(git diff --name-only --no-renames "$base" HEAD)"
@@ -192,8 +198,9 @@ jobs:
                 .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
                 # Only ci.yml and its actions mean every job (#1031): another workflow file is
                 # fleet work, linted here and checked by zizmor in security.yml.
-                .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
-                .github/workflows/*) fleet_files=true ;;
+                .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
+                .github/actions/*) workflows=true; other=true ;;
+                .github/workflows/*) fleet_files=true; actionlint=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
                 scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
@@ -241,7 +248,7 @@ jobs:
               apk=true
             fi
           fi
-          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior"
+          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
           {
             echo "lint=$lint"
             echo "linux=$linux"
@@ -249,7 +256,39 @@ jobs:
             echo "windows=$windows"
             echo "fleet=$fleet"
             echo "prior=$prior"
+            echo "actionlint=$actionlint"
           } >> "$GITHUB_OUTPUT"
+
+      # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
+      # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a
+      # status, schedule or workflow_run event runs only from main's copy, so its PR can't try it.
+      # actionlint at a pinned version, its download checked against the SHA-256 GitHub lists for that
+      # release asset, lints every file in .github/workflows when one changed, with the runner's
+      # shellcheck on run: blocks. Each finding is an error annotation on its line, which ci-ok's summary
+      # quotes. First a canary: the fixture's toLower() must fail, or the check itself is broken.
+      - name: Workflow files pass actionlint
+        if: steps.pick.outputs.actionlint == 'true'
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -sSfL --retry 3 -o "$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $tarball" | sha256sum --check --strict -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP" actionlint
+          al="$RUNNER_TEMP/actionlint"
+          "$al" -version
+          canary=scripts/fleet/fixtures/actionlint/to-lower.yml
+          if out="$("$al" -no-color "$canary" 2>&1)" || ! grep -q 'undefined function "toLower"' <<< "$out"; then
+            printf '%s\n' "$out"
+            echo "::error::actionlint didn't flag the canary's toLower() ($canary), so this check can't be trusted."
+            exit 1
+          fi
+          # One workflow command per finding: an annotation on its file and line, with % and line breaks
+          # escaped as workflow commands need.
+          "$al" -no-color -format '{{range $e := .}}::error file={{$e.Filepath}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{$e.Filepath}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\r" "%0D" "\n" "%0A"}} [{{$e.Kind}}]{{"\n"}}{{end}}'
 
       # Code changes need a changelog fragment, unless the PR is labelled
       # no-changelog (#606). Names and types are checked above. The labels are
@@ -1138,6 +1177,21 @@ jobs:
           summary="$title"
           if [ -n "$cancelled" ]; then
             summary="$title. Cancelled (fast fail): $cancelled."
+          fi
+          # The failed job's own error annotations, at most 5 (#1201): actionlint's findings, for one, so
+          # the summary says what is wrong and not only where. They can quote the PR's own text, so they
+          # go into the summary only, never this log (where a line could read as a workflow command).
+          # Backticks and line breaks are dropped so each stays one list item.
+          failed_check=$(jq -r --arg failed "$failed_job" '[.[] | select(.name == $failed) | .check_run_url | split("/") | last] | first // empty' <<< "$jobs")
+          notes=""
+          if [ -n "$first" ] && [ -n "$failed_check" ]; then
+            notes=$(gh api "repos/$REPO/check-runs/$failed_check/annotations?per_page=100" \
+              --jq '[.[] | select(.annotation_level == "failure" and (.message | test("^Process completed with exit code") | not))
+                | "- `\(.path):\(.start_line)`: \(.message | gsub("[`\r\n]+"; " ") | .[0:300])"] | .[0:5] | .[]') \
+              || { echo "::warning::Couldn't read the failed job's annotations."; notes=""; }
+          fi
+          if [ -n "$notes" ]; then
+            summary="$summary"$'\n\n'"$notes"
           fi
           echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
           # ci-ok's own check run carries the title, so `gh pr checks` and the

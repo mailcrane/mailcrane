@@ -4,7 +4,8 @@ The light check every dev seat runs before each push (#564, docs/fleet.md).
 
 .DESCRIPTION
 Runs ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when Rust changed, then clippy
-on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908). No Gradle and no cargo build, so it
+on the changed crates through heavy.ps1 (prepush-clippy.ps1, #908), and actionlint on changed workflow files
+when it's on PATH (prepush-actionlint.ps1, #1201). No Gradle and no cargo build, so it
 runs in seconds and isn't a heavy job. First, though, it refuses the push while the branch's newest CI run
 is still queued (prepush-queue.ps1, #1051, rule 130; -Force overrides here, and MAILCRANE_PREPUSH_FORCE=1
 for the git hook). scripts/fleet/prepush.sh is the
@@ -104,6 +105,10 @@ if ($rust.Count -gt 0) {
         if ($LASTEXITCODE -ne 0) { $failed = $true }
     }
 }
+
+# actionlint on the changed workflow files when it's on PATH; otherwise one line says CI checks them (#1201).
+& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'prepush-actionlint.ps1') -Base $Base
+if ($LASTEXITCODE -ne 0) { $failed = $true }
 
 if ($kotlin.Count -eq 0 -and $rust.Count -eq 0) {
     Write-Host "prepush: no Kotlin or Rust changes against $Base"

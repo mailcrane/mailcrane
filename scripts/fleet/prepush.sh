@@ -3,7 +3,8 @@
 # ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when
 # Rust changed, then clippy on the changed crates through heavy.ps1
 # (prepush-clippy.ps1, #908). No Gradle; clippy waits for heavy.ps1's slot
-# for at most two minutes, else it's skipped and CI runs it.
+# for at most two minutes, else it's skipped and CI runs it. Then actionlint
+# on changed workflow files when it's on PATH (#1201).
 # scripts/fleet/prepush.ps1 is the PowerShell twin.
 #
 # ktlint is the standalone CLI at the same version as the Gradle plugin's
@@ -143,6 +144,32 @@ if [ -n "$rust" ]; then
         else
             echo "prepush: clippy skipped: no PowerShell to run heavy.ps1 with. CI runs it."
         fi
+    fi
+fi
+
+# actionlint on the changed workflow files when it's on PATH; otherwise one
+# line says CI checks them (#1201, prepush-actionlint.ps1's twin). A deleted
+# workflow has nothing left to lint.
+workflows=$(printf '%s\n' "$changed" | grep -E '^\.github/workflows/[^/]+\.ya?ml$' || true)
+existing=""
+count=0
+for f in $workflows; do
+    if [ -f "$f" ]; then
+        existing="$existing $f"
+        count=$((count + 1))
+    fi
+done
+if [ -n "$existing" ]; then
+    if command -v actionlint >/dev/null 2>&1; then
+        # shellcheck disable=SC2086 # one path per word: workflow file names have no spaces
+        if actionlint -no-color $existing; then
+            echo "prepush: actionlint ok ($count workflow file(s))"
+        else
+            echo "prepush: actionlint failed. Fix the findings above; CI's changes job would fail the same way." >&2
+            failed=1
+        fi
+    else
+        echo "prepush: actionlint isn't on PATH, so CI's changes job checks the $count changed workflow file(s)."
     fi
 fi
 
