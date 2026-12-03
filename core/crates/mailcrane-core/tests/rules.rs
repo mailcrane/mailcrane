@@ -595,12 +595,11 @@ async fn a_failed_list_id_write_is_fetched_again() {
         !sync_once(&imap, &s).await,
         "the injected failure fails the sync"
     );
-    for m in stored(&s, "Sale!") {
-        assert!(
-            s.store.message_list_id(m.id).expect("list id").is_some(),
-            "a row was stored without its List-Id"
-        );
-    }
+    // The batch rolled back as a whole: no row without its List-Id.
+    assert!(
+        stored(&s, "Sale!").is_empty(),
+        "the failed sync stored a row"
+    );
     on_second_connection(&file.path, "DROP TRIGGER no_list_id;");
     sync_and_run(&imap, &s).await;
     let deals = imap.mailbox().messages("Deals").await;
@@ -640,13 +639,11 @@ async fn a_failed_priority_write_is_fetched_again() {
         !sync_once(&imap, &s).await,
         "the injected failure fails the sync"
     );
-    for m in stored(&s, "Urgent") {
-        assert_eq!(
-            m.priority,
-            Priority::High,
-            "a row was stored without its priority"
-        );
-    }
+    // The batch rolled back as a whole: no row without its priority.
+    assert!(
+        stored(&s, "Urgent").is_empty(),
+        "the failed sync stored a row"
+    );
     on_second_connection(&file.path, "DROP TRIGGER no_priority;");
     assert!(sync_once(&imap, &s).await);
     let rows = stored(&s, "Urgent");

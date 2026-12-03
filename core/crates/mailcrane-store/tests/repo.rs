@@ -267,8 +267,8 @@ fn store_header_batch_writes_list_ids_and_priorities_with_the_rows() -> R {
     assert_eq!(s.message_list_id(ids[2])?, None);
     let priority = |id| -> Result<Priority, StoreError> {
         Ok(s.get_message_header(id)?
-            .map(|m| m.priority)
-            .unwrap_or_default())
+            .expect("the row is stored")
+            .priority)
     };
     assert_eq!(priority(ids[0])?, Priority::Normal);
     assert_eq!(priority(ids[1])?, Priority::Low);
