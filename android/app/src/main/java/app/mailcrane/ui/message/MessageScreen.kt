@@ -70,6 +70,10 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -95,6 +99,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -692,29 +697,65 @@ private fun HeaderLine(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
+internal fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         shape = MaterialTheme.shapes.medium,
     ) {
-        // Text and button at their natural widths, the button at the end of the line; when both don't fit, the
-        // button takes a line of its own, at its start, so neither is squeezed into a narrow column at large
-        // text (#995). No
-        // weights: FlowRow would fit a weighted item by its longest word and squeeze it (#1048 self-review).
-        FlowRow(
+        Layout(
+            content = {
+                Text(
+                    text = stringResource(R.string.message_remote_hidden),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
+            },
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.message_remote_hidden),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-            TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
+        ) { measurables, constraints ->
+            bannerLayout(measurables[0], measurables[1], constraints, wrappedLabelTop = 8.dp.roundToPx())
+        }
+    }
+}
+
+/**
+ * The remote-images banner's label and action (#1278): on one line, the label at the start and the button at
+ * the end, when both fit at their natural widths; otherwise the label takes the whole width and the button sits
+ * under it at the end, as in a Material banner. A `FlowRow` put the wrapped button at the start, where the
+ * button's own content padding indented its text past the label. Neither is squeezed into a narrow column at
+ * large text (#995): the label is only narrowed on the one-line path, where its whole text fits.
+ *
+ * On the wrapped path the label starts [wrappedLabelTop] down, so it doesn't sit against the banner's top edge;
+ * the button follows right under it, since its own 48 dp touch height already leaves space above its text.
+ * With unbounded width (intrinsic measurement, a horizontal scroll) the banner takes its one-line width.
+ */
+private fun MeasureScope.bannerLayout(
+    label: Measurable,
+    button: Measurable,
+    constraints: Constraints,
+    wrappedLabelTop: Int,
+): MeasureResult {
+    val loose = constraints.copy(minWidth = 0, minHeight = 0)
+    val action = button.measure(loose)
+    val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + action.width
+    val width = if (constraints.hasBoundedWidth) constraints.maxWidth else oneLineWidth
+    val oneLine = oneLineWidth <= width
+    return if (oneLine) {
+        val text = label.measure(loose.copy(maxWidth = width - action.width))
+        val height = maxOf(text.height, action.height).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            text.placeRelative(0, (height - text.height) / 2)
+            action.placeRelative(width - action.width, (height - action.height) / 2)
+        }
+    } else {
+        val text = label.measure(loose)
+        val actionY = wrappedLabelTop + text.height
+        val height = (actionY + action.height).coerceIn(constraints.minHeight, constraints.maxHeight)
+        layout(width, height) {
+            text.placeRelative(0, wrappedLabelTop)
+            action.placeRelative(width - action.width, actionY)
         }
     }
 }
