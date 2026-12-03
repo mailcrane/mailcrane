@@ -329,6 +329,12 @@ mod tests {
             jmap_snippet("<ann@example.org> wrote: a < b\u{7}"),
             "<ann@example.org> wrote: a < b"
         );
+        // A preview the server cut off inside the head (RFC 8621 caps it at
+        // 256 characters) has no text yet: an empty snippet, never tags.
+        assert_eq!(
+            jmap_snippet("<html><head><meta charset=\"utf-8\"><style>p { color: #333 } td {"),
+            ""
+        );
     }
 
     #[test]

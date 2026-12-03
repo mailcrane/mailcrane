@@ -140,14 +140,6 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         if matches!(part.kind(), PartKind::Text) {
             // Invalid charsets fall back to lossy UTF-8 inside `text()`.
             if let Some(t) = part.text() {
-                // A `text/plain` part that holds an HTML document is turned
-                // into text like a `text/html` part, so the body and the
-                // snippet show no tags (#1232).
-                let t = if snippet::looks_like_html(&t) {
-                    snippet::html_to_lines(&t).into()
-                } else {
-                    t
-                };
                 text_plain.get_or_insert_with(String::new).push_str(&t);
             }
         }
@@ -159,6 +151,11 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             }
         }
     }
+    // A `text/plain` part that holds an HTML document previews as its text,
+    // like a `text/html` part (#1232). Only the snippet: `text_plain` keeps
+    // what the sender wrote, so the reader keeps its URLs and a draft that
+    // starts with `<html>` reopens as written.
+    let plain_holds_html = text_plain.as_deref().is_some_and(snippet::looks_like_html);
     if text_plain.is_none() {
         if let Some(h) = &html {
             // One line per block, so adjacent blocks don't run together in
@@ -194,7 +191,10 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             .and_then(|h| headers::raw_value(h.raw_value()))
     };
 
-    let snippet = snippet::snippet(text_plain.as_deref().unwrap_or(""));
+    let snippet = match text_plain.as_deref() {
+        Some(t) if plain_holds_html => snippet::html_snippet(t),
+        t => snippet::snippet(t.unwrap_or("")),
+    };
 
     Ok(ParsedMessage {
         subject: headers::clean_opt(root.subject()),

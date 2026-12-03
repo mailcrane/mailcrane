@@ -34,19 +34,29 @@ pub fn snippet(text: &str) -> String {
 }
 
 /// Whether `text` is an HTML document rather than plain text: after any
-/// leading whitespace (and a byte-order mark), it starts with `<html`,
-/// `<!doctype` or `<body`, in any case. Bulk senders label such a body
-/// `text/plain`, and some JMAP servers fill `preview` from it (#1232).
+/// leading whitespace (and a byte-order mark), it starts with the tag
+/// `<html`, `<!doctype` or `<body`, in any case: the name is followed by
+/// whitespace, `>` or `/` (only whitespace after `<!doctype`), so an
+/// address such as `<bodyshop@example.org> wrote:` is plain text. Any
+/// sender labels such a body `text/plain`, and any server may fill a JMAP
+/// `preview` from it, so this is input cleanup, not a provider quirk
+/// (#1232).
 pub fn looks_like_html(text: &str) -> bool {
     let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let head = start
         .chars()
-        .take(9)
+        .take(10)
         .collect::<String>()
         .to_ascii_lowercase();
-    ["<html", "<!doctype", "<body"]
-        .iter()
-        .any(|tag| head.starts_with(tag))
+    let tag_then = |tag: &str, ends: fn(char) -> bool| {
+        head.strip_prefix(tag)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(ends)
+    };
+    let ends_name = |c: char| c.is_whitespace() || c == '>' || c == '/';
+    tag_then("<html", ends_name)
+        || tag_then("<body", ends_name)
+        || tag_then("<!doctype", char::is_whitespace)
 }
 
 /// The snippet of an HTML document: its visible text, one space between
@@ -676,6 +686,10 @@ mod tests {
             "",
             "Hello <b>",
             "<ann@example.org> wrote:",
+            "<bodyguard@example.org> wrote:",
+            "<htmlhelp@example.org>",
+            "<!doctypes>",
+            "<html",
             "<htm",
             "x<html>",
         ] {
