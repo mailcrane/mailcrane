@@ -1,0 +1,18 @@
+Content-Type: multipart/signed; micalg=pgp-sha256; protocol="application/pgp-signature"; boundary="sig-b1"
+
+--sig-b1
+Content-Type: text/plain; charset=utf-8
+
+canary-90e3c6a1b5d27f48, signed then encrypted.
+--sig-b1
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYIAB0WIQR8YCHJhWAClVeBk1oDkkcreCjhIwUCaxFYZgAKCRADkkcreCjh
+I7pRAP9bkwa+dtOCsiAnd3UJhxeTzOw5Iz4sIO4O0ZvU/rc3ZwEA76ARM+P6jBRx
+hft0q3zpYXQ9NKL5uwUHM20g2OxFnQQ=
+=/5MH
+-----END PGP SIGNATURE-----
+
+--sig-b1--

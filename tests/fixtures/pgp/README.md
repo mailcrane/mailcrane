@@ -1,0 +1,56 @@
+# OpenPGP fixtures
+
+Every file here is synthetic. They use only `example.org`, and contain no real
+people, accounts or messages. The keys are test keys made for these tests.
+They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
+`pgp_key_parse` and `pgp_mime_parse` fuzz targets.
+
+- `*.asc`, `fingerprints.txt`: the keys, from `make-fixtures.sh`.
+- `messages/`: bare OpenPGP messages and signatures, from `messages/make-messages.sh`.
+- `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
+  `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`). Each `X.inner.eml` (or
+  `.inner.txt`) is what `X.eml` holds encrypted, the test oracle: the
+  decrypted bytes must equal it exactly.
+
+Run a script again only to change a fixture: new keys and signatures change
+every file it writes. The `.eml` files keep their CRLF line ends
+(`.gitattributes` marks `tests/fixtures/**` as `-text`), and `signed-lf.eml`
+has LF on purpose.
+
+## What each message gives (#526)
+
+`mailcrane_mime::protected::protection` finds the structure;
+`mailcrane-mime/tests/protected.rs` checks every row, and fails if a new
+`.eml` has none.
+
+| Fixture | Structure found | With alice's keys |
+|---|---|---|
+| `encrypted.eml` | Encrypted | decrypts to `encrypted.inner.eml` |
+| `encrypted-html-cid.eml` | Encrypted | decrypts to an HTML part with a `cid:` image and a remote image (spec tricky input 8) |
+| `encrypted-other-key.eml` | Encrypted | `NoKey`: encrypted to another key |
+| `encrypted-bomb.eml` | Encrypted | `PlaintextTooLarge`: 40 MiB compressed to 56 KB (tricky input 7) |
+| `encrypted-no-mdc.eml` | Encrypted | `Integrity`: SED without an MDC, EFAIL's malleable kind |
+| `signed-encrypted-combined.eml` | Encrypted | decrypts, signature valid by alice (RFC 3156 §6.2) |
+| `signed-then-encrypted.eml` | Encrypted | decrypts to a `multipart/signed`, valid by alice (§6.1) |
+| `encrypted-in-mixed-sole.eml` | Encrypted | the only part of a `multipart/mixed`: opened as the message's own |
+| `encrypted-in-mixed-efail.eml` | None | encrypted part beside a text part: not opened (decryption oracle, EFAIL) |
+| `forwarded-ciphertext.eml` | None | encrypted part inside a forwarded `message/rfc822`: not opened |
+| `encrypted-bad-version.eml` | Malformed | `Version: 2` |
+| `encrypted-swapped.eml` | Malformed | ciphertext part first |
+| `signed.eml` | Signed, whole | valid by alice; `micalg=pgp-sha256` |
+| `signed-with-footer.eml` | Signed, partial | valid; a list footer sits beside it (show it apart) |
+| `signed-lf.eml` | Signed, whole | valid: LF line ends put back to CRLF (tricky input 1) |
+| `signed-trailing-space.eml` | Signed, whole | valid: trailing spaces kept |
+| `signed-trailing-space-stripped.eml` | Signed, whole | bad: the trailing spaces were stripped in transit |
+| `signed-micalg-mismatch.eml` | Signed, whole | valid: `micalg=pgp-sha1` disagrees and is ignored (tricky input 2) |
+| `signed-changed.eml` | Signed, whole | bad: one byte changed |
+| `signed-by-impostor.eml` | Signed, whole | unknown key; valid only with `mallory-claims-alice.pub.asc`, a self-made key with alice's address that isn't hers |
+| `signed-wrong-protocol.eml` | None | `protocol` isn't `application/pgp-signature`: no status, never valid (tricky input 5) |
+| `signed-no-signature.eml` | None | no signature part: no status |
+| `inline-encrypted.eml` | Inline encrypted, whole | decrypts to `inline-encrypted.inner.txt` |
+| `inline-encrypted-partial.eml` | None | text outside the block: not opened (decryption oracle, like `encrypted-in-mixed-efail.eml`) |
+| `inline-signed.eml` | Inline signed, whole | valid; dash-escaped lines |
+| `inline-signed-partial.eml` | Inline signed, partial | valid; unsigned text around the block isn't part of it (tricky input 4) |
+| `inline-quoted-then-signed.eml` | Inline signed, partial | valid; the quoted encrypted block before it is passed over, not opened |
+| `inline-cut-off-then-signed.eml` | Inline signed, partial | valid; a cut-off BEGIN before the block isn't joined to its END |
+| `inline-bom-encrypted.eml` | Inline encrypted, whole | a byte-order mark before the block is blank; decrypts to `inline-encrypted.inner.txt` |

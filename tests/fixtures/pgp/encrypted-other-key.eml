@@ -1,0 +1,28 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Encrypted to someone else
+Message-ID: <encrypted-other-key@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="enc-b1"
+
+--enc-b1
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DeOEO/fU8NTsSAQdAhzC72ViyVBDvzcHuaYSlNmctWSwULgOvaMskJHZMjHkw
+b+L7Gdj3Yc950afwD8PlxmeQNuLjD83Gu4ollaDShWgN9rMn72e2mb5oYsY9wy8k
+0qYBKbEi9dzJSK7/wRqKUVzL0TITQeu9o6v/BZwxnMYpVOh3TTVbUP1ItfHRI/cV
+z8v4P5m2XyYj9BieuRtWcu7Zu2lc14e5q9AG82L69ECaaV6+xq56IGJIwHgE9ar9
+klYbV+b9YyMleyK7g4yisi2Bt2cSXANB1ZxuoIkk9xD4QreYBDXweKzb7cODvs1M
+MGGeVe4qNMo9DpyFq3AoB6vd0Rie1iwu
+=r4Ik
+-----END PGP MESSAGE-----
+
+--enc-b1--

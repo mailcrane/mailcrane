@@ -1,0 +1,13 @@
+Content-Type: multipart/related; boundary="rel-b1"
+
+--rel-b1
+Content-Type: text/html; charset=utf-8
+
+<p>canary-a83d5f10c2e97b64 <img src="cid:logo@example.org"> <img src="https://example.org/track.png"></p>
+--rel-b1
+Content-Type: image/png
+Content-ID: <logo@example.org>
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+--rel-b1--

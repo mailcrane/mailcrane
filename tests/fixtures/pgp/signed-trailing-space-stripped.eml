@@ -1,0 +1,28 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Trailing space
+Message-ID: <signed-trailing-space@example.org>
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature"; boundary="sig-b1"
+
+This is an OpenPGP/MIME signed message (RFC 3156).
+--sig-b1
+Content-Type: text/plain; charset=utf-8
+
+Trailing spaces here:
+End.
+--sig-b1
+Content-Type: application/pgp-signature; name="signature.asc"
+Content-Description: OpenPGP digital signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYIAB0WIQR8YCHJhWAClVeBk1oDkkcreCjhIwUCaxFYaAAKCRADkkcreCjh
+I7hrAQCjwtPOxZ1jZz/sXloe1xVa21f1/ov+amyQYoaSmUrNPgD+LpXZkDutm4yW
+YIHsEHWWuCPLvcY/vDA7xzYmIYf0qAs=
+=hD+g
+-----END PGP SIGNATURE-----
+
+--sig-b1--

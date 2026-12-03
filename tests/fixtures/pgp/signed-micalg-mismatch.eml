@@ -1,0 +1,28 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Signed example
+Message-ID: <signed@example.org>
+Content-Type: multipart/signed; micalg=pgp-sha1;
+ protocol="application/pgp-signature"; boundary="sig-b1"
+
+This is an OpenPGP/MIME signed message (RFC 3156).
+--sig-b1
+Content-Type: text/plain; charset=utf-8
+
+A signed example from Alice.
+Second line.
+--sig-b1
+Content-Type: application/pgp-signature; name="signature.asc"
+Content-Description: OpenPGP digital signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYIAB0WIQR8YCHJhWAClVeBk1oDkkcreCjhIwUCaxFYaAAKCRADkkcreCjh
+I5O0AP9pPFv+DghbEdxMQmbzvm7vYmttrO6tOj8vR4LvzlcYqwEAlQpNVx8n5tq6
+bS/nRfyHAlwMGEak6Dnk/hP/lslNrAs=
+=Ou7K
+-----END PGP SIGNATURE-----
+
+--sig-b1--

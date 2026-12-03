@@ -1,0 +1,27 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: A cut-off signed block, then a whole one
+Message-ID: <inline-cut-off-then-signed@example.org>
+Content-Type: text/plain; charset=utf-8
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Cut off here.
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Signed inline by Alice.
+- - not a list
+- -----BEGIN not armor
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQR8YCHJhWAClVeBk1oDkkcreCjhIwUCaxFYaQAKCRADkkcreCjh
+I/ymAPwMgjZEefe+T6GGT5xu1WPXXM3RJQVjuc+AO0X2X882JgEA1bA3up18t/C0
+zdrSGNeGKRD21NDbHsaBnZ9q/6KFLwI=
+=Cvf2
+-----END PGP SIGNATURE-----

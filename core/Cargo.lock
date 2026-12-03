@@ -1772,6 +1772,7 @@ dependencies = [
  "ammonia",
  "getrandom 0.4.3",
  "mail-parser",
+ "mailcrane-pgp",
  "proptest",
  "thiserror",
 ]
