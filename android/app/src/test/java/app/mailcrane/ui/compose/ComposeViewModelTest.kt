@@ -825,6 +825,26 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aFailedSendDuringAnAutosaveSavesTheMessageAgain() {
+        // #1352: the save running at Send deletes its draft; the send then fails and the message stays on
+        // screen. It must be kept as a draft again, not only on screen.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore().apply { outcome = { throw SendFailure.CannotConnect() } }
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.send()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertNull(vm.state.value.result)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val (id, draft) = fake.drafts.entries.single()
+        assertEquals("Hi", draft.bodyText)
+        assertEquals(id, vm.state.value.draftId)
+    }
+
+    @Test
     fun aCloseHeldUpPastItsMessageLeavesTheNextOneAlone() {
         // #1352 review: Close waits behind the running save; the message is discarded and the next one
         // started before it gets its turn. It must not save, close or question the next message.

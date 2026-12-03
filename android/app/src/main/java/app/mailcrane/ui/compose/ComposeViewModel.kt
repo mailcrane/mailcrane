@@ -886,8 +886,15 @@ class ComposeViewModel
                         onFailure = { e -> s.withFailure(e) },
                     )
                 }
+                if (outcome.isFailure) saveAgain()
             }
         }
+
+        /**
+         * After a failed send the message stays on screen, but a save running when Send was tapped has deleted
+         * the draft it made (#1352): save it again.
+         */
+        private fun saveAgain() = scheduleSave()
 
         /** Scheduled send: queues the message for [sendAt] (Unix seconds) and closes. */
         fun schedule(sendAt: Long) {
@@ -926,6 +933,7 @@ class ComposeViewModel
                     throw e
                 } catch (e: Exception) {
                     _state.update { it.withFailure(e) }
+                    saveAgain()
                 }
             }
         }
@@ -947,6 +955,7 @@ class ComposeViewModel
                 throw e
             } catch (e: Exception) {
                 _state.update { it.withFailure(e) }
+                saveAgain()
             }
         }
 
@@ -986,14 +995,17 @@ class ComposeViewModel
         }
 
         /** The Discard button: asks first when there is anything to lose. */
-        fun requestDiscard() =
+        fun requestDiscard() {
             _state.update { s ->
                 when {
                     s.sending -> s
                     s.hasContent || s.draftId != null -> s.copy(confirmingDiscard = true)
-                    else -> s.copy(result = ComposeResult.Closed).also { endSaves() }
+                    else -> s.copy(result = ComposeResult.Closed)
                 }
             }
+            // Closed at once: a save still running deletes the draft it makes (#1352).
+            if (_state.value.result == ComposeResult.Closed) endSaves()
+        }
 
         /** Discards the message and its saved draft. */
         fun confirmDiscard() {
