@@ -11,6 +11,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// How many lines [`Connection::skip_to_tagged`] reads between yields to
+/// the runtime, so a command timeout around it can fire (#1395).
+pub(crate) const SKIP_YIELD_LINES: usize = 4096;
+
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -54,6 +58,10 @@ pub(crate) struct Connection {
     next_literal_cap: Option<usize>,
     /// Where each read lands before it is appended to `buf`.
     chunk: Box<[u8; 8192]>,
+    /// Bytes [`Connection::skip_to_tagged`] moved to the front of `buf`,
+    /// for the test that keeps the skip linear (#1395 review).
+    #[cfg(test)]
+    pub(crate) skip_moved: usize,
 }
 
 /// Whether `error` leaves a connection in an unknown state (#614): it
@@ -84,6 +92,8 @@ impl Connection {
             budget: None,
             next_literal_cap: None,
             chunk: Box::new([0u8; 8192]),
+            #[cfg(test)]
+            skip_moved: 0,
         }
     }
 
@@ -219,11 +229,26 @@ impl Connection {
     /// After a command's answer went over a limit (the command budget, a
     /// literal cap or the response count), reads and drops the rest of it
     /// up to and including the tagged reply `tag` (#1285 review), so the
-    /// connection is in step again and the next command can run. One line
-    /// is held at a time and literals are skipped by count, so nothing more
-    /// is buffered; the caller's command timeout bounds how long it takes.
-    /// The response being read starts at the front of the buffer. A line
-    /// over `max_line` or a failed read poisons the connection.
+    /// connection is in step again and the next command can run. The
+    /// response being read starts at the front of the buffer, and what
+    /// follows the tagged reply stays there for the next read.
+    ///
+    /// Bounded however the server answers (#1395): the bytes are walked
+    /// with a read offset, and the read part is dropped only just before a
+    /// read, when what's left unread is less than a line, so the cost is
+    /// linear in what's skipped (a line still waiting for its LF is
+    /// searched only from where the last search stopped); literals are
+    /// stepped over by count; it yields to the runtime every
+    /// [`SKIP_YIELD_LINES`] lines, without moving anything, so the caller's
+    /// command timeout can fire even when everything is already buffered.
+    /// A timeout leaves the read part in the buffer, which does no harm: it
+    /// poisons the connection, so the buffer is never read again. How much
+    /// it reads isn't capped: the bodies a command refused are read past so
+    /// the session goes on (#1285 review), and the timeout bounds the time.
+    /// A line of `max_line` bytes or more (as in `frame_resume`), a
+    /// malformed literal or a failed read poisons the connection. Status
+    /// and tagged lines end at their LF whatever they end with, as the
+    /// framer reads them: RFC 9051 §7.1's `resp-text` has no literal.
     pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<(), ImapError> {
         let result = self.skip_to_tagged_inner(tag).await;
         self.note(&result);
@@ -234,64 +259,89 @@ impl Connection {
 
     async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<(), ImapError> {
         self.scan = FrameScan::default();
+        // Where the unread bytes start in `buf`; the bytes before it are
+        // read and dropped together.
+        let mut pos = 0usize;
+        // Literal bytes still to step over, across reads.
+        let mut literal = 0usize;
+        let mut lines = 0usize;
+        // How much of the line at `pos` was already searched for its LF.
+        let mut searched = 0usize;
         // Whether the next line starts a response, rather than following a
         // literal inside one: only a first line can be a status line or the
         // tagged reply, as in `frame_resume`.
         let mut first = true;
         loop {
-            let line = self.take_line().await?;
-            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+            let rest = self.buf.get(pos..).unwrap_or_default();
+            if literal > 0 {
+                let here = literal.min(rest.len());
+                pos = pos.saturating_add(here);
+                literal = literal.saturating_sub(here);
+                if literal > 0 {
+                    self.drop_read(&mut pos);
+                    self.fill().await?;
+                }
+                continue;
+            }
+            let unsearched = rest.get(searched..).unwrap_or_default();
+            let Some(found) = unsearched.iter().position(|&b| b == b'\n') else {
+                searched = rest.len();
+                if searched >= self.active.max_line {
+                    return Err(ImapError::LineTooLong);
+                }
+                self.drop_read(&mut pos);
+                self.fill().await?;
+                continue;
+            };
+            let lf = searched.saturating_add(found);
+            searched = 0;
+            if lf >= self.active.max_line {
+                return Err(ImapError::LineTooLong);
+            }
+            let line = rest.get(..lf).unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let next = pos.saturating_add(lf).saturating_add(1);
             if first && ends_at_line(line) {
                 let ours = line
                     .strip_prefix(tag.as_bytes())
                     .is_some_and(|rest| rest.first() == Some(&b' '));
                 if ours {
+                    self.buf.drain(..next.min(self.buf.len()));
                     return Ok(());
                 }
-                continue;
-            }
-            match literal_suffix(line) {
-                Some(Some(len)) => {
-                    self.skip(len).await?;
-                    first = false;
+            } else {
+                // RFC 9051 §4.3 and RFC 7888: `{n}` or `{n+}` ends the line
+                // and `n` bytes of literal follow.
+                match literal_suffix(line) {
+                    Some(Some(len)) => {
+                        literal = len;
+                        first = false;
+                    }
+                    Some(None) => return Err(ImapError::Protocol),
+                    None => first = true,
                 }
-                Some(None) => return Err(ImapError::Protocol),
-                None => first = true,
+            }
+            pos = next;
+            lines = lines.wrapping_add(1);
+            if lines.is_multiple_of(SKIP_YIELD_LINES) {
+                // Nothing is dropped here: with tens of MiB still buffered,
+                // moving them at every yield would make the skip quadratic
+                // again (#1395 review).
+                tokio::task::yield_now().await;
             }
         }
     }
 
-    /// Takes the next line off the buffer, without its LF, reading more as
-    /// needed; longer than `max_line` fails.
-    async fn take_line(&mut self) -> Result<Vec<u8>, ImapError> {
-        let mut scanned = 0usize;
-        loop {
-            let rest = self.buf.get(scanned..).unwrap_or_default();
-            if let Some(lf) = rest.iter().position(|&b| b == b'\n') {
-                let end = scanned.saturating_add(lf);
-                let mut line: Vec<u8> = self.buf.drain(..=end).collect();
-                line.pop();
-                return Ok(line);
-            }
-            scanned = self.buf.len();
-            if scanned > self.active.max_line {
-                return Err(ImapError::LineTooLong);
-            }
-            self.fill().await?;
+    /// Drops the bytes before `pos` from the buffer, all at once. Only
+    /// called before a read, when less than a line is left after `pos`.
+    fn drop_read(&mut self, pos: &mut usize) {
+        let at = (*pos).min(self.buf.len());
+        #[cfg(test)]
+        {
+            self.skip_moved = self.skip_moved.saturating_add(self.buf.len() - at);
         }
-    }
-
-    /// Reads and drops `len` bytes, the buffered ones first.
-    async fn skip(&mut self, mut len: usize) -> Result<(), ImapError> {
-        loop {
-            let here = len.min(self.buf.len());
-            self.buf.drain(..here);
-            len = len.saturating_sub(here);
-            if len == 0 {
-                return Ok(());
-            }
-            self.fill().await?;
-        }
+        self.buf.drain(..at);
+        *pos = 0;
     }
 
     /// Counts a framed response of `len` bytes against the command's budget.
