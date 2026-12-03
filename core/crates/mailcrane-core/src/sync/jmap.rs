@@ -821,6 +821,8 @@ impl<'a> JmapSyncer<'a> {
         // too long, the held messages are owed a re-read instead and the state moves on (#708).
         let mut held: Vec<MessageId> = Vec::new();
         let mut gave_up: Option<bool> = None;
+        // Every mailbox is up to date as of the first read once the last page is applied (#1261).
+        let started = super::incremental::unix_now();
         for _ in 0..MAX_CHANGE_PAGES {
             let changes = match mailcrane_jmap::email_changes(
                 &self.session,
@@ -889,8 +891,11 @@ impl<'a> JmapSyncer<'a> {
             } else {
                 self.store
                     .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
-                // Every mailbox is up to date: orphan colour hides age (#1261).
-                self.store.account_synced(self.account)?;
+                // A later page can still bring a moved copy, so orphan colour hides age only
+                // after the last one (#1261).
+                if !changes.has_more_changes || changes.new_state == since {
+                    self.store.account_synced_at(self.account, started)?;
+                }
             }
             for folder in changed {
                 self.listener

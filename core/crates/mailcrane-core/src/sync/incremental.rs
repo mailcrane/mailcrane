@@ -398,7 +398,20 @@ impl FolderSyncer<'_> {
         Ok(skipped.contains(&None))
     }
 
+    /// [`Self::strategy`], then records the sync as of its start, which ages out orphan
+    /// colour hides (#1261): what the folder read can be older than the sync's end.
     async fn sync_strategy(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
+        let started = unix_now();
+        // Boxed: the strategies' future is large, and nesting it here would grow every
+        // caller's stack frame.
+        let report = Box::pin(self.strategy(folder)).await?;
+        if report.strategy != Strategy::NotSelectable {
+            self.store.folder_synced_at(folder, started)?;
+        }
+        Ok(report)
+    }
+
+    async fn strategy(&mut self, folder: FolderId) -> Result<SyncReport, SyncError> {
         if !self.selectable(folder)? {
             return Ok(SyncReport {
                 strategy: Strategy::NotSelectable,

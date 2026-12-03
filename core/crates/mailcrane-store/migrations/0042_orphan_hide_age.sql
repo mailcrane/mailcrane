@@ -15,12 +15,17 @@ ALTER TABLE folders ADD COLUMN synced_at INTEGER;
 CREATE INDEX idx_local_colour_hidden_folder
     ON local_colour_hidden(folder_id, message_id_header);
 
--- Hides already left without a row start their wait now.
+-- Hides already left without a row start their wait now. A folder forgotten for a refill
+-- (no sync state) only hasn't loaded its messages again, so its hides don't wait. A folder
+-- reset for a new UIDVALIDITY and not refilled yet can't be told from a real delete here.
 UPDATE local_colour_hidden SET orphaned_at = CAST(strftime('%s', 'now') AS INTEGER)
 WHERE NOT EXISTS (
     SELECT 1 FROM messages m
     WHERE m.folder_id = local_colour_hidden.folder_id
-      AND m.message_id_header = local_colour_hidden.message_id_header);
+      AND m.message_id_header = local_colour_hidden.message_id_header)
+  AND EXISTS (
+    SELECT 1 FROM folders f
+    WHERE f.id = local_colour_hidden.folder_id AND f.uidvalidity IS NOT NULL);
 
 CREATE TRIGGER messages_hidden_orphaned AFTER DELETE ON messages
 WHEN old.message_id_header IS NOT NULL

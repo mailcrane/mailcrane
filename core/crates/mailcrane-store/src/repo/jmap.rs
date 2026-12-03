@@ -324,6 +324,12 @@ impl Store {
             "DELETE FROM messages WHERE folder_id = ?1",
             params![folder.0],
         )?;
+        // Its messages are only not loaded again yet: their colour hides don't age and
+        // aren't taken over by a copy in another folder (#1261).
+        tx.execute(
+            "UPDATE local_colour_hidden SET orphaned_at = NULL WHERE folder_id = ?1",
+            params![folder.0],
+        )?;
         tx.execute(
             "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, highestmodseq = NULL WHERE id = ?1",
             params![folder.0],

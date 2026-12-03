@@ -200,8 +200,7 @@ impl Store {
     /// Records the folder's `UIDNEXT` and `HIGHESTMODSEQ` after a sync.
     /// Call it only once the changes up to that `HIGHESTMODSEQ` are stored
     /// (RFC 7162 §3.1.2.1), so a failure never skips changes. Returns
-    /// whether the folder exists. Records the sync too, which ages out
-    /// orphan colour hides ([`Store::folder_synced`], #1261).
+    /// whether the folder exists.
     pub fn set_folder_sync_state(
         &self,
         id: FolderId,
@@ -212,9 +211,6 @@ impl Store {
             "UPDATE folders SET uidnext = ?2, highestmodseq = ?3 WHERE id = ?1",
             params![id.0, uidnext, highestmodseq],
         )?;
-        if n > 0 {
-            self.folder_synced(id)?;
-        }
         Ok(n > 0)
     }
 

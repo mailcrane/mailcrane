@@ -1939,7 +1939,8 @@ impl Store {
         self.folder_synced_at(folder, unix_now())
     }
 
-    /// Records that `folder` finished a sync at `now` (Unix seconds), then ages out the
+    /// Records that `folder` synced as of `now` (Unix seconds): pass the time its sync
+    /// started (SELECT), since what it read can be older than the end. Then ages out the
     /// account's orphan colour hides (#1261): hides kept in a folder that lost its last row of
     /// the message (migration 0042 stamps when). One is dropped once every selectable folder
     /// of the account synced after that, so the message turned up nowhere a move could have
@@ -1961,17 +1962,19 @@ impl Store {
         Ok(())
     }
 
-    /// Records that every folder of `account` finished a sync now: a JMAP account's
-    /// `Email/changes` covers them all at once (#1261).
+    /// Records that every folder of `account` synced now: a JMAP account's `Email/changes`
+    /// covers them all at once (#1261). A mailbox not loaded yet (no first sync) isn't
+    /// stamped: a copy moved there only arrives once it is, so its hides wait for that.
     pub fn account_synced(&self, account: AccountId) -> Result<(), StoreError> {
         self.account_synced_at(account, unix_now())
     }
 
-    /// [`Store::account_synced`] at `now` (Unix seconds).
+    /// [`Store::account_synced`] as of `now` (Unix seconds): pass the time the read of the
+    /// changes started.
     pub fn account_synced_at(&self, account: AccountId, now: i64) -> Result<(), StoreError> {
         let tx = self.write_tx()?;
         tx.execute(
-            "UPDATE folders SET synced_at = ?2 WHERE account_id = ?1",
+            "UPDATE folders SET synced_at = ?2              WHERE account_id = ?1 AND selectable = 1 AND uidvalidity IS NOT NULL",
             params![account.0, now],
         )?;
         age_orphan_hides(&tx, account.0, now)?;
@@ -2024,18 +2027,11 @@ fn age_orphan_hides(tx: &Transaction<'_>, account: i64, now: i64) -> Result<(), 
             params![account, header],
             |r| r.get(0),
         )?;
+        // Copies left elsewhere: a label every one of them hides goes. With no copy loaded
+        // anywhere the kept labels stay: a folder holds only its newest messages, so a copy
+        // may still be on the server, and shows the colour the user never cleared there.
         if any_row {
-            // Copies left elsewhere: a label every one of them hides goes.
             drop_unshown(tx, account, header)?;
-            continue;
-        }
-        // No copy left anywhere: the labels its folders hid go with the hides.
-        for (_, _, label) in stale.iter().filter(|(_, h, _)| h == header) {
-            if let Some(label) = ColourLabel::from_keyword(label) {
-                if shared_has(tx, account, header, label)? {
-                    drop_shared(tx, account, header, label)?;
-                }
-            }
         }
     }
     Ok(())

@@ -2008,10 +2008,11 @@ fn hides_and_kept(dir: &tempfile::TempDir) -> Result<(i64, String), Box<dyn std:
     Ok((hides, kept))
 }
 
-/// #1261: a message deleted on the server, every copy, loses its hide and the colour it hid
-/// from the copy kept on this device, once every folder has synced.
+/// #1261: a message deleted on the server, every copy, loses its hide once every folder has
+/// synced. The colour kept on this device stays (self-review): a folder holds only its newest
+/// messages, so a copy not loaded may still be on the server and shows it.
 #[test]
-fn a_message_deleted_on_the_server_settles_its_kept_copy() -> R {
+fn a_message_deleted_on_the_server_loses_its_hide() -> R {
     use mailcrane_store::ColourLabel::Work;
     let (dir, f) = reuse_fixture()?;
     let inbox_copy = f.messages[0];
@@ -2035,7 +2036,7 @@ fn a_message_deleted_on_the_server_settles_its_kept_copy() -> R {
     sync_all(&f, unix_now() + 1)?;
     let (hides, kept) = hides_and_kept(&dir)?;
     assert_eq!(hides, 0);
-    assert!(!kept.contains("$label2"), "{kept}");
+    assert!(kept.contains("$label2"), "{kept}");
     Ok(())
 }
 
@@ -2050,6 +2051,43 @@ fn a_jmap_sync_ages_an_orphan_hide() -> R {
     f.store.delete_message_rows(&[inbox_copy.message_id])?;
     f.store.account_synced_at(f.account, unix_now() + 1)?;
     assert!(shows(&f.store, copy_arrives(&f, work, 7)?, Work)?);
+    Ok(())
+}
+
+/// #1261 self-review: a JMAP mailbox not loaded yet is no proof the message isn't there, since
+/// a copy moved into it only arrives at its first sync; the hide waits and goes with it.
+#[test]
+fn a_jmap_mailbox_not_loaded_yet_keeps_an_orphan_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let mut unloaded = folder(f.account, "Projects");
+    unloaded.uidvalidity = None;
+    unloaded.uidnext = None;
+    let projects = f.store.upsert_folder(&unloaded)?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.delete_message_rows(&[inbox_copy.message_id])?;
+    f.store.account_synced_at(f.account, unix_now() + 1)?;
+    let moved = copy_arrives(&f, projects, 7)?;
+    assert!(!shows(&f.store, moved, Work)?, "the move keeps the clear");
+    Ok(())
+}
+
+/// #1261 self-review: a JMAP refresh (`cannotCalculateChanges`) only unloads a folder's
+/// messages, as a reset does: a copy arriving elsewhere doesn't take its hide, and the copy
+/// loaded there again is still cleared.
+#[test]
+fn a_jmap_refresh_keeps_the_hides_of_unloaded_messages() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.forget_folder(f.inbox)?;
+    f.store
+        .account_synced_at(f.account, unix_now() + ORPHAN_HIDE_LIMIT + 1)?;
+    let elsewhere = copy_arrives(&f, projects, 5)?;
+    assert!(shows(&f.store, elsewhere, Work)?, "never cleared there");
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(!shows(&f.store, back, Work)?, "still cleared there");
     Ok(())
 }
 
