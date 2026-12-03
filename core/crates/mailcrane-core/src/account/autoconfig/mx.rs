@@ -3,18 +3,21 @@
 //! come from it:
 //!
 //! - the **network domain**, whose autoconfig file is fetched
-//!   ([`network_domain`]): only a domain that is positively one registrant,
-//!   so a name under a public suffix or a shared hosting suffix we don't
-//!   know is never asked, and a stranger who claims `autoconfig.info.pl` or
-//!   `autoconfig.herokuapp.com` can't name the servers the user's password
-//!   goes to (#1181);
+//!   ([`network_domain`]): only a registrable domain directly under a TLD
+//!   or two-label suffix we list, never at or under a hosting suffix we
+//!   list, and never a suffix itself. So a stranger who claims
+//!   `autoconfig.info.pl` or `autoconfig.herokuapp.com` can't name the
+//!   servers the user's password goes to (#1181). Known gap (#1257): a
+//!   private suffix we don't list under a listed TLD (`duckdns.org`,
+//!   `ddns.net`, `mooo.com`, `myshopify.com`, `uk.net`) still counts as one
+//!   registrant, so `autoconfig.<that suffix>` can still be fetched. Closing
+//!   it needs the Public Suffix List or more listed suffixes;
 //! - the **ISPDB domain**, looked up in the bundled ISPDB only
 //!   ([`ispdb_domain`]), a best guess that still finds providers under
 //!   country TLDs we don't list (`mxs.mail.ru` → `mail.ru`). The ISPDB is
 //!   local and curated (ADR 0003), so a wrong guess asks nobody.
 //!
-//! Only the domain is involved, never the address, and only the provider
-//! that already receives the user's mail is asked over the network.
+//! Only the domain is involved, never the address.
 
 use mailcrane_mime::{auth, org};
 
@@ -39,9 +42,10 @@ pub(super) fn is_suffix(d: &str) -> bool {
 /// The domain whose autoconfig file may be fetched for an MX `exchange`:
 /// its registrable domain, but only when the suffix above it is positively
 /// known ([`org::known_registrable_domain`], the rule JMAP credentials use),
-/// it isn't at or under a shared hosting suffix, and it isn't a suffix
-/// itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
-/// `x.y.run.app`, an IP address), and then nothing is fetched.
+/// it isn't at or under a shared hosting suffix we list, and it isn't a
+/// suffix itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
+/// `x.y.run.app`, an IP address), and then nothing is fetched. An unlisted
+/// private suffix under a listed TLD (`duckdns.org`) still passes (#1257).
 pub fn network_domain(exchange: &str) -> Option<String> {
     org::known_registrable_domain(exchange).filter(|d| valid_host(d) && !is_suffix(d))
 }
