@@ -1,0 +1,33 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Quoted ciphertext, then a signed block
+Message-ID: <inline-quoted-then-signed@example.org>
+Content-Type: text/plain; charset=utf-8
+
+> Quoted from an earlier mail:
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdAToHjqV9ppPjb81ICBXgW++WjJ7yhkoA0nNvIiO+0whww
+MLi5X0SLDLcbaPzIDwQrHNduKfr8nKidpSsfvT9o4sBM8BXazwLis85C6a1lGXX1
+0nwBEBhY3Zb5xIGQR8Ehc135sfNU79uqrWBgijhmsajMzbhRpO/zFZqiIueanIkd
+TDqpNQosHfxypIbT7KTXFNJ4fEbSw4CnIe3yjU71ER3jsMpAHb9gB47fvdb9k8SF
+tScPVNvZt5/hJPV1yxc/MUHLw2BERQ2tTDkJnUyv
+=kRk3
+-----END PGP MESSAGE-----
+
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Signed inline by Alice.
+- - not a list
+- -----BEGIN not armor
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQR8YCHJhWAClVeBk1oDkkcreCjhIwUCaxFYaQAKCRADkkcreCjh
+I/ymAPwMgjZEefe+T6GGT5xu1WPXXM3RJQVjuc+AO0X2X882JgEA1bA3up18t/C0
+zdrSGNeGKRD21NDbHsaBnZ9q/6KFLwI=
+=Cvf2
+-----END PGP SIGNATURE-----

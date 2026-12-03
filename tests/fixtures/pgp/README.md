@@ -51,3 +51,6 @@ has LF on purpose.
 | `inline-encrypted-partial.eml` | None | text outside the block: not opened (decryption oracle, like `encrypted-in-mixed-efail.eml`) |
 | `inline-signed.eml` | Inline signed, whole | valid; dash-escaped lines |
 | `inline-signed-partial.eml` | Inline signed, partial | valid; unsigned text around the block isn't part of it (tricky input 4) |
+| `inline-quoted-then-signed.eml` | Inline signed, partial | valid; the quoted encrypted block before it is passed over, not opened |
+| `inline-cut-off-then-signed.eml` | Inline signed, partial | valid; a cut-off BEGIN before the block isn't joined to its END |
+| `inline-bom-encrypted.eml` | Inline encrypted, whole | a byte-order mark before the block is blank; decrypts to `inline-encrypted.inner.txt` |

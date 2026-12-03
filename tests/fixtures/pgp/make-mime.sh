@@ -280,4 +280,10 @@ g --passphrase '' --local-user "$ALICE" --output "$WORK/cs.asc" --clearsign "$WO
 inline_eml inline-signed.eml 'Inline signed' "$WORK/cs.asc"
 { printf 'Unsigned text before.\n'; cat "$WORK/cs.asc"; printf 'Unsigned footer after.\n'; } > "$WORK/cs2.txt"
 inline_eml inline-signed-partial.eml 'Inline signed with text around it' "$WORK/cs2.txt"
+{ printf '> Quoted from an earlier mail:\n'; cat "$WORK/in.asc"; printf '\n'; cat "$WORK/cs.asc"; } > "$WORK/q.txt"
+inline_eml inline-quoted-then-signed.eml 'Quoted ciphertext, then a signed block' "$WORK/q.txt"
+{ printf -- '-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nCut off here.\n\n'; cat "$WORK/cs.asc"; } > "$WORK/cut.txt"
+inline_eml inline-cut-off-then-signed.eml 'A cut-off signed block, then a whole one' "$WORK/cut.txt"
+{ printf '\357\273\277'; cat "$WORK/in.asc"; } > "$WORK/bom.txt"
+inline_eml inline-bom-encrypted.eml 'Inline encrypted after a byte-order mark' "$WORK/bom.txt"
 

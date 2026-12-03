@@ -319,9 +319,12 @@ fn canonical_crlf(bytes: &[u8]) -> Vec<u8> {
 /// decryption-oracle rule, see the module docs). A later block is then still
 /// found, so the result doesn't depend on which block comes first.
 ///
+/// A UTF-8 byte-order mark at the start of `body` counts as blank.
+///
 /// One pass over the lines, so the time grows with the size of `body`
 /// however many markers it holds (#1310 review).
 fn inline(body: &[u8]) -> Option<Inline> {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
     const MARKERS: [(&[u8], InlineKind, bool); 4] = [
         (
             b"-----BEGIN PGP SIGNED MESSAGE-----",
@@ -332,7 +335,10 @@ fn inline(body: &[u8]) -> Option<Inline> {
         (b"-----BEGIN PGP MESSAGE-----", InlineKind::Encrypted, true),
         (b"-----END PGP MESSAGE-----", InlineKind::Encrypted, false),
     ];
-    let blank = |s: Option<&[u8]>| s.is_none_or(|s| s.trim_ascii().is_empty());
+    // A block covers the whole body when nothing but whitespace is outside
+    // it: found once, so each block costs nothing more to check.
+    let first_text = body.iter().position(|b| !b.is_ascii_whitespace());
+    let last_text = body.iter().rposition(|b| !b.is_ascii_whitespace());
     // The start of the latest BEGIN line of each kind still waiting for its END.
     let mut open_signed: Option<usize> = None;
     let mut open_encrypted: Option<usize> = None;
@@ -355,7 +361,9 @@ fn inline(body: &[u8]) -> Option<Inline> {
             if is_begin {
                 *open = Some(line_start);
             } else if let Some(start) = open.take() {
-                let coverage = if blank(body.get(..start)) && blank(body.get(line_end..)) {
+                let whole =
+                    first_text.is_none_or(|f| f >= start) && last_text.is_none_or(|l| l < line_end);
+                let coverage = if whole {
                     Coverage::Whole
                 } else {
                     Coverage::Partial
@@ -496,6 +504,16 @@ mod tests {
         assert_eq!(inline(&body), None);
     }
 
+    /// #1310 self-review: a byte-order mark before a block is blank, not text.
+    #[test]
+    fn a_byte_order_mark_before_a_block_is_blank() {
+        let mut body = b"\xef\xbb\xbf".to_vec();
+        body.extend_from_slice(ENCRYPTED);
+        let found = inline(&body).expect("the block");
+        assert_eq!(found.coverage, Coverage::Whole);
+        assert_eq!(found.armored, ENCRYPTED);
+    }
+
     /// #1310 review: an encrypted block with text around it doesn't hide a
     /// later signed block, so the order of the blocks doesn't change the result.
     #[test]
@@ -517,9 +535,13 @@ mod tests {
     fn many_markers_scan_quickly() {
         let lines = b"-----BEGIN PGP MESSAGE-----\n".repeat(40_000);
         let one_line = b"-----BEGIN PGP MESSAGE-----".repeat(40_000);
+        // Whole blocks after a lot of whitespace, each with text around it.
+        let mut pairs = b" \n".repeat(500_000);
+        pairs.extend_from_slice(&ENCRYPTED.repeat(20_000));
         let started = std::time::Instant::now();
         assert_eq!(inline(&lines), None);
         assert_eq!(inline(&one_line), None);
+        assert_eq!(inline(&pairs), None);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",

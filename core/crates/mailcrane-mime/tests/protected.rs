@@ -130,6 +130,20 @@ fn table() -> Vec<(&'static str, Want)> {
             "inline-signed-partial.eml",
             Want::Inline(InlineKind::Signed, Partial),
         ),
+        // #1310 review: a quoted encrypted block, or a cut-off BEGIN, before
+        // a signed block doesn't hide it or join it.
+        (
+            "inline-quoted-then-signed.eml",
+            Want::Inline(InlineKind::Signed, Partial),
+        ),
+        (
+            "inline-cut-off-then-signed.eml",
+            Want::Inline(InlineKind::Signed, Partial),
+        ),
+        (
+            "inline-bom-encrypted.eml",
+            Want::Inline(InlineKind::Encrypted, Whole),
+        ),
     ]
 }
 
@@ -211,8 +225,15 @@ fn the_ciphertext_decrypts_to_the_committed_entity() {
             decrypt(&ciphertext(eml), &[&alice], &[]).unwrap_or_else(|e| panic!("{eml}: {e}"));
         assert_eq!(decrypted.plaintext(), fixture(inner), "{eml}");
     }
-    let decrypted = decrypt(&inline("inline-encrypted.eml").armored, &[&alice], &[]).unwrap();
-    assert_eq!(decrypted.plaintext(), fixture("inline-encrypted.inner.txt"));
+    for name in ["inline-encrypted.eml", "inline-bom-encrypted.eml"] {
+        let decrypted = decrypt(&inline(name).armored, &[&alice], &[])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            decrypted.plaintext(),
+            fixture("inline-encrypted.inner.txt"),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -330,7 +351,12 @@ fn a_self_made_key_with_the_senders_address_isnt_the_sender() {
 fn inline_signed_text_verifies_and_the_outside_isnt_part_of_it() {
     let alice = public("alice.pub.asc");
     let fpr = fingerprint("alice.pub.asc");
-    for name in ["inline-signed.eml", "inline-signed-partial.eml"] {
+    for name in [
+        "inline-signed.eml",
+        "inline-signed-partial.eml",
+        "inline-quoted-then-signed.eml",
+        "inline-cut-off-then-signed.eml",
+    ] {
         let block = inline(name);
         assert!(block
             .armored
