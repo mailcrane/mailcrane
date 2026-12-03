@@ -1,0 +1,35 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Combined
+Message-ID: <signed-encrypted-combined@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="enc-b1"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--enc-b1
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdAN0c2sSyP3dxkxGHaJSsmmsIrfE+jQD5kb3bscNU98hgw
+8Eb5Mja77n0AhkTECFmlxVAJZin0BEeW0iGV7iyox7lq88i6dCZdOHKKnF++Qt8Q
+0sBxAQrSOeXnJmLFSPZI+L5OdRb+koSCRI9QwZ/OtUfBmeWElDQhzfDsmV5CO531
+7bwUsuHWDxj5Dd9u+enfHEIMKWKOSQ1reoEvT72ieoKznXTLlvRq5IWDeSHBsA2r
+93MlLWosU0qgRA6e3/FXLnOjI8Sf30+x+0gHEDiIQuZK2P6cWIKMnJb+dFwK2fUz
+EZx27RkIsKOTuxEIm5MNpm8PK1XB5F4Lz8Qojl+Rna4bRR28AFqlL54iC93lRhFH
+5soiJCQ3pcFTeH0SK8T3OMqjhyx2laC+e0hYmpqq3oTMnR6ZvQbKLvbNIC69ivc6
+IXkmUA6vLWPwBA7RILbUn69xaZj7ynSoZYLBti5X0BKi8ZLs+5t2Fw6wjD1g8IcJ
+mOeuh3XZY4BN/veE5vku/MFM/vM=
+=+xYI
+-----END PGP MESSAGE-----
+
+--enc-b1--

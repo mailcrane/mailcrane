@@ -1,0 +1,32 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Encrypted example
+Message-ID: <encrypted@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="enc-b1"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--enc-b1
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 2
+
+--enc-b1
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdAtlFanqFI8z6WG7dPx2HcKXrgztDacH0mfswrVQlBnFUw
+bASqMFg3PJkVb9o6+q2qYh+Qxl2xXOTx33Pt3kP2XFoKgnouI7hnu2tmpzMzYKSS
+0rIBcVw2Wh7nAfMROGs31h2dxJwAAVoX4IGz1jyG1wKOJkipWqWt3VkK43AITcw2
+paHM3u3pLmCLmGcEn5Z1Ktf8h3uEcfRxIlpxShOlUvZ3Zz+bKzRUa1OFYqjq89pZ
+dQEd6gFoRwM6rHeIOd+If5Fs1yqDvHUW5VSxaZJcMr+SHL95nmA331APtngNKmyB
+DdQz0H8DzbVIncsPT/v9vfV57WyqpEM9aU8dMrKg4hC8KKab
+=MMpA
+-----END PGP MESSAGE-----
+
+--enc-b1--

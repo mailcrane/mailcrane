@@ -17,4 +17,5 @@ mail-parser = { version = "1.0.2", features = ["full_encoding"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+mailcrane-pgp = { path = "../mailcrane-pgp" }
 proptest = "1.12.0"

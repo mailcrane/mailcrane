@@ -1,0 +1,27 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: No MDC
+Message-ID: <encrypted-no-mdc@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="enc-b1"
+
+--enc-b1
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream
+
+-----BEGIN PGP MESSAGE-----
+
+hE4DNEMTGLicjloSAQdAjSRRV3W/1s8T9yZte1qqTmQ9uDl4cHKaDTNVTyaKqz0g
+W6SIIWjzjgliaNvrEaNf6urvzUb+QG1wkIIiyMj/YI/Jde87OY2uVKFq3cFOAIYh
+WpsVDg29u3B8S4ECOdoQIXI+4vV0OmWrhPMUKwDaP+tO7Mq6oY8oCs0A86Z9vCdD
+hxA23htmSVlA/dx2lDORMLbux8MOvAJSfP9FRpND1uYeTFpGAAOJDsRdZF+6tob7
+J+obAdqW2Q==
+=r5N0
+-----END PGP MESSAGE-----
+
+--enc-b1--

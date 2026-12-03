@@ -1,0 +1,401 @@
+//! OpenPGP structure in a message, found from its MIME alone (#526): RFC 3156
+//! PGP/MIME and inline PGP in a `text/plain` body.
+//!
+//! No cryptography happens here. [`protection`] says where the ciphertext is,
+//! or which bytes are signed and by what signature; the caller decrypts and
+//! verifies them (mailcrane-core with mailcrane-pgp, ADR 0010).
+//!
+//! Only the message's **own top-level** structure counts: the root itself, or
+//! the root's parts when it's a `multipart/mixed` (#526 spec amendment, the
+//! decryption-oracle rule). An encrypted part next to other parts, or inside a
+//! forwarded message, isn't opened automatically. Otherwise an attacker could
+//! wrap someone's old ciphertext in a message of their own, and the
+//! plaintext would be shown inside content they control.
+
+use std::fmt;
+
+use mail_parser::{MessagePart, PartKind};
+
+use crate::{parse_limited, MimeError};
+
+/// RFC 3156 §4's protocol for `multipart/encrypted`.
+const ENCRYPTED_PROTOCOL: &str = "application/pgp-encrypted";
+/// RFC 3156 §5's protocol for `multipart/signed`.
+const SIGNED_PROTOCOL: &str = "application/pgp-signature";
+
+/// How much of what's shown is covered by the OpenPGP protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coverage {
+    /// All of it.
+    Whole,
+    /// Only part of it: other parts or text sit beside the protected part (a
+    /// list footer, text around an inline block). Show those apart from it,
+    /// never in the same document (EFAIL direct exfiltration).
+    Partial,
+}
+
+/// The OpenPGP structure of a message, if it has one that's read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Protection {
+    /// None to open: a plain message, an S/MIME one, or an encrypted part
+    /// that isn't the message's own (see the module docs).
+    None,
+    /// RFC 3156 §4 `multipart/encrypted`.
+    Encrypted(Encrypted),
+    /// RFC 3156 §5 `multipart/signed`.
+    Signed(Signed),
+    /// An armored block in a `text/plain` body. It's shown as plain text
+    /// only, never as HTML.
+    Inline(Inline),
+}
+
+/// A PGP/MIME encrypted message (RFC 3156 §4). Always [`Coverage::Whole`]:
+/// one with other parts beside it is [`Protection::None`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Encrypted {
+    /// The OpenPGP message from the `application/octet-stream` part,
+    /// transfer-decoded (usually armored, then with LF line ends). Decrypted,
+    /// it's a MIME entity.
+    pub ciphertext: Vec<u8>,
+}
+
+/// A PGP/MIME signed message (RFC 3156 §5).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signed {
+    /// The signed entity, headers included, exactly as sent and without the
+    /// line break before the boundary (RFC 1847 §2.1). A bare LF becomes CRLF,
+    /// the canonical form it was signed in (RFC 3156 §5): a copy stored with
+    /// LF line ends still verifies. Nothing else is changed, so trailing
+    /// whitespace stripped in transit makes it fail, as it should.
+    pub signed: Vec<u8>,
+    /// The `application/pgp-signature` part, transfer-decoded.
+    pub signature: Vec<u8>,
+    /// The `micalg` parameter, lower-case, for information only: the hash
+    /// the signature names is the one used, and a different `micalg` is
+    /// ignored (RFC 3156 §5 says it must match, but it isn't signed).
+    pub micalg: Option<String>,
+    /// [`Coverage::Partial`] when the root is a `multipart/mixed` with other
+    /// parts beside the signed one.
+    pub coverage: Coverage,
+}
+
+/// An inline armored block in a `text/plain` body.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Inline {
+    /// Which kind of block.
+    pub kind: InlineKind,
+    /// The block, from its `-----BEGIN` line to the end of its `-----END`
+    /// line, as decoded text with LF line ends.
+    pub armored: Vec<u8>,
+    /// [`Coverage::Partial`] when the body has other text around the block.
+    pub coverage: Coverage,
+}
+
+/// The kind of an inline block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineKind {
+    /// `-----BEGIN PGP MESSAGE-----`: encrypted, maybe signed inside.
+    Encrypted,
+    /// `-----BEGIN PGP SIGNED MESSAGE-----`: a cleartext signature
+    /// (RFC 9580 §7).
+    Signed,
+}
+
+/// Why the OpenPGP structure couldn't be read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProtectionError {
+    /// The message itself couldn't be parsed.
+    #[error(transparent)]
+    Mime(#[from] MimeError),
+    /// A `multipart/encrypted` that names RFC 3156's protocol but isn't its
+    /// two parts: the `Version: 1` part, then the ciphertext.
+    #[error("the encrypted message's structure is malformed")]
+    Malformed,
+}
+
+// Never print message content (AGENTS.md §4.4): sizes only.
+impl fmt::Debug for Encrypted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Encrypted")
+            .field("ciphertext", &self.ciphertext.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for Signed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signed")
+            .field("signed", &self.signed.len())
+            .field("signature", &self.signature.len())
+            .field("micalg", &self.micalg)
+            .field("coverage", &self.coverage)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Inline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inline")
+            .field("kind", &self.kind)
+            .field("armored", &self.armored.len())
+            .field("coverage", &self.coverage)
+            .finish()
+    }
+}
+
+/// Finds the OpenPGP structure of `raw`, a whole message or a decrypted
+/// entity. Enforces the same limits as [`crate::parse_message`].
+///
+/// A decrypted entity can itself be signed (RFC 3156 §6.1): the caller calls
+/// this again on it, with its own cap on how deep it goes.
+pub fn protection(raw: &[u8]) -> Result<Protection, ProtectionError> {
+    let message = parse_limited(raw)?;
+    let root = message.root();
+    let top = root.root_part();
+    if top.is_content_type("multipart", "encrypted") {
+        return encrypted(&top);
+    }
+    if top.is_content_type("multipart", "signed") {
+        return Ok(signed(&top, Coverage::Whole));
+    }
+    if top.is_content_type("multipart", "mixed") {
+        let children: Vec<MessagePart<'_>> = top.children().collect();
+        if let [only] = children.as_slice() {
+            if only.is_content_type("multipart", "encrypted") {
+                return encrypted(only);
+            }
+        }
+        let mut signed_parts = children
+            .iter()
+            .filter(|c| c.is_content_type("multipart", "signed"));
+        return Ok(match (signed_parts.next(), signed_parts.next()) {
+            (Some(part), None) => {
+                let coverage = if children.len() == 1 {
+                    Coverage::Whole
+                } else {
+                    Coverage::Partial
+                };
+                signed(part, coverage)
+            }
+            // None, or several signed parts: nothing says which one counts.
+            _ => Protection::None,
+        });
+    }
+    if is_plain_text(&top) {
+        return Ok(top
+            .text()
+            .and_then(|text| inline(&text))
+            .map_or(Protection::None, Protection::Inline));
+    }
+    Ok(Protection::None)
+}
+
+/// RFC 3156 §4: two parts, `application/pgp-encrypted` holding `Version: 1`,
+/// then the `application/octet-stream` ciphertext.
+fn encrypted(part: &MessagePart<'_>) -> Result<Protection, ProtectionError> {
+    if !has_protocol(part, ENCRYPTED_PROTOCOL) {
+        // Another protocol (or none): not PGP/MIME, so not ours to read.
+        return Ok(Protection::None);
+    }
+    let children: Vec<MessagePart<'_>> = part.children().collect();
+    let [control, data] = children.as_slice() else {
+        return Err(ProtectionError::Malformed);
+    };
+    if !control.is_content_type("application", "pgp-encrypted")
+        || !data.is_content_type("application", "octet-stream")
+        || !is_version_one(&control.decoded())
+    {
+        return Err(ProtectionError::Malformed);
+    }
+    Ok(Protection::Encrypted(Encrypted {
+        ciphertext: armor_lf(&data.decoded()),
+    }))
+}
+
+/// RFC 3156 §5: two parts, the signed entity then `application/pgp-signature`.
+/// Anything else isn't a PGP/MIME signature, so it gets no signature status
+/// at all: never a valid one (spec tricky input 5).
+fn signed(part: &MessagePart<'_>, coverage: Coverage) -> Protection {
+    if !has_protocol(part, SIGNED_PROTOCOL) {
+        return Protection::None;
+    }
+    let children: Vec<MessagePart<'_>> = part.children().collect();
+    let [entity, signature] = children.as_slice() else {
+        return Protection::None;
+    };
+    if !signature.is_content_type("application", "pgp-signature") {
+        return Protection::None;
+    }
+    Protection::Signed(Signed {
+        signed: canonical_crlf(entity.raw()),
+        signature: signature.decoded().into_owned(),
+        micalg: part
+            .content_type()
+            .and_then(|ct| ct.attribute("micalg"))
+            .map(|m| m.trim().to_ascii_lowercase()),
+        coverage,
+    })
+}
+
+fn has_protocol(part: &MessagePart<'_>, protocol: &str) -> bool {
+    part.content_type()
+        .and_then(|ct| ct.attribute("protocol"))
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case(protocol))
+}
+
+/// The control part holds a `Version: 1` line (RFC 3156 §4), and no other
+/// version.
+fn is_version_one(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let mut versions = text.lines().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("version")
+            .then(|| value.trim())
+    });
+    versions.next() == Some("1") && versions.next().is_none()
+}
+
+/// A `text/plain` part, or one with no Content-Type (RFC 2045 §5.2's default).
+fn is_plain_text(part: &MessagePart<'_>) -> bool {
+    matches!(part.kind(), PartKind::Text)
+        && (part.content_type().is_none() || part.is_content_type("text", "plain"))
+}
+
+/// Armored text with LF line ends; binary data as it is. Armor is lines of
+/// text whose line ends carry no meaning (RFC 9580 §6.2, and a cleartext
+/// signature is checked over CRLF whatever it's stored with, §7.2), but mail
+/// always carries CRLF, and rPGP 0.21 fails to read some CRLF armor (a
+/// GnuPG-made message gave `MissingKey`; the same bytes with LF decrypt).
+fn armor_lf(bytes: &[u8]) -> Vec<u8> {
+    if !bytes.trim_ascii_start().starts_with(b"-----BEGIN PGP") {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&b, tail)) = rest.split_first() {
+        if !(b == b'\r' && tail.first() == Some(&b'\n')) {
+            out.push(b);
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// Each bare LF becomes CRLF; everything else is kept as it is.
+fn canonical_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut previous = None;
+    for &b in bytes {
+        if b == b'\n' && previous != Some(b'\r') {
+            out.push(b'\r');
+        }
+        out.push(b);
+        previous = Some(b);
+    }
+    out
+}
+
+/// The first armored block in `text` that starts a line and has its end
+/// line, and whether other text sits around it.
+fn inline(text: &str) -> Option<Inline> {
+    const BLOCKS: [(&str, &str, InlineKind); 2] = [
+        (
+            "-----BEGIN PGP SIGNED MESSAGE-----",
+            "-----END PGP SIGNATURE-----",
+            InlineKind::Signed,
+        ),
+        (
+            "-----BEGIN PGP MESSAGE-----",
+            "-----END PGP MESSAGE-----",
+            InlineKind::Encrypted,
+        ),
+    ];
+    let (start, end_marker, kind) = BLOCKS
+        .iter()
+        .filter_map(|(begin, end, kind)| line_start(text, begin, 0).map(|at| (at, *end, *kind)))
+        .min_by_key(|(at, _, _)| *at)?;
+    let end_at = line_start(text, end_marker, start)?;
+    let after_end = end_at.saturating_add(end_marker.len());
+    let stop = text
+        .get(after_end..)
+        .and_then(|rest| rest.find('\n'))
+        .map_or(text.len(), |n| {
+            after_end.saturating_add(n).saturating_add(1)
+        });
+    let block = text.get(start..stop)?;
+    let outside_blank = |s: Option<&str>| s.is_none_or(|s| s.trim().is_empty());
+    let coverage = if outside_blank(text.get(..start)) && outside_blank(text.get(stop..)) {
+        Coverage::Whole
+    } else {
+        Coverage::Partial
+    };
+    Some(Inline {
+        kind,
+        armored: armor_lf(block.as_bytes()),
+        coverage,
+    })
+}
+
+/// Where `marker` first starts a line in `text`, at or after `from`.
+fn line_start(text: &str, marker: &str, from: usize) -> Option<usize> {
+    let mut search = from;
+    loop {
+        let at = search.checked_add(text.get(search..)?.find(marker)?)?;
+        let starts_line = at == 0 || text.as_bytes().get(at.checked_sub(1)?) == Some(&b'\n');
+        if starts_line {
+            return Some(at);
+        }
+        search = at.checked_add(marker.len())?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_lf_becomes_crlf_and_nothing_else_changes() {
+        assert_eq!(canonical_crlf(b"a\nb\r\nc\rd \n"), b"a\r\nb\r\nc\rd \r\n");
+        assert_eq!(canonical_crlf(b""), b"");
+    }
+
+    #[test]
+    fn the_version_part_says_one_and_only_one() {
+        assert!(is_version_one(b"Version: 1\r\n"));
+        assert!(is_version_one(b"version:1"));
+        assert!(!is_version_one(b"Version: 2\r\n"));
+        assert!(!is_version_one(b"Version: 1\r\nVersion: 2\r\n"));
+        assert!(!is_version_one(b""));
+    }
+
+    #[test]
+    fn an_armor_line_only_counts_at_the_start_of_a_line() {
+        let text = "quoted -----BEGIN PGP MESSAGE----- here\n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----\n";
+        let found = inline(text).expect("block");
+        assert_eq!(found.kind, InlineKind::Encrypted);
+        assert!(found.armored.starts_with(b"-----BEGIN PGP MESSAGE-----\nx"));
+        assert_eq!(found.coverage, Coverage::Partial);
+    }
+
+    #[test]
+    fn armor_gets_lf_line_ends_and_binary_is_untouched() {
+        assert_eq!(
+            armor_lf(b"-----BEGIN PGP MESSAGE-----\r\n\r\nab\r\n"),
+            b"-----BEGIN PGP MESSAGE-----\n\nab\n"
+        );
+        assert_eq!(armor_lf(b"\x85\r\n\x01"), b"\x85\r\n\x01");
+    }
+
+    #[test]
+    fn a_block_without_its_end_line_is_no_block() {
+        assert_eq!(inline("-----BEGIN PGP MESSAGE-----\nabc\n"), None);
+    }
+
+    #[test]
+    fn whitespace_around_a_block_still_covers_the_whole() {
+        let found = inline("\n  \n-----BEGIN PGP MESSAGE-----\nx\n-----END PGP MESSAGE-----\n\n")
+            .expect("block");
+        assert_eq!(found.coverage, Coverage::Whole);
+    }
+}
