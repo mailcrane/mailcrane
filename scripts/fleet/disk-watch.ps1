@@ -17,7 +17,8 @@ check, so the check no longer depends on anyone remembering it.
   because an idle Gradle daemon is a java process disk-sweep won't delete beside, is reported on the next
   run with its reason, and another one is started.
 - Under -CriticalGB (10): it also prints DISK CRITICAL. A script can't call Synapse, so the lead tells the
-  maintainer with an urgent dev_notify_human (docs/fleet.md).
+  maintainer with an urgent dev_notify_human and posts "FLEET: DISK CRITICAL" in alerts, which every seat
+  hears (docs/fleet.md, #1333).
 
 Exit codes: 0 enough space, 10 low (any of the above), anything else an error in this check.
 
@@ -143,6 +144,6 @@ if ($FreeGB -lt $SweepGB) {
     }
 }
 if ($FreeGB -lt $CriticalGB) {
-    Write-Output ('DISK CRITICAL: {0:0.0} GB free. Tell the maintainer now (dev_notify_human urgent), and pause big builds.' -f $FreeGB)
+    Write-Output ('DISK CRITICAL: {0:0.0} GB free. Tell the maintainer now (dev_notify_human urgent), and pause big builds (post "FLEET: DISK CRITICAL" in alerts).' -f $FreeGB)
 }
 exit $LowExit
