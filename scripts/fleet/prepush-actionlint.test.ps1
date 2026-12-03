@@ -5,8 +5,8 @@ Tests prepush-actionlint.ps1 (#1201) with a fake actionlint that records its arg
 .DESCRIPTION
 No workflow change (code, docs, a workflow fixture outside .github/workflows, a deleted workflow): nothing
 runs and nothing is printed. A changed workflow without actionlint: one line saying CI checks it, exit 0.
-With actionlint: it lints only the changed workflow files, from the repository root; a pass says ok, a
-finding blocks the push (exit 1).
+With actionlint: a changed workflow, action or .github/actionlint.yaml lints every workflow file (no file
+arguments), from the repository root; a pass says ok, a finding blocks the push (exit 1).
 
 .EXAMPLE
 scripts/fleet/prepush-actionlint.test.ps1
@@ -48,13 +48,17 @@ try {
 
     $r = Invoke-Actionlint @('.github/workflows/ci.yml', 'docs/fleet.md') -Actionlint 'none'
     Check ($r.Code -eq 0 -and $r.Args.Count -eq 0) "no actionlint: the push goes on (got $($r.Code))"
-    Check ($r.Out -eq "prepush: actionlint isn't on PATH, so CI's changes job checks the 1 changed workflow file(s).") "no actionlint: one line says CI checks (got '$($r.Out)')"
+    Check ($r.Out -eq "prepush: actionlint isn't on PATH, so CI's changes job checks the workflow files (1 changed file(s)).") "no actionlint: one line says CI checks (got '$($r.Out)')"
 
     $r = Invoke-Actionlint @('.github/workflows/ci.yml', 'scripts/fleet/prepush.ps1', '.github/workflows/claim.yml')
-    Check ($r.Code -eq 0 -and $r.Out -match 'prepush: actionlint ok \(2 workflow file\(s\)\)') "a pass says ok (got $($r.Code)):`n$($r.Out)"
-    Check ($r.Args.Count -eq 4 -and $r.Args[1] -eq '-no-color' -and $r.Args[2] -eq '.github/workflows/ci.yml' -and
-        $r.Args[3] -eq '.github/workflows/claim.yml') "only the changed workflow files are linted (got '$($r.Args -join ' ')')"
+    Check ($r.Code -eq 0 -and $r.Out -match 'prepush: actionlint ok \(every workflow file\)') "a pass says ok (got $($r.Code)):`n$($r.Out)"
+    Check ($r.Args.Count -eq 2 -and $r.Args[1] -eq '-no-color') "every workflow file is linted, with no file arguments (got '$($r.Args -join ' ')')"
     Check ($r.Args.Count -gt 0 -and (Resolve-Path ($r.Args[0] -replace '^cwd=', '')).Path -eq (Resolve-Path $root).Path) "it runs from the repository root (got '$($r.Args[0])')"
+
+    foreach ($f in '.github/actionlint.yaml', '.github/actions/android-setup/action.yml') {
+        $r = Invoke-Actionlint @($f)
+        Check ($r.Code -eq 0 -and $r.Args.Count -eq 2) "a change to $f lints the workflows too (got $($r.Code), '$($r.Args -join ' ')')"
+    }
 
     $r = Invoke-Actionlint @('.github/workflows/ci.yml') -Exit 1
     Check ($r.Code -eq 1 -and $r.Out -match 'prepush: actionlint failed \(exit 1\)') "a finding blocks the push (got $($r.Code)):`n$($r.Out)"

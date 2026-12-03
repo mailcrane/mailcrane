@@ -5,8 +5,8 @@
 # Runs on every pull request, merge queue group and push to main:
 #   changes       which of the jobs below this change needs (#530), and the
 #                 changelog fragments' names and types (scripts/release_notes.py);
-#                 actionlint when a workflow file changed (#1201)
-#   lint         design, fmt, clippy and xtask's lints, cargo deny
+#                 actionlint when a workflow, an action or actionlint's config changed (#1201)
+#   lint          design, fmt, clippy and xtask's lints, cargo deny
 #   test          the core's tests
 #   android-lint  ktlint, then Android lint
 #   android-test  the app's unit tests
@@ -194,12 +194,15 @@ jobs:
                 docs/* | website/*) ;;
                 android/*) android=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                scripts/fleet/fixtures/actionlint/*) fleet_files=true; fleet_scripts=true; actionlint=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
+                # actionlint's configuration, fleet work like the workflows it reads (#1201).
+                .github/actionlint.yaml) fleet_files=true; actionlint=true ;;
                 .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
                 # Only ci.yml and its actions mean every job (#1031): another workflow file is
                 # fleet work, linted here and checked by zizmor in security.yml.
                 .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
-                .github/actions/*) workflows=true; other=true ;;
+                .github/actions/*) workflows=true; other=true; actionlint=true ;;
                 .github/workflows/*) fleet_files=true; actionlint=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
@@ -258,38 +261,6 @@ jobs:
             echo "prior=$prior"
             echo "actionlint=$actionlint"
           } >> "$GITHUB_OUTPUT"
-
-      # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
-      # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a
-      # status, schedule or workflow_run event runs only from main's copy, so its PR can't try it.
-      # actionlint at a pinned version, its download checked against the SHA-256 GitHub lists for that
-      # release asset, lints every file in .github/workflows when one changed, with the runner's
-      # shellcheck on run: blocks (.github/actionlint.yaml lists the codes it leaves out). Each finding is an error annotation on its line, which ci-ok's summary
-      # quotes. First a canary: the fixture's toLower() must fail, or the check itself is broken.
-      - name: Workflow files pass actionlint
-        if: steps.pick.outputs.actionlint == 'true'
-        env:
-          ACTIONLINT_VERSION: "1.7.12"
-          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
-        run: |
-          set -euo pipefail
-          tarball="$RUNNER_TEMP/actionlint.tar.gz"
-          curl -sSfL --retry 3 -o "$tarball" \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  $tarball" | sha256sum --check --strict -
-          tar -xzf "$tarball" -C "$RUNNER_TEMP" actionlint
-          al="$RUNNER_TEMP/actionlint"
-          "$al" -version
-          canary=scripts/fleet/fixtures/actionlint/to-lower.yml
-          if out="$("$al" -no-color "$canary" 2>&1)" || ! grep -q 'undefined function "toLower"' <<< "$out"; then
-            printf '%s\n' "$out"
-            echo "::error::actionlint didn't flag the canary's toLower() ($canary), so this check can't be trusted."
-            exit 1
-          fi
-          # One workflow command per finding: an annotation on its file and line, with % and line breaks
-          # escaped as workflow commands need. actionlint unescapes the format once before it parses it
-          # as a template (a bare \n there is a line break), so the escapes inside quotes are doubled.
-          "$al" -no-color -format '{{range $e := .}}::error file={{$e.Filepath}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{$e.Filepath}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\\r" "%0D" "\\n" "%0A"}} [{{$e.Kind}}]\n{{end}}'
 
       # Code changes need a changelog fragment, unless the PR is labelled
       # no-changelog (#606). Names and types are checked above. The labels are
@@ -398,6 +369,47 @@ jobs:
             }
           python3 scripts/pr_checks.py migration-clash "$PR" "$RUNNER_TEMP/status.txt" \
             "$RUNNER_TEMP/main-migrations.txt" "$RUNNER_TEMP/open-prs.json"
+
+      # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
+      # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a
+      # status, schedule or workflow_run event runs only from main's copy, so its PR can't try it.
+      # actionlint and shellcheck (for run: blocks) at pinned versions, each download checked against
+      # the SHA-256 GitHub lists for that release asset, lint every file in .github/workflows when a
+      # workflow, .github/actionlint.yaml (the shellcheck codes left out), an action or the canary
+      # changed. Each finding is an error annotation on its line, which ci-ok's summary quotes. First
+      # the canary: the fixture's toLower() must fail, or the check itself is broken. The job's last
+      # step, so the checks above still report.
+      - name: Workflow files pass actionlint
+        if: steps.pick.outputs.actionlint == 'true'
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          SHELLCHECK_VERSION: "0.11.0"
+          SHELLCHECK_SHA256: "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6"
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          curl -sSfL --retry 3 -o "$t/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfL --retry 3 -o "$t/shellcheck.tar.gz" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$t/actionlint.tar.gz" "$SHELLCHECK_SHA256" "$t/shellcheck.tar.gz" \
+            | sha256sum --check --strict -
+          tar -xzf "$t/actionlint.tar.gz" -C "$t" actionlint
+          tar -xzf "$t/shellcheck.tar.gz" -C "$t" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          al=("$t/actionlint" -no-color -shellcheck="$t/shellcheck")
+          "$t/actionlint" -version
+          "$t/shellcheck" --version
+          canary=scripts/fleet/fixtures/actionlint/to-lower.yml
+          if out="$("${al[@]}" "$canary" 2>&1)" || ! grep -q 'undefined function "toLower"' <<< "$out"; then
+            printf '%s\n' "$out"
+            echo "::error::actionlint didn't flag the canary's toLower() ($canary), so this check can't be trusted."
+            exit 1
+          fi
+          # One workflow command per finding: an annotation on its file and line, with % and line breaks
+          # escaped as workflow commands need. actionlint unescapes the format once before it parses it
+          # as a template (a bare \n there is a line break), so the escapes inside quotes are doubled.
+          "${al[@]}" -format '{{range $e := .}}::error file={{$e.Filepath}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{$e.Filepath}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\\r" "%0D" "\\n" "%0A"}} [{{$e.Kind}}]\n{{end}}'
 
   # Labels a pull request by its paths (#606): needs-qa, qa-light, qa-light-ok,
   # area:*, security. An android/ change is qa-light when it's only tests, and
@@ -1180,9 +1192,10 @@ jobs:
             summary="$title. Cancelled (fast fail): $cancelled."
           fi
           # The failed job's own error annotations, at most 5 (#1201): actionlint's findings, for one, so
-          # the summary says what is wrong and not only where. They can quote the PR's own text, so they
-          # go into the summary only, never this log (where a line could read as a workflow command).
-          # Backticks and line breaks are dropped so each stays one list item.
+          # the summary says what is wrong and not only where. They can quote the PR's own text: this
+          # job holds checks: write, so they go only into the summary, as data, and never into this
+          # log, where an unescaped line could read as a workflow command. Backticks and line breaks
+          # are dropped so each stays one list item.
           failed_check=$(jq -r --arg failed "$failed_job" '[.[] | select(.name == $failed) | .check_run_url | split("/") | last] | first // empty' <<< "$jobs")
           notes=""
           if [ -n "$first" ] && [ -n "$failed_check" ]; then

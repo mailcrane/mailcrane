@@ -4,7 +4,7 @@
 # Rust changed, then clippy on the changed crates through heavy.ps1
 # (prepush-clippy.ps1, #908). No Gradle; clippy waits for heavy.ps1's slot
 # for at most two minutes, else it's skipped and CI runs it. Then actionlint
-# on changed workflow files when it's on PATH (#1201).
+# on the workflow files when one changed and it's on PATH (#1201).
 # scripts/fleet/prepush.ps1 is the PowerShell twin.
 #
 # ktlint is the standalone CLI at the same version as the Gradle plugin's
@@ -147,29 +147,28 @@ if [ -n "$rust" ]; then
     fi
 fi
 
-# actionlint on the changed workflow files when it's on PATH; otherwise one
+# actionlint on every workflow file when the branch changes a workflow, an
+# action or .github/actionlint.yaml, and actionlint is on PATH; otherwise one
 # line says CI checks them (#1201, prepush-actionlint.ps1's twin). A deleted
-# workflow has nothing left to lint.
-workflows=$(printf '%s\n' "$changed" | grep -E '^\.github/workflows/[^/]+\.ya?ml$' || true)
-existing=""
+# file leaves nothing new to lint. A local actionlint isn't pinned: CI's is the
+# one that decides.
 count=0
-for f in $workflows; do
+for f in $(printf '%s\n' "$changed" | grep -E '^\.github/(workflows/[^/]+\.ya?ml|actions/.+|actionlint\.yaml)$' || true); do
     if [ -f "$f" ]; then
-        existing="$existing $f"
         count=$((count + 1))
     fi
 done
-if [ -n "$existing" ]; then
+if [ "$count" -gt 0 ]; then
     if command -v actionlint >/dev/null 2>&1; then
-        # shellcheck disable=SC2086 # one path per word: workflow file names have no spaces
-        if actionlint -no-color $existing; then
-            echo "prepush: actionlint ok ($count workflow file(s))"
+        # With no file arguments actionlint lints every workflow in .github/workflows.
+        if actionlint -no-color; then
+            echo "prepush: actionlint ok (every workflow file)"
         else
             echo "prepush: actionlint failed. Fix the findings above; CI's changes job would fail the same way." >&2
             failed=1
         fi
     else
-        echo "prepush: actionlint isn't on PATH, so CI's changes job checks the $count changed workflow file(s)."
+        echo "prepush: actionlint isn't on PATH, so CI's changes job checks the workflow files ($count changed file(s))."
     fi
 fi
 

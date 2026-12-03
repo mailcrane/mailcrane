@@ -1,14 +1,16 @@
 <#
 .SYNOPSIS
-The workflow part of the pre-push check (#1201): actionlint on the workflow files the branch changes, when
-actionlint is on PATH.
+The workflow part of the pre-push check (#1201): actionlint on every workflow file when the branch changes a
+workflow, an action or actionlint's configuration, and actionlint is on PATH.
 
 .DESCRIPTION
 prepush.ps1 runs this; prepush.sh has the same check inline.
 
-- It runs only when the branch adds or changes a file in .github/workflows (*.yml or *.yaml).
-- With actionlint on PATH, it lints those files (with shellcheck on run: blocks, if that is on PATH too).
-  A finding blocks the push, with actionlint's own output above.
+- It runs only when the branch adds or changes a file in .github/workflows (*.yml or *.yaml), in
+  .github/actions, or .github/actionlint.yaml, the same files that start CI's check.
+- With actionlint on PATH, it lints every workflow file, as CI does (with shellcheck on run: blocks, if
+  that is on PATH too). A finding blocks the push, with actionlint's own output above. A local actionlint
+  isn't pinned: CI's version (ACTIONLINT_VERSION in ci.yml) is the one that decides.
 - Without actionlint, it prints one line saying CI will check: the changes job in ci.yml runs a pinned,
   checksummed actionlint on every workflow file when one changed. Nothing is downloaded here.
 
@@ -35,11 +37,12 @@ if ($Files.Count -eq 0) {
         @(git -C $root ls-files --others --exclude-standard) | Where-Object { $_ } | Sort-Object -Unique
 }
 
-# Only files that still exist: a deleted workflow has nothing left to lint.
-$workflows = @($Files | Where-Object {
-        $_ -match '^\.github/workflows/[^/]+\.ya?ml$' -and (Test-Path -LiteralPath (Join-Path $root $_))
+# Only files that still exist: deleting a workflow leaves nothing new to lint.
+$changed = @($Files | Where-Object {
+        $_ -match '^\.github/(workflows/[^/]+\.ya?ml|actions/.+|actionlint\.yaml)$' -and
+        (Test-Path -LiteralPath (Join-Path $root $_))
     })
-if ($workflows.Count -eq 0) { exit 0 }
+if ($changed.Count -eq 0) { exit 0 }
 
 $actionlint = $env:MAILCRANE_PREPUSH_ACTIONLINT
 if (-not $actionlint) {
@@ -47,19 +50,20 @@ if (-not $actionlint) {
     $actionlint = if ($found) { $found.Source } else { 'none' }
 }
 if ($actionlint -eq 'none') {
-    Write-Host "prepush: actionlint isn't on PATH, so CI's changes job checks the $($workflows.Count) changed workflow file(s)."
+    Write-Host "prepush: actionlint isn't on PATH, so CI's changes job checks the workflow files ($($changed.Count) changed file(s))."
     exit 0
 }
 
 Push-Location $root
 try {
-    & $actionlint -no-color @workflows
+    # With no file arguments actionlint lints every workflow in .github/workflows.
+    & $actionlint -no-color
     $code = $LASTEXITCODE
 } finally {
     Pop-Location
 }
 if ($code -eq 0) {
-    Write-Host "prepush: actionlint ok ($($workflows.Count) workflow file(s))"
+    Write-Host "prepush: actionlint ok (every workflow file)"
     exit 0
 }
 Write-Host "prepush: actionlint failed (exit $code). Fix the findings above; CI's changes job would fail the same way."
