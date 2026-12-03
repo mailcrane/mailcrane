@@ -411,9 +411,13 @@ function Get-SubAgentWorktrees([string[]] $Started, [string] $Restart) {
 # The Synapse channels each seat hears (#1299), defined only here. Without --channels the client hears
 # 'all', so a maintainer question in #lead reached every seat. The lead's sub-agent roles, when one is
 # started as a seat of its own with -Seats, keep what their role reads: docs takes its screenshots from
-# qa, the coach watches every channel. dev1 also hears dev2 and dev3, where its sub-agents work (#1234). A seat not listed (the spare dev seats dev2 and dev3) gets the dev
-# list plus a channel of its own name. Direct messages, dev_wake and dev_sync_alert reach a seat whatever
-# its list; dev_msg_broadcast reaches all.
+# qa, the coach watches every channel. dev1 also hears dev2 and dev3, where its sub-agents work (#1234).
+# A seat not listed (the spare dev seats dev2 and dev3) gets the dev list plus a channel of its own name.
+# Direct messages, dev_wake and dev_sync_alert reach a seat whatever its list.
+# Only the lead and coach list 'all'. For Synapse, 'all' in a list means every channel, so it isn't
+# added to the others. A post in 'all' or a dev_msg_broadcast therefore reaches only those two live.
+# Fleet-wide orders (a pause, DISK CRITICAL) go in 'alerts', which every list holds, as
+# "FLEET: <order>" (#1333).
 $seatChannels = @{
     lead   = 'all'
     dev1   = 'code,build,tasks,alerts,dev1,dev2,dev3'
