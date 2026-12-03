@@ -350,7 +350,10 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 /// hosting suffix in [`crate::org::HOSTING_SUFFIXES`] the organisation is
 /// the label above it plus the suffix (`alice.herokuapp.com`, so
 /// `mallory.herokuapp.com` differs, #1191); the suffix alone is its own,
-/// and never aligns ([`dkim_aligned`]).
+/// and never aligns ([`dkim_aligned`]). Below a suffix in
+/// [`crate::org::NESTED_HOSTING_SUFFIXES`] (`*.run.app`, regional
+/// `amazonaws.com` names), where a tenant may start deeper, each host is its
+/// own organisation, failing closed.
 ///
 /// Known gaps, closed only by bundling the Public Suffix List (a new
 /// dependency, the maintainer's call):
@@ -377,6 +380,9 @@ pub fn org_domain(domain: &str) -> String {
         .parse::<std::net::IpAddr>()
         .is_ok()
     {
+        return d;
+    }
+    if crate::org::under_nested_hosting(&d) {
         return d;
     }
     if let Some(s) = crate::org::hosting_suffix_of(&d) {
@@ -535,9 +541,12 @@ pub fn trusted_results_with<'a>(
         break;
     }
     let provider = org_domain(&received_by(provider_host?)?);
-    // A bare public suffix (`com`, `com.pl`) is many registrants, never one
-    // provider (#1167).
-    if !provider.contains('.') || is_multi_part_suffix(&provider) {
+    // A bare public suffix (`com`, `com.pl`, `herokuapp.com`) is many
+    // registrants, never one provider (#1167, #1191).
+    if !provider.contains('.')
+        || is_multi_part_suffix(&provider)
+        || crate::org::HOSTING_SUFFIXES.contains(&provider.as_str())
+    {
         return None;
     }
     // Skipping is anchored to the user's setting (lead's decision on the

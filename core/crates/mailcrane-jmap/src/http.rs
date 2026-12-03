@@ -251,7 +251,9 @@ async fn send_inner(
 ///
 /// 1. `to` is the entered host or a subdomain of it, unless the entered
 ///    host is itself a listed public suffix ([`crate::org::is_listed_suffix`]:
-///    `co.uk`, `herokuapp.com`), which matches only itself (#1191); or
+///    `co.uk`, `herokuapp.com`) or sits below a nested hosting suffix
+///    ([`crate::org::under_nested_hosting`]: `x.a.run.app`), which matches
+///    only itself (#1191); or
 /// 2. both share a registrable domain whose public suffix we positively know
 ///    ([`crate::org::known_registrable_domain`]): `jmap.example.com` and
 ///    `api.example.com`, but never `a.biz.pl` and `b.biz.pl`, nor two names
@@ -273,10 +275,12 @@ pub(crate) fn sends_credentials(entered: &url::Url, to: &url::Url) -> bool {
                 return false;
             }
             // An entered public suffix (`co.uk`, `herokuapp.com`) covers
-            // only itself, never every name below it (#1191).
+            // only itself, never every name below it; nor does a host below
+            // a nested hosting suffix, where a tenant may start deeper
+            // (`s3.us-east-1.amazonaws.com`, #1191).
+            let exact_only = crate::org::is_listed_suffix(e) || crate::org::under_nested_hosting(e);
             let under = t == e
-                || (!crate::org::is_listed_suffix(e)
-                    && t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.')));
+                || (!exact_only && t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.')));
             under
                 || crate::org::known_registrable_domain(e)
                     .is_some_and(|parent| crate::org::known_registrable_domain(t) == Some(parent))
@@ -574,13 +578,25 @@ mod tests {
                 ),
                 "{s}"
             );
-            assert!(yes(&alice, &format!("https://api.alice.{s}/jmap")), "{s}");
+            // Below a nested suffix, only the entered host itself.
+            let nested = crate::org::under_nested_hosting(&format!("alice.{s}"));
+            assert_eq!(
+                yes(&alice, &format!("https://api.alice.{s}/jmap")),
+                !nested,
+                "{s}"
+            );
             assert!(yes(&alice, &format!("https://alice.{s}:8443/jmap")), "{s}");
         }
         assert!(!yes(
             "https://x.s3.amazonaws.com/",
             "https://y.s3.amazonaws.com/"
         ));
+        // A path-style bucket URL never covers another tenant's bucket host.
+        assert!(!yes(
+            "https://s3.us-east-1.amazonaws.com/alice/.well-known/jmap",
+            "https://mallory.s3.us-east-1.amazonaws.com/"
+        ));
+        assert!(!yes("https://a.run.app/", "https://mallory.a.run.app/"));
         assert!(!yes(
             "https://x.us-east-1.elasticbeanstalk.com/",
             "https://y.us-east-1.elasticbeanstalk.com/"
@@ -642,7 +658,9 @@ mod tests {
             let entered = u(&format!("https://{a}.{s}/"));
             let own = u(&format!("https://{x}.{a}.{s}/"));
             let other = u(&format!("https://{b}.{s}/"));
-            proptest::prop_assert!(sends_credentials(&entered, &own));
+            if !crate::org::under_nested_hosting(&tenant) {
+                proptest::prop_assert!(sends_credentials(&entered, &own));
+            }
             if a != b {
                 proptest::prop_assert!(!sends_credentials(&entered, &other));
             }

@@ -76,6 +76,32 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "service.gov.uk",
 ];
 
+/// Hosting suffixes whose tenants can sit more than one label below them,
+/// because the Public Suffix List names deeper suffixes there too
+/// (`*.run.app`, `s3.us-east-1.amazonaws.com`, `us-east-1.elasticbeanstalk.com`,
+/// `*.compute.herokuapp.com`, `*.r.appspot.com`, `asso.eu.org`). Below one of
+/// these we can't tell where a tenant starts, so every host is apart: the
+/// sender checks treat each host as its own organisation, and an entered
+/// host covers only itself (#1191). Each sits at or under an entry in
+/// [`HOSTING_SUFFIXES`].
+pub const NESTED_HOSTING_SUFFIXES: &[&str] = &[
+    "compute.herokuapp.com",
+    "azurewebsites.net",
+    "amazonaws.com",
+    "elasticbeanstalk.com",
+    "r.appspot.com",
+    "run.app",
+    "eu.org",
+];
+
+/// Whether `d` (lowercase, no trailing dot) sits strictly below a suffix in
+/// [`NESTED_HOSTING_SUFFIXES`], on whole labels.
+pub fn under_nested_hosting(d: &str) -> bool {
+    NESTED_HOSTING_SUFFIXES
+        .iter()
+        .any(|s| d.strip_suffix(s).is_some_and(|rest| rest.ends_with('.')))
+}
+
 /// The longest suffix in [`HOSTING_SUFFIXES`] that `d` (lowercase, no
 /// trailing dot) is or sits under, matching whole labels only:
 /// `evilherokuapp.com` and `herokuapp.com.evil.example` aren't under
@@ -185,6 +211,9 @@ mod org_tests {
         ) {
             match TWO_LABEL_SUFFIXES.get(i).or(SINGLE_LABEL_TLDS.get(i.saturating_sub(TWO_LABEL_SUFFIXES.len()))) {
                 Some(s) => {
+                    // `uk.com`, `web.app`: a hosting suffix is no registrant (#1191).
+                    let (sa, sb) = (format!("{a}.{s}"), format!("{b}.{s}"));
+                    proptest::prop_assume!(hosting_suffix_of(&sa).is_none() && hosting_suffix_of(&sb).is_none());
                     let ra = known_registrable_domain(&format!("{x}.{a}.{s}"));
                     proptest::prop_assert_eq!(ra.clone(), Some(format!("{a}.{s}")));
                     if a != b {
@@ -291,5 +320,24 @@ mod org_tests {
             let host = format!("{x}.{a}.{s}");
             proptest::prop_assert_eq!(known_registrable_domain(&host), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+
+    /// #1191: every nested suffix is at or under a hosting suffix.
+    #[test]
+    fn nested_hosting_suffixes_are_hosting_suffixes() {
+        for s in NESTED_HOSTING_SUFFIXES {
+            assert!(hosting_suffix_of(s).is_some(), "{s}");
+        }
+        assert!(under_nested_hosting("x.a.run.app"));
+        assert!(under_nested_hosting("a.run.app"));
+        assert!(!under_nested_hosting("run.app"));
+        assert!(!under_nested_hosting("alice.herokuapp.com"));
+        assert!(under_nested_hosting("x.y.compute.herokuapp.com"));
+        assert!(!under_nested_hosting("a.evilrun.app"));
     }
 }
