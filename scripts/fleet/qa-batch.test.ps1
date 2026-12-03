@@ -95,6 +95,19 @@ Check ((Test-Path (Join-Path $dir 'root/batch-summary.txt'))) 'the summary file 
 Check ($r.Out -match "qa-pass.ps1 -Pr 1 -Sha $sha1") 'the summary names the qa-pass command on the exact head'
 Check (-not ($r.Log -match 'qa-pass')) 'the script never records a pass itself'
 
+# 1b. a live run leaves the tool names bare: `adb` and `gh` must reach the tools on PATH, not a script
+#     function of the same name (#1288: that recursed until CallDepthOverflow). The fakes go first on PATH.
+$savedPath = $env:PATH
+$env:PATH = "$dir;$env:PATH"
+Remove-Item Env:QA_BATCH_ADB, Env:QA_BATCH_GH, Env:QA_BATCH_MAESTRO
+$r = Run @('-Pr', '1', '-Config', $cfgOne, '-ApkDir', (Join-Path $dir 'apk'))
+$env:PATH = $savedPath
+$env:QA_BATCH_ADB = Join-Path $dir 'adb.cmd'
+$env:QA_BATCH_GH = Join-Path $dir 'gh.cmd'
+$env:QA_BATCH_MAESTRO = Join-Path $dir 'maestro.cmd'
+Check ($r.Code -eq 0 -and $r.Out -notmatch 'CallDepthOverflow|call depth') "bare adb and gh run the tools on PATH (got $($r.Code)): $($r.Out)"
+Check ($r.Log -match "install -r .*$sha1\.apk" -and $r.Log -match 'maestro --device') 'with bare names the run still installs and drives the emulator'
+
 # 2a. with the fallback emulator down, the default run uses vm1 alone and never installs on or powers off vm2
 $env:FAKE_DOWN = ':5558'
 $r = Run @('-Pr', '1,2', '-Config', $cfgTwo, '-ApkDir', (Join-Path $dir 'apk'))
