@@ -41,3 +41,30 @@ suspend fun messageOpening(
         MessageOpening.Read(messageId)
     }
 }
+
+/**
+ * What the mailbox shows when a message is tapped (#1245 review): the account and folder, search (and which opening
+ * of it), the open conversation, the open message and whether a screen such as Settings covers the list.
+ */
+data class TapPlace(
+    val accountId: Long,
+    val folderId: Long,
+    val search: Int?,
+    val threadId: Long?,
+    val openMessage: Long?,
+    val covered: Boolean,
+)
+
+/**
+ * Whether a tap made in [tapped] still applies [now], once its draft lookup ends (#1245 review). Not after the user
+ * changed account or folder, left or opened search, left or changed the conversation, opened a screen over the list,
+ * or opened another message (J/K, a notification). The open message closing on its own (moved by sync, or the
+ * user's delete) doesn't count: the tap was for the row tapped, not for the message beside it.
+ */
+fun tapStillApplies(
+    tapped: TapPlace,
+    now: TapPlace,
+): Boolean {
+    val sameMessage = now.openMessage == null || now.openMessage == tapped.openMessage
+    return sameMessage && now.copy(openMessage = tapped.openMessage) == tapped
+}

@@ -498,6 +498,9 @@ impl Store {
     /// §2.3.2) outside Trash and Spam. A copy has the same Message-ID, date
     /// and size, as in `one_copy_each`: Gmail keeps one per label (Starred, a
     /// label, All mail), and search or a conversation may show any of them.
+    /// The match is not a Gmail quirk: on any server, a `\Draft` message
+    /// copied out of Drafts is the same draft, and editing it means editing
+    /// the Drafts copy. With several Drafts copies, the newest row wins.
     ///
     /// Only a Drafts copy is ever edited: the upload replaces it and sending
     /// or discarding expunges it (#1245 review). A `\Draft` message with no
@@ -507,24 +510,23 @@ impl Store {
     /// Drafts copy is hidden by a queued move or delete or flagged `\Deleted`,
     /// which the lists leave out (#519).
     pub fn draft_to_edit(&self, id: MessageId) -> Result<Option<MessageId>, StoreError> {
+        // The copy is looked up by Message-ID, so it uses that column's index.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT d.id FROM messages m \
-             JOIN folders f ON f.id = m.folder_id \
-             JOIN folders df ON df.account_id = f.account_id AND df.role = 'drafts' \
-             JOIN messages d ON d.folder_id = df.id \
+            "SELECT CASE WHEN f.role = 'drafts' THEN m.id ELSE ( \
+                 SELECT d.id FROM messages d JOIN folders df ON df.id = d.folder_id \
+                 WHERE d.message_id_header = m.message_id_header \
+                   AND d.date = m.date AND d.size = m.size \
+                   AND df.account_id = f.account_id AND df.role = 'drafts' \
+                   AND d.hidden = 0 AND d.deleted = 0 \
+                 ORDER BY d.id DESC LIMIT 1) END \
+             FROM messages m JOIN folders f ON f.id = m.folder_id \
              WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0 \
-               AND d.hidden = 0 AND d.deleted = 0 \
-               AND (d.id = m.id OR (m.draft = 1 \
+               AND (f.role = 'drafts' OR (m.draft = 1 \
                  AND f.role IS NOT 'trash' AND f.role IS NOT 'spam' \
-                 AND m.message_id_header IS NOT NULL \
-                 AND d.message_id_header = m.message_id_header \
-                 AND d.date = m.date AND d.size = m.size)) \
-             ORDER BY d.id = m.id DESC, d.id LIMIT 1",
+                 AND m.message_id_header IS NOT NULL))",
         )?;
-        Ok(stmt
-            .query_row(params![id.0], |r| r.get(0))
-            .optional()?
-            .map(MessageId))
+        let draft: Option<Option<i64>> = stmt.query_row(params![id.0], |r| r.get(0)).optional()?;
+        Ok(draft.flatten().map(MessageId))
     }
 
     /// Unread messages across every account's inbox (not hidden or flagged

@@ -642,6 +642,19 @@ fn draft_to_edit_is_the_drafts_copy() -> R {
         let m = store.upsert_message_header(&copy_in(f, 14, &gmail, draft_flag))?;
         assert_eq!(store.draft_to_edit(m)?, None, "flagged \\Draft in {role:?}");
     }
+    // Two Drafts copies (a duplicate upload): the newest row is edited.
+    let twice = header(drafts, 30, 700);
+    store.upsert_message_header(&NewMessageHeader {
+        flags: draft_flag,
+        ..twice.clone()
+    })?;
+    let newer = store.upsert_message_header(&copy_in(drafts, 31, &twice, draft_flag))?;
+    let in_label = store.upsert_message_header(&copy_in(label, 32, &twice, draft_flag))?;
+    assert_eq!(
+        store.draft_to_edit(in_label)?,
+        Some(newer),
+        "the newest Drafts copy"
+    );
     // Another account's Drafts copy is not this one's draft.
     let elsewhere = store.insert_account(&NewAccount {
         email: "carol@example.org".into(),

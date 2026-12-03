@@ -177,22 +177,16 @@ fun MailboxScreen(
             var openJob by remember { mutableStateOf<Job?>(null) }
             val shownFolder by rememberUpdatedState(selected.id)
             val shownAccount by rememberUpdatedState(accountId)
-            // What the screen shows. A tap applies only if it still shows what it did when tapped: one whose lookup
-            // ends after the user changed folder or account, left search or the conversation, opened another
-            // message (J/K, a notification) or a screen such as Settings is dropped (#1245 review).
+            // What the screen shows. A tap whose lookup ends after the user went elsewhere is dropped
+            // ([tapStillApplies], #1245 review).
             val place = {
-                listOf<Any?>(
-                    shownAccount,
-                    shownFolder,
-                    showSearch,
-                    searchOpenings,
-                    openThread,
-                    openMessage,
-                    showSettings,
-                    showRules,
-                    showDrafts,
-                    showOutbox,
-                    showManageFolders,
+                TapPlace(
+                    accountId = shownAccount,
+                    folderId = shownFolder,
+                    search = searchOpenings.takeIf { showSearch },
+                    threadId = openThread?.first,
+                    openMessage = openMessage,
+                    covered = showSettings || showRules || showDrafts || showOutbox || showManageFolders,
                 )
             }
             val openFrom: (Long, OpenedFrom) -> Unit = { id, from ->
@@ -202,7 +196,7 @@ fun MailboxScreen(
                 openJob =
                     opening.launch {
                         val next = viewModel.opening(id, from)
-                        if (place() != tappedIn) return@launch
+                        if (!tapStillApplies(tappedIn, place())) return@launch
                         when (next) {
                             is MessageOpening.Edit -> onOpenDraft(next.request)
                             is MessageOpening.Read -> {

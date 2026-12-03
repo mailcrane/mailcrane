@@ -443,14 +443,15 @@ class FolderDrawerViewModelTest {
         }
 
     @Test
-    fun aDraftInAFolderWithoutTheDraftsRoleOpensInCompose() =
+    fun aDraftCopyInAFolderWithoutTheDraftsRoleEditsTheDraftsCopy() =
         runTest {
-            // A folder without the Drafts role: the core's answer decides (a \Draft message with a copy in Drafts).
-            val core = FakeFolders(stored = listOf(INBOX, WORK))
-            core.drafts = setOf(40L)
+            // A folder without the Drafts role: the core decides. A \Draft message with a copy in Drafts edits that
+            // copy; with none it reads (#1245 review, Store::draft_to_edit).
+            val core = FakeFolders(stored = listOf(INBOX, WORK, DRAFTS))
+            core.draftCopies = mapOf(40L to 45L)
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             vm.select(WORK.id)
-            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.LIST))
+            assertEquals(editing(45L), vm.opening(40L, OpenedFrom.LIST))
             assertEquals(MessageOpening.Read(41L), vm.opening(41L, OpenedFrom.LIST))
         }
 
