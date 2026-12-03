@@ -613,6 +613,16 @@ impl Depth {
         self.open.last().is_some_and(|e| e.is_html(name)) && !self.top_inert()
     }
 
+    /// Whether html5ever's current node may be a formatting element it
+    /// opened again rather than the top of `open`. Text and void elements
+    /// such as `<input>` reconstruct the list of active formatting elements
+    /// without pushing anything the model keeps, and the model doesn't see
+    /// text at all. So while the current segment has pending elements, a
+    /// body-mode check of the current node leaves it open, which errs high.
+    fn may_have_reopened(&self) -> bool {
+        self.segments.last().is_some_and(|s| s.count > 0)
+    }
+
     fn top_inert(&self) -> bool {
         self.open
             .len()
@@ -808,6 +818,7 @@ impl Depth {
                 || !implied_end(&top.key)
                 || Some(top.key.as_str()) == except
                 || self.top_inert()
+                || self.may_have_reopened()
             {
                 break;
             }
@@ -1003,6 +1014,8 @@ impl Depth {
                     .open
                     .last()
                     .is_some_and(|e| e.ns == Ns::Html && heading(&e.key))
+                    && !self.top_inert()
+                    && !self.may_have_reopened()
                 {
                     self.pop();
                 }
@@ -1089,7 +1102,7 @@ impl Depth {
             "option" | "optgroup" => {
                 if self.named_in_scope("select", SCOPE).is_some() {
                     self.generate_implied_end((name == "option").then_some("optgroup"));
-                } else if self.top_is("option") {
+                } else if self.top_is("option") && !self.may_have_reopened() {
                     self.pop();
                 }
                 self.push_html(name)
@@ -1273,9 +1286,11 @@ impl Depth {
                 self.html_start(name, tag)
             }
             "style" | "script" | "template" => self.head_start(name),
-            // A form goes in and out at once; it still sets the pointer.
+            // A form goes in and out at once, one level deeper while it's
+            // in; it still sets the pointer.
             "form" => {
                 if self.form.is_none() && self.last_named("template").is_none() {
+                    self.check(1)?;
                     self.form = Some((usize::MAX, self.seq));
                     self.seq = self.seq.saturating_add(1);
                 }
@@ -1846,6 +1861,23 @@ mod tests {
             let html = repeat(case, 1_000);
             assert_eq!(estimate(&html), depth, "{case}");
             assert!(oracle(&html) <= depth, "{case}");
+        }
+    }
+
+    /// Steps where html5ever is briefly or quietly deeper than the stack
+    /// the model keeps (#1296, found by the property test below).
+    #[test]
+    fn hidden_levels_count() {
+        for (case, real) in [
+            // The form goes in and out of the table at once.
+            ("<table><form>", 2),
+            // `<input>` closes the select and opens the `<b>` again under
+            // the `<h1>`, so the next `<h1>` goes inside the `<b>`.
+            ("<h1><select><b id=1><input><h1><p>", 4),
+            ("<h1><select><b><input><h1><p>", 4),
+        ] {
+            assert_eq!(oracle(case), real, "{case}");
+            assert!(estimate(case) >= real, "{case}: {}", estimate(case));
         }
     }
 
