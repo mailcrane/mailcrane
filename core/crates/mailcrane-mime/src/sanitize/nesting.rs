@@ -436,6 +436,12 @@ struct Depth {
     template_modes: Vec<Mode>,
     /// html5ever's form element pointer: where the form is, and its `seq`.
     form: Option<(usize, u64)>,
+    /// Where html5ever last opened the current segment's pending formatting
+    /// elements again: just under `open[r]`, the element whose insertion
+    /// reconstructed the list (or on top, for a void element, with `r` the
+    /// length then). `None` while some may still wait to be opened again by
+    /// text or a void element at whatever the current node is.
+    reopened_under: Option<usize>,
     seq: u64,
     /// Text that follows the element just opened.
     text: Option<Text>,
@@ -456,6 +462,7 @@ impl Depth {
             pending: 0,
             template_modes: Vec::new(),
             form: None,
+            reopened_under: None,
             seq: 0,
             text: None,
         }
@@ -617,10 +624,20 @@ impl Depth {
     /// opened again rather than the top of `open`. Text and void elements
     /// such as `<input>` reconstruct the list of active formatting elements
     /// without pushing anything the model keeps, and the model doesn't see
-    /// text at all. So while the current segment has pending elements, a
-    /// body-mode check of the current node leaves it open, which errs high.
+    /// text at all. So while the current segment has pending elements that
+    /// may be on top, a body-mode check of the current node leaves it open,
+    /// which errs high. They're under the current node once an element
+    /// that reconstructs them is pushed, until it's popped.
     fn may_have_reopened(&self) -> bool {
         self.segments.last().is_some_and(|s| s.count > 0)
+            && self.reopened_under.is_none_or(|r| self.open.len() <= r)
+    }
+
+    /// Pushes an element whose insertion first opens the pending formatting
+    /// elements again, under it.
+    fn push_reopening(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
+        self.reopened_under = Some(self.open.len());
+        self.push(name, ns, tag)
     }
 
     fn top_inert(&self) -> bool {
@@ -733,6 +750,11 @@ impl Depth {
             self.foreign_open = self.foreign_open.saturating_sub(1);
         }
         let index = self.open.len();
+        // Popped below where they were opened again, html5ever's copies
+        // went too: pending again, for text to open on top.
+        if self.reopened_under.is_some_and(|r| index < r) {
+            self.reopened_under = None;
+        }
         while self.inert.last().is_some_and(|&(from, _)| from >= index) {
             self.inert.pop();
         }
@@ -762,6 +784,7 @@ impl Depth {
                     .push((elem.seq, self.seq));
                 segment.count = segment.count.saturating_add(1);
                 self.pending = self.pending.saturating_add(1);
+                self.reopened_under = None;
             }
         }
     }
@@ -1060,24 +1083,29 @@ impl Depth {
             }
             "button" => {
                 self.close_in_scope("button", SCOPE);
-                self.push_html(name)
+                self.push_reopening(name, Ns::Html, tag)
             }
             "a" => {
                 if self.has_formatting("a") {
                     self.adopt("a");
                 }
-                self.push_html(name)
+                self.push_reopening(name, Ns::Html, tag)
             }
             "nobr" => {
                 if self.named_in_scope("nobr", SCOPE).is_some() {
                     self.adopt("nobr");
                 }
-                self.push_html(name)
+                self.push_reopening(name, Ns::Html, tag)
             }
-            "area" | "br" | "embed" | "img" | "image" | "keygen" | "wbr" | "param" | "source"
-            | "track" => ControlFlow::Continue(()),
+            // These open the pending formatting elements again, on top.
+            "area" | "br" | "embed" | "img" | "image" | "keygen" | "wbr" => {
+                self.reopened_under = Some(self.open.len());
+                ControlFlow::Continue(())
+            }
+            "param" | "source" | "track" => ControlFlow::Continue(()),
             "input" => {
                 self.close_in_scope("select", SCOPE);
+                self.reopened_under = Some(self.open.len());
                 ControlFlow::Continue(())
             }
             "hr" => {
@@ -1097,7 +1125,7 @@ impl Depth {
                     self.pop_to(select);
                     return ControlFlow::Continue(());
                 }
-                self.push_html(name)
+                self.push_reopening(name, Ns::Html, tag)
             }
             "option" | "optgroup" => {
                 if self.named_in_scope("select", SCOPE).is_some() {
@@ -1105,7 +1133,7 @@ impl Depth {
                 } else if self.top_is("option") && !self.may_have_reopened() {
                     self.pop();
                 }
-                self.push_html(name)
+                self.push_reopening(name, Ns::Html, tag)
             }
             "rb" | "rtc" | "rp" | "rt" => {
                 if self.named_in_scope("ruby", SCOPE).is_some() {
@@ -1115,13 +1143,13 @@ impl Depth {
             }
             "math" | "svg" => {
                 let ns = if name == "math" { Ns::Math } else { Ns::Svg };
-                self.push(name, ns, tag)?;
+                self.push_reopening(name, ns, tag)?;
                 if tag.self_closing {
                     self.pop();
                 }
                 ControlFlow::Continue(())
             }
-            _ => self.push_html(name),
+            _ => self.push_reopening(name, Ns::Html, tag),
         }
     }
 
@@ -1875,9 +1903,24 @@ mod tests {
             // the `<h1>`, so the next `<h1>` goes inside the `<b>`.
             ("<h1><select><b id=1><input><h1><p>", 4),
             ("<h1><select><b><input><h1><p>", 4),
+            // The same through a `<br>`, and through text.
+            ("<h1><select><b></select><br><h1><p>", 4),
+            ("<h1><select><b></select>x<h1><p>", 4),
         ] {
             assert_eq!(oracle(case), real, "{case}");
             assert!(estimate(case) >= real, "{case}: {}", estimate(case));
+        }
+    }
+
+    /// Pending formatting elements opened again under an element stay
+    /// under it, so the elements in it still close each other (review of
+    /// #1322): a thousand options in a select stay shallow.
+    #[test]
+    fn formatting_opened_again_underneath_stays_shallow() {
+        for (case, depth) in [("<p><font>x</p><select>", 4), ("<p><b>x</p><div>", 4)] {
+            let html = format!("{case}{}", repeat("<option>a", 2_000));
+            assert!(oracle(&html) <= depth, "{case}: {}", oracle(&html));
+            assert!(estimate(&html) <= depth, "{case}: {}", estimate(&html));
         }
     }
 
