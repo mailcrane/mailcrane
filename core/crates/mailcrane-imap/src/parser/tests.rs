@@ -282,6 +282,7 @@ fn limits_are_enforced() {
     let limits = Limits {
         max_line: 16,
         max_literal: 32,
+        ..Limits::default()
     };
     assert_eq!(
         parse_response_with(b"* OK this line is too long\r\n", &limits),
@@ -638,6 +639,7 @@ fn resumed_scans_keep_the_limits() {
     let limits = Limits {
         max_line: 16,
         max_literal: 32,
+        ..Limits::default()
     };
     // A line growing past the limit across reads.
     let mut buf = Vec::new();
@@ -673,7 +675,11 @@ proptest! {
         ),
         chunk in 1usize..40,
     ) {
-        let limits = Limits { max_line: 64, max_literal: 128 };
+        let limits = Limits {
+            max_line: 64,
+            max_literal: 128,
+            ..Limits::default()
+        };
         let mut buf = Vec::new();
         let mut scan = FrameScan::default();
         for piece in input.chunks(chunk) {
@@ -747,5 +753,72 @@ fn an_8bit_body_literal_comes_back_byte_for_byte() {
         };
         assert_eq!(data.body.as_deref(), Some(body));
         assert_eq!(&input[used..], b"* 2 EXISTS\r\n");
+    }
+}
+
+// ---- Braces in status text (#1287) -------------------------------------
+
+#[test]
+fn braces_ending_status_text_are_text_not_a_literal() {
+    // RFC 9051 §9: the text of a tagged, status or continuation response
+    // is `resp-text`, which holds no literal.
+    let (r, used) = parse_response(b"a3 OK done {2}\r\n").expect("parses");
+    assert_eq!(used, 16);
+    assert_eq!(
+        r,
+        Response::Tagged {
+            tag: "a3".into(),
+            status: StatusKind::Ok,
+            text: RespText {
+                code: None,
+                text: "done {2}".into(),
+            },
+        }
+    );
+    for line in [
+        &b"a3 NO no {5}\r\n"[..],
+        b"a3 BAD x {0}\r\n",
+        b"a3 ok done {2}\r\n",
+        b"* OK [ALERT] hi {3}\r\n",
+        b"* BYE bye {9}\r\n",
+        b"* PREAUTH ok {1}\r\n",
+        b"* ok lower {2}\n",
+        b"+ go on {4}\r\n",
+        b"a3 OK plus {2+}\r\n",
+        b"a3 OK huge {99999999999999999999}\r\n",
+        // A tag that looks like a keyword is still a tag.
+        b"OK OK done {2}\r\n",
+    ] {
+        let mut input = line.to_vec();
+        input.extend_from_slice(b"* 1 EXISTS\r\n");
+        let (_, used) = parse_response(&input).expect("parses");
+        assert_eq!(used, line.len(), "{}", String::from_utf8_lossy(line));
+        assert_eq!(
+            parse_response(input.get(used..).unwrap_or_default()),
+            Ok((Response::Untagged(Untagged::Exists(1)), 12))
+        );
+    }
+}
+
+#[test]
+fn data_responses_still_frame_their_literals() {
+    let (_, used) = parse_response(b"* LIST () \"/\" {5}\r\nINBOX\r\n").expect("parses");
+    assert_eq!(used, 26);
+    let (_, used) = parse_response(b"* 1 FETCH (BODY[] {3}\r\nabc)\r\n").expect("parses");
+    assert_eq!(used, 29);
+    // A literal on a later line of a FETCH, even after text like `OK`.
+    let input = b"* 1 FETCH (BODY[1] {2}\r\nab BODY[2] OK {2}\r\ncd)\r\n";
+    let (_, used) = parse_response(input).expect("parses");
+    assert_eq!(used, input.len());
+    // `OK` not followed by a space or the line end is data, as before.
+    assert_eq!(parse_response(b"* OK{2}\r\n"), Err(ParseError::Incomplete));
+}
+
+#[test]
+fn a_status_line_in_pieces_is_classified_from_its_start() {
+    let input = b"a3 OK done {2}\r\n";
+    for chunk in 1..=input.len() {
+        let (end, _) = framed_in_chunks(input, chunk, &Limits::default());
+        assert_eq!(end, Some(input.len()), "chunk {chunk}");
     }
 }

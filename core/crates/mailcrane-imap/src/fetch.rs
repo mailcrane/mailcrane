@@ -60,6 +60,11 @@ fn label_index(keyword: &str) -> Option<usize> {
         .position(|l| l.eq_ignore_ascii_case(keyword))
 }
 
+/// How many answers over a limit one [`Session::uid_fetch_headers`] call
+/// reads past before it skips the rest (#1285 review): enough to single out
+/// one or two oversized messages in a batch of a few hundred by halving.
+const MAX_OVER_LIMIT: usize = 20;
+
 /// The result of fetching headers for a set of UIDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FetchedHeaders {
@@ -350,11 +355,64 @@ impl Session {
     /// `BODY.PEEK`, so nothing is marked `\Seen`. A message whose response
     /// cannot be read is skipped and reported in
     /// [`FetchedHeaders::skipped`].
+    ///
+    /// An answer over a limit (the command budget, or one header literal
+    /// over `max_literal`) is read past, and the batch is asked for again in
+    /// halves (#1285 review): one message whose answer alone is over the
+    /// limit is skipped, so the same batch can't stop the folder syncing.
+    /// After [`MAX_OVER_LIMIT`] such answers in one call, what is left is
+    /// skipped too, so a server that answers every request that way costs a
+    /// few commands, not one per message.
     pub async fn uid_fetch_headers(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
+        let mut out = FetchedHeaders::default();
+        // Halves still to fetch, the next one last: kept in the order asked.
+        let mut pending: Vec<&[u32]> = vec![uids];
+        let mut over_limit = 0usize;
+        while let Some(part) = pending.pop() {
+            if over_limit >= MAX_OVER_LIMIT {
+                tracing::warn!(
+                    batch = part.len(),
+                    "skipped messages after too many answers over the limit"
+                );
+                out.skipped.extend(part.iter().map(|&uid| Some(uid)));
+                continue;
+            }
+            match self.uid_fetch_header_batch(part).await {
+                Ok(got) => {
+                    out.messages.extend(got.messages);
+                    out.skipped.extend(got.skipped);
+                }
+                // Not poisoned: the rest of the answer was read past.
+                Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
+                    over_limit = over_limit.saturating_add(1);
+                    if let [only] = part {
+                        tracing::warn!(
+                            uid = only,
+                            "skipped a message whose headers are over the limit"
+                        );
+                        out.skipped.push(Some(*only));
+                    } else {
+                        let (first, second) = part.split_at(part.len() / 2);
+                        pending.push(second);
+                        pending.push(first);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// One `UID FETCH` of [`Session::uid_fetch_headers`].
+    async fn uid_fetch_header_batch(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
         if uids.is_empty() {
             return Ok(FetchedHeaders::default());
         }
         let set = uid_set(uids);
+        // No literal cap below the session's: the ENVELOPE strings come as
+        // literals of whatever size the sender chose, and one oversized
+        // Subject must not stop the folder syncing. The command budget
+        // (#1286) still bounds the whole answer.
         let done = self
             .run_command(
                 "UID",
@@ -367,17 +425,18 @@ impl Session {
             .await?;
         expect_ok(&done)?;
         let mut out = FetchedHeaders::default();
+        // Sets, not scans: a server may answer with 100,000 responses (#1285).
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let mut taken: HashSet<u32> = HashSet::new();
         for untagged in done.untagged {
             match untagged {
                 Untagged::Fetch(data) => match data.uid {
-                    // Only messages we asked for, each once.
-                    Some(uid)
-                        if uids.contains(&uid)
-                            && !out.messages.iter().any(|m| m.uid == Some(uid)) =>
-                    {
-                        out.messages.push(*data);
+                    // Only messages we asked for, each once: the first copy.
+                    Some(uid) => {
+                        if wanted.contains(&uid) && taken.insert(uid) {
+                            out.messages.push(*data);
+                        }
                     }
-                    Some(_) => {}
                     None => out.skipped.push(None),
                 },
                 Untagged::FetchMalformed { uid } => out.skipped.push(uid),
@@ -424,16 +483,35 @@ impl Session {
             return Ok(Vec::new());
         }
         let set = uid_set(uids);
-        let done = self
-            .run_command(
+        let done = match self
+            .run_capped(
                 "UID",
                 &[
                     Arg::Raw("FETCH"),
                     Arg::Str(set.as_bytes()),
                     Arg::Raw(PREFETCH_ITEMS),
                 ],
+                PREFETCH_MAX_LITERAL,
             )
-            .await?;
+            .await
+        {
+            // Over a limit: a body far over the partial the server was
+            // asked for (it ignored it), the command budget, or the
+            // response count. Nothing of the batch is returned, as for any
+            // body over the limit, so the caller counts the batch as tried
+            // instead of asking for it again. The rest of the answer was
+            // read past, so the session can go on; if that failed, the
+            // error is returned and the batch isn't counted as tried
+            // (#1285 review).
+            Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
+                tracing::warn!(
+                    batch = uids.len(),
+                    "prefetch answer over a limit; batch skipped"
+                );
+                return Ok(Vec::new());
+            }
+            done => done?,
+        };
         expect_ok(&done)?;
         Ok(complete_bodies(done.untagged, uids, PREFETCH_MAX_OCTETS))
     }
@@ -445,6 +523,9 @@ impl Session {
 fn complete_bodies(untagged: Vec<Untagged>, uids: &[u32], limit: u32) -> Vec<(u32, Vec<u8>)> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
+    // Sets, not scans: a server may answer with 100,000 responses (#1285).
+    let wanted: HashSet<u32> = uids.iter().copied().collect();
+    let mut taken: HashSet<u32> = HashSet::new();
     for response in untagged {
         let Untagged::Fetch(data) = response else {
             continue;
@@ -456,7 +537,7 @@ fn complete_bodies(untagged: Vec<Untagged>, uids: &[u32], limit: u32) -> Vec<(u3
             && data
                 .size
                 .is_none_or(|size| u64::try_from(body.len()).is_ok_and(|len| len == size));
-        if complete && uids.contains(&uid) && !out.iter().any(|(u, _)| *u == uid) {
+        if complete && wanted.contains(&uid) && taken.insert(uid) {
             out.push((uid, body));
         }
     }
@@ -465,6 +546,12 @@ fn complete_bodies(untagged: Vec<Untagged>, uids: &[u32], limit: u32) -> Vec<(u3
 
 /// The largest message [`Session::uid_fetch_complete_bodies`] returns: 1 MiB.
 pub const PREFETCH_MAX_OCTETS: u32 = 1_048_576;
+
+/// The largest literal [`Session::uid_fetch_complete_bodies`] reads (#1286):
+/// the partial fetch's `PREFETCH_MAX_OCTETS + 1`, and 64 KiB for any header
+/// literal around it. A server answering with more is refused at the
+/// framer, before the literal is buffered.
+const PREFETCH_MAX_LITERAL: usize = PREFETCH_MAX_OCTETS as usize + 1 + 64 * 1024;
 
 /// The items for [`Session::uid_fetch_complete_bodies`]; the partial length
 /// is `PREFETCH_MAX_OCTETS + 1` (an `Arg::Raw` has to be a fixed string).
@@ -781,6 +868,35 @@ mod tests {
         );
         let uids: Vec<(u32, usize)> = got.iter().map(|(u, b)| (*u, b.len())).collect();
         assert_eq!(uids, [(1, 10), (4, 3)]);
+    }
+
+    /// #1285: many bodies and repeats are picked out in linear time. The
+    /// old scans took about 5×10⁹ comparisons here, minutes in debug.
+    #[test]
+    fn many_bodies_and_repeats_are_kept_once_quickly() {
+        let n: u32 = 99_999;
+        let fetch = |uid: u32, len: usize| {
+            Untagged::Fetch(Box::new(FetchData {
+                uid: Some(uid),
+                body: Some(vec![b'x'; len]),
+                ..FetchData::default()
+            }))
+        };
+        // Each UID twice, the first copy one byte long, the repeat two; and
+        // UIDs not asked for, never kept.
+        let mut untagged: Vec<Untagged> = (1..=n).map(|uid| fetch(uid, 1)).collect();
+        untagged.extend((1..=n).map(|uid| fetch(uid, 2)));
+        untagged.extend((n + 1..=n + 1000).map(|uid| fetch(uid, 1)));
+        let uids: Vec<u32> = (1..=n).collect();
+        let started = std::time::Instant::now();
+        let got = complete_bodies(untagged, &uids, 10);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(got.len(), 99_999);
+        assert!(
+            got.iter().all(|(_, body)| body.len() == 1),
+            "the first copy wins"
+        );
+        assert!(got.iter().map(|(u, _)| *u).eq(1..=n));
     }
 
     #[test]

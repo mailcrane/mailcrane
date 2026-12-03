@@ -11,6 +11,7 @@ use crate::error::ImapError;
 use crate::fetch::{select_info, uid_set, SelectInfo};
 use crate::parser::Untagged;
 use crate::session::{expect_ok, has_cap, Session};
+use std::collections::HashMap;
 
 /// The flags of one message, as reported by a `FETCH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,19 +57,30 @@ pub struct QresyncSelect {
     pub changed: FetchedFlags,
 }
 
+/// The flag updates in `untagged` for the UIDs `wanted` accepts, one per
+/// UID. A server may send one message more than once (RFC 9051 §7.5.2): the
+/// last copy's flags win, kept in the order each UID first appeared.
 fn collect_flags(untagged: Vec<Untagged>, wanted: impl Fn(u32) -> bool) -> FetchedFlags {
     let mut out = FetchedFlags::default();
+    // Where each UID's update is in `out.updates`: a lookup, not a scan, since
+    // a server may answer with 100,000 responses (#1285).
+    let mut index: HashMap<u32, usize> = HashMap::new();
     for u in untagged {
         match u {
             Untagged::Fetch(data) => match (data.uid, data.flags) {
                 (Some(uid), Some(flags)) if wanted(uid) => {
-                    // A server may send one message twice; the last wins.
-                    out.updates.retain(|f| f.uid != uid);
-                    out.updates.push(FlagUpdate {
+                    let update = FlagUpdate {
                         uid,
                         flags,
                         modseq: data.modseq,
-                    });
+                    };
+                    match index.get(&uid).and_then(|&i| out.updates.get_mut(i)) {
+                        Some(kept) => *kept = update,
+                        None => {
+                            index.insert(uid, out.updates.len());
+                            out.updates.push(update);
+                        }
+                    }
                 }
                 // Outside what we asked for, or a FETCH without FLAGS (for
                 // example an unsolicited one): nothing to apply.
@@ -213,5 +225,62 @@ impl Session {
         expect_ok(&done)?;
         let wanted: std::collections::HashSet<u32> = uids.iter().copied().collect();
         Ok(collect_flags(done.untagged, |uid| wanted.contains(&uid)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::FetchData;
+    use std::time::{Duration, Instant};
+
+    fn flags(uid: u32, flag: &str) -> Untagged {
+        Untagged::Fetch(Box::new(FetchData {
+            uid: Some(uid),
+            flags: Some(vec![flag.to_owned()]),
+            ..FetchData::default()
+        }))
+    }
+
+    /// #1285: 99,999 UIDs each sent twice give one update each, holding the
+    /// second copy's flags, in linear time. The old `retain` per item took
+    /// about 5×10⁹ comparisons here, minutes in debug.
+    #[test]
+    fn collect_flags_keeps_the_last_copy_of_many_quickly() {
+        let n: u32 = 99_999;
+        let mut untagged: Vec<Untagged> = (1..=n).map(|uid| flags(uid, "\\Seen")).collect();
+        untagged.extend((1..=n).map(|uid| flags(uid, "\\Flagged")));
+        // Outside the range asked for: never kept.
+        untagged.extend((n + 1..=n + 1000).map(|uid| flags(uid, "\\Seen")));
+        // No UID, or unreadable: counted as skipped.
+        untagged.push(Untagged::Fetch(Box::default()));
+        untagged.push(Untagged::FetchMalformed { uid: Some(7) });
+        let started = Instant::now();
+        let out = collect_flags(untagged, |uid| (1..=n).contains(&uid));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(out.updates.len(), 99_999);
+        assert!(out.updates.iter().all(|u| u.flags == ["\\Flagged"]));
+        assert!(
+            out.updates.iter().map(|u| u.uid).eq(1..=n),
+            "first-seen order"
+        );
+        assert_eq!(out.skipped, [None, Some(7)]);
+    }
+
+    #[test]
+    fn collect_flags_keeps_one_update_for_a_uid_sent_many_times() {
+        let mut untagged: Vec<Untagged> = (0..99_998).map(|_| flags(5, "\\Seen")).collect();
+        untagged.push(flags(5, "\\Answered"));
+        let started = Instant::now();
+        let out = collect_flags(untagged, |_| true);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            out.updates,
+            [FlagUpdate {
+                uid: 5,
+                flags: vec!["\\Answered".to_owned()],
+                modseq: None,
+            }]
+        );
     }
 }

@@ -6,12 +6,22 @@ use crate::error::ImapError;
 use crate::parser::{Code, Condition, Limits, RespText, Response, StatusKind, Untagged};
 use crate::{b64, mutf7, roles, tls, ImapAuth, Secret, ServerQuirk};
 use mailcrane_store::{AccountId, FolderId, FolderRole, NewFolder, Store, VirtualRole};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// The longest personal namespace prefix kept.
 const MAX_NAMESPACE_PREFIX: usize = 200;
+
+/// The most folders one `LIST` may return (#1285); more fails with
+/// [`ImapError::ResponseTooLarge`], as JMAP does past its `MAX_MAILBOXES`.
+/// RFC 9051 §6.3.9 sets no limit, so this one is ours.
+const MAX_FOLDERS: usize = 10_000;
+
+/// The longest raw folder name kept, in bytes (#1286); a longer one is
+/// skipped. Names are the server's to choose (RFC 9051 §5.1), so the limit
+/// is ours, and no real server allows names close to it.
+const MAX_FOLDER_NAME_BYTES: usize = 1_000;
 
 /// How the connection is protected. There is no plain-text option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +90,61 @@ pub struct ImapFolder {
     /// A virtual folder's kind, such as Gmail's Starred (#390). Only on a
     /// folder with no role.
     pub virtual_role: Option<VirtualRole>,
+}
+
+/// What [`Session::list_folders`] returns: the folders, and the names it
+/// skipped for being too long (#1286). [`save_folder_list`] keeps a stored
+/// folder whose name was skipped, and removes one the server no longer
+/// lists at all (#1286 review). It derefs to the folders, and one built
+/// from folders alone skips nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderList {
+    /// The folders, in the order listed.
+    pub folders: Vec<ImapFolder>,
+    /// The raw names over the length limit (1,000 bytes) that were valid UTF-8;
+    /// one that isn't can't match a stored name.
+    pub skipped: HashSet<String>,
+}
+
+impl std::ops::Deref for FolderList {
+    type Target = [ImapFolder];
+
+    fn deref(&self) -> &[ImapFolder] {
+        &self.folders
+    }
+}
+
+impl From<Vec<ImapFolder>> for FolderList {
+    fn from(folders: Vec<ImapFolder>) -> Self {
+        Self {
+            folders,
+            skipped: HashSet::new(),
+        }
+    }
+}
+
+impl FromIterator<ImapFolder> for FolderList {
+    fn from_iter<I: IntoIterator<Item = ImapFolder>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl IntoIterator for FolderList {
+    type Item = ImapFolder;
+    type IntoIter = std::vec::IntoIter<ImapFolder>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.folders.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a FolderList {
+    type Item = &'a ImapFolder;
+    type IntoIter = std::slice::Iter<'a, ImapFolder>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.folders.iter()
+    }
 }
 
 /// An authenticated IMAP session over TLS.
@@ -494,8 +559,19 @@ impl Session {
     /// A logged-in session over `io`, for tests that script the server.
     #[cfg(test)]
     pub(crate) fn from_io(io: Box<dyn Io>, caps: &[&str], command_timeout: Duration) -> Session {
+        Session::from_io_with_limits(io, caps, command_timeout, Limits::default())
+    }
+
+    /// [`Session::from_io`] with these limits.
+    #[cfg(test)]
+    pub(crate) fn from_io_with_limits(
+        io: Box<dyn Io>,
+        caps: &[&str],
+        command_timeout: Duration,
+        limits: Limits,
+    ) -> Session {
         let mut session = Session {
-            conn: Connection::new(io, Limits::default()),
+            conn: Connection::new(io, limits),
             caps: caps.iter().map(|c| (*c).to_string()).collect(),
             tags: Tags::default(),
             command_timeout,
@@ -526,6 +602,11 @@ impl Session {
     /// Sends a command and collects its responses within the command
     /// timeout.
     async fn run(&mut self, name: &str, args: &[Arg<'_>]) -> Result<Done, ImapError> {
+        // A poisoned connection is out of step (#614): nothing more is sent
+        // on it, whether or not the caller checked (#1285 review).
+        if self.conn.is_poisoned() {
+            return Err(ImapError::ConnectionClosed);
+        }
         self.last_command = Some(command_label(name, args));
         if ["SELECT", "EXAMINE", "CLOSE", "UNSELECT", "LOGOUT"]
             .iter()
@@ -553,6 +634,22 @@ impl Session {
         args: &[Arg<'_>],
     ) -> Result<Done, ImapError> {
         self.run(name, args).await
+    }
+
+    /// [`Session::run_command`] for a command that asked for data of a known
+    /// size: a literal over `max_literal` bytes fails with
+    /// [`ImapError::ResponseTooLarge`] before it is buffered (#1286). The
+    /// session's own limits apply again afterwards, whatever the result.
+    pub(crate) async fn run_capped(
+        &mut self,
+        name: &str,
+        args: &[Arg<'_>],
+        max_literal: usize,
+    ) -> Result<Done, ImapError> {
+        self.conn.cap_next_literals(max_literal);
+        let result = self.run(name, args).await;
+        self.conn.end_command();
+        result
     }
 
     /// Whether an earlier error left this session's connection in an
@@ -721,7 +818,7 @@ impl Session {
     /// Lists every folder (`LIST "" "*"`, RFC 9051 §6.3.9), asking for
     /// SPECIAL-USE attributes when the server supports them (RFC 6154 §5.1),
     /// and works out each folder's role.
-    pub async fn list_folders(&mut self) -> Result<Vec<ImapFolder>, ImapError> {
+    pub async fn list_folders(&mut self) -> Result<FolderList, ImapError> {
         let special_use = has_cap(&self.caps, "SPECIAL-USE")
             && (has_cap(&self.caps, "LIST-EXTENDED") || has_cap(&self.caps, "IMAP4rev2"));
         let mut args = vec![Arg::Str(b""), Arg::Str(b"*")];
@@ -732,7 +829,10 @@ impl Session {
         expect_ok(&done)?;
 
         let mut folders: Vec<ImapFolder> = Vec::new();
+        // A set, not a scan: a server may list 100,000 names (#1285).
+        let mut seen: HashSet<String> = HashSet::new();
         let mut skipped = 0usize;
+        let mut long: HashSet<String> = HashSet::new();
         for untagged in done.untagged {
             let Untagged::List(item) = untagged else {
                 continue;
@@ -745,13 +845,25 @@ impl Session {
             {
                 continue;
             }
+            if item.name.len() > MAX_FOLDER_NAME_BYTES {
+                skipped += 1;
+                if let Ok(name) = String::from_utf8(item.name) {
+                    long.insert(name);
+                }
+                continue;
+            }
             let Ok(raw_name) = String::from_utf8(item.name) else {
                 skipped += 1;
                 continue;
             };
-            if folders.iter().any(|f| f.raw_name == raw_name) {
+            // The first copy of a name wins.
+            if seen.contains(&raw_name) {
                 continue;
             }
+            if folders.len() >= MAX_FOLDERS {
+                return Err(ImapError::ResponseTooLarge);
+            }
+            seen.insert(raw_name.clone());
             // RFC 9051 §5.1: INBOX is case-insensitive.
             let name = if raw_name.eq_ignore_ascii_case("INBOX") {
                 "INBOX".to_string()
@@ -768,7 +880,10 @@ impl Session {
             });
         }
         if skipped > 0 {
-            tracing::warn!(skipped, "skipped folders whose names are not UTF-8");
+            tracing::warn!(
+                skipped,
+                "skipped folders whose names are not UTF-8 or too long"
+            );
         }
 
         let delimiters: Vec<Option<String>> = folders
@@ -794,7 +909,10 @@ impl Session {
                 .flatten();
         }
         tracing::debug!(host = %self.host, count = folders.len(), "IMAP folders listed");
-        Ok(folders)
+        Ok(FolderList {
+            folders,
+            skipped: long,
+        })
     }
 
     /// Logs out and closes the connection, ignoring errors (RFC 9051 §6.1.3).
@@ -830,7 +948,7 @@ pub struct SavedFolders {
 pub fn save_folders(
     store: &Store,
     account: AccountId,
-    folders: &[ImapFolder],
+    folders: &FolderList,
 ) -> Result<Vec<FolderId>, ImapError> {
     Ok(save_folder_list(store, account, folders)?.ids)
 }
@@ -852,7 +970,7 @@ pub fn save_folders(
 pub fn save_folder_list(
     store: &Store,
     account: AccountId,
-    folders: &[ImapFolder],
+    folders: &FolderList,
 ) -> Result<SavedFolders, ImapError> {
     let stored = store.list_folders(account)?;
     let listed: std::collections::HashSet<&str> =
@@ -868,6 +986,10 @@ pub fn save_folder_list(
             .iter()
             .filter(|f| !listed.contains(f.details.remote_name.as_str()))
             .filter(|f| !f.details.remote_name.eq_ignore_ascii_case("INBOX"))
+            // A name `list_folders` skipped for its length (#1286): the
+            // folder is still there, just unknown, and keeps its messages.
+            // One no longer listed at all is gone (#1286 review).
+            .filter(|f| !folders.skipped.contains(&f.details.remote_name))
             .collect()
     };
     // A standard folder gone under its old name, whose role a newly listed
@@ -876,43 +998,73 @@ pub fn save_folder_list(
     // "[Gmail]/Starred" when its interface language changes, and the folder
     // keeps its messages and rules instead of being removed and fetched
     // again (#461).
-    let mut renames = Vec::new();
+    let mut renames: Vec<(FolderId, String, String)> = Vec::new();
     let mut removed = Vec::new();
-    let gone_virtual: Vec<VirtualRole> = gone
+    // Counts and sets, not scans: a server may list 10,000 folders that
+    // all carry `\Junk` (#1285 review).
+    let mut gone_virtual: HashMap<VirtualRole, usize> = HashMap::new();
+    for kind in gone
         .iter()
         .filter(|f| f.details.role.is_none())
         .filter_map(|f| f.details.virtual_role)
-        .collect();
+    {
+        let count = gone_virtual.entry(kind).or_default();
+        *count = count.saturating_add(1);
+    }
+    // Rename targets already taken by an earlier gone folder.
+    let mut claimed: HashSet<String> = HashSet::new();
+    // Per role, how far into `folders` the search has gone: a folder passed
+    // over was taken (an existing name or a rename target) and stays taken.
+    let mut cursors: Vec<(mailcrane_store::FolderRole, usize)> = Vec::new();
     for f in gone {
-        let free = |l: &&ImapFolder| {
-            !existing.contains_key(&l.raw_name)
-                && !renames
-                    .iter()
-                    .any(|(_, r, _): &(FolderId, String, String)| *r == l.raw_name)
-        };
         let found = match (f.details.role, f.details.virtual_role) {
-            (Some(role), _) => folders.iter().filter(free).find(|l| l.role == Some(role)),
+            (Some(role), _) => {
+                let at = match cursors.iter().position(|(r, _)| *r == role) {
+                    Some(i) => i,
+                    None => {
+                        cursors.push((role, 0));
+                        cursors.len().saturating_sub(1)
+                    }
+                };
+                let start = cursors.get(at).map_or(folders.len(), |c| c.1);
+                let hit = folders
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|l| {
+                        l.role == Some(role)
+                            && !existing.contains_key(&l.raw_name)
+                            && !claimed.contains(&l.raw_name)
+                    })
+                    .map(|i| start.saturating_add(i));
+                if let Some(cursor) = cursors.get_mut(at) {
+                    cursor.1 = hit.map_or(folders.len(), |i| i.saturating_add(1));
+                }
+                hit.and_then(|i| folders.get(i))
+            }
             // Several folders can share a virtual role (every `\Flagged`
             // one), so only an unambiguous pair is the same folder renamed:
             // exactly one gone and exactly one newly listed (#482 review).
-            (None, Some(kind)) => {
-                let gone_alike = gone_virtual.iter().filter(|k| **k == kind).count();
-                let mut listed = folders
-                    .iter()
-                    .filter(free)
-                    .filter(|l| l.role.is_none() && l.virtual_role == Some(kind));
-                match (gone_alike, listed.next(), listed.next()) {
-                    (1, Some(only), None) => Some(only),
+            (None, Some(kind)) if gone_virtual.get(&kind) == Some(&1) => {
+                let mut listed = folders.iter().filter(|l| {
+                    l.role.is_none()
+                        && l.virtual_role == Some(kind)
+                        && !existing.contains_key(&l.raw_name)
+                        && !claimed.contains(&l.raw_name)
+                });
+                match (listed.next(), listed.next()) {
+                    (Some(only), None) => Some(only),
                     _ => None,
                 }
             }
-            (None, None) => None,
+            _ => None,
         };
         match found {
             Some(l) => {
                 if let Some(old) = existing.remove(&f.details.remote_name) {
                     existing.insert(l.raw_name.clone(), old);
                 }
+                claimed.insert(l.raw_name.clone());
                 renames.push((f.id, l.raw_name.clone(), l.name.clone()));
             }
             None => removed.push(f.id),
@@ -1101,12 +1253,35 @@ enum Wipe {
 }
 
 /// Sends `segments`, waiting for a `+` continuation between them, and
-/// collects responses until the one tagged `tag`.
+/// collects responses until the one tagged `tag`. Everything read counts
+/// against [`Limits::max_command_bytes`] (#1286).
 async fn exchange(
     conn: &mut Connection,
     tag: String,
     segments: Vec<Vec<u8>>,
     wipe: Wipe,
+) -> Result<Done, ImapError> {
+    // If a timeout drops this future, the next command's `begin_command`
+    // replaces what is left set; the timeout poisons the session anyway.
+    conn.begin_command();
+    let mut in_step = false;
+    let result = exchange_counted(conn, tag, segments, wipe, &mut in_step).await;
+    conn.end_command();
+    // An error that leaves the connection in an unknown state poisons it
+    // (#614), except an answer over a limit whose rest was read past: the
+    // connection is in step again (#1285 review).
+    if !(in_step && matches!(result, Err(ImapError::ResponseTooLarge))) {
+        conn.note(&result);
+    }
+    result
+}
+
+async fn exchange_counted(
+    conn: &mut Connection,
+    tag: String,
+    segments: Vec<Vec<u8>>,
+    wipe: Wipe,
+    in_step: &mut bool,
 ) -> Result<Done, ImapError> {
     let mut untagged = Vec::new();
     // When asked, every segment is wiped when this returns, however it
@@ -1135,7 +1310,7 @@ async fn exchange(
     }
     for segment in segments {
         loop {
-            match conn.read_response().await? {
+            match conn.read_response_unnoted().await? {
                 Response::Continuation { .. } => break,
                 Response::Untagged(u) => push_untagged(&mut untagged, u)?,
                 // The server refused before we sent the rest.
@@ -1156,22 +1331,38 @@ async fn exchange(
         conn.write(segment).await?;
     }
     loop {
-        match conn.read_response().await? {
-            Response::Untagged(u) => push_untagged(&mut untagged, u)?,
-            Response::Tagged {
+        let kept = match conn.read_response_unnoted().await {
+            Ok(Response::Untagged(u)) => push_untagged(&mut untagged, u),
+            Ok(Response::Tagged {
                 tag: t,
                 status,
                 text,
-            } if t == tag => {
+            }) if t == tag => {
                 return Ok(Done {
                     untagged,
                     status,
                     text,
                 })
             }
-            Response::Tagged { .. } | Response::Continuation { .. } => {
+            Ok(Response::Tagged { .. } | Response::Continuation { .. }) => {
                 return Err(ImapError::Protocol)
             }
+            Err(e) => Err(e),
+        };
+        match kept {
+            Ok(()) => {}
+            // Over the command budget, a literal cap or the response count,
+            // with the framing intact: what was kept is dropped and the rest
+            // read past, so the caller can retry a smaller command on the
+            // same session (#1285 review).
+            Err(ImapError::ResponseTooLarge) => {
+                drop(std::mem::take(&mut untagged));
+                // If that fails too, the connection is poisoned; the error
+                // is still this one, which callers know how to handle.
+                *in_step = conn.skip_to_tagged(&tag).await.is_ok();
+                return Err(ImapError::ResponseTooLarge);
+            }
+            Err(e) => return Err(e),
         }
     }
 }

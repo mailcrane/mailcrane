@@ -31,6 +31,8 @@ mod condstore;
 mod connection;
 mod error;
 mod fetch;
+#[cfg(test)]
+mod hostile_tests;
 mod idle;
 pub mod mutf7;
 pub mod parser;
@@ -53,8 +55,8 @@ pub use idle::IdleOutcome;
 pub use parser::{parse_response, Envelope, EnvelopeAddress, FetchData, Limits};
 pub use quirks::{detect as detect_quirks, FolderCommandError, ServerQuirk};
 pub use session::{
-    earlier_run_ended, save_folder_list, save_folders, session_ended, ImapConfig, ImapFolder,
-    ImapSecurity, SavedFolders, Session, SERVER_AUTOLOGOUT,
+    earlier_run_ended, save_folder_list, save_folders, session_ended, FolderList, ImapConfig,
+    ImapFolder, ImapSecurity, SavedFolders, Session, SERVER_AUTOLOGOUT,
 };
 pub use store_cmds::{ChangeError, SystemFlag};
 
