@@ -148,6 +148,44 @@ pub(crate) fn display_line(text: &str) -> String {
     one_line(&mailcrane_mime::strip_bidi(text))
 }
 
+/// An attachment's file name as the message view shows it (#1373): no
+/// control, bidi or invisible characters
+/// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
+/// same rules as the saved name, so neither can hide the real extension; at
+/// most [`MAX_TEXT_CHARS`] chars, cut before the extension so the extension
+/// stays. Unlike the saved name it keeps leading dots and the whole path:
+/// the app checks this name for a risky extension (#1258), and `.html` must
+/// still read as HTML. Empty when nothing visible is left, so the app shows
+/// its own label for an unnamed attachment.
+fn display_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_control() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let out = out.trim();
+    if out.chars().count() <= MAX_TEXT_CHARS {
+        return out.to_owned();
+    }
+    let ext = match out.rfind('.') {
+        Some(i) if i > 0 && out.len() - i <= 16 => &out[i..],
+        _ => "",
+    };
+    let stem: String = out
+        .chars()
+        .take(MAX_TEXT_CHARS - ext.chars().count())
+        .collect();
+    format!("{}{ext}", stem.trim_end())
+}
+
 impl From<MessageHeader> for MessageSummary {
     fn from(m: MessageHeader) -> Self {
         let d = m.details;
@@ -679,14 +717,7 @@ pub fn get_message(
         // Inline images are shown in the body, not listed.
         .filter(|a| !(a.is_inline && a.content_id.is_some() && a.mime_type.starts_with("image/")))
         .map(|a| AttachmentInfo {
-            // The name it is saved under (#1373): invisible characters and
-            // runs of blanks could otherwise hide the real extension.
-            name: a
-                .filename
-                .as_deref()
-                .filter(|n| !n.is_empty())
-                .map(mailcrane_mime::safe_filename)
-                .unwrap_or_default(),
+            name: display_filename(a.filename.as_deref().unwrap_or_default()),
             mime_type: one_line(&a.mime_type),
             size: u64::try_from(a.size).unwrap_or(0),
             part_id: a.part_id,
@@ -1573,6 +1604,22 @@ b@example.net"
         let m = get_message(path, id, false).expect("message");
         assert_eq!(m.attachments.len(), 1);
         assert_eq!(m.attachments[0].name, "invoice.pdf .exe");
+    }
+
+    #[test]
+    fn display_filename_keeps_what_the_risk_check_needs() {
+        // #1258 checks the shown name for a risky extension: a leading dot
+        // (which the saved name drops) must stay.
+        assert_eq!(display_filename(".html"), ".html");
+        assert_eq!(display_filename("a\u{202e}b\u{200b}c.exe"), "abc.exe");
+        // Nothing visible: empty, so the app shows its own label.
+        assert_eq!(display_filename("\u{3164}\u{3164} \t"), "");
+        assert_eq!(display_filename(""), "");
+        // Too long: cut before the extension, which stays.
+        let long = format!("{}.exe", "a".repeat(2000));
+        let shown = display_filename(&long);
+        assert_eq!(shown.chars().count(), MAX_TEXT_CHARS);
+        assert!(shown.ends_with("a.exe"));
     }
 
     #[test]
