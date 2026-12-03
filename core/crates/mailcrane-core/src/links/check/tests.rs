@@ -491,3 +491,31 @@ fn another_tenant_of_a_hosting_suffix_is_another_site() {
     );
     assert!(warns("https://login.alice.pages.dev/", Some("alice.pages.dev")).is_empty());
 }
+
+/// #1257: the same for a dynamic-DNS suffix.
+#[test]
+fn another_tenant_of_a_dynamic_dns_suffix_is_another_site() {
+    assert_eq!(
+        warns("https://mallory.duckdns.org/", Some("alice.duckdns.org")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "alice.duckdns.org".into()
+        }]
+    );
+    assert!(warns("https://www.alice.duckdns.org/", Some("alice.duckdns.org")).is_empty());
+    // Under a TLD we don't list too (#1259 review).
+    assert_eq!(
+        warns("https://mallory.hopto.me/", Some("alice.hopto.me")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "alice.hopto.me".into()
+        }]
+    );
+    assert!(warns("https://www.alice.ngrok.io/", Some("alice.ngrok.io")).is_empty());
+    // Known false positive (auth::org_domain's doc): the service's own bare
+    // domain is a suffix, so its hosts are apart.
+    assert_eq!(
+        warns("https://www.duckdns.org/", Some("duckdns.org")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "duckdns.org".into()
+        }]
+    );
+}

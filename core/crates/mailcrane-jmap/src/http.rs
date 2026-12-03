@@ -669,6 +669,36 @@ mod tests {
         assert!(yes("https://herokuapp.com/", "https://herokuapp.com/jmap"));
     }
 
+    /// #1257: tenants of a dynamic-DNS suffix are apart. Before the suffix
+    /// was listed, both hosts gave `duckdns.org` and the first case sent
+    /// the credentials.
+    #[test]
+    fn tenants_of_a_dynamic_dns_suffix_are_apart() {
+        let yes = |e: &str, t: &str| sends_credentials(&u(e), &u(t));
+        assert!(!yes(
+            "https://jmap.alice.duckdns.org/",
+            "https://mallory.duckdns.org/"
+        ));
+        // A subdomain of the entered host.
+        assert!(yes(
+            "https://jmap.alice.duckdns.org/",
+            "https://api.jmap.alice.duckdns.org/"
+        ));
+        // An entered suffix covers only itself.
+        assert!(!yes("https://duckdns.org/", "https://alice.duckdns.org/"));
+        // Deliberately fail closed: sibling hosts of one tenant aren't
+        // matched (no registrable domain under a hosting suffix), as under
+        // `herokuapp.com`. Don't "fix" this without the Public Suffix List.
+        assert!(!yes(
+            "https://jmap.alice.duckdns.org/",
+            "https://api.alice.duckdns.org/"
+        ));
+        assert!(!yes(
+            "https://shop.myshopify.com/",
+            "https://mallory.myshopify.com/"
+        ));
+    }
+
     proptest::proptest! {
         /// #1191: for every hosting suffix S and labels a != b: b.S never
         /// gets a.S's credentials, and x.a.S always does.

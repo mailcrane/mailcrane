@@ -219,3 +219,28 @@ fn another_tenant_of_a_hosting_suffix_warns() {
     );
     assert_eq!(claimed("alice.web.app", "x@mail.alice.web.app"), None);
 }
+
+/// #1257: a From name naming one tenant of a dynamic-DNS suffix on another
+/// tenant's address warns; on the tenant's own subdomain it doesn't.
+#[test]
+fn another_tenant_of_a_dynamic_dns_suffix_warns() {
+    assert_eq!(
+        claimed("alice.duckdns.org", "x@mallory.duckdns.org").as_deref(),
+        Some("alice.duckdns.org")
+    );
+    assert_eq!(
+        claimed("alice.duckdns.org", "x@mail.alice.duckdns.org"),
+        None
+    );
+    // Under a TLD we don't list too (#1259 review).
+    assert_eq!(
+        claimed("alice.ddns.me", "x@mallory.ddns.me").as_deref(),
+        Some("alice.ddns.me")
+    );
+    // Known false positive (auth::org_domain's doc): the service's own bare
+    // domain is a suffix.
+    assert_eq!(
+        claimed("ddnss.de", "noreply@mail.ddnss.de").as_deref(),
+        Some("ddnss.de")
+    );
+}

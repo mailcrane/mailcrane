@@ -164,6 +164,8 @@ fn fixtures_show_the_expected_chip() {
         ("auth-dkim-other-registrant", Some(NotVerified)),
         ("auth-dkim-other-tenant", Some(NotVerified)),
         ("auth-dkim-own-tenant", Some(Verified)),
+        ("auth-dkim-other-dyndns-tenant", Some(NotVerified)),
+        ("auth-dkim-own-dyndns-tenant", Some(Verified)),
         ("auth-forged-below", Some(NotVerified)),
         ("auth-forged-foreign", Some(Failed)),
         ("auth-no-received", None),

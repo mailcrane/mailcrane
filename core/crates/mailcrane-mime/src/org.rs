@@ -17,11 +17,19 @@
 //! this crate, includes the same file (`#[path]`), so both crates read one
 //! copy of the lists.
 //!
-//! Known gap: private-section suffixes under a listed TLD or suffix that
-//! aren't in [`HOSTING_SUFFIXES`] (`myshopify.com`, `duckdns.org`,
-//! `ngrok.app`) count as ordinary registrable domains, so two sites under one
-//! of them are one registrant. Bundling the Public Suffix List would close
-//! it; that's a new dependency (the maintainer's call).
+//! Known gaps: the list holds the common hosting, dynamic-DNS and
+//! free-subdomain suffixes (DuckDNS, No-IP, DynDNS, Shopify, ngrok and
+//! others, #1257), not the whole private section of the Public Suffix List.
+//! The other private suffixes under a listed TLD (`pythonanywhere.com`)
+//! count as ordinary registrable domains, so two sites under one of them
+//! are one registrant. Under a TLD we don't list (`github.io`) there's no
+//! registrable domain, but `auth::org_domain` still merges the tenants
+//! (#1263). Shared domains the list doesn't name at all (FreeDNS's
+//! `mooo.com`) stay one registrant whatever we do. Blogger's country
+//! domains (`blogspot.de`, `blogspot.co.uk`) left the list, which keeps
+//! only `blogspot.com`, so they aren't here either (#1252). Bundling the
+//! Public Suffix List would close the first two gaps; that's a new
+//! dependency (the maintainer's call).
 
 /// Public suffixes with two labels that are common in mail. A domain
 /// directly under one of these is an organisational domain of its own.
@@ -44,8 +52,9 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// can open a tenant (`alice.herokuapp.com`, `mallory.herokuapp.com`) for
 /// free (#1191). Each sits under a TLD in [`SINGLE_LABEL_TLDS`] or a suffix
 /// in [`TWO_LABEL_SUFFIXES`] (anywhere else there's no registrable domain
-/// already), and each was checked against the private section of the Public
-/// Suffix List on 3 Dec 2026 (version 2026-12-02_10-00-59_UTC).
+/// already), except the dynamic-DNS rules below, and each was checked
+/// against the private section of the Public Suffix List on 3 Dec 2026
+/// (version 2026-12-02_10-00-59_UTC).
 /// `amazonaws.com` isn't an entry there itself, but its tenant entries
 /// (`s3.amazonaws.com`, `*.compute-1.amazonaws.com` and more) all sit below
 /// it, so it stands for them; `run.app` stands for `*.run.app`. The
@@ -53,6 +62,12 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// labels and `asso.eu.org`) and under `azurewebsites.net` (its region
 /// labels such as `eastus-01`) are here too, so `alice.be.eu.org` is a
 /// tenant of `be.eu.org`, while `alice.eu.org` keeps its subdomains.
+/// The dynamic-DNS blocks at the end (#1257) were checked against version
+/// 2026-12-02_10-00-59_UTC and are listed whole, rules under a TLD we don't
+/// list (`ngrok.io`, `ddns.me`) included: [`known_registrable_domain`] is
+/// already `None` there, but without them `auth::org_domain` would merge
+/// their tenants (`alice.ngrok.io` and `mallory.ngrok.io` would be one
+/// organisation, #1259 review).
 pub const HOSTING_SUFFIXES: &[&str] = &[
     "herokuapp.com",
     "azurewebsites.net",
@@ -201,6 +216,479 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "westus-01.azurewebsites.net",
     "westus2-01.azurewebsites.net",
     "westus3-01.azurewebsites.net",
+    // Dynamic-DNS and free-subdomain services (#1257): every rule of these
+    // provider blocks of the private section, in the list's order, under a
+    // TLD we list or not. `data/psl-hosting-excerpt.dat` holds the blocks
+    // (rules verbatim, submitter lines dropped), and
+    // `every_dynamic_dns_rule_is_a_hosting_suffix` checks this list against it.
+    // DuckDNS
+    "duckdns.org",
+    // No-IP.com
+    "mmafan.biz",
+    "myftp.biz",
+    "no-ip.biz",
+    "no-ip.ca",
+    "fantasyleague.cc",
+    "gotdns.ch",
+    "3utilities.com",
+    "blogsyte.com",
+    "ciscofreak.com",
+    "damnserver.com",
+    "ddnsking.com",
+    "ditchyourip.com",
+    "dnsiskinky.com",
+    "dynns.com",
+    "geekgalaxy.com",
+    "health-carereform.com",
+    "homesecuritymac.com",
+    "homesecuritypc.com",
+    "myactivedirectory.com",
+    "mysecuritycamera.com",
+    "myvnc.com",
+    "net-freaks.com",
+    "onthewifi.com",
+    "point2this.com",
+    "quicksytes.com",
+    "securitytactics.com",
+    "servebeer.com",
+    "servecounterstrike.com",
+    "serveexchange.com",
+    "serveftp.com",
+    "servegame.com",
+    "servehalflife.com",
+    "servehttp.com",
+    "servehumour.com",
+    "serveirc.com",
+    "servemp3.com",
+    "servep2p.com",
+    "servepics.com",
+    "servequake.com",
+    "servesarcasm.com",
+    "stufftoread.com",
+    "unusualperson.com",
+    "workisboring.com",
+    "dvrcam.info",
+    "ilovecollege.info",
+    "no-ip.info",
+    "brasilia.me",
+    "ddns.me",
+    "dnsfor.me",
+    "hopto.me",
+    "loginto.me",
+    "noip.me",
+    "webhop.me",
+    "bounceme.net",
+    "ddns.net",
+    "eating-organic.net",
+    "mydissent.net",
+    "myeffect.net",
+    "mymediapc.net",
+    "mypsx.net",
+    "mysecuritycamera.net",
+    "nhlfan.net",
+    "no-ip.net",
+    "pgafan.net",
+    "privatizehealthinsurance.net",
+    "redirectme.net",
+    "serveblog.net",
+    "serveminecraft.net",
+    "sytes.net",
+    "cable-modem.org",
+    "collegefan.org",
+    "couchpotatofries.org",
+    "hopto.org",
+    "mlbfan.org",
+    "myftp.org",
+    "mysecuritycamera.org",
+    "nflfan.org",
+    "no-ip.org",
+    "read-books.org",
+    "ufcfan.org",
+    "zapto.org",
+    "no-ip.co.uk",
+    "golffan.us",
+    "noip.us",
+    "pointto.us",
+    // DynDNS.com
+    "dyndns.biz",
+    "for-better.biz",
+    "for-more.biz",
+    "for-some.biz",
+    "for-the.biz",
+    "selfip.biz",
+    "webhop.biz",
+    "ftpaccess.cc",
+    "game-server.cc",
+    "myphotos.cc",
+    "scrapping.cc",
+    "blogdns.com",
+    "cechire.com",
+    "dnsalias.com",
+    "dnsdojo.com",
+    "doesntexist.com",
+    "dontexist.com",
+    "doomdns.com",
+    "dyn-o-saur.com",
+    "dynalias.com",
+    "dyndns-at-home.com",
+    "dyndns-at-work.com",
+    "dyndns-blog.com",
+    "dyndns-free.com",
+    "dyndns-home.com",
+    "dyndns-ip.com",
+    "dyndns-mail.com",
+    "dyndns-office.com",
+    "dyndns-pics.com",
+    "dyndns-remote.com",
+    "dyndns-server.com",
+    "dyndns-web.com",
+    "dyndns-wiki.com",
+    "dyndns-work.com",
+    "est-a-la-maison.com",
+    "est-a-la-masion.com",
+    "est-le-patron.com",
+    "est-mon-blogueur.com",
+    "from-ak.com",
+    "from-al.com",
+    "from-ar.com",
+    "from-ca.com",
+    "from-ct.com",
+    "from-dc.com",
+    "from-de.com",
+    "from-fl.com",
+    "from-ga.com",
+    "from-hi.com",
+    "from-ia.com",
+    "from-id.com",
+    "from-il.com",
+    "from-in.com",
+    "from-ks.com",
+    "from-ky.com",
+    "from-ma.com",
+    "from-md.com",
+    "from-mi.com",
+    "from-mn.com",
+    "from-mo.com",
+    "from-ms.com",
+    "from-mt.com",
+    "from-nc.com",
+    "from-nd.com",
+    "from-ne.com",
+    "from-nh.com",
+    "from-nj.com",
+    "from-nm.com",
+    "from-nv.com",
+    "from-oh.com",
+    "from-ok.com",
+    "from-or.com",
+    "from-pa.com",
+    "from-pr.com",
+    "from-ri.com",
+    "from-sc.com",
+    "from-sd.com",
+    "from-tn.com",
+    "from-tx.com",
+    "from-ut.com",
+    "from-va.com",
+    "from-vt.com",
+    "from-wa.com",
+    "from-wi.com",
+    "from-wv.com",
+    "from-wy.com",
+    "getmyip.com",
+    "gotdns.com",
+    "hobby-site.com",
+    "homelinux.com",
+    "homeunix.com",
+    "iamallama.com",
+    "is-a-anarchist.com",
+    "is-a-blogger.com",
+    "is-a-bookkeeper.com",
+    "is-a-bulls-fan.com",
+    "is-a-caterer.com",
+    "is-a-chef.com",
+    "is-a-conservative.com",
+    "is-a-cpa.com",
+    "is-a-cubicle-slave.com",
+    "is-a-democrat.com",
+    "is-a-designer.com",
+    "is-a-doctor.com",
+    "is-a-financialadvisor.com",
+    "is-a-geek.com",
+    "is-a-green.com",
+    "is-a-guru.com",
+    "is-a-hard-worker.com",
+    "is-a-hunter.com",
+    "is-a-landscaper.com",
+    "is-a-lawyer.com",
+    "is-a-liberal.com",
+    "is-a-libertarian.com",
+    "is-a-llama.com",
+    "is-a-musician.com",
+    "is-a-nascarfan.com",
+    "is-a-nurse.com",
+    "is-a-painter.com",
+    "is-a-personaltrainer.com",
+    "is-a-photographer.com",
+    "is-a-player.com",
+    "is-a-republican.com",
+    "is-a-rockstar.com",
+    "is-a-socialist.com",
+    "is-a-student.com",
+    "is-a-teacher.com",
+    "is-a-techie.com",
+    "is-a-therapist.com",
+    "is-an-accountant.com",
+    "is-an-actor.com",
+    "is-an-actress.com",
+    "is-an-anarchist.com",
+    "is-an-artist.com",
+    "is-an-engineer.com",
+    "is-an-entertainer.com",
+    "is-certified.com",
+    "is-gone.com",
+    "is-into-anime.com",
+    "is-into-cars.com",
+    "is-into-cartoons.com",
+    "is-into-games.com",
+    "is-leet.com",
+    "is-not-certified.com",
+    "is-slick.com",
+    "is-uberleet.com",
+    "is-with-theband.com",
+    "isa-geek.com",
+    "isa-hockeynut.com",
+    "issmarterthanyou.com",
+    "likes-pie.com",
+    "likescandy.com",
+    "neat-url.com",
+    "saves-the-whales.com",
+    "selfip.com",
+    "sells-for-less.com",
+    "sells-for-u.com",
+    "servebbs.com",
+    "simple-url.com",
+    "space-to-rent.com",
+    "teaches-yoga.com",
+    "writesthisblog.com",
+    "ath.cx",
+    "fuettertdasnetz.de",
+    "isteingeek.de",
+    "istmein.de",
+    "lebtimnetz.de",
+    "leitungsen.de",
+    "traeumtgerade.de",
+    "barrel-of-knowledge.info",
+    "barrell-of-knowledge.info",
+    "dyndns.info",
+    "for-our.info",
+    "groks-the.info",
+    "groks-this.info",
+    "here-for-more.info",
+    "knowsitall.info",
+    "selfip.info",
+    "webhop.info",
+    "forgot.her.name",
+    "forgot.his.name",
+    "at-band-camp.net",
+    "blogdns.net",
+    "broke-it.net",
+    "buyshouses.net",
+    "dnsalias.net",
+    "dnsdojo.net",
+    "does-it.net",
+    "dontexist.net",
+    "dynalias.net",
+    "dynathome.net",
+    "endofinternet.net",
+    "from-az.net",
+    "from-co.net",
+    "from-la.net",
+    "from-ny.net",
+    "gets-it.net",
+    "ham-radio-op.net",
+    "homeftp.net",
+    "homeip.net",
+    "homelinux.net",
+    "homeunix.net",
+    "in-the-band.net",
+    "is-a-chef.net",
+    "is-a-geek.net",
+    "isa-geek.net",
+    "kicks-ass.net",
+    "office-on-the.net",
+    "podzone.net",
+    "scrapper-site.net",
+    "selfip.net",
+    "sells-it.net",
+    "servebbs.net",
+    "serveftp.net",
+    "thruhere.net",
+    "webhop.net",
+    "merseine.nu",
+    "mine.nu",
+    "shacknet.nu",
+    "blogdns.org",
+    "blogsite.org",
+    "boldlygoingnowhere.org",
+    "dnsalias.org",
+    "dnsdojo.org",
+    "doesntexist.org",
+    "dontexist.org",
+    "doomdns.org",
+    "dvrdns.org",
+    "dynalias.org",
+    "dyndns.org",
+    "go.dyndns.org",
+    "home.dyndns.org",
+    "endofinternet.org",
+    "endoftheinternet.org",
+    "from-me.org",
+    "game-host.org",
+    "gotdns.org",
+    "hobby-site.org",
+    "homedns.org",
+    "homeftp.org",
+    "homelinux.org",
+    "homeunix.org",
+    "is-a-bruinsfan.org",
+    "is-a-candidate.org",
+    "is-a-celticsfan.org",
+    "is-a-chef.org",
+    "is-a-geek.org",
+    "is-a-knight.org",
+    "is-a-linux-user.org",
+    "is-a-patsfan.org",
+    "is-a-soxfan.org",
+    "is-found.org",
+    "is-lost.org",
+    "is-saved.org",
+    "is-very-bad.org",
+    "is-very-evil.org",
+    "is-very-good.org",
+    "is-very-nice.org",
+    "is-very-sweet.org",
+    "isa-geek.org",
+    "kicks-ass.org",
+    "misconfused.org",
+    "podzone.org",
+    "readmyblog.org",
+    "selfip.org",
+    "sellsyourhome.org",
+    "servebbs.org",
+    "serveftp.org",
+    "servegame.org",
+    "stuff-4-sale.org",
+    "webhop.org",
+    "better-than.tv",
+    "dyndns.tv",
+    "on-the-web.tv",
+    "worse-than.tv",
+    "is-by.us",
+    "land-4-sale.us",
+    "stuff-4-sale.us",
+    "dyndns.ws",
+    "mypets.ws",
+    // Dynu.com
+    "1cooldns.com",
+    "bumbleshrimp.com",
+    "ddnsfree.com",
+    "ddnsgeek.com",
+    "ddnsguru.com",
+    "dynuddns.com",
+    "dynuhosting.com",
+    "giize.com",
+    "gleeze.com",
+    "kozow.com",
+    "loseyourip.com",
+    "ooguy.com",
+    "pivohosting.com",
+    "theworkpc.com",
+    "wiredbladehosting.com",
+    "casacam.net",
+    "dynu.net",
+    "dynuddns.net",
+    "mysynology.net",
+    "opik.net",
+    "spryt.net",
+    "accesscam.org",
+    "camdvr.org",
+    "freeddns.org",
+    "mywire.org",
+    "roxa.org",
+    "webredirect.org",
+    "myddns.rocks",
+    // dynv6
+    "dns.army",
+    "v6.army",
+    "dns.navy",
+    "v6.navy",
+    "dynv6.net",
+    "v6.rocks",
+    // CentralNic
+    "za.bz",
+    "br.com",
+    "cn.com",
+    "de.com",
+    // "eu.com" is listed above.
+    "jpn.com",
+    "mex.com",
+    "ru.com",
+    "sa.com",
+    // "uk.com" is listed above.
+    // "us.com" is listed above.
+    "za.com",
+    "com.de",
+    // "gb.net" is listed above.
+    "hu.net",
+    "jp.net",
+    "se.net",
+    "uk.net",
+    "ae.org",
+    "com.se",
+    // Shopify
+    "myshopify.com",
+    // ngrok
+    "ngrok.app",
+    "ngrok-free.app",
+    "ngrok.dev",
+    "ngrok-free.dev",
+    "ngrok.io",
+    "ap.ngrok.io",
+    "au.ngrok.io",
+    "eu.ngrok.io",
+    "in.ngrok.io",
+    "jp.ngrok.io",
+    "sa.ngrok.io",
+    "us.ngrok.io",
+    "ngrok.pizza",
+    "ngrok.pro",
+    // AVM
+    "myfritz.link",
+    "myfritz.net",
+    // Securepoint GmbH
+    "firewall-gateway.com",
+    "firewall-gateway.de",
+    "my-gateway.de",
+    "my-router.de",
+    "spdns.de",
+    "spdns.eu",
+    "firewall-gateway.net",
+    "my-firewall.org",
+    "myfirewall.org",
+    "spdns.org",
+    // GoIP DNS Services
+    "goip.de",
+    // ddnss.de
+    "ddnss.de",
+    "dyn.ddnss.de",
+    "dyndns.ddnss.de",
+    "dyn-ip24.de",
+    "dyndns1.de",
+    "home-webserver.de",
+    "dyn.home-webserver.de",
+    "myhome-server.de",
+    "ddnss.org",
 ];
 
 /// Hosting suffixes whose tenants can sit more than one label below them,
@@ -363,9 +851,12 @@ mod org_tests {
     }
 
     /// #1191: the hosting list is well formed, and each entry sits under a
-    /// suffix we know (anywhere else it would be dead weight).
+    /// suffix we know (anywhere else it would be dead weight), or is a
+    /// dynamic-DNS rule from the excerpt, listed for `auth::org_domain`
+    /// (#1259 review).
     #[test]
     fn hosting_suffixes_are_well_formed() {
+        let excerpt = super::dynamic_dns_tests::excerpt_rules();
         let mut seen = std::collections::HashSet::new();
         for s in HOSTING_SUFFIXES {
             assert_eq!(*s, s.to_ascii_lowercase(), "{s}");
@@ -378,7 +869,10 @@ mod org_tests {
             let n = labels.len();
             let under = SINGLE_LABEL_TLDS.contains(&labels[n - 1])
                 || TWO_LABEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str());
-            assert!(under, "{s} isn't under a known suffix");
+            assert!(
+                under || excerpt.contains(s),
+                "{s} isn't under a known suffix nor a dynamic-DNS rule"
+            );
         }
     }
 
@@ -449,6 +943,111 @@ mod org_tests {
             let host = format!("{x}.{a}.{s}");
             proptest::prop_assert_eq!(known_registrable_domain(&host), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod dynamic_dns_tests {
+    use super::*;
+
+    /// Provider blocks from the Public Suffix List's private section
+    /// (#1257), with the list's licence header and version lines; the
+    /// rules are verbatim, the submitters' names and addresses are dropped
+    /// (AGENTS.md §4.1, #1259 review).
+    const EXCERPT: &str = include_str!("../data/psl-hosting-excerpt.dat");
+
+    /// Rules in the excerpt, per block at version 2026-12-02: DuckDNS 1,
+    /// No-IP.com 85, DynDNS.com 279, Dynu.com 28, dynv6 6, CentralNic 20,
+    /// Shopify 1, ngrok 14, AVM 2, Securepoint 10, GoIP 1, ddnss.de 9. A
+    /// truncated or edited paste changes it.
+    const RULES: usize = 456;
+
+    /// Of those, the rules under a TLD or suffix we list.
+    const RULES_UNDER_KNOWN_SUFFIX: usize = 406;
+
+    /// The excerpt's rules, in order.
+    pub(super) fn excerpt_rules() -> Vec<&'static str> {
+        EXCERPT
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect()
+    }
+
+    fn under_known_suffix(rule: &str) -> bool {
+        let labels: Vec<&str> = rule.split('.').collect();
+        let n = labels.len();
+        SINGLE_LABEL_TLDS.contains(&labels[n - 1])
+            || (n >= 2 && TWO_LABEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str()))
+    }
+
+    /// #1257, #1259 review: every rule of those blocks is a hosting suffix,
+    /// under a TLD we list or not, so no two tenants under it are one
+    /// registrant or one organisation.
+    #[test]
+    fn every_dynamic_dns_rule_is_a_hosting_suffix() {
+        assert!(
+            EXCERPT
+                .lines()
+                .any(|l| l.starts_with("// VERSION: 2026-12-02_10-00-59_UTC")),
+            "the excerpt names its version"
+        );
+        assert!(
+            !EXCERPT.contains('@') && !EXCERPT.contains("Submitted by"),
+            "no submitter names or addresses"
+        );
+        let rules = excerpt_rules();
+        for rule in &rules {
+            assert!(
+                !rule.starts_with('*') && !rule.starts_with('!'),
+                "{rule}: a wildcard or exception rule needs NESTED_HOSTING_SUFFIXES"
+            );
+            assert!(HOSTING_SUFFIXES.contains(rule), "{rule} isn't listed");
+            assert!(is_listed_suffix(rule), "{rule}");
+            assert_eq!(hosting_suffix_of(&format!("x.{rule}")), Some(*rule));
+            let tenant = format!("x.{rule}");
+            assert_eq!(known_registrable_domain(&tenant), None, "{tenant}");
+        }
+        assert_eq!(rules.len(), RULES, "rules in the excerpt");
+        let known = rules.iter().filter(|r| under_known_suffix(r)).count();
+        assert_eq!(
+            known, RULES_UNDER_KNOWN_SUFFIX,
+            "rules under a known suffix"
+        );
+    }
+
+    /// #1257: tenants of a dynamic-DNS or free-subdomain suffix have no
+    /// registrable domain; lookalikes off a label boundary still do.
+    #[test]
+    fn dynamic_dns_tenants_have_no_registrable_domain() {
+        let r = |h: &str| known_registrable_domain(h);
+        for none in [
+            "mail.alice.duckdns.org",
+            "Alice.DuckDNS.org.",
+            "x.alice.ddns.net",
+            "shop.myshopify.com",
+            "a.uk.net",
+            "a.za.com",
+            "x.a.com.de",
+            "x.a.go.dyndns.org",
+            "mail.home.myfritz.net",
+            "xn--bcher-kva.duckdns.org",
+        ] {
+            assert_eq!(r(none), None, "{none}");
+        }
+        for yes in ["duckdns.org", "DuckDNS.ORG.", "go.dyndns.org", "com.de"] {
+            assert!(is_listed_suffix(yes), "{yes}");
+        }
+        assert_eq!(r("a.evilduckdns.org").as_deref(), Some("evilduckdns.org"));
+        assert_eq!(r("duckdns.org.evil.com").as_deref(), Some("evil.com"));
+        // The longest suffix wins: `alice` is a tenant of `go.dyndns.org`.
+        assert_eq!(
+            hosting_suffix_of("alice.go.dyndns.org"),
+            Some("go.dyndns.org")
+        );
+        // `mooo.com` isn't in the Public Suffix List: a known gap.
+        assert!(!is_listed_suffix("mooo.com"));
     }
 }
 

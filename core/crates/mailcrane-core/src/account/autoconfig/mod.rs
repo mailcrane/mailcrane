@@ -5,14 +5,14 @@
 //! 1. the provider's own autoconfig file at its well-known URLs
 //!    ([`wellknown`]), unless the address's domain is itself a public or
 //!    hosting suffix we list (`ana@co.uk`, `ana@herokuapp.com`), whose
-//!    `autoconfig.` host a stranger can claim (#1181; unlisted suffixes
-//!    such as `duckdns.org` aren't caught yet, #1257);
+//!    `autoconfig.` host a stranger can claim (#1181, #1257; private
+//!    suffixes we don't list aren't caught, see [`mx`]);
 //! 2. DNS SRV records (RFC 6186, RFC 8314) ([`srv`]);
 //! 3. if neither finds anything, the bundled snapshot of Mozilla's ISPDB
 //!    ([`ispdb`], ADR 0003), looked up on the device;
 //! 4. if that has nothing either, the domain that handles the user's mail
 //!    according to MX ([`mx`]): its autoconfig file, only for a registrable
-//!    domain under a suffix we list (see [`mx`] for the gap, #1257), then
+//!    domain under a suffix we list (see [`mx`] for the gap), then
 //!    the ISPDB for a best guess at it,
 //!    as for domains hosted by a big provider.
 //!
