@@ -483,7 +483,12 @@ class RulesViewModel
                 try {
                     val count = mailbox.countRuleMatches(id, inbox.id)
                     if (count > 0) {
-                        val name = _state.value.rules.firstOrNull { it.id == id }?.rule?.name.orEmpty()
+                        val name =
+                            _state.value.rules
+                                .firstOrNull { it.id == id }
+                                ?.rule
+                                ?.name
+                                .orEmpty()
                         _runConfirm.value = RunConfirm(id, inbox.id, name, count)
                     } else {
                         results.post(R.string.rules_run_none to -1)
