@@ -7,8 +7,11 @@ pub const SNIPPET_CHARS: usize = 200;
 /// whitespace (and control characters) collapsed to one space. The
 /// invisible characters bulk mail pads its preheader with
 /// ([`is_padding`]) are left out, so they never fill the preview or make
-/// an empty one look full (#1277 review); a zero-width non-joiner between
-/// two letters, where Persian and other scripts need it, is kept.
+/// an empty one look full (#1277 review). A zero-width non-joiner inside
+/// a word is kept: Persian puts it between two letters, and Hindi, Bengali
+/// and other Indic scripts after a virama, a combining mark that isn't
+/// alphabetic (क्\u{200c}ष isn't क्ष). Padding puts it next to a space or
+/// more padding.
 pub fn snippet(text: &str) -> String {
     let mut out = String::new();
     let mut count: usize = 0;
@@ -20,11 +23,15 @@ pub fn snippet(text: &str) -> String {
             continue;
         }
         if is_padding(c) {
-            let joins_letters = c == '\u{200c}'
+            // Never the last character: it would draw nothing there.
+            let inside_word = c == '\u{200c}'
                 && !pending_space
-                && out.chars().next_back().is_some_and(char::is_alphabetic)
-                && chars.peek().is_some_and(|n| n.is_alphabetic());
-            if !joins_letters {
+                && !out.is_empty()
+                && count.saturating_add(1) < SNIPPET_CHARS
+                && chars
+                    .peek()
+                    .is_some_and(|&n| !(n.is_whitespace() || n.is_control() || is_padding(n)));
+            if !inside_word {
                 continue;
             }
         }
@@ -711,6 +718,22 @@ mod tests {
         );
         assert_eq!(snippet("می\u{200c}خواهم"), "می\u{200c}خواهم");
         assert_eq!(snippet("a \u{200c}b"), "a b");
+        // Devanagari: the non-joiner follows a virama (U+094D, a combining
+        // mark), and leaving it out spells another conjunct.
+        assert_eq!(
+            snippet("\u{915}\u{94d}\u{200c}\u{937}"),
+            "\u{915}\u{94d}\u{200c}\u{937}"
+        );
+        assert_eq!(
+            snippet("\u{995}\u{9cd}\u{200c}\u{9b7}"),
+            "\u{995}\u{9cd}\u{200c}\u{9b7}"
+        );
+        // A non-joiner that would be the last character is left out.
+        let long = format!("{}\u{200c}bc", "a".repeat(SNIPPET_CHARS - 1));
+        assert_eq!(
+            snippet(&long),
+            format!("{}b", "a".repeat(SNIPPET_CHARS - 1))
+        );
         assert_eq!(
             snippet("\u{1f469}\u{200d}\u{1f4bb} \u{2764}\u{fe0f}"),
             "\u{1f469}\u{200d}\u{1f4bb} \u{2764}\u{fe0f}"

@@ -166,7 +166,7 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
     // to the plain part below. Like an HTML-only message's, the snippet
     // holds text the sanitiser hides (`display:none`, so a preheader):
     // `html_to_lines` drops only head, style, script and template content.
-    let html_snippet = html_lines
+    let from_html = html_lines
         .as_deref()
         .map(snippet::snippet)
         .filter(|s| !s.is_empty());
@@ -200,7 +200,7 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             .and_then(|h| headers::raw_value(h.raw_value()))
     };
 
-    let snippet = html_snippet.unwrap_or_else(|| match text_plain.as_deref() {
+    let snippet = from_html.unwrap_or_else(|| match text_plain.as_deref() {
         Some(t) if plain_holds_html => snippet::html_snippet(t),
         t => snippet::snippet(t.unwrap_or("")),
     });
