@@ -33,7 +33,10 @@ type Flow = ControlFlow<()>;
 pub(super) fn too_deep(html: &str, max: usize) -> bool {
     // The estimate counts elements; a text leaf under the deepest one adds
     // a level.
-    Depth::new(max.saturating_sub(1)).scan(html).is_break()
+    let mut depth = Depth::new(max.saturating_sub(1));
+    // The peak too: an end tag that makes html5ever insert an element
+    // records its depth without stopping the scan.
+    depth.scan(html).is_break() || depth.peak > depth.max
 }
 
 /// The deepest the estimate gets on `html`.
@@ -413,6 +416,12 @@ struct Depth {
     /// Tags seen inside raw text, counted for good in case the scan and
     /// html5ever's tokenizer disagree on where that text ends.
     in_text: usize,
+    /// Ranges of `open`, sorted and disjoint, that html5ever may have
+    /// removed while the model keeps them (the adoption agency). Still
+    /// counted, and still scope boundaries, but no end tag closes them and
+    /// they're never the current node: closing one would pop elements
+    /// html5ever keeps open above wherever it really is.
+    inert: Vec<(usize, usize)>,
     /// The insertion mode of each open template.
     template_modes: Vec<Mode>,
     /// html5ever's form element pointer: where the form is, and its `seq`.
@@ -428,6 +437,7 @@ impl Depth {
             max,
             peak: 0,
             in_text: 0,
+            inert: Vec::new(),
             open: Vec::new(),
             at: HashMap::new(),
             class: Default::default(),
@@ -457,14 +467,7 @@ impl Depth {
                 } else if tail.starts_with("->") {
                     body.saturating_add(2)
                 } else {
-                    let end = [
-                        tail.find("-->").map(|e| e.saturating_add(3)),
-                        tail.find("--!>").map(|e| e.saturating_add(4)),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                    let Some(end) = end else {
+                    let Some(end) = comment_end(tail) else {
                         return ControlFlow::Continue(());
                     };
                     body.saturating_add(end)
@@ -566,7 +569,8 @@ impl Depth {
     }
 
     /// Whether `depth` plus `extra` is still within the limit.
-    fn check(&mut self, extra: usize) -> Flow {
+    /// Records the depth with `extra` more levels in the peak, and returns it.
+    fn note(&mut self, extra: usize) -> usize {
         let depth = self
             .open
             .len()
@@ -574,7 +578,11 @@ impl Depth {
             .saturating_add(self.in_text)
             .saturating_add(extra);
         self.peak = self.peak.max(depth);
-        if depth > self.max {
+        depth
+    }
+
+    fn check(&mut self, extra: usize) -> Flow {
+        if self.note(extra) > self.max {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -582,11 +590,42 @@ impl Depth {
     }
 
     fn foreign(&self) -> bool {
-        self.open.last().is_some_and(|e| e.ns != Ns::Html)
+        self.open.last().is_some_and(|e| e.ns != Ns::Html) && !self.top_inert()
     }
 
     fn top_is(&self, name: &str) -> bool {
-        self.open.last().is_some_and(|e| e.is_html(name))
+        self.open.last().is_some_and(|e| e.is_html(name)) && !self.top_inert()
+    }
+
+    fn top_inert(&self) -> bool {
+        self.open
+            .len()
+            .checked_sub(1)
+            .is_some_and(|j| self.is_inert(j))
+    }
+
+    fn is_inert(&self, j: usize) -> bool {
+        is_inert(&self.inert, j)
+    }
+
+    /// Makes `open[from..to]` inert, merging it with the ranges it touches.
+    /// Each range is merged away at most once, so this is amortised
+    /// logarithmic.
+    fn make_inert(&mut self, from: usize, to: usize) {
+        let to = to.min(self.open.len());
+        if from >= to {
+            return;
+        }
+        let lo = self.inert.partition_point(|&(_, end)| end < from);
+        let hi = self.inert.partition_point(|&(start, _)| start <= to);
+        let (mut a, mut b) = (from, to);
+        if let Some(range) = self.inert.get(lo..hi) {
+            for &(start, end) in range {
+                a = a.min(start);
+                b = b.max(end);
+            }
+        }
+        self.inert.splice(lo..hi.max(lo), [(a, b)]);
     }
 
     fn push(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
@@ -662,6 +701,12 @@ impl Depth {
             return;
         };
         let index = self.open.len();
+        while self.inert.last().is_some_and(|&(from, _)| from >= index) {
+            self.inert.pop();
+        }
+        if let Some(range) = self.inert.last_mut() {
+            range.1 = range.1.min(index);
+        }
         for stack in &mut self.class {
             while stack.last().is_some_and(|&j| j >= index) {
                 stack.pop();
@@ -715,7 +760,9 @@ impl Depth {
     fn last_named(&mut self, key: &str) -> Option<usize> {
         let at = self.at.get_mut(key)?;
         while let Some(&j) = at.last() {
-            if self.open.get(j).is_some_and(|e| !e.dead) {
+            let live = self.open.get(j).is_some_and(|e| !e.dead);
+            // Inert until popped, and popping it drops it from `at` too.
+            if live && !is_inert(&self.inert, j) {
                 return Some(j);
             }
             at.pop();
@@ -735,7 +782,11 @@ impl Depth {
 
     fn generate_implied_end(&mut self, except: Option<&str>) {
         while let Some(top) = self.open.last() {
-            if top.ns != Ns::Html || !implied_end(&top.key) || Some(top.key.as_str()) == except {
+            if top.ns != Ns::Html
+                || !implied_end(&top.key)
+                || Some(top.key.as_str()) == except
+                || self.top_inert()
+            {
                 break;
             }
             self.pop();
@@ -757,7 +808,7 @@ impl Depth {
     /// Pops until the current node is one of `names`, or nothing is left.
     fn clear_to(&mut self, names: &[&str]) {
         while let Some(top) = self.open.last() {
-            if top.ns == Ns::Html && names.contains(&top.key.as_str()) {
+            if top.ns == Ns::Html && names.contains(&top.key.as_str()) || self.top_inert() {
                 break;
             }
             self.pop();
@@ -780,7 +831,8 @@ impl Depth {
     }
 
     fn start(&mut self, name: &str, tag: &Tag) -> Flow {
-        if let Some(top) = self.open.last().filter(|e| e.ns != Ns::Html) {
+        let inert = self.top_inert();
+        if let Some(top) = self.open.last().filter(|e| e.ns != Ns::Html && !inert) {
             let html_rules = match top.ip {
                 Ip::Text => !matches!(name, "mglyph" | "malignmark"),
                 Ip::Html | Ip::AnnotationHtml => true,
@@ -1050,8 +1102,9 @@ impl Depth {
             "form" => self.form_end(),
             "p" => {
                 if self.named_in_scope("p", BUTTON_SCOPE).is_none() {
-                    // html5ever opens an empty `<p>` to close.
-                    let _ = self.check(1);
+                    // html5ever opens an empty `<p>` to close: one level
+                    // deeper, which `too_deep` reads from the peak.
+                    self.note(1);
                 }
                 self.close_in_scope("p", BUTTON_SCOPE);
             }
@@ -1140,6 +1193,12 @@ impl Depth {
                     .and_then(|s| self.open.get(s))
                     .map(|e| e.seq);
                 if special.is_none_or(|s| s < popped) {
+                    // If html5ever opened it again, it popped everything
+                    // opened after it too. The model can't tell where that
+                    // was among what opened since the pop, so all of that
+                    // stays counted but inert. `open` is in `seq` order.
+                    let from = self.open.partition_point(|e| e.seq < popped);
+                    self.make_inert(from, self.open.len());
                     if let Some(segment) = self.segments.last_mut() {
                         if let Some(heap) = segment.pending.get_mut(name) {
                             heap.pop();
@@ -1602,10 +1661,107 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
     }
 }
 
+/// Whether `open[j]` is in one of the sorted, disjoint `ranges`.
+fn is_inert(ranges: &[(usize, usize)], j: usize) -> bool {
+    let k = ranges.partition_point(|&(from, _)| from <= j);
+    k.checked_sub(1)
+        .and_then(|k| ranges.get(k))
+        .is_some_and(|&(_, to)| to > j)
+}
+
+/// Where a comment whose body starts `tail` ends, just past its `-->` or
+/// `--!>`, whichever comes first (WHATWG HTML 13.2.5.43-52). One forward
+/// pass: each `--` is looked at once, so many short comments cost linear
+/// time (#1273 round 2).
+fn comment_end(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = tail.get(from..).and_then(|rest| rest.find("--")) {
+        let at = from.saturating_add(rel);
+        let after = bytes.get(at.saturating_add(2)..).unwrap_or_default();
+        if after.starts_with(b">") {
+            return Some(at.saturating_add(3));
+        }
+        if after.starts_with(b"!>") {
+            return Some(at.saturating_add(4));
+        }
+        from = at.saturating_add(1);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// #1273 round 2: the end of a comment is found in one forward pass;
+    /// both endings, the earlier one winning, and runs of dashes.
+    #[test]
+    fn comment_ends_are_found_in_one_pass() {
+        assert_eq!(comment_end("x-->"), Some(4));
+        assert_eq!(comment_end("x--!>"), Some(5));
+        assert_eq!(comment_end("a--!>b-->"), Some(5));
+        assert_eq!(comment_end("a-->b--!>"), Some(4));
+        assert_eq!(comment_end("a---->"), Some(6));
+        assert_eq!(comment_end("a--!-->"), Some(7));
+        assert_eq!(comment_end("a-- >"), None);
+        assert_eq!(comment_end("a--"), None);
+        assert_eq!(comment_end(""), None);
+    }
+
+    /// #1273 round 2: 1 MiB of short comments, none ending in `--!>`, used
+    /// to search to the end of the input for each one.
+    #[test]
+    fn many_short_comments_scan_quickly() {
+        let html = repeat("<!--x-->", 128 * 1024);
+        let started = std::time::Instant::now();
+        assert!(!too_deep(&html, 1024));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #1273 round 2 (proptest): the adoption agency pops an `<i>` that
+    /// html5ever opened again, and the `<mi>` above it; a later `</mi>` must
+    /// not close the model's stale copy and the `<math>` above it.
+    #[test]
+    fn an_element_the_adoption_agency_removed_closes_nothing() {
+        let html = format!(
+            "<div><h1><i class=x></h1><mi></i><b><math><mi><span></mi>{}",
+            repeat("<div>", 4)
+        );
+        assert!(estimate(&html) >= oracle(&html), "{}", estimate(&html));
+    }
+
+    /// #1273 round 2: the same with a furthest block above the `<i>`: a
+    /// later `</span>` must not leave the estimate short either.
+    #[test]
+    fn an_element_removed_under_a_furthest_block_closes_nothing() {
+        let html = format!(
+            "<i><span><div></i></div>{}</span>{}",
+            repeat("<label>", 5),
+            repeat("<div>", 4)
+        );
+        assert!(
+            estimate(&html) >= oracle(&html),
+            "{} < {}",
+            estimate(&html),
+            oracle(&html)
+        );
+    }
+
+    /// #1273 round 2: a stray `</p>` at the limit makes html5ever insert a
+    /// `<p>` one level deeper, and that counts.
+    #[test]
+    fn a_stray_end_p_at_the_limit_counts() {
+        let html = format!("{}</p>", repeat("<div>", 9));
+        assert_eq!(estimate(&html), 10);
+        assert!(!too_deep(&repeat("<div>", 9), 10));
+        assert!(too_deep(&html, 10));
+    }
 
     fn repeat(case: &str, n: usize) -> String {
         case.repeat(n)
