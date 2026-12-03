@@ -147,12 +147,40 @@ impl From<RuleAction> for RuleActionInfo {
     }
 }
 
+/// A typed rule name as stored (#1399): without bidi controls or invisible
+/// characters, except a joiner inside a word
+/// ([`mailcrane_core::folder_admin::joiner_in_word`]), with every other
+/// control or blank as a space, trimmed, on one line.
+fn rule_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
+    let kept: String = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            let hidden = mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
+            !hidden
+                || mailcrane_core::folder_admin::joiner_in_word(
+                    at(i.checked_sub(1)),
+                    c,
+                    at(i.checked_add(1)),
+                )
+        })
+        .map(|(_, &c)| {
+            if c.is_control() || (c.is_whitespace() && c != '\u{3000}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    crate::messages::one_line(kept.trim()).trim().to_owned()
+}
+
 fn to_store(input: &RuleInput) -> Result<NewRule, RulesFailure> {
     let rule = NewRule {
         account_id: input.account_id.map(AccountId),
-        // Without bidi and invisible characters, as folder names are
-        // shown (#1399).
-        name: crate::folders::folder_name_line(input.name.trim()),
+        name: rule_name(&input.name),
         enabled: input.enabled,
         match_all: input.match_all,
         stop_processing: input.stop_processing,
@@ -663,11 +691,25 @@ mod tests {
             .map(|r| r.rule.name)
             .collect();
         assert_eq!(names, ["XOBNI", "Bills 2026"]);
-        // Nothing visible left is no name.
+        // Nothing visible left is no name; blanks left at the ends go.
         assert_eq!(
-            save_rule(path, None, input("\u{202E}\u{200B}")),
+            save_rule(path.clone(), None, input("\u{202E}\u{200B}")),
             Err(RulesFailure::Invalid)
         );
+        assert_eq!(
+            save_rule(path.clone(), None, input("\u{200B}\u{A0}\u{200B}")),
+            Err(RulesFailure::Invalid)
+        );
+        // Joiners inside a word are the user's text and stay.
+        save_rule(path.clone(), None, input("\u{200B} Bills")).expect("saved");
+        save_rule(path.clone(), None, input("👨\u{200D}👩\u{200D}👧 Family")).expect("saved");
+        let names: Vec<String> = list_rules(path)
+            .expect("list")
+            .into_iter()
+            .map(|r| r.rule.name)
+            .skip(2)
+            .collect();
+        assert_eq!(names, ["Bills", "👨\u{200D}👩\u{200D}👧 Family"]);
     }
 
     #[test]

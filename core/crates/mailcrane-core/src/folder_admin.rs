@@ -167,7 +167,14 @@ pub fn clean_folder_name(name: &str, delimiter: Option<char>) -> Result<String, 
     if name.chars().count() > MAX_FOLDER_NAME_CHARS {
         return Err(FolderNameError::TooLong);
     }
-    if name.chars().any(bad_in_name) {
+    let chars: Vec<char> = name.chars().collect();
+    let bad = (0..chars.len()).any(|i| {
+        let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
+        chars.get(i).is_some_and(|&c| {
+            bad_in_name(c) && !joiner_in_word(at(i.checked_sub(1)), c, at(i.checked_add(1)))
+        })
+    });
+    if bad {
         return Err(FolderNameError::BadCharacter);
     }
     if let Some(d) = delimiter.filter(|d| name.contains(*d)) {
@@ -182,7 +189,8 @@ pub fn clean_folder_name(name: &str, delimiter: Option<char>) -> Result<String, 
 /// A character a typed folder name can't hold (#1399): controls, bidi
 /// controls and invisible characters would let it look like another folder
 /// in other clients, and whitespace other than a plain space is as hard to
-/// see. Right-to-left letters themselves are fine.
+/// see. Right-to-left letters themselves are fine, and so is a joiner
+/// inside a word ([`joiner_in_word`]).
 fn bad_in_name(c: char) -> bool {
     c.is_control()
         || c == '%'
@@ -190,6 +198,25 @@ fn bad_in_name(c: char) -> bool {
         || mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
         || (c.is_whitespace() && c != ' ')
+}
+
+/// Whether `c`, between `prev` and `next`, is a zero-width non-joiner or
+/// joiner (U+200C, U+200D) or an ideographic space (U+3000) inside a word
+/// of non-ASCII letters or symbols: Persian and Indic words need the
+/// joiners, emoji sequences such as 👩‍💻 are joined by ZWJ, and an IME types
+/// U+3000 between CJK words (#1399 review). Between ASCII letters, as in
+/// `Rec<U+200C>eipts`, or at either end, it only hides.
+pub fn joiner_in_word(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    let letter = |x: Option<char>| {
+        x.is_some_and(|x| {
+            !x.is_ascii()
+                && !x.is_whitespace()
+                && !x.is_control()
+                && !mailcrane_mime::is_bidi_control(x)
+                && !mailcrane_mime::is_invisible(x)
+        })
+    };
+    matches!(c, '\u{200C}' | '\u{200D}' | '\u{3000}') && letter(prev) && letter(next)
 }
 
 fn delimiter_of(f: &Folder) -> Option<char> {

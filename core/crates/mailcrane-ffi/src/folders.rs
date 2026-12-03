@@ -193,11 +193,18 @@ struct Look {
 impl Look {
     fn of(folder: &Folder, place: &Place) -> Self {
         let shown = folder_name_line(&place.name);
-        let changed = !shown.trim().is_empty() && shown != one_line(&place.name);
+        // Any character cleaning removes or turns into a space, CR, LF and
+        // NUL included (#1399 review).
+        let changed = !shown.trim().is_empty() && place.name.chars().any(cleaned_away);
         let key = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             "inbox".to_owned()
         } else {
-            shown_name(folder, &place.name).to_lowercase()
+            // Blanks at the ends or in a run look like none or one.
+            shown_name(folder, &place.name)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
         };
         Self {
             parent: place.parent.clone(),
@@ -205,6 +212,14 @@ impl Look {
             encoded: changed.then(|| one_line(&mailcrane_imap::mutf7::encode(&place.name))),
         }
     }
+}
+
+/// Whether [`folder_name_line`] removes `c` or shows it as a space.
+fn cleaned_away(c: char) -> bool {
+    mailcrane_mime::is_bidi_control(c)
+        || mailcrane_mime::is_invisible(c)
+        || c.is_control()
+        || (c.is_whitespace() && c != ' ')
 }
 
 /// Folders that look the same once cleaned are told apart (#1399): a row
@@ -860,17 +875,25 @@ mod tests {
             ("A\u{200B}B", None),
             ("A\u{200C}B", None),
             ("rec\u{200E}eipts", None),
+            ("Receipts\u{A0}", None),
+            ("\u{2028}Receipts", None),
+            ("Work Mail", None),
+            ("Work\nMail", None),
         ]);
         let mut names = shown_names(&path, account);
         names.sort();
         assert_eq!(
             names,
             [
+                "&ICg-Receipts",
                 "A&IAs-B",
                 "A&IAw-B",
                 "R&IAs-eceipts",
                 "Rec&IA4-eipts",
                 "Receipts",
+                "Receipts&AKA-",
+                "Work Mail",
+                "Work&AAo-Mail",
                 "rec&IA4-eipts",
             ]
         );

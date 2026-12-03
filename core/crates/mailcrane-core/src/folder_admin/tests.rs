@@ -89,6 +89,12 @@ fn names_cannot_hide_or_reverse_characters() {
         "a\u{A0}b",
         "a\u{61C}b",
         "Receipts\u{200B}",
+        "Rec\u{200C}eipts",
+        "Rec\u{200D}eipts",
+        "\u{200D}日本",
+        "日本\u{200C}",
+        "日\u{200C}\u{200C}本",
+        "a\u{3000}b",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),
@@ -98,7 +104,16 @@ fn names_cannot_hide_or_reverse_characters() {
     }
     // Only invisible characters: refused one way or the other.
     assert!(clean_folder_name("\u{200B}", Some('/')).is_err());
-    for name in ["Café ☕", "עברית", "日本語", "مرحبا"] {
+    // Joiners and the ideographic space inside a non-ASCII word.
+    for name in [
+        "Café ☕",
+        "עברית",
+        "日本語",
+        "مرحبا",
+        "می\u{200C}خواهم",
+        "👩\u{200D}💻 Work",
+        "仕事\u{3000}メール",
+    ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),
             Ok(name.into()),
