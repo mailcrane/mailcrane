@@ -346,13 +346,18 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 /// two labels, or three under a multi-part public suffix (see
 /// [`is_multi_part_suffix`]), so `a.com.pl` and `b.com.pl` differ.
 /// Lowercase, without a trailing dot. An IP address is its own organisation,
-/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`).
+/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`). Under a shared
+/// hosting suffix in [`crate::org::HOSTING_SUFFIXES`] the organisation is
+/// the label above it plus the suffix (`alice.herokuapp.com`, so
+/// `mallory.herokuapp.com` differs, #1191); the suffix alone is its own,
+/// and never aligns ([`dkim_aligned`]).
 ///
 /// Known gaps, closed only by bundling the Public Suffix List (a new
 /// dependency, the maintainer's call):
 /// - Suffixes that aren't listed count as ordinary domains, so two
 ///   registrants under one of them are one organisation: private-section
-///   ones (`github.io`, `blogspot.com`, `uk.com`), regional or uncommon
+///   ones not in [`crate::org::HOSTING_SUFFIXES`] (`github.io`,
+///   `myshopify.com`, `duckdns.org`), regional or uncommon
 ///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
 ///   with three labels (`*.sch.uk`: every school under one local authority,
 ///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation).
@@ -374,6 +379,13 @@ pub fn org_domain(domain: &str) -> String {
     {
         return d;
     }
+    if let Some(s) = crate::org::hosting_suffix_of(&d) {
+        let above = d.strip_suffix(s).and_then(|r| r.strip_suffix('.'));
+        return match above.and_then(|r| r.rsplit('.').next()) {
+            Some(tenant) if !tenant.is_empty() => format!("{tenant}.{s}"),
+            _ => d,
+        };
+    }
     let labels: Vec<&str> = d.split('.').collect();
     let n = labels.len();
     let take = if n >= 3 && is_multi_part_suffix(&labels[n - 2..].join(".")) {
@@ -386,10 +398,12 @@ pub fn org_domain(domain: &str) -> String {
 
 /// Whether a DKIM signing domain is aligned with the From domain: the same
 /// organisational domain (relaxed alignment, RFC 7489 §3.1.1). A bare
-/// public suffix never aligns.
+/// public suffix never aligns, a shared hosting suffix included (#1191).
 pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     let (d, f) = (org_domain(dkim_domain), org_domain(from_domain));
-    let is_suffix = |o: &str| !o.contains('.') || is_multi_part_suffix(o);
+    let is_suffix = |o: &str| {
+        !o.contains('.') || is_multi_part_suffix(o) || crate::org::HOSTING_SUFFIXES.contains(&o)
+    };
     !d.is_empty() && d == f && !is_suffix(&d)
 }
 

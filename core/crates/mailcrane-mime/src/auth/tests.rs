@@ -891,6 +891,8 @@ mod org_props {
         fn only_ever_finer_than_the_old_heuristic(host in "[a-z0-9]{1,6}([.][a-z0-9]{1,4}){0,4}") {
             // An IP address is whole now (#1169), not "3.4".
             prop_assume!(host.parse::<std::net::IpAddr>().is_err());
+            // Hosting suffixes split differently on purpose (#1191).
+            prop_assume!(crate::org::hosting_suffix_of(&host).is_none());
             let (old, new) = (old_org_domain(&host), org_domain(&host));
             if old != new {
                 let dotted = format!(".{}", old);
@@ -917,5 +919,42 @@ fn multi_part_suffixes() {
         "dhl.de", "ibm.fr", "web.de", "abc.de", "com.com", "co.uk.x", "pl", "", ".", "com.p1",
     ] {
         assert!(!is_multi_part_suffix(s), "{s}");
+    }
+}
+
+/// #1191: two tenants of a shared hosting suffix are two organisations, and
+/// the suffix itself never aligns.
+#[test]
+fn tenants_of_a_hosting_suffix_are_separate_organisations() {
+    assert_eq!(
+        org_domain("mail.alice.herokuapp.com"),
+        "alice.herokuapp.com"
+    );
+    assert_eq!(org_domain("Alice.HerokuApp.com."), "alice.herokuapp.com");
+    assert_eq!(org_domain("b.x.s3.amazonaws.com"), "x.s3.amazonaws.com");
+    assert_eq!(org_domain("a.service.gov.uk"), "a.service.gov.uk");
+    assert_eq!(org_domain("herokuapp.com"), "herokuapp.com");
+    assert_eq!(org_domain("a.evilherokuapp.com"), "evilherokuapp.com");
+    assert!(!dkim_aligned(
+        "mallory.herokuapp.com",
+        "alice.herokuapp.com"
+    ));
+    assert!(!dkim_aligned("herokuapp.com", "alice.herokuapp.com"));
+    assert!(!dkim_aligned("herokuapp.com", "herokuapp.com"));
+    assert!(!dkim_aligned("b.service.gov.uk", "a.service.gov.uk"));
+    assert!(dkim_aligned(
+        "mail.alice.herokuapp.com",
+        "alice.herokuapp.com"
+    ));
+    assert!(dkim_aligned("api.dvla.gov.uk", "www.dvla.gov.uk"));
+    for s in crate::org::HOSTING_SUFFIXES {
+        assert!(
+            !dkim_aligned(&format!("mallory.{s}"), &format!("alice.{s}")),
+            "{s}"
+        );
+        assert!(
+            dkim_aligned(&format!("x.alice.{s}"), &format!("alice.{s}")),
+            "{s}"
+        );
     }
 }

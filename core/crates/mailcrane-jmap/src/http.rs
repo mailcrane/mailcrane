@@ -249,11 +249,16 @@ async fn send_inner(
 /// `entered`, the session URL they typed (#1172, the lead's rule in
 /// comment 7275312484), whichever redirect or session field named `to`:
 ///
-/// 1. `to` is the entered host or a subdomain of it; or
+/// 1. `to` is the entered host or a subdomain of it, unless the entered
+///    host is itself a listed public suffix ([`crate::org::is_listed_suffix`]:
+///    `co.uk`, `herokuapp.com`), which matches only itself (#1191); or
 /// 2. both share a registrable domain whose public suffix we positively know
 ///    ([`crate::org::known_registrable_domain`]): `jmap.example.com` and
 ///    `api.example.com`, but never `a.biz.pl` and `b.biz.pl`, nor two names
-///    under any suffix we don't know.
+///    under any suffix we don't know, nor two tenants of a shared hosting
+///    suffix (`alice.herokuapp.com` and `mallory.herokuapp.com`, #1191),
+///    nor a tenant's parent (`api.alice.pages.dev` doesn't cover
+///    `alice.pages.dev`).
 ///
 /// Anything else, and anything that doesn't parse, gets no credentials. An
 /// IP address matches only itself. A provider's known separate blob host
@@ -267,7 +272,11 @@ pub(crate) fn sends_credentials(entered: &url::Url, to: &url::Url) -> bool {
             if e.is_empty() || t.is_empty() {
                 return false;
             }
-            let under = t == e || t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.'));
+            // An entered public suffix (`co.uk`, `herokuapp.com`) covers
+            // only itself, never every name below it (#1191).
+            let under = t == e
+                || (!crate::org::is_listed_suffix(e)
+                    && t.strip_suffix(e).is_some_and(|rest| rest.ends_with('.')));
             under
                 || crate::org::known_registrable_domain(e)
                     .is_some_and(|parent| crate::org::known_registrable_domain(t) == Some(parent))
@@ -546,5 +555,97 @@ mod tests {
             &fastmail,
             &u("https://fastmailusercontent.com.evil.example/")
         ));
+    }
+
+    /// #1191: a tenant on a shared hosting suffix never gets another
+    /// tenant's credentials, nor the bare suffix's, nor its parent's. It
+    /// keeps its own subdomains and ports.
+    #[test]
+    fn credentials_never_cross_tenants_on_a_hosting_suffix() {
+        let yes = |e: &str, t: &str| sends_credentials(&u(e), &u(t));
+        for s in crate::org::HOSTING_SUFFIXES {
+            let alice = format!("https://alice.{s}/.well-known/jmap");
+            assert!(!yes(&alice, &format!("https://mallory.{s}/jmap")), "{s}");
+            assert!(!yes(&alice, &format!("https://{s}/jmap")), "{s}");
+            assert!(
+                !yes(
+                    &format!("https://api.alice.{s}/"),
+                    &format!("https://alice.{s}/")
+                ),
+                "{s}"
+            );
+            assert!(yes(&alice, &format!("https://api.alice.{s}/jmap")), "{s}");
+            assert!(yes(&alice, &format!("https://alice.{s}:8443/jmap")), "{s}");
+        }
+        assert!(!yes(
+            "https://x.s3.amazonaws.com/",
+            "https://y.s3.amazonaws.com/"
+        ));
+        assert!(!yes(
+            "https://x.us-east-1.elasticbeanstalk.com/",
+            "https://y.us-east-1.elasticbeanstalk.com/"
+        ));
+        // Case and a trailing dot change nothing.
+        assert!(!yes(
+            "https://Alice.HerokuApp.COM./",
+            "https://mallory.herokuapp.com/"
+        ));
+        // The redirect chain: every hop is checked against the entered URL.
+        let entered = "https://alice.herokuapp.com/.well-known/jmap";
+        assert!(yes(entered, "https://alice.herokuapp.com/x"));
+        assert!(!yes(entered, "https://mallory.herokuapp.com/jmap"));
+        // Lookalikes aren't under the suffix, and stay ordinary names.
+        assert!(!yes(
+            "https://alice.herokuapp.com/",
+            "https://herokuapp.com.evil.example/"
+        ));
+        assert!(yes(
+            "https://a.evilherokuapp.com/",
+            "https://b.evilherokuapp.com/"
+        ));
+        // `service.gov.uk` is a hosting suffix; other `gov.uk` names aren't.
+        assert!(!yes(
+            "https://a.service.gov.uk/",
+            "https://b.service.gov.uk/"
+        ));
+        assert!(yes("https://www.dvla.gov.uk/", "https://api.dvla.gov.uk/"));
+    }
+
+    /// #1191: an entered host that is itself a public suffix matches only
+    /// itself, never every name below it.
+    #[test]
+    fn an_entered_suffix_covers_nothing_below_it() {
+        let yes = |e: &str, t: &str| sends_credentials(&u(e), &u(t));
+        assert!(!yes(
+            "https://herokuapp.com/",
+            "https://mallory.herokuapp.com/"
+        ));
+        assert!(!yes("https://co.uk/", "https://x.co.uk/"));
+        assert!(!yes("https://com/", "https://example.com/"));
+        assert!(yes("https://herokuapp.com/", "https://herokuapp.com/jmap"));
+    }
+
+    proptest::proptest! {
+        /// #1191: for every hosting suffix S and labels a != b: b.S never
+        /// gets a.S's credentials, and x.a.S always does.
+        #[test]
+        fn tenants_of_a_hosting_suffix_are_apart(
+            i in 0usize..64,
+            a in "[a-z0-9]{1,12}",
+            b in "[a-z0-9]{1,12}",
+            x in "[a-z0-9]{1,12}",
+        ) {
+            let s = crate::org::HOSTING_SUFFIXES[i % crate::org::HOSTING_SUFFIXES.len()];
+            // `s3` under `amazonaws.com` is a listed suffix itself.
+            let tenant = format!("{a}.{s}");
+            proptest::prop_assume!(!crate::org::is_listed_suffix(&tenant));
+            let entered = u(&format!("https://{a}.{s}/"));
+            let own = u(&format!("https://{x}.{a}.{s}/"));
+            let other = u(&format!("https://{b}.{s}/"));
+            proptest::prop_assert!(sends_credentials(&entered, &own));
+            if a != b {
+                proptest::prop_assert!(!sends_credentials(&entered, &other));
+            }
+        }
     }
 }

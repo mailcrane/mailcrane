@@ -544,6 +544,21 @@ mod tests {
         assert_eq!(download_url(&plain, "b"), Err(JmapError::InvalidUrl));
     }
 
+    /// #1191: a template on another tenant of a shared hosting suffix gets
+    /// no credentials.
+    #[test]
+    fn templates_stay_with_the_entered_tenant() {
+        let bad = "https://mallory.workers.dev/{blobId}";
+        let s = session(
+            "https://alice.workers.dev/.well-known/jmap",
+            "https://alice.workers.dev/jmap/",
+            bad,
+            bad,
+        );
+        assert_eq!(download_url(&s, "b"), Err(JmapError::InvalidUrl));
+        assert_eq!(credential_url(&s, bad), Err(JmapError::InvalidUrl));
+    }
+
     /// #1172 (and #1169): download and upload templates go to the entered
     /// host, its subdomains or siblings under a suffix we positively know,
     /// never another registrant or a sibling under an unknown suffix,
