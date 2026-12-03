@@ -1,0 +1,22 @@
+From: Parcels <notice@example.org>
+To: Bob <bob@example.com>
+Subject: Your parcel was delivered
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Message-ID: <plain-html-pdf@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mx"
+
+--mx
+Content-Type: text/plain; charset=utf-8
+
+  <HTML> <BODY> <meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<style>p { color: #333 }</style>
+<p>Your parcel was delivered</p><p>at 08:41 to your door.</p>
+</BODY></HTML>
+--mx
+Content-Type: application/pdf; name="notice.pdf"
+Content-Disposition: attachment; filename="notice.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBzeW50aGV0aWMgdGVzdCBmaWxlCg==
+--mx--

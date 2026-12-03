@@ -287,18 +287,49 @@ pub(crate) fn jmap_header_row(folder: FolderId, e: &mailcrane_jmap::JmapEmail) -
         flags: f,
         keywords_json: json_strings(&keywords),
         has_attachments: e.has_attachment,
-        snippet: e
-            .preview
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect(),
+        snippet: jmap_snippet(&e.preview),
     }
+}
+
+/// The snippet for a JMAP `preview` (RFC 8621 §4.1.4). Some servers fill
+/// `preview` from a raw HTML part; that one is turned into its visible text
+/// like a `text/html` body, so the list never shows tags (#1232). Any other
+/// preview is kept, less control characters, to 200 characters.
+fn jmap_snippet(preview: &str) -> String {
+    if mailcrane_mime::looks_like_html(preview) {
+        return mailcrane_mime::html_snippet(preview);
+    }
+    preview
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1232: a preview that is an HTML document becomes its text; a plain
+    /// one, even with a `<` in it, is kept as it was.
+    #[test]
+    fn a_jmap_preview_holding_html_is_cleaned() {
+        assert_eq!(
+            jmap_snippet(
+                "<HTML> <BODY> <meta charset=\"utf-8\"><style>p{color:red}</style>\
+                 <p>Your parcel was delivered</p><p>at 08:41.</p></BODY></HTML>"
+            ),
+            "Your parcel was delivered at 08:41."
+        );
+        assert_eq!(
+            jmap_snippet("  <!doctype html><html><body>Hi <b>Bob</b>"),
+            "Hi Bob"
+        );
+        assert_eq!(
+            jmap_snippet("<ann@example.org> wrote: a < b\u{7}"),
+            "<ann@example.org> wrote: a < b"
+        );
+    }
 
     #[test]
     fn encoded_words_are_decoded_and_control_characters_removed() {

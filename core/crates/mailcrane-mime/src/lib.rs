@@ -36,6 +36,7 @@ pub use build::{
 pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
+pub use snippet::{html_snippet, looks_like_html};
 
 /// The priority given by `X-Priority`, `Importance` and `Priority` header
 /// values (#264): for clients that get the header values on their own, as
@@ -139,6 +140,14 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         if matches!(part.kind(), PartKind::Text) {
             // Invalid charsets fall back to lossy UTF-8 inside `text()`.
             if let Some(t) = part.text() {
+                // A `text/plain` part that holds an HTML document is turned
+                // into text like a `text/html` part, so the body and the
+                // snippet show no tags (#1232).
+                let t = if snippet::looks_like_html(&t) {
+                    snippet::html_to_lines(&t).into()
+                } else {
+                    t
+                };
                 text_plain.get_or_insert_with(String::new).push_str(&t);
             }
         }

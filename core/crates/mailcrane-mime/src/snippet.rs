@@ -33,6 +33,28 @@ pub fn snippet(text: &str) -> String {
     out
 }
 
+/// Whether `text` is an HTML document rather than plain text: after any
+/// leading whitespace (and a byte-order mark), it starts with `<html`,
+/// `<!doctype` or `<body`, in any case. Bulk senders label such a body
+/// `text/plain`, and some JMAP servers fill `preview` from it (#1232).
+pub fn looks_like_html(text: &str) -> bool {
+    let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let head = start
+        .chars()
+        .take(9)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["<html", "<!doctype", "<body"]
+        .iter()
+        .any(|tag| head.starts_with(tag))
+}
+
+/// The snippet of an HTML document: its visible text, one space between
+/// blocks (#391), as for a `text/html` body (#1232).
+pub fn html_snippet(html: &str) -> String {
+    snippet(&html_to_lines(html))
+}
+
 /// Block-level HTML tags whose start or end separates text (#391).
 const BLOCK_TAGS: [&str; 40] = [
     "p",
@@ -638,6 +660,28 @@ fn tidy_lines(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1232: only a body that starts as an HTML document counts as HTML.
+    #[test]
+    fn html_documents_are_recognised_by_their_start() {
+        for html in [
+            "<html><body>x",
+            "  \r\n<HTML> <BODY>",
+            "\u{feff}<!DOCTYPE html>",
+            "<Body bgcolor=white>",
+        ] {
+            assert!(looks_like_html(html), "{html:?}");
+        }
+        for text in [
+            "",
+            "Hello <b>",
+            "<ann@example.org> wrote:",
+            "<htm",
+            "x<html>",
+        ] {
+            assert!(!looks_like_html(text), "{text:?}");
+        }
+    }
 
     /// #440 review: newsletter layouts use these blocks too.
     #[test]
