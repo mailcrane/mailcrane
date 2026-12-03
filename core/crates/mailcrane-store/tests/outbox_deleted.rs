@@ -267,3 +267,38 @@ fn a_held_invite_reply_keeps_its_answer_until_it_is_purged() -> R {
     assert!(store.invite_reply(&k)?.is_none());
     Ok(())
 }
+
+#[test]
+fn answering_again_while_the_last_reply_is_held_keeps_the_answer_sent_before() -> R {
+    // Review on #1364: the held reply kept its row pending, so a new answer
+    // in the window found no sent answer to fall back to, and an Undo would
+    // have sent two answers.
+    let store = Store::open_in_memory()?;
+    let ann = account(&store, "ann@example.org")?;
+    let k = invite_key(ann);
+    let first = store
+        .insert_invite_reply(&k, 1, InviteAnswer::Accepted, &message(ann, 1), NOW)?
+        .ok_or("recorded")?;
+    assert!(store.claim_outbox(first)?);
+    store.outbox_sent(first, &[], NOW + 1)?;
+    let second = store
+        .insert_invite_reply(&k, 2, InviteAnswer::Declined, &message(ann, 2), NOW + 2)?
+        .ok_or("recorded")?;
+    store.hold_outbox(second, NOW + 3)?.ok_or("held")?;
+
+    let third = store
+        .insert_invite_reply(&k, 2, InviteAnswer::Tentative, &message(ann, 3), NOW + 4)?
+        .ok_or("recorded")?;
+    assert!(
+        !store.restore_outbox(second, NOW + 5, WINDOW)?,
+        "the held answer is gone"
+    );
+    // The new one taken back: the answer sent before is what stands.
+    store.take_outbox(third)?.ok_or("taken")?;
+    let row = store.invite_reply(&k)?.ok_or("the sent answer")?;
+    assert_eq!(
+        (row.sequence, row.answer, row.state),
+        (1, InviteAnswer::Accepted, InviteReplyState::Sent)
+    );
+    Ok(())
+}
