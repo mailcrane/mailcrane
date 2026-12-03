@@ -323,23 +323,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Stores List-Ids for messages of `folder` by UID.
-    pub fn set_list_ids(
-        &self,
-        folder: FolderId,
-        ids: &[(u32, Option<String>)],
-    ) -> Result<(), StoreError> {
-        let tx = self.write_tx()?;
-        for (uid, list_id) in ids {
-            tx.execute(
-                "UPDATE messages SET list_id = ?3 WHERE folder_id = ?1 AND uid = ?2",
-                params![folder.0, uid, list_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     /// The List-Id of a message.
     pub fn message_list_id(&self, id: MessageId) -> Result<Option<String>, StoreError> {
         Ok(self

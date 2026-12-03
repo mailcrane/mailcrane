@@ -498,10 +498,11 @@ impl<'a> FolderSyncer<'a> {
             if rows.is_empty() {
                 continue;
             }
-            self.store.upsert_message_headers(&rows)?;
             // List-Id, for rules (M4-09), and the sender's priority (#264), from the header
-            // lines fetched with the list: each block parsed once.
-            let mut list_ids: Vec<(u32, Option<String>)> = Vec::new();
+            // lines fetched with the list: each block parsed once. Written with the rows in
+            // one transaction (#1326): a row stored without its List-Id would never be
+            // fetched again, and a List-Id rule would miss it for good.
+            let mut list_ids: Vec<(u32, String)> = Vec::new();
             let mut priorities: Vec<(u32, mailcrane_store::Priority)> = Vec::new();
             for d in &fetched.messages {
                 let Some(uid) = d.uid else { continue };
@@ -513,19 +514,15 @@ impl<'a> FolderSyncer<'a> {
                     continue;
                 };
                 if let Some(l) = parsed.list_id {
-                    list_ids.push((uid, Some(l)));
+                    list_ids.push((uid, l));
                 }
                 match crate::convert_priority(parsed.priority) {
                     mailcrane_store::Priority::Normal => {}
                     p => priorities.push((uid, p)),
                 }
             }
-            if !list_ids.is_empty() {
-                self.store.set_list_ids(folder, &list_ids)?;
-            }
-            if !priorities.is_empty() {
-                self.store.set_priorities(folder, &priorities)?;
-            }
+            self.store
+                .store_header_batch(folder, &rows, &list_ids, &priorities)?;
             total = total.saturating_add(rows.len());
             self.listener
                 .on_event(CoreEvent::MessagesChanged { folder_id: folder });

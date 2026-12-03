@@ -228,24 +228,6 @@ impl Store {
         Ok(())
     }
 
-    /// Sets the priority of messages in `folder` by UID (#264), from the header lines fetched with
-    /// the list. Only non-normal ones need passing: a new row is normal.
-    pub fn set_priorities(
-        &self,
-        folder: FolderId,
-        priorities: &[(u32, crate::Priority)],
-    ) -> Result<(), StoreError> {
-        let tx = self.write_tx()?;
-        for (uid, priority) in priorities {
-            tx.execute(
-                "UPDATE messages SET priority = ?3 WHERE folder_id = ?1 AND uid = ?2",
-                params![folder.0, uid, priority.as_str()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
     /// cached-body state is kept.
     pub fn upsert_message_header(&self, m: &NewMessageHeader) -> Result<MessageId, StoreError> {
@@ -314,6 +296,42 @@ impl Store {
         let mut ids = Vec::with_capacity(headers.len());
         for h in headers {
             ids.push(self.upsert_message_header(h)?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Stores one batch of fetched headers in one transaction (#1326): upserts
+    /// `headers`, then sets the List-Ids (M4-09) and non-normal priorities (#264) of
+    /// messages of `folder` by UID. Either all of it is saved or, on error, none,
+    /// so a header is never left without the List-Id a rule needs. A batch with no
+    /// List-Id and no priority costs what [`Self::upsert_message_headers`] does.
+    /// Returns the row ids in the order of `headers`.
+    pub fn store_header_batch(
+        &self,
+        folder: FolderId,
+        headers: &[NewMessageHeader],
+        list_ids: &[(u32, String)],
+        priorities: &[(u32, crate::Priority)],
+    ) -> Result<Vec<MessageId>, StoreError> {
+        let tx = self.write_tx()?;
+        let mut ids = Vec::with_capacity(headers.len());
+        for h in headers {
+            ids.push(Self::upsert_header_in(&tx, h)?);
+        }
+        if !list_ids.is_empty() {
+            let mut set =
+                tx.prepare("UPDATE messages SET list_id = ?3 WHERE folder_id = ?1 AND uid = ?2")?;
+            for (uid, list_id) in list_ids {
+                set.execute(params![folder.0, uid, list_id])?;
+            }
+        }
+        if !priorities.is_empty() {
+            let mut set =
+                tx.prepare("UPDATE messages SET priority = ?3 WHERE folder_id = ?1 AND uid = ?2")?;
+            for (uid, priority) in priorities {
+                set.execute(params![folder.0, uid, priority.as_str()])?;
+            }
         }
         tx.commit()?;
         Ok(ids)
