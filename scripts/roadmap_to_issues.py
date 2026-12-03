@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sync_roadmap  # noqa: E402
+
 ROADMAP = Path(__file__).resolve().parent.parent / "ROADMAP.md"
 
 LABELS = {
@@ -161,8 +164,10 @@ def main():
                             "--jq", ".[].title", capture=True).split())
         existing_labels = {l["name"] for l in json.loads(
             gh("label", "list", "--limit", "200", "--json", "name", capture=True))}
-        existing_titles = {i["title"] for i in json.loads(
-            gh("issue", "list", "--state", "all", "--limit", "1000", "--json", "title", capture=True))}
+        # Only issues opened by someone with write access count (#1378): an
+        # outsider's "[M1-04] ..." issue must not stop the real one.
+        existing_titles = {i["title"] for _, i in sync_roadmap.roadmap_issues(
+            sync_roadmap.list_issues("number,title,author"), sync_roadmap.writers())}
 
     for name, (colour, desc) in LABELS.items():
         if name in existing_labels:
