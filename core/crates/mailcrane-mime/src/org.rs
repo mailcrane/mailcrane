@@ -48,7 +48,11 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// Suffix List on 3 Dec 2026 (version 2026-12-02_10-00-59_UTC).
 /// `amazonaws.com` isn't an entry there itself, but its tenant entries
 /// (`s3.amazonaws.com`, `*.compute-1.amazonaws.com` and more) all sit below
-/// it, so it stands for them; `run.app` stands for `*.run.app`.
+/// it, so it stands for them; `run.app` stands for `*.run.app`. The
+/// deeper single-depth suffixes the list names under `eu.org` (its country
+/// labels and `asso.eu.org`) and under `azurewebsites.net` (its region
+/// labels such as `eastus-01`) are here too, so `alice.be.eu.org` is a
+/// tenant of `be.eu.org`, while `alice.eu.org` keeps its subdomains.
 pub const HOSTING_SUFFIXES: &[&str] = &[
     "herokuapp.com",
     "azurewebsites.net",
@@ -74,24 +78,148 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "gb.net",
     "eu.org",
     "service.gov.uk",
+    "al.eu.org",
+    "asso.eu.org",
+    "at.eu.org",
+    "au.eu.org",
+    "be.eu.org",
+    "bg.eu.org",
+    "ca.eu.org",
+    "cd.eu.org",
+    "ch.eu.org",
+    "cn.eu.org",
+    "cy.eu.org",
+    "cz.eu.org",
+    "de.eu.org",
+    "dk.eu.org",
+    "edu.eu.org",
+    "ee.eu.org",
+    "es.eu.org",
+    "fi.eu.org",
+    "fr.eu.org",
+    "gr.eu.org",
+    "hr.eu.org",
+    "hu.eu.org",
+    "ie.eu.org",
+    "il.eu.org",
+    "in.eu.org",
+    "int.eu.org",
+    "is.eu.org",
+    "it.eu.org",
+    "jp.eu.org",
+    "kr.eu.org",
+    "lt.eu.org",
+    "lu.eu.org",
+    "lv.eu.org",
+    "me.eu.org",
+    "mk.eu.org",
+    "mt.eu.org",
+    "my.eu.org",
+    "net.eu.org",
+    "ng.eu.org",
+    "nl.eu.org",
+    "no.eu.org",
+    "nz.eu.org",
+    "pl.eu.org",
+    "pt.eu.org",
+    "ro.eu.org",
+    "ru.eu.org",
+    "se.eu.org",
+    "si.eu.org",
+    "sk.eu.org",
+    "tr.eu.org",
+    "uk.eu.org",
+    "us.eu.org",
+    "australiacentral-01.azurewebsites.net",
+    "australiacentral2-01.azurewebsites.net",
+    "australiaeast-01.azurewebsites.net",
+    "australiasoutheast-01.azurewebsites.net",
+    "austriaeast-01.azurewebsites.net",
+    "belgiumcentral-01.azurewebsites.net",
+    "brazilsouth-01.azurewebsites.net",
+    "brazilsoutheast-01.azurewebsites.net",
+    "canadacentral-01.azurewebsites.net",
+    "canadaeast-01.azurewebsites.net",
+    "centralindia-01.azurewebsites.net",
+    "centralus-01.azurewebsites.net",
+    "centraluseuap-01.azurewebsites.net",
+    "chilecentral-01.azurewebsites.net",
+    "denmarkeast-01.azurewebsites.net",
+    "eastasia-01.azurewebsites.net",
+    "eastasiastage-01.azurewebsites.net",
+    "eastus-01.azurewebsites.net",
+    "eastus2-01.azurewebsites.net",
+    "eastus2euap-01.azurewebsites.net",
+    "eastus3-01.azurewebsites.net",
+    "francecentral-01.azurewebsites.net",
+    "francesouth-01.azurewebsites.net",
+    "germanynorth-01.azurewebsites.net",
+    "germanywestcentral-01.azurewebsites.net",
+    "indiasouthcentral-01.azurewebsites.net",
+    "indonesiacentral-01.azurewebsites.net",
+    "israelcentral-01.azurewebsites.net",
+    "israelnorthwest-01.azurewebsites.net",
+    "italynorth-01.azurewebsites.net",
+    "japaneast-01.azurewebsites.net",
+    "japanwest-01.azurewebsites.net",
+    "jioindiacentral-01.azurewebsites.net",
+    "jioindiawest-01.azurewebsites.net",
+    "koreacentral-01.azurewebsites.net",
+    "koreasouth-01.azurewebsites.net",
+    "malaysiawest-01.azurewebsites.net",
+    "mexicocentral-01.azurewebsites.net",
+    "newzealandnorth-01.azurewebsites.net",
+    "northcentralus-01.azurewebsites.net",
+    "northcentralusstage-01.azurewebsites.net",
+    "northeastus5-01.azurewebsites.net",
+    "northeurope-01.azurewebsites.net",
+    "norwayeast-01.azurewebsites.net",
+    "norwaywest-01.azurewebsites.net",
+    "polandcentral-01.azurewebsites.net",
+    "qatarcentral-01.azurewebsites.net",
+    "southafricanorth-01.azurewebsites.net",
+    "southafricawest-01.azurewebsites.net",
+    "southcentralus-01.azurewebsites.net",
+    "southcentralus2-01.azurewebsites.net",
+    "southeastasia-01.azurewebsites.net",
+    "southeastus5-01.azurewebsites.net",
+    "southindia-01.azurewebsites.net",
+    "spaincentral-01.azurewebsites.net",
+    "swedencentral-01.azurewebsites.net",
+    "swedensouth-01.azurewebsites.net",
+    "switzerlandnorth-01.azurewebsites.net",
+    "switzerlandwest-01.azurewebsites.net",
+    "taiwannorth-01.azurewebsites.net",
+    "taiwannorthwest-01.azurewebsites.net",
+    "uaecentral-01.azurewebsites.net",
+    "uaenorth-01.azurewebsites.net",
+    "uksouth-01.azurewebsites.net",
+    "ukwest-01.azurewebsites.net",
+    "westcentralus-01.azurewebsites.net",
+    "westeurope-01.azurewebsites.net",
+    "westindia-01.azurewebsites.net",
+    "westus-01.azurewebsites.net",
+    "westus2-01.azurewebsites.net",
+    "westus3-01.azurewebsites.net",
 ];
 
 /// Hosting suffixes whose tenants can sit more than one label below them,
 /// because the Public Suffix List names deeper suffixes there too
 /// (`*.run.app`, `s3.us-east-1.amazonaws.com`, `us-east-1.elasticbeanstalk.com`,
-/// `*.compute.herokuapp.com`, `*.r.appspot.com`, `asso.eu.org`). Below one of
-/// these we can't tell where a tenant starts, so every host is apart: the
-/// sender checks treat each host as its own organisation, and an entered
-/// host covers only itself (#1191). Each sits at or under an entry in
-/// [`HOSTING_SUFFIXES`].
+/// `*.compute.herokuapp.com`, `*.r.appspot.com`, `*.p.azurewebsites.net`)
+/// that we don't list one by one. Below one of these we can't tell where a
+/// tenant starts, so every host is apart: the sender checks treat each host
+/// as its own organisation, and an entered host covers only itself (#1191).
+/// Each sits at or under an entry in [`HOSTING_SUFFIXES`]. `eu.org` and
+/// `azurewebsites.net` aren't here: their deeper suffixes are listed in
+/// [`HOSTING_SUFFIXES`] (#1250 review).
 pub const NESTED_HOSTING_SUFFIXES: &[&str] = &[
     "compute.herokuapp.com",
-    "azurewebsites.net",
+    "p.azurewebsites.net",
     "amazonaws.com",
     "elasticbeanstalk.com",
     "r.appspot.com",
     "run.app",
-    "eu.org",
 ];
 
 /// Whether `d` (lowercase, no trailing dot) sits strictly below a suffix in
@@ -116,14 +244,16 @@ pub fn hosting_suffix_of(d: &str) -> Option<&'static str> {
 
 /// Whether `host` (any case, one trailing dot allowed) is itself a public
 /// suffix we list: a TLD in [`SINGLE_LABEL_TLDS`], a suffix in
-/// [`TWO_LABEL_SUFFIXES`] or a hosting suffix in [`HOSTING_SUFFIXES`].
-/// Entering one never covers the names below it (#1191).
+/// [`TWO_LABEL_SUFFIXES`] or a hosting suffix in [`HOSTING_SUFFIXES`] or
+/// [`NESTED_HOSTING_SUFFIXES`]. Entering one never covers the names below
+/// it (#1191).
 pub fn is_listed_suffix(host: &str) -> bool {
     let d = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     let d = d.as_str();
     SINGLE_LABEL_TLDS.contains(&d)
         || TWO_LABEL_SUFFIXES.contains(&d)
         || HOSTING_SUFFIXES.contains(&d)
+        || NESTED_HOSTING_SUFFIXES.contains(&d)
 }
 
 /// The registrable domain of `host`, lowercase and without a trailing dot,
@@ -312,11 +442,10 @@ mod org_tests {
         /// domain, however deep.
         #[test]
         fn nothing_under_a_hosting_suffix_is_registrable(
-            i in 0usize..64,
+            s in proptest::sample::select(HOSTING_SUFFIXES),
             a in "[a-z0-9]{1,12}",
             x in "[a-z0-9]{1,12}",
         ) {
-            let s = HOSTING_SUFFIXES[i % HOSTING_SUFFIXES.len()];
             let host = format!("{x}.{a}.{s}");
             proptest::prop_assert_eq!(known_registrable_domain(&host), None);
         }

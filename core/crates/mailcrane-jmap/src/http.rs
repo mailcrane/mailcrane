@@ -591,6 +591,34 @@ mod tests {
             "https://x.s3.amazonaws.com/",
             "https://y.s3.amazonaws.com/"
         ));
+        // #1250 review: a tenant directly under eu.org or azurewebsites.net
+        // keeps its subdomains; the deeper suffixes the PSL names there
+        // stay apart.
+        assert!(yes(
+            "https://alice.eu.org/.well-known/jmap",
+            "https://jmap.alice.eu.org/"
+        ));
+        assert!(!yes(
+            "https://alice.be.eu.org/",
+            "https://mallory.be.eu.org/"
+        ));
+        assert!(!yes("https://be.eu.org/", "https://alice.be.eu.org/"));
+        assert!(yes(
+            "https://alice.azurewebsites.net/",
+            "https://api.alice.azurewebsites.net/"
+        ));
+        assert!(!yes(
+            "https://alice.eastus-01.azurewebsites.net/",
+            "https://mallory.eastus-01.azurewebsites.net/"
+        ));
+        assert!(!yes(
+            "https://p.azurewebsites.net/",
+            "https://x.p.azurewebsites.net/"
+        ));
+        assert!(!yes(
+            "https://a.x.p.azurewebsites.net/",
+            "https://b.a.x.p.azurewebsites.net/"
+        ));
         // A path-style bucket URL never covers another tenant's bucket host.
         assert!(!yes(
             "https://s3.us-east-1.amazonaws.com/alice/.well-known/jmap",
@@ -646,12 +674,11 @@ mod tests {
         /// gets a.S's credentials, and x.a.S always does.
         #[test]
         fn tenants_of_a_hosting_suffix_are_apart(
-            i in 0usize..64,
+            s in proptest::sample::select(crate::org::HOSTING_SUFFIXES),
             a in "[a-z0-9]{1,12}",
             b in "[a-z0-9]{1,12}",
             x in "[a-z0-9]{1,12}",
         ) {
-            let s = crate::org::HOSTING_SUFFIXES[i % crate::org::HOSTING_SUFFIXES.len()];
             // `s3` under `amazonaws.com` is a listed suffix itself.
             let tenant = format!("{a}.{s}");
             proptest::prop_assume!(!crate::org::is_listed_suffix(&tenant));

@@ -950,6 +950,26 @@ fn tenants_of_a_hosting_suffix_are_separate_organisations() {
     ));
     assert!(dkim_aligned("alice.eu.org", "alice.eu.org"));
     assert!(!dkim_aligned("alice.asso.eu.org", "bob.asso.eu.org"));
+    // #1250 review: eu.org and azurewebsites.net nest only the labels the
+    // PSL lists, so a tenant directly under them keeps its subdomains.
+    assert_eq!(org_domain("lists.alice.eu.org"), "alice.eu.org");
+    assert!(dkim_aligned("alice.eu.org", "news.lists.alice.eu.org"));
+    assert!(!dkim_aligned("mallory.eu.org", "alice.eu.org"));
+    assert_eq!(org_domain("x.alice.be.eu.org"), "alice.be.eu.org");
+    assert!(!dkim_aligned("bob.be.eu.org", "alice.be.eu.org"));
+    assert_eq!(
+        org_domain("scm.alice.azurewebsites.net"),
+        "alice.azurewebsites.net"
+    );
+    assert!(!dkim_aligned(
+        "bob.eastus-01.azurewebsites.net",
+        "alice.eastus-01.azurewebsites.net"
+    ));
+    assert!(!dkim_aligned(
+        "b.x.p.azurewebsites.net",
+        "a.x.p.azurewebsites.net"
+    ));
+    assert!(!dkim_aligned("p.azurewebsites.net", "p.azurewebsites.net"));
     assert_eq!(org_domain("a.service.gov.uk"), "a.service.gov.uk");
     assert_eq!(org_domain("herokuapp.com"), "herokuapp.com");
     assert_eq!(org_domain("a.evilherokuapp.com"), "evilherokuapp.com");

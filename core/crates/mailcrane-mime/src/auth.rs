@@ -371,6 +371,10 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   unsubscribe isn't offered (it checks DKIM alignment only), and link text
 ///   `www.id.me` over `account.id.me`, or a From name `id.me` on
 ///   `mail.id.me`, raises a warning.
+/// - Also fail closed: below a nested hosting suffix every host is its own
+///   organisation, so link text `b.s3.amazonaws.com` over
+///   `b.s3.us-west-2.amazonaws.com`, or a From name naming one Cloud Run
+///   host on another, raises a warning even when one tenant owns both.
 ///
 /// JMAP credentials use the stricter [`crate::org::known_registrable_domain`].
 pub fn org_domain(domain: &str) -> String {
@@ -407,9 +411,8 @@ pub fn org_domain(domain: &str) -> String {
 /// public suffix never aligns, a shared hosting suffix included (#1191).
 pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     let (d, f) = (org_domain(dkim_domain), org_domain(from_domain));
-    let is_suffix = |o: &str| {
-        !o.contains('.') || is_multi_part_suffix(o) || crate::org::HOSTING_SUFFIXES.contains(&o)
-    };
+    let is_suffix =
+        |o: &str| !o.contains('.') || is_multi_part_suffix(o) || crate::org::is_listed_suffix(o);
     !d.is_empty() && d == f && !is_suffix(&d)
 }
 
@@ -545,7 +548,7 @@ pub fn trusted_results_with<'a>(
     // registrants, never one provider (#1167, #1191).
     if !provider.contains('.')
         || is_multi_part_suffix(&provider)
-        || crate::org::HOSTING_SUFFIXES.contains(&provider.as_str())
+        || crate::org::is_listed_suffix(&provider)
     {
         return None;
     }
