@@ -125,7 +125,7 @@ $mcpDir = Join-Path $tmp 'mcp dir with spaces'
 New-Item -ItemType Directory -Force -Path $mcpDir | Out-Null
 $projectMcpFile = Join-Path $mcpDir '.mcp.json'
 [IO.File]::WriteAllText($projectMcpFile, '{"mcpServers":{"other":{"command":"x","args":["y"]},"synapse":{"type":"stdio","command":"node","args":["C:/S/client/index.js","--project","mailcrane","--developer","mailbot"],"env":{"SYNAPSE_HOME":"C:/S"}}}}', $utf8)
-$expectChannels = @{ lead = 'all'; dev1 = 'code,build,tasks,alerts,dev1'; review = 'code,review,alerts'; qa = 'qa,build,alerts'
+$expectChannels = @{ lead = 'all'; dev1 = 'code,build,tasks,alerts,dev1,dev2,dev3'; review = 'code,review,alerts'; qa = 'qa,build,alerts'
     dev2 = 'code,build,tasks,alerts,dev2'; dev3 = 'code,build,tasks,alerts,dev3'; docs = 'code,build,tasks,alerts,qa,docs'
     spec = 'tasks,alerts,spec'; coach = 'all' }
 foreach ($seat in $expectChannels.Keys) {
