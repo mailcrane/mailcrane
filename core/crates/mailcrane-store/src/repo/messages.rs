@@ -376,6 +376,10 @@ impl Store {
             for uid in expunged {
                 changed = changed.saturating_add(delete.execute(params![folder.0, uid])?);
             }
+            // What was hidden in the folder goes with a message's last row (#1156).
+            if !expunged.is_empty() {
+                super::pending_ops::forget_hidden_without_rows(&tx, folder)?;
+            }
             let mut update = tx.prepare(&format!(
                 "UPDATE messages SET seen = ?3, flagged = ?4, answered = ?5, draft = ?6,                  deleted = ?7, keywords_json = ?8                  WHERE folder_id = ?1 AND uid = ?2 AND (seen IS NOT ?3 OR flagged IS NOT ?4                  OR answered IS NOT ?5 OR draft IS NOT ?6 OR deleted IS NOT ?7                  OR keywords_json IS NOT ?8) \
                  AND NOT {HAS_QUEUED_OP}"

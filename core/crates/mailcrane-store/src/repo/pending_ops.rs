@@ -265,24 +265,28 @@ fn apply_and_queue_in_tx(
     now: i64,
     due: i64,
 ) -> Result<Option<OpId>, StoreError> {
-    // A clear records, per message, whether the colour was kept on this device
-    // and its Message-ID, so a cancel, an Undo or a refusal can put it back
-    // (#999). Worked out for every message before any row changes: copies of
-    // one message share the kept copy, and the first change drops it for all
-    // (#1027 review). A copy whose clear is already queued inherits its record.
-    // Where the keyword was, too (#1053): an Undo or a refusal of the clear
-    // puts it back in the server mirror only if it was there.
+    // A clear records, per message, whether its row showed the colour kept on
+    // this device and its Message-ID, so a cancel, an Undo or a refusal can put
+    // it back on that row (#999, #1156). Worked out for every message before
+    // any row changes (#1027 review). Where the keyword was, too (#1053): an
+    // Undo or a refusal of the clear puts it back in the server mirror only if
+    // it was there. A set records whether its folder hid the kept copy, which
+    // it shows again: an Undo of the set hides it again (#1156).
     let mut records: Vec<(bool, Option<String>, bool)> = Vec::with_capacity(messages.len());
     for m in messages {
         records.push(match kind {
-            OpKind::RemoveKeyword(label) => {
+            OpKind::RemoveKeyword(label) => (
+                kept_on_device(tx, folder, *m, label)?,
+                row_header(tx, folder, *m)?,
+                in_mirror(tx, folder, *m, label)?,
+            ),
+            OpKind::AddKeyword(label) => {
                 let header = row_header(tx, folder, *m)?;
-                let kept = kept_on_device(tx, folder, *m, label)?
-                    || match &header {
-                        Some(h) => sibling_kept(tx, account, h, label)?,
-                        None => false,
-                    };
-                (kept, header, in_mirror(tx, folder, *m, label)?)
+                let hidden = match &header {
+                    Some(h) => show_hidden_copy(tx, account.0, h, folder, label)?,
+                    None => false,
+                };
+                (hidden, header, true)
             }
             _ => (false, None, true),
         });
@@ -462,7 +466,7 @@ fn local_colour_in_session(
     };
     match header.filter(|h| !h.is_empty()) {
         Some(header) => {
-            local_colour_by_header(tx, account, &header, label, on)?;
+            local_colour_by_header(tx, account, &header, folder, label, on)?;
             if let (true, Some(session)) = (on, session) {
                 tx.execute(
                     &format!(
@@ -520,9 +524,101 @@ fn session_of(column: &str, label: ColourLabel) -> String {
     )
 }
 
-/// Keeps (`on`) or drops `label` on this device for the message with Message-ID
-/// `header` in `account`: in `local_colours`, and on every row of it (#999).
+/// Shows (`on`) or hides `label` from the copy kept on this device for the message with
+/// Message-ID `header` in `account`, on its rows in `folder` only (#1156): the copy is shared by
+/// Message-ID (#999), and each folder's rows show what the user last chose there.
+///
+/// Shown: the shared copy gets the label if it lacked it, hidden in every other folder (none
+/// showed it), and this folder's hide goes. Hidden: while a row in another folder still shows the
+/// shared copy, this folder hides it; on the last folder showing it, the label leaves the shared
+/// copy and every hide of it goes ([`drop_shared`]).
 fn local_colour_by_header(
+    tx: &Transaction<'_>,
+    account: i64,
+    header: &str,
+    folder: FolderId,
+    label: ColourLabel,
+    on: bool,
+) -> Result<(), StoreError> {
+    let keyword = label.keyword().to_ascii_lowercase();
+    let shared = shared_has(tx, account, header, label)?;
+    if on {
+        if !shared {
+            set_shared(tx, account, header, label, true)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO local_colour_hidden \
+                 (account_id, folder_id, message_id_header, label) \
+                 SELECT DISTINCT ?1, m.folder_id, ?2, ?4 FROM messages m \
+                 JOIN folders f ON f.id = m.folder_id \
+                 WHERE f.account_id = ?1 AND m.message_id_header = ?2 AND m.folder_id <> ?3",
+                params![account, header, folder.0, keyword],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM local_colour_hidden WHERE account_id = ?1 AND folder_id = ?3 \
+             AND message_id_header = ?2 AND label = ?4",
+            params![account, header, folder.0, keyword],
+        )?;
+        return materialize(tx, account, header);
+    }
+    let elsewhere: bool = shared
+        && tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE f.account_id = ?1 AND m.message_id_header = ?2 AND m.folder_id <> ?3 \
+             AND NOT EXISTS (SELECT 1 FROM local_colour_hidden x WHERE x.account_id = ?1 \
+               AND x.folder_id = m.folder_id AND x.message_id_header = ?2 AND x.label = ?4))",
+            params![account, header, folder.0, keyword],
+            |r| r.get(0),
+        )?;
+    if !elsewhere {
+        return drop_shared(tx, account, header, label);
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO local_colour_hidden \
+         (account_id, folder_id, message_id_header, label) VALUES (?1, ?3, ?2, ?4)",
+        params![account, header, folder.0, keyword],
+    )?;
+    materialize(tx, account, header)
+}
+
+/// Drops `label` from the copy kept on this device for `header` in `account`, and every hide of
+/// it (#1156): nothing is left to hide.
+fn drop_shared(
+    tx: &Transaction<'_>,
+    account: i64,
+    header: &str,
+    label: ColourLabel,
+) -> Result<(), StoreError> {
+    set_shared(tx, account, header, label, false)?;
+    tx.execute(
+        "DELETE FROM local_colour_hidden WHERE account_id = ?1 AND message_id_header = ?2 \
+         AND label = ?3",
+        params![account, header, label.keyword().to_ascii_lowercase()],
+    )?;
+    materialize(tx, account, header)
+}
+
+/// Whether the copy kept on this device for `header` in `account` holds `label`.
+fn shared_has(
+    tx: &Transaction<'_>,
+    account: i64,
+    header: &str,
+    label: ColourLabel,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(keywords_json) \
+             THEN keywords_json ELSE '[]' END) WHERE lower(value) = lower(?3)) \
+             FROM local_colours WHERE account_id = ?1 AND message_id_header = ?2",
+            params![account, header, label.keyword()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Adds (`on`) or removes `label` in the copy kept on this device for `header` in `account`.
+fn set_shared(
     tx: &Transaction<'_>,
     account: i64,
     header: &str,
@@ -534,16 +630,48 @@ fn local_colour_by_header(
         params![account, header],
     )?;
     tx.execute(
-    &format!(
-        "UPDATE local_colours SET keywords_json = {}                      WHERE account_id = ?1 AND message_id_header = ?2",
-        json_list_with("keywords_json", on).replace("?4", "?3")
-    ),
-    params![account, header, label.keyword()],
-)?;
+        &format!(
+            "UPDATE local_colours SET keywords_json = {} \
+             WHERE account_id = ?1 AND message_id_header = ?2",
+            json_list_with("keywords_json", on).replace("?4", "?3")
+        ),
+        params![account, header, label.keyword()],
+    )?;
+    Ok(())
+}
+
+/// What every row of `header` in `account` shows from the copy kept on this device, written to
+/// its `local_keywords_json` (#1156): the shared copy, less what is hidden in the row's folder.
+/// The one place it's worked out (with 0041's trigger, for a row that arrives): the list and
+/// thread rows, the open message, `label:` search and the FFI rows all read that column.
+fn materialize(tx: &Transaction<'_>, account: i64, header: &str) -> Result<(), StoreError> {
     tx.execute(
-    "UPDATE messages SET local_keywords_json = (SELECT keywords_json FROM local_colours                  WHERE account_id = ?1 AND message_id_header = ?2)                  WHERE message_id_header = ?2 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
-    params![account, header],
-)?;
+        "UPDATE messages SET local_keywords_json = coalesce((SELECT json_group_array(j.value) \
+         FROM local_colours lc JOIN json_each(CASE WHEN json_valid(lc.keywords_json) \
+           THEN lc.keywords_json ELSE '[]' END) j \
+         WHERE lc.account_id = ?1 AND lc.message_id_header = ?2 \
+           AND NOT EXISTS (SELECT 1 FROM local_colour_hidden x WHERE x.account_id = ?1 \
+             AND x.folder_id = messages.folder_id AND x.message_id_header = ?2 \
+             AND x.label = lower(j.value))), '[]') \
+         WHERE message_id_header = ?2 AND folder_id IN (SELECT id FROM folders WHERE account_id = ?1)",
+        params![account, header],
+    )?;
+    Ok(())
+}
+
+/// Forgets what is hidden in `folder` for a message with no row left there (#1156): it was
+/// deleted or expunged from the folder. A row that only replaces another (a folder reset, a
+/// move back) keeps the hide, as the shared copy is kept.
+pub(crate) fn forget_hidden_without_rows(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM local_colour_hidden WHERE folder_id = ?1 AND NOT EXISTS \
+         (SELECT 1 FROM messages m WHERE m.folder_id = ?1 \
+          AND m.message_id_header = local_colour_hidden.message_id_header)",
+        params![folder.0],
+    )?;
     Ok(())
 }
 
@@ -623,8 +751,9 @@ impl Store {
         &self,
         folder: FolderId,
     ) -> Result<Vec<KeptCandidate>, StoreError> {
-        const VALID: &str =
-            "CASE WHEN json_valid(m.local_keywords_json) THEN m.local_keywords_json ELSE '[]' END";
+        // The shared copy for a row with a Message-ID, even where its folder hides it (#1156):
+        // a copy hidden on every row left is still to be proven and dropped.
+        const VALID: &str = "CASE WHEN lc.message_id_header IS NOT NULL              THEN (CASE WHEN json_valid(lc.keywords_json) THEN lc.keywords_json ELSE '[]' END)              WHEN json_valid(m.local_keywords_json) THEN m.local_keywords_json ELSE '[]' END";
         // #1154 review 7: the keyword lists are read once, not once per label. Each row comes
         // back once per colour it keeps, with that colour's keeping sessions; they're grouped by
         // label below, in the same order as before.
@@ -710,9 +839,7 @@ impl Store {
             return Ok(false);
         }
         match &candidate.header {
-            Some(header) => {
-                local_colour_by_header(&tx, candidate.account.0, header, candidate.label, false)?
-            }
+            Some(header) => drop_shared(&tx, candidate.account.0, header, candidate.label)?,
             None => {
                 for row in &candidate.rows {
                     let m = OpMessage {
@@ -873,23 +1000,36 @@ fn row_header(
     Ok(header.flatten().filter(|h| !h.is_empty()))
 }
 
-/// The untried clears of `label` in `account` for the message with
-/// Message-ID `header`, as `(op, message)`, with what each recorded kept.
-const KEPT_CLEARS: &str = "FROM pending_op_messages pm JOIN pending_ops o ON o.id = pm.op_id \
-     WHERE o.account_id = ?1 AND pm.kept_header = ?2 AND o.kind = 'keyword_remove' \
-     AND o.keyword = ?3 AND o.attempts = 0 AND o.step = 0";
-
-/// Whether a queued clear of `label` on a copy of `header` recorded the colour
-/// as kept on this device (#1027 review).
-fn sibling_kept(
+/// A set on a row in `folder` shows the copy kept on this device again there (#1156): drops the
+/// folder's hide of `label` for `header`. Returns whether there was one, for an Undo of the set.
+fn show_hidden_copy(
     tx: &Transaction<'_>,
-    account: AccountId,
+    account: i64,
     header: &str,
+    folder: FolderId,
     label: ColourLabel,
 ) -> Result<bool, StoreError> {
+    let n = tx.execute(
+        "DELETE FROM local_colour_hidden WHERE account_id = ?1 AND folder_id = ?3 \
+         AND message_id_header = ?2 AND label = ?4",
+        params![
+            account,
+            header,
+            folder.0,
+            label.keyword().to_ascii_lowercase()
+        ],
+    )?;
+    if n > 0 {
+        materialize(tx, account, header)?;
+    }
+    Ok(n > 0)
+}
+
+/// The account a queued op belongs to.
+fn op_account(tx: &Transaction<'_>, op: i64) -> Result<i64, StoreError> {
     Ok(tx.query_row(
-        &format!("SELECT EXISTS (SELECT 1 {KEPT_CLEARS} AND pm.kept_here = 1)"),
-        params![account.0, header, label.keyword()],
+        "SELECT account_id FROM pending_ops WHERE id = ?1",
+        params![op],
         |r| r.get(0),
     )?)
 }
@@ -905,6 +1045,7 @@ fn revert_local(
 ) -> Result<bool, StoreError> {
     // Undoing a colour that was set: only the server's keywords go back. A copy kept on the phone
     // from before stays (#944 review); clearing it is for a real removal, not an undo.
+    // A folder that hid the kept copy before the set hides it again (#1156).
     if let OpKind::AddKeyword(label) = kind {
         let n = tx.execute(
             &format!(
@@ -913,6 +1054,21 @@ fn revert_local(
             ),
             params![m.message_id.0, folder.0, m.uid, label.keyword()],
         )?;
+        let (was_hidden, header, _) = op_record(tx, op, m.message_id)?;
+        if let (true, Some(header)) = (was_hidden, header) {
+            let account = op_account(tx, op)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO local_colour_hidden \
+                 (account_id, folder_id, message_id_header, label) VALUES (?1, ?3, ?2, ?4)",
+                params![
+                    account,
+                    header,
+                    folder.0,
+                    label.keyword().to_ascii_lowercase()
+                ],
+            )?;
+            materialize(tx, account, &header)?;
+        }
         return Ok(n > 0);
     }
     // Undoing a clear (Undo, or the server refused it): the server's keyword
@@ -936,13 +1092,11 @@ fn revert_local(
         };
         if kept_here {
             match kept_header {
+                // On this row's folder only (#1156): a sibling that hides it, or whose clear
+                // dropped the shared copy, keeps it hidden.
                 Some(header) => {
-                    let account: i64 = tx.query_row(
-                        "SELECT account_id FROM pending_ops WHERE id = ?1",
-                        params![op],
-                        |r| r.get(0),
-                    )?;
-                    local_colour_by_header(tx, account, &header, label, true)?;
+                    let account = op_account(tx, op)?;
+                    local_colour_by_header(tx, account, &header, folder, label, true)?;
                 }
                 None if back => local_colour_in(tx, folder, m, label, true)?,
                 None => {}
@@ -1223,6 +1377,10 @@ impl Store {
     /// messages back with their new UIDs).
     pub fn complete_op(&self, op: OpId, remove_messages: bool) -> Result<(), StoreError> {
         let tx = self.write_tx()?;
+        let expunged_from = match op_folder(&tx, op)? {
+            Some((OpKind::Expunge, folder)) if remove_messages => Some(folder),
+            _ => None,
+        };
         if remove_messages {
             // Only rows that are still those messages (#503).
             tx.execute(
@@ -1232,6 +1390,10 @@ impl Store {
                     AND pm.uid = messages.uid AND o.folder_id = messages.folder_id)",
                 params![op.0],
             )?;
+        }
+        // Deleted for good: what was hidden there goes with its last row (#1156).
+        if let Some(folder) = expunged_from {
+            forget_hidden_without_rows(&tx, folder)?;
         }
         delete_op(&tx, op)?;
         tx.commit()?;

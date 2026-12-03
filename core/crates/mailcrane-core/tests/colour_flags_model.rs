@@ -12,7 +12,12 @@
 //! - **I3** an upgrade keeps every copy (I2 then covers every later drop);
 //! - **I4** liveness: after two later full syncs, a copy the server holds for good on every row is
 //!   gone, and a remote clear then shows;
-//! - **I5** Undo or a refusal of a clear restores exactly where the label was (#1053).
+//! - **I5** Undo or a refusal of a clear restores exactly where the label was (#1053), row by
+//!   row, shared copies included (#1156): the row it was on shows it again as it did, and no
+//!   other row changes;
+//! - **I7** a colour the user restored with an Undo stays shown on that row until the user
+//!   changes it there, or another client changes it (#1156): a sibling's clear, queued or
+//!   replayed, doesn't take it away.
 //!
 //! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
 //! the step kinds); `PROPTEST_CASES` overrides it, for a long soak.
@@ -100,6 +105,36 @@ impl Step {
     }
 }
 
+/// One step, or a short run biased towards what a copy shared by Message-ID gets wrong
+/// (#1156): "clear A, clear B, Undo A", "clear A, Undo A, clear B" and "clear A, set B", with
+/// A and B the two rows of the shared message in either order.
+fn chunk() -> impl Strategy<Value = Vec<Step>> {
+    let pair = (any::<bool>(), 0..LABELS.len()).prop_map(|(swap, l)| {
+        let (a, b) = if swap { (1, 0) } else { (0, 1) };
+        (a, b, l)
+    });
+    prop_oneof![
+        12 => step().prop_map(|s| vec![s]),
+        1 => pair.clone().prop_map(|(a, b, l)| vec![
+            Step::LocalSet(a, l),
+            Step::LocalClear(a, l),
+            Step::LocalClear(b, l),
+            Step::Undo(a),
+        ]),
+        1 => pair.clone().prop_map(|(a, b, l)| vec![
+            Step::LocalSet(a, l),
+            Step::LocalClear(a, l),
+            Step::Undo(a),
+            Step::LocalClear(b, l),
+        ]),
+        1 => pair.prop_map(|(a, b, l)| vec![
+            Step::LocalSet(a, l),
+            Step::LocalClear(a, l),
+            Step::LocalSet(b, l),
+        ]),
+    ]
+}
+
 fn step() -> impl Strategy<Value = Step> {
     let row = 0..ROWS.len();
     let label = 0..LABELS.len();
@@ -143,7 +178,11 @@ fn case() -> impl Strategy<Value = Case> {
         0u8..3,
         prop::option::weighted(0.25, 0usize..10),
         prop::bool::weighted(0.25),
-        prop::collection::vec(step(), 1..40),
+        prop::collection::vec(chunk(), 1..30).prop_map(|chunks| {
+            let mut steps: Vec<Step> = chunks.into_iter().flatten().collect();
+            steps.truncate(40);
+            steps
+        }),
     )
         .prop_map(
             |(session_only, bump, mode, upgrade_at, refuse_archive_reads, steps)| Case {
@@ -172,9 +211,10 @@ struct Op {
 #[derive(Debug, Clone, Copy)]
 struct Before {
     mirror: bool,
+    /// The row's own view of the copy kept on this device (#1156).
     kept: bool,
-    /// A sibling copy's clear of this colour was already queued: the shared copy was dropped by it.
-    sibling_clear: bool,
+    /// What the row showed.
+    shown: bool,
 }
 
 struct Harness {
@@ -397,6 +437,17 @@ impl Harness {
         mailcrane_core::flags::has_colour_flag(&header.details.keywords_json, LABELS[label])
     }
 
+    /// The row's own view of the copy kept on this device (#1156): the shared copy less what is
+    /// hidden on this row.
+    fn kept_on_row(&self, row: usize, label: usize) -> bool {
+        let header = self
+            .store()
+            .get_message_header(self.ids[row])
+            .expect("read")
+            .expect("row");
+        mailcrane_core::flags::has_colour_flag(&header.local_keywords_json, LABELS[label])
+    }
+
     fn shown(&self, row: usize, label: usize) -> bool {
         let header = self
             .store()
@@ -515,12 +566,21 @@ impl Harness {
                  ALTER TABLE outbox DROP COLUMN draft_message_id;
                  ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
                  ALTER TABLE outbox DROP COLUMN draft_server_uid;
+                 ALTER TABLE local_colour_hidden RENAME TO hidden_kept_aside;
                  PRAGMA user_version = 37;",
             )
             .expect("back to v37");
         }
         self.store = Some(Store::open(db_path(self.dir.path())).expect("migrates"));
-        self.db = Some(rusqlite::Connection::open(db_path(self.dir.path())).expect("db"));
+        let db = rusqlite::Connection::open(db_path(self.dir.path())).expect("db");
+        // A real v37 database has no hidden copies (0041, #1156); the model's own come back as
+        // they were, so the later steps' invariants still hold.
+        db.execute_batch(
+            "INSERT INTO local_colour_hidden SELECT * FROM hidden_kept_aside;
+             DROP TABLE hidden_kept_aside;",
+        )
+        .expect("hidden copies back");
+        self.db = Some(db);
     }
 }
 
@@ -545,6 +605,8 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
     // What each queued clear found, by op id.
     let mut clears: BTreeMap<i64, (usize, usize, Before)> = BTreeMap::new();
     let mut sets: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+    // I7: (row, label) the user brought back with an Undo of a clear, and hasn't changed since.
+    let mut restored: BTreeSet<(usize, usize)> = BTreeSet::new();
     let forget_group = |intent: &mut BTreeMap<(usize, usize), bool>, row: usize, label: usize| {
         for r in group(row) {
             if r != row {
@@ -579,10 +641,11 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
         match step.clone() {
             Step::LocalSet(row, label) | Step::LocalClear(row, label) => {
                 let on = matches!(step, Step::LocalSet(..));
+                restored.remove(&(row, label));
                 let before = Before {
                     mirror: h.mirror(row, label),
-                    kept: h.kept(row, label).0,
-                    sibling_clear: sibling_clear_queued(&h, row, label),
+                    kept: h.kept_on_row(row, label),
+                    shown: h.shown(row, label),
                 };
                 // A set on a row that already shows the colour states no new intent: the app
                 // shows it as set, so the user could only clear it.
@@ -614,7 +677,10 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                     .into_iter()
                     .filter(|o| o.message == h.ids[row].0)
                     .max_by_key(|o| o.id);
+                let shown_before: Vec<[bool; 2]> =
+                    (0..3).map(|r| [h.shown(r, 0), h.shown(r, 1)]).collect();
                 if h.store().cancel_queued(h.ids[row]).ok().flatten().is_some() {
+                    restored.retain(|&(r, _)| r != row);
                     if let Some(op) = newest {
                         if let Some((r, l, before)) = clears.remove(&op.id) {
                             intent.remove(&(r, l));
@@ -623,21 +689,31 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                                 before.mirror,
                                 "I5: Undo of a clear restores the mirror as it was"
                             );
-                            // Narrowed for #1112 (the lead's decision): for a copy shared with a
-                            // sibling whose clear of this colour is queued, now or when this clear
-                            // was made, "the kept copy as it was" isn't defined per clear: this
-                            // Undo brings the shared copy back (#1027's inherited `kept_here`),
-                            // showing on the sibling the user cleared until that clear replays.
-                            // Pre-existing on main and kept as is by the lead's decision on #1129
-                            // (restoring loses nothing; not restoring would lose the colour the
-                            // user brought back): a per-row override of the shared copy, its own
-                            // follow-up issue, is what lets this check run un-narrowed.
-                            if !before.sibling_clear && !sibling_clear_queued(&h, r, l) {
-                                prop_assert_eq!(
-                                    h.kept(r, l).0,
-                                    before.kept,
-                                    "I5: Undo of a clear restores the kept copy as it was"
-                                );
+                            // Un-narrowed (#1156): shared copies included.
+                            prop_assert_eq!(
+                                h.kept_on_row(r, l),
+                                before.kept,
+                                "I5: step {} Undo of row {}'s clear of label {} restores its kept copy as it was",
+                                i, r, l
+                            );
+                            prop_assert_eq!(
+                                h.shown(r, l),
+                                before.shown,
+                                "I5: step {} Undo of row {}'s clear of label {} shows it as before the clear",
+                                i, r, l
+                            );
+                            for (g, was) in shown_before.iter().enumerate() {
+                                if g != r {
+                                    prop_assert_eq!(
+                                        h.shown(g, l),
+                                        was[l],
+                                        "I5: step {} Undo of row {}'s clear of label {} changed row {}",
+                                        i, r, l, g
+                                    );
+                                }
+                            }
+                            if before.shown {
+                                restored.insert((r, l));
                             }
                         }
                         if let Some((r, l)) = sets.remove(&op.id) {
@@ -667,6 +743,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                         if op.kind == "keyword_add" {
                             if let Some((r, l)) = sets.remove(&op.id) {
                                 intent.remove(&(r, l));
+                                restored.remove(&(r, l));
                             }
                         }
                     }
@@ -685,6 +762,7 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                     .await;
                 for r in group(row) {
                     intent.remove(&(r, label));
+                    restored.remove(&(r, label));
                 }
             }
             Step::AdvanceTime => h.advance_time().await,
@@ -741,6 +819,13 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                     row.details.subject
                 );
             }
+        }
+        // I7: a colour the user restored with an Undo is shown.
+        for &(r, l) in &restored {
+            prop_assert!(
+                h.shown(r, l),
+                "I7: after step {i} {step:?}, row {r} lost label {l}, which an Undo restored"
+            );
         }
         // I1: a colour the user set is shown.
         for (&(r, l), &on) in &intent {
@@ -934,16 +1019,29 @@ fn a_set_after_a_clear_is_sent_so_the_users_last_action_wins() {
     }
 }
 
-/// Whether a sibling copy of `row` has a clear of `label` queued (the narrowed I5, #1129).
-fn sibling_clear_queued(h: &Harness, row: usize, label: usize) -> bool {
-    let keyword = LABELS[label].keyword();
-    group(row).into_iter().filter(|g| *g != row).any(|g| {
-        h.ops().iter().any(|o| {
-            o.message == h.ids[g].0
-                && o.kind == "keyword_remove"
-                && o.keyword
-                    .as_deref()
-                    .is_some_and(|k| k.eq_ignore_ascii_case(keyword))
-        })
-    })
+/// #1156, dev3's example: a colour kept on this device for the message both rows share; the user
+/// clears it on Inbox's copy, then on Archive's, then undoes Inbox's clear. Inbox shows it again,
+/// and Archive, where the user cleared it, doesn't.
+#[test]
+fn an_undo_on_one_copy_doesnt_show_the_colour_on_the_other() {
+    let case = Case {
+        session_only: [false, true],
+        bump: false,
+        mode: 0,
+        upgrade_at: None,
+        refuse_archive_reads: false,
+        steps: vec![
+            Step::LocalSet(1, 0),
+            Step::Replay(0, false),
+            Step::LocalClear(0, 0),
+            Step::LocalClear(1, 0),
+            Step::Undo(0),
+            Step::Replay(0, false),
+            Step::Sync(0, 0),
+            Step::Sync(0, 1),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
 }

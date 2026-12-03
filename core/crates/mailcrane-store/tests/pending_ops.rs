@@ -987,6 +987,7 @@ fn a_refused_clear_restores_from_its_own_record() -> R {
 /// #1027 review: two copies of one message (Inbox and Archive) share the
 /// kept copy. Both cleared, then the second set again: the colour is kept,
 /// and the first copy's queued clear goes too, so it can't drop it later.
+/// #1156: kept for both, as each copy shows what the user chose for it.
 #[test]
 fn copies_of_a_message_share_the_kept_colour_through_a_clear_and_a_set() -> R {
     use mailcrane_store::ColourLabel::Work;
@@ -998,6 +999,8 @@ fn copies_of_a_message_share_the_kept_colour_through_a_clear_and_a_set() -> R {
     };
     f.store
         .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
     assert!(
         kept(&f.store, archive_copy.message_id)?.contains("$label2"),
         "shared"
@@ -1041,8 +1044,9 @@ fn copies_of_a_message_share_the_kept_colour_through_a_clear_and_a_set() -> R {
     Ok(())
 }
 
-/// #1027 review: a refused clear puts the kept colour back on the other
-/// copies even when its own row is gone.
+/// #1027 review: a refused clear puts the kept colour back even when its
+/// own row is gone, and the other copy, which kept showing it, still does
+/// (#1156: the clear hid it on the Inbox copy only).
 #[test]
 fn a_refused_clear_restores_the_other_copies_when_its_row_is_gone() -> R {
     use mailcrane_store::ColourLabel::Work;
@@ -1054,6 +1058,8 @@ fn a_refused_clear_restores_the_other_copies_when_its_row_is_gone() -> R {
     };
     f.store
         .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
     let clear = f
         .store
         .queue_op(
@@ -1475,12 +1481,15 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
     }
     {
         // Back to schema 38: one session per copy, 7 for `a`'s, none for `b`'s.
-        // 0040's outbox columns go too, so its re-run doesn't add them twice.
+        // 0040's outbox columns go too, so its re-run doesn't add them twice, and 0041's
+        // table and trigger (#1156), which 0041 makes again.
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE outbox DROP COLUMN draft_message_id;
+            "DROP TRIGGER messages_local_colours;
+             ALTER TABLE outbox DROP COLUMN draft_message_id;
              ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
              ALTER TABLE outbox DROP COLUMN draft_server_uid;
+             DROP TABLE local_colour_hidden;
              ALTER TABLE local_colours DROP COLUMN kept_sessions_json;
              ALTER TABLE messages DROP COLUMN local_kept_sessions_json;
              ALTER TABLE local_colours ADD COLUMN kept_session INTEGER;
@@ -1510,5 +1519,204 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
     );
     let (_, _, none) = read("[\"$label2\"]")?;
     assert_eq!(none, "{}", "no session stays none");
+    Ok(())
+}
+
+/// #1156: two copies of one message (Inbox and Archive), both showing the kept colour Work.
+fn two_copies_showing_work() -> Result<(Fixture, OpMessage, OpMessage), Box<dyn std::error::Error>>
+{
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
+    assert!(shows(&f.store, inbox_copy.message_id, Work)?);
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok((f, inbox_copy, archive_copy))
+}
+
+fn clear_work(
+    f: &Fixture,
+    folder: FolderId,
+    m: OpMessage,
+    at: i64,
+) -> Result<OpId, Box<dyn std::error::Error>> {
+    Ok(f.store
+        .queue_op(
+            f.account,
+            OpKind::RemoveKeyword(mailcrane_store::ColourLabel::Work),
+            folder,
+            None,
+            &[m],
+            at,
+        )?
+        .ok_or("queued")?)
+}
+
+/// #1156: clearing the colour on one copy hides it on that row only; the other copy keeps
+/// showing it until it is cleared there too.
+#[test]
+fn clearing_one_copy_hides_only_that_row() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    assert!(
+        !shows(&f.store, inbox_copy.message_id, Work)?,
+        "cleared here"
+    );
+    assert!(
+        shows(&f.store, archive_copy.message_id, Work)?,
+        "kept there"
+    );
+    clear_work(&f, f.archive, archive_copy, 101)?;
+    assert!(!shows(&f.store, inbox_copy.message_id, Work)?);
+    assert!(
+        !shows(&f.store, archive_copy.message_id, Work)?,
+        "cleared there too"
+    );
+    Ok(())
+}
+
+/// #1156: both copies cleared, then set again on one: it shows on that row only.
+#[test]
+fn setting_again_shows_on_that_row_only() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    clear_work(&f, f.archive, archive_copy, 101)?;
+    f.store.queue_op(
+        f.account,
+        OpKind::AddKeyword(Work),
+        f.inbox,
+        None,
+        &[inbox_copy],
+        102,
+    )?;
+    assert!(shows(&f.store, inbox_copy.message_id, Work)?, "set here");
+    assert!(
+        !shows(&f.store, archive_copy.message_id, Work)?,
+        "still cleared there"
+    );
+    Ok(())
+}
+
+/// #1156: both copies cleared, then the first clear undone: the colour comes back on that row
+/// only, where it was before the clear.
+#[test]
+fn undo_restores_only_where_it_was() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    clear_work(&f, f.archive, archive_copy, 101)?;
+    f.store.cancel_queued(inbox_copy.message_id)?;
+    assert!(shows(&f.store, inbox_copy.message_id, Work)?, "undone here");
+    assert!(
+        !shows(&f.store, archive_copy.message_id, Work)?,
+        "still cleared there"
+    );
+    Ok(())
+}
+
+/// #1156: the same for a refused clear: the server said no to that row's clear only.
+#[test]
+fn a_refused_clear_restores_only_that_row() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let first = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    clear_work(&f, f.archive, archive_copy, 101)?;
+    f.store.fail_op(first)?;
+    assert!(
+        shows(&f.store, inbox_copy.message_id, Work)?,
+        "refused here"
+    );
+    assert!(
+        !shows(&f.store, archive_copy.message_id, Work)?,
+        "still cleared there"
+    );
+    Ok(())
+}
+
+/// #1156: the hide belongs to the folder, so a copy that replaces the row in that folder (a
+/// folder reset re-fetching it) still hides the colour.
+#[test]
+fn override_survives_row_replacement() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.delete_message_row(inbox_copy.message_id)?;
+    let mut h = header(f.inbox, 7);
+    h.message_id_header = Some("<1@example.org>".into());
+    let again = f.store.upsert_message_header(&h)?;
+    assert!(!shows(&f.store, again, Work)?, "still hidden in the Inbox");
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156: when the server expunges the last copy in a folder, its hides go too, so a copy
+/// that arrives there later shows the shared colour.
+#[test]
+fn override_goes_with_the_last_row_in_its_folder() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let mut h = header(f.inbox, 8);
+    h.message_id_header = Some("<1@example.org>".into());
+    let back = f.store.upsert_message_header(&h)?;
+    assert!(shows(&f.store, back, Work)?, "nothing hides it any more");
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156: the list row, the open message and `label:` search agree on a hidden copy.
+#[test]
+fn every_reader_agrees_on_a_hidden_copy() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    let listed = |folder: FolderId, id: MessageId| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(f.store
+            .list_messages(folder, 50, 0)?
+            .into_iter()
+            .find(|h| h.id == id)
+            .ok_or("listed")?
+            .local_keywords_json)
+    };
+    assert!(!listed(f.inbox, inbox_copy.message_id)?.contains("$label2"));
+    assert!(!kept(&f.store, inbox_copy.message_id)?.contains("$label2"));
+    assert!(listed(f.archive, archive_copy.message_id)?.contains("$label2"));
+    assert!(kept(&f.store, archive_copy.message_id)?.contains("$label2"));
+    let found: Vec<MessageId> = f
+        .store
+        .search_messages(&SearchFilter {
+            account: Some(f.account),
+            account_name: None,
+            folder: None,
+            folder_name: None,
+            fts: None,
+            unread: false,
+            flagged: false,
+            has_attachment: false,
+            labels: vec![Work],
+            after: None,
+            before: None,
+            limit: 50,
+        })?
+        .iter()
+        .map(|h| h.id)
+        .collect();
+    assert_eq!(
+        found,
+        vec![archive_copy.message_id],
+        "only the copy that shows it"
+    );
     Ok(())
 }
