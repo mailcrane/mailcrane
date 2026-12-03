@@ -27,7 +27,7 @@ import javax.inject.Singleton
 /**
  * Turns new mail into notifications (M4-05). Live updates (in the app, or always-on in the
  * background) report changes as events; this asks the core what's new after each and shows it.
- * The periodic worker hands its results to [show].
+ * The workers run their background sync through [takeAndShow].
  *
  * New mail is only shown when the app isn't on screen and notifications are on. Either way [show]
  * then acknowledges it to the core, so it's never notified later; mail whose caller is cancelled or
@@ -65,15 +65,20 @@ class NewMailChecker internal constructor(
 
     /** Takes what the core has stored as new and shows it. */
     suspend fun checkStored() {
-        serial.withLock {
-            val mail =
-                try {
-                    core.takeNewMail()
-                } catch (_: SyncFailure) {
-                    return
-                }
-            show(mail)
+        try {
+            takeAndShow { core.takeNewMail() }
+        } catch (_: SyncFailure) {
+            // The database failed; the next change tries again.
         }
+    }
+
+    /**
+     * Takes new mail with [take] and [show]s it, one take at a time: two takes before either ack
+     * would both get the same mail and post it twice (#1350). The workers pass their background
+     * sync here. @throws SyncFailure from [take]
+     */
+    suspend fun takeAndShow(take: suspend () -> List<NewMailNotification>) {
+        serial.withLock { show(take()) }
     }
 
     /**

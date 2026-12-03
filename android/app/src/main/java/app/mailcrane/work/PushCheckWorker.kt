@@ -33,13 +33,11 @@ class PushCheckWorker(
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val deps = EntryPointAccessors.fromApplication(applicationContext, MailCheckWorker.Deps::class.java)
-        val mail =
-            try {
-                deps.core().backgroundSync(DEADLINE_SECONDS)
-            } catch (_: SyncFailure) {
-                return Result.success() // the periodic check is still there
-            }
-        deps.checker().show(mail)
+        try {
+            deps.checker().takeAndShow { deps.core().backgroundSync(DEADLINE_SECONDS) }
+        } catch (_: SyncFailure) {
+            return Result.success() // the periodic check is still there
+        }
         return Result.success()
     }
 

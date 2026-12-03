@@ -136,9 +136,28 @@ class NewMailCheckerTest {
         }
 
     @Test
-    fun theWorkersListIsPostedAndAcknowledgedThroughShow() =
+    fun theWorkersSyncIsPostedAndAcknowledgedThroughTakeAndShow() =
         runTest {
-            checker.show(core.backgroundSync(60))
+            checker.takeAndShow { core.backgroundSync(60) }
+            assertEquals(listOf(listOf(7L)), posts)
+            assertEquals(listOf(listOf(7L)), core.acks)
+        }
+
+    @Test
+    fun aWorkersTakeAndAStoredCheckAtOnceDoNotPostTheSameMailTwice() =
+        runTest {
+            // The worker's take waits mid-call; a stored check starts meanwhile.
+            val gate = CompletableDeferred<Unit>()
+            core.gate = gate
+            val worker = launch { checker.takeAndShow { core.backgroundSync(60) } }
+            runCurrent()
+            core.gate = null
+            val stored = launch { checker.checkStored() }
+            runCurrent()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            stored.join()
             assertEquals(listOf(listOf(7L)), posts)
             assertEquals(listOf(listOf(7L)), core.acks)
         }

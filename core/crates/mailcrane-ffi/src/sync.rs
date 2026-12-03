@@ -870,22 +870,27 @@ impl SyncEngine {
             .map_err(|_| failed(events::SyncErrorKind::Storage))?;
         let now = unix_now();
         let mut out = Vec::new();
+        let mut failed_any = false;
         // A local-only account gets no notifications: its mail is imported,
-        // not new.
+        // not new. One account failing doesn't drop what the others' takes
+        // already counted as delivered (#1350): it is returned all the same.
         for account in &accounts {
-            if store
-                .is_local_account(account.id)
-                .map_err(|_| failed(events::SyncErrorKind::Storage))?
-            {
-                continue;
+            let found = match store.is_local_account(account.id) {
+                Ok(true) => continue,
+                Ok(false) => mailcrane_core::notify::take_new_mail(&store, account, now),
+                Err(e) => Err(e),
+            };
+            match found {
+                Ok(found) => out.extend(
+                    found
+                        .into_iter()
+                        .map(|m| NewMailNotification::from_store(m, account)),
+                ),
+                Err(_) => failed_any = true,
             }
-            let found = mailcrane_core::notify::take_new_mail(&store, account, now)
-                .map_err(|_| failed(events::SyncErrorKind::Storage))?;
-            out.extend(
-                found
-                    .into_iter()
-                    .map(|m| NewMailNotification::from_store(m, account)),
-            );
+        }
+        if failed_any && out.is_empty() {
+            return Err(failed(events::SyncErrorKind::Storage));
         }
         Ok(out)
     }

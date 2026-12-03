@@ -442,8 +442,21 @@ fn unacknowledged_mail_deleted_or_moved_meanwhile_is_not_returned_again() -> R {
         ..Flags::default()
     };
     f.store.set_flags(deleted, flagged)?;
-    // Moved away: its inbox row goes.
+    // Moved away: its inbox row goes and a row in another folder comes.
+    let archive = f.store.upsert_folder(&NewFolder {
+        remote_name: "Archive".into(),
+        display_name: "Archive".into(),
+        role: Some(FolderRole::Archive),
+        ..inbox(f.account, Some(1))
+    })?;
     f.store.delete_message_rows(&[moved])?;
+    f.store.upsert_message_header(&mail(
+        archive,
+        9,
+        Some("<moved@example.net>"),
+        "bob@example.net",
+        NOW - 20,
+    ))?;
     assert!(f.take()?.is_empty());
     // The deleted flag taken back, the move undone: still not new.
     f.store.set_flags(deleted, Flags::default())?;
@@ -455,6 +468,34 @@ fn unacknowledged_mail_deleted_or_moved_meanwhile_is_not_returned_again() -> R {
         NOW - 20,
     ))?;
     assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unacknowledged_mail_whose_row_is_briefly_gone_comes_back_with_it() -> R {
+    // The inbox is downloaded again (a UIDVALIDITY change): for a while the
+    // message has no row at all. That isn't "read or moved" (#1350 review).
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    let m = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<gap@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_eq!(f.take()?.len(), 1);
+    f.store.delete_message_rows(&[m])?;
+    assert!(f.take()?.is_empty(), "no row, nothing to show");
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        50,
+        Some("<gap@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    let back = f.take()?;
+    assert_eq!(subjects(&back), ["Message 50"]);
     Ok(())
 }
 

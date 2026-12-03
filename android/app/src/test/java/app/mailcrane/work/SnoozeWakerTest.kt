@@ -147,6 +147,33 @@ class SnoozeWakerTest {
         }
 
     @Test
+    fun theWorkerAndAForegroundWakeAtOnceDoNotPostTheSameNoticeTwice() =
+        runTest {
+            // The worker's wake waits mid-call; the foreground wake starts meanwhile.
+            val gate = CompletableDeferred<Unit>()
+            core.gate = gate
+            val worker =
+                launch {
+                    wakeInBackground(
+                        wake = { core.wakeDueSnoozes() },
+                        notify = { w -> posted += w.map { it.noticeId } },
+                        ack = { core.ackWokenSnoozes(it) },
+                        replay = { 0u },
+                    )
+                }
+            runCurrent()
+            core.gate = null
+            val foreground = launch { waker.wake() }
+            runCurrent()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            foreground.join()
+            assertEquals(listOf(listOf(5L)), posted)
+            assertEquals(listOf(listOf(5L)), core.acks)
+        }
+
+    @Test
     fun aWorkerCancelledMidWakeIsNotAcknowledged() =
         runTest {
             val gate = CompletableDeferred<Unit>()

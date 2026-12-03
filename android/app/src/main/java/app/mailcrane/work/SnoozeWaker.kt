@@ -29,6 +29,8 @@ import app.mailcrane.core.databasePath
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -58,13 +60,31 @@ class SnoozeWaker internal constructor(
     /** Wakes what's due, notifies, and schedules the background job for the next wake time. */
     suspend fun wake() {
         try {
-            notifyAndAck(core.wakeDueSnoozes(), notify, core::ackWokenSnoozes)
+            wakeNotifyAndAck(core::wakeDueSnoozes, notify, core::ackWokenSnoozes)
             schedule(core.nextSnoozeWake())
         } catch (_: SnoozeFailure) {
             // The database failed; the next tick tries again.
         }
     }
 }
+
+/**
+ * One wake, notify and ack at a time in this process: the foreground [SnoozeWaker] and
+ * [SnoozeWorker] would otherwise both get the same unacknowledged notices and post them twice.
+ */
+private val noticeLock = Mutex()
+
+/** Wakes with [wake], then [notifyAndAck], under [noticeLock]. Returns the woken notices. */
+internal suspend fun wakeNotifyAndAck(
+    wake: suspend () -> List<WokenMessage>,
+    notify: (List<WokenMessage>) -> Unit,
+    ack: suspend (List<Long>) -> Unit,
+): List<WokenMessage> =
+    noticeLock.withLock {
+        val woken = wake()
+        notifyAndAck(woken, notify, ack)
+        woken
+    }
 
 /**
  * Posts [woken] with [notify], then acknowledges them with [ack] (#1350). Cancelled before the ack,
@@ -97,8 +117,7 @@ internal suspend fun wakeInBackground(
     ack: suspend (List<Long>) -> Unit,
     replay: suspend (Long) -> UInt,
 ): UInt {
-    val woken = wake()
-    notifyAndAck(woken, notify, ack)
+    val woken = wakeNotifyAndAck(wake, notify, ack)
     var left = 0u
     for (account in woken.map { it.accountId }.distinct()) {
         left += replay(account)

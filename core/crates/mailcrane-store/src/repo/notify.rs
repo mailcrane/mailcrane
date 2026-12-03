@@ -91,11 +91,17 @@ impl Store {
                 params![account.0, MAX_DELIVERIES],
             )?;
             // Returned before but no longer qualifying (read, deleted, moved,
-            // snoozed, too old): it is never returned again.
+            // snoozed, too old): it is never returned again. Only a key that
+            // still has a row in the account counts: one with no row at all
+            // (expunged, or its folder being downloaded again after a
+            // UIDVALIDITY change) stays pending and is returned only if a
+            // qualifying row comes back.
             tx.execute(
                 &format!(
                     "UPDATE notified SET acked = 1 WHERE account_id = ?4 AND acked = 0 \
-                     AND key NOT IN (SELECT {KEY} FROM messages m WHERE {condition})"
+                     AND key NOT IN (SELECT {KEY} FROM messages m WHERE {condition}) \
+                     AND key IN (SELECT {KEY} FROM messages m \
+                                 JOIN folders f ON f.id = m.folder_id WHERE f.account_id = ?4)"
                 ),
                 params![inbox.0, since, own_address, account.0],
             )?;

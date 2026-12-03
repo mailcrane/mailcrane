@@ -41,13 +41,11 @@ class MailCheckWorker(
     override suspend fun doWork(): Result {
         if (AlwaysOnSyncService.running) return Result.success()
         val deps = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java)
-        val mail =
-            try {
-                deps.core().backgroundSync(DEADLINE_SECONDS)
-            } catch (_: SyncFailure) {
-                return Result.success() // the next period tries again
-            }
-        deps.checker().show(mail)
+        try {
+            deps.checker().takeAndShow { deps.core().backgroundSync(DEADLINE_SECONDS) }
+        } catch (_: SyncFailure) {
+            return Result.success() // the next period tries again
+        }
         return Result.success()
     }
 
