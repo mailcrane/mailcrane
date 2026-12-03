@@ -88,7 +88,10 @@ fn in_ranges(stored: &[u32], ranges: &[(u32, u32)]) -> Vec<u32> {
         .filter(|&uid| {
             // The last merged range starting at or below `uid`, if any.
             let after = merged.partition_point(|&(low, _)| low <= uid);
-            after > 0 && merged[after - 1].1 >= uid
+            after
+                .checked_sub(1)
+                .and_then(|i| merged.get(i))
+                .is_some_and(|&(_, high)| high >= uid)
         })
         .collect()
 }
