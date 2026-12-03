@@ -44,9 +44,6 @@ class OutboxSender
         private val wakeups = ConcurrentHashMap<Long, Channel<Unit>>()
         private val copies by lazy { SyncEngine(dbPath, NoEvents) }
 
-        // Whether the device was last seen with no network; see start().
-        @Volatile private var offline = false
-
         /** Call once from the Application: recovers interrupted sends, then starts sending. */
         fun start() {
             scope.launch {
@@ -67,23 +64,16 @@ class OutboxSender
                 if (accounts.isNotEmpty()) OutboxWorker.schedule(context)
             }
             val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return
-            // Only a network that comes back after none resets the retry delays (#1307 review): the callback
-            // also fires when it's registered and when the default network changes (Wi-Fi to mobile), and
-            // resetting then would retry a down server every 30 seconds instead of backing off.
-            offline = connectivity.activeNetwork == null
+            // Only a network that comes back after none resets the retry delays (#1307); see NetworkBack.
+            val back = NetworkBack(initiallyOffline = connectivity.activeNetwork == null)
             connectivity.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (offline) {
-                            offline = false
-                            networkBack()
-                        } else {
-                            kickAll()
-                        }
+                        if (back.onAvailable()) networkBack() else kickAll()
                     }
 
                     override fun onLost(network: Network) {
-                        offline = true
+                        back.onLost(noNetworkLeft = connectivity.activeNetwork == null)
                     }
                 },
             )

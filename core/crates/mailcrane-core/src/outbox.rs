@@ -436,13 +436,23 @@ pub enum OutboxError {
 
 /// Queues a failed message again, due now; for a sent message whose copy
 /// in Sent failed, tries the copy again instead (the message is never sent
-/// twice for that). A queued message waiting for its next try is made due
-/// now (#1307: Send now); a scheduled one keeps its time.
+/// twice for that).
 pub fn retry(store: &Store, id: OutboxId, now: i64) -> Result<(), OutboxError> {
-    if store.retry_sent_copy(id)?
-        || store.requeue_outbox(id, now)?
-        || store.outbox_due_now(id, now)?
-    {
+    if store.retry_sent_copy(id)? || store.requeue_outbox(id, now)? {
+        Ok(())
+    } else {
+        Err(OutboxError::NotFound)
+    }
+}
+
+/// Send now (#1307): makes queued message `id` due now, its back-off
+/// starting again, when [`can_send_now`] offers it. It never touches a
+/// message being sent: putting that back in the queue would hide it from
+/// [`recover_interrupted`], and a crash could then send it twice.
+/// `NotFound` when it isn't such a message (sent, being sent, scheduled
+/// for later, already due): nothing changed.
+pub fn send_now(store: &Store, id: OutboxId, now: i64) -> Result<(), OutboxError> {
+    if store.outbox_due_now(id, error_code(&SendError::SignInAgain), now)? {
         Ok(())
     } else {
         Err(OutboxError::NotFound)
@@ -450,20 +460,21 @@ pub fn retry(store: &Store, id: OutboxId, now: i64) -> Result<(), OutboxError> {
 }
 
 /// Whether the outbox offers Send now for `message` (#1307): queued and
-/// waiting for its next try after a failed one, so [`retry`] would make it
-/// due now. Not a message never tried yet (it goes anyway), one whose
-/// scheduled time is still ahead, or one waiting for the user to sign in
-/// again (#766), which sending can't cure.
+/// waiting for its next try after a failed one, so [`send_now`] would make
+/// it due now. Not a message never tried yet or already due (it goes
+/// anyway), one whose scheduled time is still ahead, or one waiting for
+/// the user to sign in again (#766), which sending can't cure.
 pub fn can_send_now(message: &OutboxMessage, now: i64) -> bool {
     message.state == OutboxState::Queued
         && message.attempts > 0
+        && message.next_attempt_at > now
         && message.not_before <= now
         && message.last_error.as_deref() != Some(error_code(&SendError::SignInAgain))
 }
 
-/// The device's connection came back (#1307): every queued message that
-/// is waiting out a retry delay because the server couldn't be reached is
-/// due now, and its back-off starts again from 30 s. Without this, a
+/// The device's connection came back (#1307): every queued message whose
+/// last try couldn't reach the server is due now, and its back-off starts
+/// again from 30 s, even for one that was due already. Without this, a
 /// message queued offline waited up to 15 minutes after the network
 /// returned. A scheduled message still waits for its time; one refused by
 /// the server for now (4xx), one whose server doesn't offer STARTTLS, or

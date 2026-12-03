@@ -40,6 +40,10 @@ private class FakeOutboxCore : ComposeCore {
         calls += "retry $outboxId"
     }
 
+    override suspend fun sendOutboxNow(outboxId: Long) {
+        calls += "send now $outboxId"
+    }
+
     override suspend fun deleteOutbox(outboxId: Long) {
         if (outboxId == 99L) throw OutboxFailure.NotFound()
         entries.removeAll { it.id == outboxId }
@@ -135,6 +139,9 @@ class OutboxViewModelTest {
 
         vm.retry(1)
         assertEquals(listOf("retry 1"), core.calls)
+        // Send now has its own call (#1307 review): it never queues a message being sent again.
+        vm.sendNow(2)
+        assertEquals(listOf("retry 1", "send now 2"), core.calls)
 
         var draft: Long? = null
         vm.edit(1) { draft = it }

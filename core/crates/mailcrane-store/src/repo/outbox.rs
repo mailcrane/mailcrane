@@ -574,23 +574,32 @@ impl Store {
     }
 
     /// Makes queued message `id` due now, its back-off starting again
-    /// (#1307: Send now). A scheduled message keeps its time: one whose
-    /// `not_before` is still ahead isn't touched. Returns whether it was
-    /// changed.
-    pub fn outbox_due_now(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
+    /// (#1307: Send now), if it is waiting for its next try after a failed
+    /// one. Never a message being sent (#1307 review: that would hide it
+    /// from start-up recovery), one never tried, one already due, one
+    /// whose scheduled time is still ahead, or one whose last error is
+    /// `keep_error` (waiting for the user to sign in again). Returns
+    /// whether it was changed.
+    pub fn outbox_due_now(
+        &self,
+        id: OutboxId,
+        keep_error: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET attempts = 0, next_attempt_at = ?2 \
-             WHERE id = ?1 AND state = 'queued' AND not_before <= ?2",
-            params![id.0, now],
+             WHERE id = ?1 AND state = 'queued' AND attempts > 0 \
+             AND next_attempt_at > ?2 AND not_before <= ?2 AND last_error IS NOT ?3",
+            params![id.0, now, keep_error],
         )?;
         Ok(n > 0)
     }
 
-    /// Makes every queued message that is waiting out a retry delay after
-    /// a connection failure (`last_error` one of `connection_errors`) due
-    /// now, its back-off starting again (#1307: the network came back).
-    /// `not_before` still holds a scheduled message back. Returns how many
-    /// changed.
+    /// Makes every queued message whose last try failed to reach the
+    /// server (`last_error` one of `connection_errors`) due now, if it
+    /// isn't already, and starts its back-off again (#1307: the network
+    /// came back). `not_before` still holds a scheduled message back.
+    /// Returns how many changed.
     pub fn outbox_due_now_after(
         &self,
         connection_errors: &[&str],
@@ -599,8 +608,9 @@ impl Store {
         let mut changed = 0;
         for code in connection_errors {
             changed += self.conn.execute(
-                "UPDATE outbox SET attempts = 0, next_attempt_at = ?1 \
-                 WHERE state = 'queued' AND next_attempt_at > ?1 AND last_error = ?2",
+                "UPDATE outbox SET attempts = 0, next_attempt_at = min(next_attempt_at, ?1) \
+                 WHERE state = 'queued' AND last_error = ?2 \
+                 AND (attempts > 0 OR next_attempt_at > ?1)",
                 params![now, code],
             )?;
         }

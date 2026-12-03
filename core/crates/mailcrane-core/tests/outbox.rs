@@ -632,7 +632,7 @@ async fn send_now_sends_a_message_waiting_for_its_next_try() {
     s.smtp.set_down(false);
     let tap = due - 200;
     assert!(can_send_now(&state(&s, id), tap));
-    retry(&s.store, id, tap).expect("sent now");
+    send_now(&s.store, id, tap).expect("sent now");
     let m = state(&s, id);
     assert_eq!(
         (m.state, m.attempts, m.next_attempt_at),
@@ -641,7 +641,7 @@ async fn send_now_sends_a_message_waiting_for_its_next_try() {
     assert_eq!(send_due_at(&s, tap).await.sent, 1);
     // Sent: there's nothing left to send now.
     assert!(matches!(
-        retry(&s.store, id, tap + 1),
+        send_now(&s.store, id, tap + 1),
         Err(OutboxError::NotFound)
     ));
 }
@@ -650,8 +650,12 @@ async fn send_now_sends_a_message_waiting_for_its_next_try() {
 async fn send_now_keeps_a_scheduled_message_for_its_time() {
     let s = setup(&[]).await;
     let id = enqueue(&s.store, &draft(&s, "Later"), NOW + 600, NOW).expect("queued");
+    // Only its time holds it back: tried once, its next try still ahead.
+    s.store
+        .outbox_retry_at(id, 1, NOW + 600, "network")
+        .expect("deferred");
     assert!(matches!(
-        retry(&s.store, id, NOW + 10),
+        send_now(&s.store, id, NOW + 10),
         Err(OutboxError::NotFound)
     ));
     assert_eq!(send_due_at(&s, NOW + 10).await.sent, 0);
@@ -673,7 +677,7 @@ async fn send_now_is_offered_only_for_a_message_waiting_for_its_next_try() {
     // try failed, it can be sent now like any other.
     let later = enqueue(&s.store, &draft(&s, "Later"), NOW + 600, NOW).expect("queued");
     s.store
-        .outbox_retry_at(later, 1, NOW + 600, "network")
+        .outbox_retry_at(later, 1, NOW + 900, "network")
         .expect("deferred");
     assert!(!can_send_now(&state(&s, later), NOW + 1));
     assert!(can_send_now(&state(&s, later), NOW + 601));
@@ -688,4 +692,75 @@ async fn send_now_is_offered_only_for_a_message_waiting_for_its_next_try() {
         .outbox_failed(waiting, 3, "refused")
         .expect("failed");
     assert!(!can_send_now(&state(&s, waiting), NOW + 1));
+}
+
+#[tokio::test]
+async fn send_now_never_touches_a_message_being_sent() {
+    // #1307 review: the list can still show Send now after a sender claimed
+    // the message. Queuing it again would hide it from start-up recovery,
+    // and a crash mid-send could then send it twice.
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Claimed"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(id, 2, NOW + 60, "network")
+        .expect("deferred");
+    assert!(s.store.claim_outbox(id).expect("claim"));
+    assert!(matches!(
+        send_now(&s.store, id, NOW + 1),
+        Err(OutboxError::NotFound)
+    ));
+    let m = state(&s, id);
+    assert_eq!((m.state, m.attempts), (OutboxState::Sending, 2));
+    // Retry (for failed rows) doesn't apply to a queued one.
+    let queued = enqueue(&s.store, &draft(&s, "Queued"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(queued, 2, NOW + 60, "network")
+        .expect("deferred");
+    assert!(matches!(
+        retry(&s.store, queued, NOW + 1),
+        Err(OutboxError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn send_now_refuses_what_the_outbox_does_not_offer_it_for() {
+    let s = setup(&[]).await;
+    // Waiting for the user to sign in again (#766).
+    let signed_out = enqueue(&s.store, &draft(&s, "Sign in"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(signed_out, 1, NOW + 900, "sign_in_again")
+        .expect("deferred");
+    // Already due: it goes anyway.
+    let due = enqueue(&s.store, &draft(&s, "Due"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(due, 3, NOW, "network")
+        .expect("deferred");
+    // Never tried.
+    let fresh = enqueue(&s.store, &draft(&s, "Fresh"), 0, NOW).expect("queued");
+    for id in [signed_out, due, fresh] {
+        assert!(!can_send_now(&state(&s, id), NOW + 1));
+        assert!(matches!(
+            send_now(&s.store, id, NOW + 1),
+            Err(OutboxError::NotFound)
+        ));
+    }
+    assert_eq!(state(&s, signed_out).next_attempt_at, NOW + 900);
+    assert_eq!(state(&s, due).attempts, 3);
+}
+
+#[tokio::test]
+async fn the_network_coming_back_restarts_the_back_off_of_a_message_already_due() {
+    // #1307 review: due, but with five failed tries behind it. If the first
+    // try after reconnecting fails, it waits 30 s, not 15 minutes.
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Due"), 0, NOW).expect("queued");
+    let due = back_off_offline(&s, id).await;
+    let back = due + 5;
+    assert_eq!(network_back(&s.store, back).expect("reset"), 1);
+    let m = state(&s, id);
+    assert_eq!((m.attempts, m.next_attempt_at), (0, due));
+    // Nothing more to reset until another try fails.
+    assert_eq!(network_back(&s.store, back).expect("reset"), 0);
+    let report = send_due_at(&s, back).await;
+    assert_eq!(report.next_attempt_at, Some(back + 30));
 }

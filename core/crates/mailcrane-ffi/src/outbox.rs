@@ -59,7 +59,7 @@ pub struct OutboxEntry {
     pub send_at: Option<i64>,
     /// For a scheduled message: who sends it.
     pub scheduled_by: Option<ScheduledBy>,
-    /// Whether to offer Send now (`retry_outbox`): queued and waiting for
+    /// Whether to offer Send now (`send_outbox_now`): queued and waiting for
     /// its next try after a failed one (#1307).
     pub can_send_now: bool,
 }
@@ -428,9 +428,20 @@ pub fn outbox_network_back(db_path: String) -> Result<u32, OutboxFailure> {
     Ok(u32::try_from(changed).unwrap_or(u32::MAX))
 }
 
+/// Send now (#1307): makes a queued message waiting for its next try due
+/// now (`OutboxEntry.can_send_now`), then `send_outbox` sends it. Never a
+/// message being sent. `NotFound` if it isn't such a message any more.
+#[uniffi::export]
+pub fn send_outbox_now(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure> {
+    Ok(outbox::send_now(
+        &open(&db_path)?,
+        OutboxId(outbox_id),
+        now(),
+    )?)
+}
+
 /// Queues a failed message again, to be sent now (for a `NotSaved` one,
-/// tries saving its copy to Sent again). A queued message waiting for its
-/// next try is sent now (#1307: Send now).
+/// tries saving its copy to Sent again).
 #[uniffi::export]
 pub fn retry_outbox(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure> {
     Ok(outbox::retry(&open(&db_path)?, OutboxId(outbox_id), now())?)
