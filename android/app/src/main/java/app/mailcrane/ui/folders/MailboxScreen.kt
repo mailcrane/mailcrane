@@ -130,23 +130,6 @@ fun MailboxScreen(
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
             // isn't a list to step through; J/K steps through the folder list even beside a conversation.
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
-            // A tapped message: read, or edited in compose when it is a draft, from a folder's list, search, a
-            // conversation or All inboxes (#1043). A newer tap cancels a lookup still running, so the last tap wins.
-            val opening = rememberCoroutineScope()
-            var openJob by remember { mutableStateOf<Job?>(null) }
-            val openFrom: (Long, OpenedFrom) -> Unit = { id, from ->
-                openJob?.cancel()
-                openJob =
-                    opening.launch {
-                        when (val next = viewModel.opening(id, from)) {
-                            is MessageOpening.Edit -> onOpenDraft(next.request)
-                            is MessageOpening.Read -> {
-                                openedFrom = from
-                                openMessage = next.messageId
-                            }
-                        }
-                    }
-            }
             val saved = rememberSaveableStateHolder()
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from a message; Settings opens each account's from its page.
@@ -183,6 +166,51 @@ fun MailboxScreen(
                 showManageFolders = false
                 showSearch = false
                 openThread = null
+            }
+            // Looking up the neighbour to open after a move (#514). Any message opened meanwhile wins over it,
+            // even the same one again (#566 review), and so does a tap still being looked up (#1245 review).
+            val leaving = rememberCoroutineScope()
+            var leaveJob by remember { mutableStateOf<Job?>(null) }
+            // A tapped message: read, or edited in compose when it is a draft, from a folder's list, search, a
+            // conversation or All inboxes (#1043). A newer tap cancels a lookup still running, so the last tap wins.
+            val opening = rememberCoroutineScope()
+            var openJob by remember { mutableStateOf<Job?>(null) }
+            val shownFolder by rememberUpdatedState(selected.id)
+            val shownAccount by rememberUpdatedState(accountId)
+            // What the screen shows. A tap applies only if it still shows what it did when tapped: one whose lookup
+            // ends after the user changed folder or account, left search or the conversation, opened another
+            // message (J/K, a notification) or a screen such as Settings is dropped (#1245 review).
+            val place = {
+                listOf<Any?>(
+                    shownAccount,
+                    shownFolder,
+                    showSearch,
+                    searchOpenings,
+                    openThread,
+                    openMessage,
+                    showSettings,
+                    showRules,
+                    showDrafts,
+                    showOutbox,
+                    showManageFolders,
+                )
+            }
+            val openFrom: (Long, OpenedFrom) -> Unit = { id, from ->
+                leaveJob?.cancel()
+                openJob?.cancel()
+                val tappedIn = place()
+                openJob =
+                    opening.launch {
+                        val next = viewModel.opening(id, from)
+                        if (place() != tappedIn) return@launch
+                        when (next) {
+                            is MessageOpening.Edit -> onOpenDraft(next.request)
+                            is MessageOpening.Read -> {
+                                openedFrom = from
+                                openMessage = next.messageId
+                            }
+                        }
+                    }
             }
             LaunchedEffect(openMessageId, selected.id) {
                 val requested = openMessageId
@@ -282,10 +310,6 @@ fun MailboxScreen(
                     originOf(messageId, openedFrom, state.selectedFolderId, openThread?.first, listOrder, threadOrder)
                 }
             val neighbours = origin?.let { neighboursIn(it.order, messageId) }
-            val leaving = rememberCoroutineScope()
-            // Looking up the neighbour to open after a move (#514). Any message opened meanwhile wins over it,
-            // even the same one again (#566 review).
-            var leaveJob by remember { mutableStateOf<Job?>(null) }
             LaunchedEffect(messageId) { if (messageId != null) leaveJob?.cancel() }
             val afterMove: AfterMoveViewModel = hiltViewModel()
             val openMessageAt: (Int) -> Unit = { delta ->

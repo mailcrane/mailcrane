@@ -148,9 +148,9 @@ class FolderDrawerViewModel
 
         /**
          * Where tapping [messageId] in [from] leads (#1043): compose for a draft (a folder's list, search, a
-         * conversation, All inboxes), else the message screen. The folder shown is read when asked. A lookup that
-         * fails, whatever the error, opens it to read, unless it is a row of the Drafts folder's own list: a tap
-         * never crashes the app.
+         * conversation, All inboxes), editing its Drafts copy (#1245 review), else the message screen. The folder
+         * shown is read when asked. A lookup that fails, whatever the error, opens it to read, unless it is a row of
+         * the Drafts folder's own list: a tap never crashes the app.
          */
         suspend fun opening(
             messageId: Long,
@@ -158,11 +158,11 @@ class FolderDrawerViewModel
         ): MessageOpening =
             messageOpening(messageId, from, _state.value.selected) { id ->
                 try {
-                    core.isDraft(id)
+                    core.draftToEdit(id)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    false
+                    null
                 }
             }
 

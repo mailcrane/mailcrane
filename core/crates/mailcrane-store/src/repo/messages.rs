@@ -492,22 +492,39 @@ impl Store {
         Ok(out)
     }
 
-    /// Whether message `id` is a draft to edit (#1043): in a folder with the
-    /// Drafts role, or flagged `\Draft` (RFC 9051 §2.3.2) in a folder that
-    /// isn't Trash, Spam or All mail. A deleted draft, or the copy Gmail keeps
-    /// beside the Drafts one, opens to read: editing it would replace or
-    /// expunge that copy. Such a message opens in compose from search, a
-    /// conversation or All inboxes too. False for an unknown id, and for a
-    /// row hidden by a queued move or delete or flagged `\Deleted`, which the
-    /// lists leave out (#519).
-    pub fn is_draft(&self, id: MessageId) -> Result<bool, StoreError> {
+    /// The draft to edit when message `id` is tapped (#1043), or `None` to
+    /// read it: the message itself when its folder has the Drafts role, else
+    /// the account's Drafts copy of a message flagged `\Draft` (RFC 9051
+    /// §2.3.2) outside Trash and Spam. A copy has the same Message-ID, date
+    /// and size, as in `one_copy_each`: Gmail keeps one per label (Starred, a
+    /// label, All mail), and search or a conversation may show any of them.
+    ///
+    /// Only a Drafts copy is ever edited: the upload replaces it and sending
+    /// or discarding expunges it (#1245 review). A `\Draft` message with no
+    /// copy in Drafts, say one another client left in the Inbox, opens to
+    /// read, so the Inbox copy is never expunged. So does a deleted draft in
+    /// Trash or Spam. `None` for an unknown id, and when the tapped row or the
+    /// Drafts copy is hidden by a queued move or delete or flagged `\Deleted`,
+    /// which the lists leave out (#519).
+    pub fn draft_to_edit(&self, id: MessageId) -> Result<Option<MessageId>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+            "SELECT d.id FROM messages m \
+             JOIN folders f ON f.id = m.folder_id \
+             JOIN folders df ON df.account_id = f.account_id AND df.role = 'drafts' \
+             JOIN messages d ON d.folder_id = df.id \
              WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0 \
-               AND (f.role = 'drafts' OR (m.draft = 1 \
-                 AND f.role IS NOT 'trash' AND f.role IS NOT 'spam' AND f.role IS NOT 'all'))",
+               AND d.hidden = 0 AND d.deleted = 0 \
+               AND (d.id = m.id OR (m.draft = 1 \
+                 AND f.role IS NOT 'trash' AND f.role IS NOT 'spam' \
+                 AND m.message_id_header IS NOT NULL \
+                 AND d.message_id_header = m.message_id_header \
+                 AND d.date = m.date AND d.size = m.size)) \
+             ORDER BY d.id = m.id DESC, d.id LIMIT 1",
         )?;
-        Ok(stmt.exists(params![id.0])?)
+        Ok(stmt
+            .query_row(params![id.0], |r| r.get(0))
+            .optional()?
+            .map(MessageId))
     }
 
     /// Unread messages across every account's inbox (not hidden or flagged
