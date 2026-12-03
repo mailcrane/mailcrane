@@ -605,6 +605,11 @@ async fn the_network_coming_back_leaves_other_waits_alone() {
     s.store
         .outbox_retry_at(signed_out, 0, NOW + 900, "sign_in_again")
         .expect("deferred");
+    // The server doesn't offer STARTTLS: its setup, not the connection.
+    let starttls = enqueue(&s.store, &draft(&s, "No STARTTLS"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(starttls, 2, NOW + 60, "starttls")
+        .expect("deferred");
     // Failed for good: only a retry by hand queues it again.
     let failed = enqueue(&s.store, &draft(&s, "Failed"), 0, NOW).expect("queued");
     s.store.outbox_failed(failed, 2, "network").expect("failed");
@@ -614,6 +619,7 @@ async fn the_network_coming_back_leaves_other_waits_alone() {
     assert_eq!(state(&s, fresh).next_attempt_at, NOW);
     assert_eq!(state(&s, refused).next_attempt_at, NOW + 120);
     assert_eq!(state(&s, signed_out).next_attempt_at, NOW + 900);
+    assert_eq!(state(&s, starttls).next_attempt_at, NOW + 60);
     assert_eq!(state(&s, failed).state, OutboxState::Failed);
 }
 
@@ -625,6 +631,7 @@ async fn send_now_sends_a_message_waiting_for_its_next_try() {
     let due = back_off_offline(&s, id).await;
     s.smtp.set_down(false);
     let tap = due - 200;
+    assert!(can_send_now(&state(&s, id), tap));
     retry(&s.store, id, tap).expect("sent now");
     let m = state(&s, id);
     assert_eq!(
@@ -649,4 +656,36 @@ async fn send_now_keeps_a_scheduled_message_for_its_time() {
     ));
     assert_eq!(send_due_at(&s, NOW + 10).await.sent, 0);
     assert_eq!(state(&s, id).not_before, NOW + 600);
+}
+
+#[tokio::test]
+async fn send_now_is_offered_only_for_a_message_waiting_for_its_next_try() {
+    let s = setup(&[]).await;
+    let waiting = enqueue(&s.store, &draft(&s, "Waiting"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(waiting, 2, NOW + 60, "network")
+        .expect("deferred");
+    assert!(can_send_now(&state(&s, waiting), NOW + 1));
+    // Never tried yet: it goes anyway.
+    let fresh = enqueue(&s.store, &draft(&s, "Fresh"), 0, NOW).expect("queued");
+    assert!(!can_send_now(&state(&s, fresh), NOW + 1));
+    // Scheduled and still ahead of its time; once the time has passed and a
+    // try failed, it can be sent now like any other.
+    let later = enqueue(&s.store, &draft(&s, "Later"), NOW + 600, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(later, 1, NOW + 600, "network")
+        .expect("deferred");
+    assert!(!can_send_now(&state(&s, later), NOW + 1));
+    assert!(can_send_now(&state(&s, later), NOW + 601));
+    // Waiting for the user to sign in again (#766).
+    let signed_out = enqueue(&s.store, &draft(&s, "Sign in"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(signed_out, 1, NOW + 900, "sign_in_again")
+        .expect("deferred");
+    assert!(!can_send_now(&state(&s, signed_out), NOW + 1));
+    // Failed: Retry, not Send now.
+    s.store
+        .outbox_failed(waiting, 3, "refused")
+        .expect("failed");
+    assert!(!can_send_now(&state(&s, waiting), NOW + 1));
 }

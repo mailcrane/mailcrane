@@ -19,7 +19,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -29,10 +28,7 @@ private fun entry(
     state: OutboxEntryState,
     error: String? = null,
     attempts: UInt = 0u,
-) = OutboxEntry(id, "bob@example.net", "Subject $id", state, error, attempts, 0, null, null)
-
-private fun scheduled(by: app.mailcrane.core.ScheduledBy) =
-    OutboxEntry(3, "bob@example.net", "Later", OutboxEntryState.QUEUED, "network", 1u, 0, 1_900_000_000, by)
+) = OutboxEntry(id, "bob@example.net", "Subject $id", state, error, attempts, 0, null, null, false)
 
 private class FakeOutboxCore : ComposeCore {
     val entries = mutableListOf(entry(1, OutboxEntryState.FAILED, "refused", 1u), entry(2, OutboxEntryState.QUEUED))
@@ -164,22 +160,5 @@ class OutboxViewModelTest {
         )
         assertEquals(app.mailcrane.R.string.outbox_failed, outboxStatus(entry(1, OutboxEntryState.FAILED, "refused")))
         assertEquals(app.mailcrane.R.string.outbox_not_saved, outboxStatus(entry(1, OutboxEntryState.NOT_SAVED)))
-    }
-
-    @Test
-    fun sendNowIsOfferedOnlyForAMessageWaitingToBeTriedAgain() {
-        // #1307: queued offline and waiting out its back-off.
-        assertTrue(canSendNow(entry(1, OutboxEntryState.QUEUED, "network", 2u)))
-        assertTrue(canSendNow(entry(1, OutboxEntryState.QUEUED, "refused_temporary", 1u)))
-        // Never tried yet: it's about to go anyway.
-        assertFalse(canSendNow(entry(1, OutboxEntryState.QUEUED)))
-        // Waiting for the user to sign in again (#766).
-        assertFalse(canSendNow(entry(1, OutboxEntryState.QUEUED, "sign_in_again", 1u)))
-        // A scheduled message waits for its time.
-        assertFalse(canSendNow(scheduled(app.mailcrane.core.ScheduledBy.DEVICE)))
-        // Failed rows have Retry; others have nothing to send now.
-        assertFalse(canSendNow(entry(1, OutboxEntryState.FAILED, "refused", 1u)))
-        assertFalse(canSendNow(entry(1, OutboxEntryState.SENDING, null, 1u)))
-        assertFalse(canSendNow(entry(1, OutboxEntryState.NOT_SAVED, null, 1u)))
     }
 }

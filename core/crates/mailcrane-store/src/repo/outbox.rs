@@ -579,7 +579,8 @@ impl Store {
     /// changed.
     pub fn outbox_due_now(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
-            "UPDATE outbox SET attempts = 0, next_attempt_at = ?2              WHERE id = ?1 AND state = 'queued' AND not_before <= ?2",
+            "UPDATE outbox SET attempts = 0, next_attempt_at = ?2 \
+             WHERE id = ?1 AND state = 'queued' AND not_before <= ?2",
             params![id.0, now],
         )?;
         Ok(n > 0)
@@ -598,7 +599,8 @@ impl Store {
         let mut changed = 0;
         for code in connection_errors {
             changed += self.conn.execute(
-                "UPDATE outbox SET attempts = 0, next_attempt_at = ?1                  WHERE state = 'queued' AND next_attempt_at > ?1 AND last_error = ?2",
+                "UPDATE outbox SET attempts = 0, next_attempt_at = ?1 \
+                 WHERE state = 'queued' AND next_attempt_at > ?1 AND last_error = ?2",
                 params![now, code],
             )?;
         }

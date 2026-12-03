@@ -110,6 +110,9 @@ async fn offline_send_is_queued_and_delivered_later() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].state, OutboxEntryState::Queued);
     assert_eq!(list[0].subject, "Later");
+    // Waiting for its next try: Send now is offered (#1307).
+    assert!(list[0].attempts > 0);
+    assert!(list[0].can_send_now);
     assert_eq!(outbox_accounts(s.db_path.clone()), Ok(vec![s.account]));
 
     s.smtp.set_down(false);

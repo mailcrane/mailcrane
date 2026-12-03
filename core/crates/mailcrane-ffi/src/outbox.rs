@@ -59,6 +59,9 @@ pub struct OutboxEntry {
     pub send_at: Option<i64>,
     /// For a scheduled message: who sends it.
     pub scheduled_by: Option<ScheduledBy>,
+    /// Whether to offer Send now (`retry_outbox`): queued and waiting for
+    /// its next try after a failed one (#1307).
+    pub can_send_now: bool,
 }
 
 /// Why an outbox call failed.
@@ -358,6 +361,7 @@ pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>,
     let list = open(&db_path)?
         .list_outbox(AccountId(account_id))
         .map_err(|_| OutboxFailure::Storage)?;
+    let now = now();
     Ok(list
         .into_iter()
         .filter_map(|m| {
@@ -371,7 +375,9 @@ pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>,
                 }
                 OutboxState::Sent => return None,
             };
+            let can_send_now = outbox::can_send_now(&m, now);
             Some(OutboxEntry {
+                can_send_now,
                 id: m.id.0,
                 to: one_line(
                     &m.fields

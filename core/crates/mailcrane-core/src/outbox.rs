@@ -449,21 +449,33 @@ pub fn retry(store: &Store, id: OutboxId, now: i64) -> Result<(), OutboxError> {
     }
 }
 
+/// Whether the outbox offers Send now for `message` (#1307): queued and
+/// waiting for its next try after a failed one, so [`retry`] would make it
+/// due now. Not a message never tried yet (it goes anyway), one whose
+/// scheduled time is still ahead, or one waiting for the user to sign in
+/// again (#766), which sending can't cure.
+pub fn can_send_now(message: &OutboxMessage, now: i64) -> bool {
+    message.state == OutboxState::Queued
+        && message.attempts > 0
+        && message.not_before <= now
+        && message.last_error.as_deref() != Some(error_code(&SendError::SignInAgain))
+}
+
 /// The device's connection came back (#1307): every queued message that
 /// is waiting out a retry delay because the server couldn't be reached is
 /// due now, and its back-off starts again from 30 s. Without this, a
 /// message queued offline waited up to 15 minutes after the network
 /// returned. A scheduled message still waits for its time; one refused by
-/// the server for now (4xx), or waiting for the user to sign in again
-/// (#766), keeps its delay. Returns how many messages were made due.
+/// the server for now (4xx), one whose server doesn't offer STARTTLS, or
+/// one waiting for the user to sign in again (#766), keeps its delay. Returns how many messages were made due.
 pub fn network_back(store: &Store, now: i64) -> Result<usize, StoreError> {
     // Failures to reach the server at all, which a connection coming back
     // can cure. TLS trouble is among them: a captive portal looks like that.
+    // A server that doesn't offer STARTTLS isn't: that's its setup.
     let codes = [
         SendError::CannotConnect,
         SendError::Timeout,
         SendError::TlsFailure,
-        SendError::StartTlsNotOffered,
     ]
     .map(|error| error_code(&error));
     store.outbox_due_now_after(&codes, now)

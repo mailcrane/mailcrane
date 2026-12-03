@@ -14,6 +14,7 @@ import app.mailcrane.core.outboxAccounts
 import app.mailcrane.core.outboxNetworkBack
 import app.mailcrane.core.sendOutbox
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,9 @@ class OutboxSender
         private val wakeups = ConcurrentHashMap<Long, Channel<Unit>>()
         private val copies by lazy { SyncEngine(dbPath, NoEvents) }
 
+        // Whether the device was last seen with no network; see start().
+        @Volatile private var offline = false
+
         /** Call once from the Application: recovers interrupted sends, then starts sending. */
         fun start() {
             scope.launch {
@@ -62,9 +66,25 @@ class OutboxSender
                 accounts.forEach(::kick)
                 if (accounts.isNotEmpty()) OutboxWorker.schedule(context)
             }
-            context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+            val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return
+            // Only a network that comes back after none resets the retry delays (#1307 review): the callback
+            // also fires when it's registered and when the default network changes (Wi-Fi to mobile), and
+            // resetting then would retry a down server every 30 seconds instead of backing off.
+            offline = connectivity.activeNetwork == null
+            connectivity.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) = networkBack()
+                    override fun onAvailable(network: Network) {
+                        if (offline) {
+                            offline = false
+                            networkBack()
+                        } else {
+                            kickAll()
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        offline = true
+                    }
                 },
             )
         }
@@ -78,8 +98,10 @@ class OutboxSender
             scope.launch {
                 try {
                     outboxNetworkBack(dbPath)
-                } catch (_: OutboxFailure) {
-                    // Unreadable now: the messages keep their delay and go when it's up.
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Unreadable now (or any other failure): the messages keep their delay and go when it's up.
                 }
                 kickAll()
             }
