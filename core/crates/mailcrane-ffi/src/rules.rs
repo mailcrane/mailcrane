@@ -407,12 +407,103 @@ impl SyncEngine {
         .map_err(|_| RulesFailure::Storage)?;
         Ok(u32::try_from(report.matched).unwrap_or(u32::MAX))
     }
+
+    /// How many messages now in `folder_id` the rule matches, so the app
+    /// can ask before `run_rule_on_existing` (#1369). Writes nothing. 0 for
+    /// a rule or folder that is gone, or a rule tied to another account.
+    pub fn count_rule_matches(&self, rule_id: i64, folder_id: i64) -> Result<u32, RulesFailure> {
+        let store = self.open_store().map_err(|_| RulesFailure::Storage)?;
+        rules::count_matches_on_existing(&store, RuleId(rule_id), FolderId(folder_id), now())
+            .map_err(|_| RulesFailure::Storage)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mailcrane_store::{NewAccount, Security};
+    use crate::sync::{CoreEvent, CoreEventListener};
+    use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
+
+    struct Quiet;
+    impl CoreEventListener for Quiet {
+        fn on_event(&self, _event: CoreEvent) {}
+    }
+
+    /// #1369: the count the app shows before a run agrees with what the run
+    /// then reports, and queues nothing.
+    #[test]
+    fn count_rule_matches_agrees_with_the_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let inbox = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        for (uid, subject) in [(1, "Invoice 1"), (2, "Lunch"), (3, "Your invoice")] {
+            store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id: inbox,
+                    uid,
+                    message_id_header: Some(format!("m{uid}@example.net")),
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: subject.into(),
+                    from_name: Some("Ana".into()),
+                    from_addr: Some("ana@example.net".into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date: 1_000,
+                    internal_date: 1_000,
+                    size: 100,
+                    flags: Flags::default(),
+                    keywords_json: "[]".into(),
+                    has_attachments: false,
+                    snippet: "Hello".into(),
+                })
+                .expect("message");
+        }
+        drop(store);
+        let rule = save_rule(path.clone(), None, input("Invoices")).expect("save");
+        let engine = SyncEngine::new(path.clone(), std::sync::Arc::new(Quiet));
+        let ops = || {
+            Store::open(&path)
+                .expect("store")
+                .count_pending_ops(account)
+                .expect("ops")
+        };
+
+        assert_eq!(engine.count_rule_matches(rule, inbox.0), Ok(2));
+        assert_eq!(ops(), 0, "counting queues nothing");
+        assert_eq!(engine.count_rule_matches(rule + 1000, inbox.0), Ok(0));
+        assert_eq!(engine.count_rule_matches(rule, inbox.0 + 1000), Ok(0));
+        assert_eq!(engine.run_rule_on_existing(rule, inbox.0), Ok(2));
+    }
 
     fn input(name: &str) -> RuleInput {
         RuleInput {

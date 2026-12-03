@@ -94,6 +94,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -291,7 +292,12 @@ class RulesViewModel
         /** The screen came or went: not on a configuration change, which keeps it ([refusedDraft] waits). */
         fun screenAttached(on: Boolean) {
             attached = on
-            if (!on) _refusedDraft.value = null
+            if (!on) {
+                _refusedDraft.value = null
+                // A run asked about, or still being counted, isn't asked again on a later visit (#1369 review).
+                counting?.cancel()
+                _runConfirm.value = null
+            }
         }
 
         /** The screen has shown [shown]; a newer refusal that landed meanwhile stays (#1110 review). */
@@ -306,6 +312,17 @@ class RulesViewModel
         fun supersede(id: Long?) {
             if (id != null && _refusedDraft.value?.id == id) _refusedDraft.value = null
         }
+
+        private val _runConfirm = MutableStateFlow<RunConfirm?>(null)
+
+        /**
+         * A run on the inbox waiting for the user to confirm it (#1369): state, not an event, so the dialog
+         * outlives a rotation without counting again.
+         */
+        val runConfirm: StateFlow<RunConfirm?> = _runConfirm.asStateFlow()
+
+        /** A count for [previewRunOnInbox] is running: a second tap does nothing meanwhile. */
+        private var counting: Job? = null
 
         init {
             viewModelScope.launch { reloadAll() }
@@ -460,19 +477,69 @@ class RulesViewModel
             }
         }
 
-        /** Runs a saved rule on this account's inbox now. */
-        fun runOnInbox(id: Long) {
+        /**
+         * "Run on the inbox now" on saved rule [id] (#1369): counts the inbox messages it matches first, and asks
+         * ([runConfirm]) before anything moves. With no match it says so and runs nothing.
+         */
+        fun previewRunOnInbox(id: Long) {
+            if (counting?.isActive == true || _runConfirm.value != null) return
             val inbox = _state.value.folders.firstOrNull { it.role == FolderRole.INBOX } ?: return
+            counting =
+                viewModelScope.launch {
+                    count(id, inbox.id)
+                }
+        }
+
+        // A cancelled count (the screen went, #1369 review) ends at withContext's resume and asks nothing.
+        private suspend fun count(
+            id: Long,
+            inboxId: Long,
+        ) {
+            try {
+                val count = mailbox.countRuleMatches(id, inboxId)
+                if (count > 0) {
+                    val name =
+                        _state.value.rules
+                            .firstOrNull { it.id == id }
+                            ?.rule
+                            ?.name
+                            .orEmpty()
+                    _runConfirm.value = RunConfirm(id, inboxId, name, count)
+                } else {
+                    results.post(R.string.rules_run_none to -1)
+                }
+            } catch (_: RulesFailure) {
+                results.post(R.string.rules_failed to -1)
+            }
+        }
+
+        /** The user confirmed the run [runConfirm] asked about: runs the saved rule on the inbox now. */
+        fun confirmRun() {
+            val run = _runConfirm.value ?: return
+            _runConfirm.value = null
             viewModelScope.launch {
                 try {
-                    val changed = mailbox.runRuleOnExisting(id, inbox.id, accountId)
+                    val changed = mailbox.runRuleOnExisting(run.ruleId, run.folderId, accountId)
                     results.post(R.plurals.rules_ran to changed)
                 } catch (_: RulesFailure) {
                     results.post(R.string.rules_failed to -1)
                 }
             }
         }
+
+        /** Cancel, Back or a tap outside the dialog: nothing runs. */
+        fun cancelRun() {
+            _runConfirm.value = null
+        }
     }
+
+/** A run of rule [ruleId] on the inbox ([folderId]) that matches [count] messages, waiting to be confirmed. */
+data class RunConfirm(
+    val ruleId: Long,
+    val folderId: Long,
+    val ruleName: String,
+    val count: Int,
+)
 
 /**
  * The draft to open again after a refused save (#502): [refused], with any virtual move target cleared against
@@ -483,6 +550,26 @@ internal fun refusedToReopen(
     refused: RuleDraft?,
     folders: List<FolderSummary>,
 ): RuleDraft? = if (editing == null) refused?.withoutVirtualTargets(folders) else null
+
+/** Asks before running a rule on the inbox (#1369): names the rule, how many messages it matches, and Inbox. */
+@Composable
+internal fun RunConfirmDialog(
+    run: RunConfirm,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text(stringResource(R.string.rules_run_confirm_title)) },
+        text = {
+            Text(pluralStringResource(R.plurals.rules_run_confirm_body, run.count, run.ruleName, run.count))
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text(stringResource(R.string.rules_run_confirm)) }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text(stringResource(R.string.rules_cancel)) } },
+    )
+}
 
 /** The rules list (M4-09); [startWith] opens the editor at once (e.g. "Create rule from this message"). */
 @Composable
@@ -528,6 +615,8 @@ fun RulesScreen(
         viewModel.screenAttached(true)
         onDispose { if (activity?.isChangingConfigurations != true) viewModel.screenAttached(false) }
     }
+    val runConfirm by viewModel.runConfirm.collectAsStateWithLifecycle()
+    runConfirm?.let { RunConfirmDialog(it, onConfirm = viewModel::confirmRun, onCancel = viewModel::cancelRun) }
     val draft = editing
     if (draft != null) {
         // Back in the editor goes back to the list, as Cancel does, never past it (#859 review).
@@ -546,7 +635,7 @@ fun RulesScreen(
                         editing = null
                     }
                 },
-            onRunNow = draft.id?.let { id -> { viewModel.runOnInbox(id) } },
+            onRunNow = draft.id?.let { id -> { viewModel.previewRunOnInbox(id) } },
         )
         return
     }

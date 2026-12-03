@@ -7,7 +7,9 @@
 
 use mailcrane_core::actions::replay;
 use mailcrane_core::events::{CoreEvent, EventListener};
-use mailcrane_core::rules::{apply_new, run_on_existing, NewRule, RuleAction, RuleCondition};
+use mailcrane_core::rules::{
+    apply_new, count_matches_on_existing, run_on_existing, NewRule, RuleAction, RuleCondition,
+};
 use mailcrane_core::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{AccountId, FolderId, NewAccount, Priority, Security, Store};
@@ -286,6 +288,137 @@ async fn stop_processing_and_run_on_existing() {
         .map(|r| r.rule.name)
         .collect();
     assert_eq!(names, ["Move shop", "Flag shop"]);
+}
+
+/// #1369: the app asks before "Run on the inbox now" with this count. It
+/// writes nothing, and agrees with what the run then matches.
+#[tokio::test]
+async fn count_matches_previews_a_run_without_changing_anything() {
+    let mut mail = Vec::new();
+    for n in 0..7 {
+        mail.push(raw(
+            "Shop <a@x.example>",
+            &format!("Invoice {n}"),
+            &format!("i{n}@x"),
+            None,
+        ));
+    }
+    for n in 0..5 {
+        mail.push(raw(
+            "Ana <b@x.example>",
+            &format!("Lunch {n}"),
+            &format!("l{n}@x"),
+            None,
+        ));
+    }
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", mail)
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(&imap).await;
+    sync_and_run(&imap, &s).await;
+    let invoices = s
+        .store
+        .insert_rule(&rule(
+            "Invoices",
+            vec![RuleCondition::Subject("invoice".into())],
+            vec![RuleAction::MarkRead, RuleAction::Move(s.deals)],
+        ))
+        .expect("rule");
+    let before = format!(
+        "{:?}",
+        s.store.folder_messages_with_list_id(s.inbox).expect("list")
+    );
+    let ops = s.store.count_pending_ops(s.account).expect("ops");
+
+    let count = count_matches_on_existing(&s.store, invoices, s.inbox, NOW).expect("count");
+    assert_eq!(count, 7, "messages, not actions");
+    assert_eq!(
+        s.store.count_pending_ops(s.account).expect("ops"),
+        ops,
+        "nothing queued"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            s.store.folder_messages_with_list_id(s.inbox).expect("list")
+        ),
+        before,
+        "no folder or flag changed"
+    );
+
+    let report = run_on_existing(&s.store, invoices, s.inbox, NOW, &Quiet).expect("run");
+    assert_eq!(report.matched, 7, "the run matches what the count said");
+}
+
+/// #1369: a rule or folder that doesn't exist, or a rule tied to another
+/// account, counts 0, and the run changes nothing either.
+#[tokio::test]
+async fn count_matches_is_zero_where_a_run_does_nothing() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![raw("Shop <a@x.example>", "Invoice", "i@x", None)],
+        )
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(&imap).await;
+    sync_and_run(&imap, &s).await;
+    let mut other = rule(
+        "Other account",
+        vec![RuleCondition::Subject("invoice".into())],
+        vec![RuleAction::Move(s.deals)],
+    );
+    let bob = s
+        .store
+        .insert_account(&NewAccount {
+            display_name: "Bob".into(),
+            email: "bob@example.org".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            imap_security: Security::Tls,
+            smtp_host: "localhost".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
+            username: "bob@example.org".into(),
+        })
+        .expect("account");
+    other.account_id = Some(bob);
+    let other = s.store.insert_rule(&other).expect("rule");
+    let any = s
+        .store
+        .insert_rule(&rule(
+            "Any",
+            vec![RuleCondition::Subject("invoice".into())],
+            vec![RuleAction::Move(s.deals)],
+        ))
+        .expect("rule");
+    let missing_rule = mailcrane_core::rules::RuleId(any.0 + 1000);
+    let missing_folder = FolderId(s.inbox.0 + 1000);
+    let ops = s.store.count_pending_ops(s.account).expect("ops");
+    for (rule, folder) in [
+        (other, s.inbox),
+        (missing_rule, s.inbox),
+        (any, missing_folder),
+    ] {
+        assert_eq!(
+            count_matches_on_existing(&s.store, rule, folder, NOW).expect("count"),
+            0
+        );
+        let report = run_on_existing(&s.store, rule, folder, NOW, &Quiet).expect("run");
+        assert_eq!(report.matched, 0);
+    }
+    assert_eq!(s.store.count_pending_ops(s.account).expect("ops"), ops);
+    assert_eq!(
+        count_matches_on_existing(&s.store, any, s.inbox, NOW).expect("count"),
+        1
+    );
 }
 
 /// M4-23: a rule the server runs isn't applied again on the device, while

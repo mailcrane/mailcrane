@@ -178,6 +178,15 @@ interface MailboxCore {
         accountId: Long,
     ): Int = 0
 
+    /**
+     * How many messages now in [folderId] the rule matches, so the app can ask before [runRuleOnExisting]
+     * (#1369). Changes nothing. @throws RulesFailure
+     */
+    suspend fun countRuleMatches(
+        ruleId: Long,
+        folderId: Long,
+    ): Int = 0
+
     /** Conversations with messages in the folder, newest first (M4-02). */
     suspend fun listThreads(
         folderId: Long,
@@ -491,6 +500,11 @@ class UniffiMailboxCore(
         if (changed > 0) replaySoon(accountId)
         return changed
     }
+
+    override suspend fun countRuleMatches(
+        ruleId: Long,
+        folderId: Long,
+    ): Int = withContext(io) { engine.countRuleMatches(ruleId, folderId).toInt() }
 
     override suspend fun listThreads(
         folderId: Long,
