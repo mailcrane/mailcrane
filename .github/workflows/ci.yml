@@ -287,8 +287,9 @@ jobs:
             exit 1
           fi
           # One workflow command per finding: an annotation on its file and line, with % and line breaks
-          # escaped as workflow commands need.
-          "$al" -no-color -format '{{range $e := .}}::error file={{$e.Filepath}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{$e.Filepath}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\r" "%0D" "\n" "%0A"}} [{{$e.Kind}}]{{"\n"}}{{end}}'
+          # escaped as workflow commands need. actionlint unescapes the format once before it parses it
+          # as a template (a bare \n there is a line break), so the escapes inside quotes are doubled.
+          "$al" -no-color -format '{{range $e := .}}::error file={{$e.Filepath}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{$e.Filepath}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\\r" "%0D" "\\n" "%0A"}} [{{$e.Kind}}]\n{{end}}'
 
       # Code changes need a changelog fragment, unless the PR is labelled
       # no-changelog (#606). Names and types are checked above. The labels are
