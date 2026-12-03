@@ -1,0 +1,17 @@
+From: Shop <news@example.org>
+To: Bob <bob@example.com>
+Subject: Synthetic: an HTML part with no text and a plain part with some (#1277)
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Message-ID: <placeholder-image-only@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+Our winter sale starts today.
+--alt
+Content-Type: text/html; charset=utf-8
+
+<html><body><img src="https://img.example.net/sale.png" alt="">&zwnj;&nbsp;&zwnj;&nbsp;&#847;</body></html>
+--alt--

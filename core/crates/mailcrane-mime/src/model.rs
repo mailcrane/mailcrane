@@ -129,7 +129,10 @@ pub struct ParsedMessage {
     pub text_html: Option<UnsanitisedHtml>,
     /// Attached and inline files.
     pub attachments: Vec<AttachmentInfo>,
-    /// First ~200 characters of readable text, whitespace collapsed.
+    /// First ~200 characters of the body text, whitespace collapsed: the
+    /// HTML part's, as the reader shows that part, or the plain part's if
+    /// there is no HTML part or it holds no text (#1277). Hidden HTML text,
+    /// such as a preheader, is included.
     pub snippet: String,
     /// The calendar invite the message carries, if any (#263).
     pub invite: Option<crate::calendar::Invite>,

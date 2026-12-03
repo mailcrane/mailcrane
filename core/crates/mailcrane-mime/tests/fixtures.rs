@@ -399,6 +399,49 @@ fn html_body_with_an_attachment_previews_as_text() -> R {
     Ok(())
 }
 
+/// #1277: the snippet is taken from the part the reader shows. With a
+/// `text/html` alternative that is the HTML, so a `text/plain` part left
+/// as an unfilled mail-merge placeholder never reaches the list; text in a
+/// comment, `<template>` or `<style>`, which the reader never shows, stays
+/// out too. The body text keeps the plain part as the sender wrote it.
+#[test]
+fn snippet_comes_from_the_html_the_reader_shows() -> R {
+    let m = load("placeholder-plain-part.eml")?;
+    assert_eq!(
+        m.snippet,
+        "Hi Bob, your order has shipped. It arrives on Friday."
+    );
+    assert_eq!(plain(&m).trim(), "{{MailBody}}");
+    Ok(())
+}
+
+/// #1277: a placeholder that every part holds is what the sender sent, and
+/// what the reader shows, so the snippet shows it too.
+#[test]
+fn a_placeholder_in_every_part_is_kept() -> R {
+    let m = load("placeholder-every-part.eml")?;
+    assert_eq!(m.snippet, "{{MailBody}}");
+    Ok(())
+}
+
+/// #1277: an HTML part with no text (one image and preheader padding)
+/// falls back to the plain part's text, rather than an empty preview.
+#[test]
+fn an_html_part_with_no_text_falls_back_to_the_plain_part() -> R {
+    let m = load("placeholder-image-only-html.eml")?;
+    assert_eq!(m.snippet, "Our winter sale starts today.");
+    Ok(())
+}
+
+/// #1277: a plain alternative that differs from the HTML previews as the
+/// HTML, which is what opening the message shows.
+#[test]
+fn multipart_alternative_previews_as_the_html() -> R {
+    let m = load("multipart-alternative.eml")?;
+    assert_eq!(m.snippet, "HTML version");
+    Ok(())
+}
+
 // --- Calendar invites (#263) ---
 
 #[test]
