@@ -794,8 +794,9 @@ jobs:
   # the canary: the fixture's toLower() must fail, or the check itself is broken. Its own job, not a
   # step of `changes` (#1201 review): every build job needs `changes`, so a finding there skipped
   # them all. A download GitHub can't serve (an outage, a 5xx, a rate limit past the retries) skips
-  # the check with a warning, since nothing in the PR is wrong (rules 107, 121); the merge queue
-  # runs it again. A checksum that doesn't match still fails.
+  # the check with a warning on a PR, since nothing in the PR is wrong (rules 107, 121), but fails
+  # in the merge queue, so nothing merges unchecked. A 404 (a broken version pin) and a checksum
+  # that doesn't match always fail.
   actionlint:
     needs: changes
     if: needs.changes.outputs.actionlint == 'true'
@@ -814,14 +815,33 @@ jobs:
           ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
           SHELLCHECK_VERSION: "0.11.0"
           SHELLCHECK_SHA256: "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6"
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           t="$RUNNER_TEMP"
-          if ! curl -sSfL --retry 3 -o "$t/actionlint.tar.gz" \
+          # download OUT URL: 0 when it came, 1 for a hiccup; a 404 is a broken pin, so it fails here.
+          download() {
+            local code
+            code=$(curl -sSL --retry 3 -o "$1" -w '%{http_code}' "$2") || true
+            case "$code" in
+              200) return 0 ;;
+              404)
+                echo "::error::$2 isn't there (HTTP 404): check ACTIONLINT_VERSION and SHELLCHECK_VERSION."
+                exit 1
+                ;;
+              *) echo "couldn't download $2 (HTTP ${code:-none})"; return 1 ;;
+            esac
+          }
+          if ! download "$t/actionlint.tar.gz" \
               "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" ||
-            ! curl -sSfL --retry 3 -o "$t/shellcheck.tar.gz" \
+            ! download "$t/shellcheck.tar.gz" \
               "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"; then
-            echo "::warning::actionlint or shellcheck couldn't be downloaded from GitHub, so the workflow files aren't checked this run. Re-run this job to check them."
+            # In the merge queue a check that never ran mustn't count as a pass: the group fails instead.
+            if [ "$EVENT" = merge_group ]; then
+              echo "::error::actionlint or shellcheck couldn't be downloaded from GitHub, so the merge group's workflow files aren't checked."
+              exit 1
+            fi
+            echo "::warning::actionlint or shellcheck couldn't be downloaded from GitHub, so the workflow files aren't checked this run. Re-run this job to check them; the merge queue won't pass them unchecked."
             exit 0
           fi
           printf '%s  %s\n' "$ACTIONLINT_SHA256" "$t/actionlint.tar.gz" "$SHELLCHECK_SHA256" "$t/shellcheck.tar.gz" \
@@ -837,12 +857,13 @@ jobs:
             echo "::error::actionlint didn't flag the canary's toLower() ($canary), so this check can't be trusted."
             exit 1
           fi
-          # One workflow command per finding: an annotation on its file and line. The message escapes %
-          # and line breaks, and the file= property %, comma and colon too, as workflow commands need.
+          # One workflow command per finding: an annotation on its file and line. The message (the path
+          # in it too) escapes % and line breaks, and the file= property comma and colon as well, as
+          # workflow commands need, so no file name can end the line and start a command of its own.
           # actionlint unescapes the format once before it parses it as a template (a bare \n there is a
           # line break), so the escapes inside quotes are doubled. The single quotes keep the template's $e.
           # shellcheck disable=SC2016
-          "${al[@]}" -format '{{range $e := .}}::error file={{replace $e.Filepath "%" "%25" "," "%2C" ":" "%3A"}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{$e.Filepath}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\\r" "%0D" "\\n" "%0A"}} [{{$e.Kind}}]\n{{end}}'
+          "${al[@]}" -format '{{range $e := .}}::error file={{replace $e.Filepath "%" "%25" "\\r" "%0D" "\\n" "%0A" "," "%2C" ":" "%3A"}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{replace $e.Filepath "%" "%25" "\\r" "%0D" "\\n" "%0A"}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\\r" "%0D" "\\n" "%0A"}} [{{$e.Kind}}]\n{{end}}'
 
   # Fast fail (#842, #1108): when a build job fails, its cancel-on-<job> sibling
   # cancels the rest of the run, except on a push to main, where every merge

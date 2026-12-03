@@ -85,6 +85,9 @@ try {
     $r = Invoke-Actionlint @('.github/workflows/ci.yml') -Exit 1 -Version '9.9.9'
     Check ($r.Code -eq 0 -and $r.Out -match "prepush: warning: actionlint 9\.9\.9 isn't CI's $([regex]::Escape($ciActionlint))") "a finding from another actionlint is a warning, and the push goes on (got $($r.Code)):`n$($r.Out)"
 
+    $r = Invoke-Actionlint @('.github/workflows/ci.yml') -Exit 3 -Version '9.9.9'
+    Check ($r.Code -eq 1 -and $r.Out -match 'prepush: actionlint failed \(exit 3\)') "a fatal error (exit 3) blocks the push from any version (got $($r.Code)):`n$($r.Out)"
+
     $r = Invoke-Actionlint @('.github/workflows/ci.yml') -Shellcheck $fakeShellcheck
     Check ($r.Args.Count -eq 3 -and $r.Args[2] -eq "-shellcheck=$fakeShellcheck") "CI's shellcheck version is passed to actionlint (got '$($r.Args -join ' ')')"
 

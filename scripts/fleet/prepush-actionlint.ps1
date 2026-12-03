@@ -20,7 +20,8 @@ check inline.
   checksummed actionlint on every workflow file when one changed. Nothing is downloaded here.
 
 Exit code: 0 (passed, skipped, no workflow change, or findings from an actionlint that isn't CI's
-version), 1 when CI's version of actionlint found something.
+version), 1 when CI's version of actionlint found something or any actionlint failed outright (exit 2 or 3,
+a bad option or a broken configuration).
 
 For the tests: -Files gives the changed files instead of asking git, and MAILCRANE_PREPUSH_ACTIONLINT and
 MAILCRANE_PREPUSH_SHELLCHECK name the tools to run instead of the ones on PATH ('none' means there is none).
@@ -104,7 +105,9 @@ if ($code -eq 0) {
     Write-Host "prepush: actionlint ok (every workflow file)"
     exit 0
 }
-if (-not $decides) {
+# Only exit 1 means findings: 2 (a bad option) and 3 (a fatal error, such as a broken .github/actionlint.yaml)
+# fail in CI too, whatever the version.
+if (-not $decides -and $code -eq 1) {
     Write-Host "prepush: warning: actionlint $alVersion isn't CI's $($pinned.ACTIONLINT), so its findings above don't block the push; CI's actionlint job decides."
     exit 0
 }

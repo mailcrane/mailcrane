@@ -177,12 +177,16 @@ if [ "$count" -gt 0 ]; then
             fi
         fi
         # With no file arguments actionlint lints every workflow in .github/workflows.
-        if actionlint -no-color "$sc_arg"; then
+        al_code=0
+        actionlint -no-color "$sc_arg" || al_code=$?
+        if [ "$al_code" = 0 ]; then
             echo "prepush: actionlint ok (every workflow file)"
-        elif [ -z "$al_pin" ] || [ "$al_ver" != "$al_pin" ]; then
+        # Only exit 1 means findings: 2 (a bad option) and 3 (a fatal error,
+        # such as a broken .github/actionlint.yaml) fail in CI too.
+        elif [ "$al_code" = 1 ] && { [ -z "$al_pin" ] || [ "$al_ver" != "$al_pin" ]; }; then
             echo "prepush: warning: actionlint $al_ver isn't CI's $al_pin, so its findings above don't block the push; CI's actionlint job decides."
         else
-            echo "prepush: actionlint failed. Fix the findings above; CI's actionlint job would fail the same way." >&2
+            echo "prepush: actionlint failed (exit $al_code). Fix the findings above; CI's actionlint job would fail the same way." >&2
             failed=1
         fi
     else
