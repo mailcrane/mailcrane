@@ -1,0 +1,21 @@
+From: Shop <news@example.org>
+To: Bob <bob@example.com>
+Subject: Synthetic: a mail-merge plain part left unfilled (#1277)
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Message-ID: <placeholder-plain@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+{{MailBody}}
+--alt
+Content-Type: text/html; charset=utf-8
+
+<html><head><style>td { color: #333 }</style></head><body>
+<!-- {{MailBody}} -->
+<template><p>{{MailBody}}</p></template>
+<table><tr><td><p>Hi Bob, your order has shipped.</p><p>It arrives on Friday.</p></td></tr></table>
+</body></html>
+--alt--

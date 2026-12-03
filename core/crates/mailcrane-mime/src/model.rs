@@ -129,6 +129,8 @@ pub struct ParsedMessage {
     pub text_html: Option<UnsanitisedHtml>,
     /// Attached and inline files.
     pub attachments: Vec<AttachmentInfo>,
-    /// First ~200 characters of readable text, whitespace collapsed.
+    /// First ~200 characters of the text the reader shows, whitespace
+    /// collapsed: the HTML part's, or the plain part's if there is no HTML
+    /// part or it holds no text (#1277).
     pub snippet: String,
 }

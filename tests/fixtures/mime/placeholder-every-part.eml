@@ -1,0 +1,17 @@
+From: Shop <news@example.org>
+To: Bob <bob@example.com>
+Subject: Synthetic: a mail-merge placeholder in every part (#1277)
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Message-ID: <placeholder-every@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt"
+
+--alt
+Content-Type: text/plain; charset=utf-8
+
+{{MailBody}}
+--alt
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>{{MailBody}}</p></body></html>
+--alt--

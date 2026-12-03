@@ -156,13 +156,20 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
     // what the sender wrote, so the reader keeps its URLs and a draft that
     // starts with `<html>` reopens as written.
     let plain_holds_html = text_plain.as_deref().is_some_and(snippet::looks_like_html);
+    // One line per block, so adjacent blocks don't run together in the
+    // text (a draft's body, the reply quote) or the snippet (#391, #446).
+    let html_lines = html.as_deref().map(snippet::html_to_lines);
+    // The reader shows the HTML part whenever there is one, so the snippet
+    // comes from it too: a `text/plain` alternative that says something
+    // else, such as an unfilled `{{MailBody}}` placeholder, never reaches
+    // the list (#1277). An HTML part with no text (one image) falls back
+    // to the plain part below.
+    let html_snippet = html_lines
+        .as_deref()
+        .map(snippet::snippet)
+        .filter(|s| !s.is_empty());
     if text_plain.is_none() {
-        if let Some(h) = &html {
-            // One line per block, so adjacent blocks don't run together in
-            // the text (a draft's body, the reply quote) or the snippet
-            // (#391, #446).
-            text_plain = Some(snippet::html_to_lines(h));
-        }
+        text_plain = html_lines;
     }
 
     let attachments = root
@@ -191,10 +198,10 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             .and_then(|h| headers::raw_value(h.raw_value()))
     };
 
-    let snippet = match text_plain.as_deref() {
+    let snippet = html_snippet.unwrap_or_else(|| match text_plain.as_deref() {
         Some(t) if plain_holds_html => snippet::html_snippet(t),
         t => snippet::snippet(t.unwrap_or("")),
-    };
+    });
 
     Ok(ParsedMessage {
         subject: headers::clean_opt(root.subject()),
