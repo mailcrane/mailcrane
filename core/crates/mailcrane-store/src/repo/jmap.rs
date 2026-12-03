@@ -157,15 +157,20 @@ impl Store {
     /// Stores a JMAP email in `header.folder_id`: inserts a row with the
     /// folder's next per-folder number if it isn't there yet, or else
     /// updates only its flags and keywords (so threading and the cached body
-    /// are kept). `header.uid` is ignored. One transaction.
+    /// are kept). `header.uid` is ignored. A High or Low `priority` (#264) is
+    /// written in the same transaction (#1326), so a new row is never left
+    /// without it. Normal is never written: a new row is Normal already, and a
+    /// stored row keeps the priority it has, so a later `Email/get` missing
+    /// the header values can't lower it.
     pub fn upsert_jmap_email(
         &self,
         header: &NewMessageHeader,
         email_id: &str,
         blob_id: &str,
+        priority: crate::Priority,
     ) -> Result<MessageId, StoreError> {
         Ok(self
-            .upsert_jmap_email_checked(header, email_id, blob_id)?
+            .upsert_jmap_email_checked(header, email_id, blob_id, priority)?
             .id)
     }
 
@@ -176,6 +181,7 @@ impl Store {
         header: &NewMessageHeader,
         email_id: &str,
         blob_id: &str,
+        priority: crate::Priority,
     ) -> Result<JmapUpserted, StoreError> {
         let tx = self.write_tx()?;
         let mut held_back = false;
@@ -246,6 +252,14 @@ impl Store {
             )?;
             id
         };
+        // Also over a stored row: that puts back a priority an earlier
+        // version lost when its separate write failed (#1326).
+        if priority != crate::Priority::Normal {
+            tx.execute(
+                "UPDATE messages SET priority = ?2 WHERE id = ?1 AND priority <> ?2",
+                params![id.0, priority.as_str()],
+            )?;
+        }
         tx.commit()?;
         Ok(JmapUpserted { id, held_back })
     }
