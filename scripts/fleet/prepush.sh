@@ -3,7 +3,8 @@
 # ktlint on the Kotlin files the branch changes, and `cargo fmt --check` when
 # Rust changed, then clippy on the changed crates through heavy.ps1
 # (prepush-clippy.ps1, #908). No Gradle; clippy waits for heavy.ps1's slot
-# for at most two minutes, else it's skipped and CI runs it.
+# for at most two minutes, else it's skipped and CI runs it. Then actionlint
+# on the workflow files when one changed and it's on PATH (#1201).
 # scripts/fleet/prepush.ps1 is the PowerShell twin.
 #
 # ktlint is the standalone CLI at the same version as the Gradle plugin's
@@ -143,6 +144,53 @@ if [ -n "$rust" ]; then
         else
             echo "prepush: clippy skipped: no PowerShell to run heavy.ps1 with. CI runs it."
         fi
+    fi
+fi
+
+# actionlint on every workflow file when the branch changes a workflow, an
+# action or .github/actionlint.yaml, and actionlint is on PATH; otherwise one
+# line says CI checks them (#1201, prepush-actionlint.ps1's twin). A deleted
+# file leaves nothing new to lint. CI's versions decide (ACTIONLINT_VERSION and
+# SHELLCHECK_VERSION in ci.yml): shellcheck runs only at CI's version, and a
+# finding blocks the push only from CI's version of actionlint.
+count=0
+for f in $(printf '%s\n' "$changed" | grep -E '^\.github/(workflows/[^/]+\.ya?ml|actions/.+|actionlint\.yaml)$' || true); do
+    if [ -f "$f" ]; then
+        count=$((count + 1))
+    fi
+done
+if [ "$count" -gt 0 ]; then
+    if command -v actionlint >/dev/null 2>&1; then
+        pin() { sed -n "s/^ *$1_VERSION: \"\([^\"]*\)\".*/\1/p" .github/workflows/ci.yml | head -n 1; }
+        ver() { "$@" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
+        al_pin=$(pin ACTIONLINT)
+        sc_pin=$(pin SHELLCHECK)
+        al_ver=$(ver actionlint -version)
+        # An empty -shellcheck= turns shellcheck off.
+        sc_arg="-shellcheck="
+        if command -v shellcheck >/dev/null 2>&1; then
+            sc_ver=$(ver shellcheck --version)
+            if [ -n "$sc_pin" ] && [ "$sc_ver" = "$sc_pin" ]; then
+                sc_arg="-shellcheck=$(command -v shellcheck)"
+            else
+                echo "prepush: shellcheck $sc_ver isn't CI's $sc_pin, so CI checks the run: blocks."
+            fi
+        fi
+        # With no file arguments actionlint lints every workflow in .github/workflows.
+        al_code=0
+        actionlint -no-color "$sc_arg" || al_code=$?
+        if [ "$al_code" = 0 ]; then
+            echo "prepush: actionlint ok (every workflow file)"
+        # Only exit 1 means findings: 2 (a bad option) and 3 (a fatal error,
+        # such as a broken .github/actionlint.yaml) fail in CI too.
+        elif [ "$al_code" = 1 ] && { [ -z "$al_pin" ] || [ "$al_ver" != "$al_pin" ]; }; then
+            echo "prepush: warning: actionlint $al_ver isn't CI's $al_pin, so its findings above don't block the push; CI's actionlint job decides."
+        else
+            echo "prepush: actionlint failed (exit $al_code). Fix the findings above; CI's actionlint job would fail the same way." >&2
+            failed=1
+        fi
+    else
+        echo "prepush: actionlint isn't on PATH, so CI's actionlint job checks the workflow files ($count changed file(s))."
     fi
 fi
 
