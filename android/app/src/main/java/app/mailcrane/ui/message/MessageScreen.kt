@@ -576,7 +576,8 @@ private fun Message(
 /**
  * The subject, sender, recipients and date. Compact at first (#1361), so at a large font size the header doesn't
  * fill the screen: the subject in at most three lines, the sender's name, To and Cc on one line each, all ellipsized
- * at their logical end, and the date. The sender's address is on its own line and never cut, in either form, so a
+ * at their logical end, and the date, never cut (its time is at the end). The sender's address is on its own line
+ * and never cut, in either form, so a
  * display name that copies a brand can't hide it. The toggle shows every field in full; it is kept per message
  * across a rotation, and the next message opens compact. TalkBack reads every field whole: an ellipsized Text keeps
  * its whole text in semantics.
@@ -637,17 +638,15 @@ private fun Headers(message: MessageDetail) {
                 text = date,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = lines,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
 /**
- * The compact header's sender (#1361): the display name on one line, then the auth chip and [toggle], and the
- * address on its own line under them, wrapping and never ellipsized. With no display name the address takes the
- * name's place, still whole; with neither, "Unknown sender".
+ * The compact header's sender (#1361): "From" and the display name on one line, then the auth chip and [toggle],
+ * and the address on its own line under them, wrapping and never ellipsized. With no display name the address takes
+ * the name's place, still whole; with neither, "Unknown sender".
  */
 @Composable
 private fun CompactSender(
@@ -659,20 +658,12 @@ private fun CompactSender(
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                SelectionContainer(Modifier.weight(1f, fill = false)) {
-                    if (name.isNotEmpty()) {
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        Text(
-                            text = email.ifEmpty { stringResource(R.string.message_unknown_sender) },
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.testTag(SENDER_ADDRESS),
-                        )
+                val from = stringResource(R.string.message_header_from)
+                Box(Modifier.weight(1f, fill = false)) {
+                    when {
+                        name.isNotEmpty() -> HeaderLine(from, name, maxLines = 1)
+                        email.isNotEmpty() -> HeaderLine(from, email, Modifier.testTag(SENDER_ADDRESS))
+                        else -> HeaderLine(from, stringResource(R.string.message_unknown_sender))
                     }
                 }
                 Box(Modifier.padding(start = 8.dp)) { SenderAuthChip(message.senderCheck) }
@@ -785,10 +776,12 @@ internal fun TrackersSheet(trackers: List<TrackerInfo>) {
 private fun HeaderLine(
     name: String,
     value: String,
+    modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
 ) {
     SelectionContainer {
         Text(
+            modifier = modifier,
             maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
             text =

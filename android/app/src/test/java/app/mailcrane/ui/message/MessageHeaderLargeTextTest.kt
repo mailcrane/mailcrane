@@ -72,8 +72,8 @@ class MessageHeaderLargeTextTest {
             priority = Priority.NORMAL,
             id = 1,
             folderId = 7,
-            from = MessageAddress("Test Sender", "sender@dev-mail.local"),
-            to = listOf(MessageAddress("Me", "me@dev-mail.local")),
+            from = MessageAddress("Test Sender", "sender@example.org"),
+            to = listOf(MessageAddress("Me", "me@example.org")),
             cc = emptyList(),
             date = 1_764_700_000,
             subject = "Test message about the quarterly planning review",
@@ -182,8 +182,8 @@ class MessageHeaderLargeTextTest {
 
     @Test
     fun senderAddressIsNeverEllipsized() {
-        val address = "a.very.long.local.part.with.dots@sub.domain.example.organisation"
-        show(reference.copy(from = MessageAddress("paypal.com", address)))
+        val address = "a.very.long.local.part.with.dots.and.more@sub.domain.example.org"
+        show(reference.copy(from = MessageAddress("bank.example.com", address)))
         compose.waitForIdle()
         val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
         assertEquals(address, text(line))
@@ -194,9 +194,12 @@ class MessageHeaderLargeTextTest {
 
     @Test
     fun senderWithoutANameShowsTheAddressWhole() {
-        show(reference.copy(from = MessageAddress("", "sender@dev-mail.local")))
+        show(reference.copy(from = MessageAddress("", "sender@example.org")))
         compose.waitForIdle()
-        assertEquals("sender@dev-mail.local", text(compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)))
+        val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
+        assertEquals("From sender@example.org", text(line))
+        val layout = layoutOf(line)
+        for (i in 0 until layout.lineCount) assertFalse("line $i is not ellipsized", layout.isLineEllipsized(i))
     }
 
     @Test
@@ -220,7 +223,7 @@ class MessageHeaderLargeTextTest {
             toggle.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription),
         )
         // Expanded is today's header: "From Name <address>".
-        compose.onNodeWithText("From Test Sender <sender@dev-mail.local>", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("From Test Sender <sender@example.org>", useUnmergedTree = true).assertExists()
         compose.assertAccessible("message at 320 dp and 2.0, expanded header")
 
         restore.emulateSavedInstanceStateRestore()
