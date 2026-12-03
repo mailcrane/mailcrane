@@ -1,0 +1,1 @@
+The colour-flag model test no longer fails on two seeds (#1230): its upgrade from schema 37 now ends the half-open sessions of the run before it, as a real restart does, and it reads a message's kept copy by the Message-ID the store keeps it under (the fake server gives every message one), so it sees the connection that kept it.

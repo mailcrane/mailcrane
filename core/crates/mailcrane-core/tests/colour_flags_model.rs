@@ -37,7 +37,8 @@ const USER: &str = "alice@example.org";
 const PASSWORD: &str = "s3cret-value";
 const LABELS: [ColourLabel; 2] = [ColourLabel::Important, ColourLabel::Work];
 const FOLDERS: [&str; 2] = ["INBOX", "Archive"];
-/// Row → (folder index, UID). Rows 0 and 1 share a Message-ID; row 2 has none.
+/// Row → (folder index, UID). Rows 0 and 1 share a Message-ID; row 2 has none in its header, so
+/// the fake server's ENVELOPE gives it its own (`<INBOX.2@example.org>`).
 const ROWS: [(usize, u32); 3] = [(0, 1), (1, 1), (0, 2)];
 const NOW: i64 = 1_800_000_000;
 
@@ -188,7 +189,8 @@ struct Harness {
     db: Option<rusqlite::Connection>,
     /// How far the model's clock is ahead of the real one (#1129).
     ahead: Duration,
-    /// Connections that logged out cleanly: the server ended their session.
+    /// Connections whose session the server ended: a clean logout, or a drop before the
+    /// upgrade's restart (#1230).
     logged_out: BTreeSet<i64>,
     /// Connections dropped without LOGOUT, with the model's clock at the drop: half-open on the
     /// server until its autologout, at least 30 minutes later (RFC 9051 §5.4).
@@ -350,20 +352,34 @@ impl Harness {
     fn kept(&self, row: usize, label: usize) -> (bool, Option<i64>) {
         let db = self.db();
         let keyword = LABELS[label].keyword();
-        let (json, session): (String, Option<i64>) = if row < 2 {
-            db.query_row(
-                "SELECT keywords_json, json_extract(kept_sessions_json, '$.\"' || lower(?1) || '\"')                  FROM local_colours WHERE message_id_header = 'shared@example.org'",
-                [keyword],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        // The store keeps a copy by Message-ID when the row has one (the fake server gives a
+        // message without one `<folder.uid@example.org>`, so row 2 has its own), and on the row
+        // itself only without one (#1230).
+        let header: Option<String> = db
+            .query_row(
+                "SELECT message_id_header FROM messages WHERE id = ?1",
+                [self.ids[row].0],
+                |r| r.get(0),
             )
-            .unwrap_or_else(|_| ("[]".into(), None))
-        } else {
-            db.query_row(
-                "SELECT local_keywords_json,                  json_extract(local_kept_sessions_json, '$.\"' || lower(?2) || '\"')                  FROM messages WHERE id = ?1",
-                rusqlite::params![self.ids[row].0, keyword],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or_else(|_| ("[]".into(), None))
+            .ok()
+            .flatten()
+            .filter(|h: &String| !h.is_empty())
+            .or_else(|| (row < 2).then(|| "shared@example.org".to_owned()));
+        let (json, session): (String, Option<i64>) = match header {
+            Some(header) => db
+                .query_row(
+                    "SELECT keywords_json, json_extract(kept_sessions_json, '$.\"' || lower(?1) || '\"')                      FROM local_colours WHERE message_id_header = ?2",
+                    rusqlite::params![keyword, header],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| ("[]".into(), None)),
+            None => db
+                .query_row(
+                    "SELECT local_keywords_json,                      json_extract(local_kept_sessions_json, '$.\"' || lower(?2) || '\"')                      FROM messages WHERE id = ?1",
+                    rusqlite::params![self.ids[row].0, keyword],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| ("[]".into(), None)),
         };
         (
             json.to_ascii_lowercase()
@@ -479,6 +495,15 @@ impl Harness {
         for c in 0..2 {
             self.close(c, false).await;
         }
+        // The upgrade is a restart: copies from before 0038 count as kept by an earlier run,
+        // which the code takes as ended 30 minutes after this process's first connection
+        // (`earlier_run_ended`). That clock is per process and isn't restarted here, so it can
+        // already be past, and the earlier run's half-open sessions must be past the server's
+        // autologout too; otherwise one of them still shows a session-only keyword to a new
+        // connection, which proves nothing (#1230).
+        self.imap.mailbox().server_autologout().await;
+        let dropped = std::mem::take(&mut self.dropped_at);
+        self.logged_out.extend(dropped.into_keys());
         self.store = None;
         self.db = None;
         {
