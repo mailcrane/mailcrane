@@ -6,12 +6,22 @@ use crate::error::ImapError;
 use crate::parser::{Code, Condition, Limits, RespText, Response, StatusKind, Untagged};
 use crate::{b64, mutf7, roles, tls, ImapAuth, Secret, ServerQuirk};
 use mailcrane_store::{AccountId, FolderId, FolderRole, NewFolder, Store, VirtualRole};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// The longest personal namespace prefix kept.
 const MAX_NAMESPACE_PREFIX: usize = 200;
+
+/// The most folders one `LIST` may return (#1285); more fails with
+/// [`ImapError::ResponseTooLarge`], as JMAP does past its `MAX_MAILBOXES`.
+/// RFC 9051 §6.3.9 sets no limit, so this one is ours.
+const MAX_FOLDERS: usize = 10_000;
+
+/// The longest raw folder name kept, in bytes (#1286); a longer one is
+/// skipped. Names are the server's to choose (RFC 9051 §5.1), so the limit
+/// is ours, and no real server allows names close to it.
+const MAX_FOLDER_NAME_BYTES: usize = 1_000;
 
 /// How the connection is protected. There is no plain-text option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +565,22 @@ impl Session {
         self.run(name, args).await
     }
 
+    /// [`Session::run_command`] for a command that asked for data of a known
+    /// size: a literal over `max_literal` bytes fails with
+    /// [`ImapError::ResponseTooLarge`] before it is buffered (#1286). The
+    /// session's own limits apply again afterwards, whatever the result.
+    pub(crate) async fn run_capped(
+        &mut self,
+        name: &str,
+        args: &[Arg<'_>],
+        max_literal: usize,
+    ) -> Result<Done, ImapError> {
+        self.conn.cap_next_literals(max_literal);
+        let result = self.run(name, args).await;
+        self.conn.end_command();
+        result
+    }
+
     /// Whether an earlier error left this session's connection in an
     /// unknown state: it closed, a command timed out (its reply may still
     /// arrive), or the server sent something unreadable (#614). Never cleared;
@@ -732,6 +758,8 @@ impl Session {
         expect_ok(&done)?;
 
         let mut folders: Vec<ImapFolder> = Vec::new();
+        // A set, not a scan: a server may list 100,000 names (#1285).
+        let mut seen: HashSet<String> = HashSet::new();
         let mut skipped = 0usize;
         for untagged in done.untagged {
             let Untagged::List(item) = untagged else {
@@ -745,13 +773,22 @@ impl Session {
             {
                 continue;
             }
+            if item.name.len() > MAX_FOLDER_NAME_BYTES {
+                skipped += 1;
+                continue;
+            }
             let Ok(raw_name) = String::from_utf8(item.name) else {
                 skipped += 1;
                 continue;
             };
-            if folders.iter().any(|f| f.raw_name == raw_name) {
+            // The first copy of a name wins.
+            if seen.contains(&raw_name) {
                 continue;
             }
+            if folders.len() >= MAX_FOLDERS {
+                return Err(ImapError::ResponseTooLarge);
+            }
+            seen.insert(raw_name.clone());
             // RFC 9051 §5.1: INBOX is case-insensitive.
             let name = if raw_name.eq_ignore_ascii_case("INBOX") {
                 "INBOX".to_string()
@@ -768,7 +805,10 @@ impl Session {
             });
         }
         if skipped > 0 {
-            tracing::warn!(skipped, "skipped folders whose names are not UTF-8");
+            tracing::warn!(
+                skipped,
+                "skipped folders whose names are not UTF-8 or too long"
+            );
         }
 
         let delimiters: Vec<Option<String>> = folders
@@ -1101,8 +1141,23 @@ enum Wipe {
 }
 
 /// Sends `segments`, waiting for a `+` continuation between them, and
-/// collects responses until the one tagged `tag`.
+/// collects responses until the one tagged `tag`. Everything read counts
+/// against [`Limits::max_command_bytes`] (#1286).
 async fn exchange(
+    conn: &mut Connection,
+    tag: String,
+    segments: Vec<Vec<u8>>,
+    wipe: Wipe,
+) -> Result<Done, ImapError> {
+    // If a timeout drops this future, the next command's `begin_command`
+    // replaces what is left set; the timeout poisons the session anyway.
+    conn.begin_command();
+    let result = exchange_counted(conn, tag, segments, wipe).await;
+    conn.end_command();
+    result
+}
+
+async fn exchange_counted(
     conn: &mut Connection,
     tag: String,
     segments: Vec<Vec<u8>>,

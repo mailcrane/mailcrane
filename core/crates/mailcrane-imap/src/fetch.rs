@@ -356,28 +356,30 @@ impl Session {
         }
         let set = uid_set(uids);
         let done = self
-            .run_command(
+            .run_capped(
                 "UID",
                 &[
                     Arg::Raw("FETCH"),
                     Arg::Str(set.as_bytes()),
                     Arg::Raw(HEADER_ITEMS),
                 ],
+                HEADERS_MAX_LITERAL,
             )
             .await?;
         expect_ok(&done)?;
         let mut out = FetchedHeaders::default();
+        // Sets, not scans: a server may answer with 100,000 responses (#1285).
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        let mut taken: HashSet<u32> = HashSet::new();
         for untagged in done.untagged {
             match untagged {
                 Untagged::Fetch(data) => match data.uid {
-                    // Only messages we asked for, each once.
-                    Some(uid)
-                        if uids.contains(&uid)
-                            && !out.messages.iter().any(|m| m.uid == Some(uid)) =>
-                    {
-                        out.messages.push(*data);
+                    // Only messages we asked for, each once: the first copy.
+                    Some(uid) => {
+                        if wanted.contains(&uid) && taken.insert(uid) {
+                            out.messages.push(*data);
+                        }
                     }
-                    Some(_) => {}
                     None => out.skipped.push(None),
                 },
                 Untagged::FetchMalformed { uid } => out.skipped.push(uid),
@@ -425,13 +427,14 @@ impl Session {
         }
         let set = uid_set(uids);
         let done = self
-            .run_command(
+            .run_capped(
                 "UID",
                 &[
                     Arg::Raw("FETCH"),
                     Arg::Str(set.as_bytes()),
                     Arg::Raw(PREFETCH_ITEMS),
                 ],
+                PREFETCH_MAX_LITERAL,
             )
             .await?;
         expect_ok(&done)?;
@@ -445,6 +448,9 @@ impl Session {
 fn complete_bodies(untagged: Vec<Untagged>, uids: &[u32], limit: u32) -> Vec<(u32, Vec<u8>)> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
+    // Sets, not scans: a server may answer with 100,000 responses (#1285).
+    let wanted: HashSet<u32> = uids.iter().copied().collect();
+    let mut taken: HashSet<u32> = HashSet::new();
     for response in untagged {
         let Untagged::Fetch(data) = response else {
             continue;
@@ -456,7 +462,7 @@ fn complete_bodies(untagged: Vec<Untagged>, uids: &[u32], limit: u32) -> Vec<(u3
             && data
                 .size
                 .is_none_or(|size| u64::try_from(body.len()).is_ok_and(|len| len == size));
-        if complete && uids.contains(&uid) && !out.iter().any(|(u, _)| *u == uid) {
+        if complete && wanted.contains(&uid) && taken.insert(uid) {
             out.push((uid, body));
         }
     }
@@ -465,6 +471,16 @@ fn complete_bodies(untagged: Vec<Untagged>, uids: &[u32], limit: u32) -> Vec<(u3
 
 /// The largest message [`Session::uid_fetch_complete_bodies`] returns: 1 MiB.
 pub const PREFETCH_MAX_OCTETS: u32 = 1_048_576;
+
+/// The largest literal [`Session::uid_fetch_complete_bodies`] reads (#1286):
+/// the partial fetch's `PREFETCH_MAX_OCTETS + 1`, and 64 KiB for any header
+/// literal around it. A server answering with more is refused at the
+/// framer, before the literal is buffered.
+const PREFETCH_MAX_LITERAL: usize = PREFETCH_MAX_OCTETS as usize + 1 + 64 * 1024;
+
+/// The largest literal [`Session::uid_fetch_headers`] reads (#1286): the
+/// `BODY.PEEK[HEADER.FIELDS (...)]` it asks for is a few KiB.
+const HEADERS_MAX_LITERAL: usize = 1024 * 1024;
 
 /// The items for [`Session::uid_fetch_complete_bodies`]; the partial length
 /// is `PREFETCH_MAX_OCTETS + 1` (an `Arg::Raw` has to be a fixed string).
@@ -781,6 +797,35 @@ mod tests {
         );
         let uids: Vec<(u32, usize)> = got.iter().map(|(u, b)| (*u, b.len())).collect();
         assert_eq!(uids, [(1, 10), (4, 3)]);
+    }
+
+    /// #1285: many bodies and repeats are picked out in linear time. The
+    /// old scans took about 5×10⁹ comparisons here, minutes in debug.
+    #[test]
+    fn many_bodies_and_repeats_are_kept_once_quickly() {
+        let n: u32 = 99_999;
+        let fetch = |uid: u32, len: usize| {
+            Untagged::Fetch(Box::new(FetchData {
+                uid: Some(uid),
+                body: Some(vec![b'x'; len]),
+                ..FetchData::default()
+            }))
+        };
+        // Each UID twice, the first copy one byte long, the repeat two; and
+        // UIDs not asked for, never kept.
+        let mut untagged: Vec<Untagged> = (1..=n).map(|uid| fetch(uid, 1)).collect();
+        untagged.extend((1..=n).map(|uid| fetch(uid, 2)));
+        untagged.extend((n + 1..=n + 1000).map(|uid| fetch(uid, 1)));
+        let uids: Vec<u32> = (1..=n).collect();
+        let started = std::time::Instant::now();
+        let got = complete_bodies(untagged, &uids, 10);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(got.len(), 99_999);
+        assert!(
+            got.iter().all(|(_, body)| body.len() == 1),
+            "the first copy wins"
+        );
+        assert!(got.iter().map(|(u, _)| *u).eq(1..=n));
     }
 
     #[test]

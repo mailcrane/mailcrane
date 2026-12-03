@@ -41,6 +41,14 @@ pub(crate) struct Connection {
     /// Set by an error that leaves the connection in an unknown state, and
     /// never cleared (#614): see [`Connection::note`].
     poisoned: bool,
+    /// The limits for the command being run: `limits`, with a smaller
+    /// `max_literal` when the command asked for one (#1286).
+    active: Limits,
+    /// Bytes the command being run may still read (#1286); `None` outside
+    /// a command, as while idling.
+    budget: Option<usize>,
+    /// A smaller literal limit for the next command only (#1286).
+    next_literal_cap: Option<usize>,
 }
 
 /// Whether `error` leaves a connection in an unknown state (#614): it
@@ -67,7 +75,36 @@ impl Connection {
             limits,
             scan: FrameScan::default(),
             poisoned: false,
+            active: limits,
+            budget: None,
+            next_literal_cap: None,
         }
+    }
+
+    /// Caps literals at `cap` bytes for the next command only (#1286): one
+    /// that asked for data of a known size, so a larger answer fails at the
+    /// framer before it is buffered.
+    pub(crate) fn cap_next_literals(&mut self, cap: usize) {
+        self.next_literal_cap = Some(cap);
+    }
+
+    /// Starts counting a command's bytes against
+    /// [`Limits::max_command_bytes`], with the literal cap set for it, if
+    /// any. Whatever an earlier command left set is replaced.
+    pub(crate) fn begin_command(&mut self) {
+        self.active = self.limits;
+        if let Some(cap) = self.next_literal_cap.take() {
+            self.active.max_literal = self.active.max_literal.min(cap);
+        }
+        self.budget = Some(self.limits.max_command_bytes);
+    }
+
+    /// Ends what [`Connection::begin_command`] started: the session's own
+    /// limits apply again, with no budget.
+    pub(crate) fn end_command(&mut self) {
+        self.active = self.limits;
+        self.budget = None;
+        self.next_literal_cap = None;
     }
 
     /// Marks the connection unusable if `result` failed in a way that leaves
@@ -116,13 +153,21 @@ impl Connection {
     async fn read_response_inner(&mut self) -> Result<Response, ImapError> {
         loop {
             let framed =
-                frame_resume(&self.buf, &self.limits, &mut self.scan).map_err(map_parse)?;
+                frame_resume(&self.buf, &self.active, &mut self.scan).map_err(map_parse)?;
             if let Some(end) = framed {
+                self.spend(end)?;
                 let (response, used) =
-                    parse_response_with(self.buf.get(..end).unwrap_or_default(), &self.limits)
+                    parse_response_with(self.buf.get(..end).unwrap_or_default(), &self.active)
                         .map_err(map_parse)?;
                 self.buf.drain(..used.min(self.buf.len()));
                 return Ok(response);
+            }
+            // Fails as soon as the response is known to need more than the
+            // command has left, before the rest of it is read.
+            if let Some(left) = self.budget {
+                if self.scan.need() > left {
+                    return Err(ImapError::ResponseTooLarge);
+                }
             }
             let mut chunk = [0u8; 8192];
             let n = self
@@ -136,6 +181,14 @@ impl Connection {
             self.buf
                 .extend_from_slice(chunk.get(..n).unwrap_or_default());
         }
+    }
+
+    /// Counts a framed response of `len` bytes against the command's budget.
+    fn spend(&mut self, len: usize) -> Result<(), ImapError> {
+        if let Some(left) = self.budget {
+            self.budget = Some(left.checked_sub(len).ok_or(ImapError::ResponseTooLarge)?);
+        }
+        Ok(())
     }
 
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), ImapError> {

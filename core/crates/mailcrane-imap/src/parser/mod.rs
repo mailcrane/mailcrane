@@ -20,6 +20,11 @@ pub struct Limits {
     /// Largest literal, and the largest whole response is this plus
     /// `max_line`. Default 64 MiB.
     pub max_literal: usize,
+    /// Most bytes one command may read before its tagged reply: every
+    /// untagged response, continuation and the reply itself (#1286). The
+    /// count cap of 100,000 responses stays as a second limit. Default
+    /// 128 MiB, room for one whole maximum response and the lines around it.
+    pub max_command_bytes: usize,
 }
 
 impl Default for Limits {
@@ -27,6 +32,7 @@ impl Default for Limits {
         Self {
             max_line: 64 * 1024,
             max_literal: 64 * 1024 * 1024,
+            max_command_bytes: 128 * 1024 * 1024,
         }
     }
 }
@@ -209,6 +215,14 @@ pub(crate) struct FrameScan {
     pub(crate) inspected: usize,
 }
 
+impl FrameScan {
+    /// The buffer length the response being framed needs at least, or 0
+    /// before anything of it is scanned.
+    pub(crate) fn need(&self) -> usize {
+        self.need
+    }
+}
+
 /// [`frame_end`], carrying on from `scan`, which must come from earlier
 /// calls on the same buffer with only bytes appended since. When a frame
 /// is complete, `scan` is reset for the next response, which starts at the
@@ -252,7 +266,15 @@ pub(crate) fn frame_resume(
         let line = buf.get(pos..pos.saturating_add(lf)).unwrap_or_default();
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let after_line = pos.saturating_add(lf).saturating_add(1);
-        match literal_suffix(line) {
+        // Braces at the end of a status or continuation line are text, not a
+        // literal: only the first line of a response is classified, since
+        // later lines follow a literal inside data.
+        let suffix = if pos == 0 && ends_at_line(line) {
+            None
+        } else {
+            literal_suffix(line)
+        };
+        match suffix {
             Some(Some(n)) => {
                 if n > limits.max_literal {
                     return Err(ParseError::TooLarge);
@@ -285,6 +307,29 @@ pub(crate) fn frame_resume(
             }
         }
     }
+}
+
+/// Whether the first line of a response is one whose text may not hold a
+/// literal: a continuation request, a tagged response, or an untagged
+/// `OK`, `NO`, `BAD`, `BYE` or `PREAUTH`. Their text is `resp-text`
+/// (RFC 9051 §7.1, and `continue-req`, `resp-cond-state`, `resp-cond-bye`
+/// and `resp-text` in §9), where braces are plain text. Only `* <data>`
+/// responses (FETCH, LIST, STATUS, NAMESPACE and the rest) may announce a
+/// literal on their first line. A keyword not followed by a space or the
+/// line end (`* OK{2}`) is read as data.
+fn ends_at_line(line: &[u8]) -> bool {
+    if line.first() == Some(&b'+') {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix(b"* ") else {
+        // Tagged: the first token isn't `*`.
+        return line.first() != Some(&b'*') || line.get(1).is_some_and(|&b| b != b' ');
+    };
+    let word_end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
+    let word = rest.get(..word_end).unwrap_or_default();
+    [&b"OK"[..], b"NO", b"BAD", b"BYE", b"PREAUTH"]
+        .iter()
+        .any(|k| word.eq_ignore_ascii_case(k))
 }
 
 /// If `line` ends with `{n}` or `{n+}` (RFC 9051 §4.3 and RFC 7888),

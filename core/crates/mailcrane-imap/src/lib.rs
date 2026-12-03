@@ -31,6 +31,8 @@ mod condstore;
 mod connection;
 mod error;
 mod fetch;
+#[cfg(test)]
+mod hostile_tests;
 mod idle;
 pub mod mutf7;
 pub mod parser;
