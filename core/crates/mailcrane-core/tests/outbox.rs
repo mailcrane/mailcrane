@@ -9,7 +9,7 @@ use mailcrane_core::outbox::*;
 use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity};
 use mailcrane_store::{
-    AccountId, NewAccount, OutboxId, OutboxMessage, OutboxState, Security, Store,
+    AccountId, NewAccount, OutboxId, OutboxMessage, OutboxState, Security, SentCopy, Store,
 };
 use mailcrane_testkit::{FakeImap, FakeSmtp, Fault, MemorySecretStore, Quirk};
 use std::time::Duration;
@@ -473,6 +473,31 @@ async fn too_far_ahead_for_the_server_the_device_sends_it() {
 }
 
 #[tokio::test]
+async fn a_hold_the_server_refuses_goes_back_in_the_queue_for_the_device() {
+    // The message is claimed (`sending`) before the HOLDUNTIL submission;
+    // when that fails it is queued again for its time (#1360: through the
+    // sender's own requeue, since Retry's no longer matches `sending`).
+    let s = setup_full(
+        &[Fault::PermFailure],
+        &[Quirk::FutureRelease],
+        Store::open_in_memory().expect("store"),
+    )
+    .await;
+    let id = schedule(&s.store, &draft(&s, "Held"), NOW + 3_600, NOW).expect("scheduled");
+    send_due_at(&s, NOW).await;
+    assert!(s.smtp.sent().await.is_empty());
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.schedule_mode, m.next_attempt_at),
+        (
+            OutboxState::Queued,
+            mailcrane_store::ScheduleMode::Device,
+            NOW + 3_600
+        )
+    );
+}
+
+#[tokio::test]
 async fn a_scheduled_message_can_be_moved_or_cancelled_before_it_goes() {
     let s = setup(&[]).await;
     let id = schedule(&s.store, &draft(&s, "Move me"), NOW + 600, NOW).expect("scheduled");
@@ -711,15 +736,73 @@ async fn send_now_never_touches_a_message_being_sent() {
     ));
     let m = state(&s, id);
     assert_eq!((m.state, m.attempts), (OutboxState::Sending, 2));
-    // Retry (for failed rows) doesn't apply to a queued one.
+    // Retry (for failed rows) leaves a queued one as it is (#1360: it's
+    // already waiting, so that's no error).
     let queued = enqueue(&s.store, &draft(&s, "Queued"), 0, NOW).expect("queued");
     s.store
         .outbox_retry_at(queued, 2, NOW + 60, "network")
         .expect("deferred");
+    retry(&s.store, queued, NOW + 1).expect("already waiting");
+    let m = state(&s, queued);
+    assert_eq!(
+        (m.state, m.attempts, m.next_attempt_at),
+        (OutboxState::Queued, 2, NOW + 60)
+    );
+}
+
+#[tokio::test]
+async fn retry_never_touches_a_message_being_sent() {
+    // #1360: a double tap on Retry, or a tap as the sender claims the
+    // message, put a live send back in the queue, and a crash or the next
+    // pass could then send it twice.
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Claimed"), 0, NOW).expect("queued");
+    s.store
+        .outbox_retry_at(id, 2, NOW + 60, "network")
+        .expect("deferred");
+    assert!(s.store.claim_outbox(id).expect("claim"));
+    retry(&s.store, id, NOW + 1).expect("on its way, not an error");
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.attempts, m.next_attempt_at),
+        (OutboxState::Sending, 2, NOW + 60)
+    );
+    // Start-up recovery still queues it again (its Message-ID isn't in Sent).
+    assert!(s.store.requeue_interrupted(id, NOW + 2).expect("requeue"));
+    let m = state(&s, id);
+    assert_eq!(
+        (m.state, m.attempts, m.next_attempt_at),
+        (OutboxState::Queued, 0, NOW + 2)
+    );
+}
+
+#[tokio::test]
+async fn retrying_a_failed_copy_of_a_message_being_sent_keeps_it_sending() {
+    // #1360 tricky input: `retry_sent_copy` matches on `sent_copy` alone, so
+    // it may run for a row in `sending`; it resets only the copy fields.
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Copy"), 0, NOW).expect("queued");
+    assert!(s.store.claim_outbox(id).expect("claim"));
+    s.store
+        .set_sent_copy(id, SentCopy::Failed)
+        .expect("copy failed");
+    retry(&s.store, id, NOW + 1).expect("copy retried");
+    let m = state(&s, id);
+    assert_eq!(m.state, OutboxState::Sending);
+    assert_eq!(m.sent_copy, SentCopy::Pending);
+}
+
+#[tokio::test]
+async fn retry_on_a_sent_message_with_nothing_to_retry_is_not_found() {
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Sent"), 0, NOW).expect("queued");
+    assert!(s.store.claim_outbox(id).expect("claim"));
+    s.store.outbox_sent(id, &[], NOW).expect("sent");
     assert!(matches!(
-        retry(&s.store, queued, NOW + 1),
+        retry(&s.store, id, NOW + 1),
         Err(OutboxError::NotFound)
     ));
+    assert_eq!(state(&s, id).state, OutboxState::Sent);
 }
 
 #[tokio::test]

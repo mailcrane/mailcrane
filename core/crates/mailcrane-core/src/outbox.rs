@@ -372,7 +372,7 @@ pub async fn recover_interrupted(
             crate::contacts::record_sent(store, &message, now)?;
             found += 1;
         } else {
-            store.requeue_outbox(message.id, now)?;
+            store.requeue_interrupted(message.id, now)?;
         }
     }
     Ok(found)
@@ -436,12 +436,17 @@ pub enum OutboxError {
 
 /// Queues a failed message again, due now; for a sent message whose copy
 /// in Sent failed, tries the copy again instead (the message is never sent
-/// twice for that).
+/// twice for that). A message already queued or being sent is left as it
+/// is and counts as done (#1360): it's on its way, and a double tap isn't
+/// an error. `NotFound` for a missing message, or a sent one with nothing
+/// to retry.
 pub fn retry(store: &Store, id: OutboxId, now: i64) -> Result<(), OutboxError> {
     if store.retry_sent_copy(id)? || store.requeue_outbox(id, now)? {
-        Ok(())
-    } else {
-        Err(OutboxError::NotFound)
+        return Ok(());
+    }
+    match store.get_outbox(id)?.map(|m| m.state) {
+        Some(OutboxState::Queued | OutboxState::Sending) => Ok(()),
+        _ => Err(OutboxError::NotFound),
     }
 }
 
