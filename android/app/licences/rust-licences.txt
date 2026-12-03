@@ -3741,7 +3741,7 @@ DEALINGS IN THE SOFTWARE.
 @@crate num_enum 0.7.6 https://github.com/illicitonion/num_enum
 @@crate num_enum_derive 0.7.6 https://github.com/illicitonion/num_enum
 @@crate once_cell 1.21.4 https://github.com/matklad/once_cell
-@@crate pin-project-lite 0.2.18 https://github.com/taiki-e/pin-project-lite
+@@crate pin-project-lite 0.2.19 https://github.com/taiki-e/pin-project-lite
 @@crate proc-macro2 1.0.107 https://github.com/dtolnay/proc-macro2
 @@crate quote 1.0.47 https://github.com/dtolnay/quote
 @@crate replace_with 0.1.8 https://github.com/alecmocatta/replace_with
