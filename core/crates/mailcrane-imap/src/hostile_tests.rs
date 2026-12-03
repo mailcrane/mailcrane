@@ -516,10 +516,70 @@ async fn many_header_responses_are_taken_once_quickly() {
     assert_eq!(got.messages.len(), 99_990);
     assert_eq!(
         got.messages.first().and_then(|m| m.size),
-        None,
-        "first copy wins"
+        Some(9),
+        "the repeat fills what the first copy lacked (#1396)"
     );
     assert!(got.messages.iter().all(|m| m.uid != Some(100_000)));
+}
+
+// ---- #1396: one message answered in several FETCH responses -------------
+
+const FULL_42: &str = "* 12 FETCH (UID 42 FLAGS () INTERNALDATE \"24-Nov-2026 10:46:51 +0000\" \
+     RFC822.SIZE 120 ENVELOPE (\"Wed, 24 Nov 2026 10:46:51 +0000\" \"Hi\" \
+     ((\"A\" NIL \"a\" \"example.org\")) NIL NIL ((NIL NIL \"b\" \"example.net\")) \
+     NIL NIL NIL \"<1@example.org>\"))\r\n";
+const FLAGS_42: &str = "* 12 FETCH (UID 42 MODSEQ (7) FLAGS (\\Seen))\r\n";
+
+async fn fetch_42(first: &str, second: &str) -> crate::parser::FetchData {
+    let (mut session, _) = Script::new()
+        .text(first)
+        .text(second)
+        .text("A0001 OK done\r\n")
+        .session();
+    let got = session.uid_fetch_headers(&[42]).await.expect("fetched");
+    assert!(got.skipped.is_empty());
+    let [only] = <[_; 1]>::try_from(got.messages).expect("one message");
+    only
+}
+
+#[tokio::test]
+async fn a_flag_update_before_the_full_answer_keeps_the_message() {
+    let m = fetch_42(FLAGS_42, FULL_42).await;
+    assert_eq!(
+        m.envelope.as_ref().map(|e| e.message_id.is_some()),
+        Some(true)
+    );
+    assert_eq!(m.size, Some(120));
+    assert!(m.internal_date.is_some());
+    // The full answer came last: its FLAGS are the newest, and the MODSEQ
+    // that went with the old flags goes with them.
+    assert_eq!(m.flags.as_deref(), Some(&[][..]));
+    assert_eq!(m.modseq, None);
+}
+
+#[tokio::test]
+async fn a_repeat_cannot_change_a_message_already_taken() {
+    let other = "* 12 FETCH (UID 42 RFC822.SIZE 999 ENVELOPE (NIL \"Spoof\" \
+         ((\"M\" NIL \"m\" \"example.com\")) NIL NIL NIL NIL NIL NIL NIL) \
+         BODY[HEADER.FIELDS (LIST-ID)] {12}\r\nList-Id: x\r\n)\r\n";
+    let m = fetch_42(FULL_42, other).await;
+    assert_eq!(m.size, Some(120));
+    let envelope = m.envelope.expect("envelope");
+    assert_eq!(envelope.subject.as_deref(), Some(&b"Hi"[..]));
+    assert_eq!(
+        envelope.message_id.as_deref(),
+        Some(&b"<1@example.org>"[..])
+    );
+    assert_eq!(m.header_fields.as_deref(), Some(&b"List-Id: x\r\n"[..]));
+}
+
+#[tokio::test]
+async fn a_flag_update_after_the_full_answer_updates_its_flags() {
+    let m = fetch_42(FULL_42, FLAGS_42).await;
+    assert!(m.envelope.is_some());
+    assert_eq!(m.size, Some(120));
+    assert_eq!(m.flags, Some(vec!["\\Seen".to_owned()]));
+    assert_eq!(m.modseq, Some(7));
 }
 
 // ---- #1287: braces at the end of status text ---------------------------
