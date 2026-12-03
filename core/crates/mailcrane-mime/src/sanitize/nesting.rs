@@ -1282,7 +1282,9 @@ impl Depth {
                     }
                 }
             }
-            _ if formatting(name) => self.adopt(name),
+            _ if formatting(name) => {
+                self.adopt(name);
+            }
             // html5ever reads `</br>` as `<br>`, which opens the pending
             // formatting elements again, on top.
             "br" => self.reopen_at_top(),
@@ -1363,7 +1365,11 @@ impl Depth {
     /// then the latest `a` on the list after its last marker comes off the
     /// list and out of the stack, even when the agency left it there (a
     /// `<select>` stops it, #1359). What it holds stays open, so an open
-    /// one stays counted, inert, until a closer pops below it.
+    /// one stays counted, inert, until a closer pops below it. When 8 or
+    /// more special elements stand above it, the agency stops with a clone
+    /// above the 8th, still on the stack and the list, and only the
+    /// original comes off: the model's `a` stays as it is and stands for
+    /// that clone, so it is opened again once a closer pops it.
     fn misnested_a(&mut self) {
         let Some(start) = self.segments.last().map(|s| s.start) else {
             return;
@@ -1377,8 +1383,9 @@ impl Depth {
             .last()
             .and_then(|s| s.pending.get("a"))
             .and_then(|h| h.peek().copied());
-        self.adopt("a");
+        let cloned = self.adopt("a");
         match (open, pending) {
+            (Some(_), _) if cloned => {}
             (Some((index, seq)), p) if p.is_none_or(|(opened, _)| opened < seq) => {
                 if let Some(elem) = self.open.get_mut(index).filter(|e| e.seq == seq) {
                     elem.entry = None;
@@ -1446,10 +1453,12 @@ impl Depth {
     }
 
     /// The adoption agency for `</name>` (and `<a>`, `<nobr>`), as far as the
-    /// estimate follows it.
-    fn adopt(&mut self, name: &str) {
+    /// estimate follows it. True when it stopped after 8 rounds, leaving a
+    /// clone of the open `name` on the stack and the list: the model leaves
+    /// that `name` open, named and on the list in the clone's place.
+    fn adopt(&mut self, name: &str) -> bool {
         let Some(start) = self.segments.last().map(|s| s.start) else {
-            return;
+            return false;
         };
         let open = self.last_named(name).filter(|&i| i >= start);
         let open_seq = open.and_then(|i| self.open.get(i)).map(|e| e.seq);
@@ -1482,14 +1491,15 @@ impl Depth {
                         self.pending = self.pending.saturating_sub(1);
                     }
                 }
-                return;
+                return false;
             }
         }
         let Some(index) = open else {
-            return self.close_generic(name);
+            self.close_generic(name);
+            return false;
         };
         if !self.in_scope(index, SCOPE) {
-            return;
+            return false;
         }
         // A special element above it is a furthest block: html5ever moves
         // things around without making the stack deeper. Leave it all open.
@@ -1509,14 +1519,16 @@ impl Depth {
                 }
                 self.make_inert(index, index.saturating_add(1));
                 self.popped_inert(top.saturating_add(1));
+                return false;
             }
-            return;
+            return true;
         }
         // Off the list, so not pending.
         if let Some(elem) = self.open.get_mut(index) {
             elem.entry = None;
         }
         self.pop_to(index);
+        false
     }
 
     fn table_start(&mut self, name: &str, tag: &Tag) -> Flow {
@@ -2066,6 +2078,30 @@ mod tests {
         );
     }
 
+    /// #1296 round 2 review: with 8 specials above an `<a>`, a second `<a>`
+    /// runs the adoption agency, which stops with a clone of the first above
+    /// the 8th special. html5ever takes only the original off, so the clone
+    /// stays on the list and opens again after each closer, piling up.
+    #[test]
+    fn a_misnested_a_under_8_specials_keeps_its_clone() {
+        let cycle =
+            |k: usize| format!("<a id={k}>{}<a>{}", repeat("<div>", 8), repeat("</div>", 8));
+        for (inner, outer) in [(4, 3), (10, 10)] {
+            let html: String = (0..outer)
+                .map(|m| {
+                    let cycles: String = (0..inner).map(|k| cycle(m * inner + k)).collect();
+                    format!("x<div>{cycles}</div>")
+                })
+                .collect();
+            assert!(
+                estimate(&html) >= oracle(&html),
+                "{inner}, {outer}: {} < {}",
+                estimate(&html),
+                oracle(&html)
+            );
+        }
+    }
+
     /// #1273 round 2 (proptest): the adoption agency pops an `<i>` that
     /// html5ever opened again, and the `<mi>` above it; a later `</mi>` must
     /// not close the model's stale copy and the `<math>` above it.
@@ -2536,6 +2572,12 @@ mod tests {
         "</i>",
         "<a>",
         "</a>",
+        "<a id=1>",
+        "<a id=2>",
+        "<a id=3>",
+        "<a id=4>",
+        "<div><div><div><div><div><div><div><div>",
+        "</div></div></div></div></div></div></div></div>",
         "<nobr>",
         "<font color=x>",
         "</font>",
@@ -2627,7 +2669,7 @@ mod tests {
             .filter(|t| !t.starts_with(['/', '!']))
             .map(|t| {
                 t.trim_end_matches(['>', '/'])
-                    .split(' ')
+                    .split([' ', '>'])
                     .next()
                     .unwrap_or_default()
                     .to_owned()
