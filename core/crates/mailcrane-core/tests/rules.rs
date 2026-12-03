@@ -10,7 +10,7 @@ use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::rules::{apply_new, run_on_existing, NewRule, RuleAction, RuleCondition};
 use mailcrane_core::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
-use mailcrane_store::{AccountId, FolderId, NewAccount, Security, Store};
+use mailcrane_store::{AccountId, FolderId, NewAccount, Priority, Security, Store};
 use mailcrane_testkit::FakeImap;
 use std::time::Duration;
 
@@ -51,7 +51,10 @@ struct Setup {
 }
 
 async fn setup(imap: &FakeImap) -> Setup {
-    let store = Store::open_in_memory().expect("store");
+    setup_with(imap, Store::open_in_memory().expect("store")).await
+}
+
+async fn setup_with(imap: &FakeImap, store: Store) -> Setup {
     let account = store
         .insert_account(&NewAccount {
             display_name: "Alice".into(),
@@ -500,4 +503,150 @@ async fn a_server_rules_move_into_a_virtual_folder_leaves_the_move_to_a_device_r
     sync_and_run(&imap, &s).await;
     assert_eq!(imap.mailbox().messages("Deals").await.len(), 1, "moved");
     assert!(imap.mailbox().messages("Starred").await.is_empty());
+}
+
+/// A file-backed store, so a second connection can add a trigger that fails one write (#1326).
+struct FileStore {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+fn file_store() -> (FileStore, Store) {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("mail.db");
+    let store = Store::open(&path).expect("store");
+    (FileStore { _dir: dir, path }, store)
+}
+
+fn on_second_connection(path: &std::path::Path, sql: &str) {
+    rusqlite::Connection::open(path)
+        .expect("second connection")
+        .execute_batch(sql)
+        .expect("sql");
+}
+
+/// The Inbox rows whose subject is `subject`.
+fn stored(s: &Setup, subject: &str) -> Vec<mailcrane_store::MessageHeader> {
+    s.store
+        .list_messages(s.inbox, 100, 0)
+        .expect("list")
+        .into_iter()
+        .filter(|m| m.details.subject == subject)
+        .collect()
+}
+
+/// Syncs the inbox once and says whether the sync succeeded.
+async fn sync_once(imap: &FakeImap, s: &Setup) -> bool {
+    let mut session = connect(imap).await;
+    let ok;
+    {
+        let mut syncer = FolderSyncer::new(
+            &s.store,
+            &mut session,
+            &Quiet,
+            s.account,
+            SyncConfig::default(),
+        );
+        ok = syncer.sync_folder(s.inbox).await.is_ok();
+    }
+    session.logout().await;
+    ok
+}
+
+#[tokio::test]
+async fn a_failed_list_id_write_is_fetched_again() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![raw("Old <old@shop.example>", "Before rules", "o1@x", None)],
+        )
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let (file, store) = file_store();
+    let s = setup_with(&imap, store).await;
+    sync_and_run(&imap, &s).await;
+    s.store
+        .insert_rule(&rule(
+            "Shop deals",
+            vec![RuleCondition::ListId("deals.shop.example".into())],
+            vec![RuleAction::Move(s.deals)],
+        ))
+        .expect("rule");
+    imap.mailbox()
+        .deliver(
+            "INBOX",
+            raw(
+                "Shop <news@shop.example>",
+                "Sale!",
+                "n1@x",
+                Some("deals.shop.example"),
+            ),
+        )
+        .await;
+    on_second_connection(
+        &file.path,
+        "CREATE TRIGGER no_list_id BEFORE UPDATE OF list_id ON messages \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+    assert!(
+        !sync_once(&imap, &s).await,
+        "the injected failure fails the sync"
+    );
+    // The batch rolled back as a whole: no row without its List-Id.
+    assert!(
+        stored(&s, "Sale!").is_empty(),
+        "the failed sync stored a row"
+    );
+    on_second_connection(&file.path, "DROP TRIGGER no_list_id;");
+    sync_and_run(&imap, &s).await;
+    let deals = imap.mailbox().messages("Deals").await;
+    assert_eq!(deals.len(), 1, "the List-Id rule moved it");
+    assert!(String::from_utf8_lossy(&deals[0].raw).contains("Sale!"));
+}
+
+#[tokio::test]
+async fn a_failed_priority_write_is_fetched_again() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![raw("Old <old@shop.example>", "Before", "o1@x", None)],
+        )
+        .folder("Deals", vec![])
+        .start()
+        .await
+        .expect("imap");
+    let (file, store) = file_store();
+    let s = setup_with(&imap, store).await;
+    assert!(sync_once(&imap, &s).await);
+    imap.mailbox()
+        .deliver(
+            "INBOX",
+            b"From: Boss <boss@example.net>\r\nTo: alice@example.org\r\nSubject: Urgent\r\n\
+              Message-ID: <u1@x>\r\nX-Priority: 1\r\n\r\nNow\r\n"
+                .to_vec(),
+        )
+        .await;
+    on_second_connection(
+        &file.path,
+        "CREATE TRIGGER no_priority BEFORE UPDATE OF priority ON messages \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+    assert!(
+        !sync_once(&imap, &s).await,
+        "the injected failure fails the sync"
+    );
+    // The batch rolled back as a whole: no row without its priority.
+    assert!(
+        stored(&s, "Urgent").is_empty(),
+        "the failed sync stored a row"
+    );
+    on_second_connection(&file.path, "DROP TRIGGER no_priority;");
+    assert!(sync_once(&imap, &s).await);
+    let rows = stored(&s, "Urgent");
+    assert_eq!(rows.len(), 1, "stored once");
+    assert_eq!(rows[0].priority, Priority::High);
 }

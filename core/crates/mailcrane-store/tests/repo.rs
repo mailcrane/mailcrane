@@ -237,6 +237,46 @@ fn upsert_message_headers_is_all_or_nothing() -> R {
 }
 
 #[test]
+fn store_header_batch_writes_list_ids_and_priorities_with_the_rows() -> R {
+    let s = Store::open_in_memory()?;
+    let acc = s.insert_account(&account())?;
+    let f = s.upsert_folder(&folder(acc, "INBOX"))?;
+    // A bad header rolls back the List-Ids and priorities too (#1326).
+    let bad = s.store_header_batch(
+        f,
+        &[header(f, 1, 100), header(FolderId(999), 2, 100)],
+        &[(1, "news.example.org".into())],
+        &[(1, Priority::High)],
+    );
+    assert!(bad.is_err());
+    assert!(s.list_uids(f)?.is_empty());
+    let one = s.upsert_message_header(&header(f, 1, 100))?;
+    // UID 1 is already stored (the search path), UID 2 is new, UID 3 has neither.
+    let ids = s.store_header_batch(
+        f,
+        &[header(f, 1, 100), header(f, 2, 200), header(f, 3, 300)],
+        &[(1, "news.example.org".into()), (2, "deals.example".into())],
+        &[(2, Priority::Low)],
+    )?;
+    assert_eq!(ids[0], one);
+    assert_eq!(
+        s.message_list_id(ids[0])?.as_deref(),
+        Some("news.example.org")
+    );
+    assert_eq!(s.message_list_id(ids[1])?.as_deref(), Some("deals.example"));
+    assert_eq!(s.message_list_id(ids[2])?, None);
+    let priority = |id| -> Result<Priority, StoreError> {
+        Ok(s.get_message_header(id)?
+            .expect("the row is stored")
+            .priority)
+    };
+    assert_eq!(priority(ids[0])?, Priority::Normal);
+    assert_eq!(priority(ids[1])?, Priority::Low);
+    assert_eq!(priority(ids[2])?, Priority::Normal);
+    Ok(())
+}
+
+#[test]
 fn reset_folder_clears_messages_and_sets_uid_state() -> R {
     let s = Store::open_in_memory()?;
     let acc = s.insert_account(&account())?;
