@@ -228,6 +228,15 @@ function Get-SeatSettings([string] $Seat, [string] $UserSettings, [string[]] $Pr
 # Single-quoted for the window's script.
 function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "''") + "'" }
 
+# $Seat's "denyExcept" patterns from the permission list's optional "seats" object (#1274). The seat name is
+# matched exactly (start-fleet lower-cases it), and anything that isn't a list of non-empty strings is ignored.
+function Get-SeatDenyExcept($Lists, [string] $Seat) {
+    if (-not $Seat -or -not $Lists.PSObject.Properties['seats'] -or $Lists.seats -isnot [System.Management.Automation.PSCustomObject]) { return , @() }
+    $entry = @($Lists.seats.PSObject.Properties | Where-Object { $_.Name -ceq $Seat }) | Select-Object -First 1
+    if (-not $entry -or $entry.Value -isnot [System.Management.Automation.PSCustomObject] -or -not $entry.Value.PSObject.Properties['denyExcept']) { return , @() }
+    return , @(@($entry.Value.denyExcept) | Where-Object { $_ -is [string] -and $_ })
+}
+
 # The seats' pre-approved commands (#420): $ListFile's allow, ask and deny lists added to $Settings'
 # permissions.allow / ask / deny. Only for a seat worktree's settings.local.json, never the main
 # checkout's or the lead's, so contributors who are people get no pre-approval. What's there stays, in its
@@ -235,7 +244,12 @@ function ConvertTo-Quoted([string] $Text) { return "'" + ($Text -replace "'", "'
 # deny, then ask, then allow: the destructive forms of an allowed prefix (git push --force) are refused, and an
 # ask rule (a lease push) prompts though an allow rule matches.
 # A missing or unreadable list file adds nothing, with a warning: a seat then asks as before.
-function Add-SeatPermissions($Settings, [string] $ListFile) {
+# $Seat's "denyExcept" list in the file's optional "seats" object (#1274) names deny patterns that seat doesn't
+# get: they, and their PowerShell twins, are left out of the shared list and taken out of the deny list $Settings
+# already holds (the main checkout's own rules, or an earlier run's copy), so no older copy brings the rule back.
+# Exact case, as Claude Code compares rules; a pattern no deny list holds, or an entry for another seat, changes
+# nothing. Any other seat's settings come out exactly as without it.
+function Add-SeatPermissions($Settings, [string] $ListFile, [string] $Seat = '') {
     if (-not ($ListFile -and (Test-Path -LiteralPath $ListFile))) {
         Write-Warning "start-fleet: no seat permission list at $ListFile; the seats ask for every command"
         return
@@ -255,6 +269,12 @@ function Add-SeatPermissions($Settings, [string] $ListFile) {
         Stop-Fleet "the settings' `"permissions`" is not an object; fix .claude\settings.local.json and start again"
     }
     $permissions = $Settings.permissions
+    # Exact case here too (-cmatch): "bash(...)" names no rule, so it has no PowerShell twin to drop.
+    $exceptListed = Get-SeatDenyExcept $lists $Seat
+    $except = @(foreach ($p in $exceptListed) {
+        $p
+        if ($p -cmatch '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
+    })
     foreach ($kind in 'allow', 'ask', 'deny') {
         $listed = @(if ($lists.PSObject.Properties[$kind]) { @($lists.$kind) | Where-Object { $_ -is [string] -and $_ } })
         # Each Bash rule also as a PowerShell rule, which has the same shape (code.claude.com/docs/en/permissions,
@@ -263,11 +283,15 @@ function Add-SeatPermissions($Settings, [string] $ListFile) {
             $p
             if ($p -match '^Bash\((.*)\)$') { "PowerShell($($Matches[1]))" }
         })
-        if ($add.Count -eq 0) { continue }
+        $drop = @(if ($kind -eq 'deny') { $except })
+        if ($add.Count -eq 0 -and $drop.Count -eq 0) { continue }
         $have = @(if ($permissions.PSObject.Properties[$kind]) { @($permissions.$kind) | Where-Object { $null -ne $_ } })
         # An exact, case-sensitive comparison (List.Contains on strings), as Claude Code compares rules.
         $merged = [Collections.Generic.List[object]]::new()
-        foreach ($p in $have + $add) { if (-not $merged.Contains($p)) { $merged.Add($p) } }
+        $skip = [Collections.Generic.List[object]]::new()
+        foreach ($p in $drop) { $skip.Add($p) }
+        foreach ($p in $have + $add) { if (-not $merged.Contains($p) -and -not $skip.Contains($p)) { $merged.Add($p) } }
+        if ($drop.Count -gt 0 -and -not $permissions.PSObject.Properties[$kind] -and $merged.Count -eq 0) { continue }
         $value = [object[]] $merged.ToArray()
         if ($permissions.PSObject.Properties[$kind]) { $permissions.$kind = $value }
         else { $permissions | Add-Member -NotePropertyName $kind -NotePropertyValue $value }
@@ -411,8 +435,8 @@ foreach ($f in $wiring) {
 
 # The main checkout's settings for a worktree, minus Synapse's own hooks: the Synapse registry binds the project to the
 # main checkout only, so they always refuse in a worktree and just print noise. Other hooks, the MCP server and env stay.
-# Read and checked here, before any window opens.
-function Get-WorktreeSettings([string] $Path) {
+# Read and checked here, before any window opens. Per seat (#1274): a seat's "denyExcept" changes only its own copy.
+function Get-WorktreeSettings([string] $Path, [string] $Seat) {
     try { $settings = Get-Content -Raw -Encoding UTF8 $Path | ConvertFrom-Json } catch { $settings = $null }
     if ($null -eq $settings -or $settings -isnot [System.Management.Automation.PSCustomObject]) {
         Stop-Fleet ".claude\settings.local.json isn't a JSON object. Run 'synapse add-project' for this repository again."
@@ -433,7 +457,7 @@ function Get-WorktreeSettings([string] $Path) {
     Add-Guard $settings 'heavy-guard.ps1'
     Add-Guard $settings 'close-guard.ps1'
     # The main checkout's copy, like the guards: it exists whatever branch a seat has checked out.
-    Add-SeatPermissions $settings (Join-Path $root 'scripts\fleet\seat-permissions.json')
+    Add-SeatPermissions $settings (Join-Path $root 'scripts\fleet\seat-permissions.json') $Seat
     return ($settings | ConvertTo-Json -Depth 32)
 }
 
@@ -464,7 +488,16 @@ function Add-Guard($Settings, [string] $Script) {
     if ($hooks.PSObject.Properties['PreToolUse']) { $hooks.PreToolUse = $value }
     else { $hooks | Add-Member -NotePropertyName PreToolUse -NotePropertyValue $value }
 }
-$worktreeSettings = Get-WorktreeSettings (Join-Path $root '.claude\settings.local.json')
+# Every role's text, before any window opens, so a bad file stops the fleet with nothing started. A warning
+# (a missing or unreadable permission list) is the same for every role, so it's shown once.
+$worktreeSettings = @{}
+$warned = $false
+foreach ($s in $roles.Keys) {
+    $path = Join-Path $root '.claude\settings.local.json'
+    if ($warned) { $worktreeSettings[$s] = Get-WorktreeSettings $path $s 3>$null }
+    else { $worktreeSettings[$s] = Get-WorktreeSettings $path $s }
+    $warned = $true
+}
 
 foreach ($tool in @('claude', 'gh', 'git')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Stop-Fleet "'$tool' is not on PATH." }
@@ -612,7 +645,7 @@ function Initialize-Worktree([string] $Seat) {
         New-Item -ItemType Directory -Force (Split-Path $dest -Parent) | Out-Null
         if ($f -eq '.claude\settings.local.json') {
             # Without Synapse's hooks (see Get-WorktreeSettings).
-            [IO.File]::WriteAllText($dest, $worktreeSettings, (New-Object Text.UTF8Encoding $false))
+            [IO.File]::WriteAllText($dest, $worktreeSettings[$Seat], (New-Object Text.UTF8Encoding $false))
         } else {
             Copy-Item (Join-Path $root $f) $dest -Force
         }

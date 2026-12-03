@@ -105,5 +105,14 @@
     "Bash(*token.json*)",
     "Bash(*/.token*)",
     "Read(~/.ssh/**)"
-  ]
+  ],
+  "seats": {
+    "qa": {
+      "denyExcept": [
+        "Bash(adb install*)",
+        "Bash(adb uninstall*)",
+        "Bash(adb shell pm *)"
+      ]
+    }
+  }
 }
