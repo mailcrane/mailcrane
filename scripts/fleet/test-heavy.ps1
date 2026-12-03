@@ -209,7 +209,8 @@ function Start-Holder {
 }
 function Test-MutexFree {
     $started = Get-Date
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
+    # Its output (a "waiting for" line) must not join the returned value.
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0' | Out-Host
     return ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 10)
 }
 
@@ -305,6 +306,9 @@ Remove-Item Env:\DEV_SYNC_SEAT
 $seen = Get-Content -Raw "$($env:MAILCRANE_HEAVY_LOCK_FILE).seen" | ConvertFrom-Json
 Check ([int]$seen.pid -ne $shellPid -and [int]$seen.parentPid -eq $shellPid) "called in-process, the run is a child of the shell (run $($seen.pid), shell $shellPid)"
 Remove-Item -Force "$($env:MAILCRANE_HEAVY_LOCK_FILE).seen" -ErrorAction SilentlyContinue
+
+# Known servers and -Status (#1210) are tested in heavy-server.test.ps1, to keep each file under
+# run-fleet-tests' per-file limit.
 
 Remove-Item Env:\MAILCRANE_HEAVY_MUTEX, Env:\MAILCRANE_HEAVY_LOCK_FILE, Env:\MAILCRANE_HEAVY_WATCH_SECONDS -ErrorAction SilentlyContinue
 

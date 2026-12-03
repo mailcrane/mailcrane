@@ -38,10 +38,20 @@ doesn't already have RUSTC_WRAPPER set (#531).
 
 Two other ways to call it, instead of a command:
 - heavy.ps1 -Cancel stops this seat's own running heavy job (and, for Gradle, its daemons) and frees the
-  mutex. Use it, never TaskStop, to stop a heavy job (rule 83).
+  mutex. Use it, never TaskStop, to stop a heavy job (rule 83). With no job of yours in the slot, it stops
+  your own servers running outside it (see below).
+- heavy.ps1 -Status says who holds the slot and for how long. Held for over 15 minutes
+  (MAILCRANE_HEAVY_STUCK_MINUTES), it adds a HEAVY-STUCK line with the pid and seat and exits 10; pr-sweep
+  runs it each table sweep (#1210). It lists servers running outside the slot too, and exits 11 when the
+  lock file can't be read.
 - heavy.ps1 -Release (the lead only) clears a stale holder: one whose process is gone, whose parent is
   gone, or that has held the mutex for longer than 3 hours (MAILCRANE_HEAVY_MAX_HOLD_MINUTES). It refuses
   to touch a holder that looks healthy, or a process it can't prove is the recorded one.
+
+- A server that never exits holds the mutex only while it builds (#1210): for `cargo xtask dev-mail`
+  (or `cargo run ... --bin dev-mail`) it runs the matching `cargo build` steps inside the mutex, releases
+  it, and only then starts the server, outside the slot. A failed build never starts it. The server still
+  stops when its caller goes away, or with heavy.ps1 -Cancel. Other servers join $KnownServers below.
 
 - Under 10 GB free on the repository's drive it refuses at once with exit 3, "disk: X GB free, run
   disk-sweep" (#1067; MAILCRANE_HEAVY_MIN_DISK_GB changes the limit). disk-sweep.ps1 itself is never refused.
@@ -67,11 +77,11 @@ scripts/fleet/heavy.ps1 -Cancel
 #>
 # No param block: every argument is passed through as it is, so the wrapped command's own options
 # (`-p`, `-Command`, `--release`) are never taken as this script's. Only a first argument of exactly
-# -Cancel or -Release (and -Watch, used internally) is this script's own.
+# -Cancel, -Release or -Status (and -Watch, used internally) is this script's own.
 $ErrorActionPreference = 'Stop'
 $Command = @($args)
 if ($Command.Count -eq 0) {
-    Write-Host 'usage: scripts/fleet/heavy.ps1 <command...> | -Cancel | -Release'
+    Write-Host 'usage: scripts/fleet/heavy.ps1 <command...> | -Cancel | -Release | -Status'
     exit 2
 }
 $self = $MyInvocation.MyCommand.Path
@@ -181,6 +191,20 @@ function Stop-GradleDaemons($Holder) {
     & $Holder.gradlew --stop 2>&1 | Out-Null
 }
 
+# A known server running outside the slot (#1210) leaves a record beside the lock file, so -Cancel can stop
+# it and -Status can list it. Records of processes that are gone are deleted as they're read.
+function Get-ServerRecordPath([int] $Id) { return "$lockPath.server-$Id" }
+function Get-ServerRecords {
+    $dir = Split-Path -Parent $lockPath
+    $leaf = (Split-Path -Leaf $lockPath) + '.server-*'
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter $leaf -File -ErrorAction SilentlyContinue)) {
+        $r = $null
+        try { $r = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json } catch { $r = $null }
+        if ($r -and (Test-Alive ([int]$r.pid) ([long]$r.pidStart) -Sure)) { $r }
+        elseif ($r) { Remove-Item -Force -LiteralPath $f.FullName -ErrorAction SilentlyContinue }
+    }
+}
+
 # --- heavy.ps1 -Watch <pid> <start> <parentPid> <parentStart> <callerPid> <callerStart>: the watchdog ---
 # The run's parent is the copy of heavy.ps1 that relaunched it; the caller is whoever started that copy
 # (the PowerShell tool's shell, Git Bash, a terminal). Either one dying stops the run.
@@ -218,6 +242,23 @@ if ($Command[0] -eq '-Watch') {
 if ($Command[0] -eq '-Cancel') {
     $h = Read-Holder
     $seat = Get-Seat
+    $mine = Get-WorkDir
+    # No job of yours holds the slot: stop your own servers running outside it (#1210), if any.
+    $holderMine = $h -and (Test-Alive ([int]$h.pid) ([long]$h.pidStart) -Sure) -and $h.seat -eq $seat -and (-not $h.dir -or $h.dir -eq $mine)
+    $servers = @(Get-ServerRecords | Where-Object { $_.seat -eq $seat -and (-not $_.dir -or $_.dir -eq $mine) })
+    if (-not $holderMine -and $servers.Count -gt 0) {
+        $code = 0
+        foreach ($srv in $servers) {
+            if (Stop-Tree ([int]$srv.pid)) {
+                Remove-Item -Force -LiteralPath (Get-ServerRecordPath ([int]$srv.pid)) -ErrorAction SilentlyContinue
+                Write-Host "heavy: stopped the server $(Format-Holder $srv)."
+            } else {
+                Write-Host "heavy: couldn't stop the server $(Format-Holder $srv)."
+                $code = 1
+            }
+        }
+        exit $code
+    }
     if (-not $h -or -not (Test-Alive ([int]$h.pid) ([long]$h.pidStart) -Sure)) {
         Write-Host 'heavy: no heavy job is running.'
         exit 1
@@ -228,7 +269,6 @@ if ($Command[0] -eq '-Cancel') {
     }
     # Same seat, other worktree: a sibling sub-agent's job (or dev1's own). A record from before #1234 has
     # no folder, and the seat alone decides, as before.
-    $mine = Get-WorkDir
     if ($h.dir -and $h.dir -ne $mine) {
         Write-Host "heavy: the running job is $(Format-Holder $h) in $($h.dir), not in $mine; -Cancel stops only your own."
         exit 1
@@ -273,6 +313,42 @@ if ($Command[0] -eq '-Release') {
     }
     Remove-LockIfOurs $holderPid ([long]$h.pidStart)
     Write-Host "heavy: released $(Format-Holder $h): $why."
+    exit 0
+}
+
+# --- heavy.ps1 -Status: who holds the slot, and for how long (#1210) ---
+# Read-only, from the lock file: never takes the mutex. Exit 0 when the slot is free or held for 15 minutes
+# or less (MAILCRANE_HEAVY_STUCK_MINUTES), 10 with a HEAVY-STUCK line when held longer, so pr-sweep can flag
+# it, and 11 when the lock file exists but can't be read. Servers running outside the slot are listed too.
+if ($Command[0] -eq '-Status') {
+    foreach ($srv in (Get-ServerRecords)) {
+        Write-Host "heavy: server outside the slot: $(Format-Holder $srv)"
+    }
+    $h = Read-Holder
+    if (-not $h -and (Test-Path -LiteralPath $lockPath)) {
+        # Maybe caught half-written by a new holder: look once more.
+        Start-Sleep -Milliseconds 500
+        $h = Read-Holder
+        if (-not $h -and (Test-Path -LiteralPath $lockPath)) {
+            Write-Host "heavy: can't read the lock file $lockPath; who holds the slot is unknown."
+            exit 11
+        }
+    }
+    if (-not $h) {
+        Write-Host 'heavy: the slot is free.'
+        exit 0
+    }
+    $stuckAfter = if ($env:MAILCRANE_HEAVY_STUCK_MINUTES) { [double]$env:MAILCRANE_HEAVY_STUCK_MINUTES } else { 15 }
+    $held = ([DateTime]::UtcNow - (Get-SinceUtc $h)).TotalMinutes
+    $minutes = [int][Math]::Floor($held)
+    $line = "heavy: held by $(Format-Holder $h), $minutes min"
+    $stale = Get-Staleness $h
+    if ($stale) { $line += " (looks stale: $stale; the lead can run heavy.ps1 -Release)" }
+    Write-Host $line
+    if ($held -gt $stuckAfter) {
+        Write-Host "HEAVY-STUCK: pid $($h.pid), seat $($h.seat), held $minutes min (over $stuckAfter): $($h.command). The seat stops it with heavy.ps1 -Cancel; a stale holder, the lead with -Release."
+        exit 10
+    }
     exit 0
 }
 
@@ -335,6 +411,65 @@ if (-not $isSweep) {
         exit 3
     }
 }
+
+# Servers that never exit (#1210): `cargo xtask dev-mail` held the mutex for 20 minutes and blocked every
+# seat. For a command on this list, only its build runs inside the mutex; the server itself then runs
+# outside it (still watched, so it dies with its caller). Each entry: the xtask subcommand, and the
+# package and binary it runs with `cargo run`.
+$KnownServers = @(
+    @{ Xtask = 'dev-mail'; Package = 'mailcrane-testkit'; Bin = 'dev-mail' }
+)
+
+# Cargo's options that come before the subcommand and take a value (`--manifest-path x`, `-Z x`).
+$CargoValueOptions = @('--manifest-path', '--config', '--color', '-Z', '-C')
+
+# The build commands (each an array: exe, then its arguments) that make a known server ready to run, or
+# $null for any other command. Cargo's own options before the subcommand (`+stable`, `-q`) are skipped
+# to find it. `cargo xtask <server>` builds xtask and the server's binary, the way the alias and xtask's
+# own `cargo run` select them, in the caller's checkout, so neither rebuilds outside the mutex. `cargo
+# [options] run ... --bin <server> [-- ...]` builds with the same options, minus the server's own.
+function Get-ServerBuilds([string] $Exe, [string[]] $Arguments) {
+    # .cmd and .bat too: a shim (and the tests' fake cargo) is one.
+    if ($Exe -notmatch '(^|[\\/])cargo(\.exe|\.cmd|\.bat)?$' -or $Arguments.Count -eq 0) { return $null }
+    $at = 0
+    while ($at -lt $Arguments.Count -and ($Arguments[$at] -like '+*' -or $Arguments[$at] -like '-*')) {
+        if ($Arguments[$at] -in $CargoValueOptions) { $at++ }
+        $at++
+    }
+    if ($at -ge $Arguments.Count) { return $null }
+    $leading = @($Arguments | Select-Object -First $at)
+    $rest = @($Arguments | Select-Object -Skip ($at + 1))
+    $builds = [System.Collections.Generic.List[object]]::new()
+    if ($Arguments[$at] -eq 'xtask' -and $rest.Count -ge 1) {
+        $entry = $KnownServers | Where-Object { $_.Xtask -eq $rest[0] } | Select-Object -First 1
+        if (-not $entry) { return $null }
+        # The checkout the command runs in (the alias finds core/ from there), else this script's own.
+        $manifest = Join-Path (Get-WorkDir) 'core\Cargo.toml'
+        if (-not (Test-Path -LiteralPath $manifest)) { $manifest = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\core\Cargo.toml')) }
+        # Only a toolchain carries over: the alias brings its own --manifest-path.
+        $toolchain = @($leading | Where-Object { $_ -like '+*' })
+        $builds.Add([string[]](@($Exe) + $toolchain + @('build', '--manifest-path', $manifest, '--package', 'xtask')))
+        $builds.Add([string[]](@($Exe) + $toolchain + @('build', '--manifest-path', $manifest, '-p', $entry.Package, '--bin', $entry.Bin)))
+        return , $builds.ToArray()
+    }
+    if ($Arguments[$at] -eq 'run') {
+        $own = [System.Collections.Generic.List[string]]::new()
+        foreach ($a in $rest) {
+            if ($a -eq '--') { break }
+            $own.Add($a)
+        }
+        $bin = $null
+        for ($i = 0; $i -lt $own.Count; $i++) {
+            if ($own[$i] -eq '--bin' -and $i + 1 -lt $own.Count) { $bin = $own[$i + 1] }
+            elseif ($own[$i] -like '--bin=*') { $bin = $own[$i].Substring(6) }
+        }
+        if (-not $bin -or -not ($KnownServers | Where-Object { $_.Bin -eq $bin })) { return $null }
+        $builds.Add([string[]](@($Exe) + $leading + @('build') + $own.ToArray()))
+        return , $builds.ToArray()
+    }
+    return $null
+}
+$serverBuilds = Get-ServerBuilds $exe $arguments
 
 # Available memory in MB: free plus the standby cache Windows reclaims at once (#763). Tests point
 # MAILCRANE_HEAVY_FREE_MB_FILE at a file holding a number instead.
@@ -454,6 +589,7 @@ try {
         }
     }
     $label = ($Command -join ' ')
+    if ($serverBuilds) { $label = "build for $label" }
     if ($label.Length -gt 120) { $label = $label.Substring(0, 120) + '...' }
     $gradlewPath = $null
     if ($isGradle) {
@@ -468,9 +604,20 @@ try {
     # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It
     # guards against mistakes, not malice: anyone can set it.
     $env:MAILCRANE_HEAVY = '1'
-    & $exe @arguments
-    $code = $LASTEXITCODE
-    if ($null -eq $code) { $code = 0 }
+    if ($serverBuilds) {
+        # A known server (#1210): only its build, here; the server runs after the mutex is released.
+        foreach ($build in $serverBuilds) {
+            Write-Host "heavy: building for a server: $($build -join ' ')"
+            & $build[0] @($build | Select-Object -Skip 1)
+            $code = $LASTEXITCODE
+            if ($null -eq $code) { $code = 0 }
+            if ($code -ne 0) { break }
+        }
+    } else {
+        & $exe @arguments
+        $code = $LASTEXITCODE
+        if ($null -eq $code) { $code = 0 }
+    }
 
     if ($isGradle) {
         # Daemons keep their memory after the build (rule 52): stop them before letting go.
@@ -482,5 +629,28 @@ try {
         $mutex.ReleaseMutex()
     }
     $mutex.Dispose()
+}
+if ($serverBuilds) {
+    if ($code -ne 0) {
+        Write-Host "heavy: the build failed (exit $code); the server was not started."
+        exit $code
+    }
+    # Outside the mutex, so it never holds the slot while it serves. Still this process's child, so the
+    # watchdog stops it when its caller goes away.
+    Remove-Item Env:\MAILCRANE_HEAVY -ErrorAction SilentlyContinue
+    Write-Host "heavy: built; the heavy slot is free. Running the server outside it: $($Command -join ' ')"
+    Write-Host 'heavy: stop it with heavy.ps1 -Cancel (or by ending this command).'
+    $record = Get-ServerRecordPath $PID
+    [pscustomobject]@{
+        pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
+        seat = Get-Seat; dir = Get-WorkDir; command = ($Command -join ' '); sinceTicks = [DateTime]::UtcNow.Ticks
+    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $record
+    try {
+        & $exe @arguments
+        $code = $LASTEXITCODE
+        if ($null -eq $code) { $code = 0 }
+    } finally {
+        Remove-Item -Force -LiteralPath $record -ErrorAction SilentlyContinue
+    }
 }
 exit $code

@@ -490,6 +490,21 @@ try {
         Check ([bool]$line) "PR $($r.PR) is in both outputs"
         if ($line -and $r.Flags) { Check ($line -match [regex]::Escape(($r.Flags -split '; ')[0])) "PR $($r.PR)'s first flag is the same in both" }
     }
+    # #1210: the heavy slot's holder and age; held for over 15 minutes, HEAVY-STUCK with the pid and seat,
+    # and the sweep fails. A live holder (this test's process) recorded 20 minutes ago, then none.
+    $heavyLock = Join-Path ([IO.Path]::GetTempPath()) "pr-sweep-heavy-$PID.lock"
+    $meStart = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+    [pscustomobject]@{
+        pid = $PID; pidStart = $meStart; parentPid = $PID; parentStart = $meStart; seat = 'mailbot.qa'
+        command = 'cargo xtask dev-mail'; sinceTicks = [DateTime]::UtcNow.AddMinutes(-20).Ticks
+    } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $heavyLock
+    $stuckOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fixtureFile -Now '2026-11-28T12:00:00Z' -HeavyLockFile $heavyLock) -join "`n"
+    $stuckCode = $LASTEXITCODE
+    Check ($stuckCode -eq 1 -and $stuckOut -match "HEAVY-STUCK: pid $PID, seat mailbot\.qa, held 20 min" -and $stuckOut -match 'the heavy slot is stuck') "a 20-minute heavy hold is HEAVY-STUCK with pid and seat, and fails the sweep (exit $stuckCode)"
+    Remove-Item -Force -LiteralPath $heavyLock -ErrorAction SilentlyContinue
+    $freeOut = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $fixtureFile -Now '2026-11-28T12:00:00Z' -HeavyLockFile $heavyLock) -join "`n"
+    Check ($freeOut -match 'heavy: the slot is free' -and $freeOut -notmatch 'HEAVY-STUCK|heavy slot is stuck') 'a free heavy slot is shown as free, unflagged'
+    Check ($textOut -notmatch 'heavy:') 'without -HeavyLockFile a fixture sweep leaves the heavy check out'
 } finally {
     Remove-Item -Force -LiteralPath $fixtureFile -ErrorAction SilentlyContinue
 }

@@ -104,6 +104,14 @@ heavy.ps1 by itself, and under 10 GB a DISK CRITICAL line for the lead to pass t
 .PARAMETER DiskFreeGB
 For the tests: the free space disk-watch.ps1 assumes, in GB. Giving it runs the disk check with -Json too.
 
+.PARAMETER NoHeavy
+Don't run heavy.ps1 -Status (#1210). Without it, a table sweep on this machine prints who holds the heavy slot
+and for how long, and a HEAVY-STUCK row (pid and seat) when one job has held it for over 15 minutes, which
+fails the sweep.
+
+.PARAMETER HeavyLockFile
+For the tests: the heavy lock file heavy.ps1 -Status reads. Giving it runs the heavy check with -Json too.
+
 .PARAMETER NoBoardSync
 Don't run schedule-kick.ps1 (#1166). It skips all three checks (board-sync, advisories and the nightly), not only board-sync. Without it, a table sweep on this machine dispatches board-sync.yml,
 advisories.yml when GitHub dropped their scheduled runs (a BOARD-SYNC or ADVISORIES row says so), and flags a
@@ -132,6 +140,9 @@ param(
     # Skip the disk check (disk-watch.ps1, #1067). It's skipped anyway with -Json, -Out json and in CI.
     [switch] $NoDisk,
     [double] $DiskFreeGB = -1,
+    # Skip the heavy slot check (heavy.ps1 -Status, #1210). It's skipped anyway with -Json, -Out json and in CI.
+    [switch] $NoHeavy,
+    [string] $HeavyLockFile = '',
     # Skip the schedule kick (schedule-kick.ps1, #1166). It's skipped anyway with -Json, -Out json, -Report and in CI.
     [switch] $NoBoardSync,
     [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
@@ -1216,6 +1227,23 @@ if (-not $NoDisk -and ($DiskFreeGB -ge 0 -or (-not $Json -and $Out -eq 'table' -
     if ($diskCode -eq 10) { $diskLow = $true }
     elseif ($diskCode -ne 0) { Write-Output "DISK CHECK ERROR: disk-watch.ps1 exited $diskCode; run it by hand to see why."; $diskLow = $true }
 }
+# The heavy slot (#1210): its holder and age; HEAVY-STUCK, with the pid and seat, over 15 minutes.
+$heavyStuck = $false
+$heavyError = $false
+# -HeavyLockFile (the tests) runs it anywhere; otherwise only a table sweep on this machine.
+if (-not $NoHeavy -and ($HeavyLockFile -or (-not $Json -and $Out -eq 'table' -and -not $env:GITHUB_ACTIONS))) {
+    $savedLock = $env:MAILCRANE_HEAVY_LOCK_FILE
+    if ($HeavyLockFile) { $env:MAILCRANE_HEAVY_LOCK_FILE = $HeavyLockFile }
+    try {
+        $heavyOut = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'heavy.ps1') -Status
+        $heavyCode = $LASTEXITCODE
+    } finally {
+        if ($savedLock) { $env:MAILCRANE_HEAVY_LOCK_FILE = $savedLock } else { Remove-Item Env:\MAILCRANE_HEAVY_LOCK_FILE -ErrorAction SilentlyContinue }
+    }
+    $heavyOut | ForEach-Object { Write-Output $_ }
+    if ($heavyCode -eq 10) { $heavyStuck = $true }
+    elseif ($heavyCode -ne 0) { Write-Output "HEAVY CHECK ERROR: heavy.ps1 -Status exited $heavyCode; run it by hand to see why."; $heavyError = $true }
+}
 # Dropped schedules (#1166): board-sync, advisories or the nightly dispatched when GitHub skipped their cron.
 # Only a table sweep on this machine; a warning row doesn't fail the sweep, a FAILING, STUCK or MISSED row does.
 $kickFlag = $false
@@ -1228,6 +1256,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })."
-if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })$(if ($heavyStuck) { '; the heavy slot is stuck' })$(if ($heavyError) { '; the heavy check failed' })."
+if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $heavyStuck -or $heavyError -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0
