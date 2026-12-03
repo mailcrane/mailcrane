@@ -825,6 +825,31 @@ class ComposeViewModelTest {
     }
 
     @Test
+    fun aCloseHeldUpPastItsMessageLeavesTheNextOneAlone() {
+        // #1352 review: Close waits behind the running save; the message is discarded and the next one
+        // started before it gets its turn. It must not save, close or question the next message.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.requestClose()
+        vm.requestDiscard()
+        vm.confirmDiscard()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        vm.reset()
+        vm.start(1)
+        vm.onBodyChange("Next")
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        val next = vm.state.value
+        assertNull(next.result)
+        assertNull(next.draftId)
+        assertFalse(next.confirmingDiscard)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
     fun sendingDeletesTheDraft() {
         val core = FakeCore()
         val vm = started(core)

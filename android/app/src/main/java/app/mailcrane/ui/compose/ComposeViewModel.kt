@@ -429,25 +429,30 @@ class ComposeViewModel
                 }
         }
 
-        /** Saves the message as a draft now, if there is anything to keep. Returns whether it is saved. */
-        private suspend fun saveNow(): Boolean =
+        /**
+         * Saves the message as a draft now, if there is anything to keep. Returns whether it is saved.
+         * [generation] is the message the caller saves: if it has ended by the time a save before this one
+         * lets go of the lock, the state is another message's, and nothing is saved (#1352).
+         */
+        private suspend fun saveNow(generation: Long = saveGeneration): Boolean =
             saveLock.withLock {
+                if (generation != saveGeneration) return@withLock false
                 // Read under the lock: a save before this one may have just stored the draftId (#1352).
                 val s = _state.value
                 // Nothing new to keep while a draft or reply loads; saving now would make a second draft (#435).
                 if (s.loadingContent) return@withLock true
                 if (!s.hasContent || s.sending || s.result != null) return@withLock false
                 val draft = s.toDraft() ?: return@withLock false
-                saveDraftNow(s.draftId, draft)
+                saveDraftNow(generation, s.draftId, draft)
             }
 
         /** [saveNow]'s call, under [saveLock]. */
         private suspend fun saveDraftNow(
+            generation: Long,
             draftId: Long?,
             draft: ComposeDraft,
-        ): Boolean {
-            val generation = saveGeneration
-            return try {
+        ): Boolean =
+            try {
                 // Not cancellable: the blocking call makes the draft anyway, and its id must not be lost (#1352).
                 withContext(NonCancellable) {
                     val id = core.saveDraft(draftId, draft)
@@ -464,7 +469,6 @@ class ComposeViewModel
                 // It stays on screen; the next edit or close tries again.
                 false
             }
-        }
 
         private fun ComposeUiState.toDraft(): ComposeDraft? {
             val account = fromAccountId ?: return null
@@ -954,10 +958,14 @@ class ComposeViewModel
             val s = _state.value
             if (s.sending || s.result != null) return
             saveJob?.cancel()
+            // A save still running can hold this one up past the message's end (#1352).
+            val generation = saveGeneration
             viewModelScope.launch {
                 if (s.hasContent) {
                     // If it can't be saved, ask before anything typed is lost.
-                    val saved = saveNow()
+                    val saved = saveNow(generation)
+                    // Ended meanwhile: the state is the next message's.
+                    if (generation != saveGeneration) return@launch
                     _state.update {
                         when {
                             // Sent or discarded while a save still running held this one up (#1352).
@@ -968,7 +976,10 @@ class ComposeViewModel
                     }
                 } else {
                     // The draftId a save still running stores, read after it (#1352).
-                    saveLock.withLock { _state.value.draftId?.let { deleteQuietly(it) } }
+                    saveLock.withLock {
+                        if (generation == saveGeneration) _state.value.draftId?.let { deleteQuietly(it) }
+                    }
+                    if (generation != saveGeneration) return@launch
                     _state.update { it.copy(result = ComposeResult.Closed) }
                 }
             }
