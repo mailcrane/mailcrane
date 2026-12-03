@@ -1891,3 +1891,96 @@ async fn a_moved_email_in_trash_is_named_and_never_stored() {
         "nothing stored from Trash"
     );
 }
+
+/// #1325: an email moved out of the Inbox, and one delivered into it, while
+/// the first sync is between its `Email/query` and its `Email/get`. The
+/// moved one isn't stored in the Inbox, and the delivered one arrives with
+/// the next sync.
+#[tokio::test]
+async fn a_first_sync_racing_a_move_and_a_delivery_gets_both_right() {
+    let hold = mailcrane_testkit::Hold::new();
+    let s = setup_faulted(
+        Store::open_in_memory().expect("store"),
+        // Only the list fetch asks for `blobId`.
+        &[mailcrane_testkit::Fault::HoldOnce {
+            text: "blobId".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    let syncing = j.sync_folder(inbox);
+    let racing = async {
+        // A guard: a request text that no longer matches fails here, not by hanging.
+        tokio::time::timeout(Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held Email/get");
+        s.server.move_email("m1", "mb-inbox", "mb-trash");
+        s.server
+            .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+        hold.release();
+    };
+    let (synced, ()) = tokio::join!(syncing, racing);
+    synced.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2"]);
+
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2", "Subject m3"]);
+}
+
+/// Refuses every API request from the first batch of emails stored on, as
+/// a connection lost in the middle of a first sync.
+struct LoseTheServerAfterOneBatch<'a> {
+    server: &'a FakeJmap,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl mailcrane_core::events::EventListener for LoseTheServerAfterOneBatch<'_> {
+    fn on_event(&self, event: mailcrane_core::events::CoreEvent) {
+        use std::sync::atomic::Ordering;
+        if matches!(
+            event,
+            mailcrane_core::events::CoreEvent::MessagesChanged { .. }
+        ) && !self.lost.swap(true, Ordering::SeqCst)
+        {
+            self.server.refuse_api();
+        }
+    }
+}
+
+/// #1327: a first sync cut off after its first batch is finished by the
+/// next sync, rather than the folder counting as synced with one email.
+#[tokio::test]
+async fn an_interrupted_first_sync_is_finished_by_the_next_sync() {
+    let s = setup().await;
+    // One email per Email/get, so the Inbox's two take two batches.
+    s.server.set_max_objects_in_get(1);
+    let losing = LoseTheServerAfterOneBatch {
+        server: &s.server,
+        lost: std::sync::atomic::AtomicBool::new(false),
+    };
+    let inbox = {
+        let mut j = syncer_with(&s, &losing).await;
+        let inbox = j
+            .refresh_mailboxes()
+            .await
+            .expect("mailboxes")
+            .expect("inbox");
+        assert!(
+            j.sync_folder(inbox).await.is_err(),
+            "the second batch fails"
+        );
+        assert_eq!(s.store.count_folder_messages(inbox).expect("count"), 1);
+        inbox
+    };
+
+    s.server.accept_api();
+    let mut j = syncer(&s).await;
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+}

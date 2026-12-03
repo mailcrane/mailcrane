@@ -229,7 +229,9 @@ impl Store {
             let uid32 =
                 u32::try_from(uid).map_err(|_| StoreError::Corrupt { column: "uidnext" })?;
             tx.execute(
-                "UPDATE folders SET uidnext = ?2, uidvalidity = COALESCE(uidvalidity, 1) WHERE id = ?1",
+                // Not `uidvalidity`: only `mark_folder_synced` marks the
+                // folder synced, once its first sync has finished (#1327).
+                "UPDATE folders SET uidnext = ?2 WHERE id = ?1",
                 params![header.folder_id.0, uid.saturating_add(1)],
             )?;
             let row = NewMessageHeader {
@@ -344,8 +346,9 @@ impl Store {
         Ok(dropped)
     }
 
-    /// Marks a folder as synced once, for an empty JMAP mailbox (a folder
-    /// with messages is marked by its first row).
+    /// Marks a JMAP folder as synced once, when its first sync has stored
+    /// every email it fetched. Storing an email doesn't, so a first sync cut
+    /// off part way runs again (#1327).
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<(), StoreError> {
         self.conn.execute(
             "UPDATE folders SET uidvalidity = COALESCE(uidvalidity, 1), uidnext = COALESCE(uidnext, 1) \

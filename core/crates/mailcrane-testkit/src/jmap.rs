@@ -556,6 +556,24 @@ impl FakeJmap {
         lock(&self.state).refuse_api = true;
     }
 
+    /// Ends [`Self::refuse_api`]: API requests are answered again.
+    pub fn accept_api(&self) {
+        lock(&self.state).refuse_api = false;
+    }
+
+    /// Moves email `id` out of mailbox `from` into `to` on the server, as
+    /// another client would, without an API request (so it works while a
+    /// request is held). `Email/changes` reports it as updated.
+    pub fn move_email(&self, id: &str, from: &str, to: &str) {
+        let mut state = lock(&self.state);
+        let Some(e) = state.emails.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        e.mailboxes.remove(from);
+        e.mailboxes.insert(to.to_owned());
+        state.bump(Change::Updated, id);
+    }
+
     /// From now on, changes to email `id` are refused with `forbidden`
     /// (RFC 8620 §5.3 SetError), as for a message the user may not change.
     pub fn refuse_changes(&self, id: &str) {
