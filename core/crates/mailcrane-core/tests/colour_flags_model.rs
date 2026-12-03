@@ -724,11 +724,20 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                                 }
                             }
                             // Only a colour the user's own state backs: a copy kept on this
-                            // row, or a label the server holds now. One shown only by a stale
-                            // mirror (another client cleared it, not synced yet) is the other
-                            // client's change, which a sync may show (#1309; the same reason as
-                            // I1's `already` rule, seed 481655df).
-                            if before.shown && (before.kept || h.server_has(r, l).await) {
+                            // row, a set of it still queued, or a label the server holds now.
+                            // One shown only by a stale mirror (another client cleared it, not
+                            // synced yet) is the other client's change, which a sync may show
+                            // (#1309; the same reason as I1's `already` rule, seed 481655df).
+                            let queued_set = h.ops().iter().any(|o| {
+                                o.message == h.ids[r].0
+                                    && o.kind == "keyword_add"
+                                    && o.keyword.as_deref().is_some_and(|k| {
+                                        k.eq_ignore_ascii_case(LABELS[l].keyword())
+                                    })
+                            });
+                            if before.shown
+                                && (before.kept || queued_set || h.server_has(r, l).await)
+                            {
                                 restored.insert((r, l));
                             }
                         }
@@ -1067,10 +1076,11 @@ fn an_undo_on_one_copy_doesnt_show_the_colour_on_the_other() {
 
 /// #1309, seed 59118549: another client clears Work on row 0 before the app syncs, so row 0
 /// still shows it from a stale mirror. The user sets it (nothing to queue), clears it, and
-/// undoes the clear: the stale colour shows again, and the next sync shows the other client's
-/// clear. Nothing the user has kept backs it, so I7 doesn't claim it.
+/// undoes the clear, so the stale colour shows again. A clear of Work on row 1 (a sibling copy)
+/// is queued, and the next sync may then show the other client's clear on row 0: nothing the
+/// user has kept or queued backs the colour, so I7 doesn't claim it.
 #[test]
-fn an_undo_of_a_clear_on_a_stale_mirror_lets_the_sync_show_the_remote_clear() {
+fn an_undo_of_a_clear_on_a_stale_mirror_doesnt_claim_the_colour() {
     let case = Case {
         session_only: [false, false],
         bump: false,
@@ -1085,6 +1095,28 @@ fn an_undo_of_a_clear_on_a_stale_mirror_lets_the_sync_show_the_remote_clear() {
             Step::LocalClear(0, 1),
             Step::Undo(0),
             Step::LocalClear(1, 1),
+            Step::Sync(0, 0),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}
+
+/// #1309 review: a set still queued backs the colour an Undo of a later clear shows again, so
+/// I7 keeps claiming it (the server doesn't have it yet and no copy is kept).
+#[test]
+fn an_undo_of_a_clear_after_a_queued_set_keeps_the_colour() {
+    let case = Case {
+        session_only: [false, false],
+        bump: false,
+        mode: 0,
+        upgrade_at: None,
+        refuse_archive_reads: false,
+        steps: vec![
+            Step::LocalSet(0, 1),
+            Step::LocalClear(0, 1),
+            Step::Undo(0),
             Step::Sync(0, 0),
         ],
     };
