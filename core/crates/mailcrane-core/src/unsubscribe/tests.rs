@@ -267,3 +267,16 @@ fn one_click_refuses_a_signature_from_another_registrant_under_com_pl() {
     let o = options_from_raw(&raw(Some(own), "news@example.com.zz", list, POST)).expect("options");
     assert_eq!(o.one_click.as_deref(), Some("https://example.com.zz/u/1"));
 }
+
+/// #1191: a DKIM pass for another tenant of a shared hosting suffix doesn't
+/// make one-click unsubscribe available.
+#[test]
+fn another_tenants_signature_offers_no_one_click() {
+    let from = "news@alice.herokuapp.com";
+    let other = "mx.example.org; dkim=pass header.d=mallory.herokuapp.com";
+    let o = options_from_raw(&raw(Some(other), from, LIST, POST)).expect("options");
+    assert_eq!(o.one_click, None);
+    let own = "mx.example.org; dkim=pass header.d=alice.herokuapp.com";
+    let o = options_from_raw(&raw(Some(own), from, LIST, POST)).expect("options");
+    assert!(o.one_click.is_some());
+}

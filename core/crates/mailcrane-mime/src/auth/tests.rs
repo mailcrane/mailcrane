@@ -878,6 +878,9 @@ mod org_props {
         ) {
             prop_assume!(a != b);
             let (da, db) = (format!("{a}.{s}"), format!("{b}.{s}"));
+            // `service.gov.uk`: a hosting suffix splits one label lower (#1191).
+            prop_assume!(crate::org::hosting_suffix_of(&da).is_none());
+            prop_assume!(crate::org::hosting_suffix_of(&db).is_none());
             let host = format!("{}.{}", sub, da);
             prop_assert_eq!(org_domain(&host), da.clone());
             prop_assert!(!dkim_aligned(&da, &db));
@@ -891,6 +894,8 @@ mod org_props {
         fn only_ever_finer_than_the_old_heuristic(host in "[a-z0-9]{1,6}([.][a-z0-9]{1,4}){0,4}") {
             // An IP address is whole now (#1169), not "3.4".
             prop_assume!(host.parse::<std::net::IpAddr>().is_err());
+            // Hosting suffixes split differently on purpose (#1191).
+            prop_assume!(crate::org::hosting_suffix_of(&host).is_none());
             let (old, new) = (old_org_domain(&host), org_domain(&host));
             if old != new {
                 let dotted = format!(".{}", old);
@@ -918,4 +923,108 @@ fn multi_part_suffixes() {
     ] {
         assert!(!is_multi_part_suffix(s), "{s}");
     }
+}
+
+/// #1191: two tenants of a shared hosting suffix are two organisations, and
+/// the suffix itself never aligns.
+#[test]
+fn tenants_of_a_hosting_suffix_are_separate_organisations() {
+    assert_eq!(
+        org_domain("mail.alice.herokuapp.com"),
+        "alice.herokuapp.com"
+    );
+    assert_eq!(org_domain("Alice.HerokuApp.com."), "alice.herokuapp.com");
+    // Below a nested suffix every host is apart.
+    assert_eq!(org_domain("b.x.s3.amazonaws.com"), "b.x.s3.amazonaws.com");
+    assert!(!dkim_aligned(
+        "mallory-xyz-uc.a.run.app",
+        "alice-abc-uc.a.run.app"
+    ));
+    assert!(!dkim_aligned(
+        "x.us-east-1.elasticbeanstalk.com",
+        "y.us-east-1.elasticbeanstalk.com"
+    ));
+    assert!(!dkim_aligned(
+        "a.s3.us-east-1.amazonaws.com",
+        "b.execute-api.us-east-1.amazonaws.com"
+    ));
+    assert!(dkim_aligned("alice.eu.org", "alice.eu.org"));
+    assert!(!dkim_aligned("alice.asso.eu.org", "bob.asso.eu.org"));
+    // #1250 review: eu.org and azurewebsites.net nest only the labels the
+    // PSL lists, so a tenant directly under them keeps its subdomains.
+    assert_eq!(org_domain("lists.alice.eu.org"), "alice.eu.org");
+    assert!(dkim_aligned("alice.eu.org", "news.lists.alice.eu.org"));
+    assert!(!dkim_aligned("mallory.eu.org", "alice.eu.org"));
+    assert_eq!(org_domain("x.alice.be.eu.org"), "alice.be.eu.org");
+    assert!(!dkim_aligned("bob.be.eu.org", "alice.be.eu.org"));
+    assert_eq!(
+        org_domain("scm.alice.azurewebsites.net"),
+        "alice.azurewebsites.net"
+    );
+    assert!(!dkim_aligned(
+        "bob.eastus-01.azurewebsites.net",
+        "alice.eastus-01.azurewebsites.net"
+    ));
+    assert!(!dkim_aligned(
+        "b.x.p.azurewebsites.net",
+        "a.x.p.azurewebsites.net"
+    ));
+    assert!(!dkim_aligned("p.azurewebsites.net", "p.azurewebsites.net"));
+    assert_eq!(org_domain("a.service.gov.uk"), "a.service.gov.uk");
+    assert_eq!(org_domain("herokuapp.com"), "herokuapp.com");
+    assert_eq!(org_domain("a.evilherokuapp.com"), "evilherokuapp.com");
+    assert!(!dkim_aligned(
+        "mallory.herokuapp.com",
+        "alice.herokuapp.com"
+    ));
+    assert!(!dkim_aligned("herokuapp.com", "alice.herokuapp.com"));
+    assert!(!dkim_aligned("herokuapp.com", "herokuapp.com"));
+    assert!(!dkim_aligned("b.service.gov.uk", "a.service.gov.uk"));
+    assert!(dkim_aligned(
+        "mail.alice.herokuapp.com",
+        "alice.herokuapp.com"
+    ));
+    assert!(dkim_aligned("api.dvla.gov.uk", "www.dvla.gov.uk"));
+    for s in crate::org::HOSTING_SUFFIXES {
+        assert!(
+            !dkim_aligned(&format!("mallory.{s}"), &format!("alice.{s}")),
+            "{s}"
+        );
+        let own = dkim_aligned(&format!("x.alice.{s}"), &format!("alice.{s}"));
+        assert_eq!(
+            own,
+            !crate::org::under_nested_hosting(&format!("alice.{s}")),
+            "{s}"
+        );
+    }
+}
+
+/// #1191: the provider's organisation splits at a hosting tenant too, so a
+/// header from another tenant on the same hosting service isn't the
+/// provider's, nor is that tenant's hop internal.
+#[test]
+fn another_tenant_on_the_providers_hosting_service_is_not_the_provider() {
+    let handoff = "from out.example.net (out.example.net [192.0.2.1]) by mx2.alice.herokuapp.com";
+    let own = "mx1.alice.herokuapp.com; dmarc=pass header.from=example.net";
+    let other = "mx.mallory.herokuapp.com; dmarc=pass header.from=example.net";
+    assert_eq!(trusted_results(&[ar(own), rcv(handoff)]), Some(own));
+    assert_eq!(trusted_results(&[ar(other), rcv(handoff)]), None);
+    // A hop from another tenant isn't internal: the walk stops at it.
+    let trace = [
+        ar(other),
+        rcv("from mx1.mallory.herokuapp.com (mx1.mallory.herokuapp.com [10.0.0.1]) by mx2.alice.herokuapp.com"),
+        rcv("from out.example.net (out.example.net [192.0.2.1]) by mx1.mallory.herokuapp.com"),
+    ];
+    assert_eq!(trusted_results(&trace), None);
+    // A provider named by a bare hosting suffix is no provider.
+    let bare = "from out.example.net (out.example.net [192.0.2.1]) by herokuapp.com";
+    assert_eq!(
+        trusted_results(&[ar("herokuapp.com; dmarc=pass"), rcv(bare)]),
+        None
+    );
+    // Below a nested suffix, another EC2 host isn't the provider either.
+    let ec2 =
+        "from out.example.net (out.example.net [192.0.2.1]) by ip-10-0-0-1.compute-1.amazonaws.com";
+    let neighbour = "ip-10-0-0-2.compute-1.amazonaws.com; dmarc=pass";
+    assert_eq!(trusted_results(&[ar(neighbour), rcv(ec2)]), None);
 }

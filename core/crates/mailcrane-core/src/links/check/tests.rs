@@ -478,3 +478,16 @@ fn another_registrant_under_com_pl_is_a_mismatch() {
     )
     .is_empty());
 }
+
+/// #1191: link text naming one tenant of a shared hosting suffix over a link
+/// to another tenant warns; the tenant's own subdomain doesn't.
+#[test]
+fn another_tenant_of_a_hosting_suffix_is_another_site() {
+    assert_eq!(
+        warns("https://mallory.pages.dev/login", Some("alice.pages.dev")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "alice.pages.dev".into()
+        }]
+    );
+    assert!(warns("https://login.alice.pages.dev/", Some("alice.pages.dev")).is_empty());
+}

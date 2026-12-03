@@ -208,3 +208,14 @@ fn another_registrant_under_com_pl_warns() {
         None
     );
 }
+
+/// #1191: a From name naming one tenant of a shared hosting suffix, sent
+/// from another tenant, warns.
+#[test]
+fn another_tenant_of_a_hosting_suffix_warns() {
+    assert_eq!(
+        claimed("alice.web.app", "x@mallory.web.app").as_deref(),
+        Some("alice.web.app")
+    );
+    assert_eq!(claimed("alice.web.app", "x@mail.alice.web.app"), None);
+}

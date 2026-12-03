@@ -1,0 +1,15 @@
+Authentication-Results: mx1.example.org;
+	spf=none smtp.mailfrom=example-mallory.herokuapp.com;
+	dkim=pass header.d=example-mallory.herokuapp.com
+Received: from out.example-mallory.herokuapp.com (out.example-mallory.herokuapp.com [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F3; Thu, 03 Dec 2026 08:00:00 +0000
+From: Alice Support <support@example-alice.herokuapp.com>
+To: Bob <bob@example.org>
+Subject: Auth: DKIM from another tenant of herokuapp.com
+Date: Thu, 03 Dec 2026 08:03:00 +0000
+Message-ID: <auth-dkim-other-tenant@example-mallory.herokuapp.com>
+
+Expected: no "Verified" chip (#1191). There is no DMARC result, and the
+DKIM signature that passed is from example-mallory.herokuapp.com, another tenant
+of the shared hosting suffix herokuapp.com, not from the sender
+(example-alice.herokuapp.com).

@@ -346,13 +346,21 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 /// two labels, or three under a multi-part public suffix (see
 /// [`is_multi_part_suffix`]), so `a.com.pl` and `b.com.pl` differ.
 /// Lowercase, without a trailing dot. An IP address is its own organisation,
-/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`).
+/// whole (`10.0.0.1` and `192.168.0.1` don't share `0.1`). Under a shared
+/// hosting suffix in [`crate::org::HOSTING_SUFFIXES`] the organisation is
+/// the label above it plus the suffix (`alice.herokuapp.com`, so
+/// `mallory.herokuapp.com` differs, #1191); the suffix alone is its own,
+/// and never aligns ([`dkim_aligned`]). Below a suffix in
+/// [`crate::org::NESTED_HOSTING_SUFFIXES`] (`*.run.app`, regional
+/// `amazonaws.com` names), where a tenant may start deeper, each host is its
+/// own organisation, failing closed.
 ///
 /// Known gaps, closed only by bundling the Public Suffix List (a new
 /// dependency, the maintainer's call):
 /// - Suffixes that aren't listed count as ordinary domains, so two
 ///   registrants under one of them are one organisation: private-section
-///   ones (`github.io`, `blogspot.com`, `uk.com`), regional or uncommon
+///   ones not in [`crate::org::HOSTING_SUFFIXES`] (`github.io`,
+///   `myshopify.com`, `duckdns.org`), regional or uncommon
 ///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
 ///   with three labels (`*.sch.uk`: every school under one local authority,
 ///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation).
@@ -363,6 +371,10 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   unsubscribe isn't offered (it checks DKIM alignment only), and link text
 ///   `www.id.me` over `account.id.me`, or a From name `id.me` on
 ///   `mail.id.me`, raises a warning.
+/// - Also fail closed: below a nested hosting suffix every host is its own
+///   organisation, so link text `b.s3.amazonaws.com` over
+///   `b.s3.us-west-2.amazonaws.com`, or a From name naming one Cloud Run
+///   host on another, raises a warning even when one tenant owns both.
 ///
 /// JMAP credentials use the stricter [`crate::org::known_registrable_domain`].
 pub fn org_domain(domain: &str) -> String {
@@ -373,6 +385,16 @@ pub fn org_domain(domain: &str) -> String {
         .is_ok()
     {
         return d;
+    }
+    if crate::org::under_nested_hosting(&d) {
+        return d;
+    }
+    if let Some(s) = crate::org::hosting_suffix_of(&d) {
+        let above = d.strip_suffix(s).and_then(|r| r.strip_suffix('.'));
+        return match above.and_then(|r| r.rsplit('.').next()) {
+            Some(tenant) if !tenant.is_empty() => format!("{tenant}.{s}"),
+            _ => d,
+        };
     }
     let labels: Vec<&str> = d.split('.').collect();
     let n = labels.len();
@@ -386,10 +408,11 @@ pub fn org_domain(domain: &str) -> String {
 
 /// Whether a DKIM signing domain is aligned with the From domain: the same
 /// organisational domain (relaxed alignment, RFC 7489 §3.1.1). A bare
-/// public suffix never aligns.
+/// public suffix never aligns, a shared hosting suffix included (#1191).
 pub fn dkim_aligned(dkim_domain: &str, from_domain: &str) -> bool {
     let (d, f) = (org_domain(dkim_domain), org_domain(from_domain));
-    let is_suffix = |o: &str| !o.contains('.') || is_multi_part_suffix(o);
+    let is_suffix =
+        |o: &str| !o.contains('.') || is_multi_part_suffix(o) || crate::org::is_listed_suffix(o);
     !d.is_empty() && d == f && !is_suffix(&d)
 }
 
@@ -521,9 +544,12 @@ pub fn trusted_results_with<'a>(
         break;
     }
     let provider = org_domain(&received_by(provider_host?)?);
-    // A bare public suffix (`com`, `com.pl`) is many registrants, never one
-    // provider (#1167).
-    if !provider.contains('.') || is_multi_part_suffix(&provider) {
+    // A bare public suffix (`com`, `com.pl`, `herokuapp.com`) is many
+    // registrants, never one provider (#1167, #1191).
+    if !provider.contains('.')
+        || is_multi_part_suffix(&provider)
+        || crate::org::is_listed_suffix(&provider)
+    {
         return None;
     }
     // Skipping is anchored to the user's setting (lead's decision on the

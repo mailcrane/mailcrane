@@ -169,6 +169,33 @@ mod tests {
         );
     }
 
+    /// #1191: on a shared hosting suffix another tenant's `apiUrl` is
+    /// refused; the entered tenant's own is kept.
+    #[test]
+    fn the_api_stays_with_the_entered_tenant() {
+        let body = |api: &str| {
+            format!(
+                r#"{{"capabilities":{{"urn:ietf:params:jmap:core":{{}},"urn:ietf:params:jmap:mail":{{}}}},
+                "apiUrl":"{api}","primaryAccounts":{{"urn:ietf:params:jmap:mail":"A1"}}}}"#
+            )
+        };
+        let entered = url::Url::parse("https://alice.pages.dev/.well-known/jmap").expect("url");
+        assert_eq!(
+            parse_session(
+                body("https://mallory.pages.dev/jmap/").as_bytes(),
+                &entered,
+                &entered
+            ),
+            Err(JmapError::InvalidUrl)
+        );
+        assert!(parse_session(
+            body("https://alice.pages.dev/jmap/").as_bytes(),
+            &entered,
+            &entered
+        )
+        .is_ok());
+    }
+
     /// #1172, #1177: `apiUrl` must be a host the entered URL's credentials
     /// may go to, even when a redirect led to the session's own host.
     #[test]
