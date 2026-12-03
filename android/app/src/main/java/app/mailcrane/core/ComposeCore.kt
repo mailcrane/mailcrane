@@ -81,7 +81,10 @@ interface ComposeCore {
     /** The account's unsent messages. */
     suspend fun listOutbox(accountId: Long): List<OutboxEntry>
 
-    /** Queues a failed message again. @throws OutboxFailure */
+    /**
+     * Queues a failed message again. One already queued, being sent or sent is left as it is,
+     * and that counts as success (#1360). @throws OutboxFailure
+     */
     suspend fun retryOutbox(outboxId: Long)
 
     /** Send now (#1307): sends a queued message waiting for its next try now. @throws OutboxFailure */

@@ -793,15 +793,13 @@ async fn retrying_a_failed_copy_of_a_message_being_sent_keeps_it_sending() {
 }
 
 #[tokio::test]
-async fn retry_on_a_sent_message_with_nothing_to_retry_is_not_found() {
+async fn retry_on_a_sent_message_with_nothing_to_retry_leaves_it_sent() {
+    // #1360 review: a second tap while the send finishes isn't an error.
     let s = setup(&[]).await;
     let id = enqueue(&s.store, &draft(&s, "Sent"), 0, NOW).expect("queued");
     assert!(s.store.claim_outbox(id).expect("claim"));
     s.store.outbox_sent(id, &[], NOW).expect("sent");
-    assert!(matches!(
-        retry(&s.store, id, NOW + 1),
-        Err(OutboxError::NotFound)
-    ));
+    retry(&s.store, id, NOW + 1).expect("already gone");
     assert_eq!(state(&s, id).state, OutboxState::Sent);
 }
 
