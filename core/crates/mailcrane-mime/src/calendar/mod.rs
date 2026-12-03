@@ -165,6 +165,9 @@ pub struct Invite {
     /// The RECURRENCE-ID line as written, copied into the reply
     /// (RFC 5546 §3.2.3).
     pub(crate) recurrence_id_line: Option<String>,
+    /// The occurrence the RECURRENCE-ID names, written the same way however
+    /// the line was: see [`Invite::occurrence`].
+    pub(crate) occurrence_key: Option<String>,
     /// The VTIMEZONE blocks the event's times refer to, as content lines,
     /// copied into the reply so its RECURRENCE-ID still resolves.
     pub(crate) timezone_lines: Vec<String>,
@@ -197,10 +200,18 @@ impl Invite {
             .find(|a| a.address.eq_ignore_ascii_case(email.trim()))
     }
 
-    /// The RECURRENCE-ID line as written, for an invite about one
-    /// occurrence: with the UID, it names what a reply answers.
-    pub fn recurrence_id(&self) -> Option<&str> {
-        self.recurrence_id_line.as_deref()
+    /// Whether the invite has a RECURRENCE-ID.
+    pub fn has_recurrence_id(&self) -> bool {
+        self.recurrence_id_line.is_some()
+    }
+
+    /// The occurrence the RECURRENCE-ID names (RFC 5545 §3.8.4.4), as
+    /// `2026-12-03T09:00:00[Z]` or `2026-12-03`, then `;TZID=` and `;RANGE=` if
+    /// given: with the UID, it names what a reply answers. At most
+    /// [`MAX_OCCURRENCE_KEY_BYTES`]. `None` without a RECURRENCE-ID, or if
+    /// its value can't be read: such an invite can't be answered.
+    pub fn occurrence(&self) -> Option<&str> {
+        self.occurrence_key.as_deref()
     }
 }
 
@@ -322,7 +333,7 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
         Some(p) => event_time(p, &timezones),
         None => match (start_prop, event.value("DURATION")) {
             (Some(p), Some(d)) => {
-                time::parse_duration(d.trim()).and_then(|secs| shifted_time(p, secs, &timezones))
+                time::parse_duration(d.trim()).and_then(|dur| shifted_time(p, dur, &timezones))
             }
             _ => None,
         },
@@ -366,6 +377,7 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED")),
         changed_occurrence,
         recurrence_id_line: recurrence_id.map(Property::to_line),
+        occurrence_key: recurrence_id.and_then(occurrence_key),
         timezone_lines,
     })
 }
@@ -423,10 +435,14 @@ fn rrule_freq(rule: &str) -> Option<String> {
     })
 }
 
+/// The VTIMEZONE whose TZID is `tzid`, ignoring the leading `/` some
+/// writers put on a globally unique one (§3.2.19).
 fn find_timezone<'a>(timezones: &[&'a Component], tzid: &str) -> Option<&'a Component> {
+    let bare = |id: &str| id.trim().trim_start_matches('/').trim().to_owned();
+    let want = bare(tzid);
     timezones
         .iter()
-        .find(|tz| tz.value("TZID").is_some_and(|id| id.trim() == tzid.trim()))
+        .find(|tz| tz.value("TZID").is_some_and(|id| bare(id) == want))
         .copied()
 }
 
@@ -445,6 +461,25 @@ fn looks_iana(tzid: &str) -> bool {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
         });
     plain || path
+}
+
+/// The longest [`Invite::occurrence`].
+pub const MAX_OCCURRENCE_KEY_BYTES: usize = 512;
+
+/// The normalised form of a RECURRENCE-ID, so a key stays the same whatever
+/// parameter order, case or folding the organizer's client used.
+fn occurrence_key(p: &Property) -> Option<String> {
+    let mut key = match raw_time(p)? {
+        RawTime::Utc(t) => format!("{t}Z"),
+        RawTime::Local(t, None) => t.to_string(),
+        RawTime::Local(t, Some(tzid)) => format!("{t};TZID={tzid}"),
+        RawTime::Day(d) => d.to_string(),
+    };
+    if let Some(range) = p.param("RANGE") {
+        key.push_str(";RANGE=");
+        key.push_str(&range.trim().to_ascii_uppercase());
+    }
+    (key.len() <= MAX_OCCURRENCE_KEY_BYTES && !key.chars().any(char::is_control)).then_some(key)
 }
 
 /// What a DTSTART, DTEND or RECURRENCE-ID value says.
@@ -507,19 +542,38 @@ fn event_time(p: &Property, timezones: &[&Component]) -> Option<EventTime> {
     raw_time(p).map(|raw| resolve(raw, timezones))
 }
 
-/// The start `p` moved on by `secs` (a DURATION), on the same clock and in
-/// the same zone; the offset is resolved again for the new time.
-fn shifted_time(p: &Property, secs: i64, timezones: &[&Component]) -> Option<EventTime> {
+/// The start `p` moved on by `dur` (RFC 5545 §3.3.6): the days on the wall
+/// clock, then the hours, minutes and seconds in exact time, so a DST change
+/// in the zone's VTIMEZONE moves the end's wall-clock time. A zone the
+/// message doesn't describe is left to the app's zone database, and the
+/// exact part is added on the wall clock there.
+fn shifted_time(p: &Property, dur: time::Duration, timezones: &[&Component]) -> Option<EventTime> {
+    let wall =
+        |t: LocalDateTime, secs: i64| LocalDateTime::from_seconds(t.seconds().checked_add(secs)?);
     let raw = match raw_time(p)? {
-        RawTime::Utc(t) => {
-            RawTime::Utc(LocalDateTime::from_seconds(t.seconds().checked_add(secs)?)?)
+        RawTime::Utc(t) => RawTime::Utc(wall(
+            t,
+            dur.days.checked_mul(time::DAY)?.checked_add(dur.seconds)?,
+        )?),
+        RawTime::Local(t, tzid) => {
+            let day_moved = wall(t, dur.days.checked_mul(time::DAY)?)?;
+            let naive = wall(day_moved, dur.seconds)?;
+            let zone = tzid.as_deref().and_then(|id| find_timezone(timezones, id));
+            let end = match zone {
+                Some(tz) if dur.seconds != 0 => {
+                    match (tz::offset_at(tz, day_moved), tz::offset_at(tz, naive)) {
+                        (Some(before), Some(after)) => wall(naive, i64::from(after - before))?,
+                        _ => naive,
+                    }
+                }
+                _ => naive,
+            };
+            RawTime::Local(end, tzid)
         }
-        RawTime::Local(t, tzid) => RawTime::Local(
-            LocalDateTime::from_seconds(t.seconds().checked_add(secs)?)?,
-            tzid,
-        ),
         RawTime::Day(d) => RawTime::Day(Date::from_days(
-            d.days().checked_add(secs.div_euclid(time::DAY))?,
+            d.days()
+                .checked_add(dur.days)?
+                .checked_add(dur.seconds.div_euclid(time::DAY))?,
         )?),
     };
     Some(resolve(raw, timezones))

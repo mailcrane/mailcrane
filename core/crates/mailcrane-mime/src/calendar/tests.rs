@@ -432,10 +432,18 @@ fn caret_encoded_parameters() {
 
 #[test]
 fn durations() {
-    assert_eq!(time::parse_duration("PT1H30M"), Some(5400));
-    assert_eq!(time::parse_duration("P1W"), Some(7 * 86_400));
-    assert_eq!(time::parse_duration("-PT15M"), Some(-900));
-    assert_eq!(time::parse_duration("P1DT2H"), Some(93_600));
+    let total = |s| time::parse_duration(s).map(time::Duration::total);
+    assert_eq!(total("PT1H30M"), Some(5400));
+    assert_eq!(total("P1W"), Some(7 * 86_400));
+    assert_eq!(total("-PT15M"), Some(-900));
+    assert_eq!(total("P1DT2H"), Some(93_600));
+    assert_eq!(
+        time::parse_duration("-P1DT2H"),
+        Some(time::Duration {
+            days: -1,
+            seconds: -7200
+        })
+    );
     for bad in ["", "P", "PT", "1H", "P1H", "PT1D", "P99999999999D", "P1"] {
         assert_eq!(time::parse_duration(bad), None, "{bad}");
     }
@@ -506,4 +514,46 @@ proptest! {
         let ics = format!("BEGIN:VCALENDAR\r\n{}\r\nEND:VCALENDAR\r\n", body.join("\r\n"));
         let _ = parse_invite(ics.as_bytes());
     }
+}
+
+/// A W. Europe zone whose summer rule stops after 2026, with UNTIL in UTC.
+const WE_ZONE: &str = "BEGIN:VTIMEZONE\r\nTZID:WE\r\n\
+BEGIN:STANDARD\r\nDTSTART:16011028T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nEND:STANDARD\r\n\
+BEGIN:DAYLIGHT\r\nDTSTART:16010325T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\n\
+RRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3;UNTIL=20260329T010000Z\r\nEND:DAYLIGHT\r\n\
+END:VTIMEZONE\r\n";
+
+fn we_event(props: &str) -> Invite {
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n{WE_ZONE}BEGIN:VEVENT\r\n\
+UID:dst@example.com\r\n{props}END:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    parse_invite(ics.as_bytes()).expect("invite")
+}
+
+#[test]
+fn an_until_in_utc_is_compared_in_utc() {
+    // UNTIL=20260329T010000Z is 02:00 local, the 2026 onset itself (§3.3.10):
+    // read as wall-clock time it would drop the last summer.
+    let i = we_event("DTSTART;TZID=WE:20260601T120000\r\n");
+    assert_eq!(i.start, offset("2026-06-01T12:00:00", 120, "WE"));
+    let i = we_event("DTSTART;TZID=WE:20270601T120000\r\n");
+    assert_eq!(i.start, offset("2027-06-01T12:00:00", 60, "WE"));
+}
+
+#[test]
+fn a_duration_s_hours_are_exact_and_its_days_nominal() {
+    // §3.3.6: PT1H from 01:30 on the night clocks go forward ends at 03:30.
+    let i = we_event("DTSTART;TZID=WE:20260329T013000\r\nDURATION:PT1H\r\n");
+    assert_eq!(i.end, offset("2026-03-29T03:30:00", 120, "WE"));
+    // P1D keeps the wall-clock time across the change.
+    let i = we_event("DTSTART;TZID=WE:20260328T100000\r\nDURATION:P1D\r\n");
+    assert_eq!(i.end, offset("2026-03-29T10:00:00", 120, "WE"));
+}
+
+#[test]
+fn a_tzid_with_a_leading_slash_finds_its_vtimezone() {
+    let i = we_event("DTSTART;TZID=\"/WE\":20260601T120000\r\n");
+    assert_eq!(i.start, offset("2026-06-01T12:00:00", 120, "WE"));
 }

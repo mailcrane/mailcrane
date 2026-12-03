@@ -104,20 +104,49 @@ fn a_failed_reply_can_be_answered_again_and_a_retry_is_pending() -> R {
         Some(InviteReplyState::Pending)
     );
 
-    // A new answer replaces the old one.
+    // A new answer replaces the old one, and the old reply, queued again,
+    // leaves the outbox: only the new answer goes.
     let again = store.insert_invite_reply(&k, 0, InviteAnswer::Tentative, &reply(account), NOW)?;
     let Some(row) = store.invite_reply(&k)? else {
         return Err("recorded".into());
     };
     assert_eq!(row.answer, InviteAnswer::Tentative);
     assert_eq!(row.outbox_id, Some(again));
-    // The old message going through no longer moves the new answer.
-    assert!(store.claim_outbox(id)?);
-    store.outbox_sent(id, &[], NOW + 6)?;
-    assert_eq!(
-        store.invite_reply(&k)?.map(|r| r.state),
-        Some(InviteReplyState::Pending)
-    );
+    assert!(store.get_outbox(id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_new_answer_takes_back_a_reply_still_in_its_undo_window() -> R {
+    let (store, account) = store()?;
+    let k = key(account);
+    let first = store.insert_invite_reply(&k, 0, InviteAnswer::Accepted, &reply(account), NOW)?;
+    // The organizer moves the meeting (SEQUENCE:1) before the reply went.
+    let second = store.insert_invite_reply(&k, 1, InviteAnswer::Declined, &reply(account), NOW)?;
+    assert!(store.get_outbox(first)?.is_none());
+    let Some(row) = store.invite_reply(&k)? else {
+        return Err("recorded".into());
+    };
+    assert_eq!((row.sequence, row.outbox_id), (1, Some(second)));
+    assert_eq!(row.state, InviteReplyState::Pending);
+    Ok(())
+}
+
+#[test]
+fn a_reply_already_sending_is_left_to_finish() -> R {
+    let (store, account) = store()?;
+    let k = key(account);
+    let first = store.insert_invite_reply(&k, 0, InviteAnswer::Accepted, &reply(account), NOW)?;
+    assert!(store.claim_outbox(first)?);
+    let second = store.insert_invite_reply(&k, 1, InviteAnswer::Declined, &reply(account), NOW)?;
+    assert!(store.get_outbox(first)?.is_some());
+    // It going through doesn't move the new answer.
+    store.outbox_sent(first, &[], NOW + 6)?;
+    let Some(row) = store.invite_reply(&k)? else {
+        return Err("recorded".into());
+    };
+    assert_eq!(row.outbox_id, Some(second));
+    assert_eq!(row.state, InviteReplyState::Pending);
     Ok(())
 }
 

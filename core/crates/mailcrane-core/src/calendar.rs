@@ -193,15 +193,12 @@ pub fn undo_reply(store: &Store, id: OutboxId) -> Result<bool, StoreError> {
     store.undo_invite_reply(id)
 }
 
-/// Whether `raw` is an iMIP reply (its calendar part's method is REPLY).
-/// Such a message is never turned back into a draft: the draft would lose
-/// the calendar part, and send a plain message instead of the answer.
-pub fn is_imip_reply(raw: &[u8]) -> bool {
-    matches!(mailcrane_mime::imip_method(raw), Ok(Some(m)) if m == "REPLY")
-}
-
+/// A REQUEST that isn't cancelled, and whose RECURRENCE-ID, if it has one,
+/// can be read: the answer is kept under it.
 fn answerable(invite: &Invite) -> bool {
-    invite.method == Method::Request && !invite.cancelled
+    invite.method == Method::Request
+        && !invite.cancelled
+        && (!invite.has_recurrence_id() || invite.occurrence().is_some())
 }
 
 fn partstat(answer: InviteAnswer) -> PartStat {
@@ -216,7 +213,7 @@ fn key(account: AccountId, invite: &Invite) -> InviteKey {
     InviteKey {
         account_id: account,
         ical_uid: invite.uid.clone(),
-        recurrence_id: invite.recurrence_id().unwrap_or_default().to_owned(),
+        recurrence_id: invite.occurrence().unwrap_or_default().to_owned(),
     }
 }
 

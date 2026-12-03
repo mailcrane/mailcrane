@@ -158,6 +158,9 @@ pub enum BuildError {
     /// The system's random number source failed.
     #[error("no random numbers available")]
     Random,
+    /// The calendar part's method is empty or not letters only.
+    #[error("invalid calendar method")]
+    InvalidCalendarMethod,
 }
 
 /// Builds the message, with the current time as `Date` and a new random
@@ -180,6 +183,12 @@ pub(crate) fn build_with(
     random: &[u8; 16],
 ) -> Result<Vec<u8>, BuildError> {
     check_addresses(draft)?;
+    if let Some(calendar) = &draft.calendar {
+        let m = &calendar.method;
+        if m.is_empty() || m.len() > 32 || !m.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(BuildError::InvalidCalendarMethod);
+        }
+    }
     let calendar_len = draft.calendar.as_ref().map_or(0, |c| c.ics.len());
     if draft.body_text.len() > MAX_BODY_BYTES
         || calendar_len > MAX_BODY_BYTES
@@ -377,12 +386,8 @@ fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
     }
     if let Some(calendar) = &draft.calendar {
         out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
-        let method: String = calendar
-            .method
-            .chars()
-            .filter(char::is_ascii_alphabetic)
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
+        // Letters only, checked in build_with.
+        let method = calendar.method.to_ascii_uppercase();
         write_text_part(
             out,
             &[

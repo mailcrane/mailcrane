@@ -530,9 +530,23 @@ END:VEVENT\r\nEND:VCALENDAR\r\n"
 fn calendar_part_goes_last_in_an_alternative() {
     // RFC 6047 §2.4: a text/calendar part with a method parameter that
     // matches METHOD; RFC 2046 §5.1.4: the richest version last.
+    for bad in ["reply\r\nX-Evil: 1", "", "\r\n", "re ply"] {
+        let d = OutgoingMessage {
+            calendar: Some(CalendarPart {
+                method: bad.into(),
+                ics: reply_ics(),
+            }),
+            ..draft()
+        };
+        assert_eq!(
+            build_with(&d, DATE, &RANDOM),
+            Err(BuildError::InvalidCalendarMethod),
+            "{bad:?}"
+        );
+    }
     let d = OutgoingMessage {
         calendar: Some(CalendarPart {
-            method: "reply\r\nX-Evil: 1".into(),
+            method: "reply".into(),
             ics: reply_ics(),
         }),
         ..draft()
@@ -541,11 +555,7 @@ fn calendar_part_goes_last_in_an_alternative() {
     assert_wire_format(&bytes);
     let t = text(&bytes);
     assert!(t.contains("Content-Type: multipart/alternative;"));
-    assert!(
-        t.contains("text/calendar; charset=utf-8; method=REPLYXEVIL"),
-        "method is letters only"
-    );
-    assert!(!t.contains("X-Evil:"));
+    assert!(t.contains("text/calendar; charset=utf-8; method=REPLY"));
     let plain_at = t.find("text/plain").expect("plain");
     let cal_at = t.find("text/calendar").expect("calendar");
     assert!(plain_at < cal_at);

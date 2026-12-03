@@ -164,16 +164,36 @@ impl LocalDateTime {
     }
 }
 
-/// A `DURATION` value (RFC 5545 §3.3.6) in seconds: `P1D`, `PT1H30M`,
-/// `-PT15M`, `P2W`. `None` if malformed or absurdly long (over 100 years).
-pub(crate) fn parse_duration(s: &str) -> Option<i64> {
+/// A `DURATION` (RFC 5545 §3.3.6). Weeks and days are nominal: they move
+/// the wall clock, whatever a DST change does that day. Hours, minutes and
+/// seconds are exact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Duration {
+    /// Whole days (a week is 7), negative for a negative duration.
+    pub(crate) days: i64,
+    /// Exact seconds, with the same sign as `days`.
+    pub(crate) seconds: i64,
+}
+
+impl Duration {
+    /// Both parts in seconds, counting a day as 86 400.
+    #[cfg(test)]
+    pub(crate) fn total(self) -> i64 {
+        self.days * DAY + self.seconds
+    }
+}
+
+/// A `DURATION` value (RFC 5545 §3.3.6): `P1D`, `PT1H30M`, `-PT15M`, `P2W`.
+/// `None` if malformed or absurdly long (over 100 years).
+pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
     let (negative, rest) = match s.as_bytes().first()? {
         b'-' => (true, s.get(1..)?),
         b'+' => (false, s.get(1..)?),
         _ => (false, s),
     };
     let rest = rest.strip_prefix(['P', 'p'])?;
-    let mut total: i64 = 0;
+    let mut days: i64 = 0;
+    let mut seconds: i64 = 0;
     let mut number: Option<i64> = None;
     let mut in_time = false;
     let mut any = false;
@@ -189,23 +209,28 @@ pub(crate) fn parse_duration(s: &str) -> Option<i64> {
             'T' if !in_time && number.is_none() => in_time = true,
             unit => {
                 let n = number.take()?;
-                let scale = match (unit, in_time) {
-                    ('W', false) => 7 * DAY,
-                    ('D', false) => DAY,
-                    ('H', true) => 3600,
-                    ('M', true) => 60,
-                    ('S', true) => 1,
+                let (part, scale) = match (unit, in_time) {
+                    ('W', false) => (&mut days, 7),
+                    ('D', false) => (&mut days, 1),
+                    ('H', true) => (&mut seconds, 3600),
+                    ('M', true) => (&mut seconds, 60),
+                    ('S', true) => (&mut seconds, 1),
                     _ => return None,
                 };
-                total = total.checked_add(n.checked_mul(scale)?)?;
+                *part = part.checked_add(n.checked_mul(scale)?)?;
                 any = true;
             }
         }
     }
+    let total = days.checked_mul(DAY)?.checked_add(seconds)?;
     if number.is_some() || !any || total > 100 * 366 * DAY {
         return None;
     }
-    Some(if negative { -total } else { total })
+    let sign = if negative { -1 } else { 1 };
+    Some(Duration {
+        days: sign * days,
+        seconds: sign * seconds,
+    })
 }
 
 /// A UTC offset such as `+0100`, `-0500` or `+053000` (RFC 5545 §3.3.14),

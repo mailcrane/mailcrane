@@ -91,7 +91,8 @@ pub struct InviteReply {
 
 impl Store {
     /// Puts the reply message in the outbox and records the answer, in one
-    /// transaction. An earlier answer to the same event is replaced.
+    /// transaction. An earlier answer to the same event is replaced, and its
+    /// reply taken out of the outbox if it is still queued or failed.
     pub fn insert_invite_reply(
         &self,
         key: &InviteKey,
@@ -101,6 +102,13 @@ impl Store {
         now: i64,
     ) -> Result<OutboxId, StoreError> {
         let tx = self.write_tx()?;
+        // An earlier answer still waiting (in its undo window) or failed is
+        // taken back, so only the new one goes; its row goes with it (the
+        // outbox delete trigger). One already sending is left to finish.
+        tx.execute(
+            "DELETE FROM outbox WHERE state IN ('queued', 'failed') AND id =              (SELECT outbox_id FROM invite_replies               WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3)",
+            params![key.account_id.0, key.ical_uid, key.recurrence_id],
+        )?;
         let id = self.insert_outbox(message, now)?;
         tx.execute(
             "INSERT OR REPLACE INTO invite_replies \
@@ -118,6 +126,15 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Whether outbox message `id` carries an answer recorded here.
+    pub fn is_invite_reply(&self, id: OutboxId) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM invite_replies WHERE outbox_id = ?1)",
+            params![id.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// The answer recorded for this event, if any.

@@ -398,12 +398,13 @@ fn to_draft(
     only_if_queued: bool,
     now: i64,
 ) -> Result<Option<DraftId>, OutboxError> {
+    // An invite reply (#263) has no draft to go back to: it is taken back
+    // with `calendar::undo_reply`, or retried or deleted. A message that
+    // only forwards a calendar file is an ordinary message.
+    if store.is_invite_reply(id)? {
+        return Err(OutboxError::NotFound);
+    }
     store.outbox_to_draft(id, only_if_queued, now, |message| {
-        // An invite reply (#263) has no draft to go back to: it is taken
-        // back with `calendar::undo_reply`, or retried or deleted.
-        if crate::calendar::is_imip_reply(&message.raw) {
-            return Err(OutboxError::NotFound);
-        }
         let message_id =
             crate::drafts::fresh_message_id(store, message.account_id).map_err(|e| match e {
                 crate::drafts::DraftError::Store(s) => OutboxError::Store(s),

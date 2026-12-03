@@ -349,7 +349,7 @@ pub(crate) fn build_with_calendar(
         BuildError::NoRecipients => SendError::NoRecipients,
         BuildError::TooManyRecipients => SendError::TooManyRecipients,
         BuildError::TooLarge => SendError::TooLarge,
-        BuildError::Random => SendError::Internal,
+        BuildError::Random | BuildError::InvalidCalendarMethod => SendError::Internal,
     })?;
     Ok(BuiltMessage {
         envelope,

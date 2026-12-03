@@ -132,7 +132,13 @@ fn accept_sends_an_imip_reply_to_the_organizer() {
         out.fields.in_reply_to.as_deref(),
         Some("invite-request-1@example.com")
     );
-    assert!(is_imip_reply(&out.raw));
+    assert_eq!(
+        mailcrane_mime::imip_method(&out.raw)
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("REPLY")
+    );
     let sent = parse_message(&out.raw).expect("parses");
     let r = sent.invite.expect("the reply's calendar part");
     assert_eq!(r.method, Method::Reply);
@@ -300,4 +306,50 @@ fn a_message_without_an_invite_has_no_state() {
     assert_eq!(invite_state(&s.store, m).expect("store"), None);
     let err = reply(&s.store, m, InviteAnswer::Accepted, "Accepted", 0, NOW).expect_err("none");
     assert!(matches!(err, InviteError::NotFound), "{err:?}");
+}
+
+/// The fixture as an invite about one occurrence, with `line` as its
+/// RECURRENCE-ID.
+fn occurrence_invite(line: &str) -> Vec<u8> {
+    let text = String::from_utf8(fixture("invite-request.eml")).expect("utf-8");
+    let uid = "UID:7kq3h1example0abc@example.com\r\n";
+    assert!(text.contains(uid));
+    text.replacen(uid, &format!("{uid}{line}\r\n"), 1)
+        .into_bytes()
+}
+
+#[test]
+fn an_occurrence_is_answered_under_its_time_however_it_is_written() {
+    let mut s = Setup::new("alice@example.org");
+    let m = s.deliver(&occurrence_invite(
+        "RECURRENCE-ID;VALUE=DATE-TIME;TZID=Europe/Berlin:20261204T090000",
+    ));
+    reply(&s.store, m, InviteAnswer::Accepted, "Accepted", 0, NOW).expect("queued");
+    // The same occurrence, written by another client: the answer shows.
+    let again = s.deliver(&occurrence_invite(
+        "RECURRENCE-ID;TZID=\"Europe/Berlin\";VALUE=DATE-TIME:20261204T090000",
+    ));
+    assert!(s.state(again).my_answer.is_some());
+    // Another occurrence is unanswered.
+    let other = s.deliver(&occurrence_invite(
+        "RECURRENCE-ID;TZID=Europe/Berlin:20261211T090000",
+    ));
+    assert!(s.state(other).can_reply);
+}
+
+#[test]
+fn an_occurrence_that_cannot_be_read_offers_no_buttons() {
+    let mut s = Setup::new("alice@example.org");
+    let long_zone = "Z".repeat(2000);
+    for line in [
+        "RECURRENCE-ID:soon".to_owned(),
+        format!("RECURRENCE-ID;TZID={long_zone}:20261204T090000"),
+    ] {
+        let m = s.deliver(&occurrence_invite(&line));
+        assert!(!s.state(m).can_reply);
+        let err = reply(&s.store, m, InviteAnswer::Accepted, "Accepted", 0, NOW)
+            .expect_err("not answerable");
+        assert!(matches!(err, InviteError::NotAnswerable), "{err:?}");
+    }
+    assert!(s.store.list_outbox(s.account).expect("store").is_empty());
 }

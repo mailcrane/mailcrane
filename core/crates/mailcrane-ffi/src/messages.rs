@@ -702,14 +702,18 @@ pub fn get_message(
                 address: o.address,
                 domain: o.domain,
             });
+            // The card is extra: if it can't be read the message still opens,
+            // without it.
             if let Some(invite) = parsed.invite {
                 let account = store
                     .get_folder(d.folder_id)
-                    .map_err(|_| storage())?
+                    .ok()
+                    .flatten()
                     .map(|f| f.details.account_id);
                 if let Some(account) = account {
                     detail.invite = crate::calendar::card_for(&store, account, invite)
-                        .map_err(|_| storage())?;
+                        .ok()
+                        .flatten();
                 }
             }
             detail.to = parsed.to.into_iter().map(address).collect();

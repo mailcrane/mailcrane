@@ -23,6 +23,9 @@ struct YearlyRule {
     month: u8,
     day: DayRule,
     until: Option<LocalDateTime>,
+    /// UNTIL was written in UTC (`...Z`), as RFC 5545 §3.3.10 asks when
+    /// DTSTART has a zone: compare onsets in UTC, not on the wall clock.
+    until_utc: bool,
     count: Option<u32>,
 }
 
@@ -107,6 +110,7 @@ fn yearly_rule(rule: &str, start: LocalDateTime) -> Option<YearlyRule> {
     let mut monthdays: Vec<u8> = Vec::new();
     let mut setpos: Option<i8> = None;
     let mut until = None;
+    let mut until_utc = false;
     let mut count = None;
     for part in rule.split(';').filter(|p| !p.is_empty()) {
         let (key, value) = part.split_once('=')?;
@@ -145,6 +149,7 @@ fn yearly_rule(rule: &str, start: LocalDateTime) -> Option<YearlyRule> {
             }
             "UNTIL" => {
                 let v = value.trim_end_matches(['Z', 'z']);
+                until_utc = v.len() < value.len();
                 until = Some(LocalDateTime::parse(v).or_else(|| {
                     Date::parse(v).map(|date| LocalDateTime {
                         date,
@@ -173,6 +178,7 @@ fn yearly_rule(rule: &str, start: LocalDateTime) -> Option<YearlyRule> {
         month,
         day,
         until,
+        until_utc,
         count,
     })
 }
@@ -227,7 +233,14 @@ fn latest_onset(obs: &Observance, t: LocalDateTime) -> Option<LocalDateTime> {
             let within_count = rule
                 .count
                 .is_none_or(|n| u32::from(year - obs.start.date.year) < n);
-            let within_until = rule.until.is_none_or(|u| onset <= u);
+            // The onset is on the wall clock of the offset in force before it.
+            let within_until = rule.until.is_none_or(|u| {
+                if rule.until_utc {
+                    onset.seconds() - i64::from(obs.offset_from) <= u.seconds()
+                } else {
+                    onset <= u
+                }
+            });
             if onset >= obs.start && within_count && within_until {
                 consider(onset);
             }
