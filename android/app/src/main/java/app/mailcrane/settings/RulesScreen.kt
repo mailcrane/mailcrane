@@ -313,6 +313,17 @@ class RulesViewModel
             if (id != null && _refusedDraft.value?.id == id) _refusedDraft.value = null
         }
 
+        private val _runConfirm = MutableStateFlow<RunConfirm?>(null)
+
+        /**
+         * A run on the inbox waiting for the user to confirm it (#1369): state, not an event, so the dialog
+         * outlives a rotation without counting again.
+         */
+        val runConfirm: StateFlow<RunConfirm?> = _runConfirm.asStateFlow()
+
+        /** A count for [previewRunOnInbox] is running: a second tap does nothing meanwhile. */
+        private var counting: Job? = null
+
         init {
             viewModelScope.launch { reloadAll() }
             viewModelScope.launch {
@@ -465,17 +476,6 @@ class RulesViewModel
                 reload()
             }
         }
-
-        private val _runConfirm = MutableStateFlow<RunConfirm?>(null)
-
-        /**
-         * A run on the inbox waiting for the user to confirm it (#1369): state, not an event, so the dialog
-         * outlives a rotation without counting again.
-         */
-        val runConfirm: StateFlow<RunConfirm?> = _runConfirm.asStateFlow()
-
-        /** A count for [previewRunOnInbox] is running: a second tap does nothing meanwhile. */
-        private var counting: Job? = null
 
         /**
          * "Run on the inbox now" on saved rule [id] (#1369): counts the inbox messages it matches first, and asks

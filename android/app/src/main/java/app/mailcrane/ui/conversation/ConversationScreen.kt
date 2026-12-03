@@ -162,6 +162,12 @@ class ConversationViewModel
         // reader is still recognised once a reload has dropped it (#1369 review).
         private val seen = HashSet<Long>()
 
+        /**
+         * Undo offers handed over and not yet taken: a message opened from this conversation and archived or
+         * deleted in the reader hands its Undo here, as it does to the list (#1369).
+         */
+        val handedOffers: StateFlow<HandedUndo?> = handOff.pending
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -192,12 +198,6 @@ class ConversationViewModel
                 offerDone(offer)
             }
         }
-
-        /**
-         * Undo offers handed over and not yet taken: a message opened from this conversation and archived or
-         * deleted in the reader hands its Undo here, as it does to the list (#1369).
-         */
-        val handedOffers: StateFlow<HandedUndo?> = handOff.pending
 
         /**
          * Takes [handed] when its message is one of this conversation's and no other screen took it first. It

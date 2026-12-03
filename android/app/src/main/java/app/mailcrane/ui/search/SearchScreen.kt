@@ -184,6 +184,21 @@ class SearchViewModel
         /** Searching from the Unified Inbox searches every account (M4-21). */
         private val everyAccount = folderId == UNIFIED_FOLDER_ID
 
+        /** One-off messages, as string resources, held until shown: an Undo that came too late (#1369). */
+        val notices = PendingEvents<Int>()
+
+        // The reader opened from a result hands its Undo here, as it does to the list (#1369).
+        private val offers = HandedUndoOffers(handOff, clock) { if (it is UndoOffer) undo(it.messageId) }
+
+        /** The Undo on offer for a result archived or deleted in the reader, shown for its time left. */
+        val undoOffer: StateFlow<ListUndoOffer?> = offers.offer
+
+        /** Undo offers handed over by the reader (or a conversation) and not yet taken. */
+        val handedOffers: StateFlow<HandedUndo?> = offers.handed
+
+        /** Notices for swipes refused after their screen had gone. */
+        val handedNotices: StateFlow<HandedNotice?> = offers.notices
+
         init {
             // Shown results follow changes (#1026): a message a sync removed (such as the background refresh after
             // "moved or deleted") leaves them within moments, without searching again. A sync's burst of events
@@ -311,21 +326,6 @@ class SearchViewModel
                 }
             }
         }
-
-        /** One-off messages, as string resources, held until shown: an Undo that came too late (#1369). */
-        val notices = PendingEvents<Int>()
-
-        // The reader opened from a result hands its Undo here, as it does to the list (#1369).
-        private val offers = HandedUndoOffers(handOff, clock) { if (it is UndoOffer) undo(it.messageId) }
-
-        /** The Undo on offer for a result archived or deleted in the reader, shown for its time left. */
-        val undoOffer: StateFlow<ListUndoOffer?> = offers.offer
-
-        /** Undo offers handed over by the reader (or a conversation) and not yet taken. */
-        val handedOffers: StateFlow<HandedUndo?> = offers.handed
-
-        /** Notices for swipes refused after their screen had gone. */
-        val handedNotices: StateFlow<HandedNotice?> = offers.notices
 
         /** Whether search takes what was handed for [accountId]: its own account's, any when it searches all. */
         fun takesFor(accountId: Long): Boolean = takesHandedFor(accountId, this.accountId, everyAccount)
