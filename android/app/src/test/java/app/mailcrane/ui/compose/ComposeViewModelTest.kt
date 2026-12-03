@@ -32,12 +32,16 @@ import app.mailcrane.ui.messagelist.TestUndoClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -666,6 +670,205 @@ class ComposeViewModelTest {
         scheduler.runCurrent()
         assertEquals("the same draft is updated", id, vm.state.value.draftId)
         assertEquals(1, core.drafts.size)
+    }
+
+    /**
+     * A core whose [ComposeCore.saveDraft] waits for [gate] and can't be stopped, as the blocking Rust call
+     * can't: cancelled meanwhile, it still makes the draft, then throws on return as `withContext(io)` does
+     * (unless the caller made it not cancellable, as the fix does).
+     */
+    private fun blockingSave(
+        fake: FakeCore,
+        gate: CompletableDeferred<Unit>,
+    ) = object : ComposeCore by fake {
+        override suspend fun saveDraft(
+            draftId: Long?,
+            draft: ComposeDraft,
+        ): Long {
+            val id =
+                withContext(NonCancellable) {
+                    gate.await()
+                    fake.saveDraft(draftId, draft)
+                }
+            currentCoroutineContext().ensureActive()
+            return id
+        }
+    }
+
+    /** A view model with a recipient and a body, its first autosave inside a blocked save (#1352). */
+    private fun midAutosave(
+        fake: FakeCore,
+        gate: CompletableDeferred<Unit>,
+        scheduler: TestCoroutineScheduler,
+        settings: FakeAppSettings = FakeAppSettings(),
+    ): ComposeViewModel {
+        val vm =
+            ComposeViewModel(blockingSave(fake, gate), settings, clock = TestUndoClock(1_000)).apply { start(1) }
+        vm.onRecipientInput(RecipientField.TO, "bob@example.net")
+        vm.onBodyChange("Hi")
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        assertTrue("the save is still blocked", fake.drafts.isEmpty())
+        return vm
+    }
+
+    @Test
+    fun sendDuringAnAutosaveDeletesTheDraftItMade() {
+        // #1352: Send while the first autosave is inside saveDraft. The draft it makes must not be left behind.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.send()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Sent(emptyList()), vm.state.value.result)
+        assertEquals("Hi", fake.sent?.bodyText)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+        assertEquals(listOf(100L), fake.deleted)
+    }
+
+    @Test
+    fun closeDuringAnAutosaveKeepsOneDraft() {
+        // #1352: Close while the first autosave is inside saveDraft saves into the draft it makes, not a second.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.onBodyChange("Hi there")
+        vm.requestClose()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.SavedDraft, vm.state.value.result)
+        assertEquals(listOf(100L), fake.drafts.keys.toList())
+        assertEquals("Hi there", fake.drafts.getValue(100L).bodyText)
+    }
+
+    @Test
+    fun discardDuringAnAutosaveDeletesTheDraftItMade() {
+        // #1352: Discard while the first autosave is inside saveDraft.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.requestDiscard()
+        vm.confirmDiscard()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun clearingThenDiscardingDuringAnAutosaveDeletesTheDraftItMade() {
+        // #1352: with every field cleared, Discard closes at once; the draft the running save makes still goes.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.onRecipientInput(RecipientField.TO, "")
+        vm.removeRecipient(RecipientField.TO, 0)
+        vm.onBodyChange("")
+        vm.requestDiscard()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun scheduleDuringAnAutosaveDeletesTheDraftItMade() {
+        // #1352: Schedule send while the first autosave is inside saveDraft.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.schedule(1_900_000_000)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(1, fake.scheduled.size)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun undoSendDuringAnAutosaveDeletesTheDraftItMade() {
+        // #1352: with Undo send on, the message goes to the outbox; the draft the running save makes goes.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler, FakeAppSettings(undoSendSeconds = 10))
+        vm.send()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertEquals(ComposeResult.Undoable(77, 10, sentAt = 1_000), vm.state.value.result)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun aSaveRunningAtResetDoesNotGiveItsDraftToTheNextMessage() {
+        // #1352: the save can't be stopped, but its draft belongs to no message once the screen is reset.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.reset()
+        vm.start(1)
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertNull(vm.state.value.draftId)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
+    }
+
+    @Test
+    fun aFailedSendDuringAnAutosaveSavesTheMessageAgain() {
+        // #1352: the save running at Send deletes its draft; the send then fails and the message stays on
+        // screen. It must be kept as a draft again, not only on screen.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore().apply { outcome = { throw SendFailure.CannotConnect() } }
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.send()
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        assertNull(vm.state.value.result)
+        scheduler.advanceTimeBy(ComposeViewModel.AUTOSAVE_MS + 100)
+        scheduler.runCurrent()
+        val (id, draft) = fake.drafts.entries.single()
+        assertEquals("Hi", draft.bodyText)
+        assertEquals(id, vm.state.value.draftId)
+    }
+
+    @Test
+    fun aCloseHeldUpPastItsMessageLeavesTheNextOneAlone() {
+        // #1352 review: Close waits behind the running save; the message is discarded and the next one
+        // started before it gets its turn. It must not save, close or question the next message.
+        val scheduler = TestCoroutineScheduler()
+        Dispatchers.setMain(UnconfinedTestDispatcher(scheduler))
+        val fake = FakeCore()
+        val gate = CompletableDeferred<Unit>()
+        val vm = midAutosave(fake, gate, scheduler)
+        vm.requestClose()
+        vm.requestDiscard()
+        vm.confirmDiscard()
+        assertEquals(ComposeResult.Closed, vm.state.value.result)
+        vm.reset()
+        vm.start(1)
+        vm.onBodyChange("Next")
+        gate.complete(Unit)
+        scheduler.runCurrent()
+        val next = vm.state.value
+        assertNull(next.result)
+        assertNull(next.draftId)
+        assertFalse(next.confirmingDiscard)
+        assertTrue("no draft is left: ${fake.drafts.keys}", fake.drafts.isEmpty())
     }
 
     @Test
