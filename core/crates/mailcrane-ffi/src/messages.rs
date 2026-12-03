@@ -218,9 +218,10 @@ pub fn messages_still_listed(
 }
 
 /// Whether message `message_id` is a draft (#1043): in a folder with the
-/// Drafts role, or flagged `\Draft`. The apps open such a message in compose
-/// from every entry point (a folder, search, a conversation, All inboxes),
-/// not to read. Reads only the local database.
+/// Drafts role, or flagged `\Draft` outside Trash, Spam and All mail (see
+/// `Store::is_draft`). The apps open such a message in compose when it is
+/// tapped in a folder's list, search, a conversation or All inboxes, not to
+/// read. Reads only the local database.
 #[uniffi::export]
 pub fn is_draft_message(db_path: String, message_id: i64) -> Result<bool, SyncFailure> {
     let store = Store::open(&db_path).map_err(|_| storage())?;

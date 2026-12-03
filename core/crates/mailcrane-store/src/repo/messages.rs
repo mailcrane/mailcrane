@@ -492,14 +492,20 @@ impl Store {
         Ok(out)
     }
 
-    /// Whether message `id` is a draft (#1043): in a folder with the Drafts
-    /// role, or flagged `\Draft` wherever it is (RFC 9051 §2.3.2). Such a
-    /// message opens in compose, however it was reached. False for an
-    /// unknown id.
+    /// Whether message `id` is a draft to edit (#1043): in a folder with the
+    /// Drafts role, or flagged `\Draft` (RFC 9051 §2.3.2) in a folder that
+    /// isn't Trash, Spam or All mail. A deleted draft, or the copy Gmail keeps
+    /// beside the Drafts one, opens to read: editing it would replace or
+    /// expunge that copy. Such a message opens in compose from search, a
+    /// conversation or All inboxes too. False for an unknown id, and for a
+    /// row hidden by a queued move or delete or flagged `\Deleted`, which the
+    /// lists leave out (#519).
     pub fn is_draft(&self, id: MessageId) -> Result<bool, StoreError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
-             WHERE m.id = ?1 AND (m.draft = 1 OR f.role = 'drafts')",
+             WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0 \
+               AND (f.role = 'drafts' OR (m.draft = 1 \
+                 AND f.role IS NOT 'trash' AND f.role IS NOT 'spam' AND f.role IS NOT 'all'))",
         )?;
         Ok(stmt.exists(params![id.0])?)
     }

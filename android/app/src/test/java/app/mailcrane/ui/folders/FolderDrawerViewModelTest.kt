@@ -71,9 +71,13 @@ private class FakeFolders(
     var drafts: Set<Long> = emptySet()
     val isDraftAsked = mutableListOf<Long>()
 
+    /** Thrown by `isDraft` instead of answering, such as a binding's internal error. */
+    var isDraftError: Exception? = null
+
     override suspend fun isDraft(messageId: Long): Boolean {
         isDraftAsked += messageId
         messagesFailure?.let { throw SyncFailure.Failed(it) }
+        isDraftError?.let { throw it }
         return messageId in drafts
     }
 
@@ -445,6 +449,17 @@ class FolderDrawerViewModelTest {
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             core.messagesFailure = SyncErrorKind.STORAGE
             assertEquals(MessageOpening.Read(40L), vm.opening(40L, OpenedFrom.SEARCH))
+        }
+
+    @Test
+    fun anyOtherLookupErrorOpensTheMessageToReadNotACrash() =
+        runTest {
+            // #1043 self-review: the tap's coroutine has no handler, so nothing may escape it.
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.drafts = setOf(40L)
+            core.isDraftError = IllegalStateException("binding")
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(MessageOpening.Read(40L), vm.opening(40L, OpenedFrom.THREAD))
         }
 }
 

@@ -130,18 +130,22 @@ fun MailboxScreen(
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
             // isn't a list to step through; J/K steps through the folder list even beside a conversation.
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
-            // A tapped message: read, or edited in compose when it is a draft, from every entry point (#1043).
+            // A tapped message: read, or edited in compose when it is a draft, from a folder's list, search, a
+            // conversation or All inboxes (#1043). A newer tap cancels a lookup still running, so the last tap wins.
             val opening = rememberCoroutineScope()
+            var openJob by remember { mutableStateOf<Job?>(null) }
             val openFrom: (Long, OpenedFrom) -> Unit = { id, from ->
-                opening.launch {
-                    when (val next = viewModel.opening(id, from)) {
-                        is MessageOpening.Edit -> onOpenDraft(next.request)
-                        is MessageOpening.Read -> {
-                            openedFrom = from
-                            openMessage = next.messageId
+                openJob?.cancel()
+                openJob =
+                    opening.launch {
+                        when (val next = viewModel.opening(id, from)) {
+                            is MessageOpening.Edit -> onOpenDraft(next.request)
+                            is MessageOpening.Read -> {
+                                openedFrom = from
+                                openMessage = next.messageId
+                            }
                         }
                     }
-                }
             }
             val saved = rememberSaveableStateHolder()
             var showSettings by rememberSaveable { mutableStateOf(false) }

@@ -19,9 +19,10 @@ sealed interface MessageOpening {
 
 /**
  * Where opening [messageId] leads, tapped in [from] while [selected] is the folder shown (#1043). A draft opens in
- * compose however it was reached (a folder, search, a conversation, All inboxes): one in the Drafts folder, or
- * one [isDraft] says is a draft (its folder has the Drafts role, or it is flagged `\Draft`). A row of the Drafts
- * folder's own list needs no lookup, so it still opens in compose if the lookup fails.
+ * compose whether tapped in a folder's list, search, a conversation or All inboxes: one in the Drafts folder, or
+ * one [isDraft] says is a draft (its folder has the Drafts role, or it is flagged `\Draft` outside Trash, Spam
+ * and All mail). A row of the Drafts folder's own list needs no lookup, so it still opens in compose if the lookup
+ * fails. J/K, the next message after a move and a notification still open the message screen.
  */
 suspend fun messageOpening(
     messageId: Long,

@@ -191,8 +191,9 @@ interface MailboxCore {
     ): List<Long> = emptyList()
 
     /**
-     * Whether message [messageId] is a draft (#1043): in a folder with the Drafts role, or flagged `\Draft`. Such a
-     * message opens in compose from every entry point, not to read. @throws SyncFailure
+     * Whether message [messageId] is a draft (#1043): in a folder with the Drafts role, or flagged `\Draft` outside
+     * Trash, Spam and All mail. Tapped in a folder's list, search, a conversation or All inboxes, such a message
+     * opens in compose, not to read. @throws SyncFailure
      */
     suspend fun isDraft(messageId: Long): Boolean = false
 

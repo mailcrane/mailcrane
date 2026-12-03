@@ -562,6 +562,34 @@ fn is_draft_by_folder_role_or_flag() -> R {
     assert!(store.is_draft(flagged)?, "flagged \\Draft outside it");
     assert!(!store.is_draft(plain)?);
     assert!(!store.is_draft(MessageId(9_999))?, "unknown id");
+    // A deleted draft in Trash, and Gmail's All mail copy, open to read.
+    let draft_flag = Flags {
+        draft: true,
+        ..Flags::default()
+    };
+    for (n, role) in [FolderRole::Trash, FolderRole::Spam, FolderRole::All]
+        .into_iter()
+        .enumerate()
+    {
+        let f = store.upsert_folder(&NewFolder {
+            role: Some(role),
+            ..folder(account, &format!("F{n}"))
+        })?;
+        let m = store.upsert_message_header(&NewMessageHeader {
+            flags: draft_flag,
+            ..header(f, 1, 400)
+        })?;
+        assert!(!store.is_draft(m)?, "flagged \\Draft in {role:?}");
+    }
+    // Flagged \Deleted in Drafts: gone from the lists, so not one to edit.
+    let deleted = store.upsert_message_header(&NewMessageHeader {
+        flags: Flags {
+            deleted: true,
+            ..draft_flag
+        },
+        ..header(drafts, 2, 500)
+    })?;
+    assert!(!store.is_draft(deleted)?, "flagged \\Deleted");
     Ok(())
 }
 

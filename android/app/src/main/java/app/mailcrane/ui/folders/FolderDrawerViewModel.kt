@@ -14,6 +14,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -146,9 +147,10 @@ class FolderDrawerViewModel
             }
 
         /**
-         * Where opening [messageId] from [from] leads (#1043): compose for a draft, from every entry point, else the
-         * message screen. The folder shown is read when asked. A store that can't be read opens it to read, unless
-         * it is a row of the Drafts folder's own list.
+         * Where tapping [messageId] in [from] leads (#1043): compose for a draft (a folder's list, search, a
+         * conversation, All inboxes), else the message screen. The folder shown is read when asked. A lookup that
+         * fails, whatever the error, opens it to read, unless it is a row of the Drafts folder's own list: a tap
+         * never crashes the app.
          */
         suspend fun opening(
             messageId: Long,
@@ -157,7 +159,9 @@ class FolderDrawerViewModel
             messageOpening(messageId, from, _state.value.selected) { id ->
                 try {
                     core.isDraft(id)
-                } catch (e: SyncFailure) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     false
                 }
             }
