@@ -112,11 +112,13 @@ function Invoke-Native([string] $Exe, [string[]] $NativeArgs, [switch] $KeepErr)
     $text = ((@($out) | ForEach-Object { "$_" }) -join "`n").Trim()
     return [pscustomobject]@{ Code = $code; Out = $text }
 }
-function Adb([string] $Serial, [string[]] $AdbArgs, [switch] $KeepErr) {
+# No helper may be named after a tool (adb, gh, maestro, emulator): PowerShell runs a function before an
+# application, so `& 'adb'` in Invoke-Native would call the helper again until CallDepthOverflow (#1288).
+function Invoke-Adb([string] $Serial, [string[]] $AdbArgs, [switch] $KeepErr) {
     return (Invoke-Native $adbExe (@('-s', $Serial) + $AdbArgs) -KeepErr:$KeepErr)
 }
 # gh's stdout as lines, or $null when it failed.
-function Gh([string[]] $GhArgs) {
+function Invoke-GhLines([string[]] $GhArgs) {
     $r = Invoke-Native $ghExe $GhArgs
     if ($r.Code -ne 0) { return $null }
     return @($r.Out -split "`n")
@@ -164,7 +166,7 @@ if ($fallbackNames.Count -gt 0) {
         if ($fallbackNames -notcontains $_.name) { return $true }
         $ser = Get-Serial $_
         if ($_.local -ne $true -and -not $DryRun) { Invoke-Native $adbExe @('connect', $ser) | Out-Null }
-        return ((Adb $ser @('get-state')).Out -eq 'device')
+        return ((Invoke-Adb $ser @('get-state')).Out -eq 'device')
     })
     if ($emus.Count -eq 0) { Exit-Refused 'no emulator is up: the default one is not reachable.' }
 }
@@ -189,10 +191,10 @@ $modes = @(
 )
 
 function Get-Plan([int] $Number) {
-    $headRaw = Gh @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'headRefOid', '--jq', '.headRefOid')
+    $headRaw = Invoke-GhLines @('pr', 'view', "$Number", '--repo', $Repo, '--json', 'headRefOid', '--jq', '.headRefOid')
     $sha = "$headRaw".Trim()
     if ($sha -notmatch '^[0-9a-f]{40}$') { return $null }
-    $diff = Gh @('pr', 'diff', "$Number", '--repo', $Repo, '--name-only')
+    $diff = Invoke-GhLines @('pr', 'diff', "$Number", '--repo', $Repo, '--name-only')
     if ($null -eq $diff) { return $null }   # a failed diff is not a PR with no files
     $files = @($diff | Where-Object { $_ })
     $screens = New-Object Collections.Generic.List[string]
@@ -210,12 +212,12 @@ function Get-Plan([int] $Number) {
 function Get-Apk([string] $Sha) {
     $path = Join-Path $ApkDir "$Sha.apk"
     if (Test-Path -LiteralPath $path) { return $path }
-    $runId = "$(Gh @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--commit', $Sha, '--status', 'success', '--json', 'databaseId', '--jq', '.[0].databaseId'))".Trim()
+    $runId = "$(Invoke-GhLines @('run', 'list', '--repo', $Repo, '--workflow', 'ci.yml', '--commit', $Sha, '--status', 'success', '--json', 'databaseId', '--jq', '.[0].databaseId'))".Trim()
     if (-not $runId) { return $null }
     $tmp = Join-Path $ApkDir "dl-$Sha"
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
-        Gh @('run', 'download', $runId, '--repo', $Repo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
+        Invoke-GhLines @('run', 'download', $runId, '--repo', $Repo, '-n', 'android-debug-apk', '-D', $tmp) | Out-Null
         $apk = Get-ChildItem -LiteralPath $tmp -Filter *.apk -Recurse | Select-Object -First 1
         if (-not $apk) { return $null }
         Move-Item -LiteralPath $apk.FullName -Destination $path -Force
@@ -243,11 +245,11 @@ if ($DryRun) {
 
 # ---- emulators: check, boot, and always stop
 function Test-IsEmulator([string] $Serial) {
-    $a = (Adb $Serial @('shell', 'getprop', 'ro.kernel.qemu')).Out
-    $b = (Adb $Serial @('shell', 'getprop', 'ro.boot.qemu')).Out
+    $a = (Invoke-Adb $Serial @('shell', 'getprop', 'ro.kernel.qemu')).Out
+    $b = (Invoke-Adb $Serial @('shell', 'getprop', 'ro.boot.qemu')).Out
     return ($a -eq '1' -or $b -eq '1')
 }
-function Test-Booted([string] $Serial) { return ((Adb $Serial @('shell', 'getprop', 'sys.boot_completed')).Out -eq '1') }
+function Test-Booted([string] $Serial) { return ((Invoke-Adb $Serial @('shell', 'getprop', 'sys.boot_completed')).Out -eq '1') }
 $bootWait = if ($env:QA_BATCH_BOOT_WAIT) { [int]$env:QA_BATCH_BOOT_WAIT } else { 240 }
 $started = @()      # local emulators this run booted: the only ones it kills
 $checked = @()      # devices this run proved to be emulators: the only ones it touches afterwards
@@ -260,7 +262,7 @@ $failed = 0
 # timeout adb may not know the emulator yet, so `emu kill` can fail silently). It stops one this run booted
 # even under -KeepRunning when that emulator never passed the check: nothing is kept that wasn't verified.
 function Stop-Booted([string] $Serial) {
-    Adb $Serial @('emu', 'kill') | Out-Null
+    Invoke-Adb $Serial @('emu', 'kill') | Out-Null
     $proc = $procs[$Serial]
     if ($proc) {
         # emulator.exe may be a launcher with a qemu child: kill the whole tree.
@@ -278,7 +280,7 @@ try {
     foreach ($e in $emus) {
         $serial = Get-Serial $e
         if ($e.local -ne $true) { Invoke-Native $adbExe @('connect', $serial) | Out-Null }
-        $state = (Adb $serial @('get-state')).Out
+        $state = (Invoke-Adb $serial @('get-state')).Out
         if ($state -ne 'device' -and $e.local -eq $true) {
             $avd = if ($e.avd) { $e.avd } else { 'qa-ready' }
             Write-Output "booting $($e.name) ($serial) from the qa-ready snapshot of AVD $avd"
@@ -309,7 +311,7 @@ try {
             $label = "#$($p.Pr) ($($info.Sha.Substring(0,7)), $($p.Emu.name))"
             $apk = Get-Apk $info.Sha
             if (-not $apk) { $summary.Add("${label}: SKIPPED, no CI APK for that head"); $failed++; continue }
-            $inst = Adb $serial @('install', '-r', $apk) -KeepErr
+            $inst = Invoke-Adb $serial @('install', '-r', $apk) -KeepErr
             if ($inst.Code -ne 0 -or $inst.Out -notmatch 'Success') { $summary.Add("${label}: FAILED, install said: $($inst.Out)"); $failed++; continue }
             $shots = 0; $bad = @(); $flowOk = 0
             Push-Location -LiteralPath $outDir   # maestro's takeScreenshot writes into the current folder
@@ -318,24 +320,24 @@ try {
                     $open = $map.screens.$s.open
                     if (-not $open) { $bad += "$s (no open flow in screens.json)"; continue }
                     foreach ($m in $modes) {
-                        $n1 = Adb $serial @('shell', 'cmd', 'uimode', 'night', $m.Night)
-                        $n2 = Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', $m.Scale)
+                        $n1 = Invoke-Adb $serial @('shell', 'cmd', 'uimode', 'night', $m.Night)
+                        $n2 = Invoke-Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', $m.Scale)
                         if ($n1.Code -ne 0 -or $n2.Code -ne 0) { $bad += "$s $($m.Name) (could not set night mode / font scale)"; continue }
                         $r = Invoke-Native $maestroExe @('--device', $serial, 'test', (Join-Path $repoRoot $open))
                         if ($r.Code -ne 0) { $bad += "$s $($m.Name) (open flow failed)"; continue }
                         $devPath = "/sdcard/qa-$s-$($m.Name).png"
                         $dest = Join-Path $outDir "$s-$($m.Name).png"
-                        Adb $serial @('shell', 'rm', '-f', $devPath) | Out-Null
-                        $cap = Adb $serial @('shell', 'screencap', '-p', $devPath)
+                        Invoke-Adb $serial @('shell', 'rm', '-f', $devPath) | Out-Null
+                        $cap = Invoke-Adb $serial @('shell', 'screencap', '-p', $devPath)
                         if ($cap.Code -ne 0) { $bad += "$s $($m.Name) (screencap failed)"; continue }
-                        $pull = Adb $serial @('pull', $devPath, $dest)
-                        Adb $serial @('shell', 'rm', '-f', $devPath) | Out-Null
+                        $pull = Invoke-Adb $serial @('pull', $devPath, $dest)
+                        Invoke-Adb $serial @('shell', 'rm', '-f', $devPath) | Out-Null
                         if ($pull.Code -eq 0 -and (Test-Path -LiteralPath $dest) -and (Get-Item -LiteralPath $dest).Length -gt 0) { $shots++ }
                         else { Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue; $bad += "$s $($m.Name) (screenshot not pulled)" }
                     }
                 }
-                Adb $serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
-                Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
+                Invoke-Adb $serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
+                Invoke-Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
                 foreach ($f in $info.Flows) {
                     $file = $map.flows.$f
                     if (-not $file) { $bad += "flow $f (not in screens.json)"; continue }
@@ -367,8 +369,8 @@ finally {
                 Stop-Booted $serial
                 continue
             }
-            Adb $serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
-            Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
+            Invoke-Adb $serial @('shell', 'cmd', 'uimode', 'night', 'no') | Out-Null
+            Invoke-Adb $serial @('shell', 'settings', 'put', 'system', 'font_scale', '1.0') | Out-Null
             if ($KeepRunning) { continue }
             if ($e.local -eq $true) {
                 # Only an emulator this run booted; one that was already up stays up.
@@ -377,7 +379,7 @@ finally {
             else {
                 # `emu kill` needs an emulator-NNNN serial and the console port, neither of which a tunnel
                 # gives, so a remote one is powered off from inside; QA still stops the VM (rule 12).
-                Adb $serial @('shell', 'reboot', '-p') | Out-Null
+                Invoke-Adb $serial @('shell', 'reboot', '-p') | Out-Null
                 Invoke-Native $adbExe @('disconnect', $serial) | Out-Null
             }
         }
