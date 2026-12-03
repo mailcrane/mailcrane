@@ -908,6 +908,9 @@ pub fn save_folder_list(
             .iter()
             .filter(|f| !listed.contains(f.details.remote_name.as_str()))
             .filter(|f| !f.details.remote_name.eq_ignore_ascii_case("INBOX"))
+            // `list_folders` skips names this long (#1286): such a folder
+            // is unknown, not gone, and keeps its messages.
+            .filter(|f| f.details.remote_name.len() <= MAX_FOLDER_NAME_BYTES)
             .collect()
     };
     // A standard folder gone under its old name, whose role a newly listed
@@ -916,43 +919,65 @@ pub fn save_folder_list(
     // "[Gmail]/Starred" when its interface language changes, and the folder
     // keeps its messages and rules instead of being removed and fetched
     // again (#461).
-    let mut renames = Vec::new();
+    let mut renames: Vec<(FolderId, String, String)> = Vec::new();
     let mut removed = Vec::new();
-    let gone_virtual: Vec<VirtualRole> = gone
+    // Counts and sets, not scans: a server may list 10,000 folders that
+    // all carry `\Junk` (#1285 review).
+    let mut gone_virtual: HashMap<VirtualRole, usize> = HashMap::new();
+    for kind in gone
         .iter()
         .filter(|f| f.details.role.is_none())
         .filter_map(|f| f.details.virtual_role)
-        .collect();
+    {
+        *gone_virtual.entry(kind).or_default() += 1;
+    }
+    // Rename targets already taken by an earlier gone folder.
+    let mut claimed: HashSet<String> = HashSet::new();
+    // Per role, how far into `folders` the search has gone: a folder passed
+    // over was taken (an existing name or a rename target) and stays taken.
+    let mut cursors: Vec<(mailcrane_store::FolderRole, usize)> = Vec::new();
     for f in gone {
-        let free = |l: &&ImapFolder| {
-            !existing.contains_key(&l.raw_name)
-                && !renames
-                    .iter()
-                    .any(|(_, r, _): &(FolderId, String, String)| *r == l.raw_name)
-        };
         let found = match (f.details.role, f.details.virtual_role) {
-            (Some(role), _) => folders.iter().filter(free).find(|l| l.role == Some(role)),
+            (Some(role), _) => {
+                let at = match cursors.iter().position(|(r, _)| *r == role) {
+                    Some(i) => i,
+                    None => {
+                        cursors.push((role, 0));
+                        cursors.len() - 1
+                    }
+                };
+                let start = cursors[at].1;
+                let hit = folders[start..].iter().position(|l| {
+                    l.role == Some(role)
+                        && !existing.contains_key(&l.raw_name)
+                        && !claimed.contains(&l.raw_name)
+                });
+                cursors[at].1 = hit.map_or(folders.len(), |i| start + i + 1);
+                hit.map(|i| &folders[start + i])
+            }
             // Several folders can share a virtual role (every `\Flagged`
             // one), so only an unambiguous pair is the same folder renamed:
             // exactly one gone and exactly one newly listed (#482 review).
-            (None, Some(kind)) => {
-                let gone_alike = gone_virtual.iter().filter(|k| **k == kind).count();
-                let mut listed = folders
-                    .iter()
-                    .filter(free)
-                    .filter(|l| l.role.is_none() && l.virtual_role == Some(kind));
-                match (gone_alike, listed.next(), listed.next()) {
-                    (1, Some(only), None) => Some(only),
+            (None, Some(kind)) if gone_virtual.get(&kind) == Some(&1) => {
+                let mut listed = folders.iter().filter(|l| {
+                    l.role.is_none()
+                        && l.virtual_role == Some(kind)
+                        && !existing.contains_key(&l.raw_name)
+                        && !claimed.contains(&l.raw_name)
+                });
+                match (listed.next(), listed.next()) {
+                    (Some(only), None) => Some(only),
                     _ => None,
                 }
             }
-            (None, None) => None,
+            _ => None,
         };
         match found {
             Some(l) => {
                 if let Some(old) = existing.remove(&f.details.remote_name) {
                     existing.insert(l.raw_name.clone(), old);
                 }
+                claimed.insert(l.raw_name.clone());
                 renames.push((f.id, l.raw_name.clone(), l.name.clone()));
             }
             None => removed.push(f.id),

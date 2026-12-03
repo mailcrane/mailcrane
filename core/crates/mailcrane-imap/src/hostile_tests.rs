@@ -225,16 +225,22 @@ async fn a_body_at_the_budget_fits_and_one_byte_more_does_not() {
 // ---- #1286: literal caps for commands that know their size ------------
 
 #[tokio::test]
-async fn a_prefetch_answered_with_a_larger_body_fails_before_buffering_it() {
+async fn a_prefetch_answered_with_a_larger_body_skips_the_batch_before_buffering_it() {
     let len = usize::try_from(PREFETCH_MAX_OCTETS).expect("fits") * 2;
+    let small = 100;
     let (mut session, read) = Script::new()
-        .literal(1, &format!("RFC822.SIZE {len} BODY[]<0>"), len)
+        .literal(1, &format!("RFC822.SIZE {small} BODY[]<0>"), small)
+        .literal(2, &format!("RFC822.SIZE {len} BODY[]<0>"), len)
         .text("A0001 OK done\r\n")
         .session();
-    assert!(matches!(
-        session.uid_fetch_complete_bodies(&[1]).await,
-        Err(ImapError::ResponseTooLarge)
-    ));
+    // The batch comes back empty (so the caller marks it tried and doesn't
+    // loop on it), and the session is dropped: the rest is unread.
+    let bodies = session
+        .uid_fetch_complete_bodies(&[1, 2])
+        .await
+        .expect("skipped, not failed");
+    assert!(bodies.is_empty());
+    assert!(session.is_poisoned());
     let read = read.load(Ordering::Relaxed);
     assert!(read < len / 2, "read {read}");
 }
@@ -270,17 +276,16 @@ async fn a_prefetch_of_twenty_whole_bodies_succeeds_and_its_cap_ends_with_it() {
 }
 
 #[tokio::test]
-async fn a_header_fetch_answered_with_a_huge_literal_fails() {
-    let len = 2 * 1024 * 1024;
-    let (mut session, read) = Script::new()
+async fn a_header_fetch_keeps_a_header_literal_of_several_mib() {
+    // Anyone can send a message with a 4 MiB Subject; the batch it is in
+    // must still sync (the command budget bounds the answer, not a cap).
+    let len = 4 * 1024 * 1024;
+    let (mut session, _) = Script::new()
         .literal(1, "BODY[HEADER]", len)
         .text("A0001 OK done\r\n")
         .session();
-    assert!(matches!(
-        session.uid_fetch_headers(&[1]).await,
-        Err(ImapError::ResponseTooLarge)
-    ));
-    assert!(read.load(Ordering::Relaxed) < len / 2);
+    session.uid_fetch_headers(&[1]).await.expect("fetched");
+    assert!(!session.is_poisoned());
 }
 
 // ---- #1285 and #1286: LIST ---------------------------------------------

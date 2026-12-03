@@ -355,15 +355,18 @@ impl Session {
             return Ok(FetchedHeaders::default());
         }
         let set = uid_set(uids);
+        // No literal cap below the session's: the ENVELOPE strings come as
+        // literals of whatever size the sender chose, and one oversized
+        // Subject must not stop the folder syncing. The command budget
+        // (#1286) still bounds the whole answer.
         let done = self
-            .run_capped(
+            .run_command(
                 "UID",
                 &[
                     Arg::Raw("FETCH"),
                     Arg::Str(set.as_bytes()),
                     Arg::Raw(HEADER_ITEMS),
                 ],
-                HEADERS_MAX_LITERAL,
             )
             .await?;
         expect_ok(&done)?;
@@ -426,7 +429,7 @@ impl Session {
             return Ok(Vec::new());
         }
         let set = uid_set(uids);
-        let done = self
+        let done = match self
             .run_capped(
                 "UID",
                 &[
@@ -436,7 +439,22 @@ impl Session {
                 ],
                 PREFETCH_MAX_LITERAL,
             )
-            .await?;
+            .await
+        {
+            // The server ignored the partial and sent a body far over what
+            // its RFC822.SIZE promised. Nothing of the batch is returned,
+            // as for any body over the limit, so the caller counts the
+            // batch as tried instead of asking for it again; the session is
+            // poisoned (the rest of the answer is unread) and is dropped.
+            Err(ImapError::ResponseTooLarge) => {
+                tracing::warn!(
+                    batch = uids.len(),
+                    "prefetch answered with a body over its limit; batch skipped"
+                );
+                return Ok(Vec::new());
+            }
+            done => done?,
+        };
         expect_ok(&done)?;
         Ok(complete_bodies(done.untagged, uids, PREFETCH_MAX_OCTETS))
     }
@@ -477,10 +495,6 @@ pub const PREFETCH_MAX_OCTETS: u32 = 1_048_576;
 /// literal around it. A server answering with more is refused at the
 /// framer, before the literal is buffered.
 const PREFETCH_MAX_LITERAL: usize = PREFETCH_MAX_OCTETS as usize + 1 + 64 * 1024;
-
-/// The largest literal [`Session::uid_fetch_headers`] reads (#1286): the
-/// `BODY.PEEK[HEADER.FIELDS (...)]` it asks for is a few KiB.
-const HEADERS_MAX_LITERAL: usize = 1024 * 1024;
 
 /// The items for [`Session::uid_fetch_complete_bodies`]; the partial length
 /// is `PREFETCH_MAX_OCTETS + 1` (an `Arg::Raw` has to be a fixed string).

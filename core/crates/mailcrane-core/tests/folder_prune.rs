@@ -319,3 +319,76 @@ async fn ambiguous_virtual_folders_are_not_paired_by_order() {
     assert_ne!(id_of(&store, account, "Pins 2"), Some(pins));
     assert_ne!(id_of(&store, account, "Pins 2"), Some(marked));
 }
+
+fn listed(raw_name: &str, role: Option<mailcrane_store::FolderRole>) -> mailcrane_imap::ImapFolder {
+    mailcrane_imap::ImapFolder {
+        raw_name: raw_name.to_string(),
+        name: raw_name.to_string(),
+        delimiter: Some('/'),
+        attributes: Vec::new(),
+        role,
+        virtual_role: None,
+    }
+}
+
+#[test]
+fn a_folder_whose_name_is_too_long_to_list_is_kept() {
+    // #1286 review: `list_folders` now skips names over 1,000 bytes. A
+    // folder synced before that, with such a name, is unknown, not gone,
+    // and keeps its row and messages.
+    let store = Store::open_in_memory().expect("store");
+    let account = account(&store);
+    let long = format!("Projects/{}", "&MKMwpDDz-".repeat(110));
+    assert!(long.len() > 1_000);
+    save_folder_list(
+        &store,
+        account,
+        &[listed("INBOX", None), listed(&long, None)],
+    )
+    .expect("save");
+    let kept = id_of(&store, account, &long).expect("saved");
+    let saved = save_folder_list(
+        &store,
+        account,
+        &[listed("INBOX", None), listed("Notes", None)],
+    )
+    .expect("save");
+    assert!(saved.removed.is_empty(), "nothing removed");
+    assert_eq!(id_of(&store, account, &long), Some(kept));
+}
+
+#[test]
+fn ten_thousand_gone_folders_sharing_a_role_are_matched_quickly() {
+    // #1285 review: each gone folder with a role used to scan every listed
+    // folder and every rename so far, about 3 * 10^11 steps here.
+    use mailcrane_store::FolderRole;
+    let store = Store::open_in_memory().expect("store");
+    let account = account(&store);
+    let n = 10_000;
+    let mut first = vec![listed("INBOX", None)];
+    first.extend((0..n).map(|i| listed(&format!("Old{i}"), Some(FolderRole::Spam))));
+    save_folder_list(&store, account, &first).expect("save");
+    let ids = |store: &Store| {
+        let mut ids: Vec<FolderId> = store
+            .list_folders(account)
+            .expect("list")
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    };
+    let before = ids(&store);
+    let mut second = vec![listed("INBOX", None)];
+    second.extend((0..n).map(|i| listed(&format!("New{i}"), Some(FolderRole::Spam))));
+    let started = std::time::Instant::now();
+    let saved = save_folder_list(&store, account, &second).expect("save");
+    let took = started.elapsed();
+    assert!(saved.removed.is_empty(), "every one renamed");
+    // Every row kept, now under a new name.
+    assert_eq!(ids(&store), before);
+    assert!(names(&store, account)
+        .iter()
+        .all(|n| n == "INBOX" || n.starts_with("New")));
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
