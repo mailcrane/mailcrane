@@ -5,12 +5,15 @@ import app.mailcrane.contacts.AndroidContactPhotos
 import app.mailcrane.contacts.AndroidDeviceContacts
 import app.mailcrane.contacts.ContactPhotos
 import app.mailcrane.contacts.DeviceContacts
+import app.mailcrane.work.OutboxChangeFlow
+import app.mailcrane.work.OutboxChanges
 import app.mailcrane.work.OutboxSender
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.flow.Flow
 import java.io.File
 import javax.inject.Singleton
 
@@ -55,6 +58,11 @@ object CoreModule {
         @ApplicationContext context: Context,
         outbox: OutboxSender,
     ): ComposeCore = UniffiComposeCore(dbPath = dbPath(context), outbox = outbox)
+
+    /** The accounts whose outbox may have changed (#1358): the open Outbox re-reads on each. */
+    @Provides
+    @OutboxChangeFlow
+    fun provideOutboxChanges(): Flow<Long> = OutboxChanges.flow
 
     @Provides
     fun provideLinkCleaner(): LinkCleaner = CoreLinkCleaner
