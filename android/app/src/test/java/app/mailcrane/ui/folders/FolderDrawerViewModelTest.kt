@@ -9,6 +9,7 @@ import app.mailcrane.core.Priority
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
+import app.mailcrane.ui.compose.DraftRequest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -37,6 +38,7 @@ private fun folder(
 private val INBOX = folder(1, "INBOX", FolderRole.INBOX, unread = 3)
 private val SENT = folder(2, "Sent Items", FolderRole.SENT)
 private val WORK = folder(5, "Work")
+private val DRAFTS = folder(6, "Drafts", FolderRole.DRAFTS)
 
 /** An account whose stored folders are [stored]; `refreshFolders` replaces them with [onServer]. */
 private class FakeFolders(
@@ -64,6 +66,16 @@ private class FakeFolders(
     }
 
     override suspend fun listThreadMessages(threadId: Long): List<MessageSummary> = threadMessages
+
+    /** The ids `isDraft` says are drafts (#1043), and what was asked. */
+    var drafts: Set<Long> = emptySet()
+    val isDraftAsked = mutableListOf<Long>()
+
+    override suspend fun isDraft(messageId: Long): Boolean {
+        isDraftAsked += messageId
+        messagesFailure?.let { throw SyncFailure.Failed(it) }
+        return messageId in drafts
+    }
 
     var refreshCalls = 0
 
@@ -352,6 +364,87 @@ class FolderDrawerViewModelTest {
             val vm = FolderDrawerViewModel(core, ACCOUNT)
             assertEquals(listOf(5L, 6L), vm.idsNow(Origin(INBOX.id, 9, listOf(5L, 20L, 6L)), listOf(5L, 6L)))
             assertTrue("a conversation is read whole, not asked about", core.stillListedAsked.isEmpty())
+        }
+
+    // #1043: a draft opens in compose from every entry point, not only from the Drafts folder's list.
+    private fun editing(id: Long) = MessageOpening.Edit(DraftRequest(messageId = id))
+
+    @Test
+    fun aRowOfTheDraftsListOpensInComposeEvenIfTheLookupFails() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX, DRAFTS))
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            vm.select(DRAFTS.id)
+            core.messagesFailure = SyncErrorKind.STORAGE
+            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.LIST))
+            assertEquals(emptyList<Long>(), core.isDraftAsked)
+        }
+
+    @Test
+    fun aDraftFoundBySearchOpensInCompose() =
+        runTest {
+            // QA's case on #989: reached from somewhere other than the Drafts folder's list.
+            val core = FakeFolders(stored = listOf(INBOX, DRAFTS))
+            core.drafts = setOf(40L)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.SEARCH))
+            assertEquals(MessageOpening.Read(41L), vm.opening(41L, OpenedFrom.SEARCH))
+        }
+
+    @Test
+    fun searchFromTheDraftsFolderStillAsksAboutEachHit() =
+        runTest {
+            // Search reaches other folders too: a hit outside Drafts reads, even with Drafts shown.
+            val core = FakeFolders(stored = listOf(INBOX, DRAFTS))
+            core.drafts = setOf(40L)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            vm.select(DRAFTS.id)
+            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.SEARCH))
+            assertEquals(MessageOpening.Read(41L), vm.opening(41L, OpenedFrom.SEARCH))
+        }
+
+    @Test
+    fun aDraftInAConversationOpensInCompose() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX, DRAFTS))
+            core.drafts = setOf(40L)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.THREAD))
+            assertEquals(MessageOpening.Read(41L), vm.opening(41L, OpenedFrom.THREAD))
+        }
+
+    @Test
+    fun aDraftListedInAllInboxesOpensInCompose() =
+        runTest {
+            // Flagged \Draft in an inbox: All inboxes reads as an inbox, so the core is asked.
+            val core = FakeFolders(stored = listOf(INBOX, DRAFTS))
+            core.drafts = setOf(40L)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            vm.select(UNIFIED_FOLDER_ID)
+            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.LIST))
+            assertEquals(MessageOpening.Read(41L), vm.opening(41L, OpenedFrom.LIST))
+        }
+
+    @Test
+    fun aDraftInAFolderWithoutTheDraftsRoleOpensInCompose() =
+        runTest {
+            // A Drafts folder the app didn't get the role for: the core's answer (its \Draft flag) decides.
+            val core = FakeFolders(stored = listOf(INBOX, WORK))
+            core.drafts = setOf(40L)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            vm.select(WORK.id)
+            assertEquals(editing(40L), vm.opening(40L, OpenedFrom.LIST))
+            assertEquals(MessageOpening.Read(41L), vm.opening(41L, OpenedFrom.LIST))
+        }
+
+    @Test
+    fun aStoreThatCantBeReadOpensTheMessageToRead() =
+        runTest {
+            val core = FakeFolders(stored = listOf(INBOX))
+            core.drafts = setOf(40L)
+            val vm = FolderDrawerViewModel(core, ACCOUNT)
+            core.messagesFailure = SyncErrorKind.STORAGE
+            assertEquals(MessageOpening.Read(40L), vm.opening(40L, OpenedFrom.SEARCH))
         }
 }
 

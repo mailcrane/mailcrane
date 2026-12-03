@@ -145,6 +145,23 @@ class FolderDrawerViewModel
                 emptyList()
             }
 
+        /**
+         * Where opening [messageId] from [from] leads (#1043): compose for a draft, from every entry point, else the
+         * message screen. The folder shown is read when asked. A store that can't be read opens it to read, unless
+         * it is a row of the Drafts folder's own list.
+         */
+        suspend fun opening(
+            messageId: Long,
+            from: OpenedFrom,
+        ): MessageOpening =
+            messageOpening(messageId, from, _state.value.selected) { id ->
+                try {
+                    core.isDraft(id)
+                } catch (e: SyncFailure) {
+                    false
+                }
+            }
+
         /** Tries again after the folder list couldn't be loaded. */
         fun retry() {
             _state.update { it.copy(isLoading = it.folders.isEmpty(), loadError = null) }

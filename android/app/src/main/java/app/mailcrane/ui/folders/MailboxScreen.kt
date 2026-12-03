@@ -130,6 +130,19 @@ fun MailboxScreen(
             // Where the open message was opened from, recorded with each opening (#372 review, #580): search
             // isn't a list to step through; J/K steps through the folder list even beside a conversation.
             var openedFrom by rememberSaveable { mutableStateOf(OpenedFrom.LIST) }
+            // A tapped message: read, or edited in compose when it is a draft, from every entry point (#1043).
+            val opening = rememberCoroutineScope()
+            val openFrom: (Long, OpenedFrom) -> Unit = { id, from ->
+                opening.launch {
+                    when (val next = viewModel.opening(id, from)) {
+                        is MessageOpening.Edit -> onOpenDraft(next.request)
+                        is MessageOpening.Read -> {
+                            openedFrom = from
+                            openMessage = next.messageId
+                        }
+                    }
+                }
+            }
             val saved = rememberSaveableStateHolder()
             var showSettings by rememberSaveable { mutableStateOf(false) }
             // The Rules screen (M4-09), opened from a message; Settings opens each account's from its page.
@@ -360,10 +373,7 @@ fun MailboxScreen(
                     SearchScreen(
                         accountId = accountId,
                         folderId = selected.id,
-                        onOpenMessage = {
-                            openedFrom = OpenedFrom.SEARCH
-                            openMessage = it
-                        },
+                        onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
                         onBack = { showSearch = false },
                         accounts = accounts,
                         opening = searchOpenings,
@@ -377,10 +387,7 @@ fun MailboxScreen(
                         threadId = thread.first,
                         title = thread.second,
                         onBack = { openThread = null },
-                        onOpenMessage = {
-                            openedFrom = OpenedFrom.THREAD
-                            openMessage = it
-                        },
+                        onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                         onShownMessages = { threadOrder = it },
                         closing = { openThread == null || openMessage == null },
                     )
@@ -471,10 +478,7 @@ fun MailboxScreen(
                         SearchScreen(
                             accountId = accountId,
                             folderId = selected.id,
-                            onOpenMessage = {
-                                openedFrom = OpenedFrom.SEARCH
-                                openMessage = it
-                            },
+                            onOpenMessage = { openFrom(it, OpenedFrom.SEARCH) },
                             onBack = { showSearch = false },
                             accounts = accounts,
                             opening = searchOpenings,
@@ -484,10 +488,7 @@ fun MailboxScreen(
                             threadId = thread.first,
                             title = thread.second,
                             onBack = { openThread = null },
-                            onOpenMessage = {
-                                openedFrom = OpenedFrom.THREAD
-                                openMessage = it
-                            },
+                            onOpenMessage = { openFrom(it, OpenedFrom.THREAD) },
                             onShownMessages = { threadOrder = it },
                             closing = { openThread == null || openMessage == null },
                         )
@@ -517,15 +518,8 @@ fun MailboxScreen(
                                     } else {
                                         folderName(selected)
                                     },
-                                // A message in the Drafts folder opens for editing, not reading.
-                                onOpenMessage = {
-                                    if (selected.role == FolderRole.DRAFTS) {
-                                        onOpenDraft(DraftRequest(messageId = it))
-                                    } else {
-                                        openedFrom = OpenedFrom.LIST
-                                        openMessage = it
-                                    }
-                                },
+                                // A draft opens for editing, not reading (#1043).
+                                onOpenMessage = { openFrom(it, OpenedFrom.LIST) },
                                 onOpenFolders =
                                     if (permanentDrawer) {
                                         null

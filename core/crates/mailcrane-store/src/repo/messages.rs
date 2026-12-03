@@ -492,6 +492,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether message `id` is a draft (#1043): in a folder with the Drafts
+    /// role, or flagged `\Draft` wherever it is (RFC 9051 §2.3.2). Such a
+    /// message opens in compose, however it was reached. False for an
+    /// unknown id.
+    pub fn is_draft(&self, id: MessageId) -> Result<bool, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.id = ?1 AND (m.draft = 1 OR f.role = 'drafts')",
+        )?;
+        Ok(stmt.exists(params![id.0])?)
+    }
+
     /// Unread messages across every account's inbox (not hidden or flagged
     /// `\Deleted`, #519).
     pub fn count_unified_unread(&self) -> Result<u64, StoreError> {

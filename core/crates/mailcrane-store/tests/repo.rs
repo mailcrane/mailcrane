@@ -535,6 +535,36 @@ fn still_listed_asks_about_the_ids_themselves() -> R {
     Ok(())
 }
 
+#[test]
+fn is_draft_by_folder_role_or_flag() -> R {
+    // #1043: a message in the Drafts folder, or flagged `\Draft` anywhere,
+    // opens in compose from every entry point; others open to read.
+    let store = Store::open_in_memory()?;
+    let account = store.insert_account(&account())?;
+    let inbox = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Inbox),
+        ..folder(account, "INBOX")
+    })?;
+    let drafts = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Drafts),
+        ..folder(account, "Drafts")
+    })?;
+    let in_drafts = store.upsert_message_header(&header(drafts, 1, 100))?;
+    let flagged = store.upsert_message_header(&NewMessageHeader {
+        flags: Flags {
+            draft: true,
+            ..Flags::default()
+        },
+        ..header(inbox, 1, 200)
+    })?;
+    let plain = store.upsert_message_header(&header(inbox, 2, 300))?;
+    assert!(store.is_draft(in_drafts)?, "in the Drafts folder");
+    assert!(store.is_draft(flagged)?, "flagged \\Draft outside it");
+    assert!(!store.is_draft(plain)?);
+    assert!(!store.is_draft(MessageId(9_999))?, "unknown id");
+    Ok(())
+}
+
 /// #1054 (a debug tool for QA): downloaded bodies are forgotten, per folder or all, so the next
 /// open fetches again; a local-only account's are kept, having no server to fetch from.
 #[test]

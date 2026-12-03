@@ -217,6 +217,18 @@ pub fn messages_still_listed(
     Ok(listed.into_iter().map(|m| m.0).collect())
 }
 
+/// Whether message `message_id` is a draft (#1043): in a folder with the
+/// Drafts role, or flagged `\Draft`. The apps open such a message in compose
+/// from every entry point (a folder, search, a conversation, All inboxes),
+/// not to read. Reads only the local database.
+#[uniffi::export]
+pub fn is_draft_message(db_path: String, message_id: i64) -> Result<bool, SyncFailure> {
+    let store = Store::open(&db_path).map_err(|_| storage())?;
+    store
+        .is_draft(MessageId(message_id))
+        .map_err(|_| storage())
+}
+
 /// The Unified Inbox (M4-01): every account's inbox, newest first, `limit`
 /// (capped at [`MAX_PAGE`]) after skipping `offset`. Each row names its
 /// account and marker colour. Reads only the local database.

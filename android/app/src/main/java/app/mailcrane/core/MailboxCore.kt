@@ -190,6 +190,12 @@ interface MailboxCore {
         messageIds: List<Long>,
     ): List<Long> = emptyList()
 
+    /**
+     * Whether message [messageId] is a draft (#1043): in a folder with the Drafts role, or flagged `\Draft`. Such a
+     * message opens in compose from every entry point, not to read. @throws SyncFailure
+     */
+    suspend fun isDraft(messageId: Long): Boolean = false
+
     /** The next time a snoozed message wakes (Unix seconds), or null. @throws SnoozeFailure */
     suspend fun nextSnoozeWake(): Long? = null
 }
@@ -489,6 +495,8 @@ class UniffiMailboxCore(
         folderId: Long?,
         messageIds: List<Long>,
     ): List<Long> = withContext(io) { messagesStillListed(dbPath, folderId, messageIds) }
+
+    override suspend fun isDraft(messageId: Long): Boolean = withContext(io) { isDraftMessage(dbPath, messageId) }
 
     override suspend fun searchMessages(
         accountId: Long,
