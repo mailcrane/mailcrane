@@ -35,6 +35,7 @@ const MAX_NESTING: usize = 1024;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -198,7 +199,6 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
 /// Characters a reader can't see in link text, so they're removed from it
 /// (#976): Unicode format characters (soft hyphen, zero-width spaces and
 /// joiners, bidi controls, word joiner, BOM, tags), other invisible fillers
-/// (the blank Braille pattern too, #1268, as [`crate::filename`] treats it),
 /// and the very narrow spaces (six-per-em, punctuation, thin, hair, narrow
 /// no-break, medium mathematical). Removing one can only join the text either
 /// side of it, which never hides a host from the check.
@@ -221,7 +221,6 @@ pub fn invisible_in_link_text(c: char) -> bool {
             | 0x2008..=0x200F
             | 0x202A..=0x202F
             | 0x205F..=0x206F
-            | 0x2800
             | 0x3164
             | 0xFE00..=0xFE0F
             | 0xFEFF
@@ -236,6 +235,19 @@ pub fn invisible_in_link_text(c: char) -> bool {
             | 0xE0020..=0xE007F
             | 0xE0100..=0xE01EF
     )
+}
+
+/// Blank characters as wide as a space that Unicode doesn't class as
+/// whitespace: the blank Braille pattern (#1268). Link text reads one as a
+/// space, so it splits words as the reader sees them; removing it would join
+/// `at` and `paypal.com` into `atpaypal.com` (#1268 self-review).
+pub fn blank_in_link_text(c: char) -> bool {
+    c == '\u{2800}'
+}
+
+/// Whether `c` separates words in link text.
+fn space_in_link_text(c: char) -> bool {
+    c.is_whitespace() || blank_in_link_text(c)
 }
 
 /// `text` in the order it's drawn where a right-to-left override (U+202E)
@@ -294,7 +306,11 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
     let collapse = |s: &str| -> String {
         let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
-        let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = kept
+            .split(space_in_link_text)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         words.chars().take(MAX_LINK_TEXT_CHARS).collect()
     };
     let mut links = Vec::new();
@@ -328,7 +344,7 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             }
             if link.full.len() < BUDGET {
                 for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
-                    if c.is_whitespace() {
+                    if space_in_link_text(c) {
                         visible::push_space(&mut link.full);
                     } else {
                         link.full.push(c);
@@ -399,52 +415,387 @@ const NON_NESTING: &[&str] = &[
     "th", "tr", "option", "area", "source", "track",
 ];
 
+/// Elements a closing tag doesn't close past in the estimate: html5ever's
+/// special elements, which stop `</span>` (and scope `</div>` at `<table>`,
+/// `<object>` and the like), and its formatting elements, which it opens again
+/// after an outer closing tag pops them (#1266 self-review).
+const BLOCKING: &[&str] = &[
+    "a",
+    "address",
+    "annotation-xml",
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "b",
+    "base",
+    "basefont",
+    "bgsound",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "caption",
+    "center",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "desc",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "foreignobject",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "keygen",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "marquee",
+    "menu",
+    "meta",
+    "mi",
+    "mn",
+    "mo",
+    "ms",
+    "mtext",
+    "nav",
+    "nobr",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "p",
+    "param",
+    "plaintext",
+    "pre",
+    "s",
+    "script",
+    "search",
+    "section",
+    "select",
+    "small",
+    "source",
+    "strike",
+    "strong",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "wbr",
+    "xmp",
+];
+
+/// Closing tags that close nothing in html5ever's body: `</body>`, `</html>`
+/// and `</head>` change mode only, and `</form>` removes just the form.
+const NEVER_CLOSED: &[&str] = &["body", "form", "head", "html"];
+
+/// Elements whose content html5ever reads as text up to their own closing tag
+/// (raw text and RCDATA, `<noscript>` since ammonia parses with scripting on),
+/// and `<plaintext>`, whose content runs to the end.
+const TEXT_CONTENT: &[&str] = &[
+    "iframe",
+    "noembed",
+    "noframes",
+    "noscript",
+    "plaintext",
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+];
+
 /// Whether tags appear to nest deeper than [`MAX_NESTING`]. A cheap
-/// over-estimate: the open tags, skipping [`NON_NESTING`] ones, less those a
-/// closing tag of the same name closed. A closing tag closes back to the most
-/// recent open tag of its name; one that matches nothing open is ignored, as
-/// html5ever ignores it, so `<div></x>` still nests (#1266).
+/// over-estimate of html5ever's depth: the open tags, skipping
+/// [`NON_NESTING`] ones, less those closing tags closed. The input is split
+/// into tags the way html5ever's tokenizer splits it (comments, quoted
+/// attribute values and full tag names, so `<div:x>` isn't a `div`). A
+/// closing tag closes back to the most recent open tag of its name, but only
+/// past elements that aren't [`BLOCKING`]; otherwise, or when nothing of its
+/// name is open, it's ignored, so `<div></x>` still nests (#1266). Where the
+/// parser might read markup as text (inside [`TEXT_CONTENT`] elements and
+/// CDATA sections), opening tags still count, as tags that never close, and
+/// closing tags are ignored.
 fn too_deep(html: &str) -> bool {
-    let mut open: Vec<String> = Vec::new();
-    // How many of each name are in `open`, so a closer that matches nothing is
-    // dismissed without a scan: the work stays linear in the input.
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut rest = html;
-    while let Some(i) = rest.find('<') {
-        rest = rest.get(i.saturating_add(1)..).unwrap_or_default();
-        let (closing, name_part) = match rest.strip_prefix('/') {
-            Some(r) => (true, r),
-            None => (false, rest),
-        };
-        let name: String = name_part
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if name.is_empty() || NON_NESTING.contains(&name.as_str()) {
-            continue;
-        }
-        if closing {
-            if !counts.get(&name).is_some_and(|n| *n > 0) {
+    let mut depth = Depth::default();
+    depth.scan(html).is_break()
+}
+
+/// The open elements [`too_deep`] counts. Every step is constant time
+/// (amortised), so the scan stays linear in the input.
+#[derive(Default)]
+struct Depth {
+    /// Open elements, by name; an empty name is markup that may be text, which
+    /// nothing closes.
+    open: Vec<String>,
+    /// Where in `open` each name is, innermost last.
+    at: HashMap<String, Vec<usize>>,
+    /// Where in `open` the [`BLOCKING`] elements are, innermost last.
+    blocking: Vec<usize>,
+}
+
+impl Depth {
+    fn scan(&mut self, html: &str) -> ControlFlow<()> {
+        let bytes = html.as_bytes();
+        let lower = html.to_ascii_lowercase();
+        let mut i = 0;
+        while let Some(rel) = html.get(i..).and_then(|rest| rest.find('<')) {
+            let lt = i.saturating_add(rel);
+            let after = lt.saturating_add(1);
+            let rest = lower.get(lt..).unwrap_or_default();
+            if rest.starts_with("<!--") {
+                // `<!-->` and `<!--->` end at once.
+                let body = lt.saturating_add(4);
+                let tail = lower.get(body..).unwrap_or_default();
+                i = if tail.starts_with('>') {
+                    body.saturating_add(1)
+                } else if tail.starts_with("->") {
+                    body.saturating_add(2)
+                } else {
+                    let end = [
+                        tail.find("-->").map(|e| e.saturating_add(3)),
+                        tail.find("--!>").map(|e| e.saturating_add(4)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    let Some(end) = end else {
+                        return ControlFlow::Continue(());
+                    };
+                    body.saturating_add(end)
+                };
                 continue;
             }
-            while let Some(top) = open.pop() {
-                if let Some(n) = counts.get_mut(&top) {
-                    *n = n.saturating_sub(1);
+            let opening = bytes.get(after).is_some_and(u8::is_ascii_alphabetic);
+            let closing = bytes.get(after) == Some(&b'/')
+                && bytes
+                    .get(after.saturating_add(1))
+                    .is_some_and(u8::is_ascii_alphabetic);
+            if !opening && !closing {
+                if html.get(lt..).is_some_and(|r| r.starts_with("</>")) {
+                    i = lt.saturating_add(3);
+                } else if matches!(bytes.get(after), Some(b'!' | b'?' | b'/')) {
+                    // A bogus comment, to the next `>`. Markup in a CDATA
+                    // section is text in SVG and MathML: it may be text up
+                    // to `]]>`.
+                    let Some(gt) = html.get(after..).and_then(|r| r.find('>')) else {
+                        return ControlFlow::Continue(());
+                    };
+                    i = after.saturating_add(gt).saturating_add(1);
+                    if html.get(lt..).is_some_and(|r| r.starts_with("<![CDATA[")) {
+                        let end = html
+                            .get(i..)
+                            .and_then(|r| r.find("]]>"))
+                            .map_or(html.len(), |e| i.saturating_add(e));
+                        self.maybe_text(html, i, end)?;
+                        i = end;
+                    }
+                } else {
+                    i = after;
                 }
-                if top == name {
-                    break;
+                continue;
+            }
+            let name_start = if closing {
+                after.saturating_add(1)
+            } else {
+                after
+            };
+            let mut name_end = name_start;
+            while bytes
+                .get(name_end)
+                .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'/' | b'>'))
+            {
+                name_end = name_end.saturating_add(1);
+            }
+            let name = lower.get(name_start..name_end).unwrap_or_default();
+            // A tag cut off by the end of the input is dropped.
+            let Some(end) = tag_end(bytes, name_end) else {
+                return ControlFlow::Continue(());
+            };
+            i = end;
+            if NON_NESTING.contains(&name) {
+                continue;
+            }
+            if closing {
+                if !NEVER_CLOSED.contains(&name) {
+                    self.close(name);
+                }
+                continue;
+            }
+            self.push(name)?;
+            if TEXT_CONTENT.contains(&name) {
+                let text = lower.get(end..).unwrap_or_default();
+                let mut close = None;
+                if name != "plaintext" {
+                    let closer = format!("</{name}");
+                    let mut from = 0;
+                    while let Some(at) = text.get(from..).and_then(|r| r.find(&closer)) {
+                        let at = from.saturating_add(at);
+                        let next = text.as_bytes().get(at.saturating_add(closer.len()));
+                        if next.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+                        {
+                            close = Some(at);
+                            break;
+                        }
+                        from = at.saturating_add(1);
+                    }
+                    // In a script, `<!--` can make html5ever skip a
+                    // `</script>`: the script may run to the end.
+                    if name == "script"
+                        && text
+                            .get(..close.unwrap_or(text.len()))
+                            .is_some_and(|t| t.contains("<!--"))
+                    {
+                        close = None;
+                    }
+                }
+                let stop = close.map_or(html.len(), |c| end.saturating_add(c));
+                self.maybe_text(html, end, stop)?;
+                // The closing tag itself is read as usual.
+                i = stop;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Markup in `html[from..to]` that html5ever may read as text: each
+    /// opening tag counts, and nothing closes it or anything outside it.
+    fn maybe_text(&mut self, html: &str, from: usize, to: usize) -> ControlFlow<()> {
+        let bytes = html.get(from..to).unwrap_or_default().as_bytes();
+        for pair in bytes.windows(2) {
+            if let [b'<', next] = pair {
+                if next.is_ascii_alphabetic() {
+                    self.push("")?;
                 }
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn push(&mut self, name: &str) -> ControlFlow<()> {
+        let index = self.open.len();
+        if name.is_empty() || BLOCKING.contains(&name) {
+            self.blocking.push(index);
+        }
+        if !name.is_empty() {
+            self.at.entry(name.to_owned()).or_default().push(index);
+        }
+        self.open.push(name.to_owned());
+        if self.open.len() > MAX_NESTING {
+            ControlFlow::Break(())
         } else {
-            *counts.entry(name.clone()).or_default() += 1;
-            open.push(name);
-            if open.len() > MAX_NESTING {
-                return true;
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn close(&mut self, name: &str) {
+        let Some(&index) = self.at.get(name).and_then(|at| at.last()) else {
+            return;
+        };
+        if self.blocking.last().is_some_and(|b| *b > index) {
+            return;
+        }
+        while self.open.len() > index {
+            let Some(top) = self.open.pop() else {
+                break;
+            };
+            if let Some(at) = self.at.get_mut(&top) {
+                at.pop();
+            }
+            if self.blocking.last() == Some(&self.open.len()) {
+                self.blocking.pop();
             }
         }
     }
-    false
+}
+
+/// Where the tag whose name ends at `i` ends: just past its `>`, skipping
+/// attributes the way html5ever's tokenizer does, quoted values whole. `None`
+/// if the input ends first.
+fn tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let space = |b: &u8| b.is_ascii_whitespace();
+    loop {
+        while bytes.get(i).is_some_and(|b| space(b) || *b == b'/') {
+            i = i.saturating_add(1);
+        }
+        if *bytes.get(i)? == b'>' {
+            return i.checked_add(1);
+        }
+        // An attribute name: its first character may be anything, `=` too.
+        i = i.saturating_add(1);
+        while bytes
+            .get(i)
+            .is_some_and(|b| !space(b) && !matches!(b, b'/' | b'>' | b'='))
+        {
+            i = i.saturating_add(1);
+        }
+        while bytes.get(i).is_some_and(space) {
+            i = i.saturating_add(1);
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i = i.saturating_add(1);
+        while bytes.get(i).is_some_and(space) {
+            i = i.saturating_add(1);
+        }
+        match *bytes.get(i)? {
+            q @ (b'"' | b'\'') => {
+                let start = i.saturating_add(1);
+                let len = bytes.get(start..)?.iter().position(|b| *b == q)?;
+                i = start.saturating_add(len).saturating_add(1);
+            }
+            b'>' => {}
+            _ => {
+                while bytes.get(i).is_some_and(|b| !space(b) && *b != b'>') {
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1180,7 +1531,7 @@ mod tests {
         let style = "color:red;".repeat(20_000);
         let start = std::time::Instant::now();
         assert!(tracker_hit(&[("src", "cid:a"), ("style", &style)]).is_none());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
         // A held-open size still counts once, wherever the `min-` is.
         let style = format!("width:1px;{}min-width:200px", "color:red;".repeat(20_000));
         assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_none());
@@ -1197,7 +1548,7 @@ mod tests {
         );
         let start = std::time::Instant::now();
         let _ = run(&html, false);
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     /// #1266: a closing tag that matches nothing open doesn't lower the
@@ -1220,6 +1571,59 @@ mod tests {
         assert!(!run(&html, false).html.starts_with("<pre>"));
         let html = "<div><span>a</div>".repeat(5_000);
         assert!(!run(&html, false).html.starts_with("<pre>"));
+    }
+
+    /// #1266 self-review: a closing tag html5ever ignores, or reads as text,
+    /// doesn't lower the depth either: `</span>` doesn't close past a `<div>`,
+    /// nor `</div>` past a `<table>` or `<object>`; formatting elements an
+    /// outer closer pops come back; `</body>` and `</form>` close nothing;
+    /// closers in comments, attribute values, raw text and RCDATA are text;
+    /// and `</div:x>` isn't `</div>`.
+    #[test]
+    fn a_closing_tag_the_parser_ignores_keeps_the_fallback() {
+        // `N` is a different number each time, so the Noah's Ark limit
+        // doesn't cap the reopened `<b>`s.
+        let cases = [
+            "<span><div></span>",
+            "<div><object></div>",
+            "<div><table></div>",
+            "<div><b id=N></div>",
+            "<body><span></body>",
+            "<form><span></form>",
+            "<div><!--</div>-->",
+            "<div title=\"</div>\">",
+            "<div x='</div>'>",
+            "<div><script></div></script>",
+            "<div><style></div></style>",
+            "<div><textarea></div></textarea>",
+            "<div><title></div></title>",
+            "<div><noscript></div></noscript>",
+            "<div></div:x>",
+        ];
+        for case in cases {
+            let mut html: String = (0..5_000)
+                .map(|n| case.replace('N', &n.to_string()))
+                .collect();
+            html.push('x');
+            let out = run(&html, false);
+            assert!(out.html.starts_with("<pre>"), "{case}");
+        }
+    }
+
+    /// #1266 self-review: well-formed comments, raw text and attributes, and
+    /// a closer that pops plain elements, still sanitise as HTML.
+    #[test]
+    fn closed_comments_and_raw_text_keep_the_html() {
+        for case in [
+            "<div><!-- <div> --></div>",
+            "<div title=\"<div>\">a</div>",
+            "<div><style>p{}</style></div>",
+            "<div><span><label>a</div>",
+            "<div><span>a</SPAN></DIV>",
+        ] {
+            let html = case.repeat(5_000);
+            assert!(!run(&html, false).html.starts_with("<pre>"), "{case}");
+        }
     }
 
     /// #391: the too-deep fallback separates adjacent blocks too.

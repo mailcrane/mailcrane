@@ -252,6 +252,12 @@ fn a_prefix_before_the_scheme_hides_no_site() {
         "&#x2800;https://bank.example/",
         "Log in at&#x2800;https://bank.example/",
         "&#x2192;www.bank.example",
+        // #1268 self-review: an `@` before a scheme isn't an address, and a
+        // marker earlier in the word that names nothing doesn't hide one after it.
+        "@https://bank.example/login",
+        "Verify@https://bank.example/",
+        "x.www.:https://bank.example/",
+        "https:x.www.:https://bank.example/",
     ] {
         assert_eq!(
             warned_site(&link(inner)).as_deref(),
@@ -269,4 +275,14 @@ fn a_prefix_before_the_right_site_warns_nothing() {
     assert_eq!(warned_site(html), None);
     // An address isn't a host, whatever follows it.
     assert_eq!(warned_site(&link("help@www.bank.example")), None);
+}
+
+/// #1268 self-review: a blank Braille pattern reads as the space it looks like,
+/// so it can't join the word before it onto the host.
+#[test]
+fn a_blank_braille_pattern_splits_words() {
+    let inner = "Log in at&#x2800;example.co.uk";
+    assert_eq!(warned_site(&link(inner)).as_deref(), Some("example.co.uk"));
+    let html = format!("<p><a href=\"https://example.co.uk/\">{inner}</a></p>");
+    assert_eq!(warned_site(&html), None);
 }

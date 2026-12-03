@@ -2,7 +2,7 @@
 //! user can always open the link. Nothing here touches the network.
 
 use mailcrane_mime::auth::org_domain;
-use mailcrane_mime::{invisible_in_link_text, LINK_TEXT_PARTS};
+use mailcrane_mime::{blank_in_link_text, invisible_in_link_text, LINK_TEXT_PARTS};
 use url::{Host, Url};
 
 /// Longest link examined in full (bytes).
@@ -156,7 +156,15 @@ fn text_sites(text: &str) -> Vec<TextSite> {
         let cleaned: String = part
             .chars()
             .filter(|c| !invisible_in_link_text(*c))
-            .map(|c| if DOT_LOOKALIKES.contains(&c) { '.' } else { c })
+            .map(|c| {
+                if DOT_LOOKALIKES.contains(&c) {
+                    '.'
+                } else if blank_in_link_text(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect();
         let words: Vec<&str> = cleaned
             .split_whitespace()
@@ -190,9 +198,10 @@ fn text_sites(text: &str) -> Vec<TextSite> {
 
 /// The site one word of link text names, and the part of the word that names it: the
 /// whole word as a URL or host, or once punctuation is removed from its host (not for
-/// an address); failing that, the same from a scheme or `www.` inside the word, since
-/// something glued in front of it (`Verify:https://bank.example/`) hides nothing (#1268).
-/// Not after an `@`: `help@www.bank.example` is an address.
+/// an address); failing that, the same from each scheme or `www.` inside the word in
+/// turn, since something glued in front of it (`Verify:https://bank.example/`) hides
+/// nothing (#1268). A `www.` after an `@` doesn't count: `help@www.bank.example` is an
+/// address; a scheme after one does (#1268 self-review).
 fn word_site(word: &str) -> Option<(TextSite, &str)> {
     let site_of = |w: &str| {
         text_site(w).or_else(|| {
@@ -206,16 +215,21 @@ fn word_site(word: &str) -> Option<(TextSite, &str)> {
     }
     // ASCII lowercase keeps the byte offsets.
     let lower = word.to_ascii_lowercase();
-    let start = ["http://", "https://", "www."]
-        .iter()
-        .filter_map(|p| lower.find(p))
-        .filter(|i| *i > 0)
-        .min()?;
-    if word.get(..start)?.contains('@') {
-        return None;
+    for (start, _) in lower.char_indices().skip(1) {
+        let tail = lower.get(start..).unwrap_or_default();
+        let www = tail.starts_with("www.");
+        if !www && !tail.starts_with("http://") && !tail.starts_with("https://") {
+            continue;
+        }
+        if www && word.get(..start).is_some_and(|before| before.contains('@')) {
+            continue;
+        }
+        let rest = word.get(start..).unwrap_or_default();
+        if let Some(site) = site_of(rest) {
+            return Some((site, rest));
+        }
     }
-    let rest = word.get(start..)?;
-    site_of(rest).map(|site| (site, rest))
+    None
 }
 
 /// `word` with every character in its host part that can't be in a host

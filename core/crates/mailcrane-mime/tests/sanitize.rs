@@ -252,6 +252,21 @@ fn sanitize_xss_fixture_suite() -> R {
     Ok(())
 }
 
+/// #1266: closing tags html5ever ignores or reads as text don't hide deep
+/// nesting from the plain-text fallback.
+#[test]
+fn sanitize_deep_nesting_behind_ignored_closers_falls_back() -> R {
+    let html = read_fixture("deep-ignored-closers.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
 #[test]
 fn sanitize_script_and_style_contents_are_removed() {
     let out = run(
