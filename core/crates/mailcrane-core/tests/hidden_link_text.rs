@@ -241,3 +241,32 @@ fn the_hidden_link_text_fixture_warns_on_every_link() {
         assert_eq!(warned.as_deref(), Some("example.com"), "{link:?}");
     }
 }
+
+/// #1268: a URL with something glued in front of its scheme, or behind a blank Braille
+/// pattern, still names its site.
+#[test]
+fn a_prefix_before_the_scheme_hides_no_site() {
+    for inner in [
+        "Verify:https://bank.example/login",
+        "Verify:HTTPS://bank.example/login",
+        "&#x2800;https://bank.example/",
+        "Log in at&#x2800;https://bank.example/",
+        "&#x2192;www.bank.example",
+    ] {
+        assert_eq!(
+            warned_site(&link(inner)).as_deref(),
+            Some("bank.example"),
+            "{inner}"
+        );
+    }
+}
+
+/// #1268: text and target that agree after such a prefix give no warning.
+#[test]
+fn a_prefix_before_the_right_site_warns_nothing() {
+    let html =
+        "<p><a href=\"https://bank.example/login\">Verify:https://bank.example/login</a></p>";
+    assert_eq!(warned_site(html), None);
+    // An address isn't a host, whatever follows it.
+    assert_eq!(warned_site(&link("help@www.bank.example")), None);
+}
