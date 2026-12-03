@@ -72,6 +72,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ics_parse"
+path = "fuzz_targets/ics_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pgp_mime_parse"
 path = "fuzz_targets/pgp_mime_parse.rs"
 test = false

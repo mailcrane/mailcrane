@@ -1,0 +1,583 @@
+//! Calendar invites (#263): a bounded reader for the one event an iMIP
+//! message carries (RFC 6047 over RFC 5546 over RFC 5545), and the writer
+//! for the REPLY we send back.
+//!
+//! The reader keeps only what the invite card shows and what a reply needs.
+//! It never panics: every limit in [`crate::limits`] is an error, and a
+//! value it can't read is left out rather than guessed.
+
+mod lines;
+mod reply;
+pub(crate) mod time;
+mod tz;
+
+pub use lines::{escape_text, fold, quote_param, unescape_text};
+pub use reply::{reply_ics, ReplyEvent};
+
+use crate::limits::{
+    MAX_CALENDAR_BYTES, MAX_CALENDAR_DEPTH, MAX_CALENDAR_EVENTS, MAX_CALENDAR_UID_BYTES,
+};
+use lines::Property;
+use time::{Date, LocalDateTime};
+
+/// Why a calendar object couldn't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CalendarError {
+    #[error("calendar object too large")]
+    TooLarge,
+    #[error("calendar line too long")]
+    LineTooLong,
+    #[error("too many calendar properties")]
+    TooManyProperties,
+    #[error("calendar components nested too deeply")]
+    TooDeep,
+    #[error("too many events")]
+    TooManyEvents,
+    #[error("BEGIN and END don't match")]
+    Unbalanced,
+    #[error("no VCALENDAR")]
+    NoCalendar,
+    #[error("no VEVENT")]
+    NoEvent,
+    #[error("VEVENT without a usable UID")]
+    NoUid,
+}
+
+/// The iTIP method (RFC 5546 §1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// An invitation, or an update to one: it can be answered.
+    Request,
+    /// The organizer cancelled the event (or this attendee's place in it).
+    Cancel,
+    /// An attendee's answer.
+    Reply,
+    /// An attendee proposes a change.
+    Counter,
+    /// Information only; also used when METHOD is missing or unknown.
+    Publish,
+}
+
+impl Method {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_uppercase).as_deref() {
+            Some("REQUEST") => Self::Request,
+            Some("CANCEL") => Self::Cancel,
+            Some("REPLY") => Self::Reply,
+            Some("COUNTER") => Self::Counter,
+            _ => Self::Publish,
+        }
+    }
+}
+
+/// An attendee's participation status (RFC 5545 §3.2.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PartStat {
+    NeedsAction,
+    Accepted,
+    Tentative,
+    Declined,
+    Delegated,
+    /// Anything else (`COMPLETED`, `IN-PROCESS`, an x-name).
+    Other,
+}
+
+impl PartStat {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::to_ascii_uppercase).as_deref() {
+            None | Some("NEEDS-ACTION") => Self::NeedsAction,
+            Some("ACCEPTED") => Self::Accepted,
+            Some("TENTATIVE") => Self::Tentative,
+            Some("DECLINED") => Self::Declined,
+            Some("DELEGATED") => Self::Delegated,
+            Some(_) => Self::Other,
+        }
+    }
+
+    /// The value as RFC 5545 writes it.
+    pub fn as_ical(self) -> &'static str {
+        match self {
+            Self::NeedsAction | Self::Other => "NEEDS-ACTION",
+            Self::Accepted => "ACCEPTED",
+            Self::Tentative => "TENTATIVE",
+            Self::Declined => "DECLINED",
+            Self::Delegated => "DELEGATED",
+        }
+    }
+}
+
+/// When an event starts or ends.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EventTime {
+    /// A UTC time (`...Z`), as seconds since the epoch.
+    Utc { epoch: i64 },
+    /// A wall-clock time (`2026-12-03T09:00:00`) in a zone named by an
+    /// IANA-looking TZID, for the app to resolve; or a TZID nothing here
+    /// could resolve, which the app shows as "time zone not given" when its
+    /// zone database doesn't know it either.
+    Zoned { local: String, tzid: String },
+    /// A wall-clock time whose offset came from the message's own
+    /// VTIMEZONE; `label` is its TZID.
+    Offset {
+        local: String,
+        offset_minutes: i32,
+        label: String,
+    },
+    /// A wall-clock time with no zone (RFC 5545 §3.3.5 form 1): the same
+    /// clock time wherever the reader is.
+    Floating { local: String },
+    /// A whole day (`VALUE=DATE`): `2026-12-03`.
+    AllDay { date: String },
+}
+
+/// An organizer or attendee.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Participant {
+    /// The address from a `mailto:` value, as written (not lower-cased).
+    pub address: String,
+    /// `CN`, unescaped.
+    pub name: Option<String>,
+    pub partstat: PartStat,
+    /// `RSVP=TRUE`.
+    pub rsvp: bool,
+}
+
+/// The event an invite carries, and what answering it needs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Invite {
+    pub method: Method,
+    pub uid: String,
+    pub sequence: u32,
+    pub summary: Option<String>,
+    pub location: Option<String>,
+    pub start: Option<EventTime>,
+    pub end: Option<EventTime>,
+    pub organizer: Option<Participant>,
+    pub attendees: Vec<Participant>,
+    /// The RRULE's `FREQ` keyword (`DAILY`, `WEEKLY`, …), for the app to
+    /// word; `None` if the event doesn't repeat.
+    pub recurrence: Option<String>,
+    /// `STATUS:CANCELLED` on the event itself.
+    pub cancelled: bool,
+    /// The invite is about one changed occurrence of a repeating event
+    /// (it has a RECURRENCE-ID and no master event).
+    pub changed_occurrence: bool,
+    /// The RECURRENCE-ID line as written, copied into the reply
+    /// (RFC 5546 §3.2.3).
+    pub(crate) recurrence_id_line: Option<String>,
+    /// The occurrence the RECURRENCE-ID names, written the same way however
+    /// the line was: see [`Invite::occurrence`].
+    pub(crate) occurrence_key: Option<String>,
+    /// The VTIMEZONE blocks the event's times refer to, as content lines,
+    /// copied into the reply so its RECURRENCE-ID still resolves.
+    pub(crate) timezone_lines: Vec<String>,
+}
+
+// Invites hold personal data: names, addresses, places. Never log it.
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invite")
+            .field("method", &self.method)
+            .field("sequence", &self.sequence)
+            .field("attendees", &self.attendees.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Participant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Participant")
+            .field("partstat", &self.partstat)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Invite {
+    /// The attendee whose address is `email`, compared without case.
+    pub fn attendee(&self, email: &str) -> Option<&Participant> {
+        self.attendees
+            .iter()
+            .find(|a| a.address.eq_ignore_ascii_case(email.trim()))
+    }
+
+    /// Whether the invite has a RECURRENCE-ID.
+    pub fn has_recurrence_id(&self) -> bool {
+        self.recurrence_id_line.is_some()
+    }
+
+    /// The occurrence the RECURRENCE-ID names (RFC 5545 §3.8.4.4), as
+    /// `2026-12-03T09:00:00[Z]` or `2026-12-03`, then `;TZID=` and `;RANGE=` if
+    /// given: with the UID, it names what a reply answers. At most
+    /// [`MAX_OCCURRENCE_KEY_BYTES`]. `None` without a RECURRENCE-ID, or if
+    /// its value can't be read: such an invite can't be answered.
+    pub fn occurrence(&self) -> Option<&str> {
+        self.occurrence_key.as_deref()
+    }
+}
+
+/// A component and what's inside it.
+#[derive(Debug, Default)]
+pub(crate) struct Component {
+    /// Upper-case.
+    pub name: String,
+    pub props: Vec<Property>,
+    pub children: Vec<Component>,
+}
+
+impl Component {
+    pub fn prop(&self, name: &str) -> Option<&Property> {
+        self.props.iter().find(|p| p.name == name)
+    }
+
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.prop(name).map(|p| p.value.as_str())
+    }
+
+    /// The component again as content lines, unfolded.
+    fn to_lines(&self, out: &mut Vec<String>) {
+        out.push(format!("BEGIN:{}", self.name));
+        out.extend(self.props.iter().map(Property::to_line));
+        for child in &self.children {
+            child.to_lines(out);
+        }
+        out.push(format!("END:{}", self.name));
+    }
+}
+
+/// Reads the first VCALENDAR in `text` into its component tree. Unknown
+/// components are kept (and count toward the limits) but nothing reads them.
+pub(crate) fn read_calendar(bytes: &[u8]) -> Result<Component, CalendarError> {
+    if bytes.len() > MAX_CALENDAR_BYTES {
+        return Err(CalendarError::TooLarge);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut stack: Vec<Component> = Vec::new();
+    let mut events = 0usize;
+    for line in lines::unfold(&text)? {
+        let Some(prop) = lines::parse_line(&line) else {
+            continue;
+        };
+        match prop.name.as_str() {
+            "BEGIN" => {
+                let name = prop.value.trim().to_ascii_uppercase();
+                if stack.is_empty() && name != "VCALENDAR" {
+                    // A calendar object starts with its VCALENDAR (§3.4).
+                    return Err(CalendarError::NoCalendar);
+                }
+                if stack.len() >= MAX_CALENDAR_DEPTH {
+                    return Err(CalendarError::TooDeep);
+                }
+                if name == "VEVENT" {
+                    events += 1;
+                    if events > MAX_CALENDAR_EVENTS {
+                        return Err(CalendarError::TooManyEvents);
+                    }
+                }
+                stack.push(Component {
+                    name,
+                    ..Component::default()
+                });
+            }
+            "END" => {
+                let name = prop.value.trim().to_ascii_uppercase();
+                let done = stack.pop().ok_or(CalendarError::Unbalanced)?;
+                if done.name != name {
+                    return Err(CalendarError::Unbalanced);
+                }
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(done),
+                    // The first VCALENDAR is all we read.
+                    None => return Ok(done),
+                }
+            }
+            _ => {
+                if let Some(current) = stack.last_mut() {
+                    current.props.push(prop);
+                }
+            }
+        }
+    }
+    if stack.is_empty() {
+        Err(CalendarError::NoCalendar)
+    } else {
+        Err(CalendarError::Unbalanced)
+    }
+}
+
+/// Reads the invite in a calendar object (RFC 5545). Its METHOD decides
+/// what can be done with it; the iMIP part's `method` parameter must match
+/// it (RFC 6047 §2.4), so it isn't read separately.
+pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
+    let cal = read_calendar(bytes)?;
+    let method = Method::parse(cal.value("METHOD"));
+    let events: Vec<&Component> = cal.children.iter().filter(|c| c.name == "VEVENT").collect();
+    // The master event; failing that, the first changed occurrence.
+    let (event, changed_occurrence) =
+        match events.iter().find(|e| e.prop("RECURRENCE-ID").is_none()) {
+            Some(master) => (*master, false),
+            None => (*events.first().ok_or(CalendarError::NoEvent)?, true),
+        };
+    let uid = event
+        .value("UID")
+        .map(|u| lines::unescape_text(u).trim().to_owned())
+        .filter(|u| !u.is_empty() && u.len() <= MAX_CALENDAR_UID_BYTES)
+        .ok_or(CalendarError::NoUid)?;
+    let timezones: Vec<&Component> = cal
+        .children
+        .iter()
+        .filter(|c| c.name == "VTIMEZONE")
+        .collect();
+    let start_prop = event.prop("DTSTART");
+    let start = start_prop.and_then(|p| event_time(p, &timezones));
+    let end = match event.prop("DTEND") {
+        Some(p) => event_time(p, &timezones),
+        None => match (start_prop, event.value("DURATION")) {
+            (Some(p), Some(d)) => {
+                time::parse_duration(d.trim()).and_then(|dur| shifted_time(p, dur, &timezones))
+            }
+            _ => None,
+        },
+    };
+    let recurrence_id = event.prop("RECURRENCE-ID");
+    // The zones the reply's RECURRENCE-ID refers to.
+    let mut timezone_lines = Vec::new();
+    if let Some(tzid) = recurrence_id.and_then(|p| p.param("TZID")) {
+        if let Some(tz) = find_timezone(&timezones, tzid) {
+            tz.to_lines(&mut timezone_lines);
+        }
+    }
+    let text = |name: &str| {
+        event
+            .value(name)
+            .map(lines::unescape_text)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    };
+    Ok(Invite {
+        method,
+        uid,
+        sequence: event
+            .value("SEQUENCE")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0),
+        summary: text("SUMMARY"),
+        location: text("LOCATION"),
+        start,
+        end,
+        organizer: event.prop("ORGANIZER").and_then(participant),
+        attendees: event
+            .props
+            .iter()
+            .filter(|p| p.name == "ATTENDEE")
+            .filter_map(participant)
+            .collect(),
+        recurrence: event.value("RRULE").and_then(rrule_freq),
+        cancelled: event
+            .value("STATUS")
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("CANCELLED")),
+        changed_occurrence,
+        recurrence_id_line: recurrence_id.map(Property::to_line),
+        occurrence_key: recurrence_id.and_then(occurrence_key),
+        timezone_lines,
+    })
+}
+
+/// The METHOD of a calendar object, if it can be read at all. Used to tell
+/// our own REPLY in the outbox from anything else.
+pub fn method_of(bytes: &[u8]) -> Option<Method> {
+    read_calendar(bytes)
+        .ok()
+        .map(|cal| Method::parse(cal.value("METHOD")))
+}
+
+/// An address from a `mailto:` URI (RFC 6068), or `None` if it isn't one.
+pub(crate) fn mailto_address(value: &str) -> Option<String> {
+    let v = value.trim();
+    let addr = v
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+        .and_then(|_| v.get(7..))?;
+    // No query part, no list: one plain address.
+    let addr = addr.split(['?', ',']).next()?.trim();
+    let ok = addr.len() <= 254
+        && addr
+            .split_once('@')
+            .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
+        && !addr
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>');
+    ok.then(|| addr.to_owned())
+}
+
+fn participant(p: &Property) -> Option<Participant> {
+    Some(Participant {
+        address: mailto_address(&p.value)?,
+        name: p
+            .param("CN")
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty()),
+        partstat: PartStat::parse(p.param("PARTSTAT")),
+        rsvp: p
+            .param("RSVP")
+            .is_some_and(|r| r.eq_ignore_ascii_case("TRUE")),
+    })
+}
+
+fn rrule_freq(rule: &str) -> Option<String> {
+    rule.split(';').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        let v = v.trim().to_ascii_uppercase();
+        let known = matches!(
+            v.as_str(),
+            "SECONDLY" | "MINUTELY" | "HOURLY" | "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+        );
+        (k.trim().eq_ignore_ascii_case("FREQ") && known).then_some(v)
+    })
+}
+
+/// The VTIMEZONE whose TZID is `tzid`, ignoring the leading `/` some
+/// writers put on a globally unique one (§3.2.19).
+fn find_timezone<'a>(timezones: &[&'a Component], tzid: &str) -> Option<&'a Component> {
+    let bare = |id: &str| id.trim().trim_start_matches('/').trim().to_owned();
+    let want = bare(tzid);
+    timezones
+        .iter()
+        .find(|tz| tz.value("TZID").is_some_and(|id| bare(id) == want))
+        .copied()
+}
+
+/// A TZID that names an IANA zone (`Europe/Berlin`, `America/Argentina/Salta`,
+/// `UTC`), for the app's zone database. Outlook's Windows names
+/// (`W. Europe Standard Time`) don't look like one.
+fn looks_iana(tzid: &str) -> bool {
+    let plain = matches!(tzid, "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT");
+    let path = tzid.contains('/')
+        && tzid.len() <= 64
+        && tzid.starts_with(|c: char| c.is_ascii_alphabetic())
+        && tzid.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        });
+    plain || path
+}
+
+/// The longest [`Invite::occurrence`].
+pub const MAX_OCCURRENCE_KEY_BYTES: usize = 512;
+
+/// The normalised form of a RECURRENCE-ID, so a key stays the same whatever
+/// parameter order, case or folding the organizer's client used.
+fn occurrence_key(p: &Property) -> Option<String> {
+    let mut key = match raw_time(p)? {
+        RawTime::Utc(t) => format!("{t}Z"),
+        RawTime::Local(t, None) => t.to_string(),
+        RawTime::Local(t, Some(tzid)) => format!("{t};TZID={tzid}"),
+        RawTime::Day(d) => d.to_string(),
+    };
+    if let Some(range) = p.param("RANGE") {
+        key.push_str(";RANGE=");
+        key.push_str(&range.trim().to_ascii_uppercase());
+    }
+    (key.len() <= MAX_OCCURRENCE_KEY_BYTES && !key.chars().any(char::is_control)).then_some(key)
+}
+
+/// What a DTSTART, DTEND or RECURRENCE-ID value says.
+enum RawTime {
+    Utc(LocalDateTime),
+    Local(LocalDateTime, Option<String>),
+    Day(Date),
+}
+
+fn raw_time(p: &Property) -> Option<RawTime> {
+    let value = p.value.trim();
+    let is_date = p
+        .param("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        || value.len() == 8;
+    if is_date {
+        return Date::parse(value).map(RawTime::Day);
+    }
+    if let Some(utc) = value.strip_suffix(['Z', 'z']) {
+        return LocalDateTime::parse(utc).map(RawTime::Utc);
+    }
+    let local = LocalDateTime::parse(value)?;
+    // Some writers put a leading `/` on a globally unique TZID (§3.2.19).
+    let tzid = p
+        .param("TZID")
+        .map(|t| t.trim().trim_start_matches('/').to_owned())
+        .filter(|t| !t.is_empty());
+    Some(RawTime::Local(local, tzid))
+}
+
+fn resolve(raw: RawTime, timezones: &[&Component]) -> EventTime {
+    match raw {
+        RawTime::Utc(t) => EventTime::Utc { epoch: t.seconds() },
+        RawTime::Day(d) => EventTime::AllDay {
+            date: d.to_string(),
+        },
+        RawTime::Local(t, None) => EventTime::Floating {
+            local: t.to_string(),
+        },
+        RawTime::Local(t, Some(tzid)) => {
+            if !looks_iana(&tzid) {
+                let offset = find_timezone(timezones, &tzid).and_then(|tz| tz::offset_at(tz, t));
+                if let Some(seconds) = offset {
+                    return EventTime::Offset {
+                        local: t.to_string(),
+                        offset_minutes: seconds / 60,
+                        label: tzid,
+                    };
+                }
+            }
+            EventTime::Zoned {
+                local: t.to_string(),
+                tzid,
+            }
+        }
+    }
+}
+
+fn event_time(p: &Property, timezones: &[&Component]) -> Option<EventTime> {
+    raw_time(p).map(|raw| resolve(raw, timezones))
+}
+
+/// The start `p` moved on by `dur` (RFC 5545 §3.3.6): the days on the wall
+/// clock, then the hours, minutes and seconds in exact time, so a DST change
+/// in the zone's VTIMEZONE moves the end's wall-clock time. A zone the
+/// message doesn't describe is left to the app's zone database, and the
+/// exact part is added on the wall clock there.
+fn shifted_time(p: &Property, dur: time::Duration, timezones: &[&Component]) -> Option<EventTime> {
+    let wall =
+        |t: LocalDateTime, secs: i64| LocalDateTime::from_seconds(t.seconds().checked_add(secs)?);
+    let raw = match raw_time(p)? {
+        RawTime::Utc(t) => RawTime::Utc(wall(
+            t,
+            dur.days.checked_mul(time::DAY)?.checked_add(dur.seconds)?,
+        )?),
+        RawTime::Local(t, tzid) => {
+            let day_moved = wall(t, dur.days.checked_mul(time::DAY)?)?;
+            let naive = wall(day_moved, dur.seconds)?;
+            let zone = tzid.as_deref().and_then(|id| find_timezone(timezones, id));
+            let end = match zone {
+                Some(tz) if dur.seconds != 0 => {
+                    match (tz::offset_at(tz, day_moved), tz::offset_at(tz, naive)) {
+                        (Some(before), Some(after)) => wall(naive, i64::from(after - before))?,
+                        _ => naive,
+                    }
+                }
+                _ => naive,
+            };
+            RawTime::Local(end, tzid)
+        }
+        RawTime::Day(d) => RawTime::Day(Date::from_days(
+            d.days()
+                .checked_add(dur.days)?
+                .checked_add(dur.seconds.div_euclid(time::DAY))?,
+        )?),
+    };
+    Some(resolve(raw, timezones))
+}
+
+#[cfg(test)]
+mod tests;

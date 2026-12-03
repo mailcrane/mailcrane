@@ -15,6 +15,7 @@ target for 10 minutes and keeps the corpus between runs.
 | `sieve_response` | `mailcrane_sieve::parse_response`, over a stream of responses | `tests/fixtures/sieve/*.sieve` |
 | `pgp_key_parse` | `mailcrane_pgp::parse_keys`, then each key's info, armored export and a merge with itself | `tests/fixtures/pgp/*.asc` |
 | `pgp_mime_parse` | `mailcrane_mime::protected::protection` (PGP/MIME and inline PGP structure) | `tests/fixtures/pgp/*.eml` |
+| `ics_parse` | `mailcrane_mime::calendar::method_of` and `parse_invite`, then `reply_ics` for the first attendee | `tests/fixtures/calendar/*.ics` |
 
 ## Running a target
 

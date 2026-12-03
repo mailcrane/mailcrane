@@ -14,3 +14,23 @@ pub const MAX_PARTS: usize = 1000;
 /// At most this many Received and Authentication-Results headers are kept,
 /// topmost first.
 pub const MAX_TRACE_HEADERS: usize = 64;
+
+/// Largest calendar object (`text/calendar` part or `.ics` file) read for an
+/// invite (#263): 1 MiB. A real invite is a few KiB.
+pub const MAX_CALENDAR_BYTES: usize = 1024 * 1024;
+
+/// Longest unfolded content line in a calendar object, in octets.
+pub const MAX_CALENDAR_LINE_BYTES: usize = 10_000;
+
+/// Most content lines in one calendar object.
+pub const MAX_CALENDAR_PROPERTIES: usize = 5_000;
+
+/// Deepest nesting of components (`VCALENDAR` > `VTIMEZONE` > `DAYLIGHT` is
+/// three).
+pub const MAX_CALENDAR_DEPTH: usize = 4;
+
+/// Most `VEVENT`s in one calendar object.
+pub const MAX_CALENDAR_EVENTS: usize = 50;
+
+/// Longest `UID` kept, in octets; a longer one makes the invite unreadable.
+pub const MAX_CALENDAR_UID_BYTES: usize = 1024;

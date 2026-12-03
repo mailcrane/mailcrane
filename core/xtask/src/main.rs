@@ -886,7 +886,7 @@ fn target_dir(ctx: &Ctx) -> PathBuf {
 
 /// Fuzz targets in `core/fuzz/fuzz_targets/`, each with the fixture folder
 /// (under `tests/fixtures/`) and file extension its seed corpus comes from.
-const FUZZ_TARGETS: [(&str, &str, &str); 7] = [
+const FUZZ_TARGETS: [(&str, &str, &str); 8] = [
     ("mime_parse", "mime", "eml"),
     ("imap_response", "imap", "imap"),
     ("html_sanitize", "html", "html"),
@@ -894,6 +894,7 @@ const FUZZ_TARGETS: [(&str, &str, &str); 7] = [
     ("sieve_response", "sieve", "sieve"),
     ("pgp_key_parse", "pgp", "asc"),
     ("pgp_mime_parse", "pgp", "eml"),
+    ("ics_parse", "calendar", "ics"),
 ];
 
 /// `cargo xtask fuzz <target> [--seconds N]`. Seeds `core/fuzz/corpus/<target>/`

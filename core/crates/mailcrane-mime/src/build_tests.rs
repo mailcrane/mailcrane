@@ -25,6 +25,7 @@ fn draft() -> OutgoingMessage {
         is_draft: false,
         attachments: Vec::new(),
         rich: None,
+        calendar: None,
     }
 }
 
@@ -515,4 +516,89 @@ fn a_long_local_part_builds() {
     d.to = vec![addr(None, &long)];
     let raw = build_message(&d).expect("builds");
     assert!(String::from_utf8_lossy(&raw).contains(&long));
+}
+
+fn reply_ics() -> String {
+    "BEGIN:VCALENDAR\r\nPRODID:-//Mailcrane//Mailcrane//EN\r\nVERSION:2.0\r\nMETHOD:REPLY\r\n\
+BEGIN:VEVENT\r\nUID:u1@example.com\r\nDTSTAMP:20261203T120000Z\r\n\
+ORGANIZER:mailto:bob@example.net\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:ann@example.org\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n"
+        .to_owned()
+}
+
+#[test]
+fn calendar_part_goes_last_in_an_alternative() {
+    // RFC 6047 §2.4: a text/calendar part with a method parameter that
+    // matches METHOD; RFC 2046 §5.1.4: the richest version last.
+    for bad in ["reply\r\nX-Evil: 1", "", "\r\n", "re ply"] {
+        let d = OutgoingMessage {
+            calendar: Some(CalendarPart {
+                method: bad.into(),
+                ics: reply_ics(),
+            }),
+            ..draft()
+        };
+        assert_eq!(
+            build_with(&d, DATE, &RANDOM),
+            Err(BuildError::InvalidCalendarMethod),
+            "{bad:?}"
+        );
+    }
+    let d = OutgoingMessage {
+        calendar: Some(CalendarPart {
+            method: "reply".into(),
+            ics: reply_ics(),
+        }),
+        ..draft()
+    };
+    let bytes = build(&d);
+    assert_wire_format(&bytes);
+    let t = text(&bytes);
+    assert!(t.contains("Content-Type: multipart/alternative;"));
+    assert!(t.contains("text/calendar; charset=utf-8; method=REPLY"));
+    let plain_at = t.find("text/plain").expect("plain");
+    let cal_at = t.find("text/calendar").expect("calendar");
+    assert!(plain_at < cal_at);
+
+    let parsed = parse_message(&bytes).expect("parses");
+    assert_eq!(
+        parsed.text_plain.as_deref(),
+        Some("Hello Bob,\r\nsee you at noon.\r\n")
+    );
+    let invite = parsed.invite.expect("invite");
+    assert_eq!(invite.method, crate::calendar::Method::Reply);
+    assert_eq!(invite.uid, "u1@example.com");
+}
+
+#[test]
+fn calendar_part_with_rich_text_follows_the_html() {
+    let rich = crate::richtext::RichDoc::default();
+    let d = OutgoingMessage {
+        rich: Some(rich),
+        calendar: Some(CalendarPart {
+            method: "REPLY".into(),
+            ics: reply_ics(),
+        }),
+        ..draft()
+    };
+    let t = text(&build(&d));
+    let html_at = t.find("text/html").expect("html");
+    let cal_at = t.find("text/calendar").expect("calendar");
+    assert!(html_at < cal_at);
+    assert_eq!(
+        crate::imip_method(t.as_bytes()).ok().flatten().as_deref(),
+        Some("REPLY")
+    );
+}
+
+#[test]
+fn calendar_part_counts_toward_the_size_limit() {
+    let d = OutgoingMessage {
+        calendar: Some(CalendarPart {
+            method: "REPLY".into(),
+            ics: "x".repeat(MAX_BODY_BYTES + 1),
+        }),
+        ..draft()
+    };
+    assert_eq!(build_with(&d, DATE, &RANDOM), Err(BuildError::TooLarge));
 }

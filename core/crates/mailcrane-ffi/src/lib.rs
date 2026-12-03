@@ -16,6 +16,7 @@ pub mod actions;
 mod android_tls;
 pub mod attachments;
 pub mod autoconfig;
+pub mod calendar;
 pub mod compose;
 pub mod contacts;
 pub mod drafts;

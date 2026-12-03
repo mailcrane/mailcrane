@@ -398,3 +398,85 @@ fn html_body_with_an_attachment_previews_as_text() -> R {
     assert_eq!(m.attachments.len(), 1);
     Ok(())
 }
+
+// --- Calendar invites (#263) ---
+
+#[test]
+fn imip_invite_is_read_from_its_calendar_part() -> R {
+    let m = load("invite-request.eml")?;
+    let invite = m.invite.ok_or("no invite")?;
+    assert_eq!(invite.method, mailcrane_mime::calendar::Method::Request);
+    assert_eq!(invite.uid, "7kq3h1example0abc@example.com");
+    assert_eq!(invite.summary.as_deref(), Some("Team sync"));
+    // The calendar part isn't body text.
+    assert!(!plain(&load("invite-request.eml")?).contains("BEGIN:VCALENDAR"));
+    Ok(())
+}
+
+#[test]
+fn attached_ics_file_is_read_without_a_method_parameter() -> R {
+    // Sent as application/octet-stream named meeting.ics, base64.
+    let m = load("invite-ics-attachment.eml")?;
+    let invite = m.invite.ok_or("no invite")?;
+    assert_eq!(invite.method, mailcrane_mime::calendar::Method::Request);
+    assert_eq!(invite.sequence, 2);
+    assert_eq!(
+        invite.start,
+        Some(mailcrane_mime::calendar::EventTime::Offset {
+            local: "2026-07-15T14:00:00".into(),
+            offset_minutes: 120,
+            label: "W. Europe Standard Time".into()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn cancellation_is_read() -> R {
+    let m = load("invite-cancel.eml")?;
+    let invite = m.invite.ok_or("no invite")?;
+    assert_eq!(invite.method, mailcrane_mime::calendar::Method::Cancel);
+    assert!(invite.cancelled);
+    Ok(())
+}
+
+#[test]
+fn imip_method_names_the_calendar_parts_method() -> R {
+    let path = |n: &str| {
+        format!(
+            "{}/../../../tests/fixtures/mime/{n}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    };
+    let request = std::fs::read(path("invite-request.eml"))?;
+    assert_eq!(
+        mailcrane_mime::imip_method(&request)?.as_deref(),
+        Some("REQUEST")
+    );
+    let attached = std::fs::read(path("invite-ics-attachment.eml"))?;
+    assert_eq!(mailcrane_mime::imip_method(&attached)?, None);
+    Ok(())
+}
+
+#[test]
+fn mail_without_a_calendar_has_no_invite() -> R {
+    assert!(load("multipart-mixed-pdf.eml")?.invite.is_none());
+    assert!(load("nested-rfc822.eml")?.invite.is_none());
+    Ok(())
+}
+
+#[test]
+fn invite_inside_a_forwarded_message_is_not_this_messages_invite() -> R {
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/invite-request.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let inner = std::fs::read_to_string(path)?;
+    let outer = format!(
+        "From: a@example.org\r\nTo: b@example.org\r\nSubject: Fwd\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"o\"\r\n\r\n--o\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\
+--o\r\nContent-Type: message/rfc822\r\n\r\n{inner}\r\n--o--\r\n"
+    );
+    assert!(parse_message(outer.as_bytes())?.invite.is_none());
+    Ok(())
+}

@@ -131,4 +131,6 @@ pub struct ParsedMessage {
     pub attachments: Vec<AttachmentInfo>,
     /// First ~200 characters of readable text, whitespace collapsed.
     pub snippet: String,
+    /// The calendar invite the message carries, if any (#263).
+    pub invite: Option<crate::calendar::Invite>,
 }

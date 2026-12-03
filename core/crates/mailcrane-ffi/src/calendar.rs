@@ -1,0 +1,289 @@
+//! Calendar invites (#263): the invite card on `MessageDetail`, and the
+//! Accept, Maybe and Decline replies. Every string from the invite goes
+//! through `display_line` (one line, no bidi controls). Nothing of it is
+//! logged.
+
+use mailcrane_core::calendar::{self as core, InviteError};
+use mailcrane_core::compose::SendError;
+use mailcrane_mime::calendar as mime;
+use mailcrane_store::{InviteReplyState, MessageId, OutboxId, Store};
+
+use crate::actions::now;
+use crate::messages::display_line;
+
+/// What the invite asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InviteMethod {
+    /// An invitation (or an update to one) to answer.
+    Request,
+    /// The organizer cancelled the event: "This event was cancelled".
+    Cancel,
+    /// Someone's answer to an invitation.
+    Reply,
+    /// A counter-proposal (not answered here).
+    Counter,
+    /// The event, published for information.
+    Publish,
+}
+
+impl From<mime::Method> for InviteMethod {
+    fn from(m: mime::Method) -> Self {
+        match m {
+            mime::Method::Request => Self::Request,
+            mime::Method::Cancel => Self::Cancel,
+            mime::Method::Reply => Self::Reply,
+            mime::Method::Counter => Self::Counter,
+            mime::Method::Publish => Self::Publish,
+        }
+    }
+}
+
+/// An answer to an invite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InviteAnswer {
+    Accepted,
+    /// "Maybe".
+    Tentative,
+    Declined,
+}
+
+impl From<InviteAnswer> for mailcrane_store::InviteAnswer {
+    fn from(a: InviteAnswer) -> Self {
+        match a {
+            InviteAnswer::Accepted => Self::Accepted,
+            InviteAnswer::Tentative => Self::Tentative,
+            InviteAnswer::Declined => Self::Declined,
+        }
+    }
+}
+
+impl From<mailcrane_store::InviteAnswer> for InviteAnswer {
+    fn from(a: mailcrane_store::InviteAnswer) -> Self {
+        match a {
+            mailcrane_store::InviteAnswer::Accepted => Self::Accepted,
+            mailcrane_store::InviteAnswer::Tentative => Self::Tentative,
+            mailcrane_store::InviteAnswer::Declined => Self::Declined,
+        }
+    }
+}
+
+/// When the event starts or ends. Local times are ISO 8601 without an
+/// offset (`2026-12-10T09:00:00`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum EventTime {
+    /// A UTC instant.
+    Utc { epoch_seconds: i64 },
+    /// A wall-clock time in IANA zone `tzid`, for the app's zone database
+    /// to resolve; if it doesn't know the zone, show the time as given.
+    Zoned { local: String, tzid: String },
+    /// A wall-clock time at a fixed offset the invite's own time zone gave;
+    /// `label` is that zone's name as the invite wrote it.
+    Offset {
+        local: String,
+        offset_minutes: i32,
+        label: String,
+    },
+    /// The same clock time wherever the reader is.
+    Floating { local: String },
+    /// A whole day (`2026-12-10`).
+    AllDay { date: String },
+}
+
+impl From<mime::EventTime> for EventTime {
+    fn from(t: mime::EventTime) -> Self {
+        match t {
+            mime::EventTime::Utc { epoch } => Self::Utc {
+                epoch_seconds: epoch,
+            },
+            mime::EventTime::Zoned { local, tzid } => Self::Zoned {
+                local: display_line(&local),
+                tzid: display_line(&tzid),
+            },
+            mime::EventTime::Offset {
+                local,
+                offset_minutes,
+                label,
+            } => Self::Offset {
+                local: display_line(&local),
+                offset_minutes,
+                label: display_line(&label),
+            },
+            mime::EventTime::Floating { local } => Self::Floating {
+                local: display_line(&local),
+            },
+            mime::EventTime::AllDay { date } => Self::AllDay {
+                date: display_line(&date),
+            },
+        }
+    }
+}
+
+/// The invite's organizer.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InvitePerson {
+    /// Empty if the invite gives no name.
+    pub name: String,
+    pub email: String,
+}
+
+/// The invite card at the top of a message.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InviteCard {
+    pub method: InviteMethod,
+    /// Empty if the invite has no title.
+    pub title: String,
+    /// Empty if the invite gives no place.
+    pub location: String,
+    pub start: Option<EventTime>,
+    pub end: Option<EventTime>,
+    pub organizer: Option<InvitePerson>,
+    /// How the event repeats, as the RRULE's FREQ keyword (`DAILY`,
+    /// `WEEKLY`, `MONTHLY`, `YEARLY`, …), for the app to word; `None` if
+    /// it doesn't.
+    pub recurrence: Option<String>,
+    /// About one changed occurrence of a repeating event.
+    pub changed_occurrence: bool,
+    /// The event was cancelled (a CANCEL, or a cancelled status): show
+    /// "This event was cancelled" and no buttons.
+    pub cancelled: bool,
+    /// The account's address is among the attendees. When it isn't, the
+    /// card says so instead of offering the buttons.
+    pub is_attendee: bool,
+    /// Offer Accept, Maybe and Decline.
+    pub can_reply: bool,
+    /// The answer given to this version of the invite, being sent or sent.
+    pub my_answer: Option<InviteAnswer>,
+    /// `my_answer` has been sent (rather than waiting in the outbox).
+    pub answer_sent: bool,
+}
+
+impl From<core::InviteState> for InviteCard {
+    fn from(s: core::InviteState) -> Self {
+        let i = s.invite;
+        Self {
+            method: i.method.into(),
+            title: display_line(i.summary.as_deref().unwrap_or_default()),
+            location: display_line(i.location.as_deref().unwrap_or_default()),
+            start: i.start.map(Into::into),
+            end: i.end.map(Into::into),
+            organizer: i.organizer.map(|o| InvitePerson {
+                name: display_line(o.name.as_deref().unwrap_or_default()),
+                email: display_line(&o.address),
+            }),
+            recurrence: i.recurrence.as_deref().map(display_line),
+            changed_occurrence: i.changed_occurrence,
+            cancelled: i.cancelled || i.method == mime::Method::Cancel,
+            is_attendee: s.is_attendee,
+            can_reply: s.can_reply,
+            my_answer: s.my_answer.as_ref().map(|r| r.answer.into()),
+            answer_sent: s
+                .my_answer
+                .is_some_and(|r| r.state == InviteReplyState::Sent),
+        }
+    }
+}
+
+/// Why answering an invite failed. Nothing was sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum InviteFailure {
+    /// The message, its body or the invite is gone.
+    #[error("no invite")]
+    NotFound,
+    /// The invite can't be answered (cancelled, or not a request).
+    #[error("the invite can't be answered")]
+    NotAnswerable,
+    /// The account isn't among the attendees: "You aren't on this
+    /// invite's guest list".
+    #[error("not an attendee")]
+    NotAnAttendee,
+    /// The invite has no organizer, or the organizer's address is invalid.
+    #[error("no organizer to answer")]
+    NoOrganizer,
+    /// Already answered: undo the reply first.
+    #[error("already answered")]
+    AlreadyAnswered,
+    /// The reply to an earlier version is being sent: try again in a moment.
+    #[error("an earlier reply is being sent")]
+    EarlierReplySending,
+    /// The account's own address is invalid.
+    #[error("the account's address is invalid")]
+    InvalidSender,
+    /// The reply couldn't be built for another reason (too large, clock).
+    #[error("the reply could not be built")]
+    NotBuilt,
+    /// The database failed.
+    #[error("storage failure")]
+    Storage,
+}
+
+impl From<InviteError> for InviteFailure {
+    fn from(e: InviteError) -> Self {
+        match e {
+            InviteError::NotFound => Self::NotFound,
+            InviteError::NotAnswerable => Self::NotAnswerable,
+            InviteError::NotAnAttendee => Self::NotAnAttendee,
+            InviteError::NoOrganizer => Self::NoOrganizer,
+            InviteError::AlreadyAnswered => Self::AlreadyAnswered,
+            InviteError::EarlierReplySending => Self::EarlierReplySending,
+            InviteError::Build(e) => match e {
+                SendError::Storage => Self::Storage,
+                SendError::AccountNotFound => Self::NotFound,
+                // The organizer is the only recipient.
+                SendError::InvalidRecipients(_)
+                | SendError::NoRecipients
+                | SendError::TooManyRecipients => Self::NoOrganizer,
+                SendError::InvalidSender => Self::InvalidSender,
+                _ => Self::NotBuilt,
+            },
+            InviteError::Store(_) => Self::Storage,
+        }
+    }
+}
+
+/// The card for an invite parsed from a message of `account`.
+pub(crate) fn card_for(
+    store: &Store,
+    account: mailcrane_store::AccountId,
+    invite: mime::Invite,
+) -> Result<Option<InviteCard>, mailcrane_store::StoreError> {
+    Ok(core::invite_state_for(store, account, invite)?.map(Into::into))
+}
+
+/// Answers the invite in message `message_id`: queues the iMIP reply to
+/// the organizer, sent after `delay_secs` (0: at once; the undo window
+/// otherwise). `text` is the reply's subject and text part, worded by the
+/// app ("Accepted: Team sync"). Returns the outbox id for
+/// [`undo_invite_reply`]. Refused, with nothing sent, when the account
+/// isn't among the attendees.
+#[uniffi::export]
+pub fn reply_to_invite(
+    db_path: String,
+    message_id: i64,
+    answer: InviteAnswer,
+    text: String,
+    delay_secs: u32,
+) -> Result<i64, InviteFailure> {
+    let store = Store::open(&db_path).map_err(|_| InviteFailure::Storage)?;
+    let now = now();
+    let id = core::reply(
+        &store,
+        MessageId(message_id),
+        answer.into(),
+        &text,
+        now.saturating_add(i64::from(delay_secs)),
+        now,
+    )?;
+    Ok(id.0)
+}
+
+/// Undo for a reply: takes it back out of the outbox if it hasn't started
+/// sending, and the card offers its buttons again. `false` if it's too
+/// late.
+#[uniffi::export]
+pub fn undo_invite_reply(db_path: String, outbox_id: i64) -> Result<bool, InviteFailure> {
+    let store = Store::open(&db_path).map_err(|_| InviteFailure::Storage)?;
+    core::undo_reply(&store, OutboxId(outbox_id)).map_err(|_| InviteFailure::Storage)
+}
+
+#[cfg(test)]
+mod tests;
