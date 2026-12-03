@@ -267,7 +267,7 @@ line two
     fn undo_send_keeps_every_compose_field() {
         let (_dir, path, account) = setup();
         let draft = full(account);
-        let outbox = crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 30, None)
+        let outbox = crate::outbox::enqueue_with_delay(path.clone(), draft.clone(), 3_600, None)
             .expect("queued");
         let crate::outbox::UndoSendOutcome::Draft { draft_id } =
             crate::outbox::undo_send(path.clone(), outbox).expect("undo")

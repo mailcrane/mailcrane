@@ -398,6 +398,34 @@ struct LiveThread {
     stopping: bool,
 }
 
+/// The time the Undo hold is measured on (#1389): the wall clock, read
+/// afresh on each call, unless a test set [`SyncEngine::set_clock_ms`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    ms: Option<i64>,
+}
+
+impl Clock {
+    /// Unix milliseconds now.
+    pub(crate) fn now_ms(self) -> i64 {
+        #[cfg(test)]
+        if let Some(ms) = self.ms {
+            return ms;
+        }
+        crate::actions::now_ms()
+    }
+
+    /// Unix seconds now.
+    pub(crate) fn now(self) -> i64 {
+        #[cfg(test)]
+        if let Some(ms) = self.ms {
+            return ms.div_euclid(1000);
+        }
+        crate::actions::now()
+    }
+}
+
 /// Syncs folders of the accounts in one database. Calls are blocking: call
 /// them from a background thread or dispatcher. Calls for one account run
 /// one at a time; different accounts run side by side, so a slow or hung
@@ -431,6 +459,10 @@ pub struct SyncEngine {
     /// (#490).
     #[cfg(test)]
     pub(crate) job_threads_fail: std::sync::atomic::AtomicBool,
+    /// The time the Undo hold is measured on, in Unix ms, when a test sets
+    /// it ([`Self::set_clock_ms`], #1389); `None` reads the wall clock.
+    #[cfg(test)]
+    clock_ms: Mutex<Option<i64>>,
 }
 
 #[uniffi::export]
@@ -454,6 +486,8 @@ impl SyncEngine {
             urgent_at_open: Mutex::new(Vec::new()),
             #[cfg(test)]
             job_threads_fail: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            clock_ms: Mutex::new(None),
         })
     }
 
@@ -993,6 +1027,35 @@ impl SyncEngine {
             .map_err(|_| failed(events::SyncErrorKind::Storage))
     }
 
+    /// Sets the time the Undo hold is measured on (#1389), in Unix ms, so a
+    /// test doesn't depend on how slow its runner is; `None` goes back to
+    /// the wall clock. Per engine, so tests running in parallel don't share it.
+    #[cfg(test)]
+    pub(crate) fn set_clock_ms(&self, ms: Option<i64>) {
+        *self.clock_ms.lock().unwrap_or_else(|p| p.into_inner()) = ms;
+    }
+
+    /// The clock the Undo hold is measured on: the wall clock, or the
+    /// test's ([`Self::set_clock_ms`], #1389). [`Clock`] is `Copy`, so a job
+    /// can take it along and still read the time when each step starts.
+    pub(crate) fn clock(&self) -> Clock {
+        Clock {
+            #[cfg(test)]
+            ms: *self.clock_ms.lock().unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+
+    /// Unix milliseconds now, on [`Self::clock`].
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.clock().now_ms()
+    }
+
+    /// Unix seconds now, on [`Self::clock`]: what queued actions' due times
+    /// are compared with.
+    pub(crate) fn now(&self) -> i64 {
+        self.clock().now()
+    }
+
     /// [`SyncEngine::sync_folder`] without the background downloads.
     fn sync_folder_now(&self, folder_id: i64) -> Result<u32, SyncFailure> {
         let account = self.folder_account(FolderId(folder_id))?;
@@ -1000,10 +1063,11 @@ impl SyncEngine {
         if self.is_local(account)? {
             return Ok(0);
         }
+        let clock = self.clock();
         if let Some(r) = self.run_jmap(account, |s| {
             Box::pin(async move {
                 // Queued actions first, so the server's flags already include them.
-                let _ = s.replay_actions(crate::actions::now()).await;
+                let _ = s.replay_actions(clock.now()).await;
                 s.sync_folder(FolderId(folder_id)).await
             })
         }) {
@@ -1110,7 +1174,7 @@ impl SyncEngine {
                     &mut session,
                     &listener,
                     account,
-                    crate::actions::now(),
+                    self.now(),
                 )
                 .await;
             }
@@ -1135,6 +1199,7 @@ impl SyncEngine {
                         account,
                         &login,
                         &dns,
+                        // Not the Undo hold: the wall clock, even under a test clock.
                         crate::actions::now(),
                     )
                     .await;
@@ -1143,7 +1208,7 @@ impl SyncEngine {
             // Rules on new inbox mail (M4-09), then their actions go out in
             // this session. A failure only leaves them for the next sync.
             if result.is_ok() {
-                let now = crate::actions::now();
+                let now = self.now();
                 if mailcrane_core::rules::apply_new(&store, account, now, &listener).is_ok() {
                     let _ = mailcrane_core::actions::replay(
                         &store,
