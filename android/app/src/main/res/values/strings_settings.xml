@@ -19,4 +19,12 @@
         <item quantity="one">Forgot %d downloaded message body.</item>
         <item quantity="other">Forgot %d downloaded message bodies.</item>
     </plurals>
+    <!-- #1369: asked before a rule runs on the inbox. The body counts messages the rule matches, not changes. -->
+    <string name="rules_run_confirm_title">Run this rule now?</string>
+    <plurals name="rules_run_confirm_body">
+        <item quantity="one">“%1$s” matches %2$d message in Inbox. Run it on that message now?</item>
+        <item quantity="other">“%1$s” matches %2$d messages in Inbox. Run it on them now?</item>
+    </plurals>
+    <string name="rules_run_confirm">Run</string>
+    <string name="rules_run_none">No messages in Inbox match this rule.</string>
 </resources>
