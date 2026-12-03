@@ -566,10 +566,12 @@ const PROPTEST_SEED_VAR: &str = "PROPTEST_RNG_SEED";
 const PROPTEST_SEED: &str = "1311";
 
 /// The seed to set for the test step: [`PROPTEST_SEED`], unless the caller
-/// set one. An empty value counts as unset, as proptest ignores it.
+/// set one. A value that isn't a `u64` counts as unset, the empty one
+/// included: proptest only warns about it and takes a random seed (#1329
+/// review).
 fn pinned_seed(current: Option<&OsStr>) -> Option<&'static str> {
-    match current {
-        Some(seed) if !seed.is_empty() => None,
+    match current.and_then(OsStr::to_str).map(str::parse::<u64>) {
+        Some(Ok(_)) => None,
         _ => Some(PROPTEST_SEED),
     }
 }
@@ -578,6 +580,11 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
     let seed = pinned_seed(env::var_os(PROPTEST_SEED_VAR).as_deref());
     let env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
     match seed {
+        Some(s) if env::var_os(PROPTEST_SEED_VAR).is_some_and(|v| !v.is_empty()) => {
+            say(format_args!(
+                "{PROPTEST_SEED_VAR} isn't a u64 seed; proptest seed {s}, pinned (#1311)"
+            ));
+        }
         Some(s) => say(format_args!(
             "proptest seed {s}, pinned (#1311); set {PROPTEST_SEED_VAR} for another"
         )),
@@ -1169,6 +1176,10 @@ mod tests {
         assert_eq!(pinned_seed(None), Some(PROPTEST_SEED));
         assert_eq!(pinned_seed(Some(OsStr::new(""))), Some(PROPTEST_SEED));
         assert_eq!(pinned_seed(Some(OsStr::new("42"))), None);
+        // proptest would warn and take a random seed for these.
+        assert_eq!(pinned_seed(Some(OsStr::new("0x529"))), Some(PROPTEST_SEED));
+        assert_eq!(pinned_seed(Some(OsStr::new(" 42"))), Some(PROPTEST_SEED));
+        assert_eq!(pinned_seed(Some(OsStr::new("-1"))), Some(PROPTEST_SEED));
         assert!(PROPTEST_SEED.parse::<u64>().is_ok());
     }
 
