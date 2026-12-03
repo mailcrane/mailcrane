@@ -60,20 +60,101 @@ private val RISKY_EXTENSIONS =
         "reg",
     )
 
-/** Whether opening [name] (or a file of [mimeType]) should be confirmed first. */
+/** Active types a viewer may run (scripts, or HTML that a browser renders); opening them asks first. */
+private val RISKY_MIME_TYPES =
+    setOf(
+        "application/vnd.android.package-archive",
+        "application/x-msdownload",
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+    )
+
+/**
+ * The core's `is_invisible` (`mailcrane-mime/src/filename.rs`), which `safe_filename` drops: format
+ * characters such as the bidi controls and zero-width characters, then blank fillers. Listed here as
+ * well as checked by type, so a phone whose Unicode tables are older than the core's misses none.
+ */
+private val INVISIBLE =
+    listOf(
+        0xAD..0xAD,
+        0x600..0x605,
+        0x61C..0x61C,
+        0x6DD..0x6DD,
+        0x70F..0x70F,
+        0x890..0x891,
+        0x8E2..0x8E2,
+        0x180E..0x180E,
+        0x200B..0x200F,
+        0x202A..0x202E,
+        0x2060..0x2064,
+        0x2066..0x206F,
+        0xFEFF..0xFEFF,
+        0xFFF9..0xFFFB,
+        0x110BD..0x110BD,
+        0x110CD..0x110CD,
+        0x13430..0x1343F,
+        0x1BCA0..0x1BCA3,
+        0x1D173..0x1D17A,
+        0xE0001..0xE0001,
+        0xE0020..0xE007F,
+        0x34F..0x34F,
+        0x115F..0x1160,
+        0x2800..0x2800,
+        0x3164..0x3164,
+        0xFFA0..0xFFA0,
+    )
+
+/** Whether `safe_filename` drops code point [cp] from a name. */
+private fun droppedFromName(cp: Int): Boolean =
+    Character.isISOControl(cp) ||
+        Character.getType(cp) == Character.FORMAT.toInt() ||
+        INVISIBLE.any { cp in it } ||
+        (cp < 0x80 && cp.toChar() in "<>:\"|?*")
+
+/**
+ * The extension [name] gets on disk. The core's `safe_filename` (which names the saved file) drops
+ * control and invisible characters and `< > : " | ? *`, and trims trailing dots and blanks, so
+ * `update.apk.` and `update.ap<U+200B>k` are both saved as `update.apk` (#1258). Dropping more here
+ * than the core does only makes the check stricter, never weaker.
+ */
+private fun extensionOnDisk(name: String): String {
+    val last = name.substringAfterLast('/').substringAfterLast('\\')
+    val cleaned = StringBuilder()
+    var i = 0
+    while (i < last.length) {
+        val cp = last.codePointAt(i)
+        if (!droppedFromName(cp)) cleaned.appendCodePoint(cp)
+        i += Character.charCount(cp)
+    }
+    return cleaned
+        .toString()
+        .trimEnd { it == '.' || it.isWhitespace() }
+        .substringAfterLast('.', "")
+        .lowercase()
+}
+
+/** Whether opening a file called [name] (or of [mimeType]) should be confirmed first. */
 fun isRiskyAttachment(
     name: String,
     mimeType: String,
 ): Boolean {
-    val ext = name.substringAfterLast('.', "").lowercase()
-    val type = mimeType.lowercase()
-    return ext in RISKY_EXTENSIONS ||
-        type == "application/vnd.android.package-archive" ||
-        type == "text/html" ||
-        type == "image/svg+xml" ||
-        type.contains("javascript") ||
-        type == "application/x-msdownload"
+    val type = mimeType.substringBefore(';').trim().lowercase()
+    return extensionOnDisk(name) in RISKY_EXTENSIONS ||
+        type in RISKY_MIME_TYPES ||
+        type.contains("javascript")
 }
+
+/**
+ * Whether opening an attachment asks first (#1258). [savedName] is the name the core wrote the file
+ * under, the one the opening app sees. The sender's [name] still counts: cleaning can also remove an
+ * extension (`.html` is saved as `html`).
+ */
+fun asksBeforeOpening(
+    name: String,
+    savedName: String,
+    mimeType: String,
+): Boolean = isRiskyAttachment(savedName, mimeType) || isRiskyAttachment(name, mimeType)
 
 /** Opens [file] in another app through the file provider. Returns false if no app can open it. */
 fun openAttachment(

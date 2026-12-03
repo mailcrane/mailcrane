@@ -16,4 +16,40 @@ class AttachmentFilesTest {
             assertFalse(name, isRiskyAttachment(name, "application/pdf"))
         }
     }
+
+    @Test
+    fun theCheckSeesTheNameTheFileIsSavedUnder() {
+        // #1258: safe_filename saves each of these as a risky name, so each must ask first.
+        val saved =
+            listOf(
+                "update.apk.",
+                "update.ap\u200Bk",
+                "page.html ",
+                "page.svg. . ",
+                "update.ap?k",
+                "update.ap\r\nk",
+                "dir/update.apk.",
+                // A tag character (U+E0020), outside the BMP.
+                "update.ap\uDB40\uDC20k",
+            )
+        for (name in saved) {
+            assertTrue(name, isRiskyAttachment(name, "application/octet-stream"))
+        }
+        assertTrue(isRiskyAttachment("a.pdf", "application/xhtml+xml"))
+        assertTrue(isRiskyAttachment("a.pdf", "Application/XHTML+XML; charset=utf-8"))
+        assertTrue(isRiskyAttachment("a.pdf", "text/html; charset=utf-8"))
+        // Still harmless: dots and blanks inside the name don't make an extension.
+        for (name in listOf("report.pdf.", "notes. txt", "archive.tar.gz ")) {
+            assertFalse(name, isRiskyAttachment(name, "application/pdf"))
+        }
+    }
+
+    @Test
+    fun theSendersNameStillCountsWhenCleaningDropsTheExtension() {
+        // `.html` is saved as `html`: no extension on disk, but the sender called it HTML.
+        assertTrue(asksBeforeOpening(".html", "html", "application/octet-stream"))
+        assertTrue(asksBeforeOpening("update.apk.", "update.apk", "application/octet-stream"))
+        assertTrue(asksBeforeOpening("a.pdf", "a.pdf", "application/xhtml+xml"))
+        assertFalse(asksBeforeOpening("report.pdf", "report.pdf", "application/pdf"))
+    }
 }
