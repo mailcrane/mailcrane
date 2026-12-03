@@ -398,6 +398,34 @@ struct LiveThread {
     stopping: bool,
 }
 
+/// The time the Undo hold is measured on (#1389): the wall clock, read
+/// afresh on each call, unless a test set [`SyncEngine::set_clock_ms`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clock {
+    #[cfg(test)]
+    ms: Option<i64>,
+}
+
+impl Clock {
+    /// Unix milliseconds now.
+    pub(crate) fn now_ms(self) -> i64 {
+        #[cfg(test)]
+        if let Some(ms) = self.ms {
+            return ms;
+        }
+        crate::actions::now_ms()
+    }
+
+    /// Unix seconds now.
+    pub(crate) fn now(self) -> i64 {
+        #[cfg(test)]
+        if let Some(ms) = self.ms {
+            return ms.div_euclid(1000);
+        }
+        crate::actions::now()
+    }
+}
+
 /// Syncs folders of the accounts in one database. Calls are blocking: call
 /// them from a background thread or dispatcher. Calls for one account run
 /// one at a time; different accounts run side by side, so a slow or hung
@@ -1007,24 +1035,25 @@ impl SyncEngine {
         *self.clock_ms.lock().unwrap_or_else(|p| p.into_inner()) = ms;
     }
 
-    /// Unix milliseconds now, for the Undo hold: the wall clock, or the
-    /// test's ([`Self::set_clock_ms`], #1389).
-    pub(crate) fn now_ms(&self) -> i64 {
-        #[cfg(test)]
-        if let Some(ms) = *self.clock_ms.lock().unwrap_or_else(|p| p.into_inner()) {
-            return ms;
+    /// The clock the Undo hold is measured on: the wall clock, or the
+    /// test's ([`Self::set_clock_ms`], #1389). [`Clock`] is `Copy`, so a job
+    /// can take it along and still read the time when each step starts.
+    pub(crate) fn clock(&self) -> Clock {
+        Clock {
+            #[cfg(test)]
+            ms: *self.clock_ms.lock().unwrap_or_else(|p| p.into_inner()),
         }
-        crate::actions::now_ms()
     }
 
-    /// Unix seconds now, on the same clock as [`Self::now_ms`]: what queued
-    /// actions' due times are compared with.
+    /// Unix milliseconds now, on [`Self::clock`].
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.clock().now_ms()
+    }
+
+    /// Unix seconds now, on [`Self::clock`]: what queued actions' due times
+    /// are compared with.
     pub(crate) fn now(&self) -> i64 {
-        #[cfg(test)]
-        if let Some(ms) = *self.clock_ms.lock().unwrap_or_else(|p| p.into_inner()) {
-            return ms.div_euclid(1000);
-        }
-        crate::actions::now()
+        self.clock().now()
     }
 
     /// [`SyncEngine::sync_folder`] without the background downloads.
@@ -1034,11 +1063,11 @@ impl SyncEngine {
         if self.is_local(account)? {
             return Ok(0);
         }
-        let now = self.now();
+        let clock = self.clock();
         if let Some(r) = self.run_jmap(account, |s| {
             Box::pin(async move {
                 // Queued actions first, so the server's flags already include them.
-                let _ = s.replay_actions(now).await;
+                let _ = s.replay_actions(clock.now()).await;
                 s.sync_folder(FolderId(folder_id)).await
             })
         }) {
@@ -1170,6 +1199,7 @@ impl SyncEngine {
                         account,
                         &login,
                         &dns,
+                        // Not the Undo hold: the wall clock, even under a test clock.
                         crate::actions::now(),
                     )
                     .await;

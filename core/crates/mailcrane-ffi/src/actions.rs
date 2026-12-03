@@ -274,8 +274,8 @@ fn expand(
     Ok(ids)
 }
 
-/// Unix seconds now. A clock before 1970 counts as 0; it only delays retries.
-/// Unix milliseconds, for the Undo hold (#644 review).
+/// Unix milliseconds, for the Undo hold (#644 review). A clock before 1970
+/// counts as 0.
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -283,6 +283,7 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Unix seconds now. A clock before 1970 counts as 0; it only delays retries.
 pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -305,7 +306,7 @@ impl SyncEngine {
         let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
         let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
         let listener = ListenerAdapter(self.listener.clone());
-        let applied = actions::apply_action(&store, &ids, action.into(), now(), &listener)?;
+        let applied = actions::apply_action(&store, &ids, action.into(), self.now(), &listener)?;
         Ok(applied.filter(|a| a.queued).map(|a| a.account.0))
     }
 
@@ -385,7 +386,8 @@ impl SyncEngine {
         let store = self.open_store().map_err(|_| ActionFailure::Storage)?;
         let ids = expand(&store, selection)?;
         let listener = ListenerAdapter(self.listener.clone());
-        let applied = actions::apply_bulk_action(&store, &ids, action.into(), now(), &listener)?;
+        let applied =
+            actions::apply_bulk_action(&store, &ids, action.into(), self.now(), &listener)?;
         Ok(BulkApplied {
             account_ids: applied.accounts.into_iter().map(|a| a.0).collect(),
             message_ids: applied.messages.into_iter().map(|m| m.0).collect(),
@@ -496,30 +498,37 @@ impl SyncEngine {
         if ops == 0 && drafts == 0 {
             return Ok(0);
         }
-        // Read once, on the engine's clock (#1389): what's due is compared with it.
-        let now = self.now();
+        // On the engine's clock (#1389), read as each step starts.
+        let clock = self.clock();
         // JMAP accounts (M3-04): actions only. Drafts stay on this device and
         // snoozes are local until JMAP gets its own way to share them.
         if let Some(r) = self.run_jmap(account, |s| {
-            Box::pin(async move { s.replay_actions(now).await.map(|r| r.remaining) })
+            Box::pin(async move { s.replay_actions(clock.now()).await.map(|r| r.remaining) })
         }) {
             return r.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         }
         let remaining = self.with_session(account, |store, session, listener| {
             Box::pin(async move {
-                let replayed = actions::replay(store, session, listener, account, now).await?;
+                let replayed =
+                    actions::replay(store, session, listener, account, clock.now()).await?;
                 let uploaded =
-                    mailcrane_core::drafts::upload_drafts(store, session, account, now).await?;
+                    mailcrane_core::drafts::upload_drafts(store, session, account, clock.now())
+                        .await?;
                 let drafts_left = if uploaded.no_drafts_folder {
                     0
                 } else {
                     uploaded.remaining
                 };
                 let copies =
-                    mailcrane_core::outbox::save_sent_copies(store, session, account, now).await?;
+                    mailcrane_core::outbox::save_sent_copies(store, session, account, clock.now())
+                        .await?;
                 // Boxed: the snooze sync's future is large (#459 review).
                 let snoozes = Box::pin(mailcrane_core::snooze::sync_snoozes(
-                    store, session, listener, account, now,
+                    store,
+                    session,
+                    listener,
+                    account,
+                    clock.now(),
                 ))
                 .await?;
                 Ok(replayed
