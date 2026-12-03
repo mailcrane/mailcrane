@@ -665,12 +665,12 @@ impl<'a> JmapSyncer<'a> {
         if self.store.jmap_state(self.account, EMAIL)?.is_none() {
             let state =
                 mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await?;
-            // RFC 8620 §5.1 requires it: without one, no later sync could
-            // ask for changes, so the folder isn't marked synced either.
-            if state.is_empty() {
-                return Err(mailcrane_jmap::JmapError::Malformed.into());
+            // RFC 8620 §5.1 requires a state. A server that leaves it out
+            // here gets the one from the first batch in `store_into`, as
+            // before #1325: later, but better than none.
+            if !state.is_empty() {
+                self.store.set_jmap_state(self.account, EMAIL, &state)?;
             }
-            self.store.set_jmap_state(self.account, EMAIL, &state)?;
         }
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
@@ -711,7 +711,9 @@ impl<'a> JmapSyncer<'a> {
 
     /// Fetches `ids` and stores those still in `mailbox` into `folder`. One
     /// moved out since the query is left out (#1325): `Email/changes`
-    /// reports the move, and the folder it went to stores it.
+    /// reports the move, and the folder it went to stores it. An account
+    /// with no Email state yet takes the first batch's, for a server whose
+    /// `Email/get` for no ids gave none.
     async fn store_into(
         &mut self,
         folder: FolderId,
@@ -720,8 +722,11 @@ impl<'a> JmapSyncer<'a> {
     ) -> Result<usize, SyncError> {
         let mut stored = 0usize;
         for batch in ids.chunks(self.get_batch()) {
-            let (_, emails) =
+            let (state, emails) =
                 mailcrane_jmap::get_emails(&self.session, &self.auth, &self.config, batch).await?;
+            if self.store.jmap_state(self.account, EMAIL)?.is_none() && !state.is_empty() {
+                self.store.set_jmap_state(self.account, EMAIL, &state)?;
+            }
             for e in emails
                 .iter()
                 .filter(|e| e.mailbox_ids.iter().any(|m| m == mailbox))
