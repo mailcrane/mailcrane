@@ -61,7 +61,7 @@ pub use repo::{
     NewOutboxMessage, NewRule, OpId, OpKind, OpMessage, OutboxId, OutboxMessage, OutboxState,
     PendingOp, QueuedOps, Rule, RuleAction, RuleCondition, RuleId, SaveSentCopy, ScheduleMode,
     SearchFilter, SentCopy, ServerCopy, SignatureSetting, ThreadSummary, UnthreadedMessage,
-    ACCOUNT_COLOR_COUNT, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, ORPHAN_HIDE_LIMIT,
+    ACCOUNT_COLOR_COUNT, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, ORPHAN_HIDE_MAX_AGE,
 };
 pub use repo::{JmapRow, JmapUpserted, Protocol};
 pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};

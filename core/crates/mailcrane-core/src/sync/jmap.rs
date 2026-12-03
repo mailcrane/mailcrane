@@ -656,6 +656,7 @@ impl<'a> JmapSyncer<'a> {
     /// The folder's newest emails, for its first sync.
     async fn first_sync(&mut self, folder: FolderId, mailbox: &str) -> Result<usize, SyncError> {
         let limit = u32::try_from(self.sync.initial_count).unwrap_or(u32::MAX);
+        let started = super::incremental::unix_now();
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
             &self.auth,
@@ -667,6 +668,10 @@ impl<'a> JmapSyncer<'a> {
         .await?;
         let stored = self.store_into(folder, &page.ids).await?;
         self.store.mark_folder_synced(folder)?;
+        // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
+        if let Err(e) = self.store.folder_synced_at(folder, started) {
+            tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
+        }
         Ok(stored)
     }
 
@@ -892,9 +897,15 @@ impl<'a> JmapSyncer<'a> {
                 self.store
                     .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
                 // A later page can still bring a moved copy, so orphan colour hides age only
-                // after the last one (#1261).
-                if !changes.has_more_changes || changes.new_state == since {
-                    self.store.account_synced_at(self.account, started)?;
+                // after the last one (#1261). Best effort: the next sync ages them again.
+                if !changes.has_more_changes {
+                    if let Err(e) = self.store.account_synced_at(self.account, started) {
+                        tracing::warn!(
+                            account = self.account.0,
+                            error = %e,
+                            "orphan colour hides not aged yet"
+                        );
+                    }
                 }
             }
             for folder in changed {

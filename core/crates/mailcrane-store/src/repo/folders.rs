@@ -178,10 +178,17 @@ impl Store {
     ) -> Result<Option<Vec<crate::DroppedOp>>, StoreError> {
         let tx = self.write_tx()?;
         let dropped = super::pending_ops::take_folder_ops(&tx, id)?;
-        tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![id.0])?;
-        // Its messages are only not loaded yet: their colour hides don't age (#1261).
+        // A refill may not load its message again (older than the newest), and it can't be told
+        // from a delete: those colour hides go after the age limit only, and aren't taken over
+        // by a copy in another folder (#1261). Hides orphaned before keep their stamp.
         tx.execute(
-            "UPDATE local_colour_hidden SET orphaned_at = NULL WHERE folder_id = ?1",
+        "UPDATE local_colour_hidden SET reset_orphan = 1 WHERE folder_id = ?1 AND orphaned_at IS NULL",
+        params![id.0],
+    )?;
+        tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![id.0])?;
+        tx.execute(
+            "UPDATE local_colour_hidden SET orphaned_at = CAST(strftime('%s', 'now') AS INTEGER) \
+         WHERE folder_id = ?1 AND orphaned_at IS NULL",
             params![id.0],
         )?;
         let n = tx.execute(

@@ -34,7 +34,7 @@ pub use outbox::{
 };
 pub use pending_ops::{
     CancelReport, ColourLabel, DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow,
-    NewOp, OpId, OpKind, OpMessage, PendingOp, QueuedOps, ORPHAN_HIDE_LIMIT,
+    NewOp, OpId, OpKind, OpMessage, PendingOp, QueuedOps, ORPHAN_HIDE_MAX_AGE,
 };
 pub use pgp_keys::{PgpKeyRow, WrappedPrivate};
 pub use push::PushSubscriptionRow;

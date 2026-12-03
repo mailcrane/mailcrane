@@ -6,7 +6,10 @@ use crate::events::{CoreEvent, EventListener};
 use crate::sync::convert::remote_flags;
 use crate::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{ImapConfig, ImapSecurity, Secret, Session};
-use mailcrane_store::{AccountId, FolderId, NewAccount, NewFolder, RemoteFlags, Security, Store};
+use mailcrane_store::{
+    AccountId, ColourLabel, FolderId, NewAccount, NewFolder, OpKind, OpMessage, RemoteFlags,
+    Security, Store,
+};
 use mailcrane_testkit::{FakeImap, Fault, Quirk};
 use proptest::prelude::{
     any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, Just, ProptestConfig,
@@ -75,7 +78,10 @@ async fn connect(imap: &FakeImap) -> Session {
 }
 
 fn setup() -> (Store, AccountId, FolderId) {
-    let store = Store::open_in_memory().expect("store");
+    setup_at(Store::open_in_memory().expect("store"))
+}
+
+fn setup_at(store: Store) -> (Store, AccountId, FolderId) {
     let account = store
         .insert_account(&NewAccount {
             display_name: "Alice".into(),
@@ -1507,4 +1513,131 @@ async fn a_debt_is_recorded_before_fetching_new_mail_can_fail() {
         );
         assert!(!store.owes_flags(id).expect("read"), "{strategy:?}: paid");
     }
+}
+
+/// A message with a Message-ID, for the colour hide tests (#1261).
+fn identified() -> Vec<u8> {
+    b"From: alice@example.org\r\nMessage-ID: <m1@example.org>\r\nSubject: Hi\r\n\r\nBody\r\n"
+        .to_vec()
+}
+
+fn other_folder(account: AccountId, name: &str) -> NewFolder {
+    NewFolder {
+        account_id: account,
+        remote_name: name.into(),
+        display_name: name.into(),
+        delimiter: Some("/".into()),
+        role: None,
+        uidvalidity: None,
+        uidnext: None,
+        highestmodseq: None,
+        is_subscribed: true,
+        selectable: true,
+        virtual_role: None,
+    }
+}
+
+/// Whether the folder's row with `uid` shows the colour `label`.
+fn shows_colour(store: &Store, folder: FolderId, uid: u32, label: ColourLabel) -> bool {
+    let row = store
+        .get_message_header(message_id(store, folder, uid))
+        .expect("read")
+        .expect("stored");
+    row.local_keywords_json
+        .to_ascii_lowercase()
+        .contains(&label.keyword().to_ascii_lowercase())
+}
+
+/// #1261 review: real syncs age an orphan colour hide on an account with a folder never
+/// opened (no first sync), which holds no copy this device could know of. The user clears the
+/// kept colour Work on the INBOX copy, the server deletes it, and once INBOX and Archive both
+/// synced after that, a copy delivered to INBOX again shows Work, as Archive's does.
+#[tokio::test]
+async fn real_syncs_age_an_orphan_hide_past_a_folder_never_opened() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(INBOX, vec![identified()])
+        .folder("Archive", vec![identified()])
+        .folder("Old", vec![])
+        .start()
+        .await
+        .expect("fake imap starts");
+    let (store, account, inbox) = setup();
+    let archive = store
+        .upsert_folder(&other_folder(account, "Archive"))
+        .expect("folder");
+    store
+        .upsert_folder(&other_folder(account, "Old"))
+        .expect("folder");
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    for folder in [inbox, archive] {
+        sync_changes(&store, &mut session, &events, account, folder).await;
+    }
+    let copy = |folder| OpMessage {
+        message_id: message_id(&store, folder, 1),
+        uid: 1,
+    };
+    for folder in [inbox, archive] {
+        store
+            .set_local_colour(folder, &[copy(folder)], ColourLabel::Work, true)
+            .expect("kept");
+    }
+    let clear = store
+        .queue_op(
+            account,
+            OpKind::RemoveKeyword(ColourLabel::Work),
+            inbox,
+            None,
+            &[copy(inbox)],
+            ACTION_NOW,
+        )
+        .expect("queued")
+        .expect("an op");
+    store.complete_op(clear, false).expect("sent");
+    imap.mailbox().expunge(INBOX, 1).await;
+    sync_changes(&store, &mut session, &events, account, inbox).await;
+    // A sync proves the message gone only if it started after the row went (whole seconds).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for folder in [inbox, archive] {
+        sync_changes(&store, &mut session, &events, account, folder).await;
+    }
+    imap.mailbox().deliver(INBOX, identified()).await;
+    sync_changes(&store, &mut session, &events, account, inbox).await;
+    assert!(shows_colour(&store, archive, 1, ColourLabel::Work));
+    assert!(
+        shows_colour(&store, inbox, 2, ColourLabel::Work),
+        "the orphan hide was aged out"
+    );
+}
+
+/// #1261 review: recording the sync for the orphan colour hides is best effort. When that
+/// write fails, the sync that stored the folder's changes still succeeds.
+#[tokio::test]
+async fn a_failed_sync_record_doesnt_fail_the_sync() {
+    let imap = fake(3, None, &[]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let (store, account, folder) = setup_at(Store::open(&path).expect("store"));
+    rusqlite::Connection::open(&path)
+        .expect("db")
+        .execute_batch(
+            "CREATE TRIGGER no_sync_record BEFORE UPDATE OF synced_at ON folders \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("trigger");
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let report = FolderSyncer::new(
+        &store,
+        &mut session,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await
+    .expect("the sync still succeeds");
+    assert_eq!(report.new, 3);
+    assert_eq!(store.list_uids(folder).expect("uids").len(), 3);
 }

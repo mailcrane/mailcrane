@@ -1964,27 +1964,29 @@ fn an_orphan_hide_waits_for_the_folders_not_synced_yet() -> R {
 
 /// #1261: a folder that never syncs holds an orphan hide back only up to the time limit.
 #[test]
-fn an_orphan_hide_goes_after_the_time_limit() -> R {
+fn an_orphan_hide_goes_at_the_max_age() -> R {
     use mailcrane_store::ColourLabel::Work;
     let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
     let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
-    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
     f.store
         .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
     let start = unix_now();
     f.store
-        .folder_synced_at(f.inbox, start + ORPHAN_HIDE_LIMIT - 60)?;
+        .folder_synced_at(f.inbox, start + ORPHAN_HIDE_MAX_AGE - 60)?;
     assert!(
         !shows(&f.store, copy_arrives(&f, projects, 5)?, Work)?,
         "not yet"
     );
     let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
     let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
-    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
     f.store
         .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
     f.store
-        .folder_synced_at(f.inbox, unix_now() + ORPHAN_HIDE_LIMIT + 1)?;
+        .folder_synced_at(f.inbox, unix_now() + ORPHAN_HIDE_MAX_AGE + 1)?;
     assert!(shows(&f.store, copy_arrives(&f, projects, 5)?, Work)?);
     Ok(())
 }
@@ -2047,7 +2049,8 @@ fn a_jmap_sync_ages_an_orphan_hide() -> R {
     use mailcrane_store::ColourLabel::Work;
     let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
     let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
-    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
     f.store.delete_message_rows(&[inbox_copy.message_id])?;
     f.store.account_synced_at(f.account, unix_now() + 1)?;
     assert!(shows(&f.store, copy_arrives(&f, work, 7)?, Work)?);
@@ -2082,8 +2085,7 @@ fn a_jmap_refresh_keeps_the_hides_of_unloaded_messages() -> R {
     let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
     clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store.forget_folder(f.inbox)?;
-    f.store
-        .account_synced_at(f.account, unix_now() + ORPHAN_HIDE_LIMIT + 1)?;
+    f.store.account_synced_at(f.account, unix_now() + 1)?;
     let elsewhere = copy_arrives(&f, projects, 5)?;
     assert!(shows(&f.store, elsewhere, Work)?, "never cleared there");
     let back = copy_arrives(&f, f.inbox, 9)?;
@@ -2091,16 +2093,168 @@ fn a_jmap_refresh_keeps_the_hides_of_unloaded_messages() -> R {
     Ok(())
 }
 
-/// #1261: a folder reset (UIDVALIDITY) only unloads its messages, so their hides don't age.
+/// #1261: a folder reset (UIDVALIDITY) may only unload its messages, so their hides outlast
+/// every folder's sync, up to the age limit.
 #[test]
 fn a_folder_reset_keeps_the_hides_of_unloaded_messages() -> R {
     use mailcrane_store::ColourLabel::Work;
     let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
     clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store.reset_folder_reporting(f.inbox, 2, 10)?;
-    sync_all(&f, unix_now() + ORPHAN_HIDE_LIMIT + 1)?;
+    sync_all(&f, unix_now() + ORPHAN_HIDE_MAX_AGE - 60)?;
     let back = copy_arrives(&f, f.inbox, 9)?;
     assert!(!shows(&f.store, back, Work)?, "still hidden");
+    Ok(())
+}
+
+/// #1261 review: a hide a folder reset left goes after the age limit, like any orphan hide
+/// (a message older than the refill's newest never comes back to clear it).
+#[test]
+fn a_reset_folders_hide_goes_at_the_max_age() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.reset_folder_reporting(f.inbox, 2, 10)?;
+    f.store
+        .folder_synced_at(f.inbox, unix_now() + ORPHAN_HIDE_MAX_AGE + 1)?;
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(shows(&f.store, back, Work)?, "aged out");
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.forget_folder(f.inbox)?;
+    f.store
+        .account_synced_at(f.account, unix_now() + ORPHAN_HIDE_MAX_AGE + 1)?;
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(
+        shows(&f.store, back, Work)?,
+        "aged out after a JMAP refresh"
+    );
+    Ok(())
+}
+
+/// #1261 review: a reset keeps the stamp of a hide its folder was already left with by a
+/// server delete, so that hide still goes once every folder synced.
+#[test]
+fn a_reset_keeps_the_age_of_a_hide_orphaned_before() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    for jmap in [false, true] {
+        let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+        let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+        f.store.complete_op(clear, false)?;
+        f.store
+            .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+        if jmap {
+            f.store.forget_folder(f.inbox)?;
+        } else {
+            f.store.reset_folder_reporting(f.inbox, 2, 10)?;
+        }
+        sync_all(&f, unix_now() + 1)?;
+        let back = copy_arrives(&f, f.inbox, 9)?;
+        assert!(shows(&f.store, back, Work)?, "jmap {jmap}: aged out");
+    }
+    Ok(())
+}
+
+/// #1261 review: a folder never loaded (no first sync) holds no copy this device knows of,
+/// so it doesn't hold an orphan hide back.
+#[test]
+fn a_folder_never_loaded_doesnt_hold_an_orphan_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let mut never = folder(f.account, "Old");
+    never.uidvalidity = None;
+    never.uidnext = None;
+    f.store.upsert_folder(&never)?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let later = unix_now() + 1;
+    f.store.folder_synced_at(f.inbox, later)?;
+    f.store.folder_synced_at(f.archive, later)?;
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(shows(&f.store, back, Work)?, "aged out");
+    Ok(())
+}
+
+/// #1261 spec: an orphan hide stays while a queued action names its message, whose refusal
+/// may still need it.
+#[test]
+fn a_queued_action_keeps_an_orphan_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let later = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::AddKeyword(mailcrane_store::ColourLabel::Later),
+            f.archive,
+            None,
+            &[archive_copy],
+            101,
+        )?
+        .ok_or("queued")?;
+    sync_all(&f, unix_now() + 1)?;
+    assert!(
+        !shows(&f.store, copy_arrives(&f, f.inbox, 9)?, Work)?,
+        "kept while queued"
+    );
+    f.store.complete_op(later, false)?;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    sync_all(&f, unix_now() + 1)?;
+    assert!(shows(&f.store, copy_arrives(&f, f.inbox, 9)?, Work)?);
+    Ok(())
+}
+
+/// #1261 review: a refused set whose row is gone from its folder puts the hide back as an
+/// orphan, which ages like the others.
+#[test]
+fn a_refused_set_on_a_row_gone_puts_back_an_orphan_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    let set = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::AddKeyword(Work),
+            f.inbox,
+            None,
+            &[inbox_copy],
+            101,
+        )?
+        .ok_or("queued")?;
+    let db = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    // The row goes underneath (no foreign keys on this connection), its op record stays.
+    db.execute(
+        "DELETE FROM messages WHERE id = ?1",
+        [inbox_copy.message_id.0],
+    )?;
+    f.store.fail_op(set)?;
+    let stamped: Option<i64> = db.query_row(
+        "SELECT orphaned_at FROM local_colour_hidden WHERE folder_id = ?1",
+        [f.inbox.0],
+        |r| r.get(0),
+    )?;
+    assert!(stamped.is_some(), "an orphan, so it ages");
     Ok(())
 }
 
@@ -2149,5 +2303,70 @@ fn a_refused_set_hides_nothing_the_kept_copy_lost() -> R {
         shows(&f.store, inbox_copy.message_id, Work)?,
         "no stale hide"
     );
+    Ok(())
+}
+
+/// #1265 self-review: a copy arriving elsewhere takes over only the stamped hides of the
+/// folder it picks, not a reset hide of the same message kept there beside them.
+#[test]
+fn a_takeover_leaves_a_reset_hide_beside_an_orphan() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store.reset_folder_reporting(f.inbox, 2, 10)?;
+    // Another hide of the message in the reset folder, orphaned by a delete (as a move's
+    // carry or a refused set leaves one).
+    let db = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    db.execute(
+        "INSERT INTO local_colour_hidden \
+         (account_id, folder_id, message_id_header, label, orphaned_at, reset_orphan) \
+         SELECT account_id, folder_id, message_id_header, 'other', orphaned_at, 0 \
+         FROM local_colour_hidden WHERE folder_id = ?1",
+        [f.inbox.0],
+    )?;
+    let elsewhere = copy_arrives(&f, projects, 5)?;
+    assert!(shows(&f.store, elsewhere, Work)?, "never cleared there");
+    Ok(())
+}
+
+/// #1265 self-review: a hide stamped while the clock ran ahead still ages once it is right.
+#[test]
+fn a_hide_stamped_in_the_future_still_ages() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let db = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    db.execute(
+        "UPDATE local_colour_hidden SET orphaned_at = orphaned_at + 365 * 86400",
+        [],
+    )?;
+    f.store.folder_synced_at(f.inbox, unix_now())?;
+    f.store
+        .folder_synced_at(f.inbox, unix_now() + ORPHAN_HIDE_MAX_AGE + 1)?;
+    assert!(shows(&f.store, copy_arrives(&f, projects, 5)?, Work)?);
     Ok(())
 }

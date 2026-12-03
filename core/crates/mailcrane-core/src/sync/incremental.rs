@@ -405,8 +405,11 @@ impl FolderSyncer<'_> {
         // Boxed: the strategies' future is large, and nesting it here would grow every
         // caller's stack frame.
         let report = Box::pin(self.strategy(folder)).await?;
+        // Best effort: the folder's changes are stored, and the next sync ages them again.
         if report.strategy != Strategy::NotSelectable {
-            self.store.folder_synced_at(folder, started)?;
+            if let Err(e) = self.store.folder_synced_at(folder, started) {
+                tracing::warn!(folder = folder.0, error = %e, "orphan colour hides not aged yet");
+            }
         }
         Ok(report)
     }
