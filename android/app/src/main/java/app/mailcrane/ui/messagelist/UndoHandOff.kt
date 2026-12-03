@@ -120,7 +120,23 @@ class HandedUndoOffers(
     fun takeHanded(handed: HandedUndo): Boolean {
         if (!handOff.taken(handed)) return false
         take(handed.offer)
+        lastHanded = handed
         return true
+    }
+
+    // The last offer taken from the hand-off, with its account, for [handBack].
+    private var lastHanded: HandedUndo? = null
+
+    /**
+     * The screen really closed (#1369 review): a handed offer still on show goes on to the list, for its time
+     * left, as a closed conversation's does (#815), and isn't shown here again.
+     */
+    fun handBack() {
+        val handed = lastHanded ?: return
+        lastHanded = null
+        if (_offer.value != handed.offer) return
+        if (timeLeft(handed.offer) > 0) handOff.handToList(handed.offer, handed.accountId)
+        done(handed.offer)
     }
 
     /** Takes a handed notice; true when this screen took it and it is still fresh enough to show (#839). */

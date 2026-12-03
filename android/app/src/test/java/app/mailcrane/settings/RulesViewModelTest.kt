@@ -210,6 +210,22 @@ class RulesViewModelTest {
             assertTrue(mailbox.ran.isEmpty())
         }
 
+    /** #1369 review: leaving Rules with the question open doesn't ask it again on a later visit. */
+    @Test
+    fun leavingTheScreenDropsTheQuestion() =
+        runTest {
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.screenAttached(true)
+            vm.previewRunOnInbox(2)
+            assertNotNull(vm.runConfirm.value)
+            vm.screenAttached(false)
+            vm.screenAttached(true)
+            assertNull(vm.runConfirm.value)
+            vm.confirmRun()
+            assertTrue(mailbox.ran.isEmpty())
+        }
+
     @Test
     fun aRuleMatchingNothingSaysSoWithoutAsking() =
         runTest {

@@ -94,6 +94,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -291,7 +292,12 @@ class RulesViewModel
         /** The screen came or went: not on a configuration change, which keeps it ([refusedDraft] waits). */
         fun screenAttached(on: Boolean) {
             attached = on
-            if (!on) _refusedDraft.value = null
+            if (!on) {
+                _refusedDraft.value = null
+                // A run asked about, or still being counted, isn't asked again on a later visit (#1369 review).
+                counting?.cancel()
+                _runConfirm.value = null
+            }
         }
 
         /** The screen has shown [shown]; a newer refusal that landed meanwhile stays (#1110 review). */
@@ -469,35 +475,41 @@ class RulesViewModel
         val runConfirm: StateFlow<RunConfirm?> = _runConfirm.asStateFlow()
 
         /** A count for [previewRunOnInbox] is running: a second tap does nothing meanwhile. */
-        private var counting = false
+        private var counting: Job? = null
 
         /**
          * "Run on the inbox now" on saved rule [id] (#1369): counts the inbox messages it matches first, and asks
          * ([runConfirm]) before anything moves. With no match it says so and runs nothing.
          */
         fun previewRunOnInbox(id: Long) {
-            if (counting || _runConfirm.value != null) return
+            if (counting?.isActive == true || _runConfirm.value != null) return
             val inbox = _state.value.folders.firstOrNull { it.role == FolderRole.INBOX } ?: return
-            counting = true
-            viewModelScope.launch {
-                try {
-                    val count = mailbox.countRuleMatches(id, inbox.id)
-                    if (count > 0) {
-                        val name =
-                            _state.value.rules
-                                .firstOrNull { it.id == id }
-                                ?.rule
-                                ?.name
-                                .orEmpty()
-                        _runConfirm.value = RunConfirm(id, inbox.id, name, count)
-                    } else {
-                        results.post(R.string.rules_run_none to -1)
-                    }
-                } catch (_: RulesFailure) {
-                    results.post(R.string.rules_failed to -1)
-                } finally {
-                    counting = false
+            counting =
+                viewModelScope.launch {
+                    count(id, inbox.id)
                 }
+        }
+
+        // A cancelled count (the screen went, #1369 review) ends at withContext's resume and asks nothing.
+        private suspend fun count(
+            id: Long,
+            inboxId: Long,
+        ) {
+            try {
+                val count = mailbox.countRuleMatches(id, inboxId)
+                if (count > 0) {
+                    val name =
+                        _state.value.rules
+                            .firstOrNull { it.id == id }
+                            ?.rule
+                            ?.name
+                            .orEmpty()
+                    _runConfirm.value = RunConfirm(id, inboxId, name, count)
+                } else {
+                    results.post(R.string.rules_run_none to -1)
+                }
+            } catch (_: RulesFailure) {
+                results.post(R.string.rules_failed to -1)
             }
         }
 

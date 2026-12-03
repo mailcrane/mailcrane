@@ -1,6 +1,9 @@
 package app.mailcrane.ui.search
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -149,5 +152,29 @@ class SearchUndoHandOffTest {
         compose.waitForIdle()
         compose.onNodeWithText(string(R.string.action_not_applied)).assertIsDisplayed()
         assertNull(handOff.notice.value)
+    }
+
+    /** #1369 review: leaving search while the reader's Undo shows hands it on to the list for its time left. */
+    @Test
+    fun leavingSearchHandsItsUndoToTheList() {
+        val handOff = UndoHandOff()
+        val vm = SearchViewModel(UndoRecordingCore(), FakeAppSettings(), ACCOUNT, 7, TestUndoClock(), handOff)
+        var shown by mutableStateOf(true)
+        compose.setContent {
+            MailcraneTheme {
+                if (shown) {
+                    SearchScreen(accountId = ACCOUNT, folderId = 7, onOpenMessage = {}, onBack = {}, viewModel = vm)
+                }
+            }
+        }
+        compose.waitForIdle()
+        val offer = UndoOffer(42, SwipeAction.ARCHIVE, 0)
+        compose.runOnIdle { handOff.handToList(offer, ACCOUNT) }
+        compose.waitForIdle()
+        assertNull(handOff.pending.value)
+        compose.runOnIdle { shown = false }
+        compose.waitForIdle()
+        assertEquals(offer, handOff.pending.value?.offer)
+        assertNull("and isn't held by search meanwhile", vm.undoOffer.value)
     }
 }

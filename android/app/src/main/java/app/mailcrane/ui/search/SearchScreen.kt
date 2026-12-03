@@ -1,6 +1,7 @@
 package app.mailcrane.ui.search
 
 import android.os.SystemClock
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -37,6 +38,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -336,6 +338,9 @@ class SearchViewModel
 
         fun undoOfferDone(offer: ListUndoOffer) = offers.done(offer)
 
+        /** Search left the screen (not a rotation): its Undo on show goes to the list, or back here later. */
+        fun closed() = offers.handBack()
+
         /** The snackbar's Undo, run once however often it's asked (#1135). */
         fun undoOnce(offer: ListUndoOffer) = offers.undoOnce(offer)
 
@@ -402,6 +407,13 @@ fun SearchScreen(
                 snackbar.showSnackbar(resources.getString(notice.message))
             }
         }
+    }
+    // Leaving (not a rotation): an Undo still on show goes to the list (#1369 review). In one pane a message
+    // opened from a result replaces this screen too; what it handed comes back here when search shows again,
+    // for its time left, as nothing else takes it meanwhile.
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel) {
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.closed() }
     }
     SearchContent(
         snackbar = snackbar,

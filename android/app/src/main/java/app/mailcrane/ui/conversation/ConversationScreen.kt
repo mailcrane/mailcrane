@@ -59,7 +59,6 @@ import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.message.MoveDialog
-import app.mailcrane.ui.messagelist.HandedNotice
 import app.mailcrane.ui.messagelist.HandedUndo
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.RowDateStyle
@@ -159,6 +158,10 @@ class ConversationViewModel
         // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
         private val undone = RecentKeys<UndoOffer>()
 
+        // Main thread only: every message this conversation has shown, so an offer for one archived from the
+        // reader is still recognised once a reload has dropped it (#1369 review).
+        private val seen = HashSet<Long>()
+
         init {
             // Through `reload`, so a newer read cancels the first one too (#987).
             reload()
@@ -196,16 +199,14 @@ class ConversationViewModel
          */
         val handedOffers: StateFlow<HandedUndo?> = handOff.pending
 
-        /** Notices for swipes refused after their screen had gone (#1369). */
-        val handedNotices: StateFlow<HandedNotice?> = handOff.notice
-
         /**
-         * Takes [handed] when it is for this conversation's account and no other screen took it first. It then
-         * becomes this conversation's offer, unless a newer one is on offer, and goes on to the list if the
-         * conversation closes within its window. A closed conversation takes nothing: what it handed is the list's.
+         * Takes [handed] when its message is one of this conversation's and no other screen took it first. It
+         * then becomes this conversation's offer, unless a newer one is on offer, and goes on to the list if the
+         * conversation closes within its window. A closed conversation takes nothing: what it handed is the
+         * list's. Another conversation's offer (handed when it closed) and its late notices are left for the list.
          */
         fun takeHanded(handed: HandedUndo) {
-            if (closed || !takesFor(handed.accountId) || !handOff.taken(handed)) return
+            if (closed || handed.offer.messageId !in seen || !handOff.taken(handed)) return
             _undo.update {
                 val current = it.offer
                 if (current == null || current.offeredAt <= handed.offer.offeredAt) {
@@ -215,16 +216,6 @@ class ConversationViewModel
                 }
             }
         }
-
-        /** Takes a handed notice for this conversation's account; true when it is still fresh enough to show. */
-        fun takeNotice(notice: HandedNotice): Boolean =
-            !closed &&
-                takesFor(notice.accountId) &&
-                handOff.noticeTaken(notice) &&
-                clock.now() - notice.at < UNDO_WINDOW_MS
-
-        // A conversation is one account's: what was handed for it, once its messages are read.
-        private fun takesFor(accountId: Long): Boolean = _messages.value?.any { it.accountId == accountId } == true
 
         /** The screen has shown [offer], or handed it to the list. */
         fun offerDone(offer: UndoOffer) = _undo.update { if (it.offer == offer) it.copy(offer = null) else it }
@@ -357,7 +348,9 @@ class ConversationViewModel
          */
         private suspend fun load() {
             try {
-                _messages.value = core.listThreadMessages(threadId)
+                val read = core.listThreadMessages(threadId)
+                read.forEach { seen += it.id }
+                _messages.value = read
                 _loadFailed.value = false
             } catch (e: SyncFailure) {
                 // Said once per run of failures, not once per read while a sync keeps the database busy, so the
@@ -445,16 +438,9 @@ fun ConversationScreen(
     // over it keeps the offer here, shown again for the time left on return (#800).
     // The ViewModel decides, through state that outlives this screen: an offer now, or one still in flight
     // when its swipe completes (#815).
-    // What a message opened from here hands over (#1369): taken once the messages are read, so the account is known.
+    // What a message opened from here hands over (#1369): taken once the messages are read, so the thread is known.
     LaunchedEffect(viewModel, list != null) {
         viewModel.handedOffers.collect { handed -> if (handed != null) viewModel.takeHanded(handed) }
-    }
-    LaunchedEffect(viewModel, list != null) {
-        viewModel.handedNotices.collect { notice ->
-            if (notice != null && viewModel.takeNotice(notice)) {
-                snackbar.showSnackbar(resources.getString(notice.message))
-            }
-        }
     }
     val isClosing by rememberUpdatedState(closing)
     DisposableEffect(viewModel) {

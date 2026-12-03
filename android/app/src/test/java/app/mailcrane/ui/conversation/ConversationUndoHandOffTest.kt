@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
+import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.SwipeAction
@@ -72,7 +73,7 @@ class ConversationUndoHandOffTest {
      */
     @Test
     fun theReadersUndoShowsOnTheConversationAndUndoesOnce() {
-        val core = FakeThreadCore()
+        val core = FakeThreadCore().apply { thread = listOf(threadMessage(1), threadMessage(42)) }
         val handOff = UndoHandOff()
         val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), handOff)
         compose.setContent {
@@ -87,6 +88,10 @@ class ConversationUndoHandOffTest {
             }
         }
         compose.waitForIdle()
+        // Archived in the reader: the conversation reads again without it, and still knows it was its message.
+        core.thread = listOf(threadMessage(1))
+        compose.runOnIdle { core.events.tryEmit(CoreEvent.MessagesChanged(INBOX)) }
+        compose.waitForIdle()
         compose.runOnIdle { handOff.handToList(UndoOffer(42, SwipeAction.ARCHIVE, 0), ACCOUNT) }
         compose.waitForIdle()
         val app = RuntimeEnvironment.getApplication()
@@ -97,9 +102,12 @@ class ConversationUndoHandOffTest {
         assertEquals(listOf(42L), core.undoAsked)
     }
 
-    /** #1369: another account's Undo isn't this conversation's; it stays for the list. */
+    /**
+     * #1369 review: an offer for a message that isn't in this conversation (another conversation's, handed to the
+     * list when it closed) and a late notice stay for the list.
+     */
     @Test
-    fun anotherAccountsUndoIsLeftForTheList() {
+    fun anotherConversationsUndoAndNoticeAreLeftForTheList() {
         val handOff = UndoHandOff()
         val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock(), handOff)
         compose.setContent {
@@ -108,9 +116,13 @@ class ConversationUndoHandOffTest {
             }
         }
         compose.waitForIdle()
-        compose.runOnIdle { handOff.handToList(UndoOffer(42, SwipeAction.ARCHIVE, 0), ACCOUNT + 1) }
+        compose.runOnIdle {
+            handOff.handToList(UndoOffer(42, SwipeAction.ARCHIVE, 0), ACCOUNT)
+            handOff.notice(R.string.action_not_applied, ACCOUNT, 0)
+        }
         compose.waitForIdle()
         assertNotNull(handOff.pending.value)
+        assertNotNull(handOff.notice.value)
         assertNull(vm.undo.value.offer)
     }
 
