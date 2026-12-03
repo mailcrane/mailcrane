@@ -150,7 +150,9 @@ impl From<RuleAction> for RuleActionInfo {
 fn to_store(input: &RuleInput) -> Result<NewRule, RulesFailure> {
     let rule = NewRule {
         account_id: input.account_id.map(AccountId),
-        name: crate::messages::one_line(input.name.trim()),
+        // Without bidi and invisible characters, as folder names are
+        // shown (#1399).
+        name: crate::folders::folder_name_line(input.name.trim()),
         enabled: input.enabled,
         match_all: input.match_all,
         stop_processing: input.stop_processing,
@@ -645,6 +647,27 @@ mod tests {
         // And when it's incomplete too (a name the core trims to nothing).
         r.name = "\u{85}".into();
         assert_eq!(save_rule(path, Some(id), r), Err(RulesFailure::RuleGone));
+    }
+
+    #[test]
+    fn a_rule_name_loses_bidi_and_invisible_characters() {
+        // #1399.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        drop(Store::open(&path).expect("store"));
+        save_rule(path.clone(), None, input("\u{202E}XOBNI")).expect("saved");
+        save_rule(path.clone(), None, input("Bills\u{200B}\u{2028}2026")).expect("saved");
+        let names: Vec<String> = list_rules(path.clone())
+            .expect("list")
+            .into_iter()
+            .map(|r| r.rule.name)
+            .collect();
+        assert_eq!(names, ["XOBNI", "Bills 2026"]);
+        // Nothing visible left is no name.
+        assert_eq!(
+            save_rule(path, None, input("\u{202E}\u{200B}")),
+            Err(RulesFailure::Invalid)
+        );
     }
 
     #[test]

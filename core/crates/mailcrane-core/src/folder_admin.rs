@@ -13,7 +13,9 @@
 //!   (such as Gmail's `[Gmail]`) can't be renamed, moved or deleted.
 //! - A folder with subfolders can't be deleted: delete those first.
 //! - A name is one level: it can't contain the server's hierarchy
-//!   delimiter, the IMAP wildcards `%` and `*`, or control characters.
+//!   delimiter, the IMAP wildcards `%` and `*`, control characters, bidi
+//!   controls, invisible characters, or whitespace other than a plain space
+//!   (#1399), so it can't pass itself off as another folder elsewhere.
 //! - A folder can't move into itself or into one of its own subfolders.
 //! - Two folders under the same parent can't have the same name.
 
@@ -30,7 +32,9 @@ pub enum FolderNameError {
     Empty,
     /// Longer than [`MAX_FOLDER_NAME_CHARS`].
     TooLong,
-    /// Contains a control character, `%` or `*`.
+    /// Contains a control character, a bidi control, an invisible
+    /// character, whitespace other than a plain space (such as a no-break
+    /// space or a line separator), `%` or `*`.
     BadCharacter,
     /// Contains the server's hierarchy delimiter (often `/` or `.`).
     Delimiter(char),
@@ -163,7 +167,7 @@ pub fn clean_folder_name(name: &str, delimiter: Option<char>) -> Result<String, 
     if name.chars().count() > MAX_FOLDER_NAME_CHARS {
         return Err(FolderNameError::TooLong);
     }
-    if name.chars().any(|c| c.is_control() || c == '%' || c == '*') {
+    if name.chars().any(bad_in_name) {
         return Err(FolderNameError::BadCharacter);
     }
     if let Some(d) = delimiter.filter(|d| name.contains(*d)) {
@@ -173,6 +177,19 @@ pub fn clean_folder_name(name: &str, delimiter: Option<char>) -> Result<String, 
         return Err(FolderNameError::Reserved);
     }
     Ok(name.to_owned())
+}
+
+/// A character a typed folder name can't hold (#1399): controls, bidi
+/// controls and invisible characters would let it look like another folder
+/// in other clients, and whitespace other than a plain space is as hard to
+/// see. Right-to-left letters themselves are fine.
+fn bad_in_name(c: char) -> bool {
+    c.is_control()
+        || c == '%'
+        || c == '*'
+        || mailcrane_mime::is_bidi_control(c)
+        || mailcrane_mime::is_invisible(c)
+        || (c.is_whitespace() && c != ' ')
 }
 
 fn delimiter_of(f: &Folder) -> Option<char> {

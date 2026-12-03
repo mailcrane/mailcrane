@@ -73,6 +73,58 @@ fn names_are_checked() {
 }
 
 #[test]
+fn names_cannot_hide_or_reverse_characters() {
+    // #1399: from the Unicode tables (bidi controls; Cf and fillers;
+    // separators and NBSP), not from the code under test.
+    for name in [
+        "\u{202E}XOBNI",
+        "a\u{2066}b",
+        "Rec\u{200E}eipts",
+        "IN\u{200B}BOX",
+        "a\u{FEFF}b",
+        "a\u{AD}b",
+        "a\u{3164}b",
+        "Work\u{2028}Mail",
+        "a\u{2029}b",
+        "a\u{A0}b",
+        "a\u{61C}b",
+        "Receipts\u{200B}",
+    ] {
+        assert_eq!(
+            clean_folder_name(name, Some('/')),
+            Err(FolderNameError::BadCharacter),
+            "{name:?}"
+        );
+    }
+    // Only invisible characters: refused one way or the other.
+    assert!(clean_folder_name("\u{200B}", Some('/')).is_err());
+    for name in ["Café ☕", "עברית", "日本語", "مرحبا"] {
+        assert_eq!(
+            clean_folder_name(name, Some('/')),
+            Ok(name.into()),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        clean_folder_name("  Receipts ", Some('/')),
+        Ok("Receipts".into())
+    );
+}
+
+#[test]
+fn create_and_rename_refuse_a_reversed_name() {
+    let all = folders();
+    assert!(matches!(
+        plan_create(&all, ACCOUNT, None, "\u{202E}XOBNI", None),
+        Err(FolderAdminError::InvalidName(FolderNameError::BadCharacter))
+    ));
+    assert!(matches!(
+        plan_rename(&all, FolderId(7), "\u{202E}XOBNI"),
+        Err(FolderAdminError::InvalidName(FolderNameError::BadCharacter))
+    ));
+}
+
+#[test]
 fn create_at_the_top_and_under_a_folder() {
     let all = folders();
     let p = plan_create(&all, ACCOUNT, None, " Receipts ", None).expect("plan");
