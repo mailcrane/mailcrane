@@ -666,21 +666,19 @@ impl<'a> JmapSyncer<'a> {
         // and the fetch is reported by the next sync (#1325).
         if self.store.jmap_state(self.account, EMAIL)?.is_none() {
             // RFC 8620 §5.1 allows `ids: []` and requires a state. A server
-            // that refuses the call or leaves the state out gets the one
-            // from the first batch in `store_into`, as before #1325: later,
-            // but better than none.
+            // that refuses the call (a method error) or leaves the state out
+            // gets the one from the first batch in `store_into`, as before
+            // #1325: later, but better than none. A network or auth failure
+            // ends the sync, so a passing one doesn't bring the race back.
             match mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await {
                 Ok(state) if !state.is_empty() => {
                     self.store.set_jmap_state(self.account, EMAIL, &state)?;
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    let kind = SyncError::from(e).kind();
-                    tracing::warn!(
-                        ?kind,
-                        "no Email state before the query; the first batch's is used"
-                    );
+                Err(mailcrane_jmap::JmapError::Method(_)) => {
+                    tracing::warn!("Email/get for no ids refused; the first batch's state is used");
                 }
+                Err(e) => return Err(e.into()),
             }
         }
         let page = mailcrane_jmap::query_mailbox(

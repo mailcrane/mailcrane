@@ -566,25 +566,29 @@ impl FakeJmap {
     }
 
     /// Adds `keyword` to email `id` on the server, as another client would.
-    /// `Email/changes` reports it as updated.
+    /// `Email/changes` reports it as updated, unless it already had it.
     pub fn set_keyword(&self, id: &str, keyword: &str) {
         let mut state = lock(&self.state);
         let Some(e) = state.emails.iter_mut().find(|e| e.id == id) else {
             return;
         };
-        e.keywords.insert(keyword.to_owned());
-        state.bump(Change::Updated, id);
+        if e.keywords.insert(keyword.to_owned()) {
+            state.bump(Change::Updated, id);
+        }
     }
 
     /// Moves email `id` out of mailbox `from` into `to` on the server, as
     /// another client would, without an API request (so it works while a
-    /// request is held). `Email/changes` reports it as updated.
+    /// request is held). `Email/changes` reports it as updated. An email
+    /// not in `from` is left alone.
     pub fn move_email(&self, id: &str, from: &str, to: &str) {
         let mut state = lock(&self.state);
         let Some(e) = state.emails.iter_mut().find(|e| e.id == id) else {
             return;
         };
-        e.mailboxes.remove(from);
+        if !e.mailboxes.remove(from) {
+            return;
+        }
         e.mailboxes.insert(to.to_owned());
         state.bump(Change::Updated, id);
     }
