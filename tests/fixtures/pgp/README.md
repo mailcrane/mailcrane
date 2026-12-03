@@ -48,6 +48,6 @@ has LF on purpose.
 | `signed-wrong-protocol.eml` | None | `protocol` isn't `application/pgp-signature`: no status, never valid (tricky input 5) |
 | `signed-no-signature.eml` | None | no signature part: no status |
 | `inline-encrypted.eml` | Inline encrypted, whole | decrypts to `inline-encrypted.inner.txt` |
-| `inline-encrypted-partial.eml` | Inline encrypted, partial | text outside the block |
+| `inline-encrypted-partial.eml` | None | text outside the block: not opened (decryption oracle, like `encrypted-in-mixed-efail.eml`) |
 | `inline-signed.eml` | Inline signed, whole | valid; dash-escaped lines |
 | `inline-signed-partial.eml` | Inline signed, partial | valid; unsigned text around the block isn't part of it (tricky input 4) |

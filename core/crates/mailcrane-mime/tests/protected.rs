@@ -83,17 +83,18 @@ fn valid_by(fpr: &str) -> SignatureStatus {
     }
 }
 
-#[test]
-fn each_fixture_has_the_structure_the_readme_lists() {
+enum Want {
+    None,
+    Encrypted,
+    Signed(Coverage),
+    Inline(InlineKind, Coverage),
+    Malformed,
+}
+
+/// Each fixture and the structure the README lists for it.
+fn table() -> Vec<(&'static str, Want)> {
     use Coverage::{Partial, Whole};
-    enum Want {
-        None,
-        Encrypted,
-        Signed(Coverage),
-        Inline(InlineKind, Coverage),
-        Malformed,
-    }
-    let table = [
+    vec![
         ("encrypted.eml", Want::Encrypted),
         ("encrypted-html-cid.eml", Want::Encrypted),
         ("encrypted-other-key.eml", Want::Encrypted),
@@ -122,17 +123,19 @@ fn each_fixture_has_the_structure_the_readme_lists() {
             "inline-encrypted.eml",
             Want::Inline(InlineKind::Encrypted, Whole),
         ),
-        (
-            "inline-encrypted-partial.eml",
-            Want::Inline(InlineKind::Encrypted, Partial),
-        ),
+        // Text around it: not the message's own encryption either.
+        ("inline-encrypted-partial.eml", Want::None),
         ("inline-signed.eml", Want::Inline(InlineKind::Signed, Whole)),
         (
             "inline-signed-partial.eml",
             Want::Inline(InlineKind::Signed, Partial),
         ),
-    ];
-    for (name, want) in table {
+    ]
+}
+
+#[test]
+fn each_fixture_has_the_structure_the_readme_lists() {
+    for (name, want) in table() {
         let got = protection(&fixture(name));
         let ok = match (&want, &got) {
             (Want::None, Ok(Protection::None))
@@ -149,12 +152,12 @@ fn each_fixture_has_the_structure_the_readme_lists() {
 #[test]
 fn every_eml_fixture_is_in_the_table() {
     let dir = format!("{}/../../../tests/fixtures/pgp", env!("CARGO_MANIFEST_DIR"));
-    let source = include_str!("protected.rs");
+    let rows: Vec<&str> = table().into_iter().map(|(name, _)| name).collect();
     for entry in std::fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         if name.ends_with(".eml") && !name.ends_with(".inner.eml") {
             assert!(
-                source.contains(&format!("\"{name}\"")),
+                rows.contains(&name.as_str()),
                 "{name} has no row in the table"
             );
         }
@@ -173,6 +176,17 @@ fn a_message_that_isnt_pgp_has_no_protection() {
         Protection::None,
         "inline is text/plain only"
     );
+}
+
+#[test]
+fn an_inline_block_keeps_the_bytes_of_its_charset() {
+    // A cleartext signature covers the bytes as sent: converting Latin-1
+    // to UTF-8 would turn a genuine signature bad.
+    let raw = b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\n-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA256\r\n\r\nGr\xfc\xdfe\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nsig\r\n-----END PGP SIGNATURE-----\r\n";
+    let Protection::Inline(found) = protection(raw).unwrap() else {
+        panic!("no inline block");
+    };
+    assert!(found.armored.windows(4).any(|w| w == b"Gr\xfc\xdf"));
 }
 
 /// The test oracle: each encrypted fixture decrypts to the entity it was made
