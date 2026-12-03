@@ -58,6 +58,10 @@ pub(crate) struct Connection {
     next_literal_cap: Option<usize>,
     /// Where each read lands before it is appended to `buf`.
     chunk: Box<[u8; 8192]>,
+    /// Bytes [`Connection::skip_to_tagged`] moved to the front of `buf`,
+    /// for the test that keeps the skip linear (#1395 review).
+    #[cfg(test)]
+    pub(crate) skip_moved: usize,
 }
 
 /// Whether `error` leaves a connection in an unknown state (#614): it
@@ -88,6 +92,8 @@ impl Connection {
             budget: None,
             next_literal_cap: None,
             chunk: Box::new([0u8; 8192]),
+            #[cfg(test)]
+            skip_moved: 0,
         }
     }
 
@@ -228,12 +234,15 @@ impl Connection {
     /// follows the tagged reply stays there for the next read.
     ///
     /// Bounded however the server answers (#1395): the bytes are walked
-    /// with a read offset and the read part is dropped once per read, so
-    /// the cost is linear in what's skipped (a line still waiting for its
-    /// LF is searched only from where the last search stopped); literals
-    /// are stepped over by count; it yields to the
-    /// runtime every [`SKIP_YIELD_LINES`] lines, so the caller's command
-    /// timeout can fire even when everything is already buffered. How much
+    /// with a read offset, and the read part is dropped only just before a
+    /// read, when what's left unread is less than a line, so the cost is
+    /// linear in what's skipped (a line still waiting for its LF is
+    /// searched only from where the last search stopped); literals are
+    /// stepped over by count; it yields to the runtime every
+    /// [`SKIP_YIELD_LINES`] lines, without moving anything, so the caller's
+    /// command timeout can fire even when everything is already buffered.
+    /// A timeout leaves the read part in the buffer, which does no harm: it
+    /// poisons the connection, so the buffer is never read again. How much
     /// it reads isn't capped: the bodies a command refused are read past so
     /// the session goes on (#1285 review), and the timeout bounds the time.
     /// A line of `max_line` bytes or more (as in `frame_resume`), a
@@ -315,17 +324,23 @@ impl Connection {
             pos = next;
             lines = lines.wrapping_add(1);
             if lines.is_multiple_of(SKIP_YIELD_LINES) {
-                // What was read goes first: a timeout that fires here drops
-                // this future, and nothing else would.
-                self.drop_read(&mut pos);
+                // Nothing is dropped here: with tens of MiB still buffered,
+                // moving them at every yield would make the skip quadratic
+                // again (#1395 review).
                 tokio::task::yield_now().await;
             }
         }
     }
 
-    /// Drops the bytes before `pos` from the buffer, all at once.
+    /// Drops the bytes before `pos` from the buffer, all at once. Only
+    /// called before a read, when less than a line is left after `pos`.
     fn drop_read(&mut self, pos: &mut usize) {
-        self.buf.drain(..(*pos).min(self.buf.len()));
+        let at = (*pos).min(self.buf.len());
+        #[cfg(test)]
+        {
+            self.skip_moved = self.skip_moved.saturating_add(self.buf.len() - at);
+        }
+        self.buf.drain(..at);
         *pos = 0;
     }
 

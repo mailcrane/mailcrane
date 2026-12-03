@@ -651,3 +651,21 @@ fn reading_past_an_answer_yields_to_the_runtime() {
     assert!(result.is_ok(), "{result:?}");
     assert!(pending > 0, "yielded");
 }
+
+#[tokio::test]
+async fn reading_past_a_buffered_answer_moves_little() {
+    // The framer gives up with a frame cap's worth buffered; the skip must
+    // not move what's left of it at every yield (#1395 review).
+    let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 8 << 20).text("A0001 OK done\r\n");
+    let mut conn = Connection::new(Box::new(script), SKIP_LIMITS);
+    let framed = conn.read_response_unnoted().await;
+    assert!(
+        matches!(framed, Err(ImapError::ResponseTooLarge)),
+        "{framed:?}"
+    );
+    assert!(conn.has_buffered());
+    conn.skip_to_tagged("A0001").await.expect("in step");
+    // Less than a line per read; moving the rest at each yield was
+    // hundreds of MiB here.
+    assert!(conn.skip_moved < 1 << 20, "moved {}", conn.skip_moved);
+}
