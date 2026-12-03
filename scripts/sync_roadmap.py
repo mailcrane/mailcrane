@@ -14,6 +14,11 @@ Each roadmap task is matched to the issue whose title starts with "[ID]"
 - issue open                 -> "- [ ]"
 - issue closed as not planned, or no issue at all -> left as it is
 
+Only issues opened by someone with write access to the repository count
+(#1378): anyone can open an issue on a public repository and close it
+themselves, and the sync PR merges with no review, so an outsider's
+"[M1-04] ..." issue must not tick or untick M1-04.
+
 Only the box on task lines changes; every other byte of the file is kept.
 """
 
@@ -27,22 +32,91 @@ ROADMAP = Path(__file__).resolve().parent.parent / "ROADMAP.md"
 
 TASK = re.compile(r"^- \[(?P<box>[ x])\] \*\*(?P<id>[A-Z]\d*-\d+)\*\* ")
 ISSUE_ID = re.compile(r"^\[(?P<id>[A-Z]\d*-\d+)\]")
+# A GitHub user name: anything else (a bot shown as "app/...") is untrusted
+# and never reaches an API path.
+LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+# What `collaborators/{login}/permission` reports for write access or more
+# ("maintain" is reported as "write").
+WRITE = {"admin", "write"}
+
+
+def gh_permission(login: str) -> str:
+    """The user's permission on this repository; "none" for an unknown user.
+
+    Any other failure (rate limit, network, a token without push access,
+    which the endpoint needs) stops the run: treating it as "none" would
+    ignore every issue, so the sync would close a pending PR and
+    roadmap_to_issues.py would create every issue again."""
+    result = subprocess.run(
+        ["gh", "api", f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission",
+         "--jq", ".permission"],
+        text=True, capture_output=True,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if "HTTP 404" in result.stderr:
+        return "none"
+    raise RuntimeError(f"can't read {login}'s permission on the repository: {result.stderr.strip()}")
+
+
+def writers(permission=gh_permission):
+    """A function login -> bool: whether that user can write to the repo.
+
+    Asks once per user. Not org membership or author_association: a private
+    org member can show as an outsider to the workflow's token."""
+    cache = {}
+
+    def can_write(login) -> bool:
+        if not isinstance(login, str) or not LOGIN.fullmatch(login):
+            return False
+        if login not in cache:
+            cache[login] = permission(login) in WRITE
+        return cache[login]
+
+    return can_write
+
+
+def author_login(issue) -> str:
+    author = issue.get("author") or {}
+    return author.get("login") or ""
+
+
+def roadmap_issues(issues, can_write):
+    """The issues with an "[ID]" title opened by someone who can write, as
+    (task ID, issue), oldest first. Others are reported on stderr."""
+    found = []
+    for issue in sorted(issues, key=lambda i: i["number"]):
+        m = ISSUE_ID.match(issue["title"])
+        if not m:
+            continue
+        if not can_write(author_login(issue)):
+            print(f"ignored #{issue['number']}: its author can't write to the repository",
+                  file=sys.stderr)
+            continue
+        found.append((m["id"], issue))
+    return found
+
+
+def issues_by_id(issues, can_write):
+    """{task ID: (state, state_reason)} from trusted roadmap issues; if a
+    task somehow has two, the newest wins."""
+    return {
+        task_id: (issue["state"], issue.get("stateReason") or "")
+        for task_id, issue in roadmap_issues(issues, can_write)
+    }
+
+
+def list_issues(fields: str):
+    out = subprocess.run(
+        ["gh", "issue", "list", "--state", "all", "--limit", "1000", "--json", fields],
+        check=True, text=True, capture_output=True,
+    ).stdout
+    return json.loads(out)
 
 
 def fetch_issues():
     """Return {task ID: (state, state_reason)} from the repo's issues."""
-    out = subprocess.run(
-        ["gh", "issue", "list", "--state", "all", "--limit", "1000",
-         "--json", "number,title,state,stateReason"],
-        check=True, text=True, capture_output=True,
-    ).stdout
-    by_id = {}
-    # Oldest first, so if a task somehow has two issues the newest one wins.
-    for issue in sorted(json.loads(out), key=lambda i: i["number"]):
-        m = ISSUE_ID.match(issue["title"])
-        if m:
-            by_id[m["id"]] = (issue["state"], issue.get("stateReason") or "")
-    return by_id
+    return issues_by_id(list_issues("number,title,state,stateReason,author"), writers())
 
 
 def wanted_box(current: str, issue) -> str:

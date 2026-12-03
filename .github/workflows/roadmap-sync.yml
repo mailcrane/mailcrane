@@ -124,7 +124,10 @@ jobs:
       - name: Update ROADMAP.md from the issues
         env:
           # The script reads the issues with `gh issue list`, which needs a
-          # token (#1374). The built-in one is enough to read (issues: read).
+          # token (#1374), and each author's permission (#1378), which GitHub
+          # shows only to a token with push access: the built-in one has it
+          # here through this job's `contents: write`. Without it the script
+          # fails rather than ignoring every issue.
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/sync_roadmap.py
 
