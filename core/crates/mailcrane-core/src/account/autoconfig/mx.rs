@@ -7,11 +7,13 @@
 //!   or two-label suffix we list, never at or under a hosting suffix we
 //!   list, and never a suffix itself. So a stranger who claims
 //!   `autoconfig.info.pl` or `autoconfig.herokuapp.com` can't name the
-//!   servers the user's password goes to (#1181). Known gap (#1257): a
-//!   private suffix we don't list under a listed TLD (`duckdns.org`,
-//!   `ddns.net`, `mooo.com`, `myshopify.com`, `uk.net`) still counts as one
-//!   registrant, so `autoconfig.<that suffix>` can still be fetched. Closing
-//!   it needs the Public Suffix List or more listed suffixes;
+//!   servers the user's password goes to (#1181). The common dynamic-DNS
+//!   and free-subdomain suffixes (`duckdns.org`, `ddns.net`, `myshopify.com`,
+//!   `uk.net`) are listed too (#1257). Known gap: a private suffix we still
+//!   don't list under a listed TLD (FreeDNS's `mooo.com`, which isn't even
+//!   in the Public Suffix List) counts as one registrant, so
+//!   `autoconfig.<that suffix>` can still be fetched. Closing it needs the
+//!   Public Suffix List;
 //! - the **ISPDB domain**, looked up in the bundled ISPDB only
 //!   ([`ispdb_domain`]), a best guess that still finds providers under
 //!   country TLDs we don't list (`mxs.mail.ru` → `mail.ru`). The ISPDB is
@@ -32,7 +34,7 @@ use super::{
 /// ([`auth::is_multi_part_suffix`], `info.pl`, `com.de`), or a name below a
 /// nested hosting suffix ([`org::under_nested_hosting`], `a.run.app`), where
 /// a tenant may start at any depth. Unlisted suffixes (`waw.pl`,
-/// `duckdns.org`) aren't caught: that gap closes only with the Public Suffix
+/// `mooo.com`) aren't caught: that gap closes only with the Public Suffix
 /// List (see `mailcrane_mime::org`).
 pub(super) fn is_suffix(d: &str) -> bool {
     let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
@@ -45,7 +47,8 @@ pub(super) fn is_suffix(d: &str) -> bool {
 /// it isn't at or under a shared hosting suffix we list, and it isn't a
 /// suffix itself. `None` otherwise (an unknown TLD, `mx.example.info.pl`,
 /// `x.y.run.app`, an IP address), and then nothing is fetched. An unlisted
-/// private suffix under a listed TLD (`duckdns.org`) still passes (#1257).
+/// private suffix we don't list under a listed TLD (`mooo.com`) still
+/// passes; the common dynamic-DNS ones (`duckdns.org`) don't (#1257).
 pub fn network_domain(exchange: &str) -> Option<String> {
     org::known_registrable_domain(exchange).filter(|d| valid_host(d) && !is_suffix(d))
 }

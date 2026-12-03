@@ -368,8 +368,23 @@ async fn mx_never_asks_a_public_or_hosting_suffix() {
             "bucket.s3.amazonaws.com",
             &["amazonaws.com", "s3.amazonaws.com"],
         ),
+        // #1257: dynamic-DNS and free-subdomain suffixes.
+        (
+            "mail.home.duckdns.org",
+            &["duckdns.org", "home.duckdns.org"],
+        ),
+        (
+            "mx.shop.myshopify.com",
+            &["myshopify.com", "shop.myshopify.com"],
+        ),
+        ("mx.a.uk.net", &["uk.net", "a.uk.net"]),
+        (
+            "mx.a.go.dyndns.org",
+            &["dyndns.org", "go.dyndns.org", "a.go.dyndns.org"],
+        ),
         ("info.zz", &["info.zz"]),
         ("herokuapp.com", &["herokuapp.com"]),
+        ("duckdns.org", &["duckdns.org"]),
         ("uk.com", &["uk.com"]),
         ("eu.org", &["eu.org"]),
         // An unknown TLD: nothing is known to be one registrant.
@@ -441,6 +456,9 @@ async fn a_suffix_as_the_address_domain_asks_no_autoconfig_host() {
         "herokuapp.com",
         "be.eu.org",
         "Uk.Com",
+        "duckdns.org",
+        "DuckDNS.org",
+        "go.dyndns.org",
         // Below a nested hosting suffix, where a tenant may start deeper.
         "a.run.app",
         "compute-1.amazonaws.com",

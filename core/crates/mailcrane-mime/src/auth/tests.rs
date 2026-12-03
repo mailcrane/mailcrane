@@ -1028,3 +1028,29 @@ fn another_tenant_on_the_providers_hosting_service_is_not_the_provider() {
     let neighbour = "ip-10-0-0-2.compute-1.amazonaws.com; dmarc=pass";
     assert_eq!(trusted_results(&[ar(neighbour), rcv(ec2)]), None);
 }
+
+/// #1257: tenants of a dynamic-DNS suffix are separate organisations too,
+/// the longest listed suffix wins, and the bare suffix is no provider.
+#[test]
+fn tenants_of_a_dynamic_dns_suffix_are_separate_organisations() {
+    assert_eq!(org_domain("mail.alice.duckdns.org"), "alice.duckdns.org");
+    assert_eq!(org_domain("Mail.Alice.DuckDNS.org."), "alice.duckdns.org");
+    assert_eq!(
+        org_domain("mail.alice.go.dyndns.org"),
+        "alice.go.dyndns.org"
+    );
+    // CentralNic's `com.de`: the hosting list and the multi-part rule agree.
+    assert_eq!(org_domain("x.a.com.de"), "a.com.de");
+    assert!(!dkim_aligned("alice.duckdns.org", "mallory.duckdns.org"));
+    assert!(dkim_aligned("mail.alice.duckdns.org", "alice.duckdns.org"));
+    assert!(!dkim_aligned("duckdns.org", "duckdns.org"));
+    assert!(!dkim_aligned("shop.myshopify.com", "store.myshopify.com"));
+    let bare = "from out.example.net (out.example.net [192.0.2.1]) by duckdns.org";
+    assert_eq!(
+        trusted_results_with(&[ar("duckdns.org; dmarc=pass"), rcv(bare)], None),
+        None
+    );
+    let handoff = "from out.example.net (out.example.net [192.0.2.1]) by mx2.alice.duckdns.org";
+    let other = "mx.mallory.duckdns.org; dmarc=pass header.from=example.net";
+    assert_eq!(trusted_results_with(&[ar(other), rcv(handoff)], None), None);
+}

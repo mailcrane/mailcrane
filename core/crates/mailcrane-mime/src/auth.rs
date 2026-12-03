@@ -360,7 +360,7 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 /// - Suffixes that aren't listed count as ordinary domains, so two
 ///   registrants under one of them are one organisation: private-section
 ///   ones not in [`crate::org::HOSTING_SUFFIXES`] (`github.io`,
-///   `myshopify.com`, `duckdns.org`), regional or uncommon
+///   `synology.me`, FreeDNS's `mooo.com`), regional or uncommon
 ///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
 ///   with three labels (`*.sch.uk`: every school under one local authority,
 ///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation).

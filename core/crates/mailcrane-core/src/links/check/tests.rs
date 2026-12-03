@@ -491,3 +491,15 @@ fn another_tenant_of_a_hosting_suffix_is_another_site() {
     );
     assert!(warns("https://login.alice.pages.dev/", Some("alice.pages.dev")).is_empty());
 }
+
+/// #1257: the same for a dynamic-DNS suffix.
+#[test]
+fn another_tenant_of_a_dynamic_dns_suffix_is_another_site() {
+    assert_eq!(
+        warns("https://mallory.duckdns.org/", Some("alice.duckdns.org")),
+        vec![LinkWarning::TextHostMismatch {
+            text_host: "alice.duckdns.org".into()
+        }]
+    );
+    assert!(warns("https://www.alice.duckdns.org/", Some("alice.duckdns.org")).is_empty());
+}

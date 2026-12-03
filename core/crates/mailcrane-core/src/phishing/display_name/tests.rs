@@ -219,3 +219,17 @@ fn another_tenant_of_a_hosting_suffix_warns() {
     );
     assert_eq!(claimed("alice.web.app", "x@mail.alice.web.app"), None);
 }
+
+/// #1257: a From name naming one tenant of a dynamic-DNS suffix on another
+/// tenant's address warns; on the tenant's own subdomain it doesn't.
+#[test]
+fn another_tenant_of_a_dynamic_dns_suffix_warns() {
+    assert_eq!(
+        claimed("alice.duckdns.org", "x@mallory.duckdns.org").as_deref(),
+        Some("alice.duckdns.org")
+    );
+    assert_eq!(
+        claimed("alice.duckdns.org", "x@mail.alice.duckdns.org"),
+        None
+    );
+}
