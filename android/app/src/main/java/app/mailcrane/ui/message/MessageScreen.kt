@@ -772,7 +772,8 @@ private fun bannerIntrinsicHeight(
     wrappedLabelTop: Int,
     height: (IntrinsicMeasurable, Int) -> Int,
 ): Int {
-    val buttonWidth = button.maxIntrinsicWidth(Constraints.Infinity)
+    // As in bannerLayout, where the button is measured within the width, so it's never wider than that.
+    val buttonWidth = button.maxIntrinsicWidth(Constraints.Infinity).coerceAtMost(width)
     val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + buttonWidth
     return if (width == Constraints.Infinity || oneLineWidth <= width) {
         val labelWidth = if (width == Constraints.Infinity) width else width - buttonWidth

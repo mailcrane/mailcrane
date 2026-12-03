@@ -180,29 +180,39 @@ class RemoteImagesBannerTest {
 
     @Test
     fun minIntrinsicHeightFollowsTheOneLinePathWhenItFits() {
-        assertEquals(bannerHeight(700.dp, intrinsic = false), bannerHeight(700.dp, intrinsic = true), 0.5f)
+        assertEquals(bannerHeight(700.dp, null), bannerHeight(700.dp, IntrinsicSize.Min), 0.5f)
     }
 
     @Test
     fun minIntrinsicHeightFollowsTheWrappedPathWhenItDoesNotFit() {
-        assertEquals(bannerHeight(320.dp, intrinsic = false), bannerHeight(320.dp, intrinsic = true), 0.5f)
+        assertEquals(bannerHeight(320.dp, null), bannerHeight(320.dp, IntrinsicSize.Min), 0.5f)
     }
 
-    private var intrinsicHeight by mutableStateOf(false)
+    @Test
+    fun maxIntrinsicHeightFollowsTheOneLinePathWhenItFits() {
+        assertEquals(bannerHeight(700.dp, null), bannerHeight(700.dp, IntrinsicSize.Max), 0.5f)
+    }
+
+    @Test
+    fun maxIntrinsicHeightFollowsTheWrappedPathWhenItDoesNotFit() {
+        assertEquals(bannerHeight(320.dp, null), bannerHeight(320.dp, IntrinsicSize.Max), 0.5f)
+    }
+
+    private var intrinsicHeight by mutableStateOf<IntrinsicSize?>(null)
     private var heightContentSet = false
 
     /**
-     * The banner's height at [width], in a plain Box or one sized by `height(IntrinsicSize.Min)`. One composition
-     * per test, so the second call switches the same content rather than setting it again.
+     * The banner's height at [width], in a plain Box ([intrinsic] null) or one sized by `height(intrinsic)`. One
+     * composition per test, so the second call switches the same content rather than setting it again.
      */
     private fun bannerHeight(
         width: Dp,
-        intrinsic: Boolean,
+        intrinsic: IntrinsicSize?,
     ): Float {
         if (!heightContentSet) {
             heightContentSet = true
             host {
-                val size = if (intrinsicHeight) Modifier.height(IntrinsicSize.Min) else Modifier
+                val size = intrinsicHeight?.let { Modifier.height(it) } ?: Modifier
                 Box(Modifier.width(width).then(size).testTag(HOST)) { RemoteImagesBanner(onLoadRemoteImages = {}) }
             }
         }
