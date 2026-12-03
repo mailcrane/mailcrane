@@ -31,7 +31,9 @@ type Flow = ControlFlow<()>;
 
 /// Whether html5ever would nest `html` deeper than `max`, by the estimate.
 pub(super) fn too_deep(html: &str, max: usize) -> bool {
-    Depth::new(max).scan(html).is_break()
+    // The estimate counts elements; a text leaf under the deepest one adds
+    // a level.
+    Depth::new(max.saturating_sub(1)).scan(html).is_break()
 }
 
 /// The deepest the estimate gets on `html`.
@@ -358,8 +360,9 @@ struct Elem {
     ip: Ip,
     /// The [`Depth::seq`] it was opened at.
     seq: u64,
-    formatting: bool,
-    marker: bool,
+    /// For a formatting element on the list: the segment it's in, as its
+    /// place in [`Depth::segments`] and its id.
+    entry: Option<(usize, u64)>,
     /// A form `</form>` removed from the middle of the stack: still counted,
     /// but nothing sees it.
     dead: bool,
@@ -373,6 +376,7 @@ impl Elem {
 
 /// Formatting elements between two markers.
 struct Segment {
+    id: u64,
     /// Where in the stack it starts: just above its marker.
     start: usize,
     /// Formatting elements popped while still on the list, which html5ever
@@ -382,8 +386,9 @@ struct Segment {
 }
 
 impl Segment {
-    fn new(start: usize) -> Self {
+    fn new(id: u64, start: usize) -> Self {
         Self {
+            id,
             start,
             pending: HashMap::new(),
             count: 0,
@@ -405,6 +410,9 @@ struct Depth {
     segments: Vec<Segment>,
     /// The pending formatting elements of all segments.
     pending: usize,
+    /// Tags seen inside raw text, counted for good in case the scan and
+    /// html5ever's tokenizer disagree on where that text ends.
+    in_text: usize,
     /// The insertion mode of each open template.
     template_modes: Vec<Mode>,
     /// html5ever's form element pointer: where the form is, and its `seq`.
@@ -419,10 +427,11 @@ impl Depth {
         Self {
             max,
             peak: 0,
+            in_text: 0,
             open: Vec::new(),
             at: HashMap::new(),
             class: Default::default(),
-            segments: vec![Segment::new(0)],
+            segments: vec![Segment::new(u64::MAX, 0)],
             pending: 0,
             template_modes: Vec::new(),
             form: None,
@@ -474,7 +483,16 @@ impl Depth {
                     && self.foreign()
                 {
                     // A CDATA section, in SVG and MathML only: text.
-                    let Some(end) = html.get(lt..).and_then(|r| r.find("]]>")) else {
+                    let section = html.get(lt..).unwrap_or_default();
+                    let end = section.find("]]>");
+                    // Count its tags for good, as for raw text, in case
+                    // html5ever reads it as markup.
+                    let text = section
+                        .get(..end.unwrap_or(section.len()))
+                        .unwrap_or_default();
+                    self.in_text = self.in_text.saturating_add(tags_in(text));
+                    self.check(0)?;
+                    let Some(end) = end else {
                         return ControlFlow::Continue(());
                     };
                     i = lt.saturating_add(end).saturating_add(3);
@@ -521,10 +539,14 @@ impl Depth {
                 Text::Raw => raw_text_end(content, name),
                 Text::Script => script_end(content),
             };
-            // Markup in the text doesn't nest, but count its tags anyway,
-            // in case the scan and html5ever disagree on where it ends.
+            // Markup in the text doesn't nest, but count its tags for good
+            // anyway, in case the scan and html5ever disagree on where it
+            // ends.
             let text_len = close.unwrap_or(content.len());
-            self.check(tags_in(content.get(..text_len).unwrap_or_default()))?;
+            self.in_text = self
+                .in_text
+                .saturating_add(tags_in(content.get(..text_len).unwrap_or_default()));
+            self.check(0)?;
             let Some(close) = close else {
                 return ControlFlow::Continue(());
             };
@@ -549,6 +571,7 @@ impl Depth {
             .open
             .len()
             .saturating_add(self.pending)
+            .saturating_add(self.in_text)
             .saturating_add(extra);
         self.peak = self.peak.max(depth);
         if depth > self.max {
@@ -577,15 +600,14 @@ impl Depth {
                     (Ns::Svg, "foreignobject" | "desc" | "title") => Ip::Html,
                     _ => Ip::None,
                 };
-                // In html5ever's default scope; the estimate also treats
-                // them as special, which only keeps more open.
+                // In html5ever's default scope, but not special: its
+                // `special_tag` names HTML elements only, so a `<li>` in a
+                // `<desc>` still closes the `<li>` outside the `<svg>`.
+                // Treating them as special would leave the scan in foreign
+                // content, where it reads `<![CDATA[` differently.
                 let scoped = ip != Ip::None || (ns, name) == (Ns::Math, "annotation-xml");
                 let classes = if scoped {
-                    1 << SPECIAL
-                        | 1 << EXTRA_SPECIAL
-                        | 1 << SCOPE
-                        | 1 << BUTTON_SCOPE
-                        | 1 << LIST_SCOPE
+                    1 << SCOPE | 1 << BUTTON_SCOPE | 1 << LIST_SCOPE
                 } else {
                     0
                 };
@@ -601,18 +623,22 @@ impl Depth {
         let html = ns == Ns::Html;
         let is_marker = html && marker(name);
         if is_marker {
-            self.segments.push(Segment::new(index.saturating_add(1)));
+            self.segments
+                .push(Segment::new(self.seq, index.saturating_add(1)));
         }
         if html && name == "template" {
             self.template_modes.push(Mode::Template);
         }
+        let entry = (html && formatting(name))
+            .then(|| self.segments.len().checked_sub(1))
+            .flatten()
+            .and_then(|at| Some((at, self.segments.get(at)?.id)));
         self.open.push(Elem {
             key,
             ns,
             ip,
             seq: self.seq,
-            formatting: html && formatting(name),
-            marker: is_marker,
+            entry,
             dead: false,
         });
         self.seq = self.seq.saturating_add(1);
@@ -646,18 +672,12 @@ impl Depth {
                 at.pop();
             }
         }
-        if elem.marker {
-            if self.segments.len() > 1 {
-                if let Some(segment) = self.segments.pop() {
-                    self.pending = self.pending.saturating_sub(segment.count);
-                }
-            }
-            if elem.key == "template" {
-                self.template_modes.pop();
-            }
-        } else if elem.formatting {
-            // Still on the list: html5ever may open it again.
-            if let Some(segment) = self.segments.last_mut() {
+        // Popping a marker element leaves the list alone: html5ever clears
+        // it only at the closers that call `clear_active_formatting_to_marker`
+        // ([`Depth::clear_to_marker`]). A formatting element still on the
+        // list may be opened again.
+        if let Some((at, id)) = elem.entry {
+            if let Some(segment) = self.segments.get_mut(at).filter(|s| s.id == id) {
                 segment
                     .pending
                     .entry(elem.key)
@@ -863,6 +883,30 @@ impl Depth {
     fn template_end(&mut self) {
         if let Some(template) = self.last_named("template") {
             self.pop_to(template);
+            self.clear_to_marker();
+            self.template_modes.pop();
+        }
+    }
+
+    /// html5ever's `clear_active_formatting_to_marker`: drops the list's
+    /// last segment, whichever element put its marker there.
+    fn clear_to_marker(&mut self) {
+        let segment = if self.segments.len() > 1 {
+            self.segments.pop()
+        } else {
+            self.segments
+                .first_mut()
+                .map(|base| std::mem::replace(base, Segment::new(u64::MAX, 0)))
+        };
+        if let Some(segment) = segment {
+            self.pending = self.pending.saturating_sub(segment.count);
+        }
+    }
+
+    fn close_marker_in_scope(&mut self, name: &str, class: usize) {
+        if let Some(index) = self.named_in_scope(name, class) {
+            self.pop_to(index);
+            self.clear_to_marker();
         }
     }
 
@@ -999,8 +1043,10 @@ impl Depth {
             "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details"
             | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer"
             | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre"
-            | "search" | "section" | "select" | "summary" | "ul" | "dd" | "dt" | "applet"
-            | "marquee" | "object" => self.close_in_scope(name, SCOPE),
+            | "search" | "section" | "select" | "summary" | "ul" | "dd" | "dt" => {
+                self.close_in_scope(name, SCOPE)
+            }
+            "applet" | "marquee" | "object" => self.close_marker_in_scope(name, SCOPE),
             "form" => self.form_end(),
             "p" => {
                 if self.named_in_scope("p", BUTTON_SCOPE).is_none() {
@@ -1118,7 +1164,7 @@ impl Depth {
         }
         // Off the list, so not pending.
         if let Some(elem) = self.open.get_mut(index) {
-            elem.formatting = false;
+            elem.entry = None;
         }
         self.pop_to(index);
     }
@@ -1265,6 +1311,7 @@ impl Depth {
     fn close_cell(&mut self) {
         if let Some(cell) = self.last(CELL) {
             self.pop_to(cell);
+            self.clear_to_marker();
         }
     }
 
@@ -1284,7 +1331,7 @@ impl Depth {
 
     fn cell_end(&mut self, name: &str) {
         match name {
-            "td" | "th" => self.close_in_scope(name, TABLE_SCOPE),
+            "td" | "th" => self.close_marker_in_scope(name, TABLE_SCOPE),
             "body" | "caption" | "col" | "colgroup" | "html" => {}
             "table" | "tbody" | "tfoot" | "thead" | "tr" => {
                 if self.named_in_scope(name, TABLE_SCOPE).is_some() {
@@ -1303,6 +1350,7 @@ impl Depth {
                     return ControlFlow::Continue(());
                 };
                 self.pop_to(caption);
+                self.clear_to_marker();
                 self.html_start(name, tag)
             }
             _ => self.body_start(name, tag),
@@ -1316,6 +1364,7 @@ impl Depth {
                     return;
                 };
                 self.pop_to(caption);
+                self.clear_to_marker();
                 if name == "table" {
                     self.html_end(name);
                 }
@@ -1543,8 +1592,12 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
         }
         if name.eq_ignore_ascii_case(b"encoding") && !encoding_seen {
             encoding_seen = true;
+            // html5ever compares the value after decoding character
+            // references, which this scan doesn't do: a value with one may
+            // name `text/html`, and counting it as such errs high.
             tag.html_encoding = value.eq_ignore_ascii_case(b"text/html")
-                || value.eq_ignore_ascii_case(b"application/xhtml+xml");
+                || value.eq_ignore_ascii_case(b"application/xhtml+xml")
+                || value.contains(&b'&');
         }
     }
 }
@@ -1595,13 +1648,6 @@ mod tests {
         for (case, depth) in [
             // A comment in a script doesn't run it to the end.
             ("<div><script><!--x--></script></div>", 2),
-            ("<div><script><!--<script>x</script>--></script></div>", 3),
-            // Raw text holding a tag closes.
-            (
-                "<div><noscript><img src=\"https://t.example/p\"></noscript></div>",
-                3,
-            ),
-            ("<div><textarea><b></textarea></div>", 3),
             // Scope closers close past table parts.
             ("<div><table><tbody><tr><td>x</td></tr></table></div>", 5),
             ("<div><table><tr><td>x</table></div>", 5),
@@ -1625,6 +1671,21 @@ mod tests {
         }
     }
 
+    /// Raw text holding a tag closes, but its tags stay counted: one level
+    /// per repeat on top of the `<div>` and the raw-text element.
+    #[test]
+    fn raw_text_holding_a_tag_closes_but_its_tags_stay_counted() {
+        for case in [
+            "<div><script><!--<script>x</script>--></script></div>",
+            "<div><noscript><img src=\"https://t.example/p\"></noscript></div>",
+            "<div><textarea><b></textarea></div>",
+        ] {
+            let html = repeat(case, 100);
+            assert_eq!(estimate(&html), 102, "{case}");
+            assert!(oracle(&html) <= 3, "{case}");
+        }
+    }
+
     /// Inputs where html5ever keeps more open than a simple tag count, which
     /// the estimate must follow.
     #[test]
@@ -1644,6 +1705,52 @@ mod tests {
         ] {
             assert!(estimate(&repeat(case, 100)) >= 100, "{case}");
         }
+    }
+
+    /// An encoding written with a character reference still names
+    /// `text/html` to html5ever, so the `<div>` doesn't break out.
+    #[test]
+    fn an_encoded_html_encoding_counts() {
+        let case = "<math><annotation-xml encoding=\"text&#47;html\"><x><x><x><div>";
+        assert!(estimate(&repeat(case, 100)) >= 600);
+    }
+
+    /// Popping a marker element doesn't clear the formatting list: after
+    /// `</template>` closes the `<object>`, the `<b>` before it is opened
+    /// again by the next tag, inside the template still open.
+    #[test]
+    fn formatting_outlives_an_implicitly_closed_marker() {
+        let html: String = (0..200)
+            .map(|n| format!("<template><b id={n}><object></template><x>"))
+            .collect();
+        assert!(estimate(&html) >= 400);
+    }
+
+    /// A `<li>` in an SVG `<desc>` closes the `<li>` outside the `<svg>`,
+    /// so html5ever is back in HTML and reads `<![CDATA[>` as a bogus
+    /// comment: the `<div>`s after it nest.
+    #[test]
+    fn a_list_item_leaves_svg_before_cdata() {
+        let case = format!(
+            "<li><svg><desc><li></li><![CDATA[>{}]]>",
+            repeat("<div>", 9)
+        );
+        assert!(estimate(&repeat(&case, 100)) >= 900);
+    }
+
+    /// Tags in raw text stay counted after the text ends, in case
+    /// html5ever's tokenizer reads more of it as markup.
+    #[test]
+    fn tags_in_raw_text_stay_counted() {
+        let case = format!("<style>{}</style>", repeat("<div>", 50));
+        assert!(estimate(&repeat(&case, 30)) >= 1500);
+    }
+
+    #[test]
+    fn a_text_leaf_counts_toward_the_limit() {
+        let html = repeat("<div>", 1024);
+        assert!(too_deep(&format!("{html}x"), 1024));
+        assert!(!too_deep(&repeat("<div>", 1023), 1024));
     }
 
     /// The tags the property test builds inputs from. No raw-text elements:
@@ -1702,6 +1809,11 @@ mod tests {
         "</template>",
         "<object>",
         "</object>",
+        "<applet>",
+        "</applet>",
+        "<marquee>",
+        "<b id=2>",
+        "<i class=x>",
         "<svg>",
         "</svg>",
         "<g>",
@@ -1718,6 +1830,7 @@ mod tests {
         "<mrow>",
         "</mrow>",
         "<annotation-xml encoding=\"text/html\">",
+        "<annotation-xml encoding=\"text&#47;html\">",
         "<annotation-xml>",
         "</annotation-xml>",
         "<ruby>",
@@ -1730,6 +1843,8 @@ mod tests {
         "<g/>",
         "x",
         "<!--c-->",
+        "<![CDATA[>",
+        "]]>",
     ];
 
     /// How deep ammonia's tree for `html` nests: the depth of its serialised

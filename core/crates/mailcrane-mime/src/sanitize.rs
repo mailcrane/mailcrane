@@ -1186,7 +1186,7 @@ mod tests {
 
     /// #1266 self-review: a closing tag html5ever ignores, or reads as text,
     /// doesn't lower the depth either: `</span>` doesn't close past a `<div>`,
-    /// nor `</div>` past an `<object>`; formatting elements an
+    /// nor `</div>` past an `<object>` or a table cell; formatting elements an
     /// outer closer pops come back; `</body>` and `</form>` close nothing;
     /// closers in comments, attribute values, raw text and RCDATA are text;
     /// and `</div:x>` isn't `</div>`.
@@ -1197,6 +1197,7 @@ mod tests {
         let cases = [
             "<span><div></span>",
             "<div><object></div>",
+            "<div><table><td></div>",
             "<div><b id=N></div>",
             "<body><span></body>",
             "<form><span></form>",
