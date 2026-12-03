@@ -2,11 +2,11 @@
 //!
 //! The rules live in the store query (`Store::take_new_mail`): in the inbox,
 //! unread, not a draft, not from the account's own address, not snoozed,
-//! recent, and never notified before. The first look at an account only
+//! recent, and not acknowledged before (#1350). The first look at an account only
 //! records what is there. This module adds the policy: how recent, how many
 //! at once, and which folder is the inbox.
 
-use mailcrane_store::{Account, FolderId, NewMail, Store, StoreError};
+use mailcrane_store::{Account, AccountId, FolderId, NewMail, Store, StoreError};
 
 /// Messages that arrived longer ago than this are never notified: an old
 /// unread message turning up after a long time offline is not "new mail".
@@ -23,8 +23,9 @@ pub fn inbox_of(store: &Store, account: &Account) -> Result<Option<FolderId>, St
     Ok(crate::folder_match::inbox(&store.list_folders(account.id)?).map(|f| f.id))
 }
 
-/// New mail to notify for `account` now (unix seconds `now`), each message
-/// at most once. Empty until the inbox has been synced at least once.
+/// New mail to notify for `account` now (unix seconds `now`). Each message is
+/// returned again until [`ack_new_mail`] (at most 3 times). Empty until the
+/// inbox has been synced at least once.
 pub fn take_new_mail(
     store: &Store,
     account: &Account,
@@ -41,4 +42,15 @@ pub fn take_new_mail(
         now,
         MAX_PER_ACCOUNT,
     )
+}
+
+/// Acknowledges new mail the app has notified, or decided not to (#1350):
+/// [`take_new_mail`] doesn't return those messages again. Acknowledged by
+/// account and key ([`NewMail::ack_key`]), so a row deleted or replaced since
+/// the take doesn't matter. Unknown keys are ignored.
+pub fn ack_new_mail<'a>(
+    store: &Store,
+    keys: impl IntoIterator<Item = (AccountId, &'a str)>,
+) -> Result<(), StoreError> {
+    store.ack_new_mail(keys).map(|_| ())
 }

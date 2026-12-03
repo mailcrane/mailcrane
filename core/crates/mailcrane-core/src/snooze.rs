@@ -52,8 +52,10 @@ pub enum SnoozeError {
 /// A message that woke, for the notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Woken {
+    /// The notice to acknowledge once it is posted ([`ack_woken`], #1350).
+    pub notice_id: i64,
     pub account_id: AccountId,
-    /// Its local row in the Snoozed folder, if synced.
+    /// Its local row in the Snoozed folder when it woke, if synced.
     pub message_id: Option<MessageId>,
     pub subject: String,
     pub from: String,
@@ -182,7 +184,12 @@ pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, S
 
 /// Wakes every snooze due at `now` (after learning wake times from the
 /// server's keywords). Their messages are hidden from the Snoozed folder
-/// until [`sync_snoozes`] moves them back. Returns them, for a notification.
+/// until [`sync_snoozes`] moves them back.
+///
+/// Returns every "back from snooze" notice the app hasn't acknowledged yet,
+/// these included, for a notification (#1350): each comes back on every
+/// call until [`ack_woken`], at most 3 times, with the subject and sender
+/// its message had when it woke (empty if it wasn't synced).
 pub fn wake_due(
     store: &Store,
     now: i64,
@@ -191,39 +198,39 @@ pub fn wake_due(
     for account in store.list_accounts()? {
         learn_from_keywords(store, account.id)?;
     }
-    let mut woken = Vec::new();
     for s in store.take_due_snoozes(now)? {
         let folder = snoozed_folder(store, s.account_id)?;
         let row = match &folder {
             Some(f) => store.find_message_by_header(f.id, &s.message_id_header)?,
             None => None,
         };
-        let header = match row {
-            Some(id) => store.get_message_header(id)?,
-            None => None,
-        };
         if let (Some(id), Some(f)) = (row, &folder) {
             store.set_message_hidden(id, true)?;
+            store.set_snooze_notice_message(s.account_id, &s.message_id_header, id)?;
             listener.on_event(CoreEvent::MessagesChanged { folder_id: f.id });
         }
-        let (subject, from) = header
-            .map(|h| {
-                let from = h
-                    .details
-                    .from_name
-                    .or(h.details.from_addr)
-                    .unwrap_or_default();
-                (h.details.subject, from)
-            })
-            .unwrap_or_default();
+    }
+    let mut woken = Vec::new();
+    for notice in store.pending_snooze_notices(now)? {
+        // Subject and sender were copied when it woke (#1350): the row may
+        // be moved back or gone by a later delivery.
+        let row = notice.local_message_id;
         woken.push(Woken {
-            account_id: s.account_id,
+            notice_id: notice.id,
+            account_id: notice.account_id,
             message_id: row,
-            subject,
-            from,
+            subject: notice.subject,
+            from: notice.sender,
         });
     }
     Ok(woken)
+}
+
+/// Acknowledges "back from snooze" notices the app has posted, or decided
+/// not to (#1350): [`wake_due`] doesn't return them again. Unknown ids are
+/// ignored.
+pub fn ack_woken(store: &Store, notice_ids: &[i64]) -> Result<(), StoreError> {
+    store.ack_snooze_notices(notice_ids).map(|_| ())
 }
 
 /// The account's snoozes (`None`: every account's), soonest first.

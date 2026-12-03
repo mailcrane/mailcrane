@@ -244,6 +244,10 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              DROP TRIGGER outbox_invite_reply_state;
              DROP TRIGGER outbox_invite_reply_deleted;
              DROP TABLE invite_replies;
+             DROP TABLE snooze_notices;
+             DROP INDEX idx_notified_pending;
+             ALTER TABLE notified DROP COLUMN acked;
+             ALTER TABLE notified DROP COLUMN deliveries;
              DROP TABLE local_colour_hidden;
              DROP TABLE local_colour_notice;
              DROP TABLE local_colours;

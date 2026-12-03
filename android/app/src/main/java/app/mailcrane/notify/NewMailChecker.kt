@@ -11,7 +11,9 @@ import app.mailcrane.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -25,64 +27,97 @@ import javax.inject.Singleton
 /**
  * Turns new mail into notifications (M4-05). Live updates (in the app, or always-on in the
  * background) report changes as events; this asks the core what's new after each and shows it.
- * The periodic worker hands its results to [show].
+ * The workers sync through [syncAndCheck].
  *
- * New mail is always taken from the core, so it's never notified later; it's only shown when the
- * app isn't on screen and notifications are on.
+ * New mail is only shown when the app isn't on screen and notifications are on. Either way [show]
+ * then acknowledges it to the core, so it's never notified later; mail whose caller is cancelled or
+ * killed before that comes back on the next take (#1350).
  */
 @Singleton
-class NewMailChecker
+class NewMailChecker internal constructor(
+    private val events: Flow<CoreEvent>,
+    private val core: NotificationsCore,
+    private val settings: AppSettings,
+    private val post: (List<NewMailNotification>, Boolean) -> Unit,
+    private val inForeground: suspend () -> Boolean,
+) {
     @Inject
     constructor(
-        private val mailbox: MailboxCore,
-        private val core: NotificationsCore,
-        private val notifier: MailNotifier,
-        private val settings: AppSettings,
-    ) {
-        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        private val serial = Mutex()
+        mailbox: MailboxCore,
+        core: NotificationsCore,
+        notifier: MailNotifier,
+        settings: AppSettings,
+    ) : this(mailbox.events, core, settings, notifier::post, ::processInForeground)
 
-        /** Call once from the Application. */
-        @OptIn(FlowPreview::class)
-        fun start() {
-            scope.launch {
-                mailbox.events
-                    .filter { it is CoreEvent.MessagesChanged }
-                    .debounce(DEBOUNCE_MS)
-                    .collect { checkStored() }
-            }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val serial = Mutex()
+
+    /** Call once from the Application. */
+    @OptIn(FlowPreview::class)
+    fun start() {
+        scope.launch {
+            events
+                .filter { it is CoreEvent.MessagesChanged }
+                .debounce(DEBOUNCE_MS)
+                .collect { checkStored() }
         }
+    }
 
-        /** Takes what the core has stored as new and shows it. */
-        suspend fun checkStored() {
-            serial.withLock {
-                val mail =
-                    try {
-                        core.takeNewMail()
-                    } catch (_: SyncFailure) {
-                        return
-                    }
-                show(mail)
-            }
+    /**
+     * Takes what the core has stored as new and shows it, one take at a time: two takes before either
+     * ack would both get the same mail and post it twice (#1350).
+     */
+    suspend fun checkStored() {
+        try {
+            serial.withLock { show(core.takeNewMail()) }
+        } catch (_: SyncFailure) {
+            // The database failed; the next change tries again.
         }
+    }
 
-        /** Shows [mail] unless the app is on screen or notifications are off. */
-        suspend fun show(mail: List<NewMailNotification>) {
-            if (mail.isEmpty()) return
-            if (!settings.notificationsEnabled.first() || inForeground()) return
+    /**
+     * For the workers: syncs every inbox (stopping before [deadlineSeconds]), then [checkStored]. The sync
+     * runs outside the lock, so a long one never holds up another check (#1350). A failed sync still
+     * shows what is stored.
+     */
+    suspend fun syncAndCheck(deadlineSeconds: Int) {
+        try {
+            core.backgroundSync(deadlineSeconds)
+        } catch (_: SyncFailure) {
+            // Accounts that failed are reported by the core; what is stored is still shown.
+        }
+        checkStored()
+    }
+
+    /**
+     * Shows [mail] unless the app is on screen or notifications are off, then acknowledges it either
+     * way. Cancelled before that, nothing is acknowledged and the next take returns it again.
+     */
+    suspend fun show(mail: List<NewMailNotification>) {
+        if (mail.isEmpty()) return
+        if (settings.notificationsEnabled.first() && !inForeground()) {
             val hide = settings.hideContentOutsideApp.first() || settings.appLockEnabled.first()
-            notifier.post(mail, hide)
+            post(mail, hide)
         }
-
-        private suspend fun inForeground(): Boolean =
-            withContext(Dispatchers.Main.immediate) {
-                ProcessLifecycleOwner
-                    .get()
-                    .lifecycle.currentState
-                    .isAtLeast(Lifecycle.State.STARTED)
+        // Only the short ack is non-cancellable: posted (or deliberately skipped) means done.
+        withContext(NonCancellable) {
+            try {
+                core.ackNewMail(mail)
+            } catch (_: SyncFailure) {
+                // The database failed; the mail comes back on a later take, at most twice more.
             }
-
-        private companion object {
-            const val DEBOUNCE_MS = 1_500L
         }
+    }
+
+    private companion object {
+        const val DEBOUNCE_MS = 1_500L
+    }
+}
+
+private suspend fun processInForeground(): Boolean =
+    withContext(Dispatchers.Main.immediate) {
+        ProcessLifecycleOwner
+            .get()
+            .lifecycle.currentState
+            .isAtLeast(Lifecycle.State.STARTED)
     }

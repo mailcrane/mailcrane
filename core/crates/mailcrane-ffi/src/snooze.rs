@@ -82,6 +82,9 @@ pub struct WokenMessage {
     pub subject: String,
     /// Sender name or address (may be empty).
     pub from: String,
+    /// Pass to [`SyncEngine::ack_woken_snoozes`] once the notification is
+    /// posted, or deliberately not posted (#1350).
+    pub notice_id: i64,
 }
 
 #[uniffi::export]
@@ -113,8 +116,10 @@ impl SyncEngine {
     }
 
     /// Wakes every snooze that is due (including ones made on other
-    /// installs, learnt from the server) and returns them for a
-    /// notification. Each is returned once.
+    /// installs, learnt from the server) and returns every "back from
+    /// snooze" notice not acknowledged yet, these included, for a
+    /// notification (#1350). Each is returned again until
+    /// [`Self::ack_woken_snoozes`], at most 3 times.
     pub fn wake_due_snoozes(&self) -> Result<Vec<WokenMessage>, SnoozeFailure> {
         let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
         let listener = ListenerAdapter(self.listener.clone());
@@ -127,8 +132,18 @@ impl SyncEngine {
                 message_id: w.message_id.map(|m| m.0),
                 subject: crate::messages::display_line(&w.subject),
                 from: crate::messages::display_line(&w.from),
+                notice_id: w.notice_id,
             })
             .collect())
+    }
+
+    /// Acknowledges "back from snooze" notices ([`WokenMessage::notice_id`])
+    /// once they are posted, or deliberately not posted (#1350):
+    /// [`Self::wake_due_snoozes`] doesn't return them again. Unknown ids
+    /// are ignored.
+    pub fn ack_woken_snoozes(&self, notice_ids: Vec<i64>) -> Result<(), SnoozeFailure> {
+        let store = self.open_store().map_err(|_| SnoozeFailure::Storage)?;
+        snooze::ack_woken(&store, &notice_ids).map_err(|_| SnoozeFailure::Storage)
     }
 
     /// The snooze of a message, if it has one.
@@ -271,6 +286,34 @@ mod tests {
         assert_eq!(engine.unsnooze_messages(vec![id]).map(|a| a.len()), Ok(1));
         assert_eq!(engine.snooze_info(id), Ok(None));
         assert_eq!(engine.unsnooze_messages(vec![id]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn woken_notices_come_back_until_acknowledged() {
+        let (dir, engine, _id) = setup(Some("lunch@example.net"));
+        let store = Store::open(dir.path().join("m.db")).expect("store");
+        let account = store.list_accounts().expect("accounts")[0].id;
+        let snooze = store
+            .snooze_message(&mailcrane_store::NewSnooze {
+                account_id: account,
+                message_id_header: "lunch@example.net".into(),
+                original_folder_id: None,
+                hide_message: None,
+                wake_at: 1_000,
+            })
+            .expect("snooze")
+            .expect("not waking");
+        store.finish_snooze(snooze, true).expect("on the server");
+        let woken = engine.wake_due_snoozes().expect("wake");
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].account_id, account.0);
+        // Not acknowledged: returned again with the same notice id.
+        assert_eq!(engine.wake_due_snoozes().as_ref(), Ok(&woken));
+        assert_eq!(
+            engine.ack_woken_snoozes(vec![woken[0].notice_id, 99_999]),
+            Ok(())
+        );
+        assert_eq!(engine.wake_due_snoozes(), Ok(Vec::new()));
     }
 
     #[test]

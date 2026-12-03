@@ -17,7 +17,6 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.mailcrane.R
-import app.mailcrane.core.SyncFailure
 import dagger.hilt.android.EntryPointAccessors
 
 /**
@@ -33,13 +32,7 @@ class PushCheckWorker(
 ) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val deps = EntryPointAccessors.fromApplication(applicationContext, MailCheckWorker.Deps::class.java)
-        val mail =
-            try {
-                deps.core().backgroundSync(DEADLINE_SECONDS)
-            } catch (_: SyncFailure) {
-                return Result.success() // the periodic check is still there
-            }
-        deps.checker().show(mail)
+        deps.checker().syncAndCheck(DEADLINE_SECONDS)
         return Result.success()
     }
 

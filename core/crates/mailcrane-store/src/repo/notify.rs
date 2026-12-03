@@ -1,5 +1,6 @@
-//! New-mail notifications (M4-05): which inbox messages to notify, each at
-//! most once. See `migrations/0013_notifications.sql`.
+//! New-mail notifications (M4-05): which inbox messages to notify, each
+//! until the app acknowledges it (#1350). See
+//! `migrations/0013_notifications.sql` and `0044_notice_ack.sql`.
 
 use crate::{AccountId, FolderId, MessageId, Store, StoreError};
 use rusqlite::params;
@@ -14,27 +15,47 @@ pub struct NewMail {
     pub from_addr: Option<String>,
     /// When it arrived on the server, unix seconds UTC.
     pub internal_date: i64,
+    /// The key the account remembers it by (its Message-ID, else its folder
+    /// and UID). [`Store::ack_new_mail`] acknowledges by this, not by the
+    /// row, which may be gone or replaced by then (#1350).
+    pub key: String,
+}
+
+impl NewMail {
+    /// What [`Store::ack_new_mail`] takes for this message.
+    #[must_use]
+    pub fn ack_key(&self) -> (AccountId, &str) {
+        (self.account_id, self.key.as_str())
+    }
 }
 
 /// How long `notified` keeps a key: 90 days.
 const KEEP_SECS: i64 = 90 * 24 * 60 * 60;
 
+/// How many times a take returns a message the app hasn't acknowledged;
+/// after that it counts as acknowledged (#1350).
+pub const MAX_DELIVERIES: i64 = 3;
+
 /// The key a message is remembered by: its Message-ID, else its folder and UID.
 const KEY: &str = "COALESCE(m.message_id_header, 'uid:' || m.folder_id || ':' || m.uid)";
 
 impl Store {
-    /// The inbox messages to notify now, oldest first, at most `limit`;
-    /// each is recorded so it is never returned again.
+    /// The inbox messages to notify now, oldest first, at most `limit`.
+    /// Each is returned again by later calls until [`Store::ack_new_mail`]
+    /// acknowledges it (#1350), while it still qualifies, at most
+    /// [`MAX_DELIVERIES`] times in all.
     ///
     /// A message qualifies if it is in `inbox`, unread, not deleted, not a
     /// draft, not from `own_address`, not hidden by a snooze, arrived at or
-    /// after `since` (unix seconds), and was not notified before.
+    /// after `since` (unix seconds), and was not acknowledged before. A
+    /// returned message that stops qualifying (read, deleted, moved,
+    /// snoozed) counts as acknowledged, so it isn't returned later either.
     ///
     /// The first call for an account only records the qualifying messages
-    /// already there and returns nothing, so adding an account doesn't
-    /// notify its whole inbox. It does nothing until `inbox` has been synced
-    /// once (it has a UIDVALIDITY), so that first look sees the real inbox
-    /// rather than an empty one.
+    /// already there, as acknowledged, and returns nothing, so adding an
+    /// account doesn't notify its whole inbox. It does nothing until `inbox`
+    /// has been synced once (it has a UIDVALIDITY), so that first look sees
+    /// the real inbox rather than an empty one.
     ///
     /// One transaction: on failure nothing is recorded.
     pub fn take_new_mail(
@@ -71,8 +92,32 @@ impl Store {
              AND m.internal_date >= ?2 \
              AND lower(COALESCE(m.from_addr, '')) <> lower(?3) \
              AND NOT EXISTS (SELECT 1 FROM snoozes s WHERE s.local_message_id = m.id) \
-             AND NOT EXISTS (SELECT 1 FROM notified n WHERE n.account_id = ?4 AND n.key = {KEY})"
+             AND NOT EXISTS (SELECT 1 FROM notified n \
+                             WHERE n.account_id = ?4 AND n.key = {KEY} AND n.acked = 1)"
         );
+        if primed {
+            // Delivered often enough: stop returning it (#1350).
+            tx.execute(
+                "UPDATE notified SET acked = 1 \
+                 WHERE account_id = ?1 AND acked = 0 AND deliveries >= ?2",
+                params![account.0, MAX_DELIVERIES],
+            )?;
+            // Returned before but no longer qualifying (read, deleted, moved,
+            // snoozed, too old): it is never returned again. Only a key that
+            // still has a row in the account counts: one with no row at all
+            // (expunged, or its folder being downloaded again after a
+            // UIDVALIDITY change) stays pending and is returned only if a
+            // qualifying row comes back.
+            tx.execute(
+                &format!(
+                    "UPDATE notified SET acked = 1 WHERE account_id = ?4 AND acked = 0 \
+                     AND key NOT IN (SELECT {KEY} FROM messages m WHERE {condition}) \
+                     AND key IN (SELECT {KEY} FROM messages m \
+                                 JOIN folders f ON f.id = m.folder_id WHERE f.account_id = ?4)"
+                ),
+                params![inbox.0, since, own_address, account.0],
+            )?;
+        }
         let found = if primed {
             let mut stmt = tx.prepare(&format!(
                 "SELECT m.id, m.subject, m.from_name, m.from_addr, m.internal_date, {KEY} \
@@ -103,6 +148,7 @@ impl Store {
                         from_name,
                         from_addr,
                         internal_date,
+                        key: key.clone(),
                     },
                     key,
                 ));
@@ -112,9 +158,17 @@ impl Store {
             Vec::new()
         };
         if primed {
+            // Recorded as delivered, not acknowledged: returned again until the
+            // app acknowledges it. Two copies with one key count once.
+            let mut counted = std::collections::HashSet::new();
             for (_, key) in &found {
+                if !counted.insert(key.as_str()) {
+                    continue;
+                }
                 tx.execute(
-                    "INSERT OR IGNORE INTO notified (account_id, key, notified_at) VALUES (?1, ?2, ?3)",
+                    "INSERT INTO notified (account_id, key, notified_at, acked, deliveries) \
+                     VALUES (?1, ?2, ?3, 0, 1) \
+                     ON CONFLICT (account_id, key) DO UPDATE SET deliveries = deliveries + 1",
                     params![account.0, key, now],
                 )?;
             }
@@ -138,5 +192,27 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(found.into_iter().map(|(mail, _)| mail).collect())
+    }
+
+    /// Acknowledges new mail the app has notified, or decided not to
+    /// (#1350), by its account and key ([`NewMail::ack_key`]): no take
+    /// returns it again, even if its row was deleted or replaced after the
+    /// take (a move, a folder downloaded again). Unknown keys are ignored.
+    /// Returns how many keys were acknowledged.
+    pub fn ack_new_mail<'a>(
+        &self,
+        keys: impl IntoIterator<Item = (AccountId, &'a str)>,
+    ) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let mut acked = 0;
+        for (account, key) in keys {
+            acked += tx.execute(
+                "UPDATE notified SET acked = 1 \
+                 WHERE account_id = ?1 AND key = ?2 AND acked = 0",
+                params![account.0, key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(acked)
     }
 }

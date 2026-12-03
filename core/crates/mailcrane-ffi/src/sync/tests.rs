@@ -400,8 +400,14 @@ fn a_stop_that_runs_over_its_limit_keeps_a_new_start_from_opening_a_second_conne
     let _ = std::fs::remove_file(&path);
 }
 
+/// What the background checks do: sync, then take (#1350).
+fn sync_and_take(engine: &SyncEngine) -> Result<Vec<NewMailNotification>, SyncFailure> {
+    engine.background_sync(60)?;
+    engine.take_new_mail()
+}
+
 #[test]
-fn new_mail_is_notified_once_through_background_sync() {
+fn new_mail_is_notified_until_acknowledged_through_background_sync() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -453,12 +459,12 @@ fn new_mail_is_notified_once_through_background_sync() {
     assert_eq!(engine.take_new_mail(), Ok(vec![]));
     // The first background sync finds the folders, syncs the inbox and only
     // records what is already there.
-    assert_eq!(engine.background_sync(60), Ok(vec![]));
+    assert_eq!(sync_and_take(&engine), Ok(vec![]));
 
     // A message arrives: notified once, with what a notification shows.
     let arrived = "Subject: Lunch?\r\nFrom: Carol <carol@example.net>\r\nMessage-ID: <new@example.net>\r\n\r\nNoon?\r\n";
     runtime.block_on(imap.mailbox().deliver("INBOX", arrived.as_bytes().to_vec()));
-    let got = engine.background_sync(60).expect("sync");
+    let got = sync_and_take(&engine).expect("sync");
     assert_eq!(got.len(), 1, "{got:?}");
     // The sender comes from the message's own From (#416).
     assert_eq!(got[0].sender, "Carol");
@@ -466,8 +472,16 @@ fn new_mail_is_notified_once_through_background_sync() {
     assert_eq!(got[0].account_id, account.0);
     assert_eq!(got[0].account_email, "me@example.org");
 
-    // Never again, even after another sync.
-    assert_eq!(engine.background_sync(60), Ok(vec![]));
+    // Not acknowledged (the app died before posting it): the next sync
+    // returns it again, as does a plain take (#1350).
+    assert_eq!(sync_and_take(&engine).as_ref(), Ok(&got));
+    assert_eq!(engine.take_new_mail().as_ref(), Ok(&got));
+    // Acknowledged: never again, even after another sync. Unknown mail is
+    // ignored.
+    let mut unknown = got[0].clone();
+    unknown.key = "<unknown@example.net>".into();
+    assert_eq!(engine.ack_new_mail(vec![got[0].clone(), unknown]), Ok(()));
+    assert_eq!(sync_and_take(&engine), Ok(vec![]));
     assert_eq!(engine.take_new_mail(), Ok(vec![]));
 
     // #315: a bidi override in the subject ("Pay <RLO>fdp.exe<PDF> now")
@@ -477,7 +491,7 @@ fn new_mail_is_notified_once_through_background_sync() {
         imap.mailbox()
             .deliver("INBOX", disguised.as_bytes().to_vec()),
     );
-    let got = engine.background_sync(60).expect("sync");
+    let got = sync_and_take(&engine).expect("sync");
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].subject, "Pay fdp.exe now");
     let _ = std::fs::remove_file(&path);
@@ -684,7 +698,7 @@ fn a_local_only_account_never_connects() {
     assert_eq!(engine.mark_read(message.0), Ok(()));
     assert_eq!(engine.replay_actions(account.0), Ok(0));
     assert!(engine.take_new_mail().expect("notifications").is_empty());
-    assert!(engine.background_sync(5).expect("background").is_empty());
+    assert_eq!(engine.background_sync(5), Ok(()));
     std::thread::sleep(std::time::Duration::from_millis(300));
     engine.stop_live_updates(account.0);
 
@@ -792,10 +806,30 @@ fn an_unreadable_local_marker_fails_loudly_and_never_connects() {
     assert_eq!(engine.refresh_folders(account.0), storage());
     assert_eq!(engine.start_live_updates(account.0), storage());
     assert_eq!(engine.replay_actions(account.0), storage());
+    let storage_errors = || {
+        collect
+            .0
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    CoreEvent::SyncError {
+                        kind: SyncErrorKind::Storage,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let before = storage_errors();
     assert!(engine.take_new_mail().is_err());
-    // Background sync skips the account without connecting and reports it;
-    // the notifications it gathers at the end fail the same way.
-    assert_eq!(engine.background_sync(5), storage());
+    // The account's failure goes to the listener too, so it isn't lost when
+    // another account's take succeeds (#1350).
+    assert_eq!(storage_errors(), before + 1);
+    // Background sync skips the account without connecting and reports it.
+    assert_eq!(engine.background_sync(5), Ok(()));
     let reported = collect.0.lock().expect("events").iter().any(|e| {
         matches!(
             e,
