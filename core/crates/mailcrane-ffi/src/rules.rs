@@ -557,6 +557,53 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_folder_name_loses_bidi_and_control_characters() {
+        // #1397: the name a deleted folder leaves on its rules is shown as
+        // the folder list shows it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let name = "\u{202E}XOBNI\tOld\u{200B}";
+        let gone = store
+            .upsert_folder(&mailcrane_store::NewFolder {
+                account_id: account,
+                remote_name: "&IC4-XOBNI&AAk-Old&IAs-".into(),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        drop(store);
+        let mut r = input("Into it");
+        r.actions = vec![RuleActionInfo::Move { folder_id: gone.0 }];
+        save_rule(path.clone(), None, r).expect("saved");
+        let store = Store::open(&path).expect("store");
+        store.delete_folder(gone).expect("deleted");
+        drop(store);
+        let listed = list_rules(path).expect("list");
+        assert_eq!(listed[0].missing_folder.as_deref(), Some("XOBNI Old"));
+    }
+
+    #[test]
     fn incomplete_rules_are_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("m.db").to_string_lossy().into_owned();

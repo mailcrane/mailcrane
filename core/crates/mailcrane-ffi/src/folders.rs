@@ -7,19 +7,30 @@ use std::collections::HashSet;
 
 use mailcrane_store::{AccountId, Folder, FolderRole as StoreRole, NewFolder, Store, VirtualRole};
 
-use crate::messages::display_line;
+use crate::messages::one_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
 
-/// A folder name as the apps show it (#1397): [`display_line`] (no bidi
-/// controls, so `&IC4-XOBNI`, U+202E then `XOBNI`, can't show as `INBOX`),
-/// and every other control character, such as a TAB from `&AAk-`, a space.
-/// Modified UTF-7 (RFC 3501 §5.1.3) can encode any of them.
+/// A folder name as the apps show it (#1397). Modified UTF-7 (RFC 3501
+/// §5.1.3) can encode any character, so a server can name a folder to look
+/// like another: bidi controls (`&IC4-XOBNI`, U+202E then `XOBNI`, shows as
+/// `INBOX`) and invisible characters ([`mailcrane_mime::is_invisible`],
+/// such as a zero-width space in `IN&IAs-BOX`) are removed, and every other
+/// control or blank, such as a TAB from `&AAk-` or a line separator, is a
+/// space. Cut to length as [`one_line`] cuts it.
 pub(crate) fn folder_name_line(name: &str) -> String {
-    display_line(name)
+    let visible: String = name
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+        .filter(|&c| !mailcrane_mime::is_bidi_control(c) && !mailcrane_mime::is_invisible(c))
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    one_line(&visible)
 }
 
 /// Folders nested deeper than this are shown at this depth, so a hostile
@@ -150,7 +161,7 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
         let unread = store.count_unread(folder.id).map_err(|_| storage())?;
         rows.push(FolderSummary {
             id: folder.id.0,
-            display_name: folder_name_line(&place.name),
+            display_name: shown_name(folder, &place.name),
             role: FolderRole::of(&folder.details),
             can_take_moves: folder.details.virtual_role.is_none(),
             depth: place.depth,
@@ -160,6 +171,18 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
         });
     }
     Ok(rows)
+}
+
+/// The name `list_folders` shows for `folder` at its place: `name`
+/// cleaned ([`folder_name_line`]), or, when nothing is left of it, the
+/// server's encoded name, which is printable ASCII, so the row isn't blank.
+fn shown_name(folder: &Folder, name: &str) -> String {
+    let shown = folder_name_line(name);
+    if shown.trim().is_empty() {
+        folder_name_line(&folder.details.remote_name)
+    } else {
+        shown
+    }
 }
 
 /// Whether folders can be created, renamed, moved and deleted in this
@@ -323,11 +346,16 @@ fn arrange<'a>(folders: &'a [Folder], namespace: Option<&str>) -> Vec<(&'a Folde
     out
 }
 
-/// Orders folders by their path, segment by segment, ignoring case; the
-/// exact server name breaks ties so the order is stable.
+/// Orders folders by their path as shown ([`folder_name_line`]), segment
+/// by segment, ignoring case; the exact server name breaks ties so the
+/// order is stable.
 fn by_path(a: &Folder, b: &Folder) -> Ordering {
-    let key =
-        |f: &Folder| -> Vec<String> { segments(f).iter().map(|s| s.to_lowercase()).collect() };
+    let key = |f: &Folder| -> Vec<String> {
+        segments(f)
+            .iter()
+            .map(|s| folder_name_line(s).to_lowercase())
+            .collect()
+    };
     key(a)
         .cmp(&key(b))
         .then_with(|| a.details.remote_name.cmp(&b.details.remote_name))
@@ -608,14 +636,44 @@ mod tests {
             ("\u{202E}XOBNI", None),
             ("Tab\tand\u{1}bell", None),
             ("a\u{2066}b\u{200F}c", None),
+            ("IN\u{200B}B\u{FEFF}O\u{AD}X", None),
+            ("Work\u{2028}Mail", None),
+            ("\u{2066}Aardvark", None),
+            ("Alpha", None),
         ]);
-        let mut names: Vec<String> = list_folders(path, account.0)
+        let names: Vec<String> = list_folders(path, account.0)
             .expect("list")
             .into_iter()
             .map(|r| r.display_name)
             .collect();
-        names.sort();
-        assert_eq!(names, ["Tab and bell", "XOBNI", "abc"]);
+        // In the order of the names as shown, not as stored.
+        assert_eq!(
+            names,
+            [
+                "Aardvark",
+                "abc",
+                "Alpha",
+                "INBOX",
+                "Tab and bell",
+                "Work Mail",
+                "XOBNI",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_name_with_nothing_visible_shows_the_server_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = new_account(&store);
+        let mut f = folder(account, "\u{202E}", None);
+        f.remote_name = "&IC4-".into();
+        store.upsert_folders(&[f]).expect("folders");
+        drop(store);
+        let rows = list_folders(path, account.0).expect("list");
+        let names: Vec<&str> = rows.iter().map(|r| r.display_name.as_str()).collect();
+        assert_eq!(names, ["&IC4-"]);
     }
 
     #[test]
