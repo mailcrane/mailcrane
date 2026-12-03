@@ -45,7 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-/** The outbox of one account: unsent messages, with Retry, Edit and Delete. */
+/** The outbox of one account: unsent messages, with Retry (or Send now), Edit and Delete. */
 @HiltViewModel(assistedFactory = OutboxViewModel.Factory::class)
 class OutboxViewModel
     @AssistedInject
@@ -199,6 +199,9 @@ private fun OutboxRow(
                 if (entry.state == OutboxEntryState.FAILED || entry.state == OutboxEntryState.NOT_SAVED) {
                     TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_retry)) }
                 }
+                if (canSendNow(entry)) {
+                    TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_send_now)) }
+                }
                 // A sent message can't be edited; it's only its copy that's missing.
                 if (entry.state != OutboxEntryState.NOT_SAVED) {
                     TextButton(onClick = { onEdit(entry.id) }) { Text(stringResource(R.string.outbox_edit)) }
@@ -208,6 +211,16 @@ private fun OutboxRow(
         }
     }
 }
+
+/**
+ * Whether the row offers Send now (#1307): a queued message waiting for its next try after a failed one.
+ * Not a scheduled message, which waits for its time, nor one waiting for the user to sign in again (#766).
+ */
+internal fun canSendNow(entry: OutboxEntry): Boolean =
+    entry.state == OutboxEntryState.QUEUED &&
+        entry.scheduledBy == null &&
+        entry.attempts > 0u &&
+        entry.lastError != "sign_in_again"
 
 /** Why the message is still here, in words. */
 internal fun outboxStatus(entry: OutboxEntry): Int =

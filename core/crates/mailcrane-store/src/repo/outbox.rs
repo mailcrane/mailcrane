@@ -573,6 +573,38 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Makes queued message `id` due now, its back-off starting again
+    /// (#1307: Send now). A scheduled message keeps its time: one whose
+    /// `not_before` is still ahead isn't touched. Returns whether it was
+    /// changed.
+    pub fn outbox_due_now(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET attempts = 0, next_attempt_at = ?2              WHERE id = ?1 AND state = 'queued' AND not_before <= ?2",
+            params![id.0, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Makes every queued message that is waiting out a retry delay after
+    /// a connection failure (`last_error` one of `connection_errors`) due
+    /// now, its back-off starting again (#1307: the network came back).
+    /// `not_before` still holds a scheduled message back. Returns how many
+    /// changed.
+    pub fn outbox_due_now_after(
+        &self,
+        connection_errors: &[&str],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let mut changed = 0;
+        for code in connection_errors {
+            changed += self.conn.execute(
+                "UPDATE outbox SET attempts = 0, next_attempt_at = ?1                  WHERE state = 'queued' AND next_attempt_at > ?1 AND last_error = ?2",
+                params![now, code],
+            )?;
+        }
+        Ok(changed)
+    }
+
     /// Turns outbox message `id` back into a draft in one transaction
     /// (#1151): the row goes and the draft comes, or neither does. `draft`
     /// gives the draft's fields and fresh Message-ID from the message; an

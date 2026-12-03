@@ -436,13 +436,37 @@ pub enum OutboxError {
 
 /// Queues a failed message again, due now; for a sent message whose copy
 /// in Sent failed, tries the copy again instead (the message is never sent
-/// twice for that).
+/// twice for that). A queued message waiting for its next try is made due
+/// now (#1307: Send now); a scheduled one keeps its time.
 pub fn retry(store: &Store, id: OutboxId, now: i64) -> Result<(), OutboxError> {
-    if store.retry_sent_copy(id)? || store.requeue_outbox(id, now)? {
+    if store.retry_sent_copy(id)?
+        || store.requeue_outbox(id, now)?
+        || store.outbox_due_now(id, now)?
+    {
         Ok(())
     } else {
         Err(OutboxError::NotFound)
     }
+}
+
+/// The device's connection came back (#1307): every queued message that
+/// is waiting out a retry delay because the server couldn't be reached is
+/// due now, and its back-off starts again from 30 s. Without this, a
+/// message queued offline waited up to 15 minutes after the network
+/// returned. A scheduled message still waits for its time; one refused by
+/// the server for now (4xx), or waiting for the user to sign in again
+/// (#766), keeps its delay. Returns how many messages were made due.
+pub fn network_back(store: &Store, now: i64) -> Result<usize, StoreError> {
+    // Failures to reach the server at all, which a connection coming back
+    // can cure. TLS trouble is among them: a captive portal looks like that.
+    let codes = [
+        SendError::CannotConnect,
+        SendError::Timeout,
+        SendError::TlsFailure,
+        SendError::StartTlsNotOffered,
+    ]
+    .map(|error| error_code(&error));
+    store.outbox_due_now_after(&codes, now)
 }
 
 /// Removes a message from the outbox (not while it's being sent).

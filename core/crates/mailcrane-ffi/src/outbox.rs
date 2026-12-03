@@ -411,8 +411,20 @@ pub fn outbox_accounts(db_path: String) -> Result<Vec<i64>, OutboxFailure> {
         .collect())
 }
 
+/// The device's connection came back (#1307): makes every message
+/// waiting out a retry delay because the server couldn't be reached due
+/// now, so the next `send_outbox` sends it. Call before waking the
+/// senders. Returns how many messages it made due.
+#[uniffi::export]
+pub fn outbox_network_back(db_path: String) -> Result<u32, OutboxFailure> {
+    let changed =
+        outbox::network_back(&open(&db_path)?, now()).map_err(|_| OutboxFailure::Storage)?;
+    Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+}
+
 /// Queues a failed message again, to be sent now (for a `NotSaved` one,
-/// tries saving its copy to Sent again).
+/// tries saving its copy to Sent again). A queued message waiting for its
+/// next try is sent now (#1307: Send now).
 #[uniffi::export]
 pub fn retry_outbox(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure> {
     Ok(outbox::retry(&open(&db_path)?, OutboxId(outbox_id), now())?)

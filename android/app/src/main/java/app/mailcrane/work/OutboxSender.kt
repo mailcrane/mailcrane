@@ -11,6 +11,7 @@ import app.mailcrane.core.SyncEngine
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.databasePath
 import app.mailcrane.core.outboxAccounts
+import app.mailcrane.core.outboxNetworkBack
 import app.mailcrane.core.sendOutbox
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
@@ -63,9 +64,25 @@ class OutboxSender
             }
             context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) = kickAll()
+                    override fun onAvailable(network: Network) = networkBack()
                 },
             )
+        }
+
+        /**
+         * The network came back (#1307): messages waiting out a retry delay because the server couldn't be
+         * reached are due now, then every account's outbox is sent. Without that, a message queued offline
+         * waited up to 15 minutes more.
+         */
+        private fun networkBack() {
+            scope.launch {
+                try {
+                    outboxNetworkBack(dbPath)
+                } catch (_: OutboxFailure) {
+                    // Unreadable now: the messages keep their delay and go when it's up.
+                }
+                kickAll()
+            }
         }
 
         /** Sends every account's outbox now. */
