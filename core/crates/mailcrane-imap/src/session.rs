@@ -105,6 +105,11 @@ pub struct Session {
     server: u64,
     /// Its `LOGOUT` was answered `OK` (#1129).
     logged_out: bool,
+    /// It authenticated, so the server has a session for it and the
+    /// registry knows it (see [`Session::register`]). A connection whose
+    /// login was refused never had one, so it proves nothing when it ends
+    /// (#1247).
+    registered: bool,
     /// How far ahead of the system clock this connection records its drop
     /// (see [`Session::set_clock_ahead`]).
     clock_ahead: Duration,
@@ -283,9 +288,9 @@ pub fn earlier_run_ended(now: Instant) -> bool {
 
 /// A number for a new connection: different from every other connection this
 /// process makes and, with the start time mixed in, from a past run's (#1023).
-/// It fits in an `i64`. The connection counts as open until it logs out or
-/// drops.
-fn next_session_id(server: u64) -> u64 {
+/// It fits in an `i64`. It isn't registered until the connection
+/// authenticates (see [`Session::register`], #1247).
+fn next_session_id() -> u64 {
     use std::sync::atomic::Ordering;
     let base = *ID_BASE.get_or_init(|| {
         let micros = std::time::SystemTime::now()
@@ -295,16 +300,15 @@ fn next_session_id(server: u64) -> u64 {
         u64::try_from(micros).unwrap_or(0).wrapping_shl(12)
     });
     FIRST_CONNECTION.get_or_init(Instant::now);
-    let id = base.wrapping_add(IDS_GIVEN.fetch_add(1, Ordering::Relaxed)) & ID_MASK;
-    note(id, server, Known::Open);
-    id
+    base.wrapping_add(IDS_GIVEN.fetch_add(1, Ordering::Relaxed)) & ID_MASK
 }
 
 impl Drop for Session {
     /// The connection is gone. Unless its `LOGOUT` was answered `OK`, the
-    /// server may keep the session until its autologout (#1129).
+    /// server may keep the session until its autologout (#1129). One that
+    /// never authenticated had no session to keep (#1247).
     fn drop(&mut self) {
-        if !self.logged_out {
+        if self.registered && !self.logged_out {
             note(
                 self.id,
                 self.server,
@@ -451,12 +455,17 @@ impl Session {
             qresync_enabled: false,
             last_command: None,
             selected: None,
-            id: next_session_id(server),
+            id: next_session_id(),
             server,
             logged_out: false,
+            registered: false,
             clock_ahead: Duration::ZERO,
         };
         let (condition, greeting_text) = greeting;
+        if condition == Condition::PreAuth {
+            // RFC 9051 §7.1.4: the server holds a session from the greeting.
+            session.register();
+        }
         // RFC 9051 §6.2.1: after STARTTLS, forget anything learned before;
         // start_tls returns no greeting caps for that reason.
         session.caps = match caps_from_code(&greeting_text) {
@@ -468,14 +477,24 @@ impl Session {
             return Ok(session);
         }
         session.login(username, auth).await?;
+        session.register();
         tracing::debug!(host, "IMAP logged in");
         Ok(session)
+    }
+
+    /// The connection authenticated: the server now holds a session for
+    /// it, open until it logs out or drops (#1129). Only from here is it
+    /// in the registry, so a refused login never counts as an ended session
+    /// (#1247).
+    fn register(&mut self) {
+        self.registered = true;
+        note(self.id, self.server, Known::Open);
     }
 
     /// A logged-in session over `io`, for tests that script the server.
     #[cfg(test)]
     pub(crate) fn from_io(io: Box<dyn Io>, caps: &[&str], command_timeout: Duration) -> Session {
-        Session {
+        let mut session = Session {
             conn: Connection::new(io, Limits::default()),
             caps: caps.iter().map(|c| (*c).to_string()).collect(),
             tags: Tags::default(),
@@ -484,11 +503,14 @@ impl Session {
             qresync_enabled: false,
             last_command: None,
             selected: None,
-            id: next_session_id(0),
+            id: next_session_id(),
             server: 0,
             logged_out: false,
+            registered: false,
             clock_ahead: Duration::ZERO,
-        }
+        };
+        session.register();
+        session
     }
 
     /// The server's capabilities, as last reported.
@@ -781,7 +803,9 @@ impl Session {
             // Only an `OK` proves the server ended the session (#1129).
             if matches!(self.run("LOGOUT", &[]).await, Ok(done) if expect_ok(&done).is_ok()) {
                 self.logged_out = true;
-                note(self.id, self.server, Known::LoggedOut);
+                if self.registered {
+                    note(self.id, self.server, Known::LoggedOut);
+                }
             }
             self.conn.shutdown().await;
         })
@@ -1296,6 +1320,76 @@ mod known_tests {
         assert_eq!(r.ended_count(8, later), 0);
         r.note(1, 8, Known::LoggedOut, later);
         assert_eq!(r.ended_count(8, later), 1);
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::{server_key, ImapConfig, ImapSecurity, Known, Session, KNOWN};
+    use crate::Secret;
+    use mailcrane_testkit::{FakeImap, Fault};
+    use std::time::Duration;
+
+    const PASSWORD: &str = "s3cret-value";
+
+    /// What the registry holds for account `server`, in order.
+    fn known(server: u64) -> Vec<Known> {
+        KNOWN
+            .lock()
+            .map(|all| {
+                all.all
+                    .iter()
+                    .filter(|(_, k, _)| *k == server)
+                    .map(|(_, _, s)| *s)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// #1247: a connection whose login is refused never had a server
+    /// session, so it is never registered, and its drop is never counted as
+    /// an ended session; a login that succeeds is, and so is its logout.
+    #[tokio::test]
+    async fn a_refused_login_is_no_session() {
+        for (user, fault) in [
+            ("wrong-password@example.org", None),
+            ("refused@example.org", Some(Fault::RejectLogin)),
+        ] {
+            let mut builder = FakeImap::builder().user(user, PASSWORD);
+            if let Some(fault) = fault.clone() {
+                builder = builder.fault(fault);
+            }
+            let imap = builder.start().await.expect("fake imap starts");
+            let port = imap.addr().port();
+            let mut config = ImapConfig::new("localhost", port, ImapSecurity::ImplicitTls)
+                .with_extra_root_cert(imap.root_cert_der().to_vec());
+            config.command_timeout = Duration::from_secs(60);
+            config.connect_timeout = Duration::from_secs(60);
+            let server = server_key("localhost", port, user);
+            let password = if fault.is_some() { PASSWORD } else { "wrong" };
+            let refused = Session::connect(&config, user, &Secret::new(password)).await;
+            assert!(refused.is_err(), "{user}: {refused:?}");
+            assert_eq!(known(server), [], "{user}: a refused login is no session");
+        }
+
+        let user = "accepted@example.org";
+        let imap = FakeImap::builder()
+            .user(user, PASSWORD)
+            .start()
+            .await
+            .expect("fake imap starts");
+        let port = imap.addr().port();
+        let mut config = ImapConfig::new("localhost", port, ImapSecurity::ImplicitTls)
+            .with_extra_root_cert(imap.root_cert_der().to_vec());
+        config.command_timeout = Duration::from_secs(60);
+        config.connect_timeout = Duration::from_secs(60);
+        let server = server_key("localhost", port, user);
+        let session = Session::connect(&config, user, &Secret::new(PASSWORD))
+            .await
+            .expect("logged in");
+        assert_eq!(known(server), [Known::Open]);
+        session.logout().await;
+        assert_eq!(known(server), [Known::LoggedOut]);
     }
 }
 
