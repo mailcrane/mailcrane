@@ -60,19 +60,53 @@ private val RISKY_EXTENSIONS =
         "reg",
     )
 
-/** Whether opening [name] (or a file of [mimeType]) should be confirmed first. */
+/** Active types a viewer may run (scripts, or HTML that a browser renders); opening them asks first. */
+private val RISKY_MIME_TYPES =
+    setOf(
+        "application/vnd.android.package-archive",
+        "application/x-msdownload",
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+    )
+
+/** Blank characters that aren't format characters, which `safe_filename` drops too (#1258). */
+private val FILLERS = setOf('\u034F', '\u115F', '\u1160', '\u2800', '\u3164', '\uFFA0')
+
+/**
+ * The extension [name] gets on disk. The core's `safe_filename` (which names the saved file) drops
+ * control and invisible characters and `< > : " | ? *`, and trims trailing dots and blanks, so
+ * `update.apk.` and `update.ap<U+200B>k` are both saved as `update.apk` (#1258). Dropping more here
+ * than the core does only makes the check stricter, never weaker.
+ */
+private fun extensionOnDisk(name: String): String {
+    val last = name.substringAfterLast('/').substringAfterLast('\\')
+    val cleaned =
+        buildString {
+            for (c in last) {
+                val dropped =
+                    Character.isISOControl(c) ||
+                        Character.getType(c) == Character.FORMAT.toInt() ||
+                        c in FILLERS ||
+                        c in "<>:\"|?*"
+                if (!dropped) append(c)
+            }
+        }.trimEnd { it == '.' || it.isWhitespace() }
+    return cleaned.substringAfterLast('.', "").lowercase()
+}
+
+/**
+ * Whether opening [name] (or a file of [mimeType]) should be confirmed first. Call it with the name
+ * the saved file has: that's the name the opening app sees (#1258).
+ */
 fun isRiskyAttachment(
     name: String,
     mimeType: String,
 ): Boolean {
-    val ext = name.substringAfterLast('.', "").lowercase()
-    val type = mimeType.lowercase()
-    return ext in RISKY_EXTENSIONS ||
-        type == "application/vnd.android.package-archive" ||
-        type == "text/html" ||
-        type == "image/svg+xml" ||
-        type.contains("javascript") ||
-        type == "application/x-msdownload"
+    val type = mimeType.substringBefore(';').trim().lowercase()
+    return extensionOnDisk(name) in RISKY_EXTENSIONS ||
+        type in RISKY_MIME_TYPES ||
+        type.contains("javascript")
 }
 
 /** Opens [file] in another app through the file provider. Returns false if no app can open it. */

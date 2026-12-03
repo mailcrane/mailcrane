@@ -16,4 +16,29 @@ class AttachmentFilesTest {
             assertFalse(name, isRiskyAttachment(name, "application/pdf"))
         }
     }
+
+    @Test
+    fun theCheckSeesTheNameTheFileIsSavedUnder() {
+        // #1258: safe_filename saves each of these as a risky name, so each must ask first.
+        val saved =
+            listOf(
+                "update.apk.",
+                "update.ap\u200Bk",
+                "page.html ",
+                "page.svg. . ",
+                "update.ap?k",
+                "update.ap\r\nk",
+                "dir/update.apk.",
+            )
+        for (name in saved) {
+            assertTrue(name, isRiskyAttachment(name, "application/octet-stream"))
+        }
+        assertTrue(isRiskyAttachment("a.pdf", "application/xhtml+xml"))
+        assertTrue(isRiskyAttachment("a.pdf", "Application/XHTML+XML; charset=utf-8"))
+        assertTrue(isRiskyAttachment("a.pdf", "text/html; charset=utf-8"))
+        // Still harmless: dots and blanks inside the name don't make an extension.
+        for (name in listOf("report.pdf.", "notes. txt", "archive.tar.gz ")) {
+            assertFalse(name, isRiskyAttachment(name, "application/pdf"))
+        }
+    }
 }

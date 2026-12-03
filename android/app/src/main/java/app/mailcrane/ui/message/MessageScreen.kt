@@ -128,6 +128,7 @@ import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.BreakIterator
 import java.time.DateTimeException
 import java.time.Instant
@@ -264,13 +265,22 @@ fun MessageScreen(
     }
     // Attachments (M2-04): open in another app (asking first for risky types) or save a copy.
     val scope = rememberCoroutineScope()
-    var confirmOpen by remember { mutableStateOf<AttachmentInfo?>(null) }
+    var confirmOpen by remember { mutableStateOf<Pair<AttachmentInfo, File>?>(null) }
     var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
-    val openNow: (AttachmentInfo) -> Unit = { a ->
+    val openSaved: (File, String) -> Unit = { file, mimeType ->
+        if (!openAttachment(context, file, mimeType)) {
+            scope.launch { snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open)) }
+        }
+    }
+    // The file is written first and the check runs on its own name: the core's safe_filename can
+    // turn a harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258).
+    val openChecked: (AttachmentInfo) -> Unit = { a ->
         scope.launch {
             val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
-            if (file == null || !openAttachment(context, file, a.mimeType)) {
-                snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+            when {
+                file == null -> snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
+                isRiskyAttachment(file.name, a.mimeType) -> confirmOpen = a to file
+                else -> openSaved(file, a.mimeType)
             }
         }
     }
@@ -288,7 +298,7 @@ fun MessageScreen(
                 }
             }
         }
-    confirmOpen?.let { a ->
+    confirmOpen?.let { (a, file) ->
         AlertDialog(
             onDismissRequest = { confirmOpen = null },
             title = { Text(stringResource(R.string.attachment_risky_title)) },
@@ -296,7 +306,7 @@ fun MessageScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirmOpen = null
-                    openNow(a)
+                    openSaved(file, a.mimeType)
                 }) { Text(stringResource(R.string.attachment_open_anyway)) }
             },
             dismissButton = {
@@ -339,7 +349,7 @@ fun MessageScreen(
         state = state,
         onBack = onBack,
         onUnsnooze = viewModel::unsnooze,
-        onOpenAttachment = { a -> if (isRiskyAttachment(a.name, a.mimeType)) confirmOpen = a else openNow(a) },
+        onOpenAttachment = openChecked,
         onSaveAttachment = { a ->
             saving = a
             createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))

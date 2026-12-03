@@ -117,6 +117,13 @@ mod tests {
             ("/", "attachment"),
             ("what?.txt", "what.txt"),
             ("Été à Paris.jpg", "Été à Paris.jpg"),
+            // #1258: the risky-type check runs on the saved name, and its
+            // Kotlin side mirrors these rules.
+            ("update.apk.", "update.apk"),
+            ("update.ap\u{200b}k", "update.apk"),
+            ("page.html ", "page.html"),
+            ("update.ap?k", "update.apk"),
+            ("update.ap\r\nk", "update.apk"),
         ];
         for (input, want) in cases {
             assert_eq!(sanitize_filename(input), *want, "{input:?}");
