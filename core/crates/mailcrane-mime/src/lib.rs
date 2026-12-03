@@ -49,8 +49,8 @@ pub fn priority_of(
     headers::priority(x_priority, importance, priority)
 }
 pub use sanitize::{
-    invisible_in_link_text, sanitize_html, LinkText, SanitizeOptions, SanitizedHtml,
-    LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
+    blank_in_link_text, invisible_in_link_text, sanitize_html, LinkText, SanitizeOptions,
+    SanitizedHtml, LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
 };
 pub use trackers::{TrackerHit, TrackerKind};
 

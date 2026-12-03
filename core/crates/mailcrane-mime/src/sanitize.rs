@@ -27,6 +27,7 @@
 mod colour;
 mod css_number;
 mod hidden;
+mod nesting;
 mod policy;
 mod visible;
 
@@ -124,7 +125,7 @@ impl std::fmt::Debug for SanitizedHtml {
 pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> SanitizedHtml {
     // `ammonia` slows down sharply on very deep nesting, so a hostile message
     // could freeze the app. Show such a message as plain text instead.
-    if too_deep(html.as_unsanitised_str()) {
+    if nesting::too_deep(html.as_unsanitised_str(), MAX_NESTING) {
         // One line per block, as in `text_plain` (#391, #446).
         let text = crate::snippet::html_to_lines(html.as_unsanitised_str());
         return SanitizedHtml {
@@ -197,7 +198,7 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
 
 /// Characters a reader can't see in link text, so they're removed from it
 /// (#976): Unicode format characters (soft hyphen, zero-width spaces and
-/// joiners, bidi controls, word joiner, BOM, tags), other invisible fillers,
+/// joiners, bidi controls, word joiner, BOM, tags), other invisible fillers
 /// and the very narrow spaces (six-per-em, punctuation, thin, hair, narrow
 /// no-break, medium mathematical). Removing one can only join the text either
 /// side of it, which never hides a host from the check.
@@ -209,6 +210,7 @@ pub fn invisible_in_link_text(c: char) -> bool {
             | 0x61C
             | 0x6DD
             | 0x70F
+            | 0x890..=0x891
             | 0x8E2
             | 0x115F
             | 0x1160
@@ -233,6 +235,19 @@ pub fn invisible_in_link_text(c: char) -> bool {
             | 0xE0020..=0xE007F
             | 0xE0100..=0xE01EF
     )
+}
+
+/// Blank characters as wide as a space that Unicode doesn't class as
+/// whitespace: the blank Braille pattern (#1268). Link text reads one as a
+/// space, so it splits words as the reader sees them; removing it would join
+/// `at` and `paypal.com` into `atpaypal.com` (#1268 self-review).
+pub fn blank_in_link_text(c: char) -> bool {
+    c == '\u{2800}'
+}
+
+/// Whether `c` separates words in link text.
+fn space_in_link_text(c: char) -> bool {
+    c.is_whitespace() || blank_in_link_text(c)
 }
 
 /// `text` in the order it's drawn where a right-to-left override (U+202E)
@@ -291,7 +306,11 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     const BUDGET: usize = MAX_LINK_TEXT_CHARS.saturating_mul(8);
     let collapse = |s: &str| -> String {
         let kept: String = s.chars().filter(|c| !invisible_in_link_text(*c)).collect();
-        let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = kept
+            .split(space_in_link_text)
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         words.chars().take(MAX_LINK_TEXT_CHARS).collect()
     };
     let mut links = Vec::new();
@@ -325,7 +344,7 @@ fn collect_links(html: &str) -> Vec<LinkText> {
             }
             if link.full.len() < BUDGET {
                 for c in chunk.chars().filter(|c| !invisible_in_link_text(*c)) {
-                    if c.is_whitespace() {
+                    if space_in_link_text(c) {
                         visible::push_space(&mut link.full);
                     } else {
                         link.full.push(c);
@@ -388,44 +407,6 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     finish(&mut links, &mut open);
     links.truncate(MAX_LINKS);
     links
-}
-
-/// Tags that don't stay open, so they don't add to the nesting depth.
-const NON_NESTING: &[&str] = &[
-    "br", "hr", "img", "col", "wbr", "input", "meta", "link", "base", "p", "li", "dt", "dd", "td",
-    "th", "tr", "option", "area", "source", "track",
-];
-
-/// Whether tags appear to nest deeper than [`MAX_NESTING`]. A cheap
-/// over-estimate: counts opening tags minus closing tags, skipping
-/// [`NON_NESTING`] ones.
-fn too_deep(html: &str) -> bool {
-    let mut depth: usize = 0;
-    let mut rest = html;
-    while let Some(i) = rest.find('<') {
-        rest = rest.get(i.saturating_add(1)..).unwrap_or_default();
-        let (closing, name_part) = match rest.strip_prefix('/') {
-            Some(r) => (true, r),
-            None => (false, rest),
-        };
-        let name: String = name_part
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if name.is_empty() || NON_NESTING.contains(&name.as_str()) {
-            continue;
-        }
-        if closing {
-            depth = depth.saturating_sub(1);
-        } else {
-            depth = depth.saturating_add(1);
-            if depth > MAX_NESTING {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[derive(Default)]
@@ -986,6 +967,19 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
             // rules, not CSS's (#1100 review: `0.5&nbsp;` is 0.5px to a browser).
             "width" | "height" if tiny(&value) => return Some(TrackerKind::Tiny),
             "style" => {
+                // A `min-` holds it open only when it can really be larger than a tracker
+                // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review). Read once
+                // per style, not once per declaration: a long style stays linear (#1267).
+                let held = |axis: &str| {
+                    let min = format!("min-{axis}");
+                    value.split(';').any(|d| {
+                        d.split_once(':').is_some_and(|(p, v)| {
+                            p.trim().eq_ignore_ascii_case(&min)
+                                && holds_open(split_important(v.trim()).0, axis)
+                        })
+                    })
+                };
+                let (held_width, held_height) = (held("width"), held("height"));
                 for declaration in value.split(';') {
                     let Some((prop, val)) = declaration.split_once(':') else {
                         continue;
@@ -997,14 +991,11 @@ fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
                     // larger `min-` on that axis wins, or a `%` height that resolves to `auto` under an
                     // auto-height parent (#1013 review).
                     let axis = prop.trim_start_matches("max-");
-                    // A `min-` holds it open only when it can really be larger than a tracker
-                    // (#1114: `min-width:auto` doesn't, nor a negative one, #1109 review).
-                    let held_open = value.split(';').any(|d| {
-                        d.split_once(':').is_some_and(|(p, v)| {
-                            p.trim().eq_ignore_ascii_case(&format!("min-{axis}"))
-                                && holds_open(split_important(v.trim()).0, axis)
-                        })
-                    });
+                    let held_open = match axis {
+                        "width" => held_width,
+                        "height" => held_height,
+                        _ => false,
+                    };
                     let auto_height = axis == "height" && val.trim_end().ends_with('%');
                     if matches!(
                         prop.as_str(),
@@ -1143,6 +1134,107 @@ mod tests {
         assert!(!out.html.contains("<div"));
         // And the fallback is stable.
         assert_eq!(run(&out.html, false).html, out.html);
+    }
+
+    /// #1267: the tracker check reads a long image style in linear time.
+    #[test]
+    fn a_long_image_style_checks_in_linear_time() {
+        let style = "color:red;".repeat(20_000);
+        let start = std::time::Instant::now();
+        assert!(tracker_hit(&[("src", "cid:a"), ("style", &style)]).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        // A held-open size still counts once, wherever the `min-` is.
+        let style = format!("width:1px;{}min-width:200px", "color:red;".repeat(20_000));
+        assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_none());
+        let style = format!("{}width:1px", "color:red;".repeat(20_000));
+        assert!(tracker_hit(&[("src", "https://t.example/p"), ("style", &style)]).is_some());
+    }
+
+    /// #1267: the issue's whole message opens quickly.
+    #[test]
+    fn a_two_megabyte_image_style_sanitises_quickly() {
+        let html = format!(
+            "<img src=\"cid:a\" style=\"{}\">",
+            "color:red;".repeat(200_000)
+        );
+        let start = std::time::Instant::now();
+        let _ = run(&html, false);
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    /// #1266: a closing tag that matches nothing open doesn't lower the
+    /// depth, since html5ever ignores it and the tags really nest.
+    #[test]
+    fn a_stray_closing_tag_keeps_the_deep_nesting_fallback() {
+        for stray in ["</x>", "</span>", "</b>"] {
+            let html = format!("{}x", format!("<div>{stray}").repeat(5_000));
+            let out = run(&html, false);
+            assert!(out.html.starts_with("<pre>"), "{stray}");
+            assert!(!out.html.contains("<div"), "{stray}");
+        }
+    }
+
+    /// #1266: tags that close in order still sanitise as HTML, whatever their
+    /// count, and a closer pops back to its own name.
+    #[test]
+    fn matched_closing_tags_keep_the_html() {
+        let html = "<div><span>a</span></div>".repeat(5_000);
+        assert!(!run(&html, false).html.starts_with("<pre>"));
+        let html = "<div><span>a</div>".repeat(5_000);
+        assert!(!run(&html, false).html.starts_with("<pre>"));
+    }
+
+    /// #1266 self-review: a closing tag html5ever ignores, or reads as text,
+    /// doesn't lower the depth either: `</span>` doesn't close past a `<div>`,
+    /// nor `</div>` past an `<object>` or a table cell; formatting elements an
+    /// outer closer pops come back; `</body>` and `</form>` close nothing;
+    /// closers in comments, attribute values, raw text and RCDATA are text;
+    /// and `</div:x>` isn't `</div>`.
+    #[test]
+    fn a_closing_tag_the_parser_ignores_keeps_the_fallback() {
+        // `N` is a different number each time, so the Noah's Ark limit
+        // doesn't cap the reopened `<b>`s.
+        let cases = [
+            "<span><div></span>",
+            "<div><object></div>",
+            "<div><table><td></div>",
+            "<div><b id=N></div>",
+            "<body><span></body>",
+            "<form><span></form>",
+            "<div><!--</div>-->",
+            "<div title=\"</div>\">",
+            "<div x='</div>'>",
+            "<div><script></div></script>",
+            "<div><style></div></style>",
+            "<div><textarea></div></textarea>",
+            "<div><title></div></title>",
+            "<div><noscript></div></noscript>",
+            "<div></div:x>",
+        ];
+        for case in cases {
+            let mut html: String = (0..5_000)
+                .map(|n| case.replace('N', &n.to_string()))
+                .collect();
+            html.push('x');
+            let out = run(&html, false);
+            assert!(out.html.starts_with("<pre>"), "{case}");
+        }
+    }
+
+    /// #1266 self-review: well-formed comments, raw text and attributes, and
+    /// a closer that pops plain elements, still sanitise as HTML.
+    #[test]
+    fn closed_comments_and_raw_text_keep_the_html() {
+        for case in [
+            "<div><!-- <div> --></div>",
+            "<div title=\"<div>\">a</div>",
+            "<div><style>p{}</style></div>",
+            "<div><span><label>a</div>",
+            "<div><span>a</SPAN></DIV>",
+        ] {
+            let html = case.repeat(5_000);
+            assert!(!run(&html, false).html.starts_with("<pre>"), "{case}");
+        }
     }
 
     /// #391: the too-deep fallback separates adjacent blocks too.

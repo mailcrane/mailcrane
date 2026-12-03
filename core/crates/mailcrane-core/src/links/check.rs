@@ -2,7 +2,7 @@
 //! user can always open the link. Nothing here touches the network.
 
 use mailcrane_mime::auth::org_domain;
-use mailcrane_mime::{invisible_in_link_text, LINK_TEXT_PARTS};
+use mailcrane_mime::{blank_in_link_text, invisible_in_link_text, LINK_TEXT_PARTS};
 use url::{Host, Url};
 
 /// Longest link examined in full (bytes).
@@ -143,7 +143,8 @@ const PROSE_TLDS: &[&str] = &[
 /// A part that is one word counts when it looks like a URL or host, as
 /// before; failing that, when it does once punctuation is removed from its
 /// host (`paypal!.com`, with the `!` hidden), unless it holds an `@` (an
-/// address isn't a host). In a part of several words, each word counts the
+/// address isn't a host); failing that, from a scheme or `www.` inside it
+/// ([`word_site`]). In a part of several words, each word counts the
 /// same way (with the punctuation fallback too) when it also has a scheme,
 /// starts with `www.`, or ends in one of [`PROSE_TLDS`].
 fn text_sites(text: &str) -> Vec<TextSite> {
@@ -155,7 +156,15 @@ fn text_sites(text: &str) -> Vec<TextSite> {
         let cleaned: String = part
             .chars()
             .filter(|c| !invisible_in_link_text(*c))
-            .map(|c| if DOT_LOOKALIKES.contains(&c) { '.' } else { c })
+            .map(|c| {
+                if DOT_LOOKALIKES.contains(&c) {
+                    '.'
+                } else if blank_in_link_text(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect();
         let words: Vec<&str> = cleaned
             .split_whitespace()
@@ -163,28 +172,18 @@ fn text_sites(text: &str) -> Vec<TextSite> {
             .filter(|w| !w.is_empty())
             .collect();
         if let [word] = words.as_slice() {
-            let site = text_site(word).or_else(|| {
-                (!word.contains('@'))
-                    .then(|| text_site(&without_punctuation(word)))
-                    .flatten()
-            });
-            sites.extend(site);
+            sites.extend(word_site(word).map(|(site, _)| site));
             continue;
         }
         for word in words {
-            let lower = word.to_lowercase();
+            // As for one word, a host hidden by punctuation counts (#990 review), with the same ending rule.
+            let Some((site, used)) = word_site(word) else {
+                continue;
+            };
+            let lower = used.to_lowercase();
             let marked = lower.starts_with("http://")
                 || lower.starts_with("https://")
                 || lower.starts_with("www.");
-            // As for one word, a host hidden by punctuation counts (#990 review), with the same ending rule.
-            let site = text_site(word).or_else(|| {
-                (!word.contains('@'))
-                    .then(|| text_site(&without_punctuation(word)))
-                    .flatten()
-            });
-            let Some(site) = site else {
-                continue;
-            };
             let tld = site.ascii.rsplit('.').next().unwrap_or_default();
             // Every two-letter country code but the ones that double as file or code extensions (#990 review:
             // `swedbank.lt`), the common longer ones, and internationalised ones.
@@ -195,6 +194,42 @@ fn text_sites(text: &str) -> Vec<TextSite> {
         }
     }
     sites
+}
+
+/// The site one word of link text names, and the part of the word that names it: the
+/// whole word as a URL or host, or once punctuation is removed from its host (not for
+/// an address); failing that, the same from each scheme or `www.` inside the word in
+/// turn, since something glued in front of it (`Verify:https://bank.example/`) hides
+/// nothing (#1268). A `www.` after an `@` doesn't count: `help@www.bank.example` is an
+/// address; a scheme after one does (#1268 self-review).
+fn word_site(word: &str) -> Option<(TextSite, &str)> {
+    let site_of = |w: &str| {
+        text_site(w).or_else(|| {
+            (!w.contains('@'))
+                .then(|| text_site(&without_punctuation(w)))
+                .flatten()
+        })
+    };
+    if let Some(site) = site_of(word) {
+        return Some((site, word));
+    }
+    // ASCII lowercase keeps the byte offsets.
+    let lower = word.to_ascii_lowercase();
+    for (start, _) in lower.char_indices().skip(1) {
+        let tail = lower.get(start..).unwrap_or_default();
+        let www = tail.starts_with("www.");
+        if !www && !tail.starts_with("http://") && !tail.starts_with("https://") {
+            continue;
+        }
+        if www && word.get(..start).is_some_and(|before| before.contains('@')) {
+            continue;
+        }
+        let rest = word.get(start..).unwrap_or_default();
+        if let Some(site) = site_of(rest) {
+            return Some((site, rest));
+        }
+    }
+    None
 }
 
 /// `word` with every character in its host part that can't be in a host

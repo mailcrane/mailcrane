@@ -1,0 +1,2060 @@
+//! The deep-nesting guard (#1266). ammonia slows down sharply on very deep
+//! nesting, so before it parses a message a linear scan estimates how deep
+//! html5ever will nest it. The scan follows html5ever's tree builder for a
+//! fragment in a `<div>` closely enough to stay an upper bound: where it
+//! simplifies, it keeps elements open that html5ever may close, never the
+//! other way round.
+//!
+//! What it follows:
+//! - the tokenizer: comments, bogus comments, CDATA in SVG and MathML, quoted
+//!   attribute values, full tag names (so `<div:x>` isn't a `div`), and the
+//!   raw text of `script`, `style`, `textarea` and the like up to their own
+//!   closing tag, with the script escape states;
+//! - the tree builder: which elements stay open, which closing tags close
+//!   what and past what (special elements and scopes), the implied closes
+//!   (`<p>`, `<li>`, `<dd>`, `<option>`, ruby), the table modes, `<template>`,
+//!   `</form>`, and SVG and MathML with their integration points;
+//! - the list of active formatting elements: a `<b>` that a closer pops past
+//!   still counts, since html5ever opens it again (unbounded when the
+//!   attributes differ), until `</b>` removes it or a cell, caption,
+//!   template or object around it closes.
+//!
+//! Where it errs high: the adoption agency with a special element inside the
+//! formatting element (everything stays open), Noah's Ark (ignored), a
+//! `</form>` that removes a form from the middle (still counted), and foster
+//! parenting (counted as nesting).
+
+use std::collections::{BinaryHeap, HashMap};
+use std::ops::ControlFlow;
+
+type Flow = ControlFlow<()>;
+
+/// Whether html5ever would nest `html` deeper than `max`, by the estimate.
+pub(super) fn too_deep(html: &str, max: usize) -> bool {
+    // The estimate counts elements; a text leaf under the deepest one adds
+    // a level.
+    let mut depth = Depth::new(max.saturating_sub(1));
+    // The peak too: an end tag that makes html5ever insert an element
+    // records its depth without stopping the scan.
+    depth.scan(html).is_break() || depth.peak > depth.max
+}
+
+/// The deepest the estimate gets on `html`.
+#[cfg(test)]
+pub(super) fn estimate(html: &str) -> usize {
+    let mut depth = Depth::new(usize::MAX);
+    let _ = depth.scan(html);
+    depth.peak
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ns {
+    Html,
+    Svg,
+    Math,
+}
+
+/// Where html5ever reads start tags inside SVG and MathML by the HTML rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ip {
+    None,
+    /// `mi`, `mo`, `mn`, `ms`, `mtext`: a MathML text integration point.
+    Text,
+    /// `foreignObject`, `desc`, `title` in SVG.
+    Html,
+    /// `annotation-xml` with an HTML `encoding`.
+    AnnotationHtml,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Body,
+    Table,
+    TableBody,
+    Row,
+    Cell,
+    Caption,
+    ColumnGroup,
+    Template,
+}
+
+/// Classes of open elements, each with a stack of where they are.
+const SPECIAL: usize = 0;
+const SCOPE: usize = 1;
+const BUTTON_SCOPE: usize = 2;
+const LIST_SCOPE: usize = 3;
+const TABLE_SCOPE: usize = 4;
+/// Special elements other than `address`, `div` and `p`: they stop the walk
+/// that `<li>`, `<dd>` and `<dt>` make for an element to close.
+const EXTRA_SPECIAL: usize = 5;
+const HEADING: usize = 6;
+const CELL: usize = 7;
+/// The table elements and `template`, which set the insertion mode.
+const CONTEXT: usize = 8;
+const HTML: usize = 9;
+const CLASSES: usize = 10;
+
+/// html5ever's special elements (`special_tag`).
+fn special(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "applet"
+            | "area"
+            | "article"
+            | "aside"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "caption"
+            | "center"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "frame"
+            | "frameset"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "img"
+            | "input"
+            | "isindex"
+            | "li"
+            | "link"
+            | "listing"
+            | "main"
+            | "marquee"
+            | "menu"
+            | "meta"
+            | "nav"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "p"
+            | "param"
+            | "plaintext"
+            | "pre"
+            | "script"
+            | "section"
+            | "select"
+            | "source"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "track"
+            | "ul"
+            | "wbr"
+            | "xmp"
+    )
+}
+
+fn heading(name: &str) -> bool {
+    matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+/// html5ever's formatting elements, which the list of active formatting
+/// elements reopens.
+fn formatting(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+
+/// Elements that put a marker on the list of active formatting elements.
+fn marker(name: &str) -> bool {
+    matches!(
+        name,
+        "applet" | "caption" | "marquee" | "object" | "td" | "template" | "th"
+    )
+}
+
+/// Start tags that make html5ever leave SVG or MathML (`font` only with
+/// `color`, `face` or `size`, which [`Tag::font`] says).
+fn breakout(name: &str, tag: &Tag) -> bool {
+    matches!(
+        name,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    ) || (name == "font" && tag.font)
+}
+
+/// The elements that generating implied end tags closes.
+fn implied_end(name: &str) -> bool {
+    matches!(
+        name,
+        "dd" | "dt" | "li" | "option" | "optgroup" | "p" | "rb" | "rp" | "rt" | "rtc"
+    )
+}
+
+fn html_classes(name: &str) -> u16 {
+    let mut mask = 1 << HTML;
+    if special(name) {
+        mask |= 1 << SPECIAL;
+        if !matches!(name, "address" | "div" | "p") {
+            mask |= 1 << EXTRA_SPECIAL;
+        }
+    }
+    if matches!(
+        name,
+        "applet"
+            | "caption"
+            | "html"
+            | "table"
+            | "td"
+            | "th"
+            | "marquee"
+            | "object"
+            | "select"
+            | "template"
+    ) {
+        mask |= 1 << SCOPE | 1 << BUTTON_SCOPE | 1 << LIST_SCOPE;
+    }
+    match name {
+        "button" => mask |= 1 << BUTTON_SCOPE,
+        "ol" | "ul" => mask |= 1 << LIST_SCOPE,
+        _ => {}
+    }
+    if matches!(name, "table" | "template") {
+        mask |= 1 << TABLE_SCOPE;
+    }
+    if heading(name) {
+        mask |= 1 << HEADING;
+    }
+    if matches!(name, "td" | "th") {
+        mask |= 1 << CELL;
+    }
+    if matches!(
+        name,
+        "caption"
+            | "colgroup"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+    ) {
+        mask |= 1 << CONTEXT;
+    }
+    mask
+}
+
+/// What [`tag_end`] reads from a tag besides where it ends.
+#[derive(Default)]
+struct Tag {
+    /// Just past the `>`.
+    end: usize,
+    self_closing: bool,
+    /// A `color`, `face` or `size` attribute, which makes `<font>` leave SVG
+    /// and MathML.
+    font: bool,
+    /// The first `encoding` attribute is `text/html` or
+    /// `application/xhtml+xml`, which makes `annotation-xml` an integration
+    /// point.
+    html_encoding: bool,
+}
+
+/// What the scan reads as text after the element it just opened.
+#[derive(Clone, Copy)]
+enum Text {
+    /// Raw text or RCDATA, up to the element's own closing tag.
+    Raw,
+    /// Script data, with its escape states.
+    Script,
+    /// `<plaintext>`: everything to the end.
+    Plain,
+}
+
+struct Elem {
+    /// The name, lower case, with `^` in front for SVG and MathML elements.
+    key: String,
+    ns: Ns,
+    ip: Ip,
+    /// The [`Depth::seq`] it was opened at.
+    seq: u64,
+    /// For a formatting element on the list: the segment it's in, as its
+    /// place in [`Depth::segments`] and its id.
+    entry: Option<(usize, u64)>,
+    /// A form `</form>` removed from the middle of the stack: still counted,
+    /// but nothing sees it.
+    dead: bool,
+}
+
+impl Elem {
+    fn is_html(&self, name: &str) -> bool {
+        self.ns == Ns::Html && self.key == name
+    }
+}
+
+/// Formatting elements between two markers.
+struct Segment {
+    id: u64,
+    /// Where in the stack it starts: just above its marker.
+    start: usize,
+    /// Formatting elements popped while still on the list, which html5ever
+    /// may open again: by name, (opened, popped) [`Depth::seq`]s.
+    pending: HashMap<String, BinaryHeap<(u64, u64)>>,
+    count: usize,
+}
+
+impl Segment {
+    fn new(id: u64, start: usize) -> Self {
+        Self {
+            id,
+            start,
+            pending: HashMap::new(),
+            count: 0,
+        }
+    }
+}
+
+/// html5ever's stack of open elements and list of active formatting
+/// elements, as far as the estimate follows them. Every step is amortised
+/// constant time, so the scan stays linear in the input.
+struct Depth {
+    max: usize,
+    peak: usize,
+    open: Vec<Elem>,
+    /// Where in `open` each name is, innermost last.
+    at: HashMap<String, Vec<usize>>,
+    /// Where in `open` each class is, innermost last.
+    class: [Vec<usize>; CLASSES],
+    segments: Vec<Segment>,
+    /// The pending formatting elements of all segments.
+    pending: usize,
+    /// Tags seen inside raw text, counted for good in case the scan and
+    /// html5ever's tokenizer disagree on where that text ends.
+    in_text: usize,
+    /// Ranges of `open`, sorted and disjoint, that html5ever may have
+    /// removed while the model keeps them (the adoption agency). Still
+    /// counted, and still scope boundaries, but no end tag closes them and
+    /// they're never the current node: closing one would pop elements
+    /// html5ever keeps open above wherever it really is.
+    inert: Vec<(usize, usize)>,
+    /// The insertion mode of each open template.
+    template_modes: Vec<Mode>,
+    /// html5ever's form element pointer: where the form is, and its `seq`.
+    form: Option<(usize, u64)>,
+    seq: u64,
+    /// Text that follows the element just opened.
+    text: Option<Text>,
+}
+
+impl Depth {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            peak: 0,
+            in_text: 0,
+            inert: Vec::new(),
+            open: Vec::new(),
+            at: HashMap::new(),
+            class: Default::default(),
+            segments: vec![Segment::new(u64::MAX, 0)],
+            pending: 0,
+            template_modes: Vec::new(),
+            form: None,
+            seq: 0,
+            text: None,
+        }
+    }
+
+    fn scan(&mut self, html: &str) -> Flow {
+        let bytes = html.as_bytes();
+        let lower = html.to_ascii_lowercase();
+        let mut i = 0;
+        while let Some(rel) = lower.get(i..).and_then(|rest| rest.find('<')) {
+            let lt = i.saturating_add(rel);
+            let after = lt.saturating_add(1);
+            let rest = lower.get(lt..).unwrap_or_default();
+            if rest.starts_with("<!--") {
+                // `<!-->` and `<!--->` end at once.
+                let body = lt.saturating_add(4);
+                let tail = lower.get(body..).unwrap_or_default();
+                i = if tail.starts_with('>') {
+                    body.saturating_add(1)
+                } else if tail.starts_with("->") {
+                    body.saturating_add(2)
+                } else {
+                    let Some(end) = comment_end(tail) else {
+                        return ControlFlow::Continue(());
+                    };
+                    body.saturating_add(end)
+                };
+                continue;
+            }
+            let opening = bytes.get(after).is_some_and(u8::is_ascii_alphabetic);
+            let closing = bytes.get(after) == Some(&b'/')
+                && bytes
+                    .get(after.saturating_add(1))
+                    .is_some_and(u8::is_ascii_alphabetic);
+            if !opening && !closing {
+                if rest.starts_with("</>") {
+                    i = lt.saturating_add(3);
+                } else if html.get(lt..).is_some_and(|r| r.starts_with("<![CDATA["))
+                    && self.foreign()
+                {
+                    // A CDATA section, in SVG and MathML only: text.
+                    let section = html.get(lt..).unwrap_or_default();
+                    let end = section.find("]]>");
+                    // Count its tags for good, as for raw text, in case
+                    // html5ever reads it as markup.
+                    let text = section
+                        .get(..end.unwrap_or(section.len()))
+                        .unwrap_or_default();
+                    self.in_text = self.in_text.saturating_add(tags_in(text));
+                    self.check(0)?;
+                    let Some(end) = end else {
+                        return ControlFlow::Continue(());
+                    };
+                    i = lt.saturating_add(end).saturating_add(3);
+                } else if matches!(bytes.get(after), Some(b'!' | b'?' | b'/')) {
+                    // A bogus comment or a doctype, to the next `>`.
+                    let Some(gt) = lower.get(after..).and_then(|r| r.find('>')) else {
+                        return ControlFlow::Continue(());
+                    };
+                    i = after.saturating_add(gt).saturating_add(1);
+                } else {
+                    i = after;
+                }
+                continue;
+            }
+            let name_start = if closing {
+                after.saturating_add(1)
+            } else {
+                after
+            };
+            let mut name_end = name_start;
+            while bytes
+                .get(name_end)
+                .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'/' | b'>'))
+            {
+                name_end = name_end.saturating_add(1);
+            }
+            let name = lower.get(name_start..name_end).unwrap_or_default();
+            // A tag cut off by the end of the input is dropped.
+            let Some(tag) = tag_end(bytes, name_end) else {
+                return ControlFlow::Continue(());
+            };
+            i = tag.end;
+            if closing {
+                self.end(name);
+                continue;
+            }
+            self.start(name, &tag)?;
+            let Some(text) = self.text.take() else {
+                continue;
+            };
+            let content = lower.get(tag.end..).unwrap_or_default();
+            let close = match text {
+                Text::Plain => None,
+                Text::Raw => raw_text_end(content, name),
+                Text::Script => script_end(content),
+            };
+            // Markup in the text doesn't nest, but count its tags for good
+            // anyway, in case the scan and html5ever disagree on where it
+            // ends.
+            let text_len = close.unwrap_or(content.len());
+            self.in_text = self
+                .in_text
+                .saturating_add(tags_in(content.get(..text_len).unwrap_or_default()));
+            self.check(0)?;
+            let Some(close) = close else {
+                return ControlFlow::Continue(());
+            };
+            // Text mode: any closing tag closes the element.
+            self.pop();
+            let closer_name_end = tag
+                .end
+                .saturating_add(close)
+                .saturating_add(2)
+                .saturating_add(name.len());
+            let Some(closer) = tag_end(bytes, closer_name_end) else {
+                return ControlFlow::Continue(());
+            };
+            i = closer.end;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Whether `depth` plus `extra` is still within the limit.
+    /// Records the depth with `extra` more levels in the peak, and returns it.
+    fn note(&mut self, extra: usize) -> usize {
+        let depth = self
+            .open
+            .len()
+            .saturating_add(self.pending)
+            .saturating_add(self.in_text)
+            .saturating_add(extra);
+        self.peak = self.peak.max(depth);
+        depth
+    }
+
+    fn check(&mut self, extra: usize) -> Flow {
+        if self.note(extra) > self.max {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn foreign(&self) -> bool {
+        self.open.last().is_some_and(|e| e.ns != Ns::Html) && !self.top_inert()
+    }
+
+    fn top_is(&self, name: &str) -> bool {
+        self.open.last().is_some_and(|e| e.is_html(name)) && !self.top_inert()
+    }
+
+    fn top_inert(&self) -> bool {
+        self.open
+            .len()
+            .checked_sub(1)
+            .is_some_and(|j| self.is_inert(j))
+    }
+
+    fn is_inert(&self, j: usize) -> bool {
+        is_inert(&self.inert, j)
+    }
+
+    /// Makes `open[from..to]` inert, merging it with the ranges it touches.
+    /// Each range is merged away at most once, so this is amortised
+    /// logarithmic.
+    fn make_inert(&mut self, from: usize, to: usize) {
+        let to = to.min(self.open.len());
+        if from >= to {
+            return;
+        }
+        let lo = self.inert.partition_point(|&(_, end)| end < from);
+        let hi = self.inert.partition_point(|&(start, _)| start <= to);
+        let (mut a, mut b) = (from, to);
+        if let Some(range) = self.inert.get(lo..hi) {
+            for &(start, end) in range {
+                a = a.min(start);
+                b = b.max(end);
+            }
+        }
+        self.inert.splice(lo..hi.max(lo), [(a, b)]);
+    }
+
+    fn push(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
+        let index = self.open.len();
+        let (key, classes, ip) = match ns {
+            Ns::Html => (name.to_owned(), html_classes(name), Ip::None),
+            Ns::Svg | Ns::Math => {
+                let ip = match (ns, name) {
+                    (Ns::Math, "mi" | "mo" | "mn" | "ms" | "mtext") => Ip::Text,
+                    (Ns::Math, "annotation-xml") if tag.html_encoding => Ip::AnnotationHtml,
+                    (Ns::Svg, "foreignobject" | "desc" | "title") => Ip::Html,
+                    _ => Ip::None,
+                };
+                // In html5ever's default scope, but not special: its
+                // `special_tag` names HTML elements only, so a `<li>` in a
+                // `<desc>` still closes the `<li>` outside the `<svg>`.
+                // Treating them as special would leave the scan in foreign
+                // content, where it reads `<![CDATA[` differently.
+                let scoped = ip != Ip::None || (ns, name) == (Ns::Math, "annotation-xml");
+                let classes = if scoped {
+                    1 << SCOPE | 1 << BUTTON_SCOPE | 1 << LIST_SCOPE
+                } else {
+                    0
+                };
+                (format!("^{name}"), classes, ip)
+            }
+        };
+        for (c, stack) in self.class.iter_mut().enumerate() {
+            if classes & (1 << c) != 0 {
+                stack.push(index);
+            }
+        }
+        self.at.entry(key.clone()).or_default().push(index);
+        let html = ns == Ns::Html;
+        let is_marker = html && marker(name);
+        if is_marker {
+            self.segments
+                .push(Segment::new(self.seq, index.saturating_add(1)));
+        }
+        if html && name == "template" {
+            self.template_modes.push(Mode::Template);
+        }
+        let entry = (html && formatting(name))
+            .then(|| self.segments.len().checked_sub(1))
+            .flatten()
+            .and_then(|at| Some((at, self.segments.get(at)?.id)));
+        self.open.push(Elem {
+            key,
+            ns,
+            ip,
+            seq: self.seq,
+            entry,
+            dead: false,
+        });
+        self.seq = self.seq.saturating_add(1);
+        self.check(0)
+    }
+
+    fn push_html(&mut self, name: &str) -> Flow {
+        self.push(name, Ns::Html, &Tag::default())
+    }
+
+    /// Pops the current node, and any removed form under it.
+    fn pop(&mut self) {
+        self.pop_one();
+        while self.open.last().is_some_and(|e| e.dead) {
+            self.pop_one();
+        }
+    }
+
+    fn pop_one(&mut self) {
+        let Some(elem) = self.open.pop() else {
+            return;
+        };
+        let index = self.open.len();
+        while self.inert.last().is_some_and(|&(from, _)| from >= index) {
+            self.inert.pop();
+        }
+        if let Some(range) = self.inert.last_mut() {
+            range.1 = range.1.min(index);
+        }
+        for stack in &mut self.class {
+            while stack.last().is_some_and(|&j| j >= index) {
+                stack.pop();
+            }
+        }
+        if let Some(at) = self.at.get_mut(&elem.key) {
+            while at.last().is_some_and(|&j| j >= index) {
+                at.pop();
+            }
+        }
+        // Popping a marker element leaves the list alone: html5ever clears
+        // it only at the closers that call `clear_active_formatting_to_marker`
+        // ([`Depth::clear_to_marker`]). A formatting element still on the
+        // list may be opened again.
+        if let Some((at, id)) = elem.entry {
+            if let Some(segment) = self.segments.get_mut(at).filter(|s| s.id == id) {
+                segment
+                    .pending
+                    .entry(elem.key)
+                    .or_default()
+                    .push((elem.seq, self.seq));
+                segment.count = segment.count.saturating_add(1);
+                self.pending = self.pending.saturating_add(1);
+            }
+        }
+    }
+
+    /// Pops everything from `index` up.
+    fn pop_to(&mut self, index: usize) {
+        while self.open.len() > index {
+            self.pop_one();
+        }
+        while self.open.last().is_some_and(|e| e.dead) {
+            self.pop_one();
+        }
+    }
+
+    /// The innermost live element of a class.
+    fn last(&mut self, class: usize) -> Option<usize> {
+        let stack = self.class.get_mut(class)?;
+        while let Some(&j) = stack.last() {
+            if self.open.get(j).is_some_and(|e| !e.dead) {
+                return Some(j);
+            }
+            stack.pop();
+        }
+        None
+    }
+
+    /// The innermost live element named `key`.
+    fn last_named(&mut self, key: &str) -> Option<usize> {
+        let at = self.at.get_mut(key)?;
+        while let Some(&j) = at.last() {
+            let live = self.open.get(j).is_some_and(|e| !e.dead);
+            // Inert until popped, and popping it drops it from `at` too.
+            if live && !is_inert(&self.inert, j) {
+                return Some(j);
+            }
+            at.pop();
+        }
+        None
+    }
+
+    /// Whether the element at `index` is in the scope `class`.
+    fn in_scope(&mut self, index: usize, class: usize) -> bool {
+        self.last(class).is_none_or(|s| s <= index)
+    }
+
+    fn named_in_scope(&mut self, name: &str, class: usize) -> Option<usize> {
+        let index = self.last_named(name)?;
+        self.in_scope(index, class).then_some(index)
+    }
+
+    fn generate_implied_end(&mut self, except: Option<&str>) {
+        while let Some(top) = self.open.last() {
+            if top.ns != Ns::Html
+                || !implied_end(&top.key)
+                || Some(top.key.as_str()) == except
+                || self.top_inert()
+            {
+                break;
+            }
+            self.pop();
+        }
+    }
+
+    fn close_p(&mut self) {
+        if let Some(p) = self.named_in_scope("p", BUTTON_SCOPE) {
+            self.pop_to(p);
+        }
+    }
+
+    fn close_in_scope(&mut self, name: &str, class: usize) {
+        if let Some(index) = self.named_in_scope(name, class) {
+            self.pop_to(index);
+        }
+    }
+
+    /// Pops until the current node is one of `names`, or nothing is left.
+    fn clear_to(&mut self, names: &[&str]) {
+        while let Some(top) = self.open.last() {
+            if top.ns == Ns::Html && names.contains(&top.key.as_str()) || self.top_inert() {
+                break;
+            }
+            self.pop();
+        }
+    }
+
+    fn mode(&mut self) -> Mode {
+        let Some(c) = self.last(CONTEXT) else {
+            return Mode::Body;
+        };
+        match self.open.get(c).map(|e| e.key.as_str()) {
+            Some("td" | "th") => Mode::Cell,
+            Some("tr") => Mode::Row,
+            Some("tbody" | "thead" | "tfoot") => Mode::TableBody,
+            Some("caption") => Mode::Caption,
+            Some("colgroup") => Mode::ColumnGroup,
+            Some("table") => Mode::Table,
+            _ => self.template_modes.last().copied().unwrap_or(Mode::Body),
+        }
+    }
+
+    fn start(&mut self, name: &str, tag: &Tag) -> Flow {
+        let inert = self.top_inert();
+        if let Some(top) = self.open.last().filter(|e| e.ns != Ns::Html && !inert) {
+            let html_rules = match top.ip {
+                Ip::Text => !matches!(name, "mglyph" | "malignmark"),
+                Ip::Html | Ip::AnnotationHtml => true,
+                Ip::None => top.key == "^annotation-xml" && name == "svg",
+            };
+            if !html_rules {
+                if breakout(name, tag) {
+                    self.leave_foreign();
+                    return self.html_start(name, tag);
+                }
+                let ns = top.ns;
+                self.push(name, ns, tag)?;
+                if tag.self_closing {
+                    self.pop();
+                }
+                return ControlFlow::Continue(());
+            }
+        }
+        self.html_start(name, tag)
+    }
+
+    /// Pops SVG and MathML elements down to an HTML element or an
+    /// integration point.
+    fn leave_foreign(&mut self) {
+        while self
+            .open
+            .last()
+            .is_some_and(|e| e.ns != Ns::Html && !matches!(e.ip, Ip::Text | Ip::Html))
+        {
+            self.pop();
+        }
+    }
+
+    fn end(&mut self, name: &str) {
+        if self.foreign() {
+            if matches!(name, "br" | "p") {
+                self.leave_foreign();
+                return self.html_end(name);
+            }
+            // Close the innermost SVG or MathML element of that name, if
+            // only SVG and MathML elements are above it.
+            let html = self.last(HTML);
+            match self.last_named(&format!("^{name}")) {
+                Some(index) if html.is_none_or(|h| index > h) => self.pop_to(index),
+                _ if html.is_some() => self.html_end(name),
+                _ => {}
+            }
+            return;
+        }
+        self.html_end(name);
+    }
+
+    fn html_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match self.mode() {
+            Mode::Body => self.body_start(name, tag),
+            Mode::Table => self.table_start(name, tag),
+            Mode::TableBody => self.table_body_start(name, tag),
+            Mode::Row => self.row_start(name, tag),
+            Mode::Cell => self.cell_start(name, tag),
+            Mode::Caption => self.caption_start(name, tag),
+            Mode::ColumnGroup => self.column_group_start(name, tag),
+            Mode::Template => self.template_start(name, tag),
+        }
+    }
+
+    fn html_end(&mut self, name: &str) {
+        match self.mode() {
+            Mode::Body => self.body_end(name),
+            Mode::Table => self.table_end(name),
+            Mode::TableBody => self.table_body_end(name),
+            Mode::Row => self.row_end(name),
+            Mode::Cell => self.cell_end(name),
+            Mode::Caption => self.caption_end(name),
+            Mode::ColumnGroup => self.column_group_end(name),
+            Mode::Template => {
+                if name == "template" {
+                    self.template_end();
+                }
+            }
+        }
+    }
+
+    /// The in-head rules, for the tags the other modes send there.
+    fn head_start(&mut self, name: &str) -> Flow {
+        match name {
+            "template" => self.push_html(name),
+            "title" | "noframes" | "style" | "noscript" => self.raw(name, Text::Raw),
+            "script" => self.raw(name, Text::Script),
+            // base, basefont, bgsound, link, meta: void.
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn raw(&mut self, name: &str, text: Text) -> Flow {
+        self.push_html(name)?;
+        self.text = Some(text);
+        ControlFlow::Continue(())
+    }
+
+    fn template_end(&mut self) {
+        if let Some(template) = self.last_named("template") {
+            self.pop_to(template);
+            self.clear_to_marker();
+            self.template_modes.pop();
+        }
+    }
+
+    /// html5ever's `clear_active_formatting_to_marker`: drops the list's
+    /// last segment, whichever element put its marker there.
+    fn clear_to_marker(&mut self) {
+        let segment = if self.segments.len() > 1 {
+            self.segments.pop()
+        } else {
+            self.segments
+                .first_mut()
+                .map(|base| std::mem::replace(base, Segment::new(u64::MAX, 0)))
+        };
+        if let Some(segment) = segment {
+            self.pending = self.pending.saturating_sub(segment.count);
+        }
+    }
+
+    fn close_marker_in_scope(&mut self, name: &str, class: usize) {
+        if let Some(index) = self.named_in_scope(name, class) {
+            self.pop_to(index);
+            self.clear_to_marker();
+        }
+    }
+
+    fn body_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "html" | "body" | "frameset" | "head" | "caption" | "col" | "colgroup" | "frame"
+            | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => ControlFlow::Continue(()),
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
+            | "template" | "title" => self.head_start(name),
+            "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
+            | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header"
+            | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "search" | "section"
+            | "summary" | "ul" | "pre" | "listing" | "table" => {
+                self.close_p();
+                self.push_html(name)
+            }
+            _ if heading(name) => {
+                self.close_p();
+                if self
+                    .open
+                    .last()
+                    .is_some_and(|e| e.ns == Ns::Html && heading(&e.key))
+                {
+                    self.pop();
+                }
+                self.push_html(name)
+            }
+            "form" => {
+                let template = self.last_named("template").is_some();
+                if self.form.is_some() && !template {
+                    return ControlFlow::Continue(());
+                }
+                self.close_p();
+                let index = self.open.len();
+                let seq = self.seq;
+                self.push_html(name)?;
+                if !template {
+                    self.form = Some((index, seq));
+                }
+                ControlFlow::Continue(())
+            }
+            "li" | "dd" | "dt" => {
+                // Close the innermost `li` (or `dd`, `dt`) unless another
+                // special element comes first.
+                if let Some(e) = self.last(EXTRA_SPECIAL) {
+                    let closes = self.open.get(e).is_some_and(|el| {
+                        el.ns == Ns::Html
+                            && if name == "li" {
+                                el.key == "li"
+                            } else {
+                                matches!(el.key.as_str(), "dd" | "dt")
+                            }
+                    });
+                    if closes {
+                        self.pop_to(e);
+                    }
+                }
+                self.close_p();
+                self.push_html(name)
+            }
+            "plaintext" => {
+                self.close_p();
+                self.raw(name, Text::Plain)
+            }
+            "button" => {
+                self.close_in_scope("button", SCOPE);
+                self.push_html(name)
+            }
+            "a" => {
+                if self.has_formatting("a") {
+                    self.adopt("a");
+                }
+                self.push_html(name)
+            }
+            "nobr" => {
+                if self.named_in_scope("nobr", SCOPE).is_some() {
+                    self.adopt("nobr");
+                }
+                self.push_html(name)
+            }
+            "area" | "br" | "embed" | "img" | "image" | "keygen" | "wbr" | "param" | "source"
+            | "track" => ControlFlow::Continue(()),
+            "input" => {
+                self.close_in_scope("select", SCOPE);
+                ControlFlow::Continue(())
+            }
+            "hr" => {
+                self.close_p();
+                if self.named_in_scope("select", SCOPE).is_some() {
+                    self.generate_implied_end(None);
+                }
+                ControlFlow::Continue(())
+            }
+            "textarea" | "iframe" | "noembed" | "noscript" => self.raw(name, Text::Raw),
+            "xmp" => {
+                self.close_p();
+                self.raw(name, Text::Raw)
+            }
+            "select" => {
+                if let Some(select) = self.named_in_scope("select", SCOPE) {
+                    self.pop_to(select);
+                    return ControlFlow::Continue(());
+                }
+                self.push_html(name)
+            }
+            "option" | "optgroup" => {
+                if self.named_in_scope("select", SCOPE).is_some() {
+                    self.generate_implied_end((name == "option").then_some("optgroup"));
+                } else if self.top_is("option") {
+                    self.pop();
+                }
+                self.push_html(name)
+            }
+            "rb" | "rtc" | "rp" | "rt" => {
+                if self.named_in_scope("ruby", SCOPE).is_some() {
+                    self.generate_implied_end(matches!(name, "rp" | "rt").then_some("rtc"));
+                }
+                self.push_html(name)
+            }
+            "math" | "svg" => {
+                let ns = if name == "math" { Ns::Math } else { Ns::Svg };
+                self.push(name, ns, tag)?;
+                if tag.self_closing {
+                    self.pop();
+                }
+                ControlFlow::Continue(())
+            }
+            _ => self.push_html(name),
+        }
+    }
+
+    fn body_end(&mut self, name: &str) {
+        match name {
+            "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details"
+            | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer"
+            | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol" | "pre"
+            | "search" | "section" | "select" | "summary" | "ul" | "dd" | "dt" => {
+                self.close_in_scope(name, SCOPE)
+            }
+            "applet" | "marquee" | "object" => self.close_marker_in_scope(name, SCOPE),
+            "form" => self.form_end(),
+            "p" => {
+                if self.named_in_scope("p", BUTTON_SCOPE).is_none() {
+                    // html5ever opens an empty `<p>` to close: one level
+                    // deeper, which `too_deep` reads from the peak.
+                    self.note(1);
+                }
+                self.close_in_scope("p", BUTTON_SCOPE);
+            }
+            "li" => self.close_in_scope("li", LIST_SCOPE),
+            _ if heading(name) => {
+                if let Some(h) = self.last(HEADING) {
+                    if self.in_scope(h, SCOPE) {
+                        self.pop_to(h);
+                    }
+                }
+            }
+            _ if formatting(name) => self.adopt(name),
+            "br" | "body" | "html" => {}
+            "template" => self.template_end(),
+            _ => self.close_generic(name),
+        }
+    }
+
+    /// "Any other end tag": the innermost element of that name, unless a
+    /// special element comes first.
+    fn close_generic(&mut self, name: &str) {
+        let Some(index) = self.last_named(name) else {
+            return;
+        };
+        if self.last(SPECIAL).is_some_and(|s| s > index) {
+            return;
+        }
+        self.pop_to(index);
+    }
+
+    fn form_end(&mut self) {
+        if self.last_named("template").is_some() {
+            return self.close_in_scope("form", SCOPE);
+        }
+        let Some((index, seq)) = self.form.take() else {
+            return;
+        };
+        if !self
+            .open
+            .get(index)
+            .is_some_and(|e| e.seq == seq && !e.dead)
+            || !self.in_scope(index, SCOPE)
+        {
+            return;
+        }
+        self.generate_implied_end(None);
+        if index.saturating_add(1) == self.open.len() {
+            self.pop();
+        } else if let Some(form) = self.open.get_mut(index) {
+            // html5ever removes just the form.
+            form.dead = true;
+        }
+    }
+
+    /// Whether the list has a `name` formatting element after its last
+    /// marker.
+    fn has_formatting(&mut self, name: &str) -> bool {
+        let Some(segment) = self.segments.last() else {
+            return false;
+        };
+        let start = segment.start;
+        let pending = segment.pending.get(name).is_some_and(|h| !h.is_empty());
+        pending || self.last_named(name).is_some_and(|i| i >= start)
+    }
+
+    /// The adoption agency for `</name>` (and `<a>`, `<nobr>`), as far as the
+    /// estimate follows it.
+    fn adopt(&mut self, name: &str) {
+        let Some(start) = self.segments.last().map(|s| s.start) else {
+            return;
+        };
+        let open = self.last_named(name).filter(|&i| i >= start);
+        let open_seq = open.and_then(|i| self.open.get(i)).map(|e| e.seq);
+        let latest_pending = self
+            .segments
+            .last()
+            .and_then(|s| s.pending.get(name))
+            .and_then(|h| h.peek().copied());
+        if let Some((opened, popped)) = latest_pending {
+            if open_seq.is_none_or(|s| s < opened) {
+                // Not in the stack, unless html5ever opened it again. Then
+                // it's gone from the list if nothing special has opened
+                // since, so the adoption agency just popped it.
+                let special = self
+                    .last(SPECIAL)
+                    .and_then(|s| self.open.get(s))
+                    .map(|e| e.seq);
+                if special.is_none_or(|s| s < popped) {
+                    // If html5ever opened it again, it popped everything
+                    // opened after it too. The model can't tell where that
+                    // was among what opened since the pop, so all of that
+                    // stays counted but inert. `open` is in `seq` order.
+                    let from = self.open.partition_point(|e| e.seq < popped);
+                    self.make_inert(from, self.open.len());
+                    if let Some(segment) = self.segments.last_mut() {
+                        if let Some(heap) = segment.pending.get_mut(name) {
+                            heap.pop();
+                        }
+                        segment.count = segment.count.saturating_sub(1);
+                        self.pending = self.pending.saturating_sub(1);
+                    }
+                }
+                return;
+            }
+        }
+        let Some(index) = open else {
+            return self.close_generic(name);
+        };
+        if !self.in_scope(index, SCOPE) {
+            return;
+        }
+        // A special element above it is a furthest block: html5ever moves
+        // things around without making the stack deeper. Leave it all open.
+        if self.last(SPECIAL).is_some_and(|s| s > index) {
+            return;
+        }
+        // Off the list, so not pending.
+        if let Some(elem) = self.open.get_mut(index) {
+            elem.entry = None;
+        }
+        self.pop_to(index);
+    }
+
+    fn table_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                self.clear_to(&["table", "template"]);
+                self.push_html(name)
+            }
+            "col" => {
+                self.clear_to(&["table", "template"]);
+                self.push_html("colgroup")
+            }
+            "td" | "th" | "tr" => {
+                self.clear_to(&["table", "template"]);
+                self.push_html("tbody")?;
+                self.html_start(name, tag)
+            }
+            "table" => {
+                let Some(table) = self.named_in_scope("table", TABLE_SCOPE) else {
+                    return ControlFlow::Continue(());
+                };
+                self.pop_to(table);
+                self.html_start(name, tag)
+            }
+            "style" | "script" | "template" => self.head_start(name),
+            // A form goes in and out at once; it still sets the pointer.
+            "form" => {
+                if self.form.is_none() && self.last_named("template").is_none() {
+                    self.form = Some((usize::MAX, self.seq));
+                    self.seq = self.seq.saturating_add(1);
+                }
+                ControlFlow::Continue(())
+            }
+            // Hidden inputs go in and out; others are foster parented.
+            // Either way nothing stays open, and not closing a select errs
+            // high.
+            "input" => ControlFlow::Continue(()),
+            _ => self.body_start(name, tag),
+        }
+    }
+
+    fn table_end(&mut self, name: &str) {
+        match name {
+            "table" => self.close_in_scope("table", TABLE_SCOPE),
+            "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th"
+            | "thead" | "tr" => {}
+            "template" => self.template_end(),
+            _ => self.body_end(name),
+        }
+    }
+
+    fn table_body_in_scope(&mut self) -> bool {
+        ["tbody", "thead", "tfoot"]
+            .iter()
+            .any(|n| self.named_in_scope(n, TABLE_SCOPE).is_some())
+    }
+
+    fn table_body_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "tr" => {
+                self.clear_to(&["tbody", "tfoot", "thead", "template"]);
+                self.push_html(name)
+            }
+            "td" | "th" => {
+                self.clear_to(&["tbody", "tfoot", "thead", "template"]);
+                self.push_html("tr")?;
+                self.html_start(name, tag)
+            }
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                if !self.table_body_in_scope() {
+                    return ControlFlow::Continue(());
+                }
+                self.clear_to(&["tbody", "tfoot", "thead", "template"]);
+                self.pop();
+                self.html_start(name, tag)
+            }
+            _ => self.table_start(name, tag),
+        }
+    }
+
+    fn table_body_end(&mut self, name: &str) {
+        match name {
+            "tbody" | "tfoot" | "thead" => {
+                if self.named_in_scope(name, TABLE_SCOPE).is_some() {
+                    self.clear_to(&["tbody", "tfoot", "thead", "template"]);
+                    self.pop();
+                }
+            }
+            "table" => {
+                if self.table_body_in_scope() {
+                    self.clear_to(&["tbody", "tfoot", "thead", "template"]);
+                    self.pop();
+                    self.html_end(name);
+                }
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => {}
+            _ => self.table_end(name),
+        }
+    }
+
+    fn row_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "td" | "th" => {
+                self.clear_to(&["tr", "template"]);
+                self.push_html(name)
+            }
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => {
+                if self.named_in_scope("tr", TABLE_SCOPE).is_none() {
+                    return ControlFlow::Continue(());
+                }
+                self.clear_to(&["tr", "template"]);
+                self.pop();
+                self.html_start(name, tag)
+            }
+            _ => self.table_start(name, tag),
+        }
+    }
+
+    fn row_end(&mut self, name: &str) {
+        match name {
+            "tr" | "table" | "tbody" | "tfoot" | "thead" => {
+                if name != "tr"
+                    && name != "table"
+                    && self.named_in_scope(name, TABLE_SCOPE).is_none()
+                {
+                    return;
+                }
+                if self.named_in_scope("tr", TABLE_SCOPE).is_none() {
+                    return;
+                }
+                self.clear_to(&["tr", "template"]);
+                self.pop();
+                if name != "tr" {
+                    self.html_end(name);
+                }
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => {}
+            _ => self.table_end(name),
+        }
+    }
+
+    fn close_cell(&mut self) {
+        if let Some(cell) = self.last(CELL) {
+            self.pop_to(cell);
+            self.clear_to_marker();
+        }
+    }
+
+    fn cell_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                let cell = self.last(CELL);
+                if cell.is_none_or(|c| !self.in_scope(c, TABLE_SCOPE)) {
+                    return ControlFlow::Continue(());
+                }
+                self.close_cell();
+                self.html_start(name, tag)
+            }
+            _ => self.body_start(name, tag),
+        }
+    }
+
+    fn cell_end(&mut self, name: &str) {
+        match name {
+            "td" | "th" => self.close_marker_in_scope(name, TABLE_SCOPE),
+            "body" | "caption" | "col" | "colgroup" | "html" => {}
+            "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                if self.named_in_scope(name, TABLE_SCOPE).is_some() {
+                    self.close_cell();
+                    self.html_end(name);
+                }
+            }
+            _ => self.body_end(name),
+        }
+    }
+
+    fn caption_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                let Some(caption) = self.named_in_scope("caption", TABLE_SCOPE) else {
+                    return ControlFlow::Continue(());
+                };
+                self.pop_to(caption);
+                self.clear_to_marker();
+                self.html_start(name, tag)
+            }
+            _ => self.body_start(name, tag),
+        }
+    }
+
+    fn caption_end(&mut self, name: &str) {
+        match name {
+            "caption" | "table" => {
+                let Some(caption) = self.named_in_scope("caption", TABLE_SCOPE) else {
+                    return;
+                };
+                self.pop_to(caption);
+                self.clear_to_marker();
+                if name == "table" {
+                    self.html_end(name);
+                }
+            }
+            "body" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead"
+            | "tr" => {}
+            _ => self.body_end(name),
+        }
+    }
+
+    fn column_group_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        match name {
+            "col" | "html" => ControlFlow::Continue(()),
+            "template" => self.head_start(name),
+            _ => {
+                if !self.top_is("colgroup") {
+                    return ControlFlow::Continue(());
+                }
+                self.pop();
+                self.html_start(name, tag)
+            }
+        }
+    }
+
+    fn column_group_end(&mut self, name: &str) {
+        match name {
+            "colgroup" => {
+                if self.top_is("colgroup") {
+                    self.pop();
+                }
+            }
+            "col" => {}
+            "template" => self.template_end(),
+            _ => {
+                if self.top_is("colgroup") {
+                    self.pop();
+                    self.html_end(name);
+                }
+            }
+        }
+    }
+
+    fn template_start(&mut self, name: &str, tag: &Tag) -> Flow {
+        let mode = match name {
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style"
+            | "template" | "title" => return self.head_start(name),
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => Mode::Table,
+            "col" => Mode::ColumnGroup,
+            "tr" => Mode::TableBody,
+            "td" | "th" => Mode::Row,
+            _ => Mode::Body,
+        };
+        if let Some(current) = self.template_modes.last_mut() {
+            *current = mode;
+        }
+        self.html_start(name, tag)
+    }
+}
+
+/// How many tags `text` holds: `<` and a letter.
+fn tags_in(text: &str) -> usize {
+    text.as_bytes()
+        .windows(2)
+        .filter(|w| matches!(w, [b'<', next] if next.is_ascii_alphabetic()))
+        .count()
+}
+
+/// Whether `text` has `</name` at `at`, followed by what ends a tag name.
+fn closer_at(text: &str, at: usize, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.get(at..at.saturating_add(2)) == Some(b"</")
+        && text
+            .get(at.saturating_add(2)..)
+            .is_some_and(|r| r.starts_with(name))
+        && bytes
+            .get(at.saturating_add(2).saturating_add(name.len()))
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+}
+
+/// Where the raw text or RCDATA of a `name` element ends in `text` (lower
+/// case): at its own closing tag.
+fn raw_text_end(text: &str, name: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = text.get(from..).and_then(|r| r.find("</")) {
+        let at = from.saturating_add(at);
+        if closer_at(text, at, name) {
+            return Some(at);
+        }
+        from = at.saturating_add(1);
+    }
+    None
+}
+
+/// Where script data ends in `text` (lower case), following the tokenizer's
+/// escaped and double-escaped states: only in the double-escaped one (after
+/// `<!--` and then `<script`) does `</script>` not end it.
+fn script_end(text: &str) -> Option<usize> {
+    #[derive(PartialEq)]
+    enum State {
+        Data,
+        Escaped,
+        DoubleEscaped,
+    }
+    let bytes = text.as_bytes();
+    let opens_script = |at: usize| {
+        text.get(at..).is_some_and(|r| r.starts_with("<script"))
+            && bytes
+                .get(at.saturating_add(7))
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+    };
+    let mut state = State::Data;
+    let mut dashes = 0usize;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match state {
+            State::Data => {
+                if text.get(i..).is_some_and(|r| r.starts_with("<!--")) {
+                    state = State::Escaped;
+                    dashes = 2;
+                    i = i.saturating_add(4);
+                    continue;
+                }
+                if closer_at(text, i, "script") {
+                    return Some(i);
+                }
+            }
+            State::Escaped | State::DoubleEscaped => match b {
+                b'-' => dashes = dashes.saturating_add(1),
+                b'>' if dashes >= 2 => {
+                    state = State::Data;
+                    dashes = 0;
+                }
+                b'<' => {
+                    dashes = 0;
+                    if state == State::Escaped {
+                        if closer_at(text, i, "script") {
+                            return Some(i);
+                        }
+                        if opens_script(i) {
+                            state = State::DoubleEscaped;
+                            i = i.saturating_add(7);
+                            continue;
+                        }
+                    } else if closer_at(text, i, "script") {
+                        state = State::Escaped;
+                        i = i.saturating_add(8);
+                        continue;
+                    }
+                }
+                _ => dashes = 0,
+            },
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Reads the tag whose name ends at `i` up to just past its `>`, skipping
+/// attributes the way html5ever's tokenizer does, quoted values whole.
+/// `None` if the input ends first.
+fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
+    let space = |b: &u8| b.is_ascii_whitespace();
+    let mut tag = Tag::default();
+    let mut encoding_seen = false;
+    loop {
+        let mut slash = false;
+        while let Some(&b) = bytes.get(i) {
+            if space(&b) {
+                slash = false;
+            } else if b == b'/' {
+                slash = true;
+            } else {
+                break;
+            }
+            i = i.saturating_add(1);
+        }
+        if *bytes.get(i)? == b'>' {
+            tag.end = i.checked_add(1)?;
+            tag.self_closing = slash;
+            return Some(tag);
+        }
+        // An attribute name: its first character may be anything, `=` too.
+        let name_start = i;
+        i = i.saturating_add(1);
+        while bytes
+            .get(i)
+            .is_some_and(|b| !space(b) && !matches!(b, b'/' | b'>' | b'='))
+        {
+            i = i.saturating_add(1);
+        }
+        let name = bytes.get(name_start..i).unwrap_or_default();
+        while bytes.get(i).is_some_and(space) {
+            i = i.saturating_add(1);
+        }
+        let mut value: &[u8] = &[];
+        if bytes.get(i) == Some(&b'=') {
+            i = i.saturating_add(1);
+            while bytes.get(i).is_some_and(space) {
+                i = i.saturating_add(1);
+            }
+            match *bytes.get(i)? {
+                q @ (b'"' | b'\'') => {
+                    let start = i.saturating_add(1);
+                    let len = bytes.get(start..)?.iter().position(|b| *b == q)?;
+                    value = bytes
+                        .get(start..start.saturating_add(len))
+                        .unwrap_or_default();
+                    i = start.saturating_add(len).saturating_add(1);
+                }
+                b'>' => {}
+                _ => {
+                    let start = i;
+                    while bytes.get(i).is_some_and(|b| !space(b) && *b != b'>') {
+                        i = i.saturating_add(1);
+                    }
+                    value = bytes.get(start..i).unwrap_or_default();
+                }
+            }
+        }
+        if [&b"color"[..], b"face", b"size"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+        {
+            tag.font = true;
+        }
+        if name.eq_ignore_ascii_case(b"encoding") && !encoding_seen {
+            encoding_seen = true;
+            // html5ever compares the value after decoding character
+            // references, which this scan doesn't do: a value with one may
+            // name `text/html`, and counting it as such errs high.
+            tag.html_encoding = value.eq_ignore_ascii_case(b"text/html")
+                || value.eq_ignore_ascii_case(b"application/xhtml+xml")
+                || value.contains(&b'&');
+        }
+    }
+}
+
+/// Whether `open[j]` is in one of the sorted, disjoint `ranges`.
+fn is_inert(ranges: &[(usize, usize)], j: usize) -> bool {
+    let k = ranges.partition_point(|&(from, _)| from <= j);
+    k.checked_sub(1)
+        .and_then(|k| ranges.get(k))
+        .is_some_and(|&(_, to)| to > j)
+}
+
+/// Where a comment whose body starts `tail` ends, just past its `-->` or
+/// `--!>`, whichever comes first (WHATWG HTML 13.2.5.43-52). One forward
+/// pass: each `--` is looked at once, so many short comments cost linear
+/// time (#1273 round 2).
+fn comment_end(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = tail.get(from..).and_then(|rest| rest.find("--")) {
+        let at = from.saturating_add(rel);
+        let after = bytes.get(at.saturating_add(2)..).unwrap_or_default();
+        if after.starts_with(b">") {
+            return Some(at.saturating_add(3));
+        }
+        if after.starts_with(b"!>") {
+            return Some(at.saturating_add(4));
+        }
+        from = at.saturating_add(1);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// #1273 round 2: the end of a comment is found in one forward pass;
+    /// both endings, the earlier one winning, and runs of dashes.
+    #[test]
+    fn comment_ends_are_found_in_one_pass() {
+        assert_eq!(comment_end("x-->"), Some(4));
+        assert_eq!(comment_end("x--!>"), Some(5));
+        assert_eq!(comment_end("a--!>b-->"), Some(5));
+        assert_eq!(comment_end("a-->b--!>"), Some(4));
+        assert_eq!(comment_end("a---->"), Some(6));
+        assert_eq!(comment_end("a--!-->"), Some(7));
+        assert_eq!(comment_end("a-- >"), None);
+        assert_eq!(comment_end("a--"), None);
+        assert_eq!(comment_end(""), None);
+    }
+
+    /// #1273 round 2: 1 MiB of short comments, none ending in `--!>`, used
+    /// to search to the end of the input for each one.
+    #[test]
+    fn many_short_comments_scan_quickly() {
+        let html = repeat("<!--x-->", 128 * 1024);
+        let started = std::time::Instant::now();
+        assert!(!too_deep(&html, 1024));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #1273 round 2 (proptest): the adoption agency pops an `<i>` that
+    /// html5ever opened again, and the `<mi>` above it; a later `</mi>` must
+    /// not close the model's stale copy and the `<math>` above it.
+    #[test]
+    fn an_element_the_adoption_agency_removed_closes_nothing() {
+        let html = format!(
+            "<div><h1><i class=x></h1><mi></i><b><math><mi><span></mi>{}",
+            repeat("<div>", 4)
+        );
+        assert!(estimate(&html) >= oracle(&html), "{}", estimate(&html));
+    }
+
+    /// #1273 round 2: the same with a furthest block above the `<i>`: a
+    /// later `</span>` must not leave the estimate short either.
+    #[test]
+    fn an_element_removed_under_a_furthest_block_closes_nothing() {
+        let html = format!(
+            "<i><span><div></i></div>{}</span>{}",
+            repeat("<label>", 5),
+            repeat("<div>", 4)
+        );
+        assert!(
+            estimate(&html) >= oracle(&html),
+            "{} < {}",
+            estimate(&html),
+            oracle(&html)
+        );
+    }
+
+    /// #1273 round 2: a stray `</p>` at the limit makes html5ever insert a
+    /// `<p>` one level deeper, and that counts.
+    #[test]
+    fn a_stray_end_p_at_the_limit_counts() {
+        let html = format!("{}</p>", repeat("<div>", 9));
+        assert_eq!(estimate(&html), 10);
+        assert!(!too_deep(&repeat("<div>", 9), 10));
+        assert!(too_deep(&html, 10));
+    }
+
+    fn repeat(case: &str, n: usize) -> String {
+        case.repeat(n)
+    }
+
+    /// #1273 round 1: elements the first version skipped stay open, as in
+    /// html5ever: a `</span>` doesn't close past a special `<li>` or `<dd>`,
+    /// and `<li>` and `<dd>` don't close each other.
+    #[test]
+    fn list_items_and_cells_count() {
+        assert_eq!(
+            estimate(&repeat("<span><li></span><span><dd></span>", 10)),
+            40
+        );
+        assert_eq!(estimate(&repeat("<li><dd>", 10)), 20);
+        // table, tbody, tr, td each time.
+        assert_eq!(estimate(&repeat("<table><td>", 10)), 40);
+        assert!(too_deep(
+            &repeat("<span><li></span><span><dd></span>", 5_000),
+            1024
+        ));
+        assert!(too_deep(&repeat("<li><dd>", 5_000), 1024));
+        assert!(too_deep(&repeat("<table><td>", 300), 1024));
+        // Siblings close each other.
+        assert_eq!(estimate(&repeat("<li>a", 5_000)), 1);
+        assert_eq!(
+            estimate(&format!("<ul>{}</ul>", repeat("<li>a<p>b", 5_000))),
+            3
+        );
+        assert_eq!(
+            estimate(&format!("<select>{}</select>", repeat("<option>a", 5_000))),
+            2
+        );
+    }
+
+    /// #1273 round 1: closed markup keeps a small estimate, however often it
+    /// repeats.
+    #[test]
+    fn closed_markup_stays_shallow() {
+        for (case, depth) in [
+            // A comment in a script doesn't run it to the end.
+            ("<div><script><!--x--></script></div>", 2),
+            // Scope closers close past table parts.
+            ("<div><table><tbody><tr><td>x</td></tr></table></div>", 5),
+            ("<div><table><tr><td>x</table></div>", 5),
+            // `</form>` closes the form.
+            ("<div><form><input></form></div>", 2),
+            // `</div>` stops at the table, but the next `<table>` closes
+            // it and the `<div>` foster parented above it.
+            ("<div><table></div>", 3),
+            ("<p>a<div>b</div>", 1),
+            ("<h1>a<h2>b</h2>", 1),
+            ("<b>a</b><i>b</i>", 1),
+            ("<svg><g><desc><span>x</span></desc></g></svg>", 4),
+            ("<math><mi><b>x</b></mi></math>", 3),
+            ("<template><tr><td>x</td></tr></template>", 3),
+            ("<select><optgroup><option>a</select>", 3),
+            ("<ruby>a<rt>b<rp>c</ruby>", 2),
+        ] {
+            let html = repeat(case, 1_000);
+            assert_eq!(estimate(&html), depth, "{case}");
+            assert!(oracle(&html) <= depth, "{case}");
+        }
+    }
+
+    /// Raw text holding a tag closes, but its tags stay counted: one level
+    /// per repeat on top of the `<div>` and the raw-text element.
+    #[test]
+    fn raw_text_holding_a_tag_closes_but_its_tags_stay_counted() {
+        for case in [
+            "<div><script><!--<script>x</script>--></script></div>",
+            "<div><noscript><img src=\"https://t.example/p\"></noscript></div>",
+            "<div><textarea><b></textarea></div>",
+        ] {
+            let html = repeat(case, 100);
+            assert_eq!(estimate(&html), 102, "{case}");
+            assert!(oracle(&html) <= 3, "{case}");
+        }
+    }
+
+    /// Inputs where html5ever keeps more open than a simple tag count, which
+    /// the estimate must follow.
+    #[test]
+    fn hidden_nesting_counts() {
+        for case in [
+            // A breakout leaves SVG; the closer then matches nothing.
+            "<svg><span></svg>",
+            "<svg><font color=x></svg>",
+            // The `<b>` an outer closer pops comes back.
+            "<div><b></div>x<div></b>",
+            // In a template, a `<tr>` sets the template's mode to rows.
+            "<template><div><tr><div>",
+            // `</form>` removes only the form.
+            "<form><span></form>",
+            // Annotation with an HTML encoding reads HTML.
+            "<math><annotation-xml encoding=\"text/html\"><div></math>",
+        ] {
+            assert!(estimate(&repeat(case, 100)) >= 100, "{case}");
+        }
+    }
+
+    /// An encoding written with a character reference still names
+    /// `text/html` to html5ever, so the `<div>` doesn't break out.
+    #[test]
+    fn an_encoded_html_encoding_counts() {
+        let case = "<math><annotation-xml encoding=\"text&#47;html\"><x><x><x><div>";
+        assert!(estimate(&repeat(case, 100)) >= 600);
+    }
+
+    /// Popping a marker element doesn't clear the formatting list: after
+    /// `</template>` closes the `<object>`, the `<b>` before it is opened
+    /// again by the next tag, inside the template still open.
+    #[test]
+    fn formatting_outlives_an_implicitly_closed_marker() {
+        let html: String = (0..200)
+            .map(|n| format!("<template><b id={n}><object></template><x>"))
+            .collect();
+        assert!(estimate(&html) >= 400);
+    }
+
+    /// A `<li>` in an SVG `<desc>` closes the `<li>` outside the `<svg>`,
+    /// so html5ever is back in HTML and reads `<![CDATA[>` as a bogus
+    /// comment: the `<div>`s after it nest.
+    #[test]
+    fn a_list_item_leaves_svg_before_cdata() {
+        let case = format!(
+            "<li><svg><desc><li></li><![CDATA[>{}]]>",
+            repeat("<div>", 9)
+        );
+        assert!(estimate(&repeat(&case, 100)) >= 900);
+    }
+
+    /// Tags in raw text stay counted after the text ends, in case
+    /// html5ever's tokenizer reads more of it as markup.
+    #[test]
+    fn tags_in_raw_text_stay_counted() {
+        let case = format!("<style>{}</style>", repeat("<div>", 50));
+        assert!(estimate(&repeat(&case, 30)) >= 1500);
+    }
+
+    #[test]
+    fn a_text_leaf_counts_toward_the_limit() {
+        let html = repeat("<div>", 1024);
+        assert!(too_deep(&format!("{html}x"), 1024));
+        assert!(!too_deep(&repeat("<div>", 1023), 1024));
+    }
+
+    /// The tags the property test builds inputs from. No raw-text elements:
+    /// their content serialises unescaped, which the oracle can't read.
+    const TOKENS: &[&str] = &[
+        "<div>",
+        "</div>",
+        "<span>",
+        "</span>",
+        "<p>",
+        "</p>",
+        "<li>",
+        "</li>",
+        "<dd>",
+        "</dd>",
+        "<dt>",
+        "<b>",
+        "</b>",
+        "<b id=1>",
+        "<i>",
+        "</i>",
+        "<a>",
+        "</a>",
+        "<nobr>",
+        "<font color=x>",
+        "</font>",
+        "<table>",
+        "</table>",
+        "<tbody>",
+        "</tbody>",
+        "<tr>",
+        "</tr>",
+        "<td>",
+        "</td>",
+        "<th>",
+        "<caption>",
+        "</caption>",
+        "<colgroup>",
+        "<col>",
+        "<form>",
+        "</form>",
+        "<select>",
+        "</select>",
+        "<option>",
+        "<optgroup>",
+        "<button>",
+        "</button>",
+        "<h1>",
+        "</h1>",
+        "<h2>",
+        "<ul>",
+        "</ul>",
+        "<ol>",
+        "<pre>",
+        "<template>",
+        "</template>",
+        "<object>",
+        "</object>",
+        "<applet>",
+        "</applet>",
+        "<marquee>",
+        "<b id=2>",
+        "<i class=x>",
+        "<svg>",
+        "</svg>",
+        "<g>",
+        "</g>",
+        "<desc>",
+        "</desc>",
+        "<foreignObject>",
+        "</foreignObject>",
+        "<math>",
+        "</math>",
+        "<mi>",
+        "</mi>",
+        "<mtext>",
+        "<mrow>",
+        "</mrow>",
+        "<annotation-xml encoding=\"text/html\">",
+        "<annotation-xml encoding=\"text&#47;html\">",
+        "<annotation-xml>",
+        "</annotation-xml>",
+        "<ruby>",
+        "<rt>",
+        "<rp>",
+        "<img>",
+        "<br>",
+        "<hr>",
+        "<input>",
+        "<g/>",
+        "x",
+        "<!--c-->",
+        "<![CDATA[>",
+        "]]>",
+    ];
+
+    /// How deep ammonia's tree for `html` nests: the depth of its serialised
+    /// output, every element allowed.
+    fn oracle(html: &str) -> usize {
+        let tags: Vec<&str> = TOKENS
+            .iter()
+            .filter_map(|t| t.strip_prefix('<'))
+            .filter(|t| !t.starts_with(['/', '!']))
+            .map(|t| {
+                t.trim_end_matches(['>', '/'])
+                    .split(' ')
+                    .next()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let out = ammonia::Builder::empty()
+            .add_tags(tags.iter().copied())
+            .add_tag_attributes("annotation-xml", ["encoding"].iter())
+            .clean(html)
+            .to_string();
+        let void = |name: &str| {
+            matches!(
+                name,
+                "br" | "col" | "hr" | "img" | "input" | "area" | "embed" | "wbr"
+            )
+        };
+        let (mut depth, mut peak) = (0usize, 0usize);
+        let mut rest = out.as_str();
+        while let Some(lt) = rest.find('<') {
+            rest = rest.get(lt.saturating_add(1)..).unwrap_or_default();
+            let end = rest.find(['>', ' ']).unwrap_or(rest.len());
+            let name = rest.get(..end).unwrap_or_default();
+            if let Some(_closing) = name.strip_prefix('/') {
+                depth = depth.saturating_sub(1);
+            } else if !void(&name.to_ascii_lowercase()) {
+                depth = depth.saturating_add(1);
+                peak = peak.max(depth);
+            }
+        }
+        peak
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        /// The estimate never falls below how deep ammonia really nests.
+        #[test]
+        fn the_estimate_bounds_the_real_depth(
+            tokens in prop::collection::vec(prop::sample::select(TOKENS), 0..120)
+        ) {
+            let html = tokens.concat();
+            let real = oracle(&html);
+            prop_assert!(estimate(&html) >= real, "{html}: estimate {} < {real}", estimate(&html));
+        }
+    }
+}

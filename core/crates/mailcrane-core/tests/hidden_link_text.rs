@@ -229,7 +229,8 @@ fn the_hidden_link_text_fixture_warns_on_every_link() {
             cid_url: cid,
         },
     );
-    assert_eq!(out.links.len(), 5);
+    // Link 6 has a blank Braille pattern (U+2800) for its space (#1268).
+    assert_eq!(out.links.len(), 6);
     for link in out.links {
         let warned = check_link(&link.href, Some(&link.text))
             .warnings
@@ -240,4 +241,49 @@ fn the_hidden_link_text_fixture_warns_on_every_link() {
             });
         assert_eq!(warned.as_deref(), Some("example.com"), "{link:?}");
     }
+}
+
+/// #1268: a URL with something glued in front of its scheme, or behind a blank Braille
+/// pattern, still names its site.
+#[test]
+fn a_prefix_before_the_scheme_hides_no_site() {
+    for inner in [
+        "Verify:https://bank.example/login",
+        "Verify:HTTPS://bank.example/login",
+        "&#x2800;https://bank.example/",
+        "Log in at&#x2800;https://bank.example/",
+        "&#x2192;www.bank.example",
+        // #1268 self-review: an `@` before a scheme isn't an address, and a
+        // marker earlier in the word that names nothing doesn't hide one after it.
+        "@https://bank.example/login",
+        "Verify@https://bank.example/",
+        "x.www.:https://bank.example/",
+        "https:x.www.:https://bank.example/",
+    ] {
+        assert_eq!(
+            warned_site(&link(inner)).as_deref(),
+            Some("bank.example"),
+            "{inner}"
+        );
+    }
+}
+
+/// #1268: text and target that agree after such a prefix give no warning.
+#[test]
+fn a_prefix_before_the_right_site_warns_nothing() {
+    let html =
+        "<p><a href=\"https://bank.example/login\">Verify:https://bank.example/login</a></p>";
+    assert_eq!(warned_site(html), None);
+    // An address isn't a host, whatever follows it.
+    assert_eq!(warned_site(&link("help@www.bank.example")), None);
+}
+
+/// #1268 self-review: a blank Braille pattern reads as the space it looks like,
+/// so it can't join the word before it onto the host.
+#[test]
+fn a_blank_braille_pattern_splits_words() {
+    let inner = "Log in at&#x2800;example.co.uk";
+    assert_eq!(warned_site(&link(inner)).as_deref(), Some("example.co.uk"));
+    let html = format!("<p><a href=\"https://example.co.uk/\">{inner}</a></p>");
+    assert_eq!(warned_site(&html), None);
 }
