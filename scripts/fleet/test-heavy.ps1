@@ -224,7 +224,16 @@ Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 $env:DEV_SYNC_SEAT = 'other-seat'
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
 Check ($LASTEXITCODE -eq 1 -and -not $holder.HasExited) "-Cancel refuses another seat's job"
+# Same seat from another worktree (#1234: dev1's sub-agents share its seat): refused too.
 $env:DEV_SYNC_SEAT = 'test-seat'
+$otherDir = Join-Path ([IO.Path]::GetTempPath()) "heavy-test-other-$PID"
+New-Item -ItemType Directory -Force $otherDir | Out-Null
+Push-Location $otherDir
+$out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel) -join "`n"
+$otherCode = $LASTEXITCODE
+Pop-Location
+Remove-Item -Recurse -Force $otherDir -ErrorAction SilentlyContinue
+Check ($otherCode -eq 1 -and $out -match 'stops only your own' -and -not $holder.HasExited) "-Cancel refuses the same seat's job from another worktree (exit $otherCode)"
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy -Cancel | Out-Null
 $cancelCode = $LASTEXITCODE
 Remove-Item Env:\DEV_SYNC_SEAT

@@ -40,12 +40,13 @@ Each run puts right anything a missed event or a hand edit left wrong.
 | Seat | Who |
 |---|---|
 | lead | Runs the fleet: sorts issues, hands out work, merges. |
-| dev1, dev2, dev3 | Write the code. dev3 also does pipeline work. |
+| dev1 | Writes the code: one issue itself, up to 2 more through sub-agents in the dev2 and dev3 worktrees, all under dev1. |
+| dev2, dev3 | Only when started as seats of their own (`start-fleet.ps1 -Seats dev2`); by default they are dev1's sub-agents. |
 | review | Reviews every pull request. |
 | qa | Checks app changes on the emulator. |
-| spec | Writes the specs that make issues ready. |
-| docs | Writes the user docs, the website and the fleet's docs. |
-| coach | Watches the pipeline and suggests improvements. |
+| spec | Writes the specs that make issues ready (the lead's sub-agent by default). |
+| docs | Writes the user docs, the website and the fleet's docs (the lead's sub-agent by default). |
+| coach | Watches the pipeline and suggests improvements (the lead's daily sub-agent by default). |
 | windows | The Windows proof of concept. |
 | human | A person, not a seat: you, or a contributor. |
 

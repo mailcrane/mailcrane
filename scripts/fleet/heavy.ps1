@@ -92,6 +92,20 @@ function Get-Seat {
     return (Split-Path -Leaf (Get-Location))
 }
 
+# The worktree a run belongs to (#1234): dev1's sub-agents share its seat name, so -Cancel also needs
+# the folder to tell them apart. The git top level, else the current folder.
+function Get-WorkDir {
+    # Under 'Stop', PowerShell 5.1 turns git's stderr outside a repository into an error: not here.
+    $top = $null
+    try {
+        $ErrorActionPreference = 'Continue'
+        $top = & git rev-parse --show-toplevel 2>$null
+        if ($LASTEXITCODE -ne 0) { $top = $null }
+    } catch { $top = $null }
+    $dir = if ($top) { "$top" } else { (Get-Location).Path }
+    return ([IO.Path]::GetFullPath($dir.Replace('/', '\'))).TrimEnd('\')
+}
+
 function Get-StartTicks([int] $Id) {
     $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
     if (-not $p) { return [long]0 }
@@ -210,6 +224,13 @@ if ($Command[0] -eq '-Cancel') {
     }
     if ($h.seat -ne $seat) {
         Write-Host "heavy: the running job is $(Format-Holder $h), not $seat's; -Cancel stops only your own."
+        exit 1
+    }
+    # Same seat, other worktree: a sibling sub-agent's job (or dev1's own). A record from before #1234 has
+    # no folder, and the seat alone decides, as before.
+    $mine = Get-WorkDir
+    if ($h.dir -and $h.dir -ne $mine) {
+        Write-Host "heavy: the running job is $(Format-Holder $h) in $($h.dir), not in $mine; -Cancel stops only your own."
         exit 1
     }
     if (-not (Stop-Tree ([int]$h.pid))) {
@@ -441,7 +462,7 @@ try {
     }
     [pscustomobject]@{
         pid = $PID; pidStart = $myStart; parentPid = $myParent; parentStart = $parentStart
-        seat = Get-Seat; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
+        seat = Get-Seat; dir = Get-WorkDir; command = $label; sinceTicks = [DateTime]::UtcNow.Ticks; gradlew = $gradlewPath
     } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -LiteralPath $lockPath
 
     # Tells the wrapped command it runs inside the mutex (disk-sweep.ps1 -Apply checks it, #721). It

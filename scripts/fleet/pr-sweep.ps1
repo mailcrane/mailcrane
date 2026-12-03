@@ -29,7 +29,8 @@ Two more tables (#738): IDLE SEATS, the seats with nothing on GitHub showing the
 minutes, and no open PR waiting on them. A PR's seat is its board item's Seat field. Each idle row says
 why (the last push, if any), and SEATS AT WORK prints each busy seat's evidence. Each idle seat comes
 with the oldest agent-ready issue in its lane (the $Lanes table) that's free, unblocked and
-touches no open fleet PR's files; and DECISIONS, every item labelled needs-lead with its age and the
+touches no open fleet PR's files. The table judges dev1, lead and qa, the seats with lanes (#1234), plus
+dev2, dev3 or docs only while one runs as a seat of its own; those get no suggestion. And DECISIONS, every item labelled needs-lead with its age and the
 seat that asked, flagged DECISION-STALE over 15 minutes with the alert line to post (rule 98).
 
 A further table flags issues whose state disagrees with merged work (#716), reporting only:
@@ -81,7 +82,10 @@ With -Report, the window's start (UTC), instead of the edition's: for a dry run 
 
 .PARAMETER ExpectedSeats
 The seats that should be running (#951, rule 119): any without a running process (seat-memory.ps1's
-`-n mailbot.<seat>` match) is printed in SEATS OFFLINE, with when seat-memory last saw it. Not -Seats:
+`-n mailbot.<seat>` match) is printed in SEATS OFFLINE, with when seat-memory last saw it. The default is
+the four always-on seats, lead, dev1, review and qa (#1234): the other roles run as sub-agents, so a seat
+outside this list that isn't running is never offline. When such a seat still has a board item In
+progress or In review but no process, it's printed in STALE SEAT TASKS instead. Not -Seats:
 that name is the idle table's list, and PowerShell names ignore case (#835). The check runs only for a
 table sweep on this machine (never with -NoBoard or in GitHub Actions), or with -ProcessFile.
 
@@ -130,7 +134,7 @@ param(
     [double] $DiskFreeGB = -1,
     # Skip the schedule kick (schedule-kick.ps1, #1166). It's skipped anyway with -Json, -Out json, -Report and in CI.
     [switch] $NoBoardSync,
-    [string[]] $ExpectedSeats = @('lead', 'dev1', 'dev2', 'dev3', 'review', 'qa', 'spec', 'docs', 'coach'),
+    [string[]] $ExpectedSeats = @('lead', 'dev1', 'review', 'qa'),
     [string] $ProcessFile,
     [string] $SeatStateFile
 )
@@ -453,14 +457,24 @@ function Get-SweepRows($Data, [datetime] $At, [scriptblock] $ClearedOf, [scriptb
 }
 
 # Lanes (rule 90), in one table so a lane change is one edit here. The first rule an issue matches gives
-# the seats that may take it; an issue no rule matches has no lane and is never suggested.
+# the seats that may take it; an issue no rule matches has no lane and is never suggested. Since #1234
+# every dev lane is dev1's (it runs up to two mailcrane-dev sub-agents), and fleet scripts and docs are
+# the lead's (it spawns a mailcrane-docs sub-agent for them).
 $Lanes = @(
-    @{ Seats = @('dev3'); Rule = 'crypto'; Match = { param($i) $i.Labels -contains 'security' -and "$($i.Title) $($i.Body)" -match '(?i)openpgp|s/mime|\bsmime\b|\bpgp\b' } },
-    @{ Seats = @('dev2'); Rule = 'CI YAML or Gradle'; Match = { param($i) $i.Labels -contains 'area:ci' -and "$($i.Body)" -match '\.github/workflows/|\.gradle\b|gradle\.kts|gradle\.properties' } },
-    @{ Seats = @('docs'); Rule = 'fleet scripts and docs'; Match = { param($i) $i.Labels -contains 'area:docs' -or ($i.Labels -contains 'area:ci' -and "$($i.Body)" -match 'scripts/fleet/') } },
-    @{ Seats = @('dev1', 'dev2', 'dev3'); Rule = 'android'; Match = { param($i) $i.Labels -contains 'area:android' } }
+    @{ Seats = @('dev1'); Rule = 'crypto'; Match = { param($i) $i.Labels -contains 'security' -and "$($i.Title) $($i.Body)" -match '(?i)openpgp|s/mime|\bsmime\b|\bpgp\b' } },
+    @{ Seats = @('dev1'); Rule = 'CI YAML or Gradle'; Match = { param($i) $i.Labels -contains 'area:ci' -and "$($i.Body)" -match '\.github/workflows/|\.gradle\b|gradle\.kts|gradle\.properties' } },
+    @{ Seats = @('lead'); Rule = 'fleet scripts and docs'; Match = { param($i) $i.Labels -contains 'area:docs' -or ($i.Labels -contains 'area:ci' -and "$($i.Body)" -match 'scripts/fleet/') } },
+    @{ Seats = @('dev1'); Rule = 'android'; Match = { param($i) $i.Labels -contains 'area:android' } }
 )
-$Seats = @('dev1', 'dev2', 'dev3', 'docs', 'qa')
+# The seats the idle table always judges: the ones with lanes, and qa.
+$Seats = @('dev1', 'lead', 'qa')
+# Seats outside the defaults that have an idle signal (#1234): judged only while one runs as a seat of
+# its own, and never given a suggestion, since no lane names them.
+$OptionalSeats = @('dev2', 'dev3', 'docs')
+# The lead's sub-agents (#1234), which sign their PRs with their own role (`Owner: mailbot.docs`), so the
+# board gives their items that Seat while no such process ever runs. Never stale. dev1's sub-agents sign
+# `Owner: mailbot.dev1`, so an item on dev2 or dev3 is still work a closed seat left behind.
+$LeadSubAgentSeats = @('docs', 'spec', 'coach')
 # An issue with one of these labels is never suggested.
 $NotNow = @('blocked', 'needs-human', 'post-1.0', 'needs-lead')
 
@@ -550,10 +564,10 @@ function Get-IdleEvidence([string] $Seat, $Signals) {
     return $why
 }
 
-# Idle seats and, for each idle dev or docs seat, the next item it could take (#738). From the board's
+# Idle seats and, for each idle seat with a lane, the next item it could take (#738). From the board's
 # Seat and Status fields (project write), the PR rows and issue labels (triage); never comment text
-# (rule 96).
-function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $Fleet = '') {
+# (rule 96). $Extra: running seats outside $Seats (from $OptionalSeats) to judge too (#1234).
+function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $Fleet = '', [string[]] $Extra = @()) {
     $repo = $Data.data.repository
     $items = @($Data.data.organization.projectV2.items.nodes | Where-Object { $_.content.state -eq 'OPEN' })
     $signals = Get-SeatSignals $Data $PrRows ([datetime]$At) $Fleet
@@ -579,10 +593,14 @@ function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $
         })
     $taken = @{}
     $rows = @()
-    foreach ($seat in $Seats) {
+    foreach ($seat in @(@($Seats) + @($Extra | Where-Object { $_ -and $_ -notin $Seats }))) {
         if ($busy.ContainsKey($seat)) { continue }
         $evidence = Get-IdleEvidence $seat $signals
         if ($seat -eq 'qa') { $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = 'idle'; Evidence = $evidence }; continue }
+        if (-not @($Lanes | Where-Object { $_.Seats -contains $seat })) {
+            $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = 'not a default seat: no lane, dispatch goes to dev1 or the lead'; Evidence = $evidence }
+            continue
+        }
         $next = $null
         $skipped = @()
         foreach ($c in $candidates) {
@@ -611,6 +629,23 @@ function Get-SeatRows($Data, $PrRows = @(), $At = [datetime]::UtcNow, [string] $
             if ($skipped.Count -gt 0) { $why += "; skipped $($skipped -join ', ')" }
             $rows += [pscustomobject]@{ Seat = $seat; Next = '-'; Why = $why; Evidence = $evidence }
         }
+    }
+    return , $rows
+}
+
+# STALE SEAT TASKS (#1234): a seat outside -ExpectedSeats that has a board item In progress or In review
+# but no running process. Not a missing seat, since it isn't expected; the item is what's stale (a seat
+# closed, or work left from before the sub-agent model). From the board (project write), never comment
+# text (rule 96). Board-only Seat values with no process (windows, human) are left out.
+function Get-StaleSeatTasks($Data, [string[]] $Expected, [string[]] $Running) {
+    $rows = @()
+    foreach ($it in @($Data.data.organization.projectV2.items.nodes | Where-Object { $_.content.state -eq 'OPEN' })) {
+        $seat = Get-BoardField $it 'Seat'
+        $status = Get-BoardField $it 'Status'
+        if (-not $seat -or $seat -in $Expected -or $seat -in $Running -or $seat -in $LeadSubAgentSeats) { continue }
+        if ($seat -notin (@($OptionalSeats) + @('spec', 'coach', 'review', 'lead', 'dev1', 'qa'))) { continue }
+        $working = if ($seat -eq 'qa') { $status -eq 'QA' } else { $status -in 'In progress', 'In review' }
+        if ($working) { $rows += [pscustomobject]@{ Seat = $seat; Item = "#$($it.content.number)"; Status = $status } }
     }
     return , $rows
 }
@@ -937,32 +972,40 @@ $stateOf = if ($Json) {
 }
 $fleetLogin = if ($Json) { "$env:MERGE_FLEET_ACCOUNT" } else { "$account" }
 $issues = @(Get-IssueRows $data $Now.ToUniversalTime() $stateOf) + @(Get-LifecycleRows $data $Now.ToUniversalTime() $fleetLogin)
-$seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data $rows $Now.ToUniversalTime() $fleetLogin }
+# Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
+# a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
+# variables ($Now, $ProcessFile) to its defaults. It also gives the seats that are running (#1234), so a
+# non-default seat is judged in the idle table only while it runs ($null when the list wasn't read).
+$offline = @()
+$runningSeats = $null
+if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
+    $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)" }
+    $procResult = & {
+        # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
+        param($SeatLib, $SeatProcs, $WantSeats, $SeatState)
+        $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
+        try { . $SeatLib } finally { Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB -ErrorAction SilentlyContinue }
+        $procList = Get-FleetProcessList $SeatProcs
+        $missing = @(foreach ($m in (Get-MissingSeats $procList $WantSeats)) {
+                $seen = Get-SeatLastSeen $SeatState $m
+                [pscustomobject]@{ Seat = $m; LastSeen = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory' } }
+            })
+        [pscustomobject]@{ Offline = $missing; Running = @(Get-SeatProcesses $procList | ForEach-Object { "$($_.seat)" } | Sort-Object -Unique) }
+    } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile
+    $offline = @($procResult.Offline)
+    $runningSeats = @($procResult.Running)
+}
+$extraSeats = @(if ($null -ne $runningSeats) { $OptionalSeats | Where-Object { $_ -in $runningSeats } })
+$staleTasks = if ($NoBoard -or $null -eq $runningSeats) { @() } else { Get-StaleSeatTasks $data $ExpectedSeats $runningSeats }
+
+$seatRows = if ($NoBoard) { @() } else { Get-SeatRows $data $rows $Now.ToUniversalTime() $fleetLogin $extraSeats }
 $signals = if ($NoBoard) { @{ Busy = @{}; Unattributed = @() } } else { Get-SeatSignals $data $rows $Now.ToUniversalTime() $fleetLogin }
 $atWork = $signals.Busy
 $gaps = if ($NoBoard) { @() } else { Get-BoardGaps $data }
 $decisions = Get-DecisionRows $data $Now.ToUniversalTime()
 $clashes = Get-MigrationClashes $data
 $stale = @($decisions | Where-Object { $_.Flag })
-
-# Rule 119 (#951): expected seats with no running process, from seat-memory.ps1's own functions. Loaded in
-# a child scope: dot-sourcing it here would run its param() block in this scope and reset same-named
-# variables ($Now, $ProcessFile) to its defaults.
-$offline = @()
-if ($ProcessFile -or (-not $Json -and -not $NoBoard -and -not $env:GITHUB_ACTIONS)) {
-    $ExpectedSeats = @($ExpectedSeats | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $stateFile = if ($SeatStateFile) { $SeatStateFile } else { Get-SeatStateFile "$(& git rev-parse --path-format=absolute --git-common-dir 2>$null)" }
-    $offline = @(& {
-            # Names that seat-memory.ps1's own param() block doesn't use, which the dot-source would reset.
-            param($SeatLib, $SeatProcs, $WantSeats, $SeatState)
-            $env:MAILCRANE_SEAT_MEMORY_LIB = '1'
-            try { . $SeatLib } finally { Remove-Item Env:MAILCRANE_SEAT_MEMORY_LIB -ErrorAction SilentlyContinue }
-            foreach ($m in (Get-MissingSeats (Get-FleetProcessList $SeatProcs) $WantSeats)) {
-                $seen = Get-SeatLastSeen $SeatState $m
-                [pscustomobject]@{ Seat = $m; LastSeen = if ($seen) { "last seen $($seen.ToString('HH:mm')) UTC $($seen.ToString('yyyy-MM-dd'))" } else { 'not seen by seat-memory' } }
-            }
-        } (Join-Path $PSScriptRoot 'seat-memory.ps1') $ProcessFile $ExpectedSeats $stateFile)
-}
 
 if ($Report) {
     # UTF-8 out: the arrows and marks would reach gh garbled in the console's code page.
@@ -1075,9 +1118,10 @@ if ($Report) {
     $inWindow = { param($v) $t = ConvertTo-OwnerUtc $v; $null -ne $t -and $t -ge $windowStart -and $t -le $windowEnd }
     $mergedIn = @($merged | Where-Object { $_ -and (& $inWindow $_.mergedAt) } | Sort-Object { ConvertTo-OwnerUtc $_.mergedAt })
     $alpha = Get-AlphaTally $checklist $states
-    # G7: helpers are the seats Get-SeatRows judges ($Seats: the dev seats, docs and qa); busy = not idle and
-    # not offline (needs the board). review, spec and coach have no idle signal, so they aren't counted.
-    $helpers = @($Seats)
+    # G7: helpers are the seats Get-SeatRows judges ($Seats: dev1, lead and qa, plus a running dev2, dev3 or
+    # docs); busy = not idle and not offline (needs the board). review, spec and coach have no idle signal,
+    # so they aren't counted.
+    $helpers = @(@($Seats) + @($extraSeats))
     $busy = if ($NoBoard) { $null } else {
         $idle = @($seatRows | ForEach-Object { "$($_.Seat)" }) + @($offline | ForEach-Object { "$($_.Seat)" })
         @($helpers | Where-Object { $_ -notin $idle }).Count
@@ -1108,6 +1152,7 @@ if ($Out -eq 'json') {
         seats       = @($seatRows)
         boardGaps   = @($gaps)
         seatsOffline = @($offline)
+        staleSeatTasks = @($staleTasks)
         migrationClashes = @($clashes)
     } | ConvertTo-Json -Depth 8 | Write-Output
     exit 0
@@ -1125,13 +1170,20 @@ if ($offline.Count -gt 0) {
     # Before idle seats: a seat that isn't running can't take anything (rule 119).
     Write-Output "SEATS OFFLINE (no running process; rule 119): $(@($offline | ForEach-Object { "$($_.Seat) ($($_.LastSeen))" }) -join '; ')"
 }
+if ($staleTasks.Count -gt 0) {
+    # Not expected and not running, with work still on the board (#1234): fix the item, or start the seat
+    # (start-fleet.ps1 -Seats <seat>), rather than treat the seat as missing.
+    Write-Output "STALE SEAT TASKS (not an expected seat, not running): $(@($staleTasks | ForEach-Object { "$($_.Seat) $($_.Item) $($_.Status)" }) -join '; ')"
+}
 if ($seatRows.Count -gt 0) {
     Write-Output 'IDLE SEATS (suggestions only; the lead dispatches):'
     $seatRows | Format-Table -AutoSize -Wrap Seat, Evidence, Next, Why | Out-String -Width 220 | Write-Output
 }
 if ($atWork.Count -gt 0 -or @($signals.Unattributed).Count -gt 0) {
     # Each busy seat's newest evidence (rule 114), so a wrong idle call can be checked at a glance.
-    $line = @($Seats | Where-Object { $atWork.ContainsKey($_) } | ForEach-Object { "${_}: $(@($atWork[$_]) -join ', ')" }) -join '; '
+    # Every busy seat, a non-default one with a board item or a push included (#1234).
+    $busySeats = @(@($Seats) + @($atWork.Keys | Where-Object { $_ -notin $Seats } | Sort-Object))
+    $line = @($busySeats | Where-Object { $atWork.ContainsKey($_) } | ForEach-Object { "${_}: $(@($atWork[$_]) -join ', ')" }) -join '; '
     if (@($signals.Unattributed).Count -gt 0) { $line += "; unattributed (no board Seat or Owner line): #$(@($signals.Unattributed) -join ', #')" }
     Write-Output "SEATS AT WORK: $line"
 }
@@ -1176,6 +1228,6 @@ if (-not $NoBoardSync -and -not $Json -and -not $Report -and $Out -eq 'table' -a
     if ($kickCode -eq 1) { $kickFlag = $true }
     elseif ($kickCode -ne 0) { Write-Output "SCHEDULE-KICK WARNING: schedule-kick.ps1 exited $kickCode; nothing more dispatched this sweep."; $kickFlag = $true }
 }
-Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })."
+Write-Output "pr-sweep: $($rows.Count) open, $($flagged.Count) flagged; $($issues.Count) issue(s) flagged; $($offline.Count) seat(s) offline; $($staleTasks.Count) stale seat task(s); $($seatRows.Count) idle seat(s); $($decisions.Count) decision(s), $($stale.Count) stale; $($gaps.Count) board gap(s); $($clashes.Count) migration clash(es)$(if ($kickFlag) { '; a schedule needs a look' })."
 if ($flagged.Count -gt 0 -or $issues.Count -gt 0 -or $stale.Count -gt 0 -or $busDown -or $diskLow -or $offline.Count -gt 0 -or $clashes.Count -gt 0 -or $kickFlag) { exit 1 }
 exit 0

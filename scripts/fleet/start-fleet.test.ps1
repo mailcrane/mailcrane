@@ -15,6 +15,16 @@ $env:START_FLEET_LIB = '1'
 . (Join-Path $PSScriptRoot 'start-fleet.ps1')
 Remove-Item Env:START_FLEET_LIB
 
+# #1234: four always-on seats by default; the other roles stay startable with -Seats and -Restart.
+Check (($Seats -join ',') -eq 'lead,dev1,review,qa') "the default seats are lead, dev1, review and qa (got '$($Seats -join ',')')"
+foreach ($seat in 'dev2', 'dev3', 'spec', 'docs', 'coach') { Check ($roles.ContainsKey($seat)) "$seat is still a role -Seats and -Restart take" }
+# #1234: a normal start creates the sub-agents' worktrees no seat takes; -Restart creates none.
+$subs = Get-SubAgentWorktrees @('lead', 'dev1', 'review', 'qa') ''
+Check (($subs -join ',') -eq 'dev2,dev3,spec,docs,coach') "a default start creates the sub-agents' worktrees (got '$($subs -join ',')')"
+$subs = Get-SubAgentWorktrees @('dev2', 'docs') ''
+Check (($subs -join ',') -eq 'dev3,spec,coach') "a seat started on its own isn't created twice (got '$($subs -join ',')')"
+Check ((Get-SubAgentWorktrees @('dev1') 'dev1').Count -eq 0) '-Restart creates no sub-agent worktree'
+
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "start-fleet-test-$PID"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 $utf8 = New-Object Text.UTF8Encoding $false

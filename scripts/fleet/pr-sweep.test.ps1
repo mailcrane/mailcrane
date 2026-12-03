@@ -358,31 +358,40 @@ $seatData = @{
                     @{ number = 622; isDraft = $false; body = 'Fixes #600'; labels = @{ nodes = @(@{ name = 'fleet' }) }; files = @{ nodes = @() } },
                     @{ number = 900; labels = @{ nodes = @() }; files = @{ nodes = @(@{ path = 'android/app/src/main/x/Other.kt' }) } }) }
             readyIssues = @{ nodes = @(
-                    (Ready 100 @('agent-ready', 'area:ci') -Body 'Files: .github/workflows/ci.yml' -Assigned $true),  # dev2 lane, but claimed
-                    (Ready 101 @('agent-ready', 'area:ci', 'blocked') -Body 'Files: .github/workflows/ci.yml'),        # dev2 lane, blocked
-                    (Ready 102 @('agent-ready', 'area:ci') -Body 'Files: `android/app/build.gradle.kts`'),             # dev2's next
-                    (Ready 103 @('agent-ready', 'area:docs') -Body 'Files: docs/fleet.md'),                            # docs lane, overlaps #620
-                    (Ready 104 @('agent-ready', 'area:docs') -Body 'Files: website/index.html'),                       # docs' next
+                    (Ready 100 @('agent-ready', 'area:ci') -Body 'Files: .github/workflows/ci.yml' -Assigned $true),  # dev1 lane, but claimed
+                    (Ready 101 @('agent-ready', 'area:ci', 'blocked') -Body 'Files: .github/workflows/ci.yml'),        # dev1 lane, blocked
+                    (Ready 102 @('agent-ready', 'area:ci') -Body 'Files: `android/app/build.gradle.kts`'),             # dev1's next
+                    (Ready 103 @('agent-ready', 'area:docs') -Body 'Files: docs/fleet.md'),                            # the lead's lane, overlaps #620
+                    (Ready 104 @('agent-ready', 'area:docs') -Body 'Files: website/index.html'),                       # the lead's next (a docs sub-agent)
                     (Ready 105 @('agent-ready', 'area:android') -Body 'Files: android/app/src/main/x/Other.kt'),       # #900 isn't a fleet PR: no overlap
-                    (Ready 106 @('agent-ready', 'security') -Title 'OpenPGP 2/5: read' -Body 'decrypt'),               # dev3 lane
+                    (Ready 106 @('agent-ready', 'security') -Title 'OpenPGP 2/5: read' -Body 'decrypt'),               # dev1 lane (crypto)
                     (Ready 107 @('agent-ready', 'area:android', 'post-1.0')),                                           # never now
                     (Ready 108 @('agent-ready', 'area:android'))) }                                                     # on the board in progress
             leadIssues = @{ nodes = @((Lead 690 '2026-11-28T19:10:00Z'), (Lead 691 '2026-11-28T19:25:00Z')) }
             leadPrs = @{ nodes = @() }
         }
         organization = @{ projectV2 = @{ items = @{ nodes = @(
-                        (Item 600 'dev1' 'In review'),     # dev1 is busy
-                        (Item 108 'dev3' 'In progress'),   # dev3 too
+                        (Item 600 'dev3' 'In review'),     # dev3 (not a default seat) is busy
+                        (Item 108 'dev3' 'In progress'),   # on dev3's board too
                         (Item 601 'qa' 'QA'),              # qa is busy
-                        (Item 602 'dev2' ''),              # dev2's item has no Status: idle, and a board gap
+                        (Item 602 'dev2' ''),              # dev2's item has no Status, and a board gap
                         (Item 690 'dev2' 'Ready')) } } }
     }
 } | ConvertTo-Json -Depth 20 | ConvertFrom-Json
 $seatRows = Get-SeatRows $seatData
 function SeatRow([string] $S) { $seatRows | Where-Object { $_.Seat -eq $S } }
-Check (-not (SeatRow 'dev1') -and -not (SeatRow 'dev3') -and -not (SeatRow 'qa')) 'seats with an item in progress, in review or in QA are not idle'
-Check ((SeatRow 'dev2').Next -match '^#102 ') "idle dev2 gets the oldest free, unblocked dev2-lane issue (got '$((SeatRow 'dev2').Next)')"
-Check ((SeatRow 'docs').Next -match '^#104 ' -and (SeatRow 'docs').Why -match 'skipped #103 overlaps #620 \(docs/fleet.md\)') "docs skips the issue that overlaps an open fleet PR, naming it (got '$((SeatRow 'docs').Why)')"
+Check (-not (SeatRow 'qa')) 'a seat with an item in QA is not idle'
+Check ((SeatRow 'dev1').Next -match '^#102 ') "idle dev1 gets the oldest free, unblocked issue in its lanes (got '$((SeatRow 'dev1').Next)')"
+Check ((SeatRow 'lead').Next -match '^#104 ' -and (SeatRow 'lead').Why -match "lane 'fleet scripts and docs'; skipped #103 overlaps #620 \(docs/fleet.md\)") "the lead takes the docs lane and skips the issue that overlaps an open fleet PR, naming it (got '$((SeatRow 'lead').Why)')"
+# #1234: only dev1, lead and qa are judged by default; dev2, dev3 and docs only while they run.
+$seatNames = @($seatRows | ForEach-Object { $_.Seat })
+Check (@($seatNames | Where-Object { $_ -notin 'dev1', 'lead', 'qa' }).Count -eq 0) "idle suggestions name only dev1, lead and qa (got '$($seatNames -join ',')')"
+Check (@($seatRows | Where-Object { $_.Next -ne '-' } | ForEach-Object { $_.Seat } | Where-Object { $_ -notin 'dev1', 'lead' }).Count -eq 0) 'only dev1 and the lead get a next item'
+$extraRows = Get-SeatRows $seatData @() ([datetime]::UtcNow) '' @('dev2', 'dev3')
+$dev2Row = $extraRows | Where-Object { $_.Seat -eq 'dev2' }
+Check ($dev2Row -and $dev2Row.Next -eq '-' -and $dev2Row.Why -match 'not a default seat') "a running dev2 is listed, with no suggestion (got '$($dev2Row.Next)', '$($dev2Row.Why)')"
+Check (-not ($extraRows | Where-Object { $_.Seat -eq 'dev3' })) 'a running dev3 with an item in progress is not idle'
+Check ((($extraRows | Where-Object { $_.Seat -eq 'dev1' }).Next) -match '^#102 ') 'a running dev2 takes nothing from dev1'
 # Rule 114 (#929): idle means nothing on GitHub shows the seat at work, not only no board task.
 $sigNow = [datetime]'2026-11-29T11:30:00Z'
 $sigData = @{
@@ -401,7 +410,8 @@ $prRows = @(
     [pscustomobject]@{ PR = 926; Waiting = 'owner'; PushedAt = $sigNow.AddMinutes(-90) },
     [pscustomobject]@{ PR = 927; Waiting = 'owner (wip)'; PushedAt = $sigNow.AddHours(-5) },
     [pscustomobject]@{ PR = 928; Waiting = 'QA'; PushedAt = $sigNow.AddMinutes(-60) })
-$idle = Get-SeatRows $sigData $prRows $sigNow
+# dev2, dev3 and docs run as seats of their own here (#1234: judged only then).
+$idle = Get-SeatRows $sigData $prRows $sigNow '' @('dev2', 'dev3', 'docs')
 function IdleRow([string] $S) { $idle | Where-Object { $_.Seat -eq $S } }
 Check (-not (IdleRow 'dev2')) 'a seat with a stale board status but a push 5 min ago is not idle'
 Check ((IdleRow 'dev1') -and (IdleRow 'dev1').Evidence -match 'no push in 20 min \(last push #925 at 11:00\)') "a seat with no task and no push for 30 min is idle, with the evidence (got '$((IdleRow 'dev1').Evidence)')"
@@ -533,6 +543,33 @@ try {
     Check ($on -notmatch 'SEATS OFFLINE' -and $on -match '0 seat\(s\) offline') "with every seat present there's no row:`n$on"
     $offJson = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $noSpecProcs -SeatStateFile $offState -ExpectedSeats 'dev1,docs,spec' -Out json) -join "`n" | ConvertFrom-Json
     Check ((@($offJson.seatsOffline) | ForEach-Object { $_.Seat }) -join ',' -eq 'spec') '-Out json carries seatsOffline'
+
+    # #1234: the default expected seats are lead, dev1, review and qa; the other roles run as sub-agents.
+    $sweep = { param($Procs, $Fixture = $offFixture) (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $Fixture -Now '2026-11-29T12:00:00Z' -ProcessFile $Procs -SeatStateFile $offState) -join "`n" }
+    $fourProcs = Join-Path $offDir 'four.json'
+    @((Proc 1 'lead'), (Proc 2 'dev1'), (Proc 3 'review'), (Proc 4 'qa')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $fourProcs -Encoding utf8
+    $four = & $sweep $fourProcs
+    Check ($four -notmatch 'SEATS OFFLINE' -and $four -match '0 seat\(s\) offline') "with lead, dev1, review and qa running there's no SEATS OFFLINE row:`n$four"
+    $noDev1Procs = Join-Path $offDir 'nodev1.json'
+    @((Proc 1 'lead'), (Proc 3 'review'), (Proc 4 'qa')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $noDev1Procs -Encoding utf8
+    $noDev1 = & $sweep $noDev1Procs
+    Check ($noDev1 -match 'SEATS OFFLINE \(no running process; rule 119\): dev1 \(not seen by seat-memory\)' -and $noDev1 -match '1 seat\(s\) offline') "with dev1 missing, SEATS OFFLINE lists it:`n$noDev1"
+    $withDev2Procs = Join-Path $offDir 'withdev2.json'
+    @((Proc 1 'lead'), (Proc 2 'dev1'), (Proc 3 'review'), (Proc 4 'qa'), (Proc 5 'dev2')) | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $withDev2Procs -Encoding utf8
+    $withDev2 = & $sweep $withDev2Procs
+    Check ($withDev2 -notmatch 'SEATS OFFLINE' -and $withDev2 -match '(?m)^dev2\b.*not a default seat') "a running dev2 is listed in the idle table, with no suggestion:`n$withDev2"
+    # dev2 gone again: the four-process run above; it isn't reported missing unless it's expected.
+    Check ($four -notmatch 'dev2') "dev2 gone again isn't reported anywhere:`n$four"
+    $wantDev2 = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'pr-sweep.ps1') -Json $offFixture -Now '2026-11-29T12:00:00Z' -ProcessFile $fourProcs -SeatStateFile $offState -ExpectedSeats 'lead,dev1,review,qa,dev2') -join "`n"
+    Check ($wantDev2 -match 'SEATS OFFLINE \(no running process; rule 119\): dev2 ') "dev2 named in -ExpectedSeats is reported missing:`n$wantDev2"
+    # A stale board task: dev2 has an item in progress but no process. The task is reported, not a missing seat.
+    $staleFixture = Join-Path $offDir 'stale.json'
+    @{ data = @{ repository = @{ pullRequests = @{ nodes = @() }; readyIssues = @{ nodes = @() }; leadIssues = @{ nodes = @() }; leadPrs = @{ nodes = @() } }
+            organization = @{ projectV2 = @{ items = @{ nodes = @((Item 950 'dev2' 'In progress'), (Item 951 'windows' 'In progress'), (Item 952 'docs' 'In review'), (Item 953 'spec' 'In progress')) } } } } } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $staleFixture -Encoding utf8
+    $staleOut = & $sweep $fourProcs $staleFixture
+    Check ($staleOut -notmatch 'SEATS OFFLINE' -and $staleOut -match 'STALE SEAT TASKS \(not an expected seat, not running\): dev2 #950 In progress' -and $staleOut -match '1 stale seat task\(s\)') "dev2's stale board task is reported, not a missing seat, and neither a board-only Seat nor a docs or spec sub-agent's item is:`n$staleOut"
+    $staleRunning = & $sweep $withDev2Procs $staleFixture
+    Check ($staleRunning -notmatch 'STALE SEAT TASKS' -and $staleRunning -match 'SEATS AT WORK: .*dev2: #950 In progress') "a running dev2 with an item in progress is at work, not stale:`n$staleRunning"
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $offDir -ErrorAction SilentlyContinue
 }
