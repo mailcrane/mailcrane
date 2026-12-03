@@ -182,6 +182,8 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// Stores up to `count` emails older than the ones the folder has.
+    /// Returns how many the server listed, so 0 only at the folder's end:
+    /// one that left the folder meanwhile isn't stored, but counts.
     pub async fn load_older(&mut self, folder: FolderId, count: usize) -> Result<usize, SyncError> {
         let result = self.older_inner(folder, count).await;
         self.report(result)
@@ -663,13 +665,22 @@ impl<'a> JmapSyncer<'a> {
         // before the query, so an email delivered or moved between the query
         // and the fetch is reported by the next sync (#1325).
         if self.store.jmap_state(self.account, EMAIL)?.is_none() {
-            let state =
-                mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await?;
-            // RFC 8620 §5.1 requires a state. A server that leaves it out
-            // here gets the one from the first batch in `store_into`, as
-            // before #1325: later, but better than none.
-            if !state.is_empty() {
-                self.store.set_jmap_state(self.account, EMAIL, &state)?;
+            // RFC 8620 §5.1 allows `ids: []` and requires a state. A server
+            // that refuses the call or leaves the state out gets the one
+            // from the first batch in `store_into`, as before #1325: later,
+            // but better than none.
+            match mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await {
+                Ok(state) if !state.is_empty() => {
+                    self.store.set_jmap_state(self.account, EMAIL, &state)?;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let kind = SyncError::from(e).kind();
+                    tracing::warn!(
+                        ?kind,
+                        "no Email state before the query; the first batch's is used"
+                    );
+                }
             }
         }
         let page = mailcrane_jmap::query_mailbox(
@@ -690,6 +701,9 @@ impl<'a> JmapSyncer<'a> {
         Ok(stored)
     }
 
+    /// Returns how many ids the server listed, not how many were stored:
+    /// a page that left the folder between the query and the fetch stores
+    /// nothing, but isn't the end of the folder (#1325 review).
     async fn older_inner(&mut self, folder: FolderId, count: usize) -> Result<usize, SyncError> {
         let mailbox = self
             .store
@@ -706,7 +720,8 @@ impl<'a> JmapSyncer<'a> {
             limit,
         )
         .await?;
-        self.store_into(folder, &mailbox, &page.ids).await
+        self.store_into(folder, &mailbox, &page.ids).await?;
+        Ok(page.ids.len())
     }
 
     /// Fetches `ids` and stores those still in `mailbox` into `folder`. One

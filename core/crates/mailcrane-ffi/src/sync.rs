@@ -477,7 +477,8 @@ impl SyncEngine {
     }
 
     /// Fetches the next `count` messages older than the oldest stored one.
-    /// Returns how many were stored.
+    /// Returns how many were stored, or for JMAP how many the server listed
+    /// (one that left the folder meanwhile isn't stored): 0 means none older.
     pub fn load_older(&self, folder_id: i64, count: u32) -> Result<u32, SyncFailure> {
         let account = self.folder_account(FolderId(folder_id))?;
         if self.is_local(account)? {

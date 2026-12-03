@@ -1997,3 +1997,101 @@ async fn an_interrupted_first_sync_is_finished_by_the_next_sync() {
     j.sync_folder(inbox).await.expect("next sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
 }
+
+/// #1325 review: a page of older emails that all left the Inbox between
+/// `Email/query` and `Email/get` stores nothing, but `load_older` still
+/// reports it, since the app reads 0 as the end of the folder.
+#[tokio::test]
+async fn load_older_whose_page_left_the_folder_is_not_the_end() {
+    let hold = mailcrane_testkit::Hold::new();
+    let s = setup_faulted(
+        Store::open_in_memory().expect("store"),
+        // Only the older page's Email/get names o1.
+        &[mailcrane_testkit::Fault::HoldOnce {
+            text: "\"o1\"".into(),
+            hold: hold.clone(),
+        }],
+    )
+    .await;
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    for (id, at) in [
+        ("o1", "2026-11-19T08:00:00Z"),
+        ("o2", "2026-11-18T08:00:00Z"),
+        ("o3", "2026-11-17T08:00:00Z"),
+    ] {
+        s.server.deliver(email(id, "mb-inbox", at, true));
+    }
+
+    let loading = j.load_older(inbox, 2);
+    let racing = async {
+        tokio::time::timeout(Duration::from_secs(30), hold.reached())
+            .await
+            .expect("the server reached the held Email/get");
+        s.server.move_email("o1", "mb-inbox", "mb-trash");
+        s.server.move_email("o2", "mb-inbox", "mb-trash");
+        hold.release();
+    };
+    let (loaded, ()) = tokio::join!(loading, racing);
+    assert_eq!(loaded.expect("load older"), 2, "the page isn't the end");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+
+    assert_eq!(j.load_older(inbox, 2).await.expect("next page"), 1);
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject o3"]
+    );
+}
+
+/// #1325 review: a server whose `Email/get` for no ids leaves `state` out
+/// (against RFC 8620 §5.1) still gets an Email state, from the first batch,
+/// so the next sync picks up new mail.
+#[tokio::test]
+async fn a_first_sync_without_an_empty_get_state_takes_the_first_batchs() {
+    let s = setup().await;
+    s.server.omit_state_from_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        Some("e1".to_owned())
+    );
+
+    s.server
+        .deliver(email("m3", "mb-inbox", "2026-11-26T08:00:00Z", false));
+    j.sync_folder(inbox).await.expect("next sync");
+    assert_eq!(
+        subjects(&s.store, inbox),
+        ["Subject m1", "Subject m2", "Subject m3"]
+    );
+}
+
+/// #1325 review: a server that refuses an `Email/get` for no ids (RFC 8620
+/// §5.1 allows it) still gets its first sync, with the first batch's state.
+#[tokio::test]
+async fn a_first_sync_whose_empty_get_is_refused_takes_the_first_batchs_state() {
+    let s = setup().await;
+    s.server.refuse_empty_get();
+    let mut j = syncer(&s).await;
+    let inbox = j
+        .refresh_mailboxes()
+        .await
+        .expect("mailboxes")
+        .expect("inbox");
+    j.sync_folder(inbox).await.expect("first sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
+    assert_eq!(
+        s.store.jmap_state(s.account, "Email").expect("state"),
+        Some("e1".to_owned())
+    );
+}
