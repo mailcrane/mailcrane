@@ -39,6 +39,14 @@ pub enum InviteError {
     /// The invite names no organizer to answer.
     #[error("the invite has no organizer")]
     NoOrganizer,
+    /// This version of the invite is already answered (the reply waits or
+    /// went). Nothing more is sent.
+    #[error("the invite is already answered")]
+    AlreadyAnswered,
+    /// The reply to an earlier version is being sent right now: nothing was
+    /// recorded, try again once it has gone.
+    #[error("an earlier reply is being sent")]
+    EarlierReplySending,
     /// The reply couldn't be built (the organizer's address is invalid, …).
     #[error("the reply could not be built: {0}")]
     Build(#[from] SendError),
@@ -93,9 +101,7 @@ fn state_of(
     invite: Invite,
 ) -> Result<InviteState, StoreError> {
     let is_attendee = invite.attendee(own_email).is_some();
-    let my_answer = store
-        .invite_reply(&key(account, &invite))?
-        .filter(|r| r.sequence >= invite.sequence && r.state != InviteReplyState::Failed);
+    let my_answer = current_answer(store, account, &invite)?;
     let can_reply =
         answerable(&invite) && invite.organizer.is_some() && is_attendee && my_answer.is_none();
     Ok(InviteState {
@@ -104,6 +110,22 @@ fn state_of(
         my_answer,
         can_reply,
     })
+}
+
+/// The answer that holds for this version of the invite: given for it or
+/// a later one, and not failed. An occurrence whose RECURRENCE-ID can't be
+/// read has none: its key would be the whole event's.
+fn current_answer(
+    store: &Store,
+    account: AccountId,
+    invite: &Invite,
+) -> Result<Option<InviteReply>, StoreError> {
+    if invite.has_recurrence_id() && invite.occurrence().is_none() {
+        return Ok(None);
+    }
+    Ok(store
+        .invite_reply(&key(account, invite))?
+        .filter(|r| r.sequence >= invite.sequence && r.state != InviteReplyState::Failed))
 }
 
 /// Answers the invite in `message`: builds the iMIP REPLY (only the
@@ -115,7 +137,9 @@ fn state_of(
 /// 200 characters.
 ///
 /// The account's address is matched against the attendees without case;
-/// if none matches, nothing is sent ([`InviteError::NotAnAttendee`]).
+/// if none matches, nothing is sent ([`InviteError::NotAnAttendee`]). An
+/// invite already answered is not answered again
+/// ([`InviteError::AlreadyAnswered`]): undo the reply first.
 pub fn reply(
     store: &Store,
     message: MessageId,
@@ -133,6 +157,9 @@ pub fn reply(
     let attendee = invite
         .attendee(&own_email)
         .ok_or(InviteError::NotAnAttendee)?;
+    if current_answer(store, account, &invite)?.is_some() {
+        return Err(InviteError::AlreadyAnswered);
+    }
     let ics = reply_ics(&ReplyEvent {
         invite: &invite,
         attendee: &attendee.address,
@@ -140,7 +167,8 @@ pub fn reply(
         answer: partstat(answer),
         now,
     })
-    .ok_or(InviteError::NoOrganizer)?;
+    // The organizer is there: only a clock outside years 1-9999 fails here.
+    .ok_or(InviteError::Build(SendError::Internal))?;
     let text = one_line(text);
     let draft = ComposeDraft {
         account_id: account,
@@ -164,24 +192,26 @@ pub fn reply(
             ics,
         }),
     )?;
-    let id = store.insert_invite_reply(
-        &key(account, &invite),
-        invite.sequence,
-        answer,
-        &NewOutboxMessage {
-            account_id: account,
-            raw: built.raw,
-            envelope_from: built.envelope.from,
-            envelope_to: built.envelope.to,
-            message_id_header: built.message_id,
-            fields: crate::drafts::text_fields_of_compose(&draft),
-            not_before,
-            scheduled: false,
-            draft_message_id: None,
-            draft_server_copy: None,
-        },
-        now,
-    )?;
+    let id = store
+        .insert_invite_reply(
+            &key(account, &invite),
+            invite.sequence,
+            answer,
+            &NewOutboxMessage {
+                account_id: account,
+                raw: built.raw,
+                envelope_from: built.envelope.from,
+                envelope_to: built.envelope.to,
+                message_id_header: built.message_id,
+                fields: crate::drafts::text_fields_of_compose(&draft),
+                not_before,
+                scheduled: false,
+                draft_message_id: None,
+                draft_server_copy: None,
+            },
+            now,
+        )?
+        .ok_or(InviteError::EarlierReplySending)?;
     Ok(id)
 }
 

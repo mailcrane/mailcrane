@@ -4,6 +4,7 @@
 //! logged.
 
 use mailcrane_core::calendar::{self as core, InviteError};
+use mailcrane_core::compose::SendError;
 use mailcrane_mime::calendar as mime;
 use mailcrane_store::{InviteReplyState, MessageId, OutboxId, Store};
 
@@ -198,6 +199,18 @@ pub enum InviteFailure {
     /// The invite has no organizer, or the organizer's address is invalid.
     #[error("no organizer to answer")]
     NoOrganizer,
+    /// Already answered: undo the reply first.
+    #[error("already answered")]
+    AlreadyAnswered,
+    /// The reply to an earlier version is being sent: try again in a moment.
+    #[error("an earlier reply is being sent")]
+    EarlierReplySending,
+    /// The account's own address is invalid.
+    #[error("the account's address is invalid")]
+    InvalidSender,
+    /// The reply couldn't be built for another reason (too large, clock).
+    #[error("the reply could not be built")]
+    NotBuilt,
     /// The database failed.
     #[error("storage failure")]
     Storage,
@@ -210,12 +223,19 @@ impl From<InviteError> for InviteFailure {
             InviteError::NotAnswerable => Self::NotAnswerable,
             InviteError::NotAnAttendee => Self::NotAnAttendee,
             InviteError::NoOrganizer => Self::NoOrganizer,
-            InviteError::Build(mailcrane_core::compose::SendError::Storage)
-            | InviteError::Store(_) => Self::Storage,
-            InviteError::Build(mailcrane_core::compose::SendError::AccountNotFound) => {
-                Self::NotFound
-            }
-            InviteError::Build(_) => Self::NoOrganizer,
+            InviteError::AlreadyAnswered => Self::AlreadyAnswered,
+            InviteError::EarlierReplySending => Self::EarlierReplySending,
+            InviteError::Build(e) => match e {
+                SendError::Storage => Self::Storage,
+                SendError::AccountNotFound => Self::NotFound,
+                // The organizer is the only recipient.
+                SendError::InvalidRecipients(_)
+                | SendError::NoRecipients
+                | SendError::TooManyRecipients => Self::NoOrganizer,
+                SendError::InvalidSender => Self::InvalidSender,
+                _ => Self::NotBuilt,
+            },
+            InviteError::Store(_) => Self::Storage,
         }
     }
 }

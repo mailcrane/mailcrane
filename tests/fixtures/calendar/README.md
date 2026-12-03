@@ -26,3 +26,5 @@ the EU changes clocks on 29 March and 25 October, the US on 8 March and
 | `cancel.ics` | Google's cancellation of `google-iana.ics` (SEQUENCE 1) | Zoned 2026-12-10 09:00 | — | — |
 | `occurrence.ics` | Exchange, one moved occurrence (RECURRENCE-ID only) | Offset 2026-07-16 11:30 | +02:00 (120) | 09:30 |
 | `hostile-bidi.ics` | bidi controls in SUMMARY, LOCATION and CN | Utc 2026-12-04 15:00 | — | 15:00 |
+| `hostile-bare-cr.ics` | bare CRs (no LF) in TZOFFSETFROM and RECURRENCE-ID that try to add an ATTENDEE to the reply | Offset 2026-12-04 09:00 | +01:00 (60) | 08:00 |
+| `stopped-dst.ics` | a zone whose DST stopped for good in February 2019 (both RRULEs end with UNTIL) | Offset 2026-01-15 10:00 | −03:00 (−180) | 13:00 |

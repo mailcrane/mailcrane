@@ -27,18 +27,25 @@ impl Property {
     }
 
     /// The line again, unfolded, for copying into a reply: parameter values
-    /// that need it are quoted (§3.2).
+    /// that need it are quoted (§3.2). Control characters are dropped: a
+    /// bare CR left in a value would start a line of the sender's choosing
+    /// in the reply (§3.1 allows none in a value but HTAB).
     pub fn to_line(&self) -> String {
-        let mut out = self.name.clone();
+        let clean = |s: &str| -> String {
+            s.chars()
+                .filter(|c| *c == '\t' || !c.is_control())
+                .collect()
+        };
+        let mut out = clean(&self.name);
         for (name, values) in &self.params {
             out.push(';');
-            out.push_str(name);
+            out.push_str(&clean(name));
             out.push('=');
             let joined: Vec<String> = values.iter().map(|v| quote_param(v)).collect();
             out.push_str(&joined.join(","));
         }
         out.push(':');
-        out.push_str(&self.value);
+        out.push_str(&clean(&self.value));
         out
     }
 }

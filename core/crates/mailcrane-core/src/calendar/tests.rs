@@ -353,3 +353,47 @@ fn an_occurrence_that_cannot_be_read_offers_no_buttons() {
     }
     assert!(s.store.list_outbox(s.account).expect("store").is_empty());
 }
+
+#[test]
+fn an_answered_invite_is_not_answered_again() {
+    let mut s = Setup::new("alice@example.org");
+    let m = s.deliver(&fixture("invite-request.eml"));
+    let id = reply(&s.store, m, InviteAnswer::Accepted, "Yes", 30, NOW).expect("queued");
+    // While the reply waits, and once it has gone.
+    for _ in 0..2 {
+        let before = s.store.list_outbox(s.account).expect("store").len();
+        let err = reply(&s.store, m, InviteAnswer::Declined, "No", 30, NOW).expect_err("refused");
+        assert!(matches!(err, InviteError::AlreadyAnswered), "{err:?}");
+        assert_eq!(s.store.list_outbox(s.account).expect("store").len(), before);
+        if s.store.claim_outbox(id).expect("claim") {
+            s.store.outbox_sent(id, &[], NOW).expect("sent");
+        }
+    }
+}
+
+#[test]
+fn an_update_is_not_answered_while_the_earlier_reply_is_being_sent() {
+    let mut s = Setup::new("alice@example.org");
+    let raw = String::from_utf8(fixture("invite-request.eml")).expect("utf-8");
+    let m = s.deliver(raw.as_bytes());
+    let first = reply(&s.store, m, InviteAnswer::Accepted, "Yes", 0, NOW).expect("queued");
+    assert!(s.store.claim_outbox(first).expect("claim"));
+    let updated = s.deliver(raw.replace("SEQUENCE:0", "SEQUENCE:1").as_bytes());
+    let err = reply(&s.store, updated, InviteAnswer::Declined, "No", 0, NOW).expect_err("refused");
+    assert!(matches!(err, InviteError::EarlierReplySending), "{err:?}");
+    // The first reply is still tracked: its result reaches the card.
+    s.store.outbox_sent(first, &[], NOW).expect("sent");
+    assert_eq!(
+        s.state(m).my_answer.map(|a| a.state),
+        Some(InviteReplyState::Sent)
+    );
+}
+
+#[test]
+fn an_unreadable_occurrence_does_not_show_the_whole_event_answer() {
+    let mut s = Setup::new("alice@example.org");
+    let m = s.deliver(&fixture("invite-request.eml"));
+    reply(&s.store, m, InviteAnswer::Accepted, "Accepted", 0, NOW).expect("queued");
+    let garbage = s.deliver(&occurrence_invite("RECURRENCE-ID:garbage"));
+    assert_eq!(s.state(garbage).my_answer, None);
+}

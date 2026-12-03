@@ -557,3 +557,47 @@ fn a_tzid_with_a_leading_slash_finds_its_vtimezone() {
     let i = we_event("DTSTART;TZID=\"/WE\":20260601T120000\r\n");
     assert_eq!(i.start, offset("2026-06-01T12:00:00", 120, "WE"));
 }
+
+#[test]
+fn a_bare_cr_in_a_copied_line_cannot_add_lines_to_the_reply() {
+    // RFC 5545 §3.1: a value holds no control character but HTAB. A bare CR
+    // left in one would start a line the invite's author chose.
+    let ics = fixture("hostile-bare-cr.ics");
+    assert!(ics.windows(2).any(|w| w[0] == b'\r' && w[1] != b'\n'));
+    let i = parse_invite(&ics).expect("invite");
+    let reply = reply_ics(&ReplyEvent {
+        invite: &i,
+        attendee: "alice@example.org",
+        attendee_name: None,
+        answer: PartStat::Accepted,
+        now: 0,
+    })
+    .expect("reply");
+    let bare_cr = reply
+        .char_indices()
+        .any(|(at, c)| c == '\r' && reply.get(at + 1..at + 2) != Some("\n"));
+    assert!(!bare_cr, "no CR outside a CRLF");
+    // What was after a CR is left as inert text inside the value, never as
+    // a line of its own.
+    let lines: Vec<&str> = reply.split("\r\n").collect();
+    assert_eq!(lines.iter().filter(|l| **l == "BEGIN:VEVENT").count(), 1);
+    assert!(!lines
+        .iter()
+        .any(|l| l.starts_with("ATTENDEE;PARTSTAT=ACCEPTED:mailto:other")));
+    let back = parse_invite(reply.as_bytes()).expect("reads back");
+    assert_eq!(back.attendees.len(), 1);
+}
+
+#[test]
+fn a_zone_that_dropped_dst_uses_the_rule_that_changed_last() {
+    // Full history of a zone that stopped DST: winter time from 17 February
+    // 2019 for good. DAYLIGHT's DTSTART is later than STANDARD's, but its
+    // last onset (4 November 2018) is earlier.
+    let ics = String::from_utf8(fixture("stopped-dst.ics")).expect("utf-8");
+    let i = parse_invite(ics.as_bytes()).expect("invite");
+    assert_eq!(i.start, offset("2026-01-15T10:00:00", -180, "South"));
+    // While the rules ran, January was summer time.
+    let earlier = ics.replace("20260115T100000", "20180115T100000");
+    let i = parse_invite(earlier.as_bytes()).expect("invite");
+    assert_eq!(i.start, offset("2018-01-15T10:00:00", -120, "South"));
+}

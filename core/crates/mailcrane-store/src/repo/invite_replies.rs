@@ -91,8 +91,11 @@ pub struct InviteReply {
 
 impl Store {
     /// Puts the reply message in the outbox and records the answer, in one
-    /// transaction. An earlier answer to the same event is replaced, and its
-    /// reply taken out of the outbox if it is still queued or failed.
+    /// transaction. An earlier answer to the same event is replaced: its
+    /// reply is taken out of the outbox if it is still queued or failed,
+    /// and one already sent is kept, to come back if the new reply is taken
+    /// back. `None`, with nothing changed, while the earlier reply is being
+    /// sent: two answers would go, and the first would no longer be tracked.
     pub fn insert_invite_reply(
         &self,
         key: &InviteKey,
@@ -100,20 +103,47 @@ impl Store {
         answer: InviteAnswer,
         message: &NewOutboxMessage,
         now: i64,
-    ) -> Result<OutboxId, StoreError> {
+    ) -> Result<Option<OutboxId>, StoreError> {
         let tx = self.write_tx()?;
-        // An earlier answer still waiting (in its undo window) or failed is
-        // taken back, so only the new one goes; its row goes with it (the
-        // outbox delete trigger). One already sending is left to finish.
-        tx.execute(
-            "DELETE FROM outbox WHERE state IN ('queued', 'failed') AND id =              (SELECT outbox_id FROM invite_replies               WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3)",
-            params![key.account_id.0, key.ical_uid, key.recurrence_id],
+        let k = params![key.account_id.0, key.ical_uid, key.recurrence_id];
+        let sending: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM invite_replies r JOIN outbox o ON o.id = r.outbox_id \
+             WHERE r.account_id = ?1 AND r.ical_uid = ?2 AND r.recurrence_id = ?3 \
+             AND o.state = 'sending')",
+            k,
+            |r| r.get(0),
         )?;
+        if sending {
+            return Ok(None);
+        }
+        // An earlier answer still waiting (in its undo window) or failed is
+        // taken back, so only the new one goes. The outbox delete trigger
+        // puts back the answer sent before it, if any.
+        tx.execute(
+            "DELETE FROM outbox WHERE state IN ('queued', 'failed') AND id = \
+             (SELECT outbox_id FROM invite_replies \
+              WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3)",
+            k,
+        )?;
+        // The answer already sent, kept while the new one hasn't gone.
+        let prev: Option<(i64, String, i64)> = tx
+            .query_row(
+                "SELECT sequence, partstat, replied_at FROM invite_replies \
+                 WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3 \
+                 AND state = 'sent'",
+                k,
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let prev_sequence = prev.as_ref().map(|p| p.0);
+        let prev_partstat = prev.as_ref().map(|p| p.1.as_str());
+        let prev_replied_at = prev.as_ref().map(|p| p.2);
         let id = self.insert_outbox(message, now)?;
         tx.execute(
             "INSERT OR REPLACE INTO invite_replies \
-             (account_id, ical_uid, recurrence_id, sequence, partstat, state, outbox_id, replied_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
+             (account_id, ical_uid, recurrence_id, sequence, partstat, state, outbox_id, replied_at, \
+              prev_sequence, prev_partstat, prev_replied_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10)",
             params![
                 key.account_id.0,
                 key.ical_uid,
@@ -121,11 +151,14 @@ impl Store {
                 sequence,
                 answer.as_str(),
                 id.0,
-                now
+                now,
+                prev_sequence,
+                prev_partstat,
+                prev_replied_at
             ],
         )?;
         tx.commit()?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Whether outbox message `id` carries an answer recorded here.
@@ -142,7 +175,20 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT sequence, partstat, state, outbox_id, replied_at FROM invite_replies \
+                // A newer answer that failed leaves the one sent before it
+                // in force.
+                "SELECT \
+                 CASE WHEN state = 'failed' AND prev_sequence IS NOT NULL \
+                      THEN prev_sequence ELSE sequence END, \
+                 CASE WHEN state = 'failed' AND prev_sequence IS NOT NULL \
+                      THEN prev_partstat ELSE partstat END, \
+                 CASE WHEN state = 'failed' AND prev_sequence IS NOT NULL \
+                      THEN 'sent' ELSE state END, \
+                 CASE WHEN state = 'failed' AND prev_sequence IS NOT NULL \
+                      THEN NULL ELSE outbox_id END, \
+                 CASE WHEN state = 'failed' AND prev_sequence IS NOT NULL \
+                      THEN prev_replied_at ELSE replied_at END \
+                 FROM invite_replies \
                  WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3",
                 params![key.account_id.0, key.ical_uid, key.recurrence_id],
                 |r| {
@@ -171,9 +217,10 @@ impl Store {
     }
 
     /// Undo send for a reply: deletes outbox message `id` if it carries an
-    /// invite reply and is still queued, which forgets the answer (the
-    /// delete trigger). Returns whether it was deleted; `false` when it is
-    /// being sent, sent or gone.
+    /// invite reply and is still queued, which forgets the answer, or brings
+    /// back the one sent for an earlier version (the delete trigger). Returns
+    /// whether it was deleted; `false` when it is being
+    /// sent, sent or gone.
     pub fn undo_invite_reply(&self, id: OutboxId) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "DELETE FROM outbox WHERE id = ?1 AND state = 'queued' \

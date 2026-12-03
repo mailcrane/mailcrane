@@ -232,3 +232,30 @@ fn a_message_without_an_invite_has_no_card() {
     );
     assert_eq!(get_message(path, m, false).expect("message").invite, None);
 }
+
+#[test]
+fn a_second_answer_is_refused_until_the_first_is_taken_back() {
+    let (_dir, path, folder) = setup("alice@example.org");
+    let m = deliver(&path, folder, 1, &fixture("mime", "invite-request.eml"));
+    let first =
+        reply_to_invite(path.clone(), m, InviteAnswer::Accepted, "Yes".into(), 30).expect("queued");
+    assert_eq!(
+        reply_to_invite(path.clone(), m, InviteAnswer::Declined, "No".into(), 30),
+        Err(InviteFailure::AlreadyAnswered)
+    );
+    assert_eq!(undo_invite_reply(path.clone(), first), Ok(true));
+    reply_to_invite(path.clone(), m, InviteAnswer::Declined, "No".into(), 30).expect("queued");
+}
+
+#[test]
+fn a_reply_that_cannot_be_built_is_not_blamed_on_the_organizer() {
+    let build = |e| InviteFailure::from(InviteError::Build(e));
+    assert_eq!(
+        build(SendError::InvalidSender),
+        InviteFailure::InvalidSender
+    );
+    assert_eq!(build(SendError::TooLarge), InviteFailure::NotBuilt);
+    assert_eq!(build(SendError::Internal), InviteFailure::NotBuilt);
+    assert_eq!(build(SendError::NoRecipients), InviteFailure::NoOrganizer);
+    assert_eq!(build(SendError::Storage), InviteFailure::Storage);
+}

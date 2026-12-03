@@ -222,7 +222,17 @@ fn latest_onset(obs: &Observance, t: LocalDateTime) -> Option<LocalDateTime> {
         consider(*r);
     }
     if let Some(rule) = &obs.rule {
-        for year in [t.date.year.saturating_sub(1), t.date.year] {
+        // A rule that stopped (UNTIL or COUNT) had its last onset in its last
+        // year, not in t's: try the two years up to that one.
+        let mut last = t.date.year;
+        if let Some(u) = rule.until {
+            last = last.min(u.date.year);
+        }
+        if let Some(n) = rule.count {
+            let final_year = u32::from(obs.start.date.year).saturating_add(n.saturating_sub(1));
+            last = last.min(u16::try_from(final_year).unwrap_or(u16::MAX));
+        }
+        for year in [last.saturating_sub(1), last] {
             if year < obs.start.date.year {
                 continue;
             }

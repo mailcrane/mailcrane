@@ -63,6 +63,12 @@ pub fn reply_ics(r: &ReplyEvent<'_>) -> Option<String> {
     lines.push("END:VCALENDAR".into());
     let mut out = String::new();
     for line in lines {
+        // No line may carry a line break of its own: every copied value has
+        // been cleaned, and this keeps it so whatever is added later.
+        let line: String = line
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
         out.push_str(&fold(&line));
         out.push_str("\r\n");
     }
