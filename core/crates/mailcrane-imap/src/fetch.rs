@@ -1,7 +1,7 @@
 //! Selecting a folder and fetching headers and bodies (RFC 9051 §6.3.2,
 //! §6.4.4 and §6.4.5).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::append::SearchKey;
 use crate::command::Arg;
@@ -427,16 +427,27 @@ impl Session {
         let mut out = FetchedHeaders::default();
         // Sets, not scans: a server may answer with 100,000 responses (#1285).
         let wanted: HashSet<u32> = uids.iter().copied().collect();
-        let mut taken: HashSet<u32> = HashSet::new();
+        // Where each UID's message is in `out.messages`.
+        let mut taken: HashMap<u32, usize> = HashMap::new();
         for untagged in done.untagged {
             match untagged {
                 Untagged::Fetch(data) => match data.uid {
-                    // Only messages we asked for, each once: the first copy.
-                    Some(uid) => {
-                        if wanted.contains(&uid) && taken.insert(uid) {
+                    // Only messages we asked for, each once. A server can
+                    // answer one message in several FETCH responses, such
+                    // as a flag change before the full one (RFC 9051
+                    // §7.5.2, #1396), so later copies are merged in.
+                    Some(uid) if wanted.contains(&uid) => match taken.get(&uid) {
+                        Some(&at) => {
+                            if let Some(kept) = out.messages.get_mut(at) {
+                                merge_fetch(kept, *data);
+                            }
+                        }
+                        None => {
+                            taken.insert(uid, out.messages.len());
                             out.messages.push(*data);
                         }
-                    }
+                    },
+                    Some(_) => {}
                     None => out.skipped.push(None),
                 },
                 Untagged::FetchMalformed { uid } => out.skipped.push(uid),
@@ -667,6 +678,37 @@ pub fn parse_internal_date(text: &str) -> Option<i64> {
     days.checked_mul(86_400)?
         .checked_add(h * 3600 + m * 60 + s)?
         .checked_sub(offset)
+}
+
+/// Merges a later FETCH response for the same message into `kept`
+/// (#1396). `FLAGS` and `MODSEQ` are the message's state, so the later
+/// copy's win; any other item fills one `kept` doesn't have, and the first
+/// copy's stays when both have it.
+fn merge_fetch(kept: &mut FetchData, later: FetchData) {
+    let FetchData {
+        seq: _,
+        uid: _,
+        flags,
+        internal_date,
+        size,
+        envelope,
+        has_attachment,
+        header_fields,
+        body,
+        modseq,
+    } = later;
+    if flags.is_some() {
+        kept.flags = flags;
+    }
+    if modseq.is_some() {
+        kept.modseq = modseq;
+    }
+    kept.internal_date = kept.internal_date.take().or(internal_date);
+    kept.size = kept.size.or(size);
+    kept.envelope = kept.envelope.take().or(envelope);
+    kept.has_attachment = kept.has_attachment.or(has_attachment);
+    kept.header_fields = kept.header_fields.take().or(header_fields);
+    kept.body = kept.body.take().or(body);
 }
 
 #[cfg(test)]
