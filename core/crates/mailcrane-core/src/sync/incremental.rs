@@ -185,7 +185,7 @@ impl FolderSyncer<'_> {
         let now = std::time::Instant::now() + self.config.session_clock_ahead;
         // #1129 nit 5: a copy not proven is tried again only once another session has ended
         // since its last try, so a server without `\*` isn't asked on every sync and IDLE wake.
-        let epoch = mailcrane_imap::sessions_ended(now);
+        let epoch = self.session.sessions_ended(now);
         let candidates: Vec<_> = self
             .store
             .kept_colour_candidates(folder)?
@@ -756,7 +756,7 @@ async fn read_flags(
 /// path), account, Message-ID or row, label (#1129 nit 5).
 type CopyKey = (String, i64, String, &'static str);
 
-/// The copies a reconcile couldn't prove, with [`mailcrane_imap::sessions_ended`] at the time.
+/// The copies a reconcile couldn't prove, with [`mailcrane_imap::Session::sessions_ended`] at the time.
 /// In memory only: after a restart every copy is tried once more.
 static UNPROVEN: std::sync::Mutex<Vec<(CopyKey, usize)>> = std::sync::Mutex::new(Vec::new());
 

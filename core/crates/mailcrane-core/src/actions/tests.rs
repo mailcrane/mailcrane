@@ -2162,10 +2162,19 @@ async fn an_unprovable_copy_is_asked_about_again_only_after_a_session_ends() {
     };
     sync(&mut session).await;
     sync(&mut session).await;
+    // #1227: another account's logout, here another test's server in this process, proves
+    // nothing for this one. The flake was exactly this, from a test running alongside.
+    let other = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![])
+        .start()
+        .await
+        .expect("other fake imap");
+    connect(&other).await.logout().await;
     assert_eq!(
         sync(&mut session).await,
         0,
-        "no session ended: not asked again"
+        "no session of this account ended: not asked again"
     );
     // Another connection logs out: a new ended session, so it's asked again.
     connect(&imap).await.logout().await;
