@@ -7,9 +7,20 @@ use std::collections::HashSet;
 
 use mailcrane_store::{AccountId, Folder, FolderRole as StoreRole, NewFolder, Store, VirtualRole};
 
-use crate::messages::one_line;
+use crate::messages::display_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
+
+/// A folder name as the apps show it (#1397): [`display_line`] (no bidi
+/// controls, so `&IC4-XOBNI`, U+202E then `XOBNI`, can't show as `INBOX`),
+/// and every other control character, such as a TAB from `&AAk-`, a space.
+/// Modified UTF-7 (RFC 3501 §5.1.3) can encode any of them.
+pub(crate) fn folder_name_line(name: &str) -> String {
+    display_line(name)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 
 /// Folders nested deeper than this are shown at this depth, so a hostile
 /// server can't push names off the screen.
@@ -139,7 +150,7 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
         let unread = store.count_unread(folder.id).map_err(|_| storage())?;
         rows.push(FolderSummary {
             id: folder.id.0,
-            display_name: one_line(&place.name),
+            display_name: folder_name_line(&place.name),
             role: FolderRole::of(&folder.details),
             can_take_moves: folder.details.virtual_role.is_none(),
             depth: place.depth,
@@ -587,6 +598,24 @@ mod tests {
         assert!(rows.iter().any(|r| r.display_name == "Evil  Name "));
         // An empty last segment keeps the whole name.
         assert!(rows.iter().any(|r| r.display_name == "Trailing/"));
+    }
+
+    #[test]
+    fn folder_names_lose_bidi_and_control_characters() {
+        // `&IC4-XOBNI` decodes to U+202E and `XOBNI`, shown as "INBOX"
+        // (#1397); `&AAk-` is a TAB.
+        let (_dir, path, account, _) = setup(&[
+            ("\u{202E}XOBNI", None),
+            ("Tab\tand\u{1}bell", None),
+            ("a\u{2066}b\u{200F}c", None),
+        ]);
+        let mut names: Vec<String> = list_folders(path, account.0)
+            .expect("list")
+            .into_iter()
+            .map(|r| r.display_name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Tab and bell", "XOBNI", "abc"]);
     }
 
     #[test]

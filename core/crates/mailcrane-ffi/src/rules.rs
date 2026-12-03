@@ -207,7 +207,9 @@ pub fn list_rules(db_path: String) -> Result<Vec<RuleInfo>, RulesFailure> {
                     .map(RuleActionInfo::from)
                     .collect(),
             },
-            missing_folder: r.missing_folder.map(|n| crate::messages::one_line(&n)),
+            missing_folder: r
+                .missing_folder
+                .map(|n| crate::folders::folder_name_line(&n)),
         })
         .collect())
 }
