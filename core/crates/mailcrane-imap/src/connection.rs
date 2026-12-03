@@ -229,14 +229,17 @@ impl Connection {
     ///
     /// Bounded however the server answers (#1395): the bytes are walked
     /// with a read offset and the read part is dropped once per read, so
-    /// the cost is linear in what's skipped; literals are stepped over by
-    /// count, and only the line being looked for is held; it yields to the
+    /// the cost is linear in what's skipped (a line still waiting for its
+    /// LF is searched only from where the last search stopped); literals
+    /// are stepped over by count; it yields to the
     /// runtime every [`SKIP_YIELD_LINES`] lines, so the caller's command
     /// timeout can fire even when everything is already buffered. How much
     /// it reads isn't capped: the bodies a command refused are read past so
     /// the session goes on (#1285 review), and the timeout bounds the time.
-    /// A line over `max_line`, a malformed literal or a failed read poisons
-    /// the connection.
+    /// A line of `max_line` bytes or more (as in `frame_resume`), a
+    /// malformed literal or a failed read poisons the connection. Status
+    /// and tagged lines end at their LF whatever they end with, as the
+    /// framer reads them: RFC 9051 §7.1's `resp-text` has no literal.
     pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<(), ImapError> {
         let result = self.skip_to_tagged_inner(tag).await;
         self.note(&result);
@@ -253,6 +256,8 @@ impl Connection {
         // Literal bytes still to step over, across reads.
         let mut literal = 0usize;
         let mut lines = 0usize;
+        // How much of the line at `pos` was already searched for its LF.
+        let mut searched = 0usize;
         // Whether the next line starts a response, rather than following a
         // literal inside one: only a first line can be a status line or the
         // tagged reply, as in `frame_resume`.
@@ -269,14 +274,21 @@ impl Connection {
                 }
                 continue;
             }
-            let Some(lf) = rest.iter().position(|&b| b == b'\n') else {
-                if rest.len() > self.active.max_line {
+            let unsearched = rest.get(searched..).unwrap_or_default();
+            let Some(found) = unsearched.iter().position(|&b| b == b'\n') else {
+                searched = rest.len();
+                if searched >= self.active.max_line {
                     return Err(ImapError::LineTooLong);
                 }
                 self.drop_read(&mut pos);
                 self.fill().await?;
                 continue;
             };
+            let lf = searched.saturating_add(found);
+            searched = 0;
+            if lf >= self.active.max_line {
+                return Err(ImapError::LineTooLong);
+            }
             let line = rest.get(..lf).unwrap_or_default();
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let next = pos.saturating_add(lf).saturating_add(1);
@@ -289,6 +301,8 @@ impl Connection {
                     return Ok(());
                 }
             } else {
+                // RFC 9051 §4.3 and RFC 7888: `{n}` or `{n+}` ends the line
+                // and `n` bytes of literal follow.
                 match literal_suffix(line) {
                     Some(Some(len)) => {
                         literal = len;
@@ -301,6 +315,9 @@ impl Connection {
             pos = next;
             lines = lines.wrapping_add(1);
             if lines.is_multiple_of(SKIP_YIELD_LINES) {
+                // What was read goes first: a timeout that fires here drops
+                // this future, and nothing else would.
+                self.drop_read(&mut pos);
                 tokio::task::yield_now().await;
             }
         }

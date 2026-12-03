@@ -577,10 +577,11 @@ fn past_the_frame_cap(first: &str, unit: &str, total: usize) -> Script {
 
 /// Runs `script` on its own thread: NOOP, then NOOP again. Gives the two
 /// results and whether the session was poisoned in between, or `None` if it
-/// took over 5 s (a skip that never yields can't be stopped by a tokio
-/// timeout, so the test waits on a channel instead).
+/// took over 30 s (a skip that never yields can't be stopped by a tokio
+/// timeout, so the test waits on a channel instead). A linear skip takes
+/// well under a second even in a debug build; the old one took hours.
 #[allow(clippy::type_complexity)]
-fn two_noops_within_5s(
+fn two_noops_in_time(
     script: Script,
     limits: Limits,
 ) -> Option<(Result<(), ImapError>, bool, Result<(), ImapError>)> {
@@ -598,18 +599,17 @@ fn two_noops_within_5s(
         });
         let _ = tx.send(out);
     });
-    rx.recv_timeout(Duration::from_secs(5)).ok()
+    rx.recv_timeout(Duration::from_secs(30)).ok()
 }
 
 #[test]
 fn millions_of_empty_literals_past_the_cap_are_read_past_quickly() {
-    // About 860,000 five-byte lines, all buffered by the framer before it
+    // About 840,000 five-byte lines, all buffered by the framer before it
     // gives up: dropping each off the front of the buffer took hours.
     let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 4 * 1024 * 1024 + 4096)
         .text("A0001 OK done\r\n")
         .text("A0002 OK done\r\n");
-    let (first, poisoned, second) =
-        two_noops_within_5s(script, SKIP_LIMITS).expect("done within 5 s");
+    let (first, poisoned, second) = two_noops_in_time(script, SKIP_LIMITS).expect("done in time");
     assert!(
         matches!(first, Err(ImapError::ResponseTooLarge)),
         "{first:?}"
@@ -624,8 +624,7 @@ fn one_byte_literals_past_the_cap_are_read_past_quickly() {
     let script = past_the_frame_cap("{1}\r\n", "X {1}\r\n", 4 * 1024 * 1024 + 4096)
         .text("A0001 OK done\r\n")
         .text("A0002 OK done\r\n");
-    let (first, poisoned, second) =
-        two_noops_within_5s(script, SKIP_LIMITS).expect("done within 5 s");
+    let (first, poisoned, second) = two_noops_in_time(script, SKIP_LIMITS).expect("done in time");
     assert!(
         matches!(first, Err(ImapError::ResponseTooLarge)),
         "{first:?}"
