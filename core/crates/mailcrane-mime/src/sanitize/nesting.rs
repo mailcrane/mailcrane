@@ -413,8 +413,12 @@ struct Depth {
     segments: Vec<Segment>,
     /// The pending formatting elements of all segments.
     pending: usize,
-    /// Tags seen inside raw text, counted for good in case the scan and
-    /// html5ever's tokenizer disagree on where that text ends.
+    /// Tags seen inside CDATA sections, counted for good in case html5ever
+    /// reads a section as markup (whether it's CDATA at all depends on the
+    /// namespace the scan follows), and inside raw text that never ends.
+    /// Raw text that ends adds nothing: [`raw_text_end`] and [`script_end`]
+    /// follow the tokenizer, and a property test checks them against
+    /// html5ever (#1296).
     in_text: usize,
     /// Ranges of `open`, sorted and disjoint, that html5ever may have
     /// removed while the model keeps them (the adoption agency). Still
@@ -542,16 +546,14 @@ impl Depth {
                 Text::Raw => raw_text_end(content, name),
                 Text::Script => script_end(content),
             };
-            // Markup in the text doesn't nest, but count its tags for good
-            // anyway, in case the scan and html5ever disagree on where it
-            // ends.
-            let text_len = close.unwrap_or(content.len());
-            self.in_text = self
-                .in_text
-                .saturating_add(tags_in(content.get(..text_len).unwrap_or_default()));
-            self.check(0)?;
+            // Markup in the text doesn't nest, so a minified script full of
+            // `i<n` in a shallow newsletter adds nothing (#1296): the scan ends
+            // the text where html5ever does. Text that never ends is the rest
+            // of the input, not scanned, so its tags count, in case html5ever
+            // reads some of it as markup.
             let Some(close) = close else {
-                return ControlFlow::Continue(());
+                self.in_text = self.in_text.saturating_add(tags_in(content));
+                return self.check(0);
             };
             // Text mode: any closing tag closes the element.
             self.pop();
@@ -1827,17 +1829,17 @@ mod tests {
         }
     }
 
-    /// Raw text holding a tag closes, but its tags stay counted: one level
-    /// per repeat on top of the `<div>` and the raw-text element.
+    /// Raw text holding a tag closes, and its tags don't count (#1296): the
+    /// `<div>` and the raw-text element, whatever the repeats.
     #[test]
-    fn raw_text_holding_a_tag_closes_but_its_tags_stay_counted() {
+    fn raw_text_holding_a_tag_closes() {
         for case in [
             "<div><script><!--<script>x</script>--></script></div>",
             "<div><noscript><img src=\"https://t.example/p\"></noscript></div>",
             "<div><textarea><b></textarea></div>",
         ] {
             let html = repeat(case, 100);
-            assert_eq!(estimate(&html), 102, "{case}");
+            assert_eq!(estimate(&html), 2, "{case}");
             assert!(oracle(&html) <= 3, "{case}");
         }
     }
@@ -1894,12 +1896,32 @@ mod tests {
         assert!(estimate(&repeat(&case, 100)) >= 900);
     }
 
-    /// Tags in raw text stay counted after the text ends, in case
-    /// html5ever's tokenizer reads more of it as markup.
+    /// #1296: tags in raw text that ends add nothing; in raw text that never
+    /// ends, they count.
     #[test]
-    fn tags_in_raw_text_stay_counted() {
-        let case = format!("<style>{}</style>", repeat("<div>", 50));
-        assert!(estimate(&repeat(&case, 30)) >= 1500);
+    fn tags_in_raw_text_count_only_when_it_never_ends() {
+        for name in ["style", "script", "textarea", "title", "xmp", "noscript"] {
+            let block = format!("<{name}>{}</{name}>", repeat("<div>", 50));
+            assert_eq!(estimate(&repeat(&block, 30)), 1, "{name}");
+            let open = format!("<div><{name}>{}", repeat("<div>", 50));
+            assert!(estimate(&open) >= 52, "{name}: {}", estimate(&open));
+        }
+        // A script that `<!--` and `<script` keep open past a `</script>`.
+        let held = format!("<script><!--<script></script>{}", repeat("<div>", 50));
+        assert!(estimate(&held) >= 51);
+    }
+
+    /// #1296: a shallow message with a big inline script or stylesheet keeps
+    /// its HTML, however many `i<n` and `a<b` it holds.
+    #[test]
+    fn a_big_closed_script_stays_shallow() {
+        let script = format!(
+            "<div><script>{}</script></div>",
+            repeat("for(i=0;i<n;i++){}", 5_000)
+        );
+        let style = format!("<style>{}</style>", repeat("a<b{x:y}", 5_000));
+        let html = repeat(&format!("{script}{style}<p>text</p>"), 3);
+        assert!(!too_deep(&html, 1024), "{}", estimate(&html));
     }
 
     #[test]
@@ -1909,9 +1931,44 @@ mod tests {
         assert!(!too_deep(&repeat("<div>", 1023), 1024));
     }
 
-    /// The tags the property test builds inputs from. No raw-text elements:
-    /// their content serialises unescaped, which the oracle can't read.
+    /// Elements whose content html5ever reads as text up to their own
+    /// closing tag. The oracle removes them with their content (raw text
+    /// serialises unescaped, which it can't read), but html5ever still
+    /// decides where that content ends, so a scan that reads past html5ever's
+    /// end misses the markup after it and falls below the real depth (#1296).
+    const RAW: &[&str] = &[
+        "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript",
+    ];
+
+    /// The tags the property test builds inputs from, and the markers that
+    /// end, or don't end, raw text and script data.
     const TOKENS: &[&str] = &[
+        "<script>",
+        "</script>",
+        "</script ",
+        "</SCRIPT/",
+        "</scripts>",
+        "<script ",
+        "<Script>",
+        "<!--",
+        "-->",
+        "-",
+        ">",
+        "<style>",
+        "</style>",
+        "</style\t",
+        "</stylex>",
+        "<textarea>",
+        "</textarea>",
+        "<title>",
+        "</TITLE>",
+        "<xmp>",
+        "</xmp>",
+        "<noscript>",
+        "</noscript>",
+        "<iframe>",
+        "</iframe>",
+        "</",
         "<div>",
         "</div>",
         "<span>",
@@ -2006,7 +2063,7 @@ mod tests {
     /// How deep ammonia's tree for `html` nests: the depth of its serialised
     /// output, every element allowed.
     fn oracle(html: &str) -> usize {
-        let tags: Vec<&str> = TOKENS
+        let tags: Vec<String> = TOKENS
             .iter()
             .filter_map(|t| t.strip_prefix('<'))
             .filter(|t| !t.starts_with(['/', '!']))
@@ -2015,10 +2072,13 @@ mod tests {
                     .split(' ')
                     .next()
                     .unwrap_or_default()
+                    .to_owned()
             })
+            .filter(|t| !t.is_empty() && !RAW.contains(&t.to_ascii_lowercase().as_str()))
             .collect();
         let out = ammonia::Builder::empty()
-            .add_tags(tags.iter().copied())
+            .add_tags(tags.iter().map(String::as_str))
+            .clean_content_tags(RAW.iter().copied().collect())
             .add_tag_attributes("annotation-xml", ["encoding"].iter())
             .clean(html)
             .to_string();
@@ -2055,6 +2115,40 @@ mod tests {
             let html = tokens.concat();
             let real = oracle(&html);
             prop_assert!(estimate(&html) >= real, "{html}: estimate {} < {real}", estimate(&html));
+        }
+
+        /// #1296: raw text ends where html5ever ends it, so the tags in it
+        /// can stop counting once it closes. html5ever's text is what it
+        /// serialises between the element's tags (escaped for the RCDATA of
+        /// `textarea` and `title`).
+        #[test]
+        fn raw_text_ends_where_html5ever_ends_it(
+            name in prop::sample::select(RAW),
+            tokens in prop::collection::vec(prop::sample::select(TOKENS), 0..40)
+        ) {
+            let content: String = tokens.iter().filter(|t| !t.contains('&')).copied().collect();
+            let lower = content.to_ascii_lowercase();
+            let close = if name == "script" {
+                script_end(&lower)
+            } else {
+                raw_text_end(&lower, name)
+            };
+            let text = content.get(..close.unwrap_or(content.len())).unwrap_or_default();
+            let text = if matches!(name, "textarea" | "title") {
+                text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            } else {
+                text.to_owned()
+            };
+            let out = ammonia::Builder::empty()
+                .add_tags([name])
+                .clean_content_tags(std::collections::HashSet::new())
+                .clean(&format!("<{name}>{content}"))
+                .to_string();
+            let want = format!("<{name}>{text}</{name}>");
+            prop_assert!(out.starts_with(&want), "{content:?}: {out:?}, want {want:?}");
+            if close.is_none() {
+                prop_assert_eq!(&out, &want);
+            }
         }
     }
 }

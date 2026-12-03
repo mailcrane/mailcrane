@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 5f07881b47deeb1f8fa868355a9836c808b9ba82e9e20089574dcd36ea2a2b20 # shrinks to tokens = ["</p>"]
 cc c828d7932f1c8c6e8c82f377001bdc41cbad1c49152203195f0f4cee7fe825ed # shrinks to tokens = ["<div>", "<h1>", "<i class=x>", "</h1>", "<mi>", "</i>", "<b>", "<math>", "<mi>", "<span>", "</mi>", "<div>", "<div>", "<div>", "<div>"]
+cc 9b617dac023dfdf65e52cbdabcba3a029756df6aae8d1152ba4fd3f7531bdeac # shrinks to name = "textarea", tokens = ["<annotation-xml encoding=\"text&#47;html\">"]
