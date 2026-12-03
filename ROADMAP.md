@@ -105,8 +105,8 @@ Goal: add an IMAP account and read your inbox, online and offline.
 - [x] **M4-12** Dark mode and dynamic colour (Material You) 🟢🤖
 - [x] **M4-13** Tablet layouts (list and detail side by side) 🤖
 - [x] **M4-14** Multi-select and bulk actions in the message list: long-press to start, then read, unread, flag, archive, delete and move on all selected 🤖
-- [ ] **M4-15** Mark-as-read setting (on open, after a few seconds, or only by hand) and an "after delete or move" setting (next message, previous message, or back to the list) 🟢🤖
-- [ ] **M4-16** Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used 🟢🤖
+- [x] **M4-15** Mark-as-read setting (on open, after a few seconds, or only by hand) and an "after delete or move" setting (next message, previous message, or back to the list) 🟢🤖
+- [x] **M4-16** Choose which view the app opens on: unified inbox, a chosen account's inbox, or the last one used 🟢🤖
 - [ ] **M4-17** Templates and canned replies: save, insert while composing, edit and delete 🟢🤖
 - [ ] **M4-18** Settings backup and restore to an encrypted, password-protected file: accounts (server settings only, never passwords or tokens), signatures, rules, templates and app settings 🔒🤖
 - [x] **M4-19** Date headers in the message list: Today, Yesterday, This week, then by month 🟢🤖
@@ -140,7 +140,7 @@ Goal: Mailcrane 1.0 on Android, through F-Droid and Google Play.
 - [ ] **M6-04** F-Droid listing (fully free build, no Google services) 🧑
 - [ ] **M6-05** Google Play beta and release 🧑
 - [x] **M6-07** Website and user docs (mailcrane.app) 🤖
-- [ ] **M6-08** Privacy policy (short and honest: we collect nothing) 🧑
+- [x] **M6-08** Privacy policy (short and honest: we collect nothing) 🧑
 
 ## M7 — iOS: not planned before 1.0 ([decision 0005](docs/decisions/0005-no-ios-before-1-0.md))
 
@@ -149,7 +149,7 @@ Goal: Mailcrane 1.0 on Android, through F-Droid and Google Play.
 Good ideas that wait until Android 1.0 is out. Issues get the `post-1.0` label: please don't claim them yet.
 
 - [ ] **M8-01** Attachments browser: every file across all mail, filterable by type, sender and account 🤖
-- [ ] **M8-02** Multi-colour flags, synced through IMAP keywords (Thunderbird-compatible where possible) 🤖
+- [x] **M8-02** Multi-colour flags, synced through IMAP keywords (Thunderbird-compatible where possible) 🤖
 - [ ] **M8-03** Calendar invites: show an `.ics` invite (`METHOD:REQUEST`) and reply accept, tentative or decline, without building a calendar app 🤖
 - [ ] **M8-04** Read receipts (MDN, RFC 8098): ask before sending one, optionally request one; show and set the priority header 🤖
 
