@@ -104,7 +104,8 @@ Commands:
   lint      release guard (#289), translated strings keep their placeholders (#69),
             cargo clippy --workspace --all-targets -- -D warnings,
             and clippy on mailcrane-ffi with --features debug-fixtures
-  test      cargo test --workspace, then the fixture loader tests (#289)
+  test      cargo test --workspace, then the fixture loader tests (#289), with
+            PROPTEST_RNG_SEED pinned unless it is set (#1311)
   deny      cargo deny check bans licenses sources, then a check that
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
@@ -395,8 +396,19 @@ fn escape_annotation(text: &str, property: bool) -> String {
 
 /// Runs a command in `dir`, inheriting stdio. Failure to start is an `Err`.
 fn run<S: AsRef<OsStr>>(dir: &Path, program: &str, args: &[S]) -> Result<bool, Error> {
+    run_env(dir, program, args, &[])
+}
+
+/// [`run`], with `env` added to the environment.
+fn run_env<S: AsRef<OsStr>>(
+    dir: &Path,
+    program: &str,
+    args: &[S],
+    env: &[(&str, &str)],
+) -> Result<bool, Error> {
     let status = Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .current_dir(dir)
         .status()
         .map_err(|e| format!("could not start `{program}`: {e}"))?;
@@ -543,7 +555,35 @@ fn lint(ctx: &Ctx) -> Result<Outcome, Error> {
     ))
 }
 
+/// The variable proptest reads its seed from.
+const PROPTEST_SEED_VAR: &str = "PROPTEST_RNG_SEED";
+
+/// The seed the test step gives proptest when [`PROPTEST_SEED_VAR`] isn't set
+/// (#1311). With a random seed, any pull request or merge-queue run could
+/// meet a case some property test doesn't handle yet and turn red for a
+/// change it has nothing to do with (#1230, #1309). The nightly run sets a
+/// new seed each night and files what it finds.
+const PROPTEST_SEED: &str = "1311";
+
+/// The seed to set for the test step: [`PROPTEST_SEED`], unless the caller
+/// set one. An empty value counts as unset, as proptest ignores it.
+fn pinned_seed(current: Option<&OsStr>) -> Option<&'static str> {
+    match current {
+        Some(seed) if !seed.is_empty() => None,
+        _ => Some(PROPTEST_SEED),
+    }
+}
+
 fn test(ctx: &Ctx) -> Result<Outcome, Error> {
+    let seed = pinned_seed(env::var_os(PROPTEST_SEED_VAR).as_deref());
+    let env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
+    match seed {
+        Some(s) => say(format_args!(
+            "proptest seed {s}, pinned (#1311); set {PROPTEST_SEED_VAR} for another"
+        )),
+        None => say(format_args!("proptest seed from {PROPTEST_SEED_VAR}")),
+    }
+    let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
     if !run(&ctx.core, &cargo(), &["test", "--workspace"])? {
         return Ok(Outcome::Failed("`cargo test --workspace` failed".into()));
     }
@@ -1113,6 +1153,17 @@ mod tests {
              debug-fixtures = [\"mailcrane-core/fixtures\"]\n"
                 .to_string(),
         )
+    }
+
+    /// #1311: the test step pins the proptest seed, unless the caller set
+    /// one (the nightly run does), and the pinned one is a seed proptest
+    /// reads.
+    #[test]
+    fn the_test_step_pins_the_proptest_seed_unless_one_is_set() {
+        assert_eq!(pinned_seed(None), Some(PROPTEST_SEED));
+        assert_eq!(pinned_seed(Some(OsStr::new(""))), Some(PROPTEST_SEED));
+        assert_eq!(pinned_seed(Some(OsStr::new("42"))), None);
+        assert!(PROPTEST_SEED.parse::<u64>().is_ok());
     }
 
     fn gradle() -> String {

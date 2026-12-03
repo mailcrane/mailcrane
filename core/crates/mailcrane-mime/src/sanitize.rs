@@ -1311,7 +1311,6 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: proptest::test_runner::Config::default().cases.max(512),
-            failure_persistence: None,
             ..ProptestConfig::default()
         })]
 

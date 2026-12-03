@@ -12,6 +12,8 @@
 #   publish  no secrets. Publishes a test-build-* pre-release (never a v* tag,
 #            never a normal release, never "latest") and prunes test builds
 #            beyond the newest 7. Only on main, and only after a signature.
+#   proptest the property tests with a new seed and 4x the cases (#1311),
+#            every night whether or not main moved. Files what fails.
 #
 # No agent publishes anything: this runs on GitHub's schedule once the
 # maintainer has added the nightly environment and its secrets.
@@ -255,3 +257,82 @@ jobs:
       # build time (#425, website branch); Sync roadmap rebuilds the site.
       - name: Rebuild the website
         run: gh workflow run roadmap-sync.yml --ref main
+
+  # Property tests with a new seed each night and 4x the default cases
+  # (#1311). Pull request and merge-queue runs pin the seed (`cargo xtask ci`'s
+  # test step), so a case no test handles yet turns up here rather than on an
+  # unrelated pull request. A failure on main opens one issue (fleet, area:ci,
+  # bug) with the seed and the `cc` lines proptest saved, or comments on the
+  # open one. It runs whether or not main moved: a new seed is a new test.
+  #
+  # What it trusts (rule 96): its own test output; from GitHub, only its own
+  # issue, chosen by author (github-actions) and title.
+  proptest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: proptest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # A set PROPTEST_RNG_SEED is kept by the test step. Tests that set their
+      # own case count keep it; the rest run 1024 cases.
+      - name: Property tests with a new seed
+        id: test
+        working-directory: core
+        env:
+          PROPTEST_RNG_SEED: ${{ github.run_id }}
+          PROPTEST_CASES: "1024"
+        run: cargo xtask ci --strict --only test 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Open or update the issue
+        if: failure() && steps.test.outcome == 'failure' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SEED: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          short="$(git rev-parse --short HEAD)"
+          # The tests that failed, from the libtest summary lines.
+          failed="$( { grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/test.log" || true; } \
+            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | sort -u | head -n 20 | paste -sd ' ' -)"
+          [ -n "$failed" ] || failed="(no failing test line: see the run)"
+          # The cases proptest saved for them, with the file each goes in.
+          git add -N -- ':(glob)**/proptest-regressions/**' 2> /dev/null || true
+          cc="$(git diff --no-color -U0 -- ':(glob)**/proptest-regressions/**' \
+            | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+cc /{print f ": " substr($0,2)}' | head -n 20)"
+          [ -n "$cc" ] || cc="(none saved)"
+          body="**Nightly proptest (#1311):** \`cargo xtask ci --only test\` fails on main at \`$short\` with \`PROPTEST_RNG_SEED=$SEED\` and \`PROPTEST_CASES=1024\` ([run]($RUN_URL)).
+
+          Failing: $failed
+
+          The cases proptest saved. Add each line to the file it names, so every run replays it:
+
+          \`\`\`
+          $cc
+          \`\`\`
+
+          To reproduce, from \`core/\`: \`PROPTEST_RNG_SEED=$SEED PROPTEST_CASES=1024 cargo test -p <crate> <test>\`."
+          title="Nightly proptest failure: ${failed:0:150}"
+          open="$(gh issue list --repo "$REPO" --state open --label bug --author app/github-actions \
+            --json number,title --jq '[.[] | select(.title | startswith("Nightly proptest failure"))][0].number // ""')"
+          if [ -z "$open" ]; then
+            gh issue create --repo "$REPO" --title "$title" --label fleet --label area:ci --label bug --body "$body"
+          else
+            gh issue comment "$open" --repo "$REPO" --body "$body"
+          fi
