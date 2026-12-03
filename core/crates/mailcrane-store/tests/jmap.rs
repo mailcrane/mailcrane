@@ -90,9 +90,9 @@ fn emails_get_per_folder_numbers_and_updates_keep_the_row() -> R {
     assert_eq!(store.jmap_mailbox(work)?, Some("mb-work".into()));
     assert_eq!(store.jmap_mailboxes(a)?.len(), 2);
 
-    let first = store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
-    let second = store.upsert_jmap_email(&header(inbox, false), "e2", "b2")?;
-    let in_work = store.upsert_jmap_email(&header(work, false), "e1", "b1")?;
+    let first = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    let second = store.upsert_jmap_email(&header(inbox, false), "e2", "b2", Priority::Normal)?;
+    let in_work = store.upsert_jmap_email(&header(work, false), "e1", "b1", Priority::Normal)?;
     let uids = store.list_uids(inbox)?;
     assert_eq!(uids, vec![1, 2]);
     assert_eq!(store.list_uids(work)?, vec![1]);
@@ -109,7 +109,7 @@ fn emails_get_per_folder_numbers_and_updates_keep_the_row() -> R {
     );
 
     // Updating flags keeps the same row.
-    let again = store.upsert_jmap_email(&header(inbox, true), "e1", "b1")?;
+    let again = store.upsert_jmap_email(&header(inbox, true), "e1", "b1", Priority::Normal)?;
     assert_eq!(again, first);
     assert!(store
         .get_message_header(first)?
@@ -152,7 +152,7 @@ fn an_upsert_keeps_a_queued_flag_change_until_its_op_is_done() -> R {
     let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
     let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
     store.set_jmap_mailbox(inbox, "mb-inbox")?;
-    let id = store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    let id = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
     let uid = store
         .get_message_header(id)?
         .map(|h| h.details.uid)
@@ -181,20 +181,22 @@ fn an_upsert_keeps_a_queued_flag_change_until_its_op_is_done() -> R {
     assert!(seen(&store)?);
     // The server's state from before the replay arrives: the row stays read,
     // and the caller hears it was held back, so it keeps its Email state.
-    let upserted = store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1")?;
+    let upserted =
+        store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1", Priority::Normal)?;
     assert!(seen(&store)?, "the queued mark-read isn't reverted");
     assert!(upserted.held_back, "reported, so the state isn't advanced");
     // The server already agreeing is held back too: an Undo would still put
     // the row back to unread (#659 oracle).
     assert!(
         store
-            .upsert_jmap_email_checked(&header(inbox, true), "e1", "b1")?
+            .upsert_jmap_email_checked(&header(inbox, true), "e1", "b1", Priority::Normal)?
             .held_back
     );
 
     // Once the op is done, the server's flags count again.
     store.complete_op(op, false)?;
-    let upserted = store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1")?;
+    let upserted =
+        store.upsert_jmap_email_checked(&header(inbox, false), "e1", "b1", Priority::Normal)?;
     assert!(!seen(&store)?, "the server's flags apply after the op");
     assert!(!upserted.held_back);
     Ok(())
@@ -210,7 +212,7 @@ fn a_reused_row_id_does_not_inherit_a_stale_queued_op() -> R {
     let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
     let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
     store.set_jmap_mailbox(inbox, "mb-inbox")?;
-    let old = store.upsert_jmap_email(&header(inbox, false), "e1", "b1")?;
+    let old = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
     let old_uid = store
         .get_message_header(old)?
         .map(|h| h.details.uid)
@@ -230,13 +232,55 @@ fn a_reused_row_id_does_not_inherit_a_stale_queued_op() -> R {
         .ok_or("queued")?;
     // The server removed e1; its row goes, the op stays queued.
     store.delete_message_rows(&[old])?;
-    let new = store.upsert_jmap_email(&header(inbox, false), "e2", "b2")?;
+    let new = store.upsert_jmap_email(&header(inbox, false), "e2", "b2", Priority::Normal)?;
     // e2 is read elsewhere: nothing of its own is queued, so it applies.
-    let upserted = store.upsert_jmap_email_checked(&header(inbox, true), "e2", "b2")?;
+    let upserted =
+        store.upsert_jmap_email_checked(&header(inbox, true), "e2", "b2", Priority::Normal)?;
     assert!(!upserted.held_back);
     assert_eq!(
         store.get_message_header(new)?.map(|h| h.details.flags.seen),
         Some(true)
     );
+    Ok(())
+}
+
+#[test]
+fn an_emails_priority_is_written_with_its_row() -> R {
+    // #1326: a file store, so a second connection can add a trigger that fails the priority write.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mail.db");
+    let store = Store::open(&path)?;
+    let a = store.insert_jmap_account(&account("a@example.org"), "https://jmap.example.org/s")?;
+    let inbox = store.upsert_folder(&folder(a, "Inbox"))?;
+    store.set_jmap_mailbox(inbox, "mb-inbox")?;
+    let priority = |id| -> Result<Priority, StoreError> {
+        Ok(store
+            .get_message_header(id)?
+            .expect("the row is stored")
+            .priority)
+    };
+    let second = rusqlite::Connection::open(&path)?;
+    second.execute_batch(
+        "CREATE TRIGGER fail_priority BEFORE UPDATE OF priority ON messages \
+         BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+    )?;
+    // The failed priority write takes the row with it: none is left at Normal.
+    assert!(store
+        .upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::High)
+        .is_err());
+    assert!(store.jmap_rows(a, "e1")?.is_empty());
+    // A Normal email needs no priority write.
+    let normal = store.upsert_jmap_email(&header(inbox, false), "e2", "b2", Priority::Normal)?;
+    second.execute_batch("DROP TRIGGER fail_priority;")?;
+    let high = store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::High)?;
+    assert_eq!(priority(high)?, Priority::High);
+    assert_eq!(priority(normal)?, Priority::Normal);
+    // A stored row takes a priority it's given (one an earlier version lost)...
+    let again = store.upsert_jmap_email(&header(inbox, true), "e2", "b2", Priority::Low)?;
+    assert_eq!(again, normal);
+    assert_eq!(priority(normal)?, Priority::Low);
+    // ...but Normal, from an `Email/get` missing the header values, doesn't lower it.
+    store.upsert_jmap_email(&header(inbox, false), "e1", "b1", Priority::Normal)?;
+    assert_eq!(priority(high)?, Priority::High);
     Ok(())
 }

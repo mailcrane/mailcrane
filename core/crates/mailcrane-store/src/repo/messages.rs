@@ -215,19 +215,6 @@ impl Store {
             .transpose()
     }
 
-    /// Sets one message's priority (#264), as a JMAP email's header values give it.
-    pub fn set_priority(
-        &self,
-        message: MessageId,
-        priority: crate::Priority,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE messages SET priority = ?2 WHERE id = ?1",
-            params![message.0, priority.as_str()],
-        )?;
-        Ok(())
-    }
-
     /// Inserts the header or, if `(folder, uid)` exists, updates it. The
     /// cached-body state is kept.
     pub fn upsert_message_header(&self, m: &NewMessageHeader) -> Result<MessageId, StoreError> {

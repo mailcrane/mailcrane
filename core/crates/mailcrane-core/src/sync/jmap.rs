@@ -744,10 +744,12 @@ impl<'a> JmapSyncer<'a> {
                 .iter()
                 .filter(|e| e.mailbox_ids.iter().any(|m| m == mailbox))
             {
-                let id =
-                    self.store
-                        .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
-                self.set_priority(id, e)?;
+                self.store.upsert_jmap_email(
+                    &jmap_header_row(folder, e),
+                    &e.id,
+                    &e.blob_id,
+                    jmap_priority(e),
+                )?;
                 stored = stored.saturating_add(1);
             }
             self.listener
@@ -973,16 +975,6 @@ impl<'a> JmapSyncer<'a> {
         format!("jmap:{}", self.account.0)
     }
 
-    /// Stores `e`'s priority (#264). A JMAP email never changes, and a new row
-    /// is Normal, so only High and Low need a write (#950 review).
-    fn set_priority(&self, id: MessageId, e: &JmapEmail) -> Result<(), SyncError> {
-        let priority = jmap_priority(e);
-        if priority != mailcrane_store::Priority::Normal {
-            self.store.set_priority(id, priority)?;
-        }
-        Ok(())
-    }
-
     /// After [`super::incremental::HOLD_SYNCS`] syncs holding something back,
     /// or a day, the Email state moves on and the held messages are owed a
     /// re-read (#708). IMAP no longer waits at all: it owes a held change at
@@ -1095,8 +1087,8 @@ impl<'a> JmapSyncer<'a> {
                 &jmap_header_row(folder, e),
                 &e.id,
                 &e.blob_id,
+                jmap_priority(e),
             )?;
-            self.set_priority(upserted.id, e)?;
             if upserted.held_back {
                 held.push(upserted.id);
             }
