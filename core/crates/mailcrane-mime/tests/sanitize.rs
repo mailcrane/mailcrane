@@ -298,6 +298,21 @@ fn sanitize_deep_a_in_select_falls_back() -> R {
     Ok(())
 }
 
+/// #1296 round 2: a second `<a>` under eight `<div>`s leaves a clone of the
+/// first on the list; repeated, the clones pile up past the limit.
+#[test]
+fn sanitize_misnested_a_under_eight_divs_falls_back() -> R {
+    let html = read_fixture("misnested-a-under-eight-divs.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
 /// #1354: options after a paragraph left in a `<font>` stay siblings, so a
 /// long list keeps its HTML.
 #[test]

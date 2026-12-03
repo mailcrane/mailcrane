@@ -24,12 +24,16 @@
 //! `</form>` that removes a form from the middle (still counted), foster
 //! parenting (counted as nesting), formatting elements an adoption pops
 //! (counted open and pending at once), a link `<a>` takes off the list while
-//! it stays open (counted, inert, until a closer pops below it), copies the
-//! link took with it (still counted), and a form closed over copies opened
-//! again (counted until a closer pops below it). Snippets mixing these, such
-//! as `<a><select></a><a><form><input></form><span><form>` repeated, can
-//! grow the estimate a few levels per repeat while html5ever stays shallow:
-//! that falls back to plain text, never the other way.
+//! it stays open (counted, inert, until a closer pops below it), the clone a
+//! link's adoption agency leaves above 8 special elements (the old `<a>`
+//! stays open and on the list in its place, with dead forms and inert
+//! specials counted among the 8, and Noah's Ark ignored, so identical
+//! `<a>`s pile up), copies the link took with it (still counted), and a form
+//! closed over copies opened again (counted until a closer pops below it).
+//! Snippets mixing these, such as
+//! `<a><select></a><a><form><input></form><span><form>` repeated, can grow
+//! the estimate a few levels per repeat while html5ever stays shallow: that
+//! falls back to plain text, never the other way.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::ControlFlow;
@@ -1368,8 +1372,10 @@ impl Depth {
     /// one stays counted, inert, until a closer pops below it. When 8 or
     /// more special elements stand above it, the agency stops with a clone
     /// above the 8th, still on the stack and the list, and only the
-    /// original comes off: the model's `a` stays as it is and stands for
-    /// that clone, so it is opened again once a closer pops it.
+    /// original comes off. The model's `a` then stays open in its own slot,
+    /// named and on the list, and counts in the clone's place, whether the
+    /// clone is open or pending: once a closer pops the model's `a`, it is
+    /// pending too.
     fn misnested_a(&mut self) {
         let Some(start) = self.segments.last().map(|s| s.start) else {
             return;
