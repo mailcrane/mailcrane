@@ -327,3 +327,120 @@ async fn a_domain_hosted_elsewhere_isnt_handled_by_google() {
     assert_eq!(found[0].source_domain, "messagingengine.com");
     assert!(!found[0].handled_by_google());
 }
+
+/// The user's own two URLs, the only requests a refused MX leaves.
+const OWN_URLS: [&str; 2] = [
+    "https://autoconfig.example.org/mail/config-v1.1.xml",
+    "https://example.org/.well-known/autoconfig/mail/config-v1.1.xml",
+];
+
+/// #1181: an MX at or under a public or shared hosting suffix never makes
+/// discovery ask that suffix (or any name a stranger can claim) for
+/// settings. Each case serves a valid file at the `autoconfig.` host of
+/// every domain the exchange could be mapped to; none may be asked.
+#[tokio::test]
+async fn mx_never_asks_a_public_or_hosting_suffix() {
+    // (most preferred exchange, domains a stranger could serve a file on)
+    let cases: &[(&str, &[&str])] = &[
+        ("mx.example.info.zz", &["info.zz", "example.info.zz"]),
+        ("mx.example.biz.zz", &["biz.zz", "example.biz.zz"]),
+        ("MX.Example.INFO.ZZ.", &["info.zz", "example.info.zz"]),
+        (
+            "mx.example.herokuapp.com",
+            &["herokuapp.com", "example.herokuapp.com"],
+        ),
+        (
+            "mx.example.HerokuApp.COM.",
+            &["herokuapp.com", "example.herokuapp.com"],
+        ),
+        ("mx.example.uk.com", &["uk.com", "example.uk.com"]),
+        ("mx.example.eu.org", &["eu.org", "example.eu.org"]),
+        (
+            "mx.example.be.eu.org",
+            &["be.eu.org", "eu.org", "example.be.eu.org"],
+        ),
+        ("mx.x.y.run.app", &["run.app", "y.run.app", "x.y.run.app"]),
+        (
+            "x.compute-1.amazonaws.com",
+            &["amazonaws.com", "compute-1.amazonaws.com"],
+        ),
+        (
+            "bucket.s3.amazonaws.com",
+            &["amazonaws.com", "s3.amazonaws.com"],
+        ),
+        ("info.zz", &["info.zz"]),
+        ("herokuapp.com", &["herokuapp.com"]),
+        ("uk.com", &["uk.com"]),
+        ("eu.org", &["eu.org"]),
+        // An unknown TLD: nothing is known to be one registrant.
+        ("mx.example.zz", &["example.zz"]),
+        (
+            "herokuapp.com.evil.example",
+            &["evil.example", "com.evil.example"],
+        ),
+        // IP-shaped and malformed exchanges.
+        ("192.0.2.1", &["2.1", "0.2.1"]),
+        ("bad_label.example", &["bad_label.example"]),
+    ];
+    for (exchange, served) in cases {
+        let dns = FakeDns::default().mx("example.org", &[mx(5, exchange)]);
+        let mut http = FakeHttp::default();
+        for d in *served {
+            http = http.page(
+                &format!("https://autoconfig.{d}/mail/config-v1.1.xml"),
+                BASIC,
+            );
+        }
+        // Twice: no state carries over between runs.
+        for _ in 0..2 {
+            assert_eq!(
+                discover_with(ADDRESS, &http, &dns).await,
+                Err(DiscoveryError::NotFound),
+                "{exchange}"
+            );
+        }
+        let seen = http.seen();
+        assert_eq!(seen, [OWN_URLS, OWN_URLS].concat(), "{exchange}");
+    }
+}
+
+/// #1181: a provider under a TLD we don't list is still found in the
+/// bundled ISPDB, which is local, without asking its domain over the network.
+#[tokio::test]
+async fn an_unlisted_cctld_provider_is_found_in_the_ispdb_only() {
+    let dns = FakeDns::default().mx("example.org", &[mx(10, "mxs.mail.ru")]);
+    let http = FakeHttp::default();
+    let found = discover_with(ADDRESS, &http, &dns).await.expect("found");
+    assert_eq!(found[0].source, Source::Ispdb);
+    assert_eq!(found[0].source_domain, "mail.ru");
+    assert_eq!(http.seen(), OWN_URLS);
+}
+
+/// #1181: a name that only ends in a hosting suffix's letters, not on a
+/// label boundary, is an ordinary registrant and is still asked.
+#[tokio::test]
+async fn a_lookalike_of_a_hosting_suffix_is_a_registrant() {
+    let dns = FakeDns::default().mx("example.org", &[mx(5, "mx.a.evilherokuapp.com")]);
+    let http = FakeHttp::default().page(
+        "https://autoconfig.evilherokuapp.com/mail/config-v1.1.xml",
+        BASIC,
+    );
+    let found = discover_with(ADDRESS, &http, &dns).await.expect("found");
+    assert_eq!(found[0].source, Source::MxAutoconfig);
+    assert_eq!(found[0].source_domain, "evilherokuapp.com");
+}
+
+/// #1181, the sibling: an address whose domain is itself a public or hosting
+/// suffix (usually a typo) never makes discovery ask that suffix's
+/// `autoconfig.` host, which a stranger can claim.
+#[tokio::test]
+async fn a_suffix_as_the_address_domain_asks_no_autoconfig_host() {
+    for domain in ["info.zz", "co.uk", "herokuapp.com", "be.eu.org", "Uk.Com"] {
+        let lower = domain.to_ascii_lowercase();
+        let url = format!("https://autoconfig.{lower}/mail/config-v1.1.xml");
+        let http = FakeHttp::default().page(&url, BASIC);
+        let result = discover_with(&format!("ana@{domain}"), &http, &FakeDns::default()).await;
+        assert_eq!(result, Err(DiscoveryError::NotFound), "{domain}");
+        assert!(http.seen().is_empty(), "{domain}: {:?}", http.seen());
+    }
+}

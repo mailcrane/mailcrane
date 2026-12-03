@@ -3,13 +3,16 @@
 //!
 //! Sources, most trusted first:
 //! 1. the provider's own autoconfig file at its well-known URLs
-//!    ([`wellknown`]);
+//!    ([`wellknown`]), unless the address's domain is itself a public or
+//!    hosting suffix (`ana@co.uk`, `ana@herokuapp.com`), whose
+//!    `autoconfig.` host a stranger can claim (#1181);
 //! 2. DNS SRV records (RFC 6186, RFC 8314) ([`srv`]);
 //! 3. if neither finds anything, the bundled snapshot of Mozilla's ISPDB
 //!    ([`ispdb`], ADR 0003), looked up on the device;
 //! 4. if that has nothing either, the domain that handles the user's mail
-//!    according to MX ([`mx`]): its autoconfig file, then the ISPDB, as for
-//!    domains hosted by a big provider.
+//!    according to MX ([`mx`]): its autoconfig file, only when that domain
+//!    is positively one registrant, then the ISPDB for a best guess at it,
+//!    as for domains hosted by a big provider.
 //!
 //! Rules: HTTPS only, never `http:`; plain-text servers are never offered;
 //! the email address is never sent anywhere (placeholders are filled in
@@ -218,8 +221,16 @@ pub async fn discover_with<F: HttpFetcher, R: DnsResolver>(
         }
     };
 
-    // 1 and 2 run together; each gets what's left of the budget.
-    let well_known = wellknown::lookup(&email.domain, &email, Source::Autoconfig, http);
+    // 1 and 2 run together; each gets what's left of the budget. A domain
+    // that is itself a suffix gets no autoconfig request (#1181).
+    let own_is_suffix = mx::is_suffix(&email.domain);
+    let well_known = async {
+        if own_is_suffix {
+            None
+        } else {
+            wellknown::lookup(&email.domain, &email, Source::Autoconfig, http).await
+        }
+    };
     let srv = srv::lookup(&email, dns);
     let remaining = left(deadline).unwrap_or_default();
     let (a, b) = tokio::join!(
