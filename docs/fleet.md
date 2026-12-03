@@ -136,6 +136,8 @@ Triage: the spec seat reads each unlabelled issue and the code, and writes the s
 | `alerts` | `main` is red, a flaky test, a seat stuck for over an hour |
 | `reports` | The owner report's link when it's posted on #1069 (hourly only when something changed, plus the 07:00 UTC daily edition; `pr-sweep.ps1 -Report`, #1070) |
 
+**Who hears what** (#1299). start-fleet starts each seat with an MCP config of its own (`%LOCALAPPDATA%\mailcrane\mcp-<seat>.json`) that sets its Synapse `--channels`: lead `all`; dev1 `code,build,tasks,alerts,dev1,dev2,dev3`; review `code,review,alerts`; qa `qa,build,alerts`; docs, spec and coach as seats of their own `code,build,tasks,alerts,qa,docs`, `tasks,alerts,spec` and `all`; any other seat `code,build,tasks,alerts,<seat>`. The lists live in start-fleet's `$seatChannels`. Direct messages, `dev_wake` and `dev_sync_alert` reach a seat whatever its channels, so a hand-off that must land goes by `dev_wake`. `all` in a list means every channel, so only the lead and coach hear a post in `all` or a `dev_msg_broadcast`: a fleet-wide order goes in `alerts` as `FLEET: <order>` (for example `FLEET: PAUSE`, `FLEET: DISK CRITICAL`). A session started by hand from `.mcp.json` still hears every channel.
+
 Plain channel posts do not reach the maintainer's phone. When they must act, use `dev_notify_human` (or `dev_ask` for a choice).
 
 ## Merging
@@ -197,7 +199,7 @@ These came from things that cost time in the fleet's first days. The working lis
   - bulk writes are paced: at least 1 s apart, at most 60 a minute, and at most 300 in one run (headroom under GitHub's 80 and 500). board-sync keeps the same limits (1.1 s apart, 75 a scheduled run), and a run started by an issue or PR event handles only that item;
   - `project-sync.ps1` reads the item's fields once and writes only the ones that differ, so an unchanged item costs no write.
 - **Advisories** (#474 rule 127, #1016). A new RustSec advisory turns `cargo deny` red on every PR at once (RUSTSEC-2026-0620 on 29 Nov, from about 16:40; the first report came at 17:03). `.github/workflows/advisories.yml` runs `cargo deny check advisories` on main every hour. On an error-level advisory (a vulnerability, or a yanked crate) it opens one issue labelled `fleet`, `area:ci` and `incident`, titled "Advisory on main: <what fails>". When that changes, or it comes back after a clear note, it comments, and when main is clear again it says so once. It trusts only its own issue and comments, by author (rule 96). When that issue opens, the lead:
-  1. posts the incident in `all`: no new PRs or rebases until the fix merges, to keep runners free;
+  1. posts `FLEET: PAUSE` and the incident in `alerts`: no new PRs or rebases until the fix merges, to keep runners free;
   2. reads each advisory and decides whether Mailcrane is affected;
   3. dispatches one fix PR, a patched-version bump or a `deny.toml` ignore with its reason, which jumps the queue;
   4. once it merges, re-runs CI on every open PR, re-queues the ejected ones, and closes the issue after the workflow says main is clear.
@@ -319,7 +321,7 @@ start-fleet watches the seat's process for 90 s and exits 3 if it didn't come up
 **The disk check runs by itself** (#1067). On 29 Nov the disk fell to 0.6 GB free unnoticed, because the sweep under 50 GB was a step someone had to remember. Now every table run of `pr-sweep.ps1` on this machine runs `scripts/fleet/disk-watch.ps1`:
 - **under 50 GB free:** a `DISK LOW` row, with the GB a sweep would reclaim. It counts as a flag;
 - **under 30 GB:** it also starts `disk-sweep.ps1 -Apply` through `heavy.ps1` by itself. The sweep waits for the heavy-job slot, so it never deletes during a build, and a second one doesn't start while the first is still waiting or running;
-- **under 10 GB:** it also prints `DISK CRITICAL`. The lead then tells the maintainer at once with an urgent `dev_notify_human` and pauses big builds (a script can't call Synapse).
+- **under 10 GB:** it also prints `DISK CRITICAL`. The lead then tells the maintainer at once with an urgent `dev_notify_human` and pauses big builds with `FLEET: DISK CRITICAL` in `alerts` (a script can't call Synapse).
 Also, `heavy.ps1` refuses a heavy job at once (exit 3, "disk: X GB free, run disk-sweep") while the drive has under 10 GB free, as a build would fail half-way; `disk-sweep.ps1` itself always runs.
 `-NoDisk` skips the check. `scripts/fleet/disk-watch.test.ps1` covers it with a fake free-space value, and `test-heavy.ps1` covers heavy's refusal.
 
