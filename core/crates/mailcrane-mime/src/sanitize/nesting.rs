@@ -415,11 +415,17 @@ struct Depth {
     pending: usize,
     /// Tags seen inside CDATA sections, counted for good in case html5ever
     /// reads a section as markup (whether it's CDATA at all depends on the
-    /// namespace the scan follows), and inside raw text that never ends.
-    /// Raw text that ends adds nothing: [`raw_text_end`] and [`script_end`]
-    /// follow the tokenizer, and a property test checks them against
-    /// html5ever (#1296).
+    /// namespace the scan follows), and inside raw text read while an SVG or
+    /// MathML element is open. Other raw text adds nothing (#1296):
+    /// [`raw_text_end`] and [`script_end`] follow the tokenizer, and a
+    /// property test checks them against html5ever.
     in_text: usize,
+    /// How many of `open` are SVG or MathML elements. While any is, the scan
+    /// may read HTML rules where html5ever is still in foreign content (an
+    /// inert top, an `encoding` with a character reference, an element the
+    /// scan keeps open that html5ever closed), and there a `<style>` isn't
+    /// raw text at all.
+    foreign_open: usize,
     /// Ranges of `open`, sorted and disjoint, that html5ever may have
     /// removed while the model keeps them (the adoption agency). Still
     /// counted, and still scope boundaries, but no end tag closes them and
@@ -441,6 +447,7 @@ impl Depth {
             max,
             peak: 0,
             in_text: 0,
+            foreign_open: 0,
             inert: Vec::new(),
             open: Vec::new(),
             at: HashMap::new(),
@@ -492,8 +499,9 @@ impl Depth {
                     // A CDATA section, in SVG and MathML only: text.
                     let section = html.get(lt..).unwrap_or_default();
                     let end = section.find("]]>");
-                    // Count its tags for good, as for raw text, in case
-                    // html5ever reads it as markup.
+                    // Count its tags for good, in case html5ever reads it
+                    // as markup: whether it's CDATA at all depends on the
+                    // namespace the scan follows.
                     let text = section
                         .get(..end.unwrap_or(section.len()))
                         .unwrap_or_default();
@@ -548,12 +556,18 @@ impl Depth {
             };
             // Markup in the text doesn't nest, so a minified script full of
             // `i<n` in a shallow newsletter adds nothing (#1296): the scan ends
-            // the text where html5ever does. Text that never ends is the rest
-            // of the input, not scanned, so its tags count, in case html5ever
-            // reads some of it as markup.
+            // the text where html5ever does, or at the end of the input with
+            // it. With an SVG or MathML element open, html5ever may not read
+            // it as text at all, so its tags count for good.
+            if self.foreign_open > 0 {
+                let text = content.get(..close.unwrap_or(content.len()));
+                self.in_text = self
+                    .in_text
+                    .saturating_add(tags_in(text.unwrap_or_default()));
+                self.check(0)?;
+            }
             let Some(close) = close else {
-                self.in_text = self.in_text.saturating_add(tags_in(content));
-                return self.check(0);
+                return ControlFlow::Continue(());
             };
             // Text mode: any closing tag closes the element.
             self.pop();
@@ -674,6 +688,9 @@ impl Depth {
             .then(|| self.segments.len().checked_sub(1))
             .flatten()
             .and_then(|at| Some((at, self.segments.get(at)?.id)));
+        if ns != Ns::Html {
+            self.foreign_open = self.foreign_open.saturating_add(1);
+        }
         self.open.push(Elem {
             key,
             ns,
@@ -702,6 +719,9 @@ impl Depth {
         let Some(elem) = self.open.pop() else {
             return;
         };
+        if elem.ns != Ns::Html {
+            self.foreign_open = self.foreign_open.saturating_sub(1);
+        }
         let index = self.open.len();
         while self.inert.last().is_some_and(|&(from, _)| from >= index) {
             self.inert.pop();
@@ -1896,19 +1916,42 @@ mod tests {
         assert!(estimate(&repeat(&case, 100)) >= 900);
     }
 
-    /// #1296: tags in raw text that ends add nothing; in raw text that never
-    /// ends, they count.
+    /// #1296: tags in raw text add nothing, whether it ends or runs to the
+    /// end of the input, unless an SVG or MathML element is open.
     #[test]
-    fn tags_in_raw_text_count_only_when_it_never_ends() {
+    fn tags_in_raw_text_dont_count() {
         for name in ["style", "script", "textarea", "title", "xmp", "noscript"] {
             let block = format!("<{name}>{}</{name}>", repeat("<div>", 50));
             assert_eq!(estimate(&repeat(&block, 30)), 1, "{name}");
             let open = format!("<div><{name}>{}", repeat("<div>", 50));
-            assert!(estimate(&open) >= 52, "{name}: {}", estimate(&open));
+            assert_eq!(estimate(&open), 2, "{name}");
+            let foreign = format!("<svg><desc><{name}>{}</{name}>", repeat("<div>", 50));
+            assert!(estimate(&foreign) >= 53, "{name}: {}", estimate(&foreign));
         }
-        // A script that `<!--` and `<script` keep open past a `</script>`.
-        let held = format!("<script><!--<script></script>{}", repeat("<div>", 50));
-        assert!(estimate(&held) >= 51);
+    }
+
+    /// #1296 self-review: an `encoding` with a character reference that
+    /// doesn't decode to `text/html` leaves html5ever in MathML, where
+    /// `<style>` isn't raw text and the `<div>`s break out and nest. The scan
+    /// reads it as raw text, so the tags in it must still count.
+    #[test]
+    fn raw_text_the_scan_may_misread_in_foreign_content_counts() {
+        let html = format!(
+            "<math><annotation-xml encoding=\"&amp;\"><style>{}</style>",
+            repeat("<div>", 2_000)
+        );
+        assert!(too_deep(&html, 1024), "{}", estimate(&html));
+    }
+
+    /// #1296 self-review: a cut-off message whose script never closes keeps
+    /// its HTML: html5ever reads the rest as text too.
+    #[test]
+    fn a_script_cut_off_by_the_end_stays_shallow() {
+        let html = format!(
+            "<div><p>hi</p><script>{}",
+            repeat("for(i=0;i<n;i++){}", 2_000)
+        );
+        assert!(!too_deep(&html, 1024), "{}", estimate(&html));
     }
 
     /// #1296: a shallow message with a big inline script or stylesheet keeps
@@ -1969,6 +2012,7 @@ mod tests {
         "<iframe>",
         "</iframe>",
         "</",
+        "<annotation-xml encoding=\"&amp;\">",
         "<div>",
         "</div>",
         "<span>",
