@@ -28,7 +28,6 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +35,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
@@ -395,42 +396,66 @@ class ComposeViewModel
 
         private var saveJob: Job? = null
 
-        /** Saves a draft [AUTOSAVE_MS] after the last edit, once a save already running has finished. */
+        /**
+         * Every draft save, and every delete of the message's draft, holds this (#1352): a save reads the
+         * draftId the one before it stored, so two never make two drafts, and a delete comes after a save
+         * still running.
+         */
+        private val saveLock = Mutex()
+
+        /**
+         * Moves on when the message is sent, scheduled, discarded or reset (#1352). The blocking
+         * core.saveDraft can't be stopped, so a save running then still makes its draft: it deletes a draft
+         * it made rather than keep it, and doesn't give its id to the next message.
+         */
+        private var saveGeneration = 0L
+
+        /** Ends the message for any save still running (#1352). */
+        private fun endSaves() {
+            saveJob?.cancel()
+            saveGeneration++
+        }
+
+        /** Deletes [id] after any save still running, which may still write to it (#1352). */
+        private suspend fun deleteAfterSaves(id: Long) = saveLock.withLock { deleteQuietly(id) }
+
+        /** Saves a draft [AUTOSAVE_MS] after the last edit. */
         private fun scheduleSave() {
-            val previous = saveJob
-            previous?.cancel()
+            saveJob?.cancel()
             saveJob =
                 viewModelScope.launch {
-                    // A save inside core.saveDraft can't be stopped (#1352): wait for its draftId, or
-                    // this one would make a second draft. Not cancellable either, so that cancelling
-                    // this job and joining it (stopAutosave) still waits for that save.
-                    withContext(NonCancellable) { previous?.join() }
                     delay(AUTOSAVE_MS)
                     saveNow()
                 }
         }
 
-        /**
-         * Stops the autosave and returns the draft id to act on (#1352). A save still waiting is dropped; one
-         * already inside core.saveDraft finishes first, so the draft it makes is the one returned, not left over.
-         */
-        private suspend fun stopAutosave(): Long? {
-            saveJob?.cancelAndJoin()
-            return _state.value.draftId
-        }
-
         /** Saves the message as a draft now, if there is anything to keep. Returns whether it is saved. */
-        private suspend fun saveNow(): Boolean {
-            val s = _state.value
-            // Nothing new to keep while a draft or reply loads; saving now would make a second draft (#435).
-            if (s.loadingContent) return true
-            if (!s.hasContent || s.sending || s.result != null) return false
-            val draft = s.toDraft() ?: return false
+        private suspend fun saveNow(): Boolean =
+            saveLock.withLock {
+                // Read under the lock: a save before this one may have just stored the draftId (#1352).
+                val s = _state.value
+                // Nothing new to keep while a draft or reply loads; saving now would make a second draft (#435).
+                if (s.loadingContent) return@withLock true
+                if (!s.hasContent || s.sending || s.result != null) return@withLock false
+                val draft = s.toDraft() ?: return@withLock false
+                saveDraftNow(s.draftId, draft)
+            }
+
+        /** [saveNow]'s call, under [saveLock]. */
+        private suspend fun saveDraftNow(
+            draftId: Long?,
+            draft: ComposeDraft,
+        ): Boolean {
+            val generation = saveGeneration
             return try {
-                // Not cancellable: the blocking call makes the draft anyway, and its id must be kept (#1352).
+                // Not cancellable: the blocking call makes the draft anyway, and its id must not be lost (#1352).
                 withContext(NonCancellable) {
-                    val id = core.saveDraft(s.draftId, draft)
-                    _state.update { it.copy(draftId = id) }
+                    val id = core.saveDraft(draftId, draft)
+                    when {
+                        generation == saveGeneration -> _state.update { it.copy(draftId = id) }
+                        // Sent, discarded or reset meanwhile: a draft made just now belongs to no message.
+                        draftId == null -> deleteQuietly(id)
+                    }
                 }
                 true
             } catch (e: CancellationException) {
@@ -814,7 +839,7 @@ class ComposeViewModel
                     )
                 return
             }
-            saveJob?.cancel()
+            endSaves()
             _state.value = committed.copy(sending = true)
             val draft =
                 ComposeDraft(
@@ -832,10 +857,9 @@ class ComposeViewModel
                     rich = committed.richDoc(),
                 )
             viewModelScope.launch {
-                val draftId = stopAutosave()
                 val delay = settings.undoSendSeconds.first()
                 if (delay > 0) {
-                    sendLater(draft, delay, draftId)
+                    sendLater(draft, delay, committed.draftId)
                     return@launch
                 }
                 val outcome =
@@ -846,7 +870,7 @@ class ComposeViewModel
                     } catch (e: Exception) {
                         Result.failure(e)
                     }
-                if (outcome.isSuccess) draftId?.let { deleteQuietly(it) }
+                if (outcome.isSuccess) committed.draftId?.let { deleteAfterSaves(it) }
                 _state.update { s ->
                     outcome.fold(
                         onSuccess = {
@@ -872,7 +896,7 @@ class ComposeViewModel
                 _state.value = committed.copy(error = ComposeError.INVALID_RECIPIENTS)
                 return
             }
-            saveJob?.cancel()
+            endSaves()
             _state.value = committed.copy(sending = true, error = null)
             val draft =
                 ComposeDraft(
@@ -890,10 +914,9 @@ class ComposeViewModel
                     rich = committed.richDoc(),
                 )
             viewModelScope.launch {
-                val draftId = stopAutosave()
                 try {
                     core.scheduleMessage(draft, sendAt)
-                    draftId?.let { deleteQuietly(it) }
+                    committed.draftId?.let { deleteAfterSaves(it) }
                     _state.update { it.copy(sending = false, result = ComposeResult.Scheduled(sendAt)) }
                 } catch (e: CancellationException) {
                     throw e
@@ -914,7 +937,7 @@ class ComposeViewModel
                 // for longer than the message really waits (#679 review).
                 val sentAt = clock.now()
                 val id = core.enqueueWithDelay(draft, delay, draftId)
-                draftId?.let { deleteQuietly(it) }
+                draftId?.let { deleteAfterSaves(it) }
                 _state.update { it.copy(sending = false, result = ComposeResult.Undoable(id, delay, sentAt)) }
             } catch (e: CancellationException) {
                 throw e
@@ -932,15 +955,20 @@ class ComposeViewModel
             if (s.sending || s.result != null) return
             saveJob?.cancel()
             viewModelScope.launch {
-                val draftId = stopAutosave()
                 if (s.hasContent) {
                     // If it can't be saved, ask before anything typed is lost.
                     val saved = saveNow()
                     _state.update {
-                        if (saved) it.copy(result = ComposeResult.SavedDraft) else it.copy(confirmingDiscard = true)
+                        when {
+                            // Sent or discarded while a save still running held this one up (#1352).
+                            it.sending || it.result != null -> it
+                            saved -> it.copy(result = ComposeResult.SavedDraft)
+                            else -> it.copy(confirmingDiscard = true)
+                        }
                     }
                 } else {
-                    draftId?.let { deleteQuietly(it) }
+                    // The draftId a save still running stores, read after it (#1352).
+                    saveLock.withLock { _state.value.draftId?.let { deleteQuietly(it) } }
                     _state.update { it.copy(result = ComposeResult.Closed) }
                 }
             }
@@ -952,16 +980,17 @@ class ComposeViewModel
                 when {
                     s.sending -> s
                     s.hasContent || s.draftId != null -> s.copy(confirmingDiscard = true)
-                    else -> s.copy(result = ComposeResult.Closed)
+                    else -> s.copy(result = ComposeResult.Closed).also { endSaves() }
                 }
             }
 
         /** Discards the message and its saved draft. */
         fun confirmDiscard() {
-            saveJob?.cancel()
+            endSaves()
+            val id = _state.value.draftId
             _state.update { it.copy(confirmingDiscard = false) }
             viewModelScope.launch {
-                stopAutosave()?.let { deleteQuietly(it) }
+                id?.let { deleteAfterSaves(it) }
                 _state.update { it.copy(result = ComposeResult.Closed) }
             }
         }
@@ -983,6 +1012,8 @@ class ComposeViewModel
             // A load still running belongs to the old message (#435): stop it, and its end mustn't unlock anything.
             loadJob?.cancel()
             loadGeneration++
+            // Nor may a save still running give its draftId to the next one (#1352).
+            endSaves()
             // Nor may a signature lookup for it land on the next one (#449).
             signatureGeneration++
             signatureToAdd = false
