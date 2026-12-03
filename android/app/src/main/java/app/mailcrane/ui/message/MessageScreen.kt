@@ -127,6 +127,7 @@ import app.mailcrane.ui.folders.takesMoves
 import app.mailcrane.ui.messagelist.errorText
 import app.mailcrane.ui.theme.LocalDarkMessageBodies
 import app.mailcrane.ui.theme.LocalDarkTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.BreakIterator
@@ -279,7 +280,7 @@ fun MessageScreen(
             val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
             when {
                 file == null -> snackbar.showSnackbar(resources.getString(R.string.attachment_cant_open))
-                isRiskyAttachment(file.name, a.mimeType) -> confirmOpen = a to file
+                asksBeforeOpening(a.name, file.name, a.mimeType) -> confirmOpen = a to file
                 else -> openSaved(file, a.mimeType)
             }
         }
@@ -299,10 +300,17 @@ fun MessageScreen(
             }
         }
     confirmOpen?.let { (a, file) ->
+        // Not opened: the copy written for the check goes.
+        val cancel = {
+            confirmOpen = null
+            scope.launch(Dispatchers.IO) { file.delete() }
+            Unit
+        }
         AlertDialog(
-            onDismissRequest = { confirmOpen = null },
+            onDismissRequest = cancel,
             title = { Text(stringResource(R.string.attachment_risky_title)) },
-            text = { Text(stringResource(R.string.attachment_risky_text, a.name.ifBlank { a.mimeType })) },
+            // The saved name, which is what the other app sees, not the sender's disguise (#1258).
+            text = { Text(stringResource(R.string.attachment_risky_text, file.name)) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmOpen = null
@@ -310,7 +318,7 @@ fun MessageScreen(
                 }) { Text(stringResource(R.string.attachment_open_anyway)) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmOpen = null }) { Text(stringResource(R.string.unsubscribe_cancel)) }
+                TextButton(onClick = cancel) { Text(stringResource(R.string.unsubscribe_cancel)) }
             },
         )
     }

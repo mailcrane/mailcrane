@@ -165,6 +165,41 @@ fn hostile_names_are_saved_only_inside_the_folder() {
 }
 
 #[test]
+fn a_hidden_extension_is_saved_as_the_real_one() {
+    // #1258: the app's "Open anyway?" check runs on the saved file's name,
+    // because these names lose their disguise when they're saved.
+    // A synthetic fixture: building it ourselves would clean the names.
+    let raw = std::fs::read(format!(
+        "{}/../../../tests/fixtures/mime/attachment-hidden-extension.eml",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("fixture");
+    let (store, _, folder) = setup();
+    let id = stored(&store, folder, &raw);
+    let dest = tempfile::tempdir().expect("dir");
+    let names: Vec<String> = part_ids(&store, id)
+        .iter()
+        .map(|part| {
+            let path = save_attachment(&store, id, part, dest.path()).expect("save");
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "update.apk",
+            "update (2).apk",
+            "page.html",
+            "a.pdf",
+            "report.pdf"
+        ]
+    );
+}
+
+#[test]
 fn forwarding_takes_the_attachments_along_and_sending_includes_new_ones() {
     let (store, account, folder) = setup();
     let id = received(&store, folder, &[("plan.pdf", b"%PDF-1.7 fake")]);

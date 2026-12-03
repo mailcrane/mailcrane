@@ -1,0 +1,41 @@
+From: Bob <bob@example.net>
+To: alice@example.org
+Subject: Hidden extensions
+Message-ID: <hidden-extension@example.net>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b"
+
+--b
+Content-Type: text/plain
+
+Each attachment below hides a risky type (#1258), except report.pdf.
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="update.apk."
+Content-Transfer-Encoding: base64
+
+UEs=
+--b
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*=UTF-8''update.ap%E2%80%8Bk
+Content-Transfer-Encoding: base64
+
+UEs=
+--b
+Content-Type: text/plain
+Content-Disposition: attachment; filename="page.html "
+
+<p>Example page</p>
+--b
+Content-Type: application/xhtml+xml
+Content-Disposition: attachment; filename="a.pdf"
+
+<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Example</p></body></html>
+--b
+Content-Type: application/pdf
+Content-Disposition: attachment; filename="report.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0=
+--b--

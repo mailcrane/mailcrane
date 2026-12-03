@@ -29,6 +29,8 @@ class AttachmentFilesTest {
                 "update.ap?k",
                 "update.ap\r\nk",
                 "dir/update.apk.",
+                // A tag character (U+E0020), outside the BMP.
+                "update.ap\uDB40\uDC20k",
             )
         for (name in saved) {
             assertTrue(name, isRiskyAttachment(name, "application/octet-stream"))
@@ -40,5 +42,14 @@ class AttachmentFilesTest {
         for (name in listOf("report.pdf.", "notes. txt", "archive.tar.gz ")) {
             assertFalse(name, isRiskyAttachment(name, "application/pdf"))
         }
+    }
+
+    @Test
+    fun theSendersNameStillCountsWhenCleaningDropsTheExtension() {
+        // `.html` is saved as `html`: no extension on disk, but the sender called it HTML.
+        assertTrue(asksBeforeOpening(".html", "html", "application/octet-stream"))
+        assertTrue(asksBeforeOpening("update.apk.", "update.apk", "application/octet-stream"))
+        assertTrue(asksBeforeOpening("a.pdf", "a.pdf", "application/xhtml+xml"))
+        assertFalse(asksBeforeOpening("report.pdf", "report.pdf", "application/pdf"))
     }
 }

@@ -70,8 +70,47 @@ private val RISKY_MIME_TYPES =
         "image/svg+xml",
     )
 
-/** Blank characters that aren't format characters, which `safe_filename` drops too (#1258). */
-private val FILLERS = setOf('\u034F', '\u115F', '\u1160', '\u2800', '\u3164', '\uFFA0')
+/**
+ * The core's `is_invisible` (`mailcrane-mime/src/filename.rs`), which `safe_filename` drops: format
+ * characters such as the bidi controls and zero-width characters, then blank fillers. Listed here as
+ * well as checked by type, so a phone whose Unicode tables are older than the core's misses none.
+ */
+private val INVISIBLE =
+    listOf(
+        0xAD..0xAD,
+        0x600..0x605,
+        0x61C..0x61C,
+        0x6DD..0x6DD,
+        0x70F..0x70F,
+        0x890..0x891,
+        0x8E2..0x8E2,
+        0x180E..0x180E,
+        0x200B..0x200F,
+        0x202A..0x202E,
+        0x2060..0x2064,
+        0x2066..0x206F,
+        0xFEFF..0xFEFF,
+        0xFFF9..0xFFFB,
+        0x110BD..0x110BD,
+        0x110CD..0x110CD,
+        0x13430..0x1343F,
+        0x1BCA0..0x1BCA3,
+        0x1D173..0x1D17A,
+        0xE0001..0xE0001,
+        0xE0020..0xE007F,
+        0x34F..0x34F,
+        0x115F..0x1160,
+        0x2800..0x2800,
+        0x3164..0x3164,
+        0xFFA0..0xFFA0,
+    )
+
+/** Whether `safe_filename` drops code point [cp] from a name. */
+private fun droppedFromName(cp: Int): Boolean =
+    Character.isISOControl(cp) ||
+        Character.getType(cp) == Character.FORMAT.toInt() ||
+        INVISIBLE.any { cp in it } ||
+        (cp < 0x80 && cp.toChar() in "<>:\"|?*")
 
 /**
  * The extension [name] gets on disk. The core's `safe_filename` (which names the saved file) drops
@@ -81,24 +120,21 @@ private val FILLERS = setOf('\u034F', '\u115F', '\u1160', '\u2800', '\u3164', '\
  */
 private fun extensionOnDisk(name: String): String {
     val last = name.substringAfterLast('/').substringAfterLast('\\')
-    val cleaned =
-        buildString {
-            for (c in last) {
-                val dropped =
-                    Character.isISOControl(c) ||
-                        Character.getType(c) == Character.FORMAT.toInt() ||
-                        c in FILLERS ||
-                        c in "<>:\"|?*"
-                if (!dropped) append(c)
-            }
-        }.trimEnd { it == '.' || it.isWhitespace() }
-    return cleaned.substringAfterLast('.', "").lowercase()
+    val cleaned = StringBuilder()
+    var i = 0
+    while (i < last.length) {
+        val cp = last.codePointAt(i)
+        if (!droppedFromName(cp)) cleaned.appendCodePoint(cp)
+        i += Character.charCount(cp)
+    }
+    return cleaned
+        .toString()
+        .trimEnd { it == '.' || it.isWhitespace() }
+        .substringAfterLast('.', "")
+        .lowercase()
 }
 
-/**
- * Whether opening [name] (or a file of [mimeType]) should be confirmed first. Call it with the name
- * the saved file has: that's the name the opening app sees (#1258).
- */
+/** Whether opening a file called [name] (or of [mimeType]) should be confirmed first. */
 fun isRiskyAttachment(
     name: String,
     mimeType: String,
@@ -108,6 +144,17 @@ fun isRiskyAttachment(
         type in RISKY_MIME_TYPES ||
         type.contains("javascript")
 }
+
+/**
+ * Whether opening an attachment asks first (#1258). [savedName] is the name the core wrote the file
+ * under, the one the opening app sees. The sender's [name] still counts: cleaning can also remove an
+ * extension (`.html` is saved as `html`).
+ */
+fun asksBeforeOpening(
+    name: String,
+    savedName: String,
+    mimeType: String,
+): Boolean = isRiskyAttachment(savedName, mimeType) || isRiskyAttachment(name, mimeType)
 
 /** Opens [file] in another app through the file provider. Returns false if no app can open it. */
 fun openAttachment(
