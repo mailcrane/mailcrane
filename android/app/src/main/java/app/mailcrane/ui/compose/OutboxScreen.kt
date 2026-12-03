@@ -80,7 +80,8 @@ class OutboxViewModel
 
         private suspend fun load() {
             val read = ++reads
-            val list = quietly(emptyList()) { core.listOutbox(accountId) }
+            // A failed read (the database busy mid-send, say) keeps the list shown: never a false empty Outbox.
+            val list = quietly(null) { core.listOutbox(accountId) } ?: return
             if (read == reads) _entries.value = list
         }
 

@@ -41,8 +41,11 @@ private class FakeOutboxCore : ComposeCore {
     // When set, the next read waits for it and returns what it gives, not the queue (#1358).
     var slowRead: CompletableDeferred<List<OutboxEntry>>? = null
 
+    var readFails = false
+
     override suspend fun listOutbox(accountId: Long): List<OutboxEntry> {
         reads++
+        if (readFails) throw OutboxFailure.NotFound()
         slowRead?.let {
             slowRead = null
             return it.await()
@@ -186,6 +189,18 @@ class OutboxViewModelTest {
         changes.tryEmit(1)
         assertEquals(core.entries, vm.entries.value)
         assertEquals(listOf(2L), vm.entries.value.map { it.id })
+    }
+
+    @Test
+    fun aFailedReadKeepsTheListShown() {
+        // #1358 review: a read that fails mid-send must not show an empty Outbox.
+        val core = FakeOutboxCore()
+        val changes = MutableSharedFlow<Long>(extraBufferCapacity = 8)
+        val vm = OutboxViewModel(core, changes, 1)
+        vm.refresh()
+        core.readFails = true
+        changes.tryEmit(1)
+        assertEquals(listOf(1L, 2L), vm.entries.value.map { it.id })
     }
 
     @Test
