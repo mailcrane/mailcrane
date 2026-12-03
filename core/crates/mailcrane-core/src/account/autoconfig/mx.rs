@@ -23,11 +23,17 @@ use super::{
     ispdb, valid_host, wellknown, DiscoveredConfig, DnsResolver, Email, HttpFetcher, Source,
 };
 
-/// Whether `d` is itself a public suffix as far as we can tell: one we list
-/// ([`org::is_listed_suffix`]) or a generic second label under a two-letter
-/// TLD ([`auth::is_multi_part_suffix`], `info.pl`, `com.de`).
+/// Whether `d` (any case, one trailing dot allowed) is itself a public
+/// suffix as far as we can tell: one we list ([`org::is_listed_suffix`]), a
+/// generic second label under a two-letter TLD
+/// ([`auth::is_multi_part_suffix`], `info.pl`, `com.de`), or a name below a
+/// nested hosting suffix ([`org::under_nested_hosting`], `a.run.app`), where
+/// a tenant may start at any depth. Unlisted suffixes (`waw.pl`,
+/// `duckdns.org`) aren't caught: that gap closes only with the Public Suffix
+/// List (see `mailcrane_mime::org`).
 pub(super) fn is_suffix(d: &str) -> bool {
-    org::is_listed_suffix(d) || auth::is_multi_part_suffix(d)
+    let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
+    org::is_listed_suffix(&d) || auth::is_multi_part_suffix(&d) || org::under_nested_hosting(&d)
 }
 
 /// The domain whose autoconfig file may be fetched for an MX `exchange`:
@@ -43,10 +49,12 @@ pub fn network_domain(exchange: &str) -> Option<String> {
 /// The domain to look up in the bundled ISPDB for an MX `exchange`: its
 /// organisational domain as the sender checks guess it
 /// ([`auth::org_domain`], so `mxs.mail.ru` gives `mail.ru`), unless that
-/// is a bare suffix or not a host. Never used for a network request.
+/// is a bare suffix, an IP address or not a host. Never used for a network
+/// request.
 pub fn ispdb_domain(exchange: &str) -> Option<String> {
     let d = auth::org_domain(exchange);
-    (d.contains('.') && valid_host(&d) && !is_suffix(&d)).then_some(d)
+    let ip = d.parse::<std::net::IpAddr>().is_ok();
+    (d.contains('.') && !ip && valid_host(&d) && !is_suffix(&d)).then_some(d)
 }
 
 pub async fn lookup<F: HttpFetcher, R: DnsResolver>(
@@ -122,6 +130,8 @@ mod tests {
             "co.uk",
             "localhost",
             "bad_label.example",
+            "192.0.2.1",
+            "x.compute-1.amazonaws.com",
         ] {
             assert_eq!(i(none), None, "{none}");
         }

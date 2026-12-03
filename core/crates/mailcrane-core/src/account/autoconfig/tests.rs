@@ -435,7 +435,16 @@ async fn a_lookalike_of_a_hosting_suffix_is_a_registrant() {
 /// `autoconfig.` host, which a stranger can claim.
 #[tokio::test]
 async fn a_suffix_as_the_address_domain_asks_no_autoconfig_host() {
-    for domain in ["info.zz", "co.uk", "herokuapp.com", "be.eu.org", "Uk.Com"] {
+    for domain in [
+        "info.zz",
+        "co.uk",
+        "herokuapp.com",
+        "be.eu.org",
+        "Uk.Com",
+        // Below a nested hosting suffix, where a tenant may start deeper.
+        "a.run.app",
+        "compute-1.amazonaws.com",
+    ] {
         let lower = domain.to_ascii_lowercase();
         let url = format!("https://autoconfig.{lower}/mail/config-v1.1.xml");
         let http = FakeHttp::default().page(&url, BASIC);
