@@ -104,8 +104,8 @@ Commands:
   lint      release guard (#289), translated strings keep their placeholders (#69),
             cargo clippy --workspace --all-targets -- -D warnings,
             and clippy on mailcrane-ffi with --features debug-fixtures
-  test      cargo test --workspace, then the fixture loader tests (#289), with
-            PROPTEST_RNG_SEED pinned unless it is set (#1311)
+  test      cargo test --workspace --no-fail-fast, then the fixture loader tests
+            (#289), with PROPTEST_RNG_SEED pinned unless it is set (#1311)
   deny      cargo deny check bans licenses sources, then a check that
             android/app/licences/rust-licences.txt is current (needs cargo-about 0.9.3)
   advisories
@@ -584,7 +584,13 @@ fn test(ctx: &Ctx) -> Result<Outcome, Error> {
         None => say(format_args!("proptest seed from {PROPTEST_SEED_VAR}")),
     }
     let run = |dir: &Path, program: &str, args: &[&str]| run_env(dir, program, args, &env);
-    if !run(&ctx.core, &cargo(), &["test", "--workspace"])? {
+    // Every failing test binary, not only the first: the nightly run files
+    // them all (#1311).
+    if !run(
+        &ctx.core,
+        &cargo(),
+        &["test", "--workspace", "--no-fail-fast"],
+    )? {
         return Ok(Outcome::Failed("`cargo test --workspace` failed".into()));
     }
     // The fixture loader's tests (#289), in the core and through the FFI.

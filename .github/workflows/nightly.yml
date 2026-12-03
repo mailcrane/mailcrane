@@ -12,8 +12,8 @@
 #   publish  no secrets. Publishes a test-build-* pre-release (never a v* tag,
 #            never a normal release, never "latest") and prunes test builds
 #            beyond the newest 7. Only on main, and only after a signature.
-#   proptest the property tests with a new seed and 4x the cases (#1311),
-#            every night whether or not main moved. Files what fails.
+#   proptest the property tests with a new seed (#1311), every night whether
+#            or not main moved. Files what fails.
 #
 # No agent publishes anything: this runs on GitHub's schedule once the
 # maintainer has added the nightly environment and its secrets.
@@ -258,8 +258,7 @@ jobs:
       - name: Rebuild the website
         run: gh workflow run roadmap-sync.yml --ref main
 
-  # Property tests with a new seed each night and 4x the default cases
-  # (#1311). Pull request and merge-queue runs pin the seed (`cargo xtask ci`'s
+  # Property tests with a new seed each night (#1311). Pull request and merge-queue runs pin the seed (`cargo xtask ci`'s
   # test step), so a case no test handles yet turns up here rather than on an
   # unrelated pull request. A failure on main opens one issue (fleet, area:ci,
   # bug) with the seed and the `cc` lines proptest saved, or comments on the
@@ -288,14 +287,16 @@ jobs:
           key: proptest
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # A set PROPTEST_RNG_SEED is kept by the test step. Tests that set their
-      # own case count keep it; the rest run 1024 cases.
+      # The test step keeps a PROPTEST_RNG_SEED that is set. No PROPTEST_CASES:
+      # proptest lets it override every test's own count, which would run the
+      # async sync tests 100x their budget and the 2000-case ones fewer times.
+      # `shell: bash` adds pipefail, so a failure isn't hidden by tee.
       - name: Property tests with a new seed
         id: test
         working-directory: core
+        shell: bash
         env:
           PROPTEST_RNG_SEED: ${{ github.run_id }}
-          PROPTEST_CASES: "1024"
         run: cargo xtask ci --strict --only test 2>&1 | tee "$RUNNER_TEMP/test.log"
 
       - name: Open or update the issue
@@ -310,14 +311,18 @@ jobs:
           short="$(git rev-parse --short HEAD)"
           # The tests that failed, from the libtest summary lines.
           failed="$( { grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/test.log" || true; } \
-            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | sort -u | head -n 20 | paste -sd ' ' -)"
+            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | sort -u | awk 'NR <= 20' | paste -sd ' ' -)"
           [ -n "$failed" ] || failed="(no failing test line: see the run)"
-          # The cases proptest saved for them, with the file each goes in.
-          git add -N -- ':(glob)**/proptest-regressions/**' 2> /dev/null || true
-          cc="$(git diff --no-color -U0 -- ':(glob)**/proptest-regressions/**' \
-            | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+cc /{print f ": " substr($0,2)}' | head -n 20)"
+          # The cases proptest saved for them, with the file each goes in: a
+          # crate's proptest-regressions/ for unit tests, and
+          # tests/<name>.proptest-regressions for integration tests. awk keeps
+          # 20 lines of at most 400 characters and reads to the end (no SIGPIPE).
+          regressions=(':(glob)**/proptest-regressions/**' ':(glob)**/*.proptest-regressions')
+          git add -N -- "${regressions[@]}" 2> /dev/null || true
+          cc="$(git diff --no-color -U0 -- "${regressions[@]}" \
+            | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+cc /{if (n++ < 20) print substr(f ": " substr($0,2), 1, 400)}')"
           [ -n "$cc" ] || cc="(none saved)"
-          body="**Nightly proptest (#1311):** \`cargo xtask ci --only test\` fails on main at \`$short\` with \`PROPTEST_RNG_SEED=$SEED\` and \`PROPTEST_CASES=1024\` ([run]($RUN_URL)).
+          body="**Nightly proptest (#1311):** \`cargo xtask ci --only test\` fails on main at \`$short\` with \`PROPTEST_RNG_SEED=$SEED\` ([run]($RUN_URL)).
 
           Failing: $failed
 
@@ -327,7 +332,7 @@ jobs:
           $cc
           \`\`\`
 
-          To reproduce, from \`core/\`: \`PROPTEST_RNG_SEED=$SEED PROPTEST_CASES=1024 cargo test -p <crate> <test>\`."
+          To reproduce, from \`core/\`: \`PROPTEST_RNG_SEED=$SEED cargo test -p <crate> <test>\`."
           title="Nightly proptest failure: ${failed:0:150}"
           open="$(gh issue list --repo "$REPO" --state open --label bug --author app/github-actions \
             --json number,title --jq '[.[] | select(.title | startswith("Nightly proptest failure"))][0].number // ""')"
