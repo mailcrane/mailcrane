@@ -12,6 +12,8 @@
 #   publish  no secrets. Publishes a test-build-* pre-release (never a v* tag,
 #            never a normal release, never "latest") and prunes test builds
 #            beyond the newest 7. Only on main, and only after a signature.
+#   proptest the property tests with a new seed (#1311), every night whether
+#            or not main moved. Files what fails.
 #
 # No agent publishes anything: this runs on GitHub's schedule once the
 # maintainer has added the nightly environment and its secrets.
@@ -255,3 +257,136 @@ jobs:
       # build time (#425, website branch); Sync roadmap rebuilds the site.
       - name: Rebuild the website
         run: gh workflow run roadmap-sync.yml --ref main
+
+  # Property tests with a new seed each night (#1311). Pull request and merge-queue runs pin the seed (`cargo xtask ci`'s
+  # test step), so a case no test handles yet turns up here rather than on an
+  # unrelated pull request. A failure on main opens one issue (fleet, area:ci,
+  # bug) with the seed and the `cc` lines proptest saved, or comments on the
+  # open one. It runs whether or not main moved: a new seed is a new test.
+  #
+  # What it trusts (rule 96): its own test output; from GitHub, only its own
+  # issue, chosen by author (github-actions) and title.
+  # Builds and runs every test, so it has a read-only token: the issue is
+  # filed by proptest-issue, which builds nothing ("no build script runs
+  # where a write token is", as for signing; #1329 review).
+  proptest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    # Only a failure of the tests themselves is filed, not a setup step's.
+    outputs:
+      tests-failed: ${{ steps.test.outcome == 'failure' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          key: proptest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The test step keeps a PROPTEST_RNG_SEED that is set. No PROPTEST_CASES:
+      # proptest lets it override every test's own count, which would run the
+      # async sync tests 100x their budget and the 2000-case ones fewer times.
+      # `shell: bash` adds pipefail, so a failure isn't hidden by tee. Its own
+      # timeout, under the job's, fails the step on a hang, so it's still filed
+      # (a cancelled job isn't a failure()).
+      - name: Property tests with a new seed
+        id: test
+        working-directory: core
+        shell: bash
+        timeout-minutes: 45
+        env:
+          PROPTEST_RNG_SEED: ${{ github.run_id }}
+        run: cargo xtask ci --strict --only test 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      # The tests that failed, from the libtest summary lines, and the cases
+      # proptest saved for them with the file each goes in: a crate's
+      # proptest-regressions/ for unit tests, tests/<name>.proptest-regressions
+      # for integration tests. awk keeps 20 lines of at most 400 characters
+      # and reads to the end (no SIGPIPE).
+      - name: Collect what failed
+        if: failure() && steps.test.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/proptest-report"
+          mkdir -p "$out"
+          touch "$RUNNER_TEMP/test.log"
+          { grep -E '^test .* \.\.\. FAILED$' "$RUNNER_TEMP/test.log" || true; } \
+            | sed -E 's/^test (.*) \.\.\. FAILED$/\1/' | awk '{ print $1 }' | sort -u | awk 'NR <= 20' > "$out/failed.txt"
+          regressions=(':(glob)**/proptest-regressions/**' ':(glob)**/*.proptest-regressions')
+          git add -N -- "${regressions[@]}" 2> /dev/null || true
+          git diff --no-color -U0 -- "${regressions[@]}" \
+            | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+cc /{if (n++ < 20) print substr(f ": " substr($0,2), 1, 400)}' \
+            > "$out/cc.txt"
+
+      # `overwrite`: a re-run of the failed jobs replaces the first attempt's.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.test.outcome == 'failure'
+        with:
+          name: proptest-report
+          path: ${{ runner.temp }}/proptest-report
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  # Files proptest's failure on main. It checks nothing out and builds
+  # nothing, and treats the report as text: test names are cut to the
+  # characters a Rust path holds, and the cc lines go in an indented code
+  # block, which no line can close.
+  proptest-issue:
+    needs: proptest
+    if: failure() && needs.proptest.outputs.tests-failed == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # A missing report still files the failure, with placeholder text.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: proptest-report
+          path: report
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SEED: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          short="${GITHUB_SHA:0:7}"
+          mkdir -p report
+          touch report/failed.txt report/cc.txt
+          failed="$(tr -cd 'A-Za-z0-9_:./\n-' < report/failed.txt | awk 'NF && NR <= 20' | paste -sd ' ' -)"
+          [ -n "$failed" ] || failed="(no failing test line: the tests may have hung past the step's 45 minutes or not built; see the run)"
+          cc="$(awk 'NR <= 20 { print "    " substr($0, 1, 400) }' report/cc.txt)"
+          [ -n "$cc" ] || cc="    (none saved: the failure may not be in a property test)"
+          body="**Nightly proptest (#1311):** \`cargo xtask ci --only test\` fails on main at \`$short\` with \`PROPTEST_RNG_SEED=$SEED\` ([run]($RUN_URL)).
+
+          Failing: $failed
+
+          The cases proptest saved. Add each line to the file it names, so every run replays it:
+
+          $cc
+
+          To reproduce, from \`core/\`: \`PROPTEST_RNG_SEED=$SEED cargo test -p <crate> <test>\`."
+          title="Nightly proptest failure: ${failed:0:150}"
+          open="$(gh issue list --repo "$REPO" --state open --label bug --author app/github-actions \
+            --json number,title --jq '[.[] | select(.title | startswith("Nightly proptest failure"))][0].number // ""')"
+          if [ -z "$open" ]; then
+            gh issue create --repo "$REPO" --title "$title" --label fleet --label area:ci --label bug --body "$body"
+          else
+            gh issue comment "$open" --repo "$REPO" --body "$body"
+          fi
