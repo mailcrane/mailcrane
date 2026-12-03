@@ -327,6 +327,32 @@ pub async fn query_by_message_id(
         .collect())
 }
 
+/// The account's email state now, from an `Email/get` for no ids (RFC 8620
+/// §5.1: `state` is always returned). Taken before an `Email/query`, it's a
+/// point `Email/changes` can start from that misses nothing the query
+/// doesn't see (#1325).
+pub async fn email_state(
+    session: &Session,
+    auth: &Auth,
+    config: &ClientConfig,
+) -> Result<String, JmapError> {
+    let calls = [MethodCall {
+        name: "Email/get".into(),
+        args: json!({
+            "accountId": session.mail_account_id,
+            "ids": [],
+            "properties": ["id"],
+        }),
+        id: "s0".into(),
+    }];
+    let args = take(call(session, auth, config, &calls).await?, "s0")?;
+    Ok(args
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
+}
+
 /// The list properties of these emails (RFC 8621 §4.2), and the email state.
 pub async fn get_emails(
     session: &Session,

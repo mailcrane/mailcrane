@@ -182,6 +182,8 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// Stores up to `count` emails older than the ones the folder has.
+    /// Returns how many the server listed, so 0 only at the folder's end:
+    /// one that left the folder meanwhile isn't stored, but counts.
     pub async fn load_older(&mut self, folder: FolderId, count: usize) -> Result<usize, SyncError> {
         let result = self.older_inner(folder, count).await;
         self.report(result)
@@ -653,10 +655,32 @@ impl<'a> JmapSyncer<'a> {
         Ok(stored)
     }
 
-    /// The folder's newest emails, for its first sync.
+    /// The folder's newest emails, for its first sync. The folder counts as
+    /// synced only once they're all stored, so a first sync cut off part way
+    /// is run again by the next sync (#1327).
     async fn first_sync(&mut self, folder: FolderId, mailbox: &str) -> Result<usize, SyncError> {
         let limit = u32::try_from(self.sync.initial_count).unwrap_or(u32::MAX);
         let started = super::incremental::unix_now();
+        // The account's first fetch: `Email/changes` starts from the state
+        // before the query, so an email delivered or moved between the query
+        // and the fetch is reported by the next sync (#1325).
+        if self.store.jmap_state(self.account, EMAIL)?.is_none() {
+            // RFC 8620 §5.1 allows `ids: []` and requires a state. A server
+            // that refuses the call (a method error) or leaves the state out
+            // gets the one from the first batch in `store_into`, as before
+            // #1325: later, but better than none. A network or auth failure
+            // ends the sync, so a passing one doesn't bring the race back.
+            match mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await {
+                Ok(state) if !state.is_empty() => {
+                    self.store.set_jmap_state(self.account, EMAIL, &state)?;
+                }
+                Ok(_) => {}
+                Err(mailcrane_jmap::JmapError::Method(_)) => {
+                    tracing::warn!("Email/get for no ids refused; the first batch's state is used");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
             &self.auth,
@@ -666,7 +690,7 @@ impl<'a> JmapSyncer<'a> {
             limit,
         )
         .await?;
-        let stored = self.store_into(folder, &page.ids).await?;
+        let stored = self.store_into(folder, mailbox, &page.ids).await?;
         self.store.mark_folder_synced(folder)?;
         // Loaded now, so its orphan colour hides wait for its syncs (#1261). Best effort.
         if let Err(e) = self.store.folder_synced_at(folder, started) {
@@ -675,6 +699,9 @@ impl<'a> JmapSyncer<'a> {
         Ok(stored)
     }
 
+    /// Returns how many ids the server listed, not how many were stored:
+    /// a page that left the folder between the query and the fetch stores
+    /// nothing, but isn't the end of the folder (#1325 review).
     async fn older_inner(&mut self, folder: FolderId, count: usize) -> Result<usize, SyncError> {
         let mailbox = self
             .store
@@ -691,12 +718,21 @@ impl<'a> JmapSyncer<'a> {
             limit,
         )
         .await?;
-        self.store_into(folder, &page.ids).await
+        self.store_into(folder, &mailbox, &page.ids).await?;
+        Ok(page.ids.len())
     }
 
-    /// Fetches `ids` and stores those in `folder`'s mailbox into it. The
-    /// first fetch of an account also records where `Email/changes` starts.
-    async fn store_into(&mut self, folder: FolderId, ids: &[String]) -> Result<usize, SyncError> {
+    /// Fetches `ids` and stores those still in `mailbox` into `folder`. One
+    /// moved out since the query is left out (#1325): `Email/changes`
+    /// reports the move, and the folder it went to stores it. An account
+    /// with no Email state yet takes the first batch's, for a server whose
+    /// `Email/get` for no ids gave none.
+    async fn store_into(
+        &mut self,
+        folder: FolderId,
+        mailbox: &str,
+        ids: &[String],
+    ) -> Result<usize, SyncError> {
         let mut stored = 0usize;
         for batch in ids.chunks(self.get_batch()) {
             let (state, emails) =
@@ -704,7 +740,10 @@ impl<'a> JmapSyncer<'a> {
             if self.store.jmap_state(self.account, EMAIL)?.is_none() && !state.is_empty() {
                 self.store.set_jmap_state(self.account, EMAIL, &state)?;
             }
-            for e in &emails {
+            for e in emails
+                .iter()
+                .filter(|e| e.mailbox_ids.iter().any(|m| m == mailbox))
+            {
                 let id =
                     self.store
                         .upsert_jmap_email(&jmap_header_row(folder, e), &e.id, &e.blob_id)?;
@@ -1019,7 +1058,8 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// Stores the email in each synced folder it's now in, and removes it
-    /// from the folders it left.
+    /// from the folders it left. A folder whose first sync was cut off
+    /// keeps and updates the rows it already holds (#1327 review).
     /// Adds to `held` the rows whose flag change was left out for a queued
     /// action.
     fn place(
@@ -1029,6 +1069,7 @@ impl<'a> JmapSyncer<'a> {
         held: &mut Vec<MessageId>,
     ) -> Result<usize, SyncError> {
         let mut n = 0usize;
+        let rows = self.store.jmap_rows(self.account, &e.id)?;
         let mut wanted = Vec::new();
         for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
             if !e.mailbox_ids.iter().any(|m| m == &mailbox) {
@@ -1038,11 +1079,11 @@ impl<'a> JmapSyncer<'a> {
                 .store
                 .get_folder(folder)?
                 .is_some_and(|f| f.details.uidvalidity.is_some());
-            if synced {
+            if synced || rows.iter().any(|r| r.folder_id == folder) {
                 wanted.push(folder);
             }
         }
-        for row in self.store.jmap_rows(self.account, &e.id)? {
+        for row in rows {
             if !wanted.contains(&row.folder_id) {
                 self.store.delete_message_rows(&[row.message_id])?;
                 changed.insert(row.folder_id);

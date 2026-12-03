@@ -141,6 +141,10 @@ struct State {
     /// `maxObjectsInGet` (RFC 8620 §2), when set: advertised, and a larger
     /// `Email/get` is refused with `requestTooLarge`.
     max_objects_in_get: Option<usize>,
+    /// An `Email/get` for no ids answers without `state` (#1325 review).
+    no_state_for_empty_get: bool,
+    /// An `Email/get` for no ids is refused with `invalidArguments`.
+    refuse_empty_get: bool,
     /// Submissions still to refuse (`Fault::RefuseSubmissions`).
     refuse_submissions: usize,
     push_subscriptions: Vec<FakePushSubscription>,
@@ -556,6 +560,39 @@ impl FakeJmap {
         lock(&self.state).refuse_api = true;
     }
 
+    /// Ends [`Self::refuse_api`]: API requests are answered again.
+    pub fn accept_api(&self) {
+        lock(&self.state).refuse_api = false;
+    }
+
+    /// Adds `keyword` to email `id` on the server, as another client would.
+    /// `Email/changes` reports it as updated, unless it already had it.
+    pub fn set_keyword(&self, id: &str, keyword: &str) {
+        let mut state = lock(&self.state);
+        let Some(e) = state.emails.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        if e.keywords.insert(keyword.to_owned()) {
+            state.bump(Change::Updated, id);
+        }
+    }
+
+    /// Moves email `id` out of mailbox `from` into `to` on the server, as
+    /// another client would, without an API request (so it works while a
+    /// request is held). `Email/changes` reports it as updated. An email
+    /// not in `from` is left alone.
+    pub fn move_email(&self, id: &str, from: &str, to: &str) {
+        let mut state = lock(&self.state);
+        let Some(e) = state.emails.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        if !e.mailboxes.remove(from) {
+            return;
+        }
+        e.mailboxes.insert(to.to_owned());
+        state.bump(Change::Updated, id);
+    }
+
     /// From now on, changes to email `id` are refused with `forbidden`
     /// (RFC 8620 §5.3 SetError), as for a message the user may not change.
     pub fn refuse_changes(&self, id: &str) {
@@ -573,6 +610,18 @@ impl FakeJmap {
     /// larger `Email/get` with `requestTooLarge` (RFC 8620 §3.6.2).
     pub fn set_max_objects_in_get(&self, n: usize) {
         lock(&self.state).max_objects_in_get = Some(n);
+    }
+
+    /// From now on, an `Email/get` for no ids answers without `state`,
+    /// against RFC 8620 §5.1, as a buggy server might (#1325 review).
+    pub fn omit_state_from_empty_get(&self) {
+        lock(&self.state).no_state_for_empty_get = true;
+    }
+
+    /// From now on, an `Email/get` for no ids is refused with
+    /// `invalidArguments`, although RFC 8620 §5.1 allows it (#1325 review).
+    pub fn refuse_empty_get(&self) {
+        lock(&self.state).refuse_empty_get = true;
     }
 
     /// The submissions accepted so far.
@@ -1086,6 +1135,14 @@ fn method_responses(
                 .unwrap_or_default();
             if state.max_objects_in_get.is_some_and(|n| wanted.len() > n) {
                 return vec![json!(["error", {"type": "requestTooLarge"}, id])];
+            }
+            if wanted.is_empty() && state.refuse_empty_get {
+                return vec![json!(["error", {"type": "invalidArguments"}, id])];
+            }
+            if wanted.is_empty() && state.no_state_for_empty_get {
+                return vec![
+                    json!(["Email/get", {"accountId": "A1", "list": [], "notFound": []}, id]),
+                ];
             }
             let list: Vec<Value> = wanted
                 .iter()

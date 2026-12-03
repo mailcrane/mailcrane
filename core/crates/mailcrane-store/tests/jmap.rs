@@ -96,7 +96,13 @@ fn emails_get_per_folder_numbers_and_updates_keep_the_row() -> R {
     let uids = store.list_uids(inbox)?;
     assert_eq!(uids, vec![1, 2]);
     assert_eq!(store.list_uids(work)?, vec![1]);
-    // The folder now counts as synced once.
+    // Storing emails doesn't mark the folder synced (#1327); its first
+    // sync does when it's done.
+    assert_eq!(
+        store.get_folder(inbox)?.map(|f| f.details.uidvalidity),
+        Some(None)
+    );
+    store.mark_folder_synced(inbox)?;
     assert_eq!(
         store.get_folder(inbox)?.map(|f| f.details.uidvalidity),
         Some(Some(1))
