@@ -35,7 +35,7 @@
 
 use super::colour::{parse_colour, Rgba};
 use super::css_number::{components, is_css_space, saturate, trim_css, Component, Dimension};
-use super::{invisible_in_link_text, split_important};
+use super::{blank_in_link_text, invisible_in_link_text, split_important};
 
 /// Elements that never have content or a closing tag.
 const VOID: &[&str] = &[
@@ -565,7 +565,7 @@ impl Visibility {
             if look.hidden || invisible_in_link_text(c) {
                 continue;
             }
-            if c.is_whitespace() {
+            if c.is_whitespace() || blank_in_link_text(c) {
                 if look.narrow_space || self.drop_leading_space {
                     continue;
                 }

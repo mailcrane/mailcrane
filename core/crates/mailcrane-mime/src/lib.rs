@@ -11,6 +11,7 @@ pub mod address;
 pub mod auth;
 pub mod bidi;
 pub mod build;
+pub mod calendar;
 pub mod filename;
 mod headers;
 pub mod limits;
@@ -30,8 +31,8 @@ pub use address::{
 };
 pub use bidi::{is_bidi_control, strip_bidi};
 pub use build::{
-    build_message, format_date, new_message_id, AddressField, BuildError, OutgoingAttachment,
-    OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
+    build_message, format_date, new_message_id, AddressField, BuildError, CalendarPart,
+    OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::is_invisible;
 pub use filename::safe_filename;
@@ -49,8 +50,8 @@ pub fn priority_of(
     headers::priority(x_priority, importance, priority)
 }
 pub use sanitize::{
-    invisible_in_link_text, sanitize_html, LinkText, SanitizeOptions, SanitizedHtml,
-    LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
+    blank_in_link_text, invisible_in_link_text, sanitize_html, LinkText, SanitizeOptions,
+    SanitizedHtml, LINK_TEXT_PARTS, MAX_LINKS, MAX_LINK_TEXT_CHARS,
 };
 pub use trackers::{TrackerHit, TrackerKind};
 
@@ -194,6 +195,8 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         })
         .collect();
 
+    let invite = invite_of(&root);
+
     let hdrs = root.headers();
     let raw_header = |name: &str| {
         hdrs.get(name)
@@ -250,7 +253,52 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
         text_html: html.map(UnsanitisedHtml::new),
         attachments,
         snippet,
+        invite,
     })
+}
+
+/// Is this part a calendar object: `text/calendar`, `application/ics`, or
+/// a file named `*.ics`?
+fn is_calendar_part(part: &mail_parser::MessagePart<'_>) -> bool {
+    let mime = mime_type_of(part);
+    mime == "text/calendar"
+        || mime == "application/ics"
+        || part
+            .attachment_name()
+            .is_some_and(|n| n.trim().to_ascii_lowercase().ends_with(".ics"))
+}
+
+/// The iMIP `method` parameter of a `text/calendar` part (RFC 6047 §2.4).
+fn imip_method_of(part: &mail_parser::MessagePart<'_>) -> Option<String> {
+    if mime_type_of(part) != "text/calendar" {
+        return None;
+    }
+    part.content_type()?
+        .attribute("method")
+        .map(|m| headers::clean(m).trim().to_ascii_uppercase())
+}
+
+/// The invite a message carries (#263): the `text/calendar` part with an
+/// iMIP `method` (RFC 6047 §2.4) if there is one, otherwise the first
+/// attached calendar file. `None` if there's none, or it can't be read.
+/// Parts inside an attached message don't count: that's someone else's
+/// invite.
+fn invite_of(root: &mail_parser::MessageRef<'_>) -> Option<calendar::Invite> {
+    let parts: Vec<mail_parser::MessagePart<'_>> = root.attachments().collect();
+    let chosen = parts
+        .iter()
+        .find(|p| imip_method_of(p).is_some())
+        .or_else(|| parts.iter().find(|p| is_calendar_part(p)))?;
+    calendar::parse_invite(&chosen.decoded()).ok()
+}
+
+/// The iMIP method of the message's `text/calendar` part, if it has one:
+/// how the outbox tells an invite reply (`REPLY`) from other mail.
+pub fn imip_method(raw: &[u8]) -> Result<Option<String>, MimeError> {
+    let message = parse_limited(raw)?;
+    let root = message.root();
+    let method = root.attachments().find_map(|p| imip_method_of(&p));
+    Ok(method)
 }
 
 /// The decoded bytes of one attached or inline part.

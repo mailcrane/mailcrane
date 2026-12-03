@@ -1,0 +1,7 @@
+# actionlint configuration (#1201). Read by ci.yml's actionlint job and by prepush when actionlint is on PATH.
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      # Functions called only through another function's arguments (the queue gate's
+      # `fetch OUT entries`), which shellcheck can't follow.
+      - 'shellcheck reported issue in this script: SC2329:.+'

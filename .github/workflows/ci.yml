@@ -13,6 +13,8 @@
 #                 debug APK (android-debug-apk, which QA installs)
 #   windows       fmt, clippy and tests of the core, to keep it portable
 #   fleet         the fleet scripts' PowerShell tests (scripts/fleet)
+#   actionlint    actionlint and shellcheck on every workflow file, when a workflow, an
+#                 action, actionlint's config or its canary changed (#1201)
 #   cancel-on-*   one per build job: runs only when that job failed, and
 #                 cancels the rest of the run (#842, #1108); skipped otherwise
 #   label         labels a pull request by the paths it changes (scripts/pr_checks.py)
@@ -40,7 +42,10 @@
 #   fleet (scripts/fleet/**, .claude/**, the PR and issue templates)
 #            lint, and fleet when scripts/fleet changed
 #   android/**   lint, test, android-lint, android-test, android-apk
-#   .github/workflows/**, .github/actions/**   every job
+#   .github/workflows/ci.yml, .github/actions/**   every job, and actionlint
+#   another .github/workflows/** file, .github/actionlint.yaml
+#            lint and actionlint
+#   scripts/fleet/fixtures/actionlint/** (actionlint's canary)   actionlint only
 #   anything else (core/**, any other path, a new top-level file)
 #            every job but fleet
 # It fails closed: windows is skipped only when every changed file is docs,
@@ -108,6 +113,8 @@ jobs:
       windows: ${{ steps.pick.outputs.windows }}
       fleet: ${{ steps.pick.outputs.fleet }}
       prior: ${{ steps.pick.outputs.prior }}
+      # Whether a workflow file changed, for actionlint below (#1201).
+      actionlint: ${{ steps.pick.outputs.actionlint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,6 +177,9 @@ jobs:
           apk=true
           windows=true
           fleet=true
+          # Only for a change to a workflow file (#1201): a push to main or a hand-started run doesn't
+          # lint, so a new actionlint or runner shellcheck can never stop main's APK build.
+          actionlint=false
           if [ -n "$base" ]; then
             # --no-renames: a move out of android/ lists its old path too.
             files="$(git diff --name-only --no-renames "$base" HEAD)"
@@ -188,12 +198,17 @@ jobs:
                 docs/* | website/*) ;;
                 android/*) android=true ;;
                 core/* | Cargo.* | rust-toolchain* | .cargo/*) core=true ;;
+                # actionlint's canary: only the actionlint job reads it (#1201 review).
+                scripts/fleet/fixtures/actionlint/*) actionlint=true ;;
                 scripts/fleet/*) fleet_files=true; fleet_scripts=true ;;
+                # actionlint's configuration, fleet work like the workflows it reads (#1201).
+                .github/actionlint.yaml) fleet_files=true; actionlint=true ;;
                 .claude/* | .github/PULL_REQUEST_TEMPLATE* | .github/ISSUE_TEMPLATE/*) fleet_files=true ;;
                 # Only ci.yml and its actions mean every job (#1031): another workflow file is
                 # fleet work, linted here and checked by zizmor in security.yml.
-                .github/workflows/ci.yml | .github/actions/*) workflows=true; other=true ;;
-                .github/workflows/*) fleet_files=true ;;
+                .github/workflows/ci.yml) workflows=true; other=true; actionlint=true ;;
+                .github/actions/*) workflows=true; other=true; actionlint=true ;;
+                .github/workflows/*) fleet_files=true; actionlint=true ;;
                 # CI's own helper scripts; their tests run in lint. pr_checks.py's
                 # queue gate has a fleet test too (queue-gate.test.ps1, #1115 review).
                 scripts/pr_checks.py) fleet_files=true; fleet_scripts=true ;;
@@ -241,7 +256,7 @@ jobs:
               apk=true
             fi
           fi
-          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior"
+          echo "lint=$lint linux=$linux apk=$apk windows=$windows fleet=$fleet prior=$prior actionlint=$actionlint"
           {
             echo "lint=$lint"
             echo "linux=$linux"
@@ -249,6 +264,7 @@ jobs:
             echo "windows=$windows"
             echo "fleet=$fleet"
             echo "prior=$prior"
+            echo "actionlint=$actionlint"
           } >> "$GITHUB_OUTPUT"
 
       # Code changes need a changelog fragment, unless the PR is labelled
@@ -340,6 +356,8 @@ jobs:
             echo "this PR adds no migration: nothing to check"
             exit 0
           fi
+          # The GraphQL variables and jq's $p are meant for gh and jq, not the shell.
+          # shellcheck disable=SC2016
           gh api graphql -f owner="${REPO%%/*}" -f name="${REPO#*/}" -f query='
             query($owner: String!, $name: String!) {
               repository(owner: $owner, name: $name) {
@@ -541,7 +559,8 @@ jobs:
             if [ "$last" = "$key" ]; then
               echo "QA verdict unchanged: $reason"
             else
-              # What the verdict means, for that verdict only (#1080 review).
+              # What the verdict means, for that verdict only (#1080 review). The backticks are Markdown.
+              # shellcheck disable=SC2016
               case "${reason%%:*}" in
                 qa-light-ok) meaning='`qa-light-ok` means a light pass with no device is enough (`qa-pass.ps1 -Level light`); QA still passes each head. A `force-qa` label overrules it.' ;;
                 qa-light) meaning='Only tests changed, so no device check is needed.' ;;
@@ -765,6 +784,87 @@ jobs:
         shell: powershell
         run: scripts/fleet/run-fleet-tests.ps1 -TimeoutSeconds 300 -DeadlineSeconds 780
 
+  # Workflow files are checked before review reads them (#1201): #1193's toLower(), not an
+  # expression function, would have stopped qa-gate.yml on every trigger, and a workflow run by a
+  # status, schedule or workflow_run event runs only from main's copy, so its PR can't try it.
+  # actionlint and shellcheck (for run: blocks) at pinned versions, each download checked against
+  # the SHA-256 GitHub lists for that release asset, lint every file in .github/workflows when a
+  # workflow, .github/actionlint.yaml (the shellcheck codes left out), an action or the canary
+  # changed. Each finding is an error annotation on its line, which ci-ok's summary quotes. First
+  # the canary: the fixture's toLower() must fail, or the check itself is broken. Its own job, not a
+  # step of `changes` (#1201 review): every build job needs `changes`, so a finding there skipped
+  # them all. A download GitHub can't serve (an outage, a 5xx, a rate limit past the retries) skips
+  # the check with a warning on a PR, since nothing in the PR is wrong (rules 107, 121), but fails
+  # in the merge queue, so nothing merges unchecked. A 404 (a broken version pin) and a checksum
+  # that doesn't match always fail.
+  actionlint:
+    needs: changes
+    if: needs.changes.outputs.actionlint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Workflow files pass actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          SHELLCHECK_VERSION: "0.11.0"
+          SHELLCHECK_SHA256: "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6"
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          # download OUT URL: 0 when it came, 1 for a hiccup; a 404 is a broken pin, so it fails here.
+          download() {
+            local code
+            code=$(curl -sSL --retry 3 -o "$1" -w '%{http_code}' "$2") || true
+            case "$code" in
+              200) return 0 ;;
+              404)
+                echo "::error::$2 isn't there (HTTP 404): check ACTIONLINT_VERSION and SHELLCHECK_VERSION."
+                exit 1
+                ;;
+              *) echo "couldn't download $2 (HTTP ${code:-none})"; return 1 ;;
+            esac
+          }
+          if ! download "$t/actionlint.tar.gz" \
+              "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" ||
+            ! download "$t/shellcheck.tar.gz" \
+              "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"; then
+            # In the merge queue a check that never ran mustn't count as a pass: the group fails instead.
+            if [ "$EVENT" = merge_group ]; then
+              echo "::error::actionlint or shellcheck couldn't be downloaded from GitHub, so the merge group's workflow files aren't checked."
+              exit 1
+            fi
+            echo "::warning::actionlint or shellcheck couldn't be downloaded from GitHub, so the workflow files aren't checked this run. Re-run this job to check them; the merge queue won't pass them unchecked."
+            exit 0
+          fi
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$t/actionlint.tar.gz" "$SHELLCHECK_SHA256" "$t/shellcheck.tar.gz" \
+            | sha256sum --check --strict -
+          tar -xzf "$t/actionlint.tar.gz" -C "$t" actionlint
+          tar -xzf "$t/shellcheck.tar.gz" -C "$t" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          al=("$t/actionlint" -no-color -shellcheck="$t/shellcheck")
+          "$t/actionlint" -version
+          "$t/shellcheck" --version
+          canary=scripts/fleet/fixtures/actionlint/to-lower.yml
+          if out="$("${al[@]}" "$canary" 2>&1)" || ! grep -q 'undefined function "toLower"' <<< "$out"; then
+            printf '%s\n' "$out"
+            echo "::error::actionlint didn't flag the canary's toLower() ($canary), so this check can't be trusted."
+            exit 1
+          fi
+          # One workflow command per finding: an annotation on its file and line. The message (the path
+          # in it too) escapes % and line breaks, and the file= property comma and colon as well, as
+          # workflow commands need, so no file name can end the line and start a command of its own.
+          # actionlint unescapes the format once before it parses it as a template (a bare \n there is a
+          # line break), so the escapes inside quotes are doubled. The single quotes keep the template's $e.
+          # shellcheck disable=SC2016
+          "${al[@]}" -format '{{range $e := .}}::error file={{replace $e.Filepath "%" "%25" "\\r" "%0D" "\\n" "%0A" "," "%2C" ":" "%3A"}},line={{$e.Line}},col={{$e.Column}},title=actionlint::{{replace $e.Filepath "%" "%25" "\\r" "%0D" "\\n" "%0A"}}:{{$e.Line}}:{{$e.Column}}: {{replace $e.Message "%" "%25" "\\r" "%0D" "\\n" "%0A"}} [{{$e.Kind}}]\n{{end}}'
+
   # Fast fail (#842, #1108): when a build job fails, its cancel-on-<job> sibling
   # cancels the rest of the run, except on a push to main, where every merge
   # gets its APK whatever else failed. On success the sibling is skipped, so it takes
@@ -779,7 +879,7 @@ jobs:
   # every build job in ci-ok's needs has one.
   cancel-on-lint:
     needs: lint
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.lint.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -804,7 +904,7 @@ jobs:
 
   cancel-on-test:
     needs: test
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.test.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -829,7 +929,7 @@ jobs:
 
   cancel-on-android-lint:
     needs: android-lint
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.android-lint.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -854,7 +954,7 @@ jobs:
 
   cancel-on-android-test:
     needs: android-test
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.android-test.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -879,7 +979,7 @@ jobs:
 
   cancel-on-android-apk:
     needs: android-apk
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.android-apk.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -904,7 +1004,7 @@ jobs:
 
   cancel-on-windows:
     needs: windows
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.windows.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -929,7 +1029,7 @@ jobs:
 
   cancel-on-fleet:
     needs: fleet
-    # Its own job's failure only: a failed `changes` mustn't start all seven.
+    # Its own job's failure only: a failed `changes` mustn't start them all.
     if: failure() && needs.fleet.result == 'failure' && github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -952,6 +1052,31 @@ jobs:
           gh run cancel "$RUN" --repo "$REPO" ||
             echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
 
+  cancel-on-actionlint:
+    needs: actionlint
+    # Its own job's failure only: a failed `changes` mustn't start them all.
+    if: failure() && needs.actionlint.result == 'failure' && github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel the rest of the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+        run: |
+          # Nothing to save when no other build is still running: a cancel would only turn a failed run
+          # into a "cancelled" one, and race ci-ok (#1121 review). Unknown counts as running.
+          left=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.status != "completed" and (.name | test("^(ci-ok|label|auto-ready|cancel-on-.*)$") | not))] | length') || left=1
+          if [ "$left" = 0 ]; then echo "actionlint failed, and no other build is still running: nothing to cancel."; exit 0; fi
+          # Said before the cancel: a successful cancel stops this job too, so nothing after it runs.
+          echo "::error title=Failed: actionlint::actionlint failed; cancelling the rest of the run to save time"
+          gh run cancel "$RUN" --repo "$REPO" ||
+            echo "::warning::The rest of the run couldn't be cancelled (a fork's read-only token?), so it goes on."
+
   ci-ok:
     if: always()
     # Not qa-gate: ci-ok is the code's result. QA is a merge-time requirement
@@ -962,7 +1087,7 @@ jobs:
     # merge.ps1 and auto-queue decide QA from the diff's android/ files, so a
     # GitHub 5xx in the labeller no longer turns ci-ok red. It still runs and
     # shows its own result on the PR.
-    needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet]
+    needs: [changes, lint, test, android-lint, android-test, android-apk, windows, fleet, actionlint]
     runs-on: ubuntu-latest
     # The queue gate's API calls, with their retries, fit (#1115 review).
     timeout-minutes: 10
@@ -1043,6 +1168,7 @@ jobs:
           statuses() { gh api --paginate "repos/$REPO/commits/$1/statuses?per_page=100" | jq -s add; }
           # The group's PRs: the queue's entries up to and including its own, in queue order.
           entries() {
+            # shellcheck disable=SC2016 # GraphQL variables, not the shell's
             gh api graphql -f query='query($o: String!, $n: String!, $b: String!) { repository(owner: $o, name: $n) { mergeQueue(branch: $b) { entries(first: 100) { nodes { position pullRequest { number } } } } } }' \
               -f o="${REPO%%/*}" -f n="${REPO#*/}" -f b="$base" \
               --jq '.data.repository.mergeQueue.entries.nodes[] | "\(.position) \(.pullRequest.number)"'
@@ -1080,18 +1206,20 @@ jobs:
           ANDROID_APK: ${{ needs.android-apk.result }}
           WINDOWS: ${{ needs.windows.result }}
           FLEET: ${{ needs.fleet.result }}
+          ACTIONLINT: ${{ needs.actionlint.result }}
           NEED_LINT: ${{ needs.changes.outputs.lint }}
           NEED_LINUX: ${{ needs.changes.outputs.linux }}
           NEED_APK: ${{ needs.changes.outputs.apk }}
           NEED_WINDOWS: ${{ needs.changes.outputs.windows }}
           NEED_FLEET: ${{ needs.changes.outputs.fleet }}
+          NEED_ACTIONLINT: ${{ needs.changes.outputs.actionlint }}
           PRIOR: ${{ needs.changes.outputs.prior }}
           EVENT: ${{ github.event_name }}
         run: |
           echo "changes=$CHANGES; lint ($NEED_LINT): $LINT;" \
             "linux ($NEED_LINUX): test=$TEST android-lint=$ANDROID_LINT android-test=$ANDROID_TEST;" \
             "android-apk ($NEED_APK): $ANDROID_APK; windows ($NEED_WINDOWS): $WINDOWS;" \
-            "fleet ($NEED_FLEET): $FLEET"
+            "fleet ($NEED_FLEET): $FLEET; actionlint ($NEED_ACTIONLINT): $ACTIONLINT"
           echo "prior=$PRIOR"
           [ "$CHANGES" = success ] || exit 1
           # check <needed> <result>
@@ -1109,6 +1237,7 @@ jobs:
           check "$NEED_APK" "$ANDROID_APK"
           check "$NEED_WINDOWS" "$WINDOWS"
           check "$NEED_FLEET" "$FLEET"
+          check "$NEED_ACTIONLINT" "$ACTIONLINT"
 
       # A failed job's cancel-on-<job> sibling cancels the rest of the run
       # (#842, #1108), so the other results above say "cancelled". This names
@@ -1138,6 +1267,25 @@ jobs:
           summary="$title"
           if [ -n "$cancelled" ]; then
             summary="$title. Cancelled (fast fail): $cancelled."
+          fi
+          # The failed job's own error annotations, at most 5 (#1201): actionlint's findings, for one, so
+          # the summary says what is wrong and not only where. They can quote the PR's own text: this
+          # job holds checks: write, so they go only into the summary, as data, and never into this
+          # log, where an unescaped line could read as a workflow command. Each message is a code span,
+          # so it can't render as Markdown, with its backticks and line breaks dropped so it stays one
+          # list item.
+          failed_check=$(jq -r --arg failed "$failed_job" '[.[] | select(.name == $failed) | .check_run_url | split("/") | last] | first // empty' <<< "$jobs")
+          notes=""
+          if [ -n "$first" ] && [ -n "$failed_check" ]; then
+            # shellcheck disable=SC2016 # jq's variables and Markdown backticks, not the shell's
+            notes=$(gh api "repos/$REPO/check-runs/$failed_check/annotations?per_page=100" \
+              --jq '[.[] | select(.annotation_level == "failure" and (.message | test("^Process completed with exit code") | not))
+                | . as $a | ($a.message | gsub("[`\r\n]+"; " ") | .[0:300]) as $m
+                | if ($m | startswith($a.path + ":")) then "- `\($m)`" else "- `\($a.path):\($a.start_line)`: `\($m)`" end] | .[0:5] | .[]') \
+              || { echo "::warning::Couldn't read the failed job's annotations."; notes=""; }
+          fi
+          if [ -n "$notes" ]; then
+            summary="$summary"$'\n\n'"$notes"
           fi
           echo "### ci-ok: $summary" >> "$GITHUB_STEP_SUMMARY"
           # ci-ok's own check run carries the title, so `gh pr checks` and the

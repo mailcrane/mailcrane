@@ -93,7 +93,7 @@ jobs:
           # The PR's head from the API (under a dispatch GITHUB_SHA is main's tip, not the PR's), read
           # again just before posting. If a push moved it meanwhile, the gate is worked out once more
           # for the new head, so the status always lands on the PR's current head.
-          for attempt in 1 2; do
+          for _ in 1 2; do
             pr="$(gh api "repos/$REPO/pulls/$PR")"
             if [ "$(printf '%s' "$pr" | jq -r .state)" != open ]; then echo "#$PR isn't open"; exit 0; fi
             head="$(printf '%s' "$pr" | jq -r .head.sha)"

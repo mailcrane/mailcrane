@@ -297,6 +297,15 @@ fn all_attachments(
 /// Validates the draft, reads the account and builds the message with a
 /// fresh Message-ID. Nothing goes over the network; no password is read.
 pub fn build_for_sending(store: &Store, draft: &ComposeDraft) -> Result<BuiltMessage, SendError> {
+    build_with_calendar(store, draft, None)
+}
+
+/// [`build_for_sending`] with an iCalendar part after the text (#263).
+pub(crate) fn build_with_calendar(
+    store: &Store,
+    draft: &ComposeDraft,
+    calendar: Option<mailcrane_mime::CalendarPart>,
+) -> Result<BuiltMessage, SendError> {
     let recipients = validate_recipients(draft)?;
     let account = store
         .get_account(draft.account_id)
@@ -333,13 +342,14 @@ pub fn build_for_sending(store: &Store, draft: &ComposeDraft) -> Result<BuiltMes
         is_draft: false,
         attachments: all_attachments(store, draft)?,
         rich: draft.rich.clone(),
+        calendar,
     })
     .map_err(|e| match e {
         BuildError::InvalidAddress { .. } => SendError::InvalidSender,
         BuildError::NoRecipients => SendError::NoRecipients,
         BuildError::TooManyRecipients => SendError::TooManyRecipients,
         BuildError::TooLarge => SendError::TooLarge,
-        BuildError::Random => SendError::Internal,
+        BuildError::Random | BuildError::InvalidCalendarMethod => SendError::Internal,
     })?;
     Ok(BuiltMessage {
         envelope,

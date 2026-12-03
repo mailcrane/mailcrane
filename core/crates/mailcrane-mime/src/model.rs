@@ -134,4 +134,6 @@ pub struct ParsedMessage {
     /// there is no HTML part or it holds no text (#1277). Hidden HTML text,
     /// such as a preheader, is included.
     pub snippet: String,
+    /// The calendar invite the message carries, if any (#263).
+    pub invite: Option<crate::calendar::Invite>,
 }

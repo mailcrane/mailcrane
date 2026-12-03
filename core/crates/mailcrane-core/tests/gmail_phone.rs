@@ -241,6 +241,9 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
              ALTER TABLE snoozes DROP COLUMN copy_uid;
              DROP TRIGGER messages_local_colours;
              DROP TRIGGER messages_hidden_orphaned;
+             DROP TRIGGER outbox_invite_reply_state;
+             DROP TRIGGER outbox_invite_reply_deleted;
+             DROP TABLE invite_replies;
              DROP TABLE local_colour_hidden;
              DROP TABLE local_colour_notice;
              DROP TABLE local_colours;

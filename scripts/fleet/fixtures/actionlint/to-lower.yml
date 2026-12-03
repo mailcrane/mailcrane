@@ -1,0 +1,14 @@
+# The canary for ci.yml's actionlint step (#1201): toLower() isn't an Actions expression function
+# (#1193 used it), so actionlint must report it. Never run: it lives outside .github/workflows.
+name: Canary
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  canary:
+    if: toLower(github.actor) == 'someone'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo canary
