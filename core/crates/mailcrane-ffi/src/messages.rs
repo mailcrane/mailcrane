@@ -679,7 +679,14 @@ pub fn get_message(
         // Inline images are shown in the body, not listed.
         .filter(|a| !(a.is_inline && a.content_id.is_some() && a.mime_type.starts_with("image/")))
         .map(|a| AttachmentInfo {
-            name: display_line(a.filename.as_deref().unwrap_or_default()),
+            // The name it is saved under (#1373): invisible characters and
+            // runs of blanks could otherwise hide the real extension.
+            name: a
+                .filename
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(mailcrane_mime::safe_filename)
+                .unwrap_or_default(),
             mime_type: one_line(&a.mime_type),
             size: u64::try_from(a.size).unwrap_or(0),
             part_id: a.part_id,
@@ -1517,6 +1524,55 @@ b@example.net"
         assert_eq!(a.mime_type, "application/pdf");
         assert!(a.name.ends_with(".pdf"));
         assert!(a.size > 0);
+    }
+
+    /// A message with one attachment whose `filename*` is `encoded`.
+    fn with_attachment_named(path: &str, folder: FolderId, encoded: &str) -> i64 {
+        let disposition = format!("Content-Disposition: attachment; filename*=UTF-8''{encoded}");
+        let raw = [
+            "From: a@example.org",
+            "To: b@example.org",
+            "Subject: s",
+            "MIME-Version: 1.0",
+            "Content-Type: multipart/mixed; boundary=\"b\"",
+            "",
+            "--b",
+            "Content-Type: text/plain",
+            "",
+            "hi",
+            "--b",
+            "Content-Type: application/octet-stream",
+            &disposition,
+            "Content-Transfer-Encoding: base64",
+            "",
+            "TVo=",
+            "--b--",
+            "",
+        ]
+        .join("\r\n");
+        with_body(path, folder, 1, raw.as_bytes())
+    }
+
+    #[test]
+    fn invisible_fillers_cannot_hide_an_attachments_extension() {
+        // #1373: 1000 Hangul fillers pushed `.exe` past the 998-character
+        // cut, so the row showed only "invoice.pdf".
+        let (_dir, path, folder) = setup();
+        let encoded = format!("invoice.pdf{}.exe", "%E3%85%A4".repeat(1000));
+        let id = with_attachment_named(&path, folder, &encoded);
+        let m = get_message(path, id, false).expect("message");
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].name, "invoice.pdf.exe");
+    }
+
+    #[test]
+    fn blanks_cannot_push_an_attachments_extension_out_of_sight() {
+        let (_dir, path, folder) = setup();
+        let encoded = format!("invoice.pdf{}.exe", "%20".repeat(200));
+        let id = with_attachment_named(&path, folder, &encoded);
+        let m = get_message(path, id, false).expect("message");
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].name, "invoice.pdf .exe");
     }
 
     #[test]
