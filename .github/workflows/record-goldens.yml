@@ -152,6 +152,7 @@ jobs:
               if [ "$n" != 0 ]; then
                 echo "$n screen(s) differ from main's goldens. Each image: **Reference** = main, **Diff**, **New** = this PR."
                 echo
+                # shellcheck disable=SC2016 # sed's $ and Markdown backticks, not the shell's
                 find "$out" -name '*.png' -printf '%f\n' | sort | sed 's/^main_vs_pr_\(.*\)\.png$/- `\1`/'
               fi
               if [ "$odd" != 0 ]; then
@@ -161,6 +162,7 @@ jobs:
               if [ -n "$removed" ]; then
                 echo
                 echo "**Main has goldens this PR's goldens don't** (a screen removed or renamed): check that it's meant."
+                # shellcheck disable=SC2016 # sed's $ and Markdown backticks, not the shell's
                 printf '%s\n' "$removed" | sed 's/^\(.*\)$/- `\1`/'
               fi
             fi

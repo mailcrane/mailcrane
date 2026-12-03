@@ -150,8 +150,9 @@ fi
 # actionlint on every workflow file when the branch changes a workflow, an
 # action or .github/actionlint.yaml, and actionlint is on PATH; otherwise one
 # line says CI checks them (#1201, prepush-actionlint.ps1's twin). A deleted
-# file leaves nothing new to lint. A local actionlint isn't pinned: CI's is the
-# one that decides.
+# file leaves nothing new to lint. CI's versions decide (ACTIONLINT_VERSION and
+# SHELLCHECK_VERSION in ci.yml): shellcheck runs only at CI's version, and a
+# finding blocks the push only from CI's version of actionlint.
 count=0
 for f in $(printf '%s\n' "$changed" | grep -E '^\.github/(workflows/[^/]+\.ya?ml|actions/.+|actionlint\.yaml)$' || true); do
     if [ -f "$f" ]; then
@@ -160,15 +161,32 @@ for f in $(printf '%s\n' "$changed" | grep -E '^\.github/(workflows/[^/]+\.ya?ml
 done
 if [ "$count" -gt 0 ]; then
     if command -v actionlint >/dev/null 2>&1; then
+        pin() { sed -n "s/^ *$1_VERSION: \"\([^\"]*\)\".*/\1/p" .github/workflows/ci.yml | head -n 1; }
+        ver() { "$@" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
+        al_pin=$(pin ACTIONLINT)
+        sc_pin=$(pin SHELLCHECK)
+        al_ver=$(ver actionlint -version)
+        # An empty -shellcheck= turns shellcheck off.
+        sc_arg="-shellcheck="
+        if command -v shellcheck >/dev/null 2>&1; then
+            sc_ver=$(ver shellcheck --version)
+            if [ -n "$sc_pin" ] && [ "$sc_ver" = "$sc_pin" ]; then
+                sc_arg="-shellcheck=$(command -v shellcheck)"
+            else
+                echo "prepush: shellcheck $sc_ver isn't CI's $sc_pin, so CI checks the run: blocks."
+            fi
+        fi
         # With no file arguments actionlint lints every workflow in .github/workflows.
-        if actionlint -no-color; then
+        if actionlint -no-color "$sc_arg"; then
             echo "prepush: actionlint ok (every workflow file)"
+        elif [ -z "$al_pin" ] || [ "$al_ver" != "$al_pin" ]; then
+            echo "prepush: warning: actionlint $al_ver isn't CI's $al_pin, so its findings above don't block the push; CI's actionlint job decides."
         else
-            echo "prepush: actionlint failed. Fix the findings above; CI's changes job would fail the same way." >&2
+            echo "prepush: actionlint failed. Fix the findings above; CI's actionlint job would fail the same way." >&2
             failed=1
         fi
     else
-        echo "prepush: actionlint isn't on PATH, so CI's changes job checks the workflow files ($count changed file(s))."
+        echo "prepush: actionlint isn't on PATH, so CI's actionlint job checks the workflow files ($count changed file(s))."
     fi
 fi
 
