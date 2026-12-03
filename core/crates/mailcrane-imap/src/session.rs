@@ -100,6 +100,9 @@ pub struct Session {
     pub(crate) selected: Option<(String, crate::fetch::SelectInfo)>,
     /// This connection's number (see [`Session::id`]).
     id: u64,
+    /// The account it is logged in to (see [`server_key`]): ended sessions
+    /// are counted per account (#1227).
+    server: u64,
     /// Its `LOGOUT` was answered `OK` (#1129).
     logged_out: bool,
     /// How far ahead of the system clock this connection records its drop
@@ -139,37 +142,36 @@ const KNOWN_MAX: usize = 4096;
 /// What this process knows of its connections (see [`Known`]).
 #[derive(Debug, Default)]
 struct Registry {
-    all: Vec<(u64, Known)>,
-    /// Drops past the autologout that were forgotten, so that
-    /// [`Registry::dropped_ended`] never goes down.
-    dropped_forgotten: usize,
+    /// Connection id, its account's [`server_key`], its state.
+    all: Vec<(u64, u64, Known)>,
+    /// Per account, the ended connections that were forgotten, so that
+    /// [`Registry::ended_count`] never goes down.
+    forgotten: Vec<(u64, usize)>,
 }
 
 impl Registry {
     const fn new() -> Self {
         Registry {
             all: Vec::new(),
-            dropped_forgotten: 0,
+            forgotten: Vec::new(),
         }
     }
 
     /// Records connection `id`'s state at `now`, forgetting one ended
     /// connection first when the list is full.
-    fn note(&mut self, id: u64, known: Known, now: Instant) {
-        self.all.retain(|(k, _)| *k != id);
+    fn note(&mut self, id: u64, server: u64, known: Known, now: Instant) {
+        self.all.retain(|(k, _, _)| *k != id);
         if self.all.len() >= KNOWN_MAX {
-            let ended = self.all.iter().position(|(_, s)| match s {
-                Known::LoggedOut => true,
-                Known::Dropped(at) => dropped_ended(*at, now),
-                Known::Open => false,
-            });
+            let ended = self.all.iter().position(|(_, _, s)| s.ended(now));
             if let Some(i) = ended {
-                if matches!(self.all.remove(i), (_, Known::Dropped(_))) {
-                    self.dropped_forgotten = self.dropped_forgotten.saturating_add(1);
+                let (_, gone, _) = self.all.remove(i);
+                match self.forgotten.iter_mut().find(|(k, _)| *k == gone) {
+                    Some((_, n)) => *n = n.saturating_add(1),
+                    None => self.forgotten.push((gone, 1)),
                 }
             }
         }
-        self.all.push((id, known));
+        self.all.push((id, server, known));
     }
 
     /// Whether connection `id`'s session has surely ended at `now`. An id
@@ -177,7 +179,12 @@ impl Registry {
     /// which happens only once it ended; otherwise it's an earlier run's,
     /// ended once `earlier_ended`.
     fn ended(&self, id: u64, now: Instant, ours: bool, earlier_ended: bool) -> bool {
-        match self.all.iter().find(|(k, _)| *k == id).map(|(_, s)| *s) {
+        match self
+            .all
+            .iter()
+            .find(|(k, _, _)| *k == id)
+            .map(|(_, _, s)| *s)
+        {
             Some(Known::Open) => false,
             Some(Known::Dropped(at)) => dropped_ended(at, now),
             Some(Known::LoggedOut) => true,
@@ -185,15 +192,43 @@ impl Registry {
         }
     }
 
-    /// Drops past the autologout at `now`, remembered or forgotten. It
-    /// never goes down as `now` advances.
-    fn dropped_ended(&self, now: Instant) -> usize {
+    /// The sessions of account `server` that have surely ended at `now`
+    /// (logged out, or dropped past the autologout), remembered or
+    /// forgotten. It never goes down as `now` advances.
+    fn ended_count(&self, server: u64, now: Instant) -> usize {
+        let forgotten = self
+            .forgotten
+            .iter()
+            .find(|(k, _)| *k == server)
+            .map_or(0, |(_, n)| *n);
         self.all
             .iter()
-            .filter(|(_, s)| matches!(s, Known::Dropped(at) if dropped_ended(*at, now)))
+            .filter(|(_, k, s)| *k == server && s.ended(now))
             .count()
-            .saturating_add(self.dropped_forgotten)
+            .saturating_add(forgotten)
     }
+}
+
+impl Known {
+    /// Whether this connection's session has surely ended at `now`.
+    fn ended(self, now: Instant) -> bool {
+        match self {
+            Known::LoggedOut => true,
+            Known::Dropped(at) => dropped_ended(at, now),
+            Known::Open => false,
+        }
+    }
+}
+
+/// The account a connection is logged in to, as a number: its server
+/// (host and port) and user name. Sessions of other accounts, or of another
+/// test's server in this process, never change what this one can prove
+/// (#1227).
+fn server_key(host: &str, port: u16, username: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (host, port, username).hash(&mut h);
+    h.finish()
 }
 
 /// Whether a connection dropped at `at` has surely lost its session at `now`.
@@ -215,9 +250,9 @@ static IDS_GIVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Ids fit in an `i64` (see [`next_session_id`]).
 const ID_MASK: u64 = i64::MAX as u64;
 
-fn note(id: u64, known: Known) {
+fn note(id: u64, server: u64, known: Known) {
     if let Ok(mut all) = KNOWN.lock() {
-        all.note(id, known, Instant::now());
+        all.note(id, server, known, Instant::now());
     }
 }
 
@@ -239,24 +274,6 @@ pub fn session_ended(id: u64, now: Instant) -> bool {
         .is_ok_and(|all| all.ended(id, now, is_this_runs(id), earlier))
 }
 
-/// How many of this process's sessions have surely ended at `now`: logged out
-/// cleanly, or dropped at least [`SERVER_AUTOLOGOUT`] ago (#1129). It never
-/// goes down as `now` advances (a forgotten drop still counts), so a colour
-/// that wasn't provable is tried again only once this changes: no new ended
-/// session, no new proof. No high-water mark across calls: a caller judging
-/// a clock ahead (a test's `session_clock_ahead`) would freeze it for every
-/// other caller.
-pub fn sessions_ended(now: Instant) -> usize {
-    let logged_out = LOGGED_OUT.load(std::sync::atomic::Ordering::Relaxed);
-    let dropped = KNOWN.lock().map_or(0, |all| all.dropped_ended(now));
-    logged_out
-        .saturating_add(dropped)
-        .saturating_add(usize::from(earlier_run_ended(now)))
-}
-
-/// Clean logouts so far (see [`sessions_ended`]).
-static LOGGED_OUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// Whether every session of an earlier run of the app has surely ended at
 /// `now`: [`SERVER_AUTOLOGOUT`] after this process's first connection (#1129).
 pub fn earlier_run_ended(now: Instant) -> bool {
@@ -268,7 +285,7 @@ pub fn earlier_run_ended(now: Instant) -> bool {
 /// process makes and, with the start time mixed in, from a past run's (#1023).
 /// It fits in an `i64`. The connection counts as open until it logs out or
 /// drops.
-fn next_session_id() -> u64 {
+fn next_session_id(server: u64) -> u64 {
     use std::sync::atomic::Ordering;
     let base = *ID_BASE.get_or_init(|| {
         let micros = std::time::SystemTime::now()
@@ -279,7 +296,7 @@ fn next_session_id() -> u64 {
     });
     FIRST_CONNECTION.get_or_init(Instant::now);
     let id = base.wrapping_add(IDS_GIVEN.fetch_add(1, Ordering::Relaxed)) & ID_MASK;
-    note(id, Known::Open);
+    note(id, server, Known::Open);
     id
 }
 
@@ -288,7 +305,11 @@ impl Drop for Session {
     /// server may keep the session until its autologout (#1129).
     fn drop(&mut self) {
         if !self.logged_out {
-            note(self.id, Known::Dropped(Instant::now() + self.clock_ahead));
+            note(
+                self.id,
+                self.server,
+                Known::Dropped(Instant::now() + self.clock_ahead),
+            );
         }
     }
 }
@@ -330,6 +351,23 @@ impl Session {
     /// the current session only" (RFC 9051 §7.1) is told apart by it.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// How many sessions of this connection's account (same server, port
+    /// and user) have surely ended at `now`: logged out cleanly, or dropped
+    /// at least [`SERVER_AUTOLOGOUT`] ago (#1129), plus one once an earlier
+    /// run's have (see [`earlier_run_ended`]). It never goes down as `now`
+    /// advances (a forgotten one still counts), so a colour that wasn't
+    /// provable is tried again only once this changes: no new ended session,
+    /// no new proof. Per account (#1227): another account's logout proves
+    /// nothing here. No high-water mark across calls: a caller judging a
+    /// clock ahead (a test's `session_clock_ahead`) would freeze it for
+    /// every other caller.
+    pub fn sessions_ended(&self, now: Instant) -> usize {
+        KNOWN
+            .lock()
+            .map_or(0, |all| all.ended_count(self.server, now))
+            .saturating_add(usize::from(earlier_run_ended(now)))
     }
 
     /// Tests: this connection records its drop `ahead` of the system clock, the
@@ -386,6 +424,7 @@ impl Session {
             return Err(ImapError::InvalidInput.into());
         }
         let host = config.host.as_str();
+        let server = server_key(host, config.port, username);
         let timeout = config.command_timeout;
         let tcp = connect_tcp(host, config.port, config.connect_timeout).await?;
         tracing::debug!(host, port = config.port, "IMAP connected");
@@ -412,7 +451,8 @@ impl Session {
             qresync_enabled: false,
             last_command: None,
             selected: None,
-            id: next_session_id(),
+            id: next_session_id(server),
+            server,
             logged_out: false,
             clock_ahead: Duration::ZERO,
         };
@@ -444,7 +484,8 @@ impl Session {
             qresync_enabled: false,
             last_command: None,
             selected: None,
-            id: next_session_id(),
+            id: next_session_id(0),
+            server: 0,
             logged_out: false,
             clock_ahead: Duration::ZERO,
         }
@@ -740,8 +781,7 @@ impl Session {
             // Only an `OK` proves the server ended the session (#1129).
             if matches!(self.run("LOGOUT", &[]).await, Ok(done) if expect_ok(&done).is_ok()) {
                 self.logged_out = true;
-                note(self.id, Known::LoggedOut);
-                LOGGED_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                note(self.id, self.server, Known::LoggedOut);
             }
             self.conn.shutdown().await;
         })
@@ -1229,29 +1269,33 @@ mod known_tests {
         let t0 = Instant::now();
         let later = t0 + SERVER_AUTOLOGOUT + Duration::from_secs(1);
         let mut r = Registry::new();
-        r.note(1, Known::Open, t0);
+        r.note(1, 7, Known::Open, t0);
         let max = u64::try_from(KNOWN_MAX).unwrap_or(u64::MAX);
         // Fill past the limit with fresh drops: nothing has ended, so
         // nothing is forgotten, and the open connection stays open.
         for id in 2..=max + 10 {
-            r.note(id, Known::Dropped(t0), t0);
+            r.note(id, 7, Known::Dropped(t0), t0);
         }
         assert!(!r.ended(1, t0, true, true));
-        assert_eq!(r.dropped_ended(t0), 0);
+        assert_eq!(r.ended_count(7, t0), 0);
         // Half an hour on, more connections push out ended drops only.
-        let before = r.dropped_ended(later);
+        let before = r.ended_count(7, later);
         for id in max + 11..=max + 5000 {
-            r.note(id, Known::LoggedOut, later);
+            r.note(id, 7, Known::LoggedOut, later);
         }
         assert!(!r.ended(1, later, true, true), "the open one is kept");
         assert!(
-            r.dropped_ended(later) >= before,
+            r.ended_count(7, later) >= before,
             "the count never goes down"
         );
         // A forgotten id of this run had ended; an earlier run's id follows
         // the earlier run.
         assert!(r.ended(2, later, true, false));
         assert!(!r.ended(2, later, false, false));
+        // Another account's sessions are counted apart (#1227).
+        assert_eq!(r.ended_count(8, later), 0);
+        r.note(1, 8, Known::LoggedOut, later);
+        assert_eq!(r.ended_count(8, later), 1);
     }
 }
 
