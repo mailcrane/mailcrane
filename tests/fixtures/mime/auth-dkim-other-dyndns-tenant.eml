@@ -1,0 +1,16 @@
+Authentication-Results: mx1.example.org;
+	spf=none smtp.mailfrom=example-mallory.ddns.me;
+	dkim=pass header.d=example-mallory.ddns.me
+Received: from out.example-mallory.ddns.me (out.example-mallory.ddns.me [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F5; Thu, 03 Dec 2026 08:00:00 +0000
+From: Alice Home <alerts@example-alice.ddns.me>
+To: Bob <bob@example.org>
+Subject: Auth: DKIM from another tenant of the dynamic-DNS suffix ddns.me
+Date: Thu, 03 Dec 2026 08:03:00 +0000
+Message-ID: <auth-dkim-other-dyndns-tenant@example-mallory.ddns.me>
+
+Expected: no "Verified" chip (#1257, #1259 review). There is no DMARC
+result, and the DKIM signature that passed is from example-mallory.ddns.me,
+another tenant of No-IP's dynamic-DNS suffix ddns.me, not from the sender
+(example-alice.ddns.me). ddns.me sits under .me, a TLD the registrable-domain
+rule doesn't list, so only the hosting-suffix list keeps the two apart.

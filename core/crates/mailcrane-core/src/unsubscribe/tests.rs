@@ -280,3 +280,18 @@ fn another_tenants_signature_offers_no_one_click() {
     let o = options_from_raw(&raw(Some(own), from, LIST, POST)).expect("options");
     assert!(o.one_click.is_some());
 }
+
+/// #1257, #1259 review: the same on a dynamic-DNS suffix, under a TLD we
+/// list (`duckdns.org`) or not (`ddns.me`).
+#[test]
+fn another_dynamic_dns_tenants_signature_offers_no_one_click() {
+    for s in ["duckdns.org", "ddns.me"] {
+        let from = format!("news@alice.{s}");
+        let other = format!("mx.example.org; dkim=pass header.d=mallory.{s}");
+        let o = options_from_raw(&raw(Some(other.as_str()), &from, LIST, POST)).expect("options");
+        assert_eq!(o.one_click, None, "{s}");
+        let own = format!("mx.example.org; dkim=pass header.d=alice.{s}");
+        let o = options_from_raw(&raw(Some(own.as_str()), &from, LIST, POST)).expect("options");
+        assert!(o.one_click.is_some(), "{s}");
+    }
+}

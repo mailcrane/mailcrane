@@ -232,4 +232,15 @@ fn another_tenant_of_a_dynamic_dns_suffix_warns() {
         claimed("alice.duckdns.org", "x@mail.alice.duckdns.org"),
         None
     );
+    // Under a TLD we don't list too (#1259 review).
+    assert_eq!(
+        claimed("alice.ddns.me", "x@mallory.ddns.me").as_deref(),
+        Some("alice.ddns.me")
+    );
+    // Known false positive (auth::org_domain's doc): the service's own bare
+    // domain is a suffix.
+    assert_eq!(
+        claimed("ddnss.de", "noreply@mail.ddnss.de").as_deref(),
+        Some("ddnss.de")
+    );
 }

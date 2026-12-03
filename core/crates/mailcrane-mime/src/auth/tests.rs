@@ -1045,6 +1045,14 @@ fn tenants_of_a_dynamic_dns_suffix_are_separate_organisations() {
     assert!(dkim_aligned("mail.alice.duckdns.org", "alice.duckdns.org"));
     assert!(!dkim_aligned("duckdns.org", "duckdns.org"));
     assert!(!dkim_aligned("shop.myshopify.com", "store.myshopify.com"));
+    // Rules under a TLD we don't list are tenants too (#1259 review).
+    assert_eq!(org_domain("mail.alice.ddns.me"), "alice.ddns.me");
+    assert_eq!(org_domain("alice.eu.ngrok.io"), "alice.eu.ngrok.io");
+    assert!(!dkim_aligned("mallory.ddns.me", "alice.ddns.me"));
+    assert!(!dkim_aligned("mallory.ngrok.io", "alice.ngrok.io"));
+    assert!(!dkim_aligned("mallory.hopto.me", "alice.hopto.me"));
+    assert!(dkim_aligned("mail.alice.ddns.me", "alice.ddns.me"));
+    assert!(!dkim_aligned("ddns.me", "ddns.me"));
     let bare = "from out.example.net (out.example.net [192.0.2.1]) by duckdns.org";
     assert_eq!(
         trusted_results_with(&[ar("duckdns.org; dmarc=pass"), rcv(bare)], None),

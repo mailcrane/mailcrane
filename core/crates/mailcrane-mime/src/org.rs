@@ -20,12 +20,12 @@
 //! Known gaps: the list holds the common hosting, dynamic-DNS and
 //! free-subdomain suffixes (DuckDNS, No-IP, DynDNS, Shopify, ngrok and
 //! others, #1257), not the whole private section of the Public Suffix List.
-//! The other private suffixes under a listed TLD or suffix count as ordinary
-//! registrable domains, so two sites under one of them are one registrant.
-//! Shared domains the list doesn't name at all (FreeDNS's `mooo.com`) stay
-//! one registrant whatever we do. Blogger's country domains (`blogspot.de`,
-//! `blogspot.co.uk`) left the list, which keeps only `blogspot.com`, so they
-//! aren't here either (#1252). Bundling the Public Suffix List would close
+//! The other private suffixes (`pythonanywhere.com`, `github.io`) count as
+//! ordinary registrable domains, so two sites under one of them are one
+//! registrant (#1263). Shared domains the list doesn't name at all
+//! (FreeDNS's `mooo.com`) stay one registrant whatever we do. Blogger's
+//! country domains (`blogspot.de`, `blogspot.co.uk`) left the list, which
+//! keeps only `blogspot.com`, so they aren't here either (#1252). Bundling the Public Suffix List would close
 //! the first gap; that's a new dependency (the maintainer's call).
 
 /// Public suffixes with two labels that are common in mail. A domain
@@ -49,7 +49,7 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// can open a tenant (`alice.herokuapp.com`, `mallory.herokuapp.com`) for
 /// free (#1191). Each sits under a TLD in [`SINGLE_LABEL_TLDS`] or a suffix
 /// in [`TWO_LABEL_SUFFIXES`] (anywhere else there's no registrable domain
-/// already), and each was checked against the private section of the Public
+/// already), except the dynamic-DNS rules below, and each was checked against the private section of the Public
 /// Suffix List on 3 Dec 2026 (version 2026-12-02_10-00-59_UTC).
 /// `amazonaws.com` isn't an entry there itself, but its tenant entries
 /// (`s3.amazonaws.com`, `*.compute-1.amazonaws.com` and more) all sit below
@@ -59,11 +59,11 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// labels such as `eastus-01`) are here too, so `alice.be.eu.org` is a
 /// tenant of `be.eu.org`, while `alice.eu.org` keeps its subdomains.
 /// The dynamic-DNS blocks at the end (#1257) were checked against version
-/// 2026-12-02_10-00-59_UTC; rules of theirs under a TLD we don't list
-/// (`ngrok.io`, `ddns.me`) are left out: [`known_registrable_domain`] is
-/// already `None` there, but `auth::org_domain` still merges their tenants
-/// (`alice.ngrok.io` and `mallory.ngrok.io` are one organisation), the gap
-/// of private suffixes under unlisted TLDs that `auth.rs` names.
+/// 2026-12-02_10-00-59_UTC and are listed whole, rules under a TLD we don't
+/// list (`ngrok.io`, `ddns.me`) included: [`known_registrable_domain`] is
+/// already `None` there, but without them `auth::org_domain` would merge
+/// their tenants (`alice.ngrok.io` and `mallory.ngrok.io` would be one
+/// organisation, #1259 review).
 pub const HOSTING_SUFFIXES: &[&str] = &[
     "herokuapp.com",
     "azurewebsites.net",
@@ -213,16 +213,18 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "westus2-01.azurewebsites.net",
     "westus3-01.azurewebsites.net",
     // Dynamic-DNS and free-subdomain services (#1257): every rule of these
-    // provider blocks of the private section that sits under a suffix we
-    // know, in the list's order. `data/psl-hosting-excerpt.dat` holds the
-    // blocks verbatim, and `every_listed_dynamic_dns_rule_is_a_hosting_suffix`
-    // checks this list against it.
+    // provider blocks of the private section, in the list's order, under a
+    // TLD we list or not. `data/psl-hosting-excerpt.dat` holds the blocks
+    // (rules verbatim, submitter lines dropped), and
+    // `every_dynamic_dns_rule_is_a_hosting_suffix` checks this list against it.
     // DuckDNS
     "duckdns.org",
     // No-IP.com
     "mmafan.biz",
     "myftp.biz",
     "no-ip.biz",
+    "no-ip.ca",
+    "fantasyleague.cc",
     "gotdns.ch",
     "3utilities.com",
     "blogsyte.com",
@@ -264,6 +266,13 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "dvrcam.info",
     "ilovecollege.info",
     "no-ip.info",
+    "brasilia.me",
+    "ddns.me",
+    "dnsfor.me",
+    "hopto.me",
+    "loginto.me",
+    "noip.me",
+    "webhop.me",
     "bounceme.net",
     "ddns.net",
     "eating-organic.net",
@@ -293,6 +302,9 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "ufcfan.org",
     "zapto.org",
     "no-ip.co.uk",
+    "golffan.us",
+    "noip.us",
+    "pointto.us",
     // DynDNS.com
     "dyndns.biz",
     "for-better.biz",
@@ -301,6 +313,10 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "for-the.biz",
     "selfip.biz",
     "webhop.biz",
+    "ftpaccess.cc",
+    "game-server.cc",
+    "myphotos.cc",
+    "scrapping.cc",
     "blogdns.com",
     "cechire.com",
     "dnsalias.com",
@@ -451,6 +467,7 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "space-to-rent.com",
     "teaches-yoga.com",
     "writesthisblog.com",
+    "ath.cx",
     "fuettertdasnetz.de",
     "isteingeek.de",
     "istmein.de",
@@ -467,6 +484,8 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "knowsitall.info",
     "selfip.info",
     "webhop.info",
+    "forgot.her.name",
+    "forgot.his.name",
     "at-band-camp.net",
     "blogdns.net",
     "broke-it.net",
@@ -502,6 +521,9 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "serveftp.net",
     "thruhere.net",
     "webhop.net",
+    "merseine.nu",
+    "mine.nu",
+    "shacknet.nu",
     "blogdns.org",
     "blogsite.org",
     "boldlygoingnowhere.org",
@@ -554,6 +576,15 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "servegame.org",
     "stuff-4-sale.org",
     "webhop.org",
+    "better-than.tv",
+    "dyndns.tv",
+    "on-the-web.tv",
+    "worse-than.tv",
+    "is-by.us",
+    "land-4-sale.us",
+    "stuff-4-sale.us",
+    "dyndns.ws",
+    "mypets.ws",
     // Dynu.com
     "1cooldns.com",
     "bumbleshrimp.com",
@@ -582,9 +613,16 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "mywire.org",
     "roxa.org",
     "webredirect.org",
+    "myddns.rocks",
     // dynv6
+    "dns.army",
+    "v6.army",
+    "dns.navy",
+    "v6.navy",
     "dynv6.net",
+    "v6.rocks",
     // CentralNic
+    "za.bz",
     "br.com",
     "cn.com",
     "de.com",
@@ -603,6 +641,7 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "se.net",
     "uk.net",
     "ae.org",
+    "com.se",
     // Shopify
     "myshopify.com",
     // ngrok
@@ -610,7 +649,18 @@ pub const HOSTING_SUFFIXES: &[&str] = &[
     "ngrok-free.app",
     "ngrok.dev",
     "ngrok-free.dev",
+    "ngrok.io",
+    "ap.ngrok.io",
+    "au.ngrok.io",
+    "eu.ngrok.io",
+    "in.ngrok.io",
+    "jp.ngrok.io",
+    "sa.ngrok.io",
+    "us.ngrok.io",
+    "ngrok.pizza",
+    "ngrok.pro",
     // AVM
+    "myfritz.link",
     "myfritz.net",
     // Securepoint GmbH
     "firewall-gateway.com",
@@ -797,9 +847,12 @@ mod org_tests {
     }
 
     /// #1191: the hosting list is well formed, and each entry sits under a
-    /// suffix we know (anywhere else it would be dead weight).
+    /// suffix we know (anywhere else it would be dead weight), or is a
+    /// dynamic-DNS rule from the excerpt, listed for `auth::org_domain`
+    /// (#1259 review).
     #[test]
     fn hosting_suffixes_are_well_formed() {
+        let excerpt = super::dynamic_dns_tests::excerpt_rules();
         let mut seen = std::collections::HashSet::new();
         for s in HOSTING_SUFFIXES {
             assert_eq!(*s, s.to_ascii_lowercase(), "{s}");
@@ -812,7 +865,10 @@ mod org_tests {
             let n = labels.len();
             let under = SINGLE_LABEL_TLDS.contains(&labels[n - 1])
                 || TWO_LABEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str());
-            assert!(under, "{s} isn't under a known suffix");
+            assert!(
+                under || excerpt.contains(s),
+                "{s} isn't under a known suffix nor a dynamic-DNS rule"
+            );
         }
     }
 
@@ -890,15 +946,30 @@ mod org_tests {
 mod dynamic_dns_tests {
     use super::*;
 
-    /// Verbatim provider blocks from the Public Suffix List's private
-    /// section (#1257), with the list's licence header and version lines.
+    /// Provider blocks from the Public Suffix List's private section
+    /// (#1257), with the list's licence header and version lines; the
+    /// rules are verbatim, the submitters' names and addresses are dropped
+    /// (AGENTS.md §4.1, #1259 review).
     const EXCERPT: &str = include_str!("../data/psl-hosting-excerpt.dat");
 
-    /// Rules in the excerpt under a TLD or suffix we list, per block at
-    /// version 2026-12-02: DuckDNS 1, No-IP.com 73, DynDNS.com 260, Dynu.com
-    /// 27, dynv6 1, CentralNic 18, Shopify 1, ngrok 4, AVM 1, Securepoint 10,
-    /// GoIP 1, ddnss.de 9. A truncated or edited paste changes it.
-    const LISTED_RULES: usize = 406;
+    /// Rules in the excerpt, per block at version 2026-12-02: DuckDNS 1,
+    /// No-IP.com 85, DynDNS.com 279, Dynu.com 28, dynv6 6, CentralNic 20,
+    /// Shopify 1, ngrok 14, AVM 2, Securepoint 10, GoIP 1, ddnss.de 9. A
+    /// truncated or edited paste changes it.
+    const RULES: usize = 456;
+
+    /// Of those, the rules under a TLD or suffix we list.
+    const RULES_UNDER_KNOWN_SUFFIX: usize = 406;
+
+    /// The excerpt's rules, in order.
+    pub(super) fn excerpt_rules() -> Vec<&'static str> {
+        EXCERPT
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect()
+    }
 
     fn under_known_suffix(rule: &str) -> bool {
         let labels: Vec<&str> = rule.split('.').collect();
@@ -907,41 +978,39 @@ mod dynamic_dns_tests {
             || (n >= 2 && TWO_LABEL_SUFFIXES.contains(&labels[n - 2..].join(".").as_str()))
     }
 
-    /// #1257: every rule of those blocks under a suffix we know is a hosting
-    /// suffix, so no two tenants under it are one registrant; the rest sit
-    /// under a TLD we don't list, where there's no registrable domain anyway.
+    /// #1257, #1259 review: every rule of those blocks is a hosting suffix,
+    /// under a TLD we list or not, so no two tenants under it are one
+    /// registrant or one organisation.
     #[test]
-    fn every_listed_dynamic_dns_rule_is_a_hosting_suffix() {
+    fn every_dynamic_dns_rule_is_a_hosting_suffix() {
         assert!(
             EXCERPT
                 .lines()
                 .any(|l| l.starts_with("// VERSION: 2026-12-02_10-00-59_UTC")),
             "the excerpt names its version"
         );
-        let mut listed = 0;
-        let mut unlisted = 0;
-        for line in EXCERPT.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with("//") {
-                continue;
-            }
-            let rule = line.split_whitespace().next().unwrap_or_default();
+        assert!(
+            !EXCERPT.contains('@') && !EXCERPT.contains("Submitted by"),
+            "no submitter names or addresses"
+        );
+        let rules = excerpt_rules();
+        for rule in &rules {
             assert!(
                 !rule.starts_with('*') && !rule.starts_with('!'),
                 "{rule}: a wildcard or exception rule needs NESTED_HOSTING_SUFFIXES"
             );
+            assert!(HOSTING_SUFFIXES.contains(rule), "{rule} isn't listed");
+            assert!(is_listed_suffix(rule), "{rule}");
+            assert_eq!(hosting_suffix_of(&format!("x.{rule}")), Some(*rule));
             let tenant = format!("x.{rule}");
             assert_eq!(known_registrable_domain(&tenant), None, "{tenant}");
-            if under_known_suffix(rule) {
-                assert!(HOSTING_SUFFIXES.contains(&rule), "{rule} isn't listed");
-                assert!(is_listed_suffix(rule), "{rule}");
-                listed += 1;
-            } else {
-                unlisted += 1;
-            }
         }
-        assert_eq!(listed, LISTED_RULES, "rules under a known suffix");
-        assert!(unlisted > 0, "ngrok.io, ddns.me and others are skipped");
+        assert_eq!(rules.len(), RULES, "rules in the excerpt");
+        let known = rules.iter().filter(|r| under_known_suffix(r)).count();
+        assert_eq!(
+            known, RULES_UNDER_KNOWN_SUFFIX,
+            "rules under a known suffix"
+        );
     }
 
     /// #1257: tenants of a dynamic-DNS or free-subdomain suffix have no

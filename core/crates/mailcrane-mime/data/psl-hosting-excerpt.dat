@@ -9,11 +9,9 @@
 // COMMIT: bbe3e322e3f50c1dac7c7c9cff740fe2a319467f
 
 // DuckDNS : http://www.duckdns.org/
-// Submitted by Richard Harper <richard@duckdns.org>
 duckdns.org
 
 // No-IP.com : https://noip.com/
-// Submitted by Deven Reza <publicsuffixlist@noip.com>
 mmafan.biz
 myftp.biz
 no-ip.biz
@@ -382,7 +380,6 @@ dyndns.ws
 mypets.ws
 
 // Dynu.com : https://www.dynu.com/
-// Submitted by Sue Ye <psl-contact@dynu.com>
 1cooldns.com
 bumbleshrimp.com
 ddnsfree.com
@@ -413,7 +410,6 @@ webredirect.org
 myddns.rocks
 
 // dynv6 : https://dynv6.com
-// Submitted by Dominik Menke <dynv6@digineo.de>
 dns.army
 v6.army
 dns.navy
@@ -422,7 +418,6 @@ dynv6.net
 v6.rocks
 
 // CentralNic : https://teaminternet.com/
-// Submitted by registry <gavin.brown@centralnic.com>
 za.bz
 br.com
 cn.com
@@ -445,11 +440,9 @@ ae.org
 com.se
 
 // Shopify : https://www.shopify.com
-// Submitted by Alex Richter <alex.richter@shopify.com>
 myshopify.com
 
 // ngrok : https://ngrok.com/
-// Submitted by Alan Shreve <alan@ngrok.com>
 ngrok.app
 ngrok-free.app
 ngrok.dev
@@ -466,12 +459,10 @@ ngrok.pizza
 ngrok.pro
 
 // AVM : https://avm.de
-// Submitted by Andreas Weise <a.weise@avm.de>
 myfritz.link
 myfritz.net
 
 // Securepoint GmbH : https://www.securepoint.de
-// Submitted by Erik Anders <erik.anders@securepoint.de>
 firewall-gateway.com
 firewall-gateway.de
 my-gateway.de
@@ -484,11 +475,9 @@ myfirewall.org
 spdns.org
 
 // GoIP DNS Services : http://www.goip.de
-// Submitted by Christian Poulter <milchstrasse@goip.de>
 goip.de
 
 // ddnss.de : https://www.ddnss.de/
-// Submitted by Robert Niedziela <webmaster@ddnss.de>
 ddnss.de
 dyn.ddnss.de
 dyndns.ddnss.de

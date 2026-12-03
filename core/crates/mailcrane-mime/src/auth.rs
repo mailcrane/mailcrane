@@ -363,8 +363,10 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   `synology.me`, FreeDNS's `mooo.com`), regional or uncommon
 ///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
 ///   with three labels (`*.sch.uk`: every school under one local authority,
-///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation). That includes
-///   the dynamic-DNS rules under a TLD we don't list (`ngrok.io`, `ddns.me`).
+///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation). The
+///   dynamic-DNS rules under a TLD we don't list (`ngrok.io`, `ddns.me`)
+///   are listed, so their tenants are apart (#1259 review); the rest of the
+///   private section under such TLDs isn't (#1263).
 /// - The other way round, fail closed: a registrant whose own domain is a
 ///   generic label under a two-letter TLD (`id.me`) counts as a suffix, so
 ///   each of its hosts is an organisation of its own. Its DKIM signature
@@ -380,7 +382,10 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   (`ddnss.de`, `duckdns.org`, `dyndns.org`, #1257) signed `d=` that same
 ///   domain doesn't align, since a listed suffix never does. Its DKIM
 ///   signature alone never makes it Verified, and one-click unsubscribe
-///   isn't offered for it.
+///   isn't offered for it. Each of its hosts is also an organisation of its
+///   own, so link text `duckdns.org` over `https://www.duckdns.org/`, or
+///   `dyndns.org` over `account.dyndns.org`, raises a mismatch warning, and
+///   a From name `ddnss.de` on `noreply@mail.ddnss.de` warns too.
 ///
 /// JMAP credentials use the stricter [`crate::org::known_registrable_domain`].
 pub fn org_domain(domain: &str) -> String {

@@ -1,0 +1,14 @@
+Authentication-Results: mx1.example.org;
+	spf=none smtp.mailfrom=mail.example-alice.duckdns.org;
+	dkim=pass header.d=example-alice.duckdns.org
+Received: from out.example-alice.duckdns.org (out.example-alice.duckdns.org [192.0.2.10])
+	by mx2.example.org (Postfix) with ESMTPS id 4F6; Thu, 03 Dec 2026 08:00:00 +0000
+From: Alice Home <alerts@mail.example-alice.duckdns.org>
+To: Bob <bob@example.org>
+Subject: Auth: DKIM from the sender's own duckdns.org site
+Date: Thu, 03 Dec 2026 08:03:00 +0000
+Message-ID: <auth-dkim-own-dyndns-tenant@example-alice.duckdns.org>
+
+Expected: a "Verified" chip (#1257). There is no DMARC result, and the DKIM
+signature that passed is from example-alice.duckdns.org, the sender's own
+site: mail.example-alice.duckdns.org sits under it.
