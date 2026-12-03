@@ -441,7 +441,8 @@ pub fn send_outbox_now(db_path: String, outbox_id: i64) -> Result<(), OutboxFail
 }
 
 /// Queues a failed message again, to be sent now (for a `NotSaved` one,
-/// tries saving its copy to Sent again).
+/// tries saving its copy to Sent again). A message already queued, being
+/// sent or sent is left as it is, and that counts as success (#1360).
 #[uniffi::export]
 pub fn retry_outbox(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure> {
     Ok(outbox::retry(&open(&db_path)?, OutboxId(outbox_id), now())?)

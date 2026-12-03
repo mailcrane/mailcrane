@@ -113,7 +113,9 @@ pub async fn decide_scheduled(
                     code = error_code(&error),
                     "server can't hold a scheduled message"
                 );
-                store.requeue_outbox(message.id, message.not_before)?;
+                // Claimed above, so it's in `sending`: Retry's requeue
+                // doesn't match that (#1360).
+                store.requeue_interrupted(message.id, message.not_before)?;
                 store.set_schedule_mode(message.id, ScheduleMode::Device)?;
             }
         }

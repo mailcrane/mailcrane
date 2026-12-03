@@ -562,12 +562,29 @@ impl Store {
         Ok(())
     }
 
-    /// Queues a failed or interrupted message again, due now. Returns
-    /// whether it was failed or sending.
+    /// Queues a failed message again, due at `now`: the user's Retry.
+    /// Never a message being sent (#1360): a double tap, or a tap as the
+    /// sender claims it, would put a live send back in the queue, and a
+    /// crash or the next pass could then send it twice. Returns whether
+    /// it was failed.
     pub fn requeue_outbox(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
         let n = self.conn.execute(
             "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2 \
-             WHERE id = ?1 AND state IN ('failed', 'sending')",
+             WHERE id = ?1 AND state = 'failed'",
+            params![id.0, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Queues a message in `sending` again, due at `now`. Only for the
+    /// sender's own code (#1360): start-up recovery of a message a stopped
+    /// app left in `sending`, and a scheduled message this pass claimed
+    /// that the server couldn't hold. Never for a user action, which can't
+    /// know whether a send is running. Returns whether it was sending.
+    pub fn requeue_interrupted(&self, id: OutboxId, now: i64) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'queued', attempts = 0, next_attempt_at = ?2 \
+             WHERE id = ?1 AND state = 'sending'",
             params![id.0, now],
         )?;
         Ok(n > 0)
