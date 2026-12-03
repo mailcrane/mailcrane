@@ -1,0 +1,1 @@
+A message with a paragraph that ends inside a formatting tag (such as `<p><font>…</p>`) followed by a long list of options, items or headings no longer falls back to plain text: the nesting estimate counts those as siblings again, as the browser does.
