@@ -57,6 +57,8 @@ fn every_table_and_index_exists() -> R {
             "notified",
             "notify_accounts",
             "outbox",
+            // Outbox messages deleted, held for Undo (#1364).
+            "outbox_deleted",
             "pending_op_messages",
             "pending_ops",
             // OpenPGP keys (#525).
@@ -89,6 +91,7 @@ fn every_table_and_index_exists() -> R {
         "idx_snooze_notices_woken",
         "idx_pgp_keys_account",
         "idx_invite_replies_outbox",
+        "idx_outbox_deleted_at",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -120,7 +123,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 44);
+    assert_eq!(store.schema_version()?, 45);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -131,7 +134,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 44);
+    assert_eq!(store.schema_version()?, 45);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

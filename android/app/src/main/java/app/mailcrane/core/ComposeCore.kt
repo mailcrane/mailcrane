@@ -90,8 +90,20 @@ interface ComposeCore {
     /** Send now (#1307): sends a queued message waiting for its next try now. @throws OutboxFailure */
     suspend fun sendOutboxNow(outboxId: Long)
 
-    /** Removes a message from the outbox. @throws OutboxFailure */
+    /**
+     * Removes a message from the outbox (not one being sent). The core holds it for [undoDeleteOutbox] for a short
+     * while, and nothing sends it (#1364). @throws OutboxFailure
+     */
     suspend fun deleteOutbox(outboxId: Long)
+
+    /**
+     * Undo for [deleteOutbox] (#1364): puts the message back as it was. [sendAt] is its scheduled time, if any, so
+     * it still goes out then. False when it is too late; nothing changed then. @throws OutboxFailure
+     */
+    suspend fun undoDeleteOutbox(
+        outboxId: Long,
+        sendAt: Long?,
+    ): Boolean = false
 
     /** Makes an outbox message a draft again; returns the draft id. @throws OutboxFailure */
     suspend fun editOutbox(outboxId: Long): Long
@@ -283,6 +295,19 @@ class UniffiComposeCore(
 
     override suspend fun deleteOutbox(outboxId: Long) =
         withContext(io) { app.mailcrane.core.deleteOutbox(dbPath, outboxId) }
+
+    override suspend fun undoDeleteOutbox(
+        outboxId: Long,
+        sendAt: Long?,
+    ): Boolean {
+        val restored = withContext(io) { app.mailcrane.core.undoDeleteOutbox(dbPath, outboxId) }
+        if (restored) {
+            // Due by now, it goes soon; a scheduled one still goes at its time.
+            outbox?.kickAll()
+            sendAt?.let { outbox?.sendAt(it) }
+        }
+        return restored
+    }
 
     override suspend fun editOutbox(outboxId: Long): Long =
         withContext(io) { app.mailcrane.core.editOutbox(dbPath, outboxId) }

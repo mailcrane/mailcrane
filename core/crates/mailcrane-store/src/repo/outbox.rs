@@ -233,6 +233,15 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
     draft_server_uid";
 
+/// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
+/// deleted message moves there and back with nothing lost. A column added
+/// to `outbox` is added here and to `outbox_deleted` in the same migration.
+const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_header, \
+    to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
+    next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
+    copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
+    draft_server_folder_id, draft_server_uid";
+
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
     Ok(OutboxMessage {
@@ -729,6 +738,88 @@ impl Store {
             params![id.0],
         )?;
         Ok((n > 0).then_some(message))
+    }
+
+    /// Delete with Undo (#1364): moves a message that isn't being sent out
+    /// of the outbox into `outbox_deleted`, its id and every column as they
+    /// were, in one transaction. No outbox query sees it there, so nothing
+    /// sends it. Returns it as it was, or `None` (nothing changed) if it
+    /// doesn't exist or is being sent right now.
+    pub fn hold_outbox(&self, id: OutboxId, now: i64) -> Result<Option<OutboxMessage>, StoreError> {
+        // BEGIN IMMEDIATE, as in `outbox_to_draft`: the sender's claim can't
+        // slip in between the read, the copy and the delete.
+        let tx = self.write_tx()?;
+        let sql = format!("SELECT {COLS} FROM outbox WHERE id = ?1 AND state != 'sending'");
+        let message = {
+            let mut stmt = tx.prepare(&sql).map_err(StoreError::from)?;
+            let mut rows = stmt.query(params![id.0]).map_err(StoreError::from)?;
+            match rows.next().map_err(StoreError::from)? {
+                Some(r) => Some(from_row(r)?),
+                None => None,
+            }
+        };
+        let Some(message) = message else {
+            return Ok(None);
+        };
+        tx.execute(
+            &format!(
+                "INSERT INTO outbox_deleted ({MOVED_COLS}, deleted_at) \
+                 SELECT {MOVED_COLS}, ?2 FROM outbox WHERE id = ?1"
+            ),
+            params![id.0, now],
+        )
+        .map_err(StoreError::from)?;
+        // The invite-reply trigger sees the row in `outbox_deleted` and keeps
+        // the answer (migration 0045).
+        tx.execute("DELETE FROM outbox WHERE id = ?1", params![id.0])
+            .map_err(StoreError::from)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(Some(message))
+    }
+
+    /// Undo for [`Store::hold_outbox`]: moves message `id` back into the
+    /// outbox exactly as it was (same id, state, attempts, times and Sent
+    /// copy), if it was held at most `max_age` seconds before `now`.
+    /// Returns whether it came back; `false` (nothing changed) when it is
+    /// too late or gone.
+    pub fn restore_outbox(&self, id: OutboxId, now: i64, max_age: i64) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let n = tx
+            .execute(
+                &format!(
+                    "INSERT INTO outbox ({MOVED_COLS}) SELECT {MOVED_COLS} FROM outbox_deleted \
+                     WHERE id = ?1 AND deleted_at >= ?2"
+                ),
+                params![id.0, now.saturating_sub(max_age)],
+            )
+            .map_err(StoreError::from)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        // Back in the outbox first, so the purge trigger keeps an invite
+        // reply's answer.
+        tx.execute("DELETE FROM outbox_deleted WHERE id = ?1", params![id.0])
+            .map_err(StoreError::from)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(true)
+    }
+
+    /// Forgets the messages [`Store::hold_outbox`] held before `before`
+    /// (Unix seconds): their delete stands. Returns how many went. Takes
+    /// the write lock only when there is one to purge.
+    pub fn purge_deleted_outbox(&self, before: i64) -> Result<usize, StoreError> {
+        let any: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox_deleted WHERE deleted_at < ?1)",
+            params![before],
+            |r| r.get(0),
+        )?;
+        if !any {
+            return Ok(0);
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM outbox_deleted WHERE deleted_at < ?1",
+            params![before],
+        )?)
     }
 
     /// Sets the state directly; for tests and recovery only.

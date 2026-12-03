@@ -50,6 +50,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0042_orphan_hide_age.sql"),
     include_str!("../migrations/0043_invite_replies.sql"),
     include_str!("../migrations/0044_notice_ack.sql"),
+    include_str!("../migrations/0045_outbox_deleted.sql"),
 ];
 
 /// The first line of a migration that rebuilds a table others reference

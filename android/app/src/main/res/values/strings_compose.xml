@@ -7,4 +7,10 @@
     <string name="undo_send_failed">Couldn’t take the message back. It will be sent.</string>
     <!-- Outbox row button: sends a message that is waiting to be tried again, without waiting (#1307). -->
     <string name="outbox_send_now">Send now</string>
+    <!-- Snackbar after Delete in the Outbox, shown with Undo; the message is held, unsent, until it ends (#1364). -->
+    <string name="outbox_deleted">Message deleted</string>
+    <!-- Undo for an Outbox Delete came too late: the message stays deleted (#1364). -->
+    <string name="outbox_delete_too_late">Too late to undo. The message stays deleted.</string>
+    <!-- Delete tapped on an Outbox message that started sending meanwhile: it can't be deleted now (#1364). -->
+    <string name="outbox_already_sending">This message is being sent now, so it can’t be deleted.</string>
 </resources>

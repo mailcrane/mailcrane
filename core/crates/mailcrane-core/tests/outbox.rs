@@ -278,7 +278,10 @@ async fn a_claimed_message_is_never_sent_twice() {
     );
     assert!(s.smtp.sent().await.is_empty());
     // And it can't be deleted while being sent.
-    assert!(matches!(delete(&s.store, id), Err(OutboxError::NotFound)));
+    assert!(matches!(
+        delete(&s.store, id, NOW),
+        Err(OutboxError::NotFound)
+    ));
 }
 
 async fn imap_with_sent(message_id: Option<&str>) -> FakeImap {
@@ -359,7 +362,10 @@ async fn a_failed_message_can_be_edited_as_a_draft_or_deleted() {
 
     let other = enqueue(&s.store, &draft(&s, "Bin me"), 0, NOW).expect("queued");
     assert_eq!(
-        delete(&s.store, other).expect("deleted").fields.subject,
+        delete(&s.store, other, NOW)
+            .expect("deleted")
+            .fields
+            .subject,
         "Bin me"
     );
     assert!(s.store.list_outbox(s.account).expect("list").is_empty());
@@ -844,4 +850,101 @@ async fn the_network_coming_back_restarts_the_back_off_of_a_message_already_due(
     assert_eq!(network_back(&s.store, back).expect("reset"), 0);
     let report = send_due_at(&s, back).await;
     assert_eq!(report.next_attempt_at, Some(back + 30));
+}
+
+/// #1364: a message held after Delete, every send path tried on it.
+#[tokio::test]
+async fn a_deleted_message_is_never_sent_by_any_path_while_held() {
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Deleted"), 0, NOW).expect("queued");
+    // It failed offline once, so network_back and Send now would pick it up.
+    let due = back_off_offline(&s, id).await;
+    s.smtp.set_down(false);
+    let drafts = s.store.list_drafts(s.account).expect("drafts").len();
+    delete(&s.store, id, due).expect("deleted");
+
+    assert_eq!(network_back(&s.store, due).expect("network back"), 0);
+    assert!(matches!(
+        send_now(&s.store, id, due),
+        Err(OutboxError::NotFound)
+    ));
+    assert!(matches!(
+        retry(&s.store, id, due),
+        Err(OutboxError::NotFound)
+    ));
+    assert_eq!(
+        send_one(&s.store, &s.secrets, id, &options(&s), due)
+            .await
+            .expect("send"),
+        None
+    );
+    let report = send_due_at(&s, due).await;
+    assert_eq!((report.sent, report.remaining), (0, 0));
+    assert_eq!(report.next_attempt_at, None);
+    assert!(s.smtp.sent().await.is_empty(), "no SMTP submission");
+    // Edit and Undo send make no draft from it.
+    assert!(matches!(
+        edit(&s.store, id, due),
+        Err(OutboxError::NotFound)
+    ));
+    assert!(matches!(
+        undo_send(&s.store, id, due),
+        Ok(None) | Err(OutboxError::NotFound)
+    ));
+    assert_eq!(
+        s.store.list_drafts(s.account).expect("drafts").len(),
+        drafts
+    );
+}
+
+#[tokio::test]
+async fn undo_delete_puts_it_back_as_it_was_and_it_goes_once() {
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Kept"), 0, NOW).expect("queued");
+    let due = back_off_offline(&s, id).await;
+    s.smtp.set_down(false);
+    let before = state(&s, id);
+    delete(&s.store, id, due).expect("deleted");
+    assert!(undo_delete(&s.store, id, due + DELETE_HOLD_SECS).expect("undo"));
+    assert_eq!(state(&s, id), before, "same id, state, attempts and times");
+    assert!(!undo_delete(&s.store, id, due).expect("undo"), "only once");
+
+    let report = send_due_at(&s, due).await;
+    assert_eq!((report.sent, report.remaining), (1, 0));
+    assert_eq!(s.smtp.sent().await.len(), 1);
+}
+
+#[tokio::test]
+async fn once_the_hold_ends_the_send_pass_purges_it_and_undo_is_too_late() {
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Gone"), 0, NOW).expect("queued");
+    delete(&s.store, id, NOW).expect("deleted");
+    let later = NOW + DELETE_HOLD_SECS + 1;
+    send_due_at(&s, later).await;
+    // Purged: even a generous clock can't bring it back.
+    assert!(!undo_delete(&s.store, id, NOW).expect("undo"));
+    assert!(s.store.get_outbox(id).expect("read").is_none());
+    assert!(s.smtp.sent().await.is_empty());
+    // Within the hold, the send pass leaves it to Undo.
+    let kept = enqueue(&s.store, &draft(&s, "Kept"), 0, NOW).expect("queued");
+    delete(&s.store, kept, NOW).expect("deleted");
+    send_due_at(&s, NOW + DELETE_HOLD_SECS).await;
+    assert!(undo_delete(&s.store, kept, NOW + DELETE_HOLD_SECS).expect("undo"));
+}
+
+#[tokio::test]
+async fn a_sent_message_whose_copy_failed_comes_back_sent_and_is_not_sent_again() {
+    let s = setup(&[]).await;
+    let id = enqueue(&s.store, &draft(&s, "Sent"), 0, NOW).expect("queued");
+    send_due_at(&s, NOW).await;
+    s.store
+        .set_sent_copy(id, SentCopy::Failed)
+        .expect("copy failed");
+    let before = state(&s, id);
+    assert_eq!(before.state, OutboxState::Sent);
+    delete(&s.store, id, NOW + 1).expect("deleted");
+    assert!(undo_delete(&s.store, id, NOW + 2).expect("undo"));
+    assert_eq!(state(&s, id), before);
+    send_due_at(&s, NOW + 3_600).await;
+    assert_eq!(s.smtp.sent().await.len(), 1, "sent once, before the delete");
 }

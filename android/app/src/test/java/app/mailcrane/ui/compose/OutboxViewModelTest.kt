@@ -11,7 +11,9 @@ import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.RecipientInput
 import app.mailcrane.core.ReplyKind
 import app.mailcrane.core.SendResult
+import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.core.UndoSendOutcome
+import app.mailcrane.ui.messagelist.TestUndoClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -22,6 +24,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -31,9 +34,10 @@ private fun entry(
     state: OutboxEntryState,
     error: String? = null,
     attempts: UInt = 0u,
-) = OutboxEntry(id, "bob@example.net", "Subject $id", state, error, attempts, 0, null, null, false)
+    sendAt: Long? = null,
+) = OutboxEntry(id, "bob@example.net", "Subject $id", state, error, attempts, 0, sendAt, null, false)
 
-private class FakeOutboxCore : ComposeCore {
+internal class FakeOutboxCore : ComposeCore {
     val entries = mutableListOf(entry(1, OutboxEntryState.FAILED, "refused", 1u), entry(2, OutboxEntryState.QUEUED))
     val calls = mutableListOf<String>()
     var reads = 0
@@ -61,9 +65,32 @@ private class FakeOutboxCore : ComposeCore {
         calls += "send now $outboxId"
     }
 
+    // Held after Delete, as the core holds them, until Undo puts them back (#1364).
+    val held = mutableMapOf<Long, OutboxEntry>()
+
+    // When set, the row is claimed by the sender just before Delete reaches the core (#1364).
+    var claimedBeforeDelete: Long? = null
+
     override suspend fun deleteOutbox(outboxId: Long) {
         if (outboxId == 99L) throw OutboxFailure.NotFound()
-        entries.removeAll { it.id == outboxId }
+        if (outboxId == claimedBeforeDelete) {
+            val i = entries.indexOfFirst { it.id == outboxId }
+            entries[i] = entries[i].copy(state = OutboxEntryState.SENDING)
+            throw OutboxFailure.NotFound()
+        }
+        val i = entries.indexOfFirst { it.id == outboxId }
+        held[outboxId] = entries.removeAt(i)
+    }
+
+    override suspend fun undoDeleteOutbox(
+        outboxId: Long,
+        sendAt: Long?,
+    ): Boolean {
+        calls += "undo delete $outboxId at $sendAt"
+        val entry = held.remove(outboxId) ?: return false
+        entries += entry
+        entries.sortBy { it.id }
+        return true
     }
 
     override suspend fun editOutbox(outboxId: Long): Long {
@@ -150,7 +177,7 @@ class OutboxViewModelTest {
     @Test
     fun listsRetriesEditsAndDeletes() {
         val core = FakeOutboxCore()
-        val vm = OutboxViewModel(core, emptyFlow(), 1)
+        val vm = OutboxViewModel(core, emptyFlow(), 1, TestUndoClock())
         vm.refresh()
         assertEquals(listOf(1L, 2L), vm.entries.value.map { it.id })
 
@@ -175,7 +202,7 @@ class OutboxViewModelTest {
         // #1358: the screen kept the list it had when opened while the sender sent and failed tries.
         val core = FakeOutboxCore()
         val changes = MutableSharedFlow<Long>(extraBufferCapacity = 8)
-        val vm = OutboxViewModel(core, changes, 1)
+        val vm = OutboxViewModel(core, changes, 1, TestUndoClock())
         vm.refresh()
         assertEquals(listOf(1L, 2L), vm.entries.value.map { it.id })
 
@@ -196,7 +223,7 @@ class OutboxViewModelTest {
         // #1358 review: a read that fails mid-send must not show an empty Outbox.
         val core = FakeOutboxCore()
         val changes = MutableSharedFlow<Long>(extraBufferCapacity = 8)
-        val vm = OutboxViewModel(core, changes, 1)
+        val vm = OutboxViewModel(core, changes, 1, TestUndoClock())
         vm.refresh()
         core.readFails = true
         changes.tryEmit(1)
@@ -207,7 +234,7 @@ class OutboxViewModelTest {
     fun anotherAccountsChangeIsIgnored() {
         val core = FakeOutboxCore()
         val changes = MutableSharedFlow<Long>(extraBufferCapacity = 8)
-        val vm = OutboxViewModel(core, changes, 1)
+        val vm = OutboxViewModel(core, changes, 1, TestUndoClock())
         vm.refresh()
         val reads = core.reads
         changes.tryEmit(2)
@@ -218,7 +245,7 @@ class OutboxViewModelTest {
     @Test
     fun theLatestReadWinsWhenReadsOverlap() {
         val core = FakeOutboxCore()
-        val vm = OutboxViewModel(core, emptyFlow(), 1)
+        val vm = OutboxViewModel(core, emptyFlow(), 1, TestUndoClock())
         val old = listOf(entry(7, OutboxEntryState.QUEUED))
         val slow = CompletableDeferred<List<OutboxEntry>>()
         core.slowRead = slow
@@ -227,6 +254,119 @@ class OutboxViewModelTest {
         assertEquals(listOf(1L, 2L), vm.entries.value.map { it.id })
         slow.complete(old) // the older read finishes last and must not win
         assertEquals(listOf(1L, 2L), vm.entries.value.map { it.id })
+    }
+
+    @Test
+    fun deleteHidesTheRowAndUndoInTheWindowBringsItBackOnce() {
+        // #1364: Delete removed a written message for good, with no Undo.
+        val core = FakeOutboxCore()
+        val clock = TestUndoClock(1_000)
+        val vm = OutboxViewModel(core, emptyFlow(), 1, clock)
+        vm.refresh()
+        val before = vm.entries.value
+
+        vm.delete(2)
+        assertEquals(listOf(1L), vm.entries.value.map { it.id })
+        val offer = vm.undo.value!!
+        assertEquals(OutboxUndoOffer(2, 1_000, null), offer)
+
+        clock.now = 1_000 + UNDO_WINDOW_MS - 1
+        assertEquals(1L, vm.undoTimeLeft(offer))
+        vm.undoOnce(offer)
+        // The tap's click and the snackbar's coroutine both ask (#1135): one restore.
+        vm.undoOnce(offer)
+        assertEquals(listOf("undo delete 2 at null"), core.calls)
+        assertEquals(before, vm.entries.value)
+        assertNull(vm.undo.value)
+        assertTrue(
+            vm.notices.items.value
+                .isEmpty(),
+        )
+    }
+
+    @Test
+    fun undoAfterTheWindowDoesNotReachTheCore() {
+        val core = FakeOutboxCore()
+        val clock = TestUndoClock(1_000)
+        val vm = OutboxViewModel(core, emptyFlow(), 1, clock)
+        vm.refresh()
+        vm.delete(2)
+        val offer = vm.undo.value!!
+        clock.now = 1_000 + UNDO_WINDOW_MS
+        vm.undoOnce(offer)
+        assertTrue(core.calls.isEmpty())
+        assertEquals(listOf(1L), vm.entries.value.map { it.id })
+        assertEquals(
+            listOf(app.mailcrane.R.string.outbox_delete_too_late),
+            vm.notices.items.value
+                .map { it.value },
+        )
+    }
+
+    @Test
+    fun aLateCoreUndoSaysSoAndTheDeleteStands() {
+        val core = FakeOutboxCore()
+        val vm = OutboxViewModel(core, emptyFlow(), 1, TestUndoClock(1_000))
+        vm.refresh()
+        vm.delete(2)
+        core.held.clear() // purged meanwhile
+        vm.undoOnce(vm.undo.value!!)
+        assertEquals(listOf(1L), vm.entries.value.map { it.id })
+        assertEquals(
+            listOf(app.mailcrane.R.string.outbox_delete_too_late),
+            vm.notices.items.value
+                .map { it.value },
+        )
+    }
+
+    @Test
+    fun aSecondDeleteReplacesTheFirstOffer() {
+        val core = FakeOutboxCore()
+        val clock = TestUndoClock(1_000)
+        val vm = OutboxViewModel(core, emptyFlow(), 1, clock)
+        vm.refresh()
+        vm.delete(1)
+        clock.now = 2_000
+        vm.delete(2)
+        assertEquals(OutboxUndoOffer(2, 2_000, null), vm.undo.value)
+        assertTrue(vm.entries.value.isEmpty())
+        vm.undoOnce(vm.undo.value!!)
+        // Only the second comes back; the first delete stands.
+        assertEquals(listOf(2L), vm.entries.value.map { it.id })
+        assertEquals(listOf("undo delete 2 at null"), core.calls)
+    }
+
+    @Test
+    fun aScheduledMessageComesBackWithItsTime() {
+        val core = FakeOutboxCore()
+        core.entries += entry(3, OutboxEntryState.QUEUED, sendAt = 1_900_000_000)
+        val vm = OutboxViewModel(core, emptyFlow(), 1, TestUndoClock(1_000))
+        vm.refresh()
+        vm.delete(3)
+        vm.undoOnce(vm.undo.value!!)
+        assertEquals(listOf("undo delete 3 at 1900000000"), core.calls)
+    }
+
+    @Test
+    fun aMessageBeingSentIsNotDeletedAndSaysSo() {
+        // The sender claimed it between the list and the tap: no Undo, a notice, and the row says Sending.
+        val core = FakeOutboxCore()
+        core.claimedBeforeDelete = 2
+        val vm = OutboxViewModel(core, emptyFlow(), 1, TestUndoClock(1_000))
+        vm.refresh()
+        vm.delete(2)
+        assertNull(vm.undo.value)
+        assertEquals(
+            OutboxEntryState.SENDING,
+            vm.entries.value
+                .single { it.id == 2L }
+                .state,
+        )
+        assertEquals(
+            listOf(app.mailcrane.R.string.outbox_already_sending),
+            vm.notices.items.value
+                .map { it.value },
+        )
     }
 
     @Test

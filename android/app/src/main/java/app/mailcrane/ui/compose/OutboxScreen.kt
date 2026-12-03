@@ -13,13 +13,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,7 +36,16 @@ import app.mailcrane.core.ComposeCore
 import app.mailcrane.core.OutboxEntry
 import app.mailcrane.core.OutboxEntryState
 import app.mailcrane.core.ScheduledBy
+import app.mailcrane.core.UNDO_WINDOW_MS
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.MailcraneTopBar
+import app.mailcrane.ui.components.PendingEvents
+import app.mailcrane.ui.components.RecentKeys
+import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.UndoSnackbarHost
+import app.mailcrane.ui.components.dismissShownUndo
+import app.mailcrane.ui.components.followUndoOffers
+import app.mailcrane.ui.components.showUndo
 import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.work.OutboxChangeFlow
 import dagger.assisted.Assisted
@@ -46,7 +58,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
+
+/**
+ * Undo for an Outbox Delete (#1364): message [outboxId], deleted at [offeredAt] on the [UndoClock]. [sendAt] is its
+ * scheduled time, if any, so the restored message still goes out then.
+ */
+data class OutboxUndoOffer(
+    val outboxId: Long,
+    val offeredAt: Long,
+    val sendAt: Long?,
+)
 
 /** The outbox of one account: unsent messages, with Retry (or Send now), Edit and Delete. */
 @HiltViewModel(assistedFactory = OutboxViewModel.Factory::class)
@@ -56,6 +80,7 @@ class OutboxViewModel
         private val core: ComposeCore,
         @OutboxChangeFlow changes: Flow<@JvmSuppressWildcards Long>,
         @Assisted private val accountId: Long,
+        private val clock: UndoClock,
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -68,6 +93,21 @@ class OutboxViewModel
         // Reads started so far, on the main thread only: a read that finishes after a newer one started
         // is dropped, so overlapping reads never leave an older list on screen (#1358).
         private var reads = 0L
+
+        // Rows whose Delete is still on its way to the core, on the main thread only: a read that finishes
+        // meanwhile doesn't bring the row back for a moment (#1364).
+        private val deleting = mutableSetOf<Long>()
+
+        private val _undo = MutableStateFlow<OutboxUndoOffer?>(null)
+
+        /** The Undo on offer for the last Delete, if any; a newer Delete replaces it, and the older one stands. */
+        val undo: StateFlow<OutboxUndoOffer?> = _undo.asStateFlow()
+
+        /** One-off messages, as string resources, held until shown (#1149). */
+        val notices = PendingEvents<Int>()
+
+        // The tap's click and the snackbar's coroutine both ask; only the first runs (#1135).
+        private val undone = RecentKeys<OutboxUndoOffer>()
 
         init {
             // The senders' attempts and Sent-copy saves change the queue while the screen is open (#1358).
@@ -82,14 +122,64 @@ class OutboxViewModel
             val read = ++reads
             // A failed read (the database busy mid-send, say) keeps the list shown: never a false empty Outbox.
             val list = quietly(null) { core.listOutbox(accountId) } ?: return
-            if (read == reads) _entries.value = list
+            if (read == reads) _entries.value = list.filterNot { it.id in deleting }
         }
 
         fun retry(id: Long) = act { core.retryOutbox(id) }
 
         fun sendNow(id: Long) = act { core.sendOutboxNow(id) }
 
-        fun delete(id: Long) = act { core.deleteOutbox(id) }
+        /**
+         * Delete with Undo (#1364): the row goes at once, and the core holds the message, where nothing sends it,
+         * for the Undo window. One being sent can't be deleted: no Undo then, but a notice saying so.
+         */
+        fun delete(id: Long) {
+            val entry = _entries.value.firstOrNull { it.id == id }
+            // The window runs from the tap (#656).
+            val offeredAt = clock.now()
+            deleting += id
+            _entries.update { list -> list.filterNot { it.id == id } }
+            viewModelScope.launch {
+                val deleted =
+                    quietly(false) {
+                        core.deleteOutbox(id)
+                        true
+                    }
+                deleting -= id
+                if (deleted) _undo.value = OutboxUndoOffer(id, offeredAt, entry?.sendAt)
+                load()
+                if (!deleted && _entries.value.any { it.id == id && it.state == OutboxEntryState.SENDING }) {
+                    notices.post(R.string.outbox_already_sending)
+                }
+            }
+        }
+
+        /** What is left of [offer]'s Undo window. */
+        fun undoTimeLeft(offer: OutboxUndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
+
+        /** [offer] has been handled, Undo or not: no screen shows it again. */
+        fun offerDone(offer: OutboxUndoOffer) {
+            _undo.compareAndSet(offer, null)
+        }
+
+        /**
+         * Undo for [offer], once however often it's asked: by the tap's click, so a rotation in the same frame
+         * can't lose it, and by the snackbar's coroutine (#1135). Not once its window has passed: the delete
+         * stands then, and a notice says so.
+         */
+        fun undoOnce(offer: OutboxUndoOffer) {
+            if (!undone.add(offer)) return
+            offerDone(offer)
+            if (undoTimeLeft(offer) <= 0) {
+                notices.post(R.string.outbox_delete_too_late)
+                return
+            }
+            viewModelScope.launch {
+                val restored = quietly(false) { core.undoDeleteOutbox(offer.outboxId, offer.sendAt) }
+                if (!restored) notices.post(R.string.outbox_delete_too_late)
+                load()
+            }
+        }
 
         /** Takes the message out of the outbox as a draft; [onDraft] gets the draft id. */
         fun edit(
@@ -137,6 +227,29 @@ fun OutboxScreen(
 ) {
     LaunchedEffect(viewModel) { viewModel.refresh() }
     val entries by viewModel.entries.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val resources = LocalResources.current
+    // Held until shown, and shown again by the next screen if a rotation cuts one short (#1149).
+    CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
+    // The newest offer only, for what is left of its own window, so a rotation keeps it (#656, #1364).
+    LaunchedEffect(viewModel) {
+        followUndoOffers(
+            offers = viewModel.undo,
+            timeLeft = viewModel::undoTimeLeft,
+            show = { offer, timeLeft ->
+                snackbar.showUndo(
+                    resources.getString(R.string.outbox_deleted),
+                    resources.getString(R.string.undo_send_undo),
+                    timeLeft,
+                    offer,
+                )
+            },
+            // Once per offer: the tap's click may have undone it already (#1135).
+            onUndo = viewModel::undoOnce,
+            onDone = viewModel::offerDone,
+            dismissShowing = snackbar::dismissShownUndo,
+        )
+    }
     OutboxContent(
         entries = entries,
         onRetry = viewModel::retry,
@@ -144,6 +257,8 @@ fun OutboxScreen(
         onEdit = { viewModel.edit(it, onEdit) },
         onDelete = viewModel::delete,
         onBack = onBack,
+        snackbar = snackbar,
+        onUndoTapped = { (it as? OutboxUndoOffer)?.let(viewModel::undoOnce) },
     )
 }
 
@@ -156,8 +271,11 @@ fun OutboxContent(
     onEdit: (Long) -> Unit,
     onDelete: (Long) -> Unit,
     onBack: () -> Unit,
+    snackbar: SnackbarHostState = remember { SnackbarHostState() },
+    onUndoTapped: (Any) -> Unit = {},
 ) {
     Scaffold(
+        snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped) },
         topBar = {
             MailcraneTopBar(
                 title = { Text(stringResource(R.string.outbox_title)) },
