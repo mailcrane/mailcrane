@@ -122,6 +122,10 @@ jobs:
           token: ${{ steps.app.outputs.token || github.token }}
 
       - name: Update ROADMAP.md from the issues
+        env:
+          # The script reads the issues with `gh issue list`, which needs a
+          # token (#1374). The built-in one is enough to read (issues: read).
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/sync_roadmap.py
 
       - name: Open, refresh or close the sync PR
