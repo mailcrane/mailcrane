@@ -115,6 +115,8 @@ private class FakeSendCore : ComposeCore {
 
     override suspend fun retryOutbox(outboxId: Long) = Unit
 
+    override suspend fun sendOutboxNow(outboxId: Long) = Unit
+
     override suspend fun deleteOutbox(outboxId: Long) = Unit
 
     override suspend fun editOutbox(outboxId: Long): Long = 0

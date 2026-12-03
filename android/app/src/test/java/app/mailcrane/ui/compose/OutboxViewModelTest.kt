@@ -28,7 +28,7 @@ private fun entry(
     state: OutboxEntryState,
     error: String? = null,
     attempts: UInt = 0u,
-) = OutboxEntry(id, "bob@example.net", "Subject $id", state, error, attempts, 0, null, null)
+) = OutboxEntry(id, "bob@example.net", "Subject $id", state, error, attempts, 0, null, null, false)
 
 private class FakeOutboxCore : ComposeCore {
     val entries = mutableListOf(entry(1, OutboxEntryState.FAILED, "refused", 1u), entry(2, OutboxEntryState.QUEUED))
@@ -38,6 +38,10 @@ private class FakeOutboxCore : ComposeCore {
 
     override suspend fun retryOutbox(outboxId: Long) {
         calls += "retry $outboxId"
+    }
+
+    override suspend fun sendOutboxNow(outboxId: Long) {
+        calls += "send now $outboxId"
     }
 
     override suspend fun deleteOutbox(outboxId: Long) {
@@ -135,6 +139,9 @@ class OutboxViewModelTest {
 
         vm.retry(1)
         assertEquals(listOf("retry 1"), core.calls)
+        // Send now has its own call (#1307 review): it never queues a message being sent again.
+        vm.sendNow(2)
+        assertEquals(listOf("retry 1", "send now 2"), core.calls)
 
         var draft: Long? = null
         vm.edit(1) { draft = it }

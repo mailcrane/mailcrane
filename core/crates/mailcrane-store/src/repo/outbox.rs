@@ -573,6 +573,51 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Makes queued message `id` due now, its back-off starting again
+    /// (#1307: Send now), if it is waiting for its next try after a failed
+    /// one. Never a message being sent (#1307 review: that would hide it
+    /// from start-up recovery), one never tried, one already due, one
+    /// whose scheduled time is still ahead, or one whose last error is
+    /// `keep_error` (waiting for the user to sign in again). Returns
+    /// whether it was changed.
+    pub fn outbox_due_now(
+        &self,
+        id: OutboxId,
+        keep_error: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET attempts = 0, next_attempt_at = ?2 \
+             WHERE id = ?1 AND state = 'queued' AND attempts > 0 \
+             AND next_attempt_at > ?2 AND not_before <= ?2 AND last_error IS NOT ?3",
+            params![id.0, now, keep_error],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Makes every queued message whose last try failed to reach the
+    /// server (`last_error` one of `connection_errors`) due now, if it
+    /// isn't already, and starts its back-off again (#1307: the network
+    /// came back). `not_before` still holds a scheduled message back.
+    /// Returns how many changed: made due, or due already with their
+    /// back-off reset.
+    pub fn outbox_due_now_after(
+        &self,
+        connection_errors: &[&str],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        let mut changed = 0;
+        for code in connection_errors {
+            changed += self.conn.execute(
+                "UPDATE outbox SET attempts = 0, next_attempt_at = min(next_attempt_at, ?1) \
+                 WHERE state = 'queued' AND last_error = ?2 \
+                 AND (attempts > 0 OR next_attempt_at > ?1)",
+                params![now, code],
+            )?;
+        }
+        Ok(changed)
+    }
+
     /// Turns outbox message `id` back into a draft in one transaction
     /// (#1151): the row goes and the draft comes, or neither does. `draft`
     /// gives the draft's fields and fresh Message-ID from the message; an

@@ -59,6 +59,9 @@ pub struct OutboxEntry {
     pub send_at: Option<i64>,
     /// For a scheduled message: who sends it.
     pub scheduled_by: Option<ScheduledBy>,
+    /// Whether to offer Send now (`send_outbox_now`): queued and waiting for
+    /// its next try after a failed one (#1307).
+    pub can_send_now: bool,
 }
 
 /// Why an outbox call failed.
@@ -358,6 +361,7 @@ pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>,
     let list = open(&db_path)?
         .list_outbox(AccountId(account_id))
         .map_err(|_| OutboxFailure::Storage)?;
+    let now = now();
     Ok(list
         .into_iter()
         .filter_map(|m| {
@@ -371,7 +375,9 @@ pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>,
                 }
                 OutboxState::Sent => return None,
             };
+            let can_send_now = outbox::can_send_now(&m, now);
             Some(OutboxEntry {
+                can_send_now,
                 id: m.id.0,
                 to: one_line(
                     &m.fields
@@ -409,6 +415,29 @@ pub fn outbox_accounts(db_path: String) -> Result<Vec<i64>, OutboxFailure> {
         .into_iter()
         .map(|a| a.0)
         .collect())
+}
+
+/// The device's connection came back (#1307): makes every message
+/// waiting out a retry delay because the server couldn't be reached due
+/// now, so the next `send_outbox` sends it. Call before waking the
+/// senders. Returns how many messages it made due.
+#[uniffi::export]
+pub fn outbox_network_back(db_path: String) -> Result<u32, OutboxFailure> {
+    let changed =
+        outbox::network_back(&open(&db_path)?, now()).map_err(|_| OutboxFailure::Storage)?;
+    Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+}
+
+/// Send now (#1307): makes a queued message waiting for its next try due
+/// now (`OutboxEntry.can_send_now`), then `send_outbox` sends it. Never a
+/// message being sent. `NotFound` if it isn't such a message any more.
+#[uniffi::export]
+pub fn send_outbox_now(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure> {
+    Ok(outbox::send_now(
+        &open(&db_path)?,
+        OutboxId(outbox_id),
+        now(),
+    )?)
 }
 
 /// Queues a failed message again, to be sent now (for a `NotSaved` one,

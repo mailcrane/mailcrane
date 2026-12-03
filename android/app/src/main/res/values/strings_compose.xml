@@ -5,4 +5,6 @@
     <string name="undo_send_kept_in_drafts">Unsent message kept in Drafts</string>
     <!-- Undo send couldn't take the message back; nothing changed and it stays queued (#1151). -->
     <string name="undo_send_failed">Couldn’t take the message back. It will be sent.</string>
+    <!-- Outbox row button: sends a message that is waiting to be tried again, without waiting (#1307). -->
+    <string name="outbox_send_now">Send now</string>
 </resources>

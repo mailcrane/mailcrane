@@ -110,6 +110,9 @@ async fn offline_send_is_queued_and_delivered_later() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].state, OutboxEntryState::Queued);
     assert_eq!(list[0].subject, "Later");
+    // Waiting for its next try: Send now is offered (#1307).
+    assert!(list[0].attempts > 0);
+    assert!(list[0].can_send_now);
     assert_eq!(outbox_accounts(s.db_path.clone()), Ok(vec![s.account]));
 
     s.smtp.set_down(false);
@@ -127,6 +130,42 @@ async fn offline_send_is_queued_and_delivered_later() {
     assert!(outbox_accounts(s.db_path.clone())
         .expect("accounts")
         .is_empty());
+}
+
+#[tokio::test]
+async fn network_back_makes_a_message_queued_offline_due_and_send_now_sends_one() {
+    // #1307: the app's network callback and the Outbox row's Send now.
+    let s = setup(&[]).await;
+    s.smtp.set_down(true);
+    for subject in ["Back", "Now"] {
+        let result = send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, subject), &options(&s))
+            .await
+            .expect("queued");
+        assert!(result.queued);
+    }
+    let list = list_outbox(s.db_path.clone(), s.account).expect("list");
+    let id = |subject: &str| list.iter().find(|e| e.subject == subject).expect("row").id;
+    // Send now on one: due, back-off reset, nothing to offer any more.
+    assert_eq!(send_outbox_now(s.db_path.clone(), id("Now")), Ok(()));
+    assert_eq!(
+        send_outbox_now(s.db_path.clone(), id("Now")),
+        Err(OutboxFailure::NotFound)
+    );
+    // The network comes back: the other is due too. The one already due
+    // with no failed try behind it isn't counted.
+    assert_eq!(outbox_network_back(s.db_path.clone()), Ok(1));
+    let list = list_outbox(s.db_path.clone(), s.account).expect("list");
+    assert!(list
+        .iter()
+        .all(|e| e.state == OutboxEntryState::Queued && e.attempts == 0 && !e.can_send_now));
+    assert_eq!(outbox_network_back(s.db_path.clone()), Ok(0));
+
+    s.smtp.set_down(false);
+    let status = send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("sent");
+    assert_eq!(status.remaining, 0);
+    assert_eq!(s.smtp.sent().await.len(), 2);
 }
 
 #[tokio::test]

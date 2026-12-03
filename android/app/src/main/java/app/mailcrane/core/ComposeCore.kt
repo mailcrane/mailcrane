@@ -84,6 +84,9 @@ interface ComposeCore {
     /** Queues a failed message again. @throws OutboxFailure */
     suspend fun retryOutbox(outboxId: Long)
 
+    /** Send now (#1307): sends a queued message waiting for its next try now. @throws OutboxFailure */
+    suspend fun sendOutboxNow(outboxId: Long)
+
     /** Removes a message from the outbox. @throws OutboxFailure */
     suspend fun deleteOutbox(outboxId: Long)
 
@@ -264,6 +267,15 @@ class UniffiComposeCore(
     override suspend fun retryOutbox(outboxId: Long) {
         withContext(io) { app.mailcrane.core.retryOutbox(dbPath, outboxId) }
         outbox?.kickAll()
+    }
+
+    override suspend fun sendOutboxNow(outboxId: Long) {
+        try {
+            withContext(io) { app.mailcrane.core.sendOutboxNow(dbPath, outboxId) }
+        } finally {
+            // Also when it's NotFound because its next try came due meanwhile: it should go now all the same.
+            outbox?.kickAll()
+        }
     }
 
     override suspend fun deleteOutbox(outboxId: Long) =

@@ -45,7 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-/** The outbox of one account: unsent messages, with Retry, Edit and Delete. */
+/** The outbox of one account: unsent messages, with Retry (or Send now), Edit and Delete. */
 @HiltViewModel(assistedFactory = OutboxViewModel.Factory::class)
 class OutboxViewModel
     @AssistedInject
@@ -66,6 +66,8 @@ class OutboxViewModel
         }
 
         fun retry(id: Long) = act { core.retryOutbox(id) }
+
+        fun sendNow(id: Long) = act { core.sendOutboxNow(id) }
 
         fun delete(id: Long) = act { core.deleteOutbox(id) }
 
@@ -118,6 +120,7 @@ fun OutboxScreen(
     OutboxContent(
         entries = entries,
         onRetry = viewModel::retry,
+        onSendNow = viewModel::sendNow,
         onEdit = { viewModel.edit(it, onEdit) },
         onDelete = viewModel::delete,
         onBack = onBack,
@@ -129,6 +132,7 @@ fun OutboxScreen(
 fun OutboxContent(
     entries: List<OutboxEntry>,
     onRetry: (Long) -> Unit,
+    onSendNow: (Long) -> Unit,
     onEdit: (Long) -> Unit,
     onDelete: (Long) -> Unit,
     onBack: () -> Unit,
@@ -155,7 +159,7 @@ fun OutboxContent(
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(padding), flingBehavior = tapThroughFling()) {
                 items(items = entries, key = { it.id }) { entry ->
-                    OutboxRow(entry, onRetry, onEdit, onDelete)
+                    OutboxRow(entry, onRetry, onSendNow, onEdit, onDelete)
                     HorizontalDivider()
                 }
             }
@@ -167,6 +171,7 @@ fun OutboxContent(
 private fun OutboxRow(
     entry: OutboxEntry,
     onRetry: (Long) -> Unit,
+    onSendNow: (Long) -> Unit,
     onEdit: (Long) -> Unit,
     onDelete: (Long) -> Unit,
 ) {
@@ -198,6 +203,9 @@ private fun OutboxRow(
             Row {
                 if (entry.state == OutboxEntryState.FAILED || entry.state == OutboxEntryState.NOT_SAVED) {
                     TextButton(onClick = { onRetry(entry.id) }) { Text(stringResource(R.string.outbox_retry)) }
+                }
+                if (entry.canSendNow) {
+                    TextButton(onClick = { onSendNow(entry.id) }) { Text(stringResource(R.string.outbox_send_now)) }
                 }
                 // A sent message can't be edited; it's only its copy that's missing.
                 if (entry.state != OutboxEntryState.NOT_SAVED) {
