@@ -1008,7 +1008,8 @@ pub fn save_folder_list(
         .filter(|f| f.details.role.is_none())
         .filter_map(|f| f.details.virtual_role)
     {
-        *gone_virtual.entry(kind).or_default() += 1;
+        let count = gone_virtual.entry(kind).or_default();
+        *count = count.saturating_add(1);
     }
     // Rename targets already taken by an earlier gone folder.
     let mut claimed: HashSet<String> = HashSet::new();

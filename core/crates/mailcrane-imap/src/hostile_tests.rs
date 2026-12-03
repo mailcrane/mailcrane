@@ -390,6 +390,33 @@ async fn a_header_batch_over_the_budget_is_fetched_in_halves() {
     session.noop().await.expect("the next command runs");
 }
 
+#[tokio::test]
+async fn a_server_that_answers_every_header_batch_over_the_limit_costs_a_few_commands() {
+    // #1285 review: halving stops after MAX_OVER_LIMIT answers over the
+    // limit, and the rest is skipped, not asked for one message at a time.
+    let limits = Limits {
+        max_line: 1024,
+        max_literal: 1024,
+        max_command_bytes: 1024 * 1024,
+    };
+    let mut script = Script::new();
+    for n in 1..=20 {
+        script = script
+            .literal(1, "BODY[HEADER]", 4096)
+            .text(&format!("A{n:04} OK done\r\n"));
+    }
+    // The NOOP after it: tag A0021 only if nothing more was asked for.
+    let (mut session, _) = script.text("A0021 OK done\r\n").session_with(limits);
+    let uids: Vec<u32> = (1..=64).collect();
+    let got = session.uid_fetch_headers(&uids).await.expect("fetched");
+    assert!(got.messages.is_empty());
+    let mut skipped: Vec<Option<u32>> = got.skipped.clone();
+    skipped.sort_unstable();
+    assert_eq!(skipped, uids.iter().map(|&u| Some(u)).collect::<Vec<_>>());
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
 // ---- #1285 and #1286: LIST ---------------------------------------------
 
 fn list_line(name: &str) -> String {

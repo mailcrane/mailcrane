@@ -60,6 +60,11 @@ fn label_index(keyword: &str) -> Option<usize> {
         .position(|l| l.eq_ignore_ascii_case(keyword))
 }
 
+/// How many answers over a limit one [`Session::uid_fetch_headers`] call
+/// reads past before it skips the rest (#1285 review): enough to single out
+/// one or two oversized messages in a batch of a few hundred by halving.
+const MAX_OVER_LIMIT: usize = 20;
+
 /// The result of fetching headers for a set of UIDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FetchedHeaders {
@@ -355,11 +360,23 @@ impl Session {
     /// over `max_literal`) is read past, and the batch is asked for again in
     /// halves (#1285 review): one message whose answer alone is over the
     /// limit is skipped, so the same batch can't stop the folder syncing.
+    /// After [`MAX_OVER_LIMIT`] such answers in one call, what is left is
+    /// skipped too, so a server that answers every request that way costs a
+    /// few commands, not one per message.
     pub async fn uid_fetch_headers(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
         let mut out = FetchedHeaders::default();
         // Halves still to fetch, the next one last: kept in the order asked.
         let mut pending: Vec<&[u32]> = vec![uids];
+        let mut over_limit = 0usize;
         while let Some(part) = pending.pop() {
+            if over_limit >= MAX_OVER_LIMIT {
+                tracing::warn!(
+                    batch = part.len(),
+                    "skipped messages after too many answers over the limit"
+                );
+                out.skipped.extend(part.iter().map(|&uid| Some(uid)));
+                continue;
+            }
             match self.uid_fetch_header_batch(part).await {
                 Ok(got) => {
                     out.messages.extend(got.messages);
@@ -367,6 +384,7 @@ impl Session {
                 }
                 // Not poisoned: the rest of the answer was read past.
                 Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
+                    over_limit = over_limit.saturating_add(1);
                     if let [only] = part {
                         tracing::warn!(
                             uid = only,
@@ -482,9 +500,10 @@ impl Session {
             // response count. Nothing of the batch is returned, as for any
             // body over the limit, so the caller counts the batch as tried
             // instead of asking for it again. The rest of the answer was
-            // read past, so the session can go on; if that failed, it is
-            // poisoned, and refuses further commands (#1285 review).
-            Err(ImapError::ResponseTooLarge) => {
+            // read past, so the session can go on; if that failed, the
+            // error is returned and the batch isn't counted as tried
+            // (#1285 review).
+            Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
                 tracing::warn!(
                     batch = uids.len(),
                     "prefetch answer over a limit; batch skipped"
