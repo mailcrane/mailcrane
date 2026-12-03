@@ -28,6 +28,7 @@ import app.mailcrane.core.WokenMessage
 import app.mailcrane.core.databasePath
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -39,22 +40,71 @@ import javax.inject.Singleton
  * is in the background or closed.
  */
 @Singleton
-class SnoozeWaker
+class SnoozeWaker internal constructor(
+    private val core: MailboxCore,
+    private val notify: (List<WokenMessage>) -> Unit,
+    private val schedule: (Long?) -> Unit,
+) {
     @Inject
     constructor(
-        @ApplicationContext private val context: Context,
-        private val core: MailboxCore,
-    ) {
-        /** Wakes what's due, notifies, and schedules the background job for the next wake time. */
-        suspend fun wake() {
-            try {
-                SnoozeNotifier.notify(context, core.wakeDueSnoozes())
-                SnoozeWorker.scheduleAt(context, core.nextSnoozeWake())
-            } catch (_: SnoozeFailure) {
-                // The database failed; the next tick tries again.
-            }
+        @ApplicationContext context: Context,
+        core: MailboxCore,
+    ) : this(
+        core,
+        { SnoozeNotifier.notify(context, it) },
+        { SnoozeWorker.scheduleAt(context, it) },
+    )
+
+    /** Wakes what's due, notifies, and schedules the background job for the next wake time. */
+    suspend fun wake() {
+        try {
+            notifyAndAck(core.wakeDueSnoozes(), notify, core::ackWokenSnoozes)
+            schedule(core.nextSnoozeWake())
+        } catch (_: SnoozeFailure) {
+            // The database failed; the next tick tries again.
         }
     }
+}
+
+/**
+ * Posts [woken] with [notify], then acknowledges them with [ack] (#1350). Cancelled before the ack,
+ * nothing is acknowledged and the next wake returns them again; only the short ack is
+ * non-cancellable.
+ */
+internal suspend fun notifyAndAck(
+    woken: List<WokenMessage>,
+    notify: (List<WokenMessage>) -> Unit,
+    ack: suspend (List<Long>) -> Unit,
+) {
+    if (woken.isEmpty()) return
+    notify(woken)
+    withContext(NonCancellable) {
+        try {
+            ack(woken.map { it.noticeId })
+        } catch (_: SnoozeFailure) {
+            // The database failed; they come back on a later wake, at most twice more.
+        }
+    }
+}
+
+/**
+ * [SnoozeWorker]'s work: wakes with [wake], notifies and acknowledges, then replays each woken
+ * account with [replay]. Returns how many actions are left to retry. @throws SnoozeFailure
+ */
+internal suspend fun wakeInBackground(
+    wake: suspend () -> List<WokenMessage>,
+    notify: (List<WokenMessage>) -> Unit,
+    ack: suspend (List<Long>) -> Unit,
+    replay: suspend (Long) -> UInt,
+): UInt {
+    val woken = wake()
+    notifyAndAck(woken, notify, ack)
+    var left = 0u
+    for (account in woken.map { it.accountId }.distinct()) {
+        left += replay(account)
+    }
+    return left
+}
 
 /** Wakes due snoozes in the background and moves the messages back on the server. */
 class SnoozeWorker(
@@ -65,17 +115,19 @@ class SnoozeWorker(
         withContext(Dispatchers.IO) {
             val engine = SyncEngine(databasePath(applicationContext), NoSnoozeEvents)
             try {
-                val woken = engine.wakeDueSnoozes()
-                SnoozeNotifier.notify(applicationContext, woken)
-                var left = 0u
-                for (account in woken.map { it.accountId }.distinct()) {
-                    left +=
-                        try {
-                            engine.replayActions(account)
-                        } catch (_: SyncFailure) {
-                            1u
-                        }
-                }
+                val left =
+                    wakeInBackground(
+                        wake = { engine.wakeDueSnoozes() },
+                        notify = { SnoozeNotifier.notify(applicationContext, it) },
+                        ack = { engine.ackWokenSnoozes(it) },
+                        replay = { account ->
+                            try {
+                                engine.replayActions(account)
+                            } catch (_: SyncFailure) {
+                                1u
+                            }
+                        },
+                    )
                 scheduleAt(applicationContext, engine.nextSnoozeWake())
                 // Offline: the messages are already back on this device; try the server move later.
                 if (left == 0u) Result.success() else Result.retry()

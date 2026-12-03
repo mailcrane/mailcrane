@@ -401,7 +401,7 @@ fn a_stop_that_runs_over_its_limit_keeps_a_new_start_from_opening_a_second_conne
 }
 
 #[test]
-fn new_mail_is_notified_once_through_background_sync() {
+fn new_mail_is_notified_until_acknowledged_through_background_sync() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -466,7 +466,13 @@ fn new_mail_is_notified_once_through_background_sync() {
     assert_eq!(got[0].account_id, account.0);
     assert_eq!(got[0].account_email, "me@example.org");
 
-    // Never again, even after another sync.
+    // Not acknowledged (the app died before posting it): the next sync
+    // returns it again, as does a plain take (#1350).
+    assert_eq!(engine.background_sync(60).as_ref(), Ok(&got));
+    assert_eq!(engine.take_new_mail().as_ref(), Ok(&got));
+    // Acknowledged: never again, even after another sync. Unknown ids are
+    // ignored.
+    assert_eq!(engine.ack_new_mail(vec![got[0].message_id, 99_999]), Ok(()));
     assert_eq!(engine.background_sync(60), Ok(vec![]));
     assert_eq!(engine.take_new_mail(), Ok(vec![]));
 

@@ -144,10 +144,17 @@ interface MailboxCore {
     ): String = query
 
     /**
-     * Wakes every snooze that is due and starts moving those messages back; returns them, once each,
-     * for a notification. @throws SnoozeFailure
+     * Wakes every snooze that is due and starts moving those messages back; returns every "back from
+     * snooze" notice not acknowledged yet, for a notification. Each comes back until
+     * [ackWokenSnoozes], at most 3 times (#1350). @throws SnoozeFailure
      */
     suspend fun wakeDueSnoozes(): List<WokenMessage> = emptyList()
+
+    /**
+     * Acknowledges "back from snooze" notices ([WokenMessage.noticeId]) once they are posted, or
+     * deliberately not: [wakeDueSnoozes] doesn't return them again. @throws SnoozeFailure
+     */
+    suspend fun ackWokenSnoozes(noticeIds: List<Long>) {}
 
     /** The Unified Inbox: every account's inbox, newest first (M4-01). */
     suspend fun listUnifiedInbox(
@@ -342,6 +349,8 @@ class UniffiMailboxCore(
     override suspend fun backgroundSync(deadlineSeconds: Int): List<NewMailNotification> =
         withContext(io) { engine.backgroundSync(deadlineSeconds.coerceAtLeast(1).toUInt()) }
 
+    override suspend fun ackNewMail(messageIds: List<Long>) = withContext(io) { engine.ackNewMail(messageIds) }
+
     override suspend fun applyAction(
         messageId: Long,
         action: MessageAction,
@@ -414,6 +423,8 @@ class UniffiMailboxCore(
         woken.map { it.accountId }.distinct().forEach { replaySoon(it) }
         return woken
     }
+
+    override suspend fun ackWokenSnoozes(noticeIds: List<Long>) = withContext(io) { engine.ackWokenSnoozes(noticeIds) }
 
     override suspend fun nextSnoozeWake(): Long? = withContext(io) { engine.nextSnoozeWake() }
 

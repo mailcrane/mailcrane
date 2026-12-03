@@ -571,6 +571,10 @@ impl Harness {
                  DROP TRIGGER outbox_invite_reply_state;
                  DROP TRIGGER outbox_invite_reply_deleted;
                  DROP TABLE invite_replies;
+                 DROP TABLE snooze_notices;
+                 DROP INDEX idx_notified_pending;
+                 ALTER TABLE notified DROP COLUMN acked;
+                 ALTER TABLE notified DROP COLUMN deliveries;
                  DROP INDEX idx_local_colour_hidden_folder;
                  ALTER TABLE folders DROP COLUMN synced_at;
                  ALTER TABLE local_colour_hidden RENAME TO hidden_kept_aside;

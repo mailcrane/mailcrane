@@ -12,6 +12,15 @@ use mailcrane_store::{MessageId, NewAccount, Security};
 use mailcrane_testkit::FakeImap;
 use std::time::Duration;
 
+/// Wakes what is due and acknowledges the notices, as the app does once it
+/// has posted them (#1350).
+fn wake_acked(store: &Store, now: i64) -> Vec<crate::snooze::Woken> {
+    let woken = wake_due(store, now, &Quiet).expect("wake");
+    let ids: Vec<i64> = woken.iter().map(|w| w.notice_id).collect();
+    crate::snooze::ack_woken(store, &ids).expect("ack");
+    woken
+}
+
 const USER: &str = "alice@example.org";
 const PASSWORD: &str = "s3cret-value";
 const NOW: i64 = 1_795_550_400;
@@ -112,7 +121,7 @@ async fn snoozed_and_due() -> (FakeImap, Store, AccountId) {
     snooze(&store, &shown(&store, inbox), WAKE, &Quiet).expect("snooze");
     Box::pin(run_sync(&imap, &store, account, NOW)).await;
     Box::pin(sync_all(&imap, &store, account)).await;
-    assert_eq!(wake_due(&store, WAKE + 60, &Quiet).expect("wake").len(), 1);
+    assert_eq!(wake_acked(&store, WAKE + 60).len(), 1);
     (imap, store, account)
 }
 

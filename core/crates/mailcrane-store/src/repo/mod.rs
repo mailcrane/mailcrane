@@ -30,7 +30,7 @@ pub use drafts::{
 };
 pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use jmap::{JmapRow, JmapUpserted, Protocol};
-pub use notify::NewMail;
+pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};
 pub use outbox::{
     NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
 };
@@ -49,7 +49,7 @@ pub use settings::{
 };
 pub use sign_in::{SignInMethod, SignInNeeded, SignInScope};
 pub use snooze::{
-    KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing,
+    KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen, SnoozeState, Snoozing,
 };
 pub use threads::{ThreadSummary, UnthreadedMessage};
 pub use trusted_images::{TrustKind, TrustedImageSender};

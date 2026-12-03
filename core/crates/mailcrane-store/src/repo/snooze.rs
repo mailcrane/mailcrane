@@ -1,6 +1,7 @@
 //! Snoozed messages (M4-06). See `migrations/0009_snooze.sql` for the states.
 
 use super::narrow;
+use super::notify::MAX_DELIVERIES;
 use crate::{AccountId, FolderId, MessageId, Store, StoreError};
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -37,6 +38,26 @@ impl SnoozeState {
             _ => return Err(StoreError::Corrupt { column: "state" }),
         })
     }
+}
+
+/// How long a "back from snooze" notice waits for the app: 90 days.
+const NOTICE_KEEP_SECS: i64 = 90 * 24 * 60 * 60;
+
+/// A "back from snooze" notice waiting for the app's acknowledgement
+/// (#1350, `migrations/0044_notice_ack.sql`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnoozeNotice {
+    /// Row id: what the app acknowledges.
+    pub id: i64,
+    pub account_id: AccountId,
+    /// The woken message's `Message-ID` header.
+    pub message_id_header: String,
+    /// Its row in the Snoozed folder when it woke, if it was synced.
+    pub local_message_id: Option<MessageId>,
+    /// When it woke, unix seconds UTC.
+    pub woken_at: i64,
+    /// How many times it has been delivered, this time included.
+    pub deliveries: i64,
 }
 
 /// A new snooze.
@@ -336,7 +357,10 @@ impl Store {
     }
 
     /// Turns every snooze due at `now` from `Snoozed` into `ToWake` and
-    /// returns them. Each is returned once.
+    /// returns them. Each is returned once. Each also gets a "back from
+    /// snooze" notice, in the same transaction, which
+    /// [`Store::pending_snooze_notices`] returns until the app acknowledges
+    /// it (#1350).
     pub fn take_due_snoozes(&self, now: i64) -> Result<Vec<Snooze>, StoreError> {
         let tx = self.write_tx()?;
         let due = {
@@ -349,6 +373,12 @@ impl Store {
             rows.map(|r| r?).collect::<Result<Vec<_>, _>>()?
         };
         tx.execute(
+            "INSERT INTO snooze_notices (account_id, message_id_header, woken_at) \
+             SELECT account_id, message_id_header, ?1 FROM snoozes \
+             WHERE state = 'snoozed' AND wake_at <= ?1",
+            params![now],
+        )?;
+        tx.execute(
             "UPDATE snoozes SET state = 'to_wake', attempts = 0, next_attempt_at = 0, \
              step = 0, target_uidnext = NULL, rollback_since = NULL \
              WHERE state = 'snoozed' AND wake_at <= ?1",
@@ -356,6 +386,68 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(due)
+    }
+
+    /// Records the woken message's row in the Snoozed folder on its
+    /// notices that don't have one yet (#1350), so a notice delivered again
+    /// keeps the same message.
+    pub fn set_snooze_notice_message(
+        &self,
+        account: AccountId,
+        message_id_header: &str,
+        message: MessageId,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE snooze_notices SET local_message_id = ?3 \
+             WHERE account_id = ?1 AND message_id_header = ?2 AND local_message_id IS NULL",
+            params![account.0, message_id_header, message.0],
+        )?;
+        Ok(())
+    }
+
+    /// The "back from snooze" notices the app hasn't acknowledged, oldest
+    /// first (#1350). Each call counts as a delivery: a notice delivered
+    /// [`MAX_DELIVERIES`] times, or woken more than 90 days before `now`, is
+    /// dropped instead. One transaction.
+    pub fn pending_snooze_notices(&self, now: i64) -> Result<Vec<SnoozeNotice>, StoreError> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "DELETE FROM snooze_notices WHERE deliveries >= ?1 OR woken_at < ?2",
+            params![MAX_DELIVERIES, now.saturating_sub(NOTICE_KEEP_SECS)],
+        )?;
+        let notices = {
+            let mut stmt = tx.prepare(
+                "SELECT id, account_id, message_id_header, local_message_id, woken_at, \
+                 deliveries FROM snooze_notices ORDER BY woken_at, id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(SnoozeNotice {
+                    id: r.get(0)?,
+                    account_id: AccountId(r.get(1)?),
+                    message_id_header: r.get(2)?,
+                    local_message_id: r.get::<_, Option<i64>>(3)?.map(MessageId),
+                    woken_at: r.get(4)?,
+                    deliveries: r.get::<_, i64>(5)?.saturating_add(1),
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute("UPDATE snooze_notices SET deliveries = deliveries + 1", [])?;
+        tx.commit()?;
+        Ok(notices)
+    }
+
+    /// Acknowledges "back from snooze" notices the app has posted, or
+    /// decided not to (#1350): they are deleted. Unknown ids are ignored.
+    /// Returns how many were deleted.
+    pub fn ack_snooze_notices(&self, ids: &[i64]) -> Result<usize, StoreError> {
+        let tx = self.write_tx()?;
+        let mut acked = 0;
+        for id in ids {
+            acked += tx.execute("DELETE FROM snooze_notices WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(acked)
     }
 
     /// Unsnoozes: the message goes back now, without being marked unread.

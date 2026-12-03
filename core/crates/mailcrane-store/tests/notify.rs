@@ -1,5 +1,6 @@
-//! New-mail notifications (M4-05): each message is notified at most once,
-//! the first look at an account notifies nothing, and resyncs don't repeat.
+//! New-mail notifications (M4-05): each message is notified until the app
+//! acknowledges it (#1350), at most 3 times, the first look at an account
+//! notifies nothing, and resyncs don't repeat.
 
 use mailcrane_store::*;
 
@@ -95,6 +96,15 @@ impl Fixture {
             50,
         )
     }
+
+    /// Takes, then acknowledges what it took, as the app does once it has
+    /// posted the notifications.
+    fn take_acked(&self) -> Result<Vec<NewMail>, StoreError> {
+        let got = self.take()?;
+        let ids: Vec<MessageId> = got.iter().map(|m| m.message_id).collect();
+        self.store.ack_new_mail(&ids)?;
+        Ok(got)
+    }
 }
 
 #[test]
@@ -149,7 +159,7 @@ fn new_mail_is_notified_once() -> R {
         "bob@example.net",
         NOW - 30,
     ))?;
-    let got = f.take()?;
+    let got = f.take_acked()?;
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].subject, "Message 2");
     assert_eq!(got[0].from_addr.as_deref(), Some("bob@example.net"));
@@ -168,7 +178,7 @@ fn a_resync_with_new_rows_and_uids_does_not_notify_again() -> R {
         "bob@example.net",
         NOW - 30,
     ))?;
-    assert_eq!(f.take()?.len(), 1);
+    assert_eq!(f.take_acked()?.len(), 1);
     // UIDVALIDITY reset: the folder's messages are dropped and come back with new UIDs.
     assert!(f.store.reset_folder(f.inbox, 2, 1000)?);
     f.store.upsert_message_header(&mail(
@@ -230,7 +240,7 @@ fn messages_without_a_message_id_are_notified_once() -> R {
         .upsert_message_header(&mail(f.inbox, 7, None, "bob@example.net", NOW - 10))?;
     f.store
         .upsert_message_header(&mail(f.inbox, 8, None, "bob@example.net", NOW - 10))?;
-    assert_eq!(f.take()?.len(), 2);
+    assert_eq!(f.take_acked()?.len(), 2);
     assert!(f.take()?.is_empty());
     Ok(())
 }
@@ -255,6 +265,8 @@ fn the_limit_leaves_the_rest_for_next_time() -> R {
         first.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(),
         ["Message 10", "Message 11", "Message 12"]
     );
+    let ids: Vec<MessageId> = first.iter().map(|m| m.message_id).collect();
+    f.store.ack_new_mail(&ids)?;
     assert_eq!(f.take()?.len(), 2);
     Ok(())
 }
@@ -277,17 +289,300 @@ fn reopening_the_same_store_does_not_notify_again() -> R {
             "bob@example.net",
             NOW - 30,
         ))?;
-        assert_eq!(
-            store
-                .take_new_mail(account, inbox, "alice@example.org", SINCE, NOW, 50)?
-                .len(),
-            1
-        );
+        let got = store.take_new_mail(account, inbox, "alice@example.org", SINCE, NOW, 50)?;
+        assert_eq!(got.len(), 1);
+        store.ack_new_mail(&[got[0].message_id])?;
         (account, inbox)
     };
     let store = Store::open(&path)?;
     assert!(store
         .take_new_mail(account, inbox, "alice@example.org", SINCE, NOW, 50)?
         .is_empty());
+    Ok(())
+}
+
+// #1350: a take is final only once the app acknowledges it.
+
+/// A store in a file, so the tests can read `notified` directly.
+struct FileFixture {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    f: Fixture,
+}
+
+fn file_fixture() -> Result<FileFixture, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("n.db");
+    let store = Store::open(&path)?;
+    let account = store.insert_account(&account())?;
+    let inbox = store.upsert_folder(&inbox(account, Some(1)))?;
+    Ok(FileFixture {
+        _dir: dir,
+        path,
+        f: Fixture {
+            store,
+            account,
+            inbox,
+        },
+    })
+}
+
+/// `(key, acked, deliveries)` of a `notified` row.
+type Row = (String, i64, i64);
+
+impl FileFixture {
+    /// Every `notified` row, by key.
+    fn rows(&self) -> Result<Vec<Row>, Box<dyn std::error::Error>> {
+        let conn = rusqlite::Connection::open(&self.path)?;
+        let mut stmt = conn.prepare("SELECT key, acked, deliveries FROM notified ORDER BY key")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+fn subjects(mail: &[NewMail]) -> Vec<&str> {
+    mail.iter().map(|m| m.subject.as_str()).collect()
+}
+
+#[test]
+fn unacknowledged_mail_comes_back_until_acknowledged() -> R {
+    let ff = file_fixture()?;
+    let f = &ff.f;
+    assert!(f.take()?.is_empty()); // first look
+    let m = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_eq!(subjects(&f.take()?), ["Message 2"]);
+    assert_eq!(ff.rows()?, [("<m@example.net>".to_string(), 0, 1)]);
+    assert_eq!(
+        subjects(&f.take()?),
+        ["Message 2"],
+        "no ack: returned again"
+    );
+    assert_eq!(ff.rows()?, [("<m@example.net>".to_string(), 0, 2)]);
+    assert_eq!(f.store.ack_new_mail(&[m])?, 1);
+    assert_eq!(ff.rows()?, [("<m@example.net>".to_string(), 1, 2)]);
+    assert!(f.take()?.is_empty(), "acknowledged: never again");
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unacknowledged_mail_is_returned_at_most_three_times() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    for n in 1..=3 {
+        assert_eq!(subjects(&f.take()?), ["Message 2"], "delivery {n}");
+    }
+    assert!(f.take()?.is_empty(), "4th take");
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unacknowledged_mail_read_meanwhile_is_not_returned_again() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    let m = mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    );
+    let id = f.store.upsert_message_header(&m)?;
+    assert_eq!(f.take()?.len(), 1);
+    // Read in the app before the next take.
+    let seen = Flags {
+        seen: true,
+        ..Flags::default()
+    };
+    f.store.set_flags(id, seen)?;
+    assert!(f.take()?.is_empty());
+    // Marked unread again later: still not "new mail".
+    f.store.set_flags(id, Flags::default())?;
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unacknowledged_mail_deleted_or_moved_meanwhile_is_not_returned_again() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    let deleted = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<deleted@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    let moved = f.store.upsert_message_header(&mail(
+        f.inbox,
+        3,
+        Some("<moved@example.net>"),
+        "bob@example.net",
+        NOW - 20,
+    ))?;
+    assert_eq!(f.take()?.len(), 2);
+    let flagged = Flags {
+        deleted: true,
+        ..Flags::default()
+    };
+    f.store.set_flags(deleted, flagged)?;
+    // Moved away: its inbox row goes.
+    f.store.delete_message_rows(&[moved])?;
+    assert!(f.take()?.is_empty());
+    // The deleted flag taken back, the move undone: still not new.
+    f.store.set_flags(deleted, Flags::default())?;
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        4,
+        Some("<moved@example.net>"),
+        "bob@example.net",
+        NOW - 20,
+    ))?;
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_first_look_records_the_inbox_as_acknowledged() -> R {
+    let ff = file_fixture()?;
+    let f = &ff.f;
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        1,
+        Some("<a@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    assert!(f.take()?.is_empty());
+    assert_eq!(ff.rows()?, [("<a@example.net>".to_string(), 1, 0)]);
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_message_without_a_message_id_is_acknowledged_by_its_uid_key() -> R {
+    let ff = file_fixture()?;
+    let f = &ff.f;
+    assert!(f.take()?.is_empty());
+    let m = f
+        .store
+        .upsert_message_header(&mail(f.inbox, 7, None, "bob@example.net", NOW - 10))?;
+    assert_eq!(f.take()?.len(), 1);
+    assert_eq!(f.take()?.len(), 1, "no ack: returned again");
+    f.store.ack_new_mail(&[m])?;
+    let key = format!("uid:{}:7", f.inbox.0);
+    assert_eq!(ff.rows()?, [(key, 1, 2)]);
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn acknowledging_unknown_or_deleted_messages_is_no_error() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    let m = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_eq!(f.take()?.len(), 1);
+    f.store.delete_message_rows(&[m])?;
+    assert_eq!(f.store.ack_new_mail(&[m, MessageId(9_999)])?, 0);
+    assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_removed_account_takes_its_pending_rows_with_it() -> R {
+    let ff = file_fixture()?;
+    let f = &ff.f;
+    assert!(f.take()?.is_empty());
+    let m = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_eq!(f.take()?.len(), 1);
+    f.store.delete_account(f.account)?;
+    assert_eq!(f.store.ack_new_mail(&[m])?, 0);
+    assert!(ff.rows()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn pending_mail_counts_toward_the_limit_oldest_first() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<old@example.net>"),
+        "bob@example.net",
+        NOW - 60,
+    ))?;
+    let take_one = || {
+        f.store
+            .take_new_mail(f.account, f.inbox, "alice@example.org", SINCE, NOW, 1)
+    };
+    assert_eq!(subjects(&take_one()?), ["Message 2"]);
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        3,
+        Some("<new@example.net>"),
+        "bob@example.net",
+        NOW - 10,
+    ))?;
+    assert_eq!(
+        subjects(&take_one()?),
+        ["Message 2"],
+        "the pending one first"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pending_row_is_pruned_after_ninety_days() -> R {
+    let ff = file_fixture()?;
+    let f = &ff.f;
+    assert!(f.take()?.is_empty());
+    f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_eq!(f.take()?.len(), 1);
+    assert_eq!(ff.rows()?.len(), 1);
+    let later = NOW + 91 * 24 * 3600;
+    f.store.take_new_mail(
+        f.account,
+        f.inbox,
+        "alice@example.org",
+        later - 7 * 24 * 3600,
+        later,
+        50,
+    )?;
+    assert!(ff.rows()?.is_empty());
     Ok(())
 }

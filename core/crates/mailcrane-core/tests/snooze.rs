@@ -5,8 +5,8 @@
 
 use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::snooze::{
-    format_keyword, learn_from_keywords, list_snoozed, snooze, sync_snoozes, unsnooze, wake_due,
-    SnoozeError, SnoozeState,
+    ack_woken, format_keyword, learn_from_keywords, list_snoozed, snooze, sync_snoozes, unsnooze,
+    wake_due, SnoozeError, SnoozeState, Woken,
 };
 use mailcrane_core::sync::{FolderSyncer, SyncConfig};
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity, Secret, Session};
@@ -23,6 +23,15 @@ struct Quiet;
 
 impl EventListener for Quiet {
     fn on_event(&self, _event: CoreEvent) {}
+}
+
+/// Wakes what is due and acknowledges the notices, as the app does once it
+/// has posted them (#1350).
+fn wake_acked(store: &Store, now: i64) -> Vec<Woken> {
+    let woken = wake_due(store, now, &Quiet).expect("wake");
+    let ids: Vec<i64> = woken.iter().map(|w| w.notice_id).collect();
+    ack_woken(store, &ids).expect("ack");
+    woken
 }
 
 fn raw(subject: &str, id: &str) -> Vec<u8> {
@@ -164,15 +173,23 @@ async fn snooze_moves_to_snoozed_with_keyword_and_wakes_back_unread() {
         woken[0].subject, "Lunch",
         "Snoozed folder synced before waking"
     );
+    // Not acknowledged (the app was killed before posting): it comes back.
+    let again = wake_due(&store, WAKE + 3600, &Quiet).expect("wake");
+    assert_eq!(again, woken, "returned again until acknowledged (#1350)");
+
+    let report = run_sync(&imap, &store, account, WAKE + 3600).await;
+    assert_eq!(report.woken, 1);
+    // The move back dropped the snooze row; the notice outlives it.
+    let after_sync = wake_due(&store, WAKE + 3600, &Quiet).expect("wake");
+    assert_eq!(after_sync.len(), 1);
+    assert_eq!(after_sync[0].notice_id, woken[0].notice_id);
+    ack_woken(&store, &[woken[0].notice_id]).expect("ack");
     assert!(
         wake_due(&store, WAKE + 3600, &Quiet)
             .expect("wake")
             .is_empty(),
-        "only once"
+        "acknowledged: only once"
     );
-
-    let report = run_sync(&imap, &store, account, WAKE + 3600).await;
-    assert_eq!(report.woken, 1);
     assert!(imap.mailbox().messages("Snoozed").await.is_empty());
     let back = imap.mailbox().messages("INBOX").await;
     assert_eq!(back.len(), 1);
@@ -220,10 +237,10 @@ async fn a_second_install_learns_the_wake_time_from_the_keyword() {
     assert_eq!(learnt[0].state, SnoozeState::Snoozed);
 
     // The tablet wakes it first; the phone then finds nothing to do.
-    assert_eq!(wake_due(&tablet, WAKE, &Quiet).expect("wake").len(), 1);
+    assert_eq!(wake_acked(&tablet, WAKE).len(), 1);
     assert_eq!(run_sync(&imap, &tablet, account2, WAKE).await.woken, 1);
     assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
-    assert_eq!(wake_due(&phone, WAKE + 60, &Quiet).expect("wake").len(), 1);
+    assert_eq!(wake_acked(&phone, WAKE + 60).len(), 1);
     let report = run_sync(&imap, &phone, account, WAKE + 60).await;
     assert_eq!((report.woken, report.failed), (1, 0));
     assert_eq!(
@@ -254,7 +271,7 @@ async fn without_custom_keywords_the_wake_time_is_this_device_only() {
     assert!(!parked[0].flags.iter().any(|f| f.starts_with("$snoozed")));
     assert!(list_snoozed(&store, Some(account)).expect("list")[0].device_only());
 
-    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
+    assert_eq!(wake_acked(&store, WAKE).len(), 1);
     assert_eq!(run_sync(&imap, &store, account, WAKE).await.woken, 1);
     assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
 }
@@ -351,7 +368,7 @@ async fn re_snoozing_from_the_snoozed_folder_changes_the_keyword() {
         .collect();
     assert_eq!(keywords, [&format_keyword(later).expect("keyword")]);
     // It goes back to the Inbox, where it came from.
-    assert_eq!(wake_due(&store, later, &Quiet).expect("wake").len(), 1);
+    assert_eq!(wake_acked(&store, later).len(), 1);
     run_sync(&imap, &store, account, later).await;
     assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
 }
@@ -521,7 +538,7 @@ async fn snoozed_and_due(imap: &FakeImap, store: &Store) -> AccountId {
     let account = snooze_lunch(imap, store).await;
     assert_eq!(run_sync(imap, store, account, NOW).await.snoozed, 1);
     sync_all(imap, store, account).await;
-    assert_eq!(wake_due(store, WAKE + 60, &Quiet).expect("wake").len(), 1);
+    assert_eq!(wake_acked(store, WAKE + 60).len(), 1);
     account
 }
 
@@ -939,7 +956,7 @@ async fn run_case(dir: Dir, with_move_cap: bool, case: Case, after: After) -> bo
         Box::pin(sync_all(&base, &store, account)).await;
         let uid = base.mailbox().messages("Snoozed").await[0].uid;
         base.mailbox().add_flag("Snoozed", uid, "\\Seen").await;
-        assert_eq!(wake_due(&store, WAKE + 60, &Quiet).expect("wake").len(), 1);
+        assert_eq!(wake_acked(&store, WAKE + 60).len(), 1);
         WAKE + 60
     } else {
         NOW

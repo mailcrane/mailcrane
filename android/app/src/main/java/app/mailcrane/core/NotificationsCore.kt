@@ -2,7 +2,8 @@ package app.mailcrane.core
 
 /**
  * New-mail notifications from the core (M4-05). The core decides which messages deserve one and
- * remembers them, so each message is returned at most once, ever.
+ * remembers them: a message is returned on every take until [ackNewMail] (at most 3 times), and
+ * never after it (#1350).
  */
 interface NotificationsCore {
     /** New mail from what is stored now; no network. */
@@ -10,6 +11,12 @@ interface NotificationsCore {
 
     /** Syncs every inbox (stopping before [deadlineSeconds]), then returns the new mail. */
     suspend fun backgroundSync(deadlineSeconds: Int): List<NewMailNotification>
+
+    /**
+     * Acknowledges mail a take returned, once it is notified or deliberately not (the app is on screen,
+     * notifications are off): no take returns it again. Unknown ids are ignored. @throws SyncFailure
+     */
+    suspend fun ackNewMail(messageIds: List<Long>)
 
     /** A notification button: archive or mark read, like the same action in the app. */
     suspend fun applyAction(

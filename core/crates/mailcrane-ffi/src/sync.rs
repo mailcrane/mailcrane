@@ -858,9 +858,11 @@ impl SyncEngine {
     }
 
     /// New mail to notify about (M4-05), from what is stored now; no network.
-    /// Each message is returned at most once, ever: the store remembers it,
-    /// also across resyncs. The first call for an account returns nothing
-    /// and only records what is already in its inbox.
+    /// Each message is returned until it is acknowledged with
+    /// [`Self::ack_new_mail`] (#1350), while it is still new (unread, in the
+    /// inbox), at most 3 times; once acknowledged, never again, also across
+    /// resyncs. The first call for an account returns nothing and only
+    /// records what is already in its inbox.
     pub fn take_new_mail(&self) -> Result<Vec<NewMailNotification>, SyncFailure> {
         let store = self.open_store()?;
         let accounts = store
@@ -888,8 +890,20 @@ impl SyncEngine {
         Ok(out)
     }
 
+    /// Acknowledges new mail from [`Self::take_new_mail`] or
+    /// [`Self::background_sync`] once it is notified, or deliberately not
+    /// notified (the app is on screen, notifications are off) (#1350): no
+    /// take returns these messages again. Unknown ids are ignored.
+    pub fn ack_new_mail(&self, message_ids: Vec<i64>) -> Result<(), SyncFailure> {
+        let store = self.open_store()?;
+        let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
+        mailcrane_core::notify::ack_new_mail(&store, &ids)
+            .map_err(|_| failed(events::SyncErrorKind::Storage))
+    }
+
     /// Syncs every account's inbox, stopping before `deadline_seconds` have
-    /// passed, then returns the new mail to notify about ([`take_new_mail`]).
+    /// passed, then returns the new mail to notify about ([`take_new_mail`]):
+    /// also mail an earlier take returned but nobody acknowledged (#1350).
     /// For the periodic background check. An account that fails is skipped
     /// (its error goes to the listener as usual); the others still sync.
     /// Blocking.

@@ -52,7 +52,6 @@ mod repo;
 pub use colour::{colour_bit, colour_mask, MAX_KEYWORDS, MAX_KEYWORD_LEN};
 pub use error::StoreError;
 pub use model::*;
-pub use repo::NewMail;
 pub use repo::PushSubscriptionRow;
 pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
 pub use repo::{
@@ -65,7 +64,10 @@ pub use repo::{
 };
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use repo::{JmapRow, JmapUpserted, Protocol};
-pub use repo::{KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeSeen, SnoozeState, Snoozing};
+pub use repo::{
+    KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen, SnoozeState, Snoozing,
+};
+pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};
 pub use repo::{SignInMethod, SignInNeeded, SignInScope};
