@@ -66,12 +66,33 @@ struct Cached {
     high: u32,
 }
 
-/// Stored UIDs that fall in any of the inclusive `ranges`.
+/// Stored UIDs that fall in any of the inclusive `ranges`, in stored order.
+///
+/// The server decides how many ranges there are (#1328: VANISHED lines are
+/// not capped), so they are sorted and merged once and each stored UID is
+/// binary-searched: (stored + ranges) × log ranges, not stored × ranges.
 fn in_ranges(stored: &[u32], ranges: &[(u32, u32)]) -> Vec<u32> {
+    let mut sorted: Vec<(u32, u32)> = ranges.iter().map(|&(a, b)| (a.min(b), a.max(b))).collect();
+    sorted.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+    for (low, high) in sorted {
+        match merged.last_mut() {
+            // Overlapping or touching: `saturating_add` keeps `u32::MAX` safe.
+            Some(last) if low <= last.1.saturating_add(1) => last.1 = last.1.max(high),
+            _ => merged.push((low, high)),
+        }
+    }
     stored
         .iter()
         .copied()
-        .filter(|uid| ranges.iter().any(|(a, b)| (*a..=*b).contains(uid)))
+        .filter(|&uid| {
+            // The last merged range starting at or below `uid`, if any.
+            let after = merged.partition_point(|&(low, _)| low <= uid);
+            after
+                .checked_sub(1)
+                .and_then(|i| merged.get(i))
+                .is_some_and(|&(_, high)| high >= uid)
+        })
         .collect()
 }
 
