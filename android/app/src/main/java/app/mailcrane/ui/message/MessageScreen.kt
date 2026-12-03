@@ -70,8 +70,11 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalConfiguration
@@ -714,9 +717,68 @@ internal fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
                 TextButton(onClick = onLoadRemoteImages) { Text(stringResource(R.string.message_remote_load)) }
             },
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-        ) { measurables, constraints ->
-            bannerLayout(measurables[0], measurables[1], constraints, wrappedLabelTop = 8.dp.roundToPx())
+            measurePolicy = BannerMeasurePolicy,
+        )
+    }
+}
+
+/** [bannerLayout] for the label and the button, with intrinsics that follow its same two paths (#1301). */
+private object BannerMeasurePolicy : MeasurePolicy {
+    private val wrappedLabelTop = 8.dp
+
+    override fun MeasureScope.measure(
+        measurables: List<Measurable>,
+        constraints: Constraints,
+    ): MeasureResult = bannerLayout(measurables[0], measurables[1], constraints, wrappedLabelTop.roundToPx())
+
+    // One line: the label and the button side by side at their natural widths.
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(
+        measurables: List<IntrinsicMeasurable>,
+        height: Int,
+    ): Int = measurables[0].maxIntrinsicWidth(height) + measurables[1].maxIntrinsicWidth(height)
+
+    // Wrapped: the label wraps to its longest word, the button is never narrowed.
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(
+        measurables: List<IntrinsicMeasurable>,
+        height: Int,
+    ): Int = maxOf(measurables[0].minIntrinsicWidth(height), measurables[1].maxIntrinsicWidth(height))
+
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(
+        measurables: List<IntrinsicMeasurable>,
+        width: Int,
+    ): Int =
+        bannerIntrinsicHeight(measurables[0], measurables[1], width, wrappedLabelTop.roundToPx()) { child, w ->
+            child.minIntrinsicHeight(w)
         }
+
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(
+        measurables: List<IntrinsicMeasurable>,
+        width: Int,
+    ): Int =
+        bannerIntrinsicHeight(measurables[0], measurables[1], width, wrappedLabelTop.roundToPx()) { child, w ->
+            child.maxIntrinsicHeight(w)
+        }
+}
+
+/**
+ * The banner's height at [width] on the path [bannerLayout] would take there: one line when [width] is
+ * unbounded or the one-line width fits, otherwise the label over the button. [height] is the children's min or
+ * max intrinsic height, matching the query.
+ */
+private fun bannerIntrinsicHeight(
+    label: IntrinsicMeasurable,
+    button: IntrinsicMeasurable,
+    width: Int,
+    wrappedLabelTop: Int,
+    height: (IntrinsicMeasurable, Int) -> Int,
+): Int {
+    val buttonWidth = button.maxIntrinsicWidth(Constraints.Infinity)
+    val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + buttonWidth
+    return if (width == Constraints.Infinity || oneLineWidth <= width) {
+        val labelWidth = if (width == Constraints.Infinity) width else width - buttonWidth
+        maxOf(height(label, labelWidth), height(button, width))
+    } else {
+        wrappedLabelTop + height(label, width) + height(button, width)
     }
 }
 
@@ -729,7 +791,11 @@ internal fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
  *
  * On the wrapped path the label starts [wrappedLabelTop] down, so it doesn't sit against the banner's top edge;
  * the button follows right under it, since its own 48 dp touch height already leaves space above its text.
- * With unbounded width (intrinsic measurement, a horizontal scroll) the banner takes its one-line width.
+ * With unbounded width (a horizontal scroll) the banner takes its one-line width, or the incoming minimum width
+ * when that is wider, with the button at its end. Its intrinsics ([BannerMeasurePolicy]) follow the same two
+ * paths: the max intrinsic width is the one-line width, the min intrinsic width the wrapped one (the label's
+ * longest word or the whole button, whichever is wider), and the intrinsic heights are those of the path taken
+ * at the given width.
  */
 private fun MeasureScope.bannerLayout(
     label: Measurable,
@@ -740,7 +806,7 @@ private fun MeasureScope.bannerLayout(
     val loose = constraints.copy(minWidth = 0, minHeight = 0)
     val action = button.measure(loose)
     val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + action.width
-    val width = if (constraints.hasBoundedWidth) constraints.maxWidth else oneLineWidth
+    val width = if (constraints.hasBoundedWidth) constraints.maxWidth else maxOf(oneLineWidth, constraints.minWidth)
     val oneLine = oneLineWidth <= width
     return if (oneLine) {
         val text = label.measure(loose.copy(maxWidth = width - action.width))
