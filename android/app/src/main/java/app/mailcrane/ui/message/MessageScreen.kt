@@ -715,7 +715,7 @@ internal fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
             },
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
         ) { measurables, constraints ->
-            bannerLayout(measurables[0], measurables[1], constraints, wrapGap = 8.dp.roundToPx())
+            bannerLayout(measurables[0], measurables[1], constraints, wrappedLabelTop = 8.dp.roundToPx())
         }
     }
 }
@@ -726,17 +726,22 @@ internal fun RemoteImagesBanner(onLoadRemoteImages: () -> Unit) {
  * under it at the end, as in a Material banner. A `FlowRow` put the wrapped button at the start, where the
  * button's own content padding indented its text past the label. Neither is squeezed into a narrow column at
  * large text (#995): the label is only narrowed on the one-line path, where its whole text fits.
+ *
+ * On the wrapped path the label starts [wrappedLabelTop] down, so it doesn't sit against the banner's top edge;
+ * the button follows right under it, since its own 48 dp touch height already leaves space above its text.
+ * With unbounded width (intrinsic measurement, a horizontal scroll) the banner takes its one-line width.
  */
 private fun MeasureScope.bannerLayout(
     label: Measurable,
     button: Measurable,
     constraints: Constraints,
-    wrapGap: Int,
+    wrappedLabelTop: Int,
 ): MeasureResult {
-    val width = constraints.maxWidth
     val loose = constraints.copy(minWidth = 0, minHeight = 0)
     val action = button.measure(loose)
-    val oneLine = label.maxIntrinsicWidth(Constraints.Infinity) + action.width <= width
+    val oneLineWidth = label.maxIntrinsicWidth(Constraints.Infinity) + action.width
+    val width = if (constraints.hasBoundedWidth) constraints.maxWidth else oneLineWidth
+    val oneLine = oneLineWidth <= width
     return if (oneLine) {
         val text = label.measure(loose.copy(maxWidth = width - action.width))
         val height = maxOf(text.height, action.height).coerceIn(constraints.minHeight, constraints.maxHeight)
@@ -746,10 +751,10 @@ private fun MeasureScope.bannerLayout(
         }
     } else {
         val text = label.measure(loose)
-        val actionY = wrapGap + text.height
+        val actionY = wrappedLabelTop + text.height
         val height = (actionY + action.height).coerceIn(constraints.minHeight, constraints.maxHeight)
         layout(width, height) {
-            text.placeRelative(0, wrapGap)
+            text.placeRelative(0, wrappedLabelTop)
             action.placeRelative(width - action.width, actionY)
         }
     }
