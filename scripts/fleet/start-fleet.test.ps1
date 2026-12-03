@@ -259,9 +259,9 @@ Check ($src -match "lead'\) \{ \`$root \} else \{ Initialize-Worktree") 'the lea
 Check (-not ($src -match "WriteAllText\(\(?Join-Path \`$root '\.claude")) "nothing writes the main checkout's .claude settings"
 
 # #1274: a seat's "denyExcept" leaves those deny patterns, and their PowerShell twins, out of that seat's list only.
-$qaExcept = @('Bash(*.ssh*)', 'Bash(adb install*)', 'Bash(adb uninstall*)', 'Bash(adb shell pm *)')
+$qaExcept = @('Bash(adb install*)', 'Bash(adb uninstall*)', 'Bash(adb shell pm *)')
 $qaGone = @($qaExcept) + @($qaExcept | ForEach-Object { $_ -replace '^Bash\(', 'PowerShell(' })
-Check ((@($lists.seats.qa.denyExcept) -join '|') -ceq ($qaExcept -join '|')) "seat-permissions.json excepts exactly the 4 patterns for qa (got $(@($lists.seats.qa.denyExcept) -join ', '))"
+Check ((@($lists.seats.qa.denyExcept) -join '|') -ceq ($qaExcept -join '|')) "seat-permissions.json excepts exactly the 3 adb patterns for qa (got $(@($lists.seats.qa.denyExcept) -join ', '))"
 Check (@($lists.seats.PSObject.Properties).Count -eq 1) 'qa is the only seat with exceptions'
 foreach ($p in $qaExcept) { Check ($lists.deny -ccontains $p) "the excepted $p is in the shared deny list" }
 # Writes a copy of the list with "seats" replaced (or removed, for $null), for the cases the real file lacks.
@@ -283,15 +283,17 @@ $noSeatsFile = New-ListFile 'no-seats.json' $null
 $baseline = New-SeatSettings
 Add-SeatPermissions $baseline $noSeatsFile
 $baseDeny = @($baseline.permissions.deny)
-# qa: the 8 rules gone, everything else (Read(~/.ssh/**) included) in the same order.
+# qa: the 6 rules gone, everything else (Read(~/.ssh/**) and both *.ssh* rules included) in the same order.
 $qa = New-SeatSettings
 Add-SeatPermissions $qa $listFile 'qa'
 $qaDeny = @($qa.permissions.deny)
 foreach ($p in $qaGone) { Check (-not ($qaDeny -ccontains $p)) "qa's deny list lacks $p" }
 Check ($qaDeny -ccontains 'Read(~/.ssh/**)') "qa keeps Read(~/.ssh/**): ssh reads the key itself"
+# No seat may read an SSH key: qa reaches the VM with ssh -F <config> <alias>, so no command it types names .ssh.
+foreach ($p in 'Bash(*.ssh*)', 'PowerShell(*.ssh*)') { Check ($qaDeny -ccontains $p) "qa keeps $p" }
 $expectedQa = @($baseDeny | Where-Object { $qaGone -cnotcontains $_ })
 Check (($qaDeny -join '|') -ceq ($expectedQa -join '|')) "qa keeps every other deny rule, in order (got $($qaDeny.Count), expected $($expectedQa.Count))"
-Check ($qaDeny.Count -eq $baseDeny.Count - 8) "qa loses exactly 8 rules (got $($baseDeny.Count - $qaDeny.Count))"
+Check ($qaDeny.Count -eq $baseDeny.Count - 6) "qa loses exactly 6 rules (got $($baseDeny.Count - $qaDeny.Count))"
 Check ((@($qa.permissions.allow) -join '|') -ceq (@($baseline.permissions.allow) -join '|')) "qa's allow list is unchanged"
 Check ((@($qa.permissions.ask) -join '|') -ceq (@($baseline.permissions.ask) -join '|')) "qa's ask list is unchanged"
 # Every other seat: byte for byte what the list without "seats" gives, and what no seat name gives.
@@ -308,8 +310,8 @@ foreach ($seat in 'dev1', 'review') {
 Check ((Get-MergedJson $listFile '') -ceq $noSeatJson) 'no seat name: the full list'
 # No "seats" key at all: qa gets the full list, exactly as before.
 Check ((Get-MergedJson $noSeatsFile 'qa') -ceq $noSeatJson) 'a list without "seats" gives qa the full deny list'
-# A restart: qa's settings.local.json from an earlier run holds the 8 rules among its own; they go, the rest keep order.
-$old = [pscustomobject]@{ permissions = [pscustomobject]@{ deny = @('Bash(curl *)', 'Bash(adb install*)', 'Bash(wget *)', 'PowerShell(*.ssh*)', 'Read(~/.ssh/**)') + $baseDeny } }
+# A restart: qa's settings.local.json from an earlier run holds the 6 rules among its own; they go, the rest keep order.
+$old = [pscustomobject]@{ permissions = [pscustomobject]@{ deny = @('Bash(curl *)', 'Bash(adb install*)', 'Bash(wget *)', 'PowerShell(adb shell pm *)', 'Read(~/.ssh/**)') + $baseDeny } }
 Add-SeatPermissions $old $listFile 'qa'
 $oldDeny = @($old.permissions.deny)
 foreach ($p in $qaGone) { Check (-not ($oldDeny -ccontains $p)) "a second run takes $p out of qa's earlier deny list" }
@@ -330,7 +332,7 @@ foreach ($bad in @('x', [pscustomobject]@{ qa = 'x' }, [pscustomobject]@{ qa = [
     Check ((Get-MergedJson $badFile 'qa') -ceq $noSeatJson) "a malformed `"seats`" ($($bad | ConvertTo-Json -Compress)) is ignored"
 }
 # Exact case, as Claude Code compares rules: neither the pattern nor the seat name is matched case-insensitively.
-$caseFile = New-ListFile 'case.json' ([pscustomobject]@{ qa = [pscustomobject]@{ denyExcept = @('Bash(ADB install*)', 'bash(*.ssh*)') } })
+$caseFile = New-ListFile 'case.json' ([pscustomobject]@{ qa = [pscustomobject]@{ denyExcept = @('Bash(ADB install*)', 'bash(adb uninstall*)') } })
 Check ((Get-MergedJson $caseFile 'qa') -ceq $noSeatJson) "a denyExcept pattern in another case removes nothing"
 $upperFile = New-ListFile 'upper.json' ([pscustomobject]@{ QA = [pscustomobject]@{ denyExcept = $qaExcept } })
 Check ((Get-MergedJson $upperFile 'qa') -ceq $noSeatJson) "a seat key in another case ('QA') isn't qa's"

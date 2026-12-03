@@ -109,7 +109,6 @@
   "seats": {
     "qa": {
       "denyExcept": [
-        "Bash(*.ssh*)",
         "Bash(adb install*)",
         "Bash(adb uninstall*)",
         "Bash(adb shell pm *)"
