@@ -217,6 +217,20 @@ pub fn messages_still_listed(
     Ok(listed.into_iter().map(|m| m.0).collect())
 }
 
+/// The draft to edit when message `message_id` is tapped (#1043), or null to
+/// read it: the message itself in a Drafts folder, or the account's Drafts
+/// copy of a message flagged `\Draft` elsewhere (see `Store::draft_to_edit`).
+/// The apps open it in compose when a message is tapped in a folder's list,
+/// search, a conversation or All inboxes. Reads only the local database.
+#[uniffi::export]
+pub fn draft_to_edit(db_path: String, message_id: i64) -> Result<Option<i64>, SyncFailure> {
+    let store = Store::open(&db_path).map_err(|_| storage())?;
+    let draft = store
+        .draft_to_edit(MessageId(message_id))
+        .map_err(|_| storage())?;
+    Ok(draft.map(|d| d.0))
+}
+
 /// The Unified Inbox (M4-01): every account's inbox, newest first, `limit`
 /// (capped at [`MAX_PAGE`]) after skipping `offset`. Each row names its
 /// account and marker colour. Reads only the local database.

@@ -14,6 +14,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -143,6 +144,26 @@ class FolderDrawerViewModel
                 }
             } catch (e: SyncFailure) {
                 emptyList()
+            }
+
+        /**
+         * Where tapping [messageId] in [from] leads (#1043): compose for a draft (a folder's list, search, a
+         * conversation, All inboxes), editing its Drafts copy (#1245 review), else the message screen. The folder
+         * shown is read when asked. A lookup that fails, whatever the error, opens it to read, unless it is a row of
+         * the Drafts folder's own list: a tap never crashes the app.
+         */
+        suspend fun opening(
+            messageId: Long,
+            from: OpenedFrom,
+        ): MessageOpening =
+            messageOpening(messageId, from, _state.value.selected) { id ->
+                try {
+                    core.draftToEdit(id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
             }
 
         /** Tries again after the folder list couldn't be loaded. */

@@ -492,6 +492,43 @@ impl Store {
         Ok(out)
     }
 
+    /// The draft to edit when message `id` is tapped (#1043), or `None` to
+    /// read it: the message itself when its folder has the Drafts role, else
+    /// the account's Drafts copy of a message flagged `\Draft` (RFC 9051
+    /// §2.3.2) outside Trash and Spam. A copy has the same Message-ID, date
+    /// and size, as in `one_copy_each`: Gmail keeps one per label (Starred, a
+    /// label, All mail), and search or a conversation may show any of them.
+    /// The match is not a Gmail quirk: on any server, a `\Draft` message
+    /// copied out of Drafts is the same draft, and editing it means editing
+    /// the Drafts copy. With several Drafts copies, the newest row wins.
+    ///
+    /// Only a Drafts copy is ever edited: the upload replaces it and sending
+    /// or discarding expunges it (#1245 review). A `\Draft` message with no
+    /// copy in Drafts, say one another client left in the Inbox, opens to
+    /// read, so the Inbox copy is never expunged. So does a deleted draft in
+    /// Trash or Spam. `None` for an unknown id, and when the tapped row or the
+    /// Drafts copy is hidden by a queued move or delete or flagged `\Deleted`,
+    /// which the lists leave out (#519).
+    pub fn draft_to_edit(&self, id: MessageId) -> Result<Option<MessageId>, StoreError> {
+        // The copy is looked up by Message-ID, so it uses that column's index.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT CASE WHEN f.role = 'drafts' THEN m.id ELSE ( \
+                 SELECT d.id FROM messages d JOIN folders df ON df.id = d.folder_id \
+                 WHERE d.message_id_header = m.message_id_header \
+                   AND d.date = m.date AND d.size = m.size \
+                   AND df.account_id = f.account_id AND df.role = 'drafts' \
+                   AND d.hidden = 0 AND d.deleted = 0 \
+                 ORDER BY d.id DESC LIMIT 1) END \
+             FROM messages m JOIN folders f ON f.id = m.folder_id \
+             WHERE m.id = ?1 AND m.hidden = 0 AND m.deleted = 0 \
+               AND (f.role = 'drafts' OR (m.draft = 1 \
+                 AND f.role IS NOT 'trash' AND f.role IS NOT 'spam' \
+                 AND m.message_id_header IS NOT NULL))",
+        )?;
+        let draft: Option<Option<i64>> = stmt.query_row(params![id.0], |r| r.get(0)).optional()?;
+        Ok(draft.flatten().map(MessageId))
+    }
+
     /// Unread messages across every account's inbox (not hidden or flagged
     /// `\Deleted`, #519).
     pub fn count_unified_unread(&self) -> Result<u64, StoreError> {

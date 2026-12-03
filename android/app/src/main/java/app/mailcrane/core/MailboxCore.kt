@@ -190,6 +190,13 @@ interface MailboxCore {
         messageIds: List<Long>,
     ): List<Long> = emptyList()
 
+    /**
+     * The draft to edit when message [messageId] is tapped (#1043), or null to read it: the message itself in a
+     * Drafts folder, or the account's Drafts copy of a message flagged `\Draft` elsewhere. Tapped in a folder's
+     * list, search, a conversation or All inboxes, such a message opens that draft in compose. @throws SyncFailure
+     */
+    suspend fun draftToEdit(messageId: Long): Long? = null
+
     /** The next time a snoozed message wakes (Unix seconds), or null. @throws SnoozeFailure */
     suspend fun nextSnoozeWake(): Long? = null
 }
@@ -489,6 +496,8 @@ class UniffiMailboxCore(
         folderId: Long?,
         messageIds: List<Long>,
     ): List<Long> = withContext(io) { messagesStillListed(dbPath, folderId, messageIds) }
+
+    override suspend fun draftToEdit(messageId: Long): Long? = withContext(io) { draftToEdit(dbPath, messageId) }
 
     override suspend fun searchMessages(
         accountId: Long,

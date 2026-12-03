@@ -535,6 +535,158 @@ fn still_listed_asks_about_the_ids_themselves() -> R {
     Ok(())
 }
 
+/// A copy of `m` (same Message-ID, date and size, as `one_copy_each` matches
+/// them) in another folder, with `flags`.
+fn copy_in(folder_id: FolderId, uid: u32, m: &NewMessageHeader, flags: Flags) -> NewMessageHeader {
+    NewMessageHeader {
+        folder_id,
+        uid,
+        flags,
+        ..m.clone()
+    }
+}
+
+#[test]
+fn draft_to_edit_is_the_drafts_copy() -> R {
+    // #1043: a message in the Drafts folder, or flagged `\Draft` with a copy
+    // there, opens that Drafts copy in compose from every entry point; others
+    // open to read.
+    let store = Store::open_in_memory()?;
+    let alice = store.insert_account(&account())?;
+    let inbox = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Inbox),
+        ..folder(alice, "INBOX")
+    })?;
+    let drafts = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Drafts),
+        ..folder(alice, "Drafts")
+    })?;
+    let draft_flag = Flags {
+        draft: true,
+        ..Flags::default()
+    };
+    let in_drafts = store.upsert_message_header(&header(drafts, 1, 100))?;
+    let plain = store.upsert_message_header(&header(inbox, 2, 300))?;
+    assert_eq!(
+        store.draft_to_edit(in_drafts)?,
+        Some(in_drafts),
+        "in the Drafts folder"
+    );
+    assert_eq!(store.draft_to_edit(plain)?, None);
+    assert_eq!(store.draft_to_edit(MessageId(9_999))?, None, "unknown id");
+
+    // #1245 review: flagged `\Draft` in the Inbox with no copy in Drafts opens
+    // to read. Editing it would expunge it from the Inbox on send or discard.
+    let alone = store.upsert_message_header(&NewMessageHeader {
+        flags: draft_flag,
+        ..header(inbox, 3, 200)
+    })?;
+    assert_eq!(
+        store.draft_to_edit(alone)?,
+        None,
+        "\\Draft outside Drafts, no copy there"
+    );
+
+    // Gmail: one draft, a row per label. Every copy but Trash and Spam edits
+    // the Drafts one, so the save replaces it and the send expunges it (#1245
+    // review: Starred, a label and All mail).
+    let gmail = header(drafts, 10, 500);
+    let original = store.upsert_message_header(&NewMessageHeader {
+        flags: draft_flag,
+        ..gmail.clone()
+    })?;
+    let starred = store.upsert_folder(&NewFolder {
+        virtual_role: Some(VirtualRole::Starred),
+        ..folder(alice, "[Gmail]/Starred")
+    })?;
+    let label = store.upsert_folder(&folder(alice, "Work"))?;
+    let all = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::All),
+        ..folder(alice, "[Gmail]/All Mail")
+    })?;
+    for (f, name) in [
+        (inbox, "Inbox"),
+        (starred, "Starred"),
+        (label, "a label"),
+        (all, "All mail"),
+    ] {
+        let copy = store.upsert_message_header(&copy_in(f, 11, &gmail, draft_flag))?;
+        assert_eq!(
+            store.draft_to_edit(copy)?,
+            Some(original),
+            "the {name} copy"
+        );
+    }
+    // A copy without `\Draft` is a message copied there, not a draft.
+    let unflagged = store.upsert_message_header(&copy_in(label, 12, &gmail, Flags::default()))?;
+    assert_eq!(
+        store.draft_to_edit(unflagged)?,
+        None,
+        "copy not flagged \\Draft"
+    );
+    // Same Message-ID, another size: a different message, not a copy.
+    let other = store.upsert_message_header(&NewMessageHeader {
+        size: 99,
+        ..copy_in(label, 13, &gmail, draft_flag)
+    })?;
+    assert_eq!(store.draft_to_edit(other)?, None, "another size");
+    // A deleted draft in Trash, and one in Spam, open to read.
+    for (n, role) in [FolderRole::Trash, FolderRole::Spam]
+        .into_iter()
+        .enumerate()
+    {
+        let f = store.upsert_folder(&NewFolder {
+            role: Some(role),
+            ..folder(alice, &format!("F{n}"))
+        })?;
+        let m = store.upsert_message_header(&copy_in(f, 14, &gmail, draft_flag))?;
+        assert_eq!(store.draft_to_edit(m)?, None, "flagged \\Draft in {role:?}");
+    }
+    // Two Drafts copies (a duplicate upload): the newest row is edited.
+    let twice = header(drafts, 30, 700);
+    store.upsert_message_header(&NewMessageHeader {
+        flags: draft_flag,
+        ..twice.clone()
+    })?;
+    let newer = store.upsert_message_header(&copy_in(drafts, 31, &twice, draft_flag))?;
+    let in_label = store.upsert_message_header(&copy_in(label, 32, &twice, draft_flag))?;
+    assert_eq!(
+        store.draft_to_edit(in_label)?,
+        Some(newer),
+        "the newest Drafts copy"
+    );
+    // Another account's Drafts copy is not this one's draft.
+    let elsewhere = store.insert_account(&NewAccount {
+        email: "carol@example.org".into(),
+        ..account()
+    })?;
+    let their_inbox = store.upsert_folder(&NewFolder {
+        role: Some(FolderRole::Inbox),
+        ..folder(elsewhere, "INBOX")
+    })?;
+    let theirs = store.upsert_message_header(&copy_in(their_inbox, 15, &gmail, draft_flag))?;
+    assert_eq!(store.draft_to_edit(theirs)?, None, "another account");
+
+    // Flagged \Deleted in Drafts: gone from the lists, so not one to edit,
+    // nor the Drafts copy of another row.
+    let gone = header(drafts, 20, 600);
+    let deleted = store.upsert_message_header(&NewMessageHeader {
+        flags: Flags {
+            deleted: true,
+            ..draft_flag
+        },
+        ..gone.clone()
+    })?;
+    assert_eq!(store.draft_to_edit(deleted)?, None, "flagged \\Deleted");
+    let beside = store.upsert_message_header(&copy_in(inbox, 21, &gone, draft_flag))?;
+    assert_eq!(
+        store.draft_to_edit(beside)?,
+        None,
+        "its Drafts copy is \\Deleted"
+    );
+    Ok(())
+}
+
 /// #1054 (a debug tool for QA): downloaded bodies are forgotten, per folder or all, so the next
 /// open fetches again; a local-only account's are kept, having no server to fetch from.
 #[test]
