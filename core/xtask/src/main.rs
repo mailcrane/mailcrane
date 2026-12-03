@@ -577,10 +577,11 @@ fn pinned_seed(current: Option<&OsStr>) -> Option<&'static str> {
 }
 
 fn test(ctx: &Ctx) -> Result<Outcome, Error> {
-    let seed = pinned_seed(env::var_os(PROPTEST_SEED_VAR).as_deref());
+    let current = env::var_os(PROPTEST_SEED_VAR);
+    let seed = pinned_seed(current.as_deref());
     let env: Vec<(&str, &str)> = seed.map(|s| (PROPTEST_SEED_VAR, s)).into_iter().collect();
     match seed {
-        Some(s) if env::var_os(PROPTEST_SEED_VAR).is_some_and(|v| !v.is_empty()) => {
+        Some(s) if current.as_ref().is_some_and(|v| !v.is_empty()) => {
             say(format_args!(
                 "{PROPTEST_SEED_VAR} isn't a u64 seed; proptest seed {s}, pinned (#1311)"
             ));
