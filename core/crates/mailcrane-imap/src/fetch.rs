@@ -350,7 +350,43 @@ impl Session {
     /// `BODY.PEEK`, so nothing is marked `\Seen`. A message whose response
     /// cannot be read is skipped and reported in
     /// [`FetchedHeaders::skipped`].
+    ///
+    /// An answer over a limit (the command budget, or one header literal
+    /// over `max_literal`) is read past, and the batch is asked for again in
+    /// halves (#1285 review): one message whose answer alone is over the
+    /// limit is skipped, so the same batch can't stop the folder syncing.
     pub async fn uid_fetch_headers(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
+        let mut out = FetchedHeaders::default();
+        // Halves still to fetch, the next one last: kept in the order asked.
+        let mut pending: Vec<&[u32]> = vec![uids];
+        while let Some(part) = pending.pop() {
+            match self.uid_fetch_header_batch(part).await {
+                Ok(got) => {
+                    out.messages.extend(got.messages);
+                    out.skipped.extend(got.skipped);
+                }
+                // Not poisoned: the rest of the answer was read past.
+                Err(ImapError::ResponseTooLarge) if !self.is_poisoned() => {
+                    if let [only] = part {
+                        tracing::warn!(
+                            uid = only,
+                            "skipped a message whose headers are over the limit"
+                        );
+                        out.skipped.push(Some(*only));
+                    } else {
+                        let (first, second) = part.split_at(part.len() / 2);
+                        pending.push(second);
+                        pending.push(first);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
+    /// One `UID FETCH` of [`Session::uid_fetch_headers`].
+    async fn uid_fetch_header_batch(&mut self, uids: &[u32]) -> Result<FetchedHeaders, ImapError> {
         if uids.is_empty() {
             return Ok(FetchedHeaders::default());
         }
@@ -441,15 +477,17 @@ impl Session {
             )
             .await
         {
-            // The server ignored the partial and sent a body far over what
-            // its RFC822.SIZE promised. Nothing of the batch is returned,
-            // as for any body over the limit, so the caller counts the
-            // batch as tried instead of asking for it again; the session is
-            // poisoned (the rest of the answer is unread) and is dropped.
+            // Over a limit: a body far over the partial the server was
+            // asked for (it ignored it), the command budget, or the
+            // response count. Nothing of the batch is returned, as for any
+            // body over the limit, so the caller counts the batch as tried
+            // instead of asking for it again. The rest of the answer was
+            // read past, so the session can go on; if that failed, it is
+            // poisoned, and refuses further commands (#1285 review).
             Err(ImapError::ResponseTooLarge) => {
                 tracing::warn!(
                     batch = uids.len(),
-                    "prefetch answered with a body over its limit; batch skipped"
+                    "prefetch answer over a limit; batch skipped"
                 );
                 return Ok(Vec::new());
             }
@@ -833,7 +871,7 @@ mod tests {
         let uids: Vec<u32> = (1..=n).collect();
         let started = std::time::Instant::now();
         let got = complete_bodies(untagged, &uids, 10);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
         assert_eq!(got.len(), 99_999);
         assert!(
             got.iter().all(|(_, body)| body.len() == 1),

@@ -4,7 +4,7 @@
 // Lets clippy's test allowances (clippy.toml) cover the helpers too.
 #![cfg(test)]
 
-use mailcrane_imap::{save_folder_list, ImapConfig, ImapSecurity, Secret, Session};
+use mailcrane_imap::{save_folder_list, FolderList, ImapConfig, ImapSecurity, Secret, Session};
 use mailcrane_store::{
     AccountId, FolderId, NewAccount, NewRule, RuleAction, RuleCondition, Security, Store,
 };
@@ -187,7 +187,7 @@ async fn an_empty_or_failed_list_removes_nothing() {
     session.logout().await;
     let before = names(&store, account);
 
-    let saved = save_folder_list(&store, account, &[]).expect("save");
+    let saved = save_folder_list(&store, account, &FolderList::default()).expect("save");
     assert!(saved.removed.is_empty());
     assert_eq!(names(&store, account), before);
 
@@ -219,7 +219,7 @@ async fn the_inbox_is_never_removed() {
     save_folder_list(&store, account, &listed).expect("save");
     session.logout().await;
     // A list without INBOX (a broken server) keeps it.
-    let without: Vec<_> = listed
+    let without: FolderList = listed
         .into_iter()
         .filter(|f| !f.raw_name.eq_ignore_ascii_case("INBOX"))
         .collect();
@@ -331,11 +331,18 @@ fn listed(raw_name: &str, role: Option<mailcrane_store::FolderRole>) -> mailcran
     }
 }
 
+fn list(folders: Vec<mailcrane_imap::ImapFolder>, skipped: &[&str]) -> FolderList {
+    FolderList {
+        folders,
+        skipped: skipped.iter().map(|s| (*s).to_owned()).collect(),
+    }
+}
+
 #[test]
 fn a_folder_whose_name_is_too_long_to_list_is_kept() {
     // #1286 review: `list_folders` now skips names over 1,000 bytes. A
-    // folder synced before that, with such a name, is unknown, not gone,
-    // and keeps its row and messages.
+    // folder synced before that, whose name LIST still returns but was
+    // skipped, is unknown, not gone, and keeps its row and messages.
     let store = Store::open_in_memory().expect("store");
     let account = account(&store);
     let long = format!("Projects/{}", "&MKMwpDDz-".repeat(110));
@@ -343,18 +350,48 @@ fn a_folder_whose_name_is_too_long_to_list_is_kept() {
     save_folder_list(
         &store,
         account,
-        &[listed("INBOX", None), listed(&long, None)],
+        &list(vec![listed("INBOX", None), listed(&long, None)], &[]),
     )
     .expect("save");
     let kept = id_of(&store, account, &long).expect("saved");
     let saved = save_folder_list(
         &store,
         account,
-        &[listed("INBOX", None), listed("Notes", None)],
+        &list(
+            vec![listed("INBOX", None), listed("Notes", None)],
+            &[long.as_str()],
+        ),
     )
     .expect("save");
     assert!(saved.removed.is_empty(), "nothing removed");
     assert_eq!(id_of(&store, account, &long), Some(kept));
+}
+
+#[test]
+fn a_long_named_folder_the_server_no_longer_lists_is_removed() {
+    // #1286 review: a stored folder whose name is over the limit, which
+    // LIST no longer returns at all, not even as a skipped name, was
+    // deleted on the server and goes, like any other.
+    let store = Store::open_in_memory().expect("store");
+    let account = account(&store);
+    let long = format!("Projects/{}", "&MKMwpDDz-".repeat(110));
+    let other_long = format!("Archive/{}", "a".repeat(1_001));
+    save_folder_list(
+        &store,
+        account,
+        &list(vec![listed("INBOX", None), listed(&long, None)], &[]),
+    )
+    .expect("save");
+    let gone = id_of(&store, account, &long).expect("saved");
+    // Another long name was skipped; this one wasn't listed at all.
+    let saved = save_folder_list(
+        &store,
+        account,
+        &list(vec![listed("INBOX", None)], &[other_long.as_str()]),
+    )
+    .expect("save");
+    assert_eq!(saved.removed, vec![gone]);
+    assert_eq!(id_of(&store, account, &long), None);
 }
 
 #[test]
@@ -367,7 +404,7 @@ fn ten_thousand_gone_folders_sharing_a_role_are_matched_quickly() {
     let n = 10_000;
     let mut first = vec![listed("INBOX", None)];
     first.extend((0..n).map(|i| listed(&format!("Old{i}"), Some(FolderRole::Spam))));
-    save_folder_list(&store, account, &first).expect("save");
+    save_folder_list(&store, account, &first.into()).expect("save");
     let ids = |store: &Store| {
         let mut ids: Vec<FolderId> = store
             .list_folders(account)
@@ -382,7 +419,7 @@ fn ten_thousand_gone_folders_sharing_a_role_are_matched_quickly() {
     let mut second = vec![listed("INBOX", None)];
     second.extend((0..n).map(|i| listed(&format!("New{i}"), Some(FolderRole::Spam))));
     let started = std::time::Instant::now();
-    let saved = save_folder_list(&store, account, &second).expect("save");
+    let saved = save_folder_list(&store, account, &second.into()).expect("save");
     let took = started.elapsed();
     assert!(saved.removed.is_empty(), "every one renamed");
     // Every row kept, now under a new name.

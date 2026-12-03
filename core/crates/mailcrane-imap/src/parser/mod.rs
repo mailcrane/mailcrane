@@ -317,7 +317,7 @@ pub(crate) fn frame_resume(
 /// responses (FETCH, LIST, STATUS, NAMESPACE and the rest) may announce a
 /// literal on their first line. A keyword not followed by a space or the
 /// line end (`* OK{2}`) is read as data.
-fn ends_at_line(line: &[u8]) -> bool {
+pub(crate) fn ends_at_line(line: &[u8]) -> bool {
     if line.first() == Some(&b'+') {
         return true;
     }
@@ -334,7 +334,7 @@ fn ends_at_line(line: &[u8]) -> bool {
 
 /// If `line` ends with `{n}` or `{n+}` (RFC 9051 §4.3 and RFC 7888),
 /// returns `Some(Some(n))`, or `Some(None)` if `n` overflows.
-fn literal_suffix(line: &[u8]) -> Option<Option<usize>> {
+pub(crate) fn literal_suffix(line: &[u8]) -> Option<Option<usize>> {
     let inner = line.strip_suffix(b"}")?;
     let open = inner.iter().rposition(|&b| b == b'{')?;
     let digits = inner.get(open + 1..)?;

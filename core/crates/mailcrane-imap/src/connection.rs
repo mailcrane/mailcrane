@@ -2,7 +2,10 @@
 //! size limits, and writing commands.
 
 use crate::error::ImapError;
-use crate::parser::{frame_resume, parse_response_with, FrameScan, Limits, ParseError, Response};
+use crate::parser::{
+    ends_at_line, frame_resume, literal_suffix, parse_response_with, FrameScan, Limits, ParseError,
+    Response,
+};
 use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -49,6 +52,8 @@ pub(crate) struct Connection {
     budget: Option<usize>,
     /// A smaller literal limit for the next command only (#1286).
     next_literal_cap: Option<usize>,
+    /// Where each read lands before it is appended to `buf`.
+    chunk: Box<[u8; 8192]>,
 }
 
 /// Whether `error` leaves a connection in an unknown state (#614): it
@@ -78,6 +83,7 @@ impl Connection {
             active: limits,
             budget: None,
             next_literal_cap: None,
+            chunk: Box::new([0u8; 8192]),
         }
     }
 
@@ -96,7 +102,13 @@ impl Connection {
         if let Some(cap) = self.next_literal_cap.take() {
             self.active.max_literal = self.active.max_literal.min(cap);
         }
-        self.budget = Some(self.limits.max_command_bytes);
+        // Room for one whole response at the session's own literal limit,
+        // however that was raised, and a line either side (#1286 review).
+        let one_response = self
+            .limits
+            .max_literal
+            .saturating_add(self.limits.max_line.saturating_mul(2));
+        self.budget = Some(self.limits.max_command_bytes.max(one_response));
     }
 
     /// Ends what [`Connection::begin_command`] started: the session's own
@@ -118,14 +130,20 @@ impl Connection {
         }
     }
 
-    /// [`Connection::note`] for a command wrapped in [`within`]: its timeout,
-    /// and the error the command itself ended with, such as a reply with the
-    /// wrong tag (#614).
+    /// [`Connection::note`] for a command wrapped in [`within`]: its timeout
+    /// (#614). The command's own error, such as a reply with the wrong tag,
+    /// was noted by the exchange that ran it, which knows whether an answer
+    /// over a limit was read past (#1285 review).
     pub(crate) fn note_within<T>(&mut self, result: &Result<Result<T, ImapError>, ImapError>) {
-        match result {
-            Ok(inner) => self.note(inner),
-            Err(_) => self.note(result),
+        if result.is_err() {
+            self.note(result);
         }
+    }
+
+    /// What the command being run may still read.
+    #[cfg(test)]
+    pub(crate) fn budget_left(&self) -> Option<usize> {
+        self.budget
     }
 
     /// Whether an earlier error left the connection unusable (#614).
@@ -150,6 +168,13 @@ impl Connection {
         result
     }
 
+    /// [`Connection::read_response`] without noting the result: for an
+    /// exchange, which notes its own errors once it knows whether an answer
+    /// over a limit could be read past ([`Connection::skip_to_tagged`]).
+    pub(crate) async fn read_response_unnoted(&mut self) -> Result<Response, ImapError> {
+        self.read_response_inner().await
+    }
+
     async fn read_response_inner(&mut self) -> Result<Response, ImapError> {
         loop {
             let framed =
@@ -169,17 +194,103 @@ impl Connection {
                     return Err(ImapError::ResponseTooLarge);
                 }
             }
-            let mut chunk = [0u8; 8192];
-            let n = self
-                .io
-                .read(&mut chunk)
-                .await
-                .map_err(|_| ImapError::ConnectionClosed)?;
-            if n == 0 {
-                return Err(ImapError::ConnectionClosed);
+            self.fill().await?;
+        }
+    }
+
+    /// Reads what has arrived, up to 8 KiB, onto the end of the buffer.
+    async fn fill(&mut self) -> Result<(), ImapError> {
+        // Through a chunk on the heap: an 8 KiB array would be held in
+        // every future that reads (#1285 review). Read first, then append,
+        // so a read dropped by IDLE's `select!` leaves the buffer as it was.
+        let n = self
+            .io
+            .read(self.chunk.as_mut_slice())
+            .await
+            .map_err(|_| ImapError::ConnectionClosed)?;
+        if n == 0 {
+            return Err(ImapError::ConnectionClosed);
+        }
+        self.buf
+            .extend_from_slice(self.chunk.get(..n).unwrap_or_default());
+        Ok(())
+    }
+
+    /// After a command's answer went over a limit (the command budget, a
+    /// literal cap or the response count), reads and drops the rest of it
+    /// up to and including the tagged reply `tag` (#1285 review), so the
+    /// connection is in step again and the next command can run. One line
+    /// is held at a time and literals are skipped by count, so nothing more
+    /// is buffered; the caller's command timeout bounds how long it takes.
+    /// The response being read starts at the front of the buffer. A line
+    /// over `max_line` or a failed read poisons the connection.
+    pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<(), ImapError> {
+        let result = self.skip_to_tagged_inner(tag).await;
+        self.note(&result);
+        // What an over-limit literal left allocated is given back.
+        self.buf.shrink_to(self.limits.max_line);
+        result
+    }
+
+    async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<(), ImapError> {
+        self.scan = FrameScan::default();
+        // Whether the next line starts a response, rather than following a
+        // literal inside one: only a first line can be a status line or the
+        // tagged reply, as in `frame_resume`.
+        let mut first = true;
+        loop {
+            let line = self.take_line().await?;
+            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+            if first && ends_at_line(line) {
+                let ours = line
+                    .strip_prefix(tag.as_bytes())
+                    .is_some_and(|rest| rest.first() == Some(&b' '));
+                if ours {
+                    return Ok(());
+                }
+                continue;
             }
-            self.buf
-                .extend_from_slice(chunk.get(..n).unwrap_or_default());
+            match literal_suffix(line) {
+                Some(Some(len)) => {
+                    self.skip(len).await?;
+                    first = false;
+                }
+                Some(None) => return Err(ImapError::Protocol),
+                None => first = true,
+            }
+        }
+    }
+
+    /// Takes the next line off the buffer, without its LF, reading more as
+    /// needed; longer than `max_line` fails.
+    async fn take_line(&mut self) -> Result<Vec<u8>, ImapError> {
+        let mut scanned = 0usize;
+        loop {
+            let rest = self.buf.get(scanned..).unwrap_or_default();
+            if let Some(lf) = rest.iter().position(|&b| b == b'\n') {
+                let end = scanned.saturating_add(lf);
+                let mut line: Vec<u8> = self.buf.drain(..=end).collect();
+                line.pop();
+                return Ok(line);
+            }
+            scanned = self.buf.len();
+            if scanned > self.active.max_line {
+                return Err(ImapError::LineTooLong);
+            }
+            self.fill().await?;
+        }
+    }
+
+    /// Reads and drops `len` bytes, the buffered ones first.
+    async fn skip(&mut self, mut len: usize) -> Result<(), ImapError> {
+        loop {
+            let here = len.min(self.buf.len());
+            self.buf.drain(..here);
+            len = len.saturating_sub(here);
+            if len == 0 {
+                return Ok(());
+            }
+            self.fill().await?;
         }
     }
 

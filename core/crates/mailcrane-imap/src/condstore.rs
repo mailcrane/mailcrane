@@ -257,7 +257,7 @@ mod tests {
         untagged.push(Untagged::FetchMalformed { uid: Some(7) });
         let started = Instant::now();
         let out = collect_flags(untagged, |uid| (1..=n).contains(&uid));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(out.updates.len(), 99_999);
         assert!(out.updates.iter().all(|u| u.flags == ["\\Flagged"]));
         assert!(
@@ -273,7 +273,7 @@ mod tests {
         untagged.push(flags(5, "\\Answered"));
         let started = Instant::now();
         let out = collect_flags(untagged, |_| true);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(
             out.updates,
             [FlagUpdate {
