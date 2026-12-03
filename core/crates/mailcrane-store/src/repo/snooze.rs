@@ -54,6 +54,10 @@ pub struct SnoozeNotice {
     pub message_id_header: String,
     /// Its row in the Snoozed folder when it woke, if it was synced.
     pub local_message_id: Option<MessageId>,
+    /// That row's subject, copied when it woke (empty if not synced).
+    pub subject: String,
+    /// That row's sender name, else address, copied when it woke.
+    pub sender: String,
     /// When it woke, unix seconds UTC.
     pub woken_at: i64,
     /// How many times it has been delivered, this time included.
@@ -389,8 +393,9 @@ impl Store {
     }
 
     /// Records the woken message's row in the Snoozed folder on its
-    /// notices that don't have one yet (#1350), so a notice delivered again
-    /// keeps the same message.
+    /// notices that don't have one yet (#1350), with its subject and sender
+    /// (name, else address), so a notice delivered again keeps the same
+    /// message and text even after the row is moved back or gone.
     pub fn set_snooze_notice_message(
         &self,
         account: AccountId,
@@ -398,7 +403,10 @@ impl Store {
         message: MessageId,
     ) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE snooze_notices SET local_message_id = ?3 \
+            "UPDATE snooze_notices SET local_message_id = ?3, \
+             subject = COALESCE((SELECT subject FROM messages WHERE id = ?3), ''), \
+             sender = COALESCE((SELECT COALESCE(from_name, from_addr) FROM messages \
+                                WHERE id = ?3), '') \
              WHERE account_id = ?1 AND message_id_header = ?2 AND local_message_id IS NULL",
             params![account.0, message_id_header, message.0],
         )?;
@@ -418,7 +426,7 @@ impl Store {
         let notices = {
             let mut stmt = tx.prepare(
                 "SELECT id, account_id, message_id_header, local_message_id, woken_at, \
-                 deliveries FROM snooze_notices ORDER BY woken_at, id",
+                 deliveries, subject, sender FROM snooze_notices ORDER BY woken_at, id",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(SnoozeNotice {
@@ -428,6 +436,8 @@ impl Store {
                     local_message_id: r.get::<_, Option<i64>>(3)?.map(MessageId),
                     woken_at: r.get(4)?,
                     deliveries: r.get::<_, i64>(5)?.saturating_add(1),
+                    subject: r.get(6)?,
+                    sender: r.get(7)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?

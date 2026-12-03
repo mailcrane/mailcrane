@@ -129,3 +129,87 @@ fn a_notice_is_pruned_after_ninety_days() -> R {
         .is_empty());
     Ok(())
 }
+
+/// A synced message in a folder named "Snoozed", for the notice to point at.
+fn snoozed_row(
+    store: &Store,
+    account: AccountId,
+    header: &str,
+    from_name: Option<&str>,
+) -> Result<MessageId, StoreError> {
+    let folder = store.upsert_folder(&NewFolder {
+        account_id: account,
+        remote_name: "Snoozed".into(),
+        display_name: "Snoozed".into(),
+        delimiter: Some("/".into()),
+        role: None,
+        uidvalidity: Some(1),
+        uidnext: Some(100),
+        highestmodseq: None,
+        is_subscribed: true,
+        selectable: true,
+        virtual_role: None,
+    })?;
+    store.upsert_message_header(&NewMessageHeader {
+        folder_id: folder,
+        uid: 7,
+        message_id_header: Some(header.into()),
+        in_reply_to: None,
+        references_json: "[]".into(),
+        thread_id: None,
+        subject: "Lunch on Friday".into(),
+        from_name: from_name.map(Into::into),
+        from_addr: Some("bob@example.net".into()),
+        to_json: "[]".into(),
+        cc_json: "[]".into(),
+        date: WAKE - 3600,
+        internal_date: WAKE - 3600,
+        size: 100,
+        flags: Flags::default(),
+        keywords_json: "[]".into(),
+        has_attachments: false,
+        snippet: String::new(),
+    })
+}
+
+#[test]
+fn a_notice_redelivered_after_its_row_is_gone_keeps_its_subject_and_sender() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let id = snoozed(&store, a, "<m1@example.org>")?;
+    let row = snoozed_row(&store, a, "<m1@example.org>", Some("Bob"))?;
+    store.take_due_snoozes(WAKE)?;
+    store.set_snooze_notice_message(a, "<m1@example.org>", row)?;
+    let first = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(first[0].subject, "Lunch on Friday");
+    assert_eq!(first[0].sender, "Bob");
+    // Not acknowledged; meanwhile the message is moved back: its Snoozed row
+    // and the snooze row are gone.
+    store.delete_message_row(row)?;
+    store.delete_snooze(id, false)?;
+    let again = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, first[0].id);
+    assert_eq!(again[0].subject, "Lunch on Friday");
+    assert_eq!(again[0].sender, "Bob");
+    Ok(())
+}
+
+#[test]
+fn a_notice_falls_back_to_the_address_and_is_empty_when_never_synced() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    snoozed(&store, a, "<m1@example.org>")?;
+    snoozed(&store, a, "<m2@example.org>")?;
+    let row = snoozed_row(&store, a, "<m1@example.org>", None)?;
+    store.take_due_snoozes(WAKE)?;
+    store.set_snooze_notice_message(a, "<m1@example.org>", row)?;
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(headers(&notices), ["<m1@example.org>", "<m2@example.org>"]);
+    assert_eq!(notices[0].sender, "bob@example.net");
+    assert_eq!(
+        (notices[1].subject.as_str(), notices[1].sender.as_str()),
+        ("", "")
+    );
+    Ok(())
+}

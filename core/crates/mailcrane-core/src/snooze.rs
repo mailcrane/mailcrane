@@ -188,8 +188,8 @@ pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, S
 ///
 /// Returns every "back from snooze" notice the app hasn't acknowledged yet,
 /// these included, for a notification (#1350): each comes back on every
-/// call until [`ack_woken`], at most 3 times. A notice whose message row is
-/// gone (moved back meanwhile) has an empty subject and sender.
+/// call until [`ack_woken`], at most 3 times, with the subject and sender
+/// its message had when it woke (empty if it wasn't synced).
 pub fn wake_due(
     store: &Store,
     now: i64,
@@ -212,30 +212,15 @@ pub fn wake_due(
     }
     let mut woken = Vec::new();
     for notice in store.pending_snooze_notices(now)? {
+        // Subject and sender were copied when it woke (#1350): the row may
+        // be moved back or gone by a later delivery.
         let row = notice.local_message_id;
-        // The row may be gone, or (in theory) its id reused by another message.
-        let header = match row {
-            Some(id) => store.get_message_header(id)?.filter(|h| {
-                h.details.message_id_header.as_deref() == Some(notice.message_id_header.as_str())
-            }),
-            None => None,
-        };
-        let (subject, from) = header
-            .map(|h| {
-                let from = h
-                    .details
-                    .from_name
-                    .or(h.details.from_addr)
-                    .unwrap_or_default();
-                (h.details.subject, from)
-            })
-            .unwrap_or_default();
         woken.push(Woken {
             notice_id: notice.id,
             account_id: notice.account_id,
             message_id: row,
-            subject,
-            from,
+            subject: notice.subject,
+            from: notice.sender,
         });
     }
     Ok(woken)
