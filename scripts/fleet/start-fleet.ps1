@@ -409,14 +409,19 @@ function Get-SubAgentWorktrees([string[]] $Started, [string] $Restart) {
 }
 
 # The Synapse channels each seat hears (#1299), defined only here. Without --channels the client hears
-# 'all', so a maintainer question in #lead reached every seat. A seat not listed (dev2, dev3 and the
-# lead's sub-agent roles started with -Seats) gets the dev list plus a channel of its own name. Direct
-# messages, dev_wake and dev_sync_alert reach a seat whatever its list; dev_msg_broadcast reaches all.
+# 'all', so a maintainer question in #lead reached every seat. The lead's sub-agent roles, when one is
+# started as a seat of its own with -Seats, keep what their role reads: docs takes its screenshots from
+# qa, the coach watches every channel. A seat not listed (the spare dev seats dev2 and dev3) gets the dev
+# list plus a channel of its own name. Direct messages, dev_wake and dev_sync_alert reach a seat whatever
+# its list; dev_msg_broadcast reaches all.
 $seatChannels = @{
     lead   = 'all'
     dev1   = 'code,build,tasks,alerts,dev1'
     review = 'code,review,alerts'
     qa     = 'qa,build,alerts'
+    docs   = 'code,build,tasks,alerts,qa,docs'
+    spec   = 'tasks,alerts,spec'
+    coach  = 'all'
 }
 function Get-SeatChannels([string] $Seat) {
     if ($seatChannels.ContainsKey($Seat)) { return $seatChannels[$Seat] }
@@ -611,7 +616,14 @@ $projectMcp = Join-Path $root '.mcp.json'
 $projectSettings = @((Join-Path $root '.claude\settings.json'), (Join-Path $root '.claude\settings.local.json'))
 # Each seat gets its own copy of the synapse server with its --channels (#1299): read and checked here,
 # before any window is closed or opened.
+if (-not $env:LOCALAPPDATA) { Stop-Fleet 'LOCALAPPDATA is not set, so there is nowhere to write the seats'' MCP configs (#1299).' }
 try { $null = Get-SeatMcpConfig 'lead' $projectMcp } catch { Stop-Fleet $_.Exception.Message }
+# Seats get only the synapse server: say which other servers in .mcp.json they go without.
+try {
+    $others = @((Get-Content -Raw -Encoding UTF8 -LiteralPath $projectMcp | ConvertFrom-Json).mcpServers.PSObject.Properties |
+        ForEach-Object { $_.Name } | Where-Object { $_ -ne 'synapse' })
+    if ($others.Count -gt 0) { Write-Warning "start-fleet: seats get only the synapse server; left out of .mcp.json: $($others -join ', ')" }
+} catch { }
 if ($Restart -and $Unattended) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
