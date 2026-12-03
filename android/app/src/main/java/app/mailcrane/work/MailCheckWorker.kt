@@ -8,8 +8,6 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import app.mailcrane.core.NotificationsCore
-import app.mailcrane.core.SyncFailure
 import app.mailcrane.notify.NewMailChecker
 import app.mailcrane.sync.AlwaysOnSyncService
 import dagger.hilt.EntryPoint
@@ -33,19 +31,13 @@ class MailCheckWorker(
     @EntryPoint
     @InstallIn(SingletonComponent::class)
     interface Deps {
-        fun core(): NotificationsCore
-
         fun checker(): NewMailChecker
     }
 
     override suspend fun doWork(): Result {
         if (AlwaysOnSyncService.running) return Result.success()
         val deps = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java)
-        try {
-            deps.checker().takeAndShow { deps.core().backgroundSync(DEADLINE_SECONDS) }
-        } catch (_: SyncFailure) {
-            return Result.success() // the next period tries again
-        }
+        deps.checker().syncAndCheck(DEADLINE_SECONDS)
         return Result.success()
     }
 

@@ -101,8 +101,7 @@ impl Fixture {
     /// posted the notifications.
     fn take_acked(&self) -> Result<Vec<NewMail>, StoreError> {
         let got = self.take()?;
-        let ids: Vec<MessageId> = got.iter().map(|m| m.message_id).collect();
-        self.store.ack_new_mail(&ids)?;
+        self.store.ack_new_mail(got.iter().map(NewMail::ack_key))?;
         Ok(got)
     }
 }
@@ -265,8 +264,7 @@ fn the_limit_leaves_the_rest_for_next_time() -> R {
         first.iter().map(|m| m.subject.as_str()).collect::<Vec<_>>(),
         ["Message 10", "Message 11", "Message 12"]
     );
-    let ids: Vec<MessageId> = first.iter().map(|m| m.message_id).collect();
-    f.store.ack_new_mail(&ids)?;
+    f.store.ack_new_mail(first.iter().map(NewMail::ack_key))?;
     assert_eq!(f.take()?.len(), 2);
     Ok(())
 }
@@ -291,7 +289,7 @@ fn reopening_the_same_store_does_not_notify_again() -> R {
         ))?;
         let got = store.take_new_mail(account, inbox, "alice@example.org", SINCE, NOW, 50)?;
         assert_eq!(got.len(), 1);
-        store.ack_new_mail(&[got[0].message_id])?;
+        store.ack_new_mail([got[0].ack_key()])?;
         (account, inbox)
     };
     let store = Store::open(&path)?;
@@ -351,7 +349,7 @@ fn unacknowledged_mail_comes_back_until_acknowledged() -> R {
     let ff = file_fixture()?;
     let f = &ff.f;
     assert!(f.take()?.is_empty()); // first look
-    let m = f.store.upsert_message_header(&mail(
+    f.store.upsert_message_header(&mail(
         f.inbox,
         2,
         Some("<m@example.net>"),
@@ -360,13 +358,10 @@ fn unacknowledged_mail_comes_back_until_acknowledged() -> R {
     ))?;
     assert_eq!(subjects(&f.take()?), ["Message 2"]);
     assert_eq!(ff.rows()?, [("<m@example.net>".to_string(), 0, 1)]);
-    assert_eq!(
-        subjects(&f.take()?),
-        ["Message 2"],
-        "no ack: returned again"
-    );
+    let again = f.take()?;
+    assert_eq!(subjects(&again), ["Message 2"], "no ack: returned again");
     assert_eq!(ff.rows()?, [("<m@example.net>".to_string(), 0, 2)]);
-    assert_eq!(f.store.ack_new_mail(&[m])?, 1);
+    assert_eq!(f.store.ack_new_mail(again.iter().map(NewMail::ack_key))?, 1);
     assert_eq!(ff.rows()?, [("<m@example.net>".to_string(), 1, 2)]);
     assert!(f.take()?.is_empty(), "acknowledged: never again");
     assert!(f.take()?.is_empty());
@@ -521,12 +516,12 @@ fn a_message_without_a_message_id_is_acknowledged_by_its_uid_key() -> R {
     let ff = file_fixture()?;
     let f = &ff.f;
     assert!(f.take()?.is_empty());
-    let m = f
-        .store
+    f.store
         .upsert_message_header(&mail(f.inbox, 7, None, "bob@example.net", NOW - 10))?;
     assert_eq!(f.take()?.len(), 1);
-    assert_eq!(f.take()?.len(), 1, "no ack: returned again");
-    f.store.ack_new_mail(&[m])?;
+    let again = f.take()?;
+    assert_eq!(again.len(), 1, "no ack: returned again");
+    f.store.ack_new_mail(again.iter().map(NewMail::ack_key))?;
     let key = format!("uid:{}:7", f.inbox.0);
     assert_eq!(ff.rows()?, [(key, 1, 2)]);
     assert!(f.take()?.is_empty());
@@ -534,7 +529,7 @@ fn a_message_without_a_message_id_is_acknowledged_by_its_uid_key() -> R {
 }
 
 #[test]
-fn acknowledging_unknown_or_deleted_messages_is_no_error() -> R {
+fn mail_deleted_after_its_take_is_still_acknowledged_and_unknown_keys_are_ignored() -> R {
     let f = fixture()?;
     assert!(f.take()?.is_empty());
     let m = f.store.upsert_message_header(&mail(
@@ -544,10 +539,46 @@ fn acknowledging_unknown_or_deleted_messages_is_no_error() -> R {
         "bob@example.net",
         NOW - 30,
     ))?;
-    assert_eq!(f.take()?.len(), 1);
+    let got = f.take()?;
+    assert_eq!(got.len(), 1);
     f.store.delete_message_rows(&[m])?;
-    assert_eq!(f.store.ack_new_mail(&[m, MessageId(9_999)])?, 0);
+    let unknown = [
+        (f.account, "<unknown@example.net>"),
+        (AccountId(9_999), "<m@example.net>"),
+    ];
+    assert_eq!(f.store.ack_new_mail(unknown)?, 0);
+    assert_eq!(f.store.ack_new_mail(got.iter().map(NewMail::ack_key))?, 1);
     assert!(f.take()?.is_empty());
+    Ok(())
+}
+
+/// The row a take returned can be replaced before the ack: a folder
+/// downloaded again after a UIDVALIDITY change, a move, Gmail's copies. The
+/// ack still lands, so the new row isn't notified again (#1350).
+#[test]
+fn mail_whose_row_is_replaced_after_its_take_is_still_acknowledged() -> R {
+    let f = fixture()?;
+    assert!(f.take()?.is_empty());
+    let old = f.store.upsert_message_header(&mail(
+        f.inbox,
+        2,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    let got = f.take()?;
+    assert_eq!(got.len(), 1);
+    f.store.delete_message_rows(&[old])?;
+    let new = f.store.upsert_message_header(&mail(
+        f.inbox,
+        40,
+        Some("<m@example.net>"),
+        "bob@example.net",
+        NOW - 30,
+    ))?;
+    assert_ne!(new, old);
+    assert_eq!(f.store.ack_new_mail(got.iter().map(NewMail::ack_key))?, 1);
+    assert!(f.take()?.is_empty(), "the new row has the acknowledged key");
     Ok(())
 }
 
@@ -556,16 +587,17 @@ fn a_removed_account_takes_its_pending_rows_with_it() -> R {
     let ff = file_fixture()?;
     let f = &ff.f;
     assert!(f.take()?.is_empty());
-    let m = f.store.upsert_message_header(&mail(
+    f.store.upsert_message_header(&mail(
         f.inbox,
         2,
         Some("<m@example.net>"),
         "bob@example.net",
         NOW - 30,
     ))?;
-    assert_eq!(f.take()?.len(), 1);
+    let got = f.take()?;
+    assert_eq!(got.len(), 1);
     f.store.delete_account(f.account)?;
-    assert_eq!(f.store.ack_new_mail(&[m])?, 0);
+    assert_eq!(f.store.ack_new_mail(got.iter().map(NewMail::ack_key))?, 0);
     assert!(ff.rows()?.is_empty());
     Ok(())
 }

@@ -317,6 +317,10 @@ pub struct NewMailNotification {
     pub subject: String,
     /// When it arrived on the server, unix seconds UTC.
     pub received_at: i64,
+    /// What [`SyncEngine::ack_new_mail`] acknowledges it by: the key its
+    /// account remembers it by, not the row, which may be gone or replaced
+    /// by the time it is acknowledged (#1350). Opaque to the app.
+    pub key: String,
 }
 
 impl NewMailNotification {
@@ -333,6 +337,7 @@ impl NewMailNotification {
             sender: crate::messages::display_line(&sender),
             subject: crate::messages::display_line(&m.subject),
             received_at: m.internal_date,
+            key: m.key,
         }
     }
 }
@@ -873,7 +878,8 @@ impl SyncEngine {
         let mut failed_any = false;
         // A local-only account gets no notifications: its mail is imported,
         // not new. One account failing doesn't drop what the others' takes
-        // already counted as delivered (#1350): it is returned all the same.
+        // already counted as delivered (#1350): it is returned all the same,
+        // and the failure goes to the listener so it isn't lost.
         for account in &accounts {
             let found = match store.is_local_account(account.id) {
                 Ok(true) => continue,
@@ -886,7 +892,10 @@ impl SyncEngine {
                         .into_iter()
                         .map(|m| NewMailNotification::from_store(m, account)),
                 ),
-                Err(_) => failed_any = true,
+                Err(_) => {
+                    failed_any = true;
+                    let _ = self.report(account.id, events::SyncErrorKind::Storage);
+                }
             }
         }
         if failed_any && out.is_empty() {
@@ -895,29 +904,28 @@ impl SyncEngine {
         Ok(out)
     }
 
-    /// Acknowledges new mail from [`Self::take_new_mail`] or
-    /// [`Self::background_sync`] once it is notified, or deliberately not
+    /// Acknowledges new mail from [`Self::take_new_mail`] once it is notified, or deliberately not
     /// notified (the app is on screen, notifications are off) (#1350): no
-    /// take returns these messages again. Unknown ids are ignored.
-    pub fn ack_new_mail(&self, message_ids: Vec<i64>) -> Result<(), SyncFailure> {
+    /// take returns this mail again, even if its row was deleted or replaced
+    /// since the take. Pass back what the take returned. Unknown mail is
+    /// ignored.
+    pub fn ack_new_mail(&self, mail: Vec<NewMailNotification>) -> Result<(), SyncFailure> {
         let store = self.open_store()?;
-        let ids: Vec<MessageId> = message_ids.into_iter().map(MessageId).collect();
-        mailcrane_core::notify::ack_new_mail(&store, &ids)
-            .map_err(|_| failed(events::SyncErrorKind::Storage))
+        mailcrane_core::notify::ack_new_mail(
+            &store,
+            mail.iter()
+                .map(|m| (mailcrane_store::AccountId(m.account_id), m.key.as_str())),
+        )
+        .map_err(|_| failed(events::SyncErrorKind::Storage))
     }
 
     /// Syncs every account's inbox, stopping before `deadline_seconds` have
-    /// passed, then returns the new mail to notify about ([`take_new_mail`]):
-    /// also mail an earlier take returned but nobody acknowledged (#1350).
-    /// For the periodic background check. An account that fails is skipped
-    /// (its error goes to the listener as usual); the others still sync.
-    /// Blocking.
-    ///
-    /// [`take_new_mail`]: Self::take_new_mail
-    pub fn background_sync(
-        &self,
-        deadline_seconds: u32,
-    ) -> Result<Vec<NewMailNotification>, SyncFailure> {
+    /// passed. For the background checks, which then call
+    /// [`Self::take_new_mail`]: the take is a separate call so the app can
+    /// serialise its takes without holding them up for the whole sync
+    /// (#1350). An account that fails is skipped (its error goes to the
+    /// listener as usual); the others still sync. Blocking.
+    pub fn background_sync(&self, deadline_seconds: u32) -> Result<(), SyncFailure> {
         let started = std::time::Instant::now();
         let deadline = Duration::from_secs(u64::from(deadline_seconds));
         let store = self.open_store()?;
@@ -952,7 +960,7 @@ impl SyncEngine {
         // a message opened from a notification is already there (M4-25).
         let left = deadline.saturating_sub(started.elapsed());
         self.prefetch.wait(left.min(BACKGROUND_PREFETCH_WAIT));
-        self.take_new_mail()
+        Ok(())
     }
 
     /// How long a stop waits for the live thread to finish.

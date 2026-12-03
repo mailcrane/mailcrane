@@ -22,6 +22,7 @@ private fun mail(id: Long) =
         sender = "Carol",
         subject = "Lunch?",
         receivedAt = 1_000,
+        key = "<$id@example.net>",
     )
 
 /** Like the core (#1350): mail is returned on every take until it is acknowledged. */
@@ -32,16 +33,24 @@ private class FakeNotifications : NotificationsCore {
     /** When set, [takeNewMail] waits for it, so a test can cancel the caller mid-take. */
     var gate: CompletableDeferred<Unit>? = null
 
+    /** When set, [backgroundSync] waits for it, like a slow network sync. */
+    var syncGate: CompletableDeferred<Unit>? = null
+    var syncs = 0
+
     override suspend fun takeNewMail(): List<NewMailNotification> {
         gate?.await()
         return pending
     }
 
-    override suspend fun backgroundSync(deadlineSeconds: Int) = takeNewMail()
+    override suspend fun backgroundSync(deadlineSeconds: Int) {
+        syncGate?.await()
+        syncs++
+    }
 
-    override suspend fun ackNewMail(messageIds: List<Long>) {
-        acks += messageIds
-        pending = pending.filterNot { it.messageId in messageIds }
+    override suspend fun ackNewMail(mail: List<NewMailNotification>) {
+        acks += mail.map { it.messageId }
+        val keys = mail.map { it.key }
+        pending = pending.filterNot { it.key in keys }
     }
 
     override suspend fun applyAction(
@@ -136,11 +145,30 @@ class NewMailCheckerTest {
         }
 
     @Test
-    fun theWorkersSyncIsPostedAndAcknowledgedThroughTakeAndShow() =
+    fun aWorkersSyncIsFollowedByATakeThatIsPostedAndAcknowledged() =
         runTest {
-            checker.takeAndShow { core.backgroundSync(60) }
+            checker.syncAndCheck(60)
+            assertEquals(1, core.syncs)
             assertEquals(listOf(listOf(7L)), posts)
             assertEquals(listOf(listOf(7L)), core.acks)
+        }
+
+    @Test
+    fun aSlowSyncDoesNotHoldUpAStoredCheck() =
+        runTest {
+            // The worker's sync takes minutes; a stored check meanwhile goes ahead at once.
+            val sync = CompletableDeferred<Unit>()
+            core.syncGate = sync
+            val worker = launch { checker.syncAndCheck(480) }
+            runCurrent()
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), posts)
+            assertEquals(listOf(listOf(7L)), core.acks)
+            // The worker's own take, once its sync ends, finds the mail acknowledged.
+            sync.complete(Unit)
+            advanceUntilIdle()
+            worker.join()
+            assertEquals(1, posts.size)
         }
 
     @Test
@@ -149,7 +177,7 @@ class NewMailCheckerTest {
             // The worker's take waits mid-call; a stored check starts meanwhile.
             val gate = CompletableDeferred<Unit>()
             core.gate = gate
-            val worker = launch { checker.takeAndShow { core.backgroundSync(60) } }
+            val worker = launch { checker.syncAndCheck(60) }
             runCurrent()
             core.gate = null
             val stored = launch { checker.checkStored() }

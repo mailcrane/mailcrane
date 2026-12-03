@@ -6,7 +6,7 @@
 //! records what is there. This module adds the policy: how recent, how many
 //! at once, and which folder is the inbox.
 
-use mailcrane_store::{Account, FolderId, MessageId, NewMail, Store, StoreError};
+use mailcrane_store::{Account, AccountId, FolderId, NewMail, Store, StoreError};
 
 /// Messages that arrived longer ago than this are never notified: an old
 /// unread message turning up after a long time offline is not "new mail".
@@ -45,8 +45,12 @@ pub fn take_new_mail(
 }
 
 /// Acknowledges new mail the app has notified, or decided not to (#1350):
-/// [`take_new_mail`] doesn't return those messages again. Unknown ids are
-/// ignored.
-pub fn ack_new_mail(store: &Store, message_ids: &[MessageId]) -> Result<(), StoreError> {
-    store.ack_new_mail(message_ids).map(|_| ())
+/// [`take_new_mail`] doesn't return those messages again. Acknowledged by
+/// account and key ([`NewMail::ack_key`]), so a row deleted or replaced since
+/// the take doesn't matter. Unknown keys are ignored.
+pub fn ack_new_mail<'a>(
+    store: &Store,
+    keys: impl IntoIterator<Item = (AccountId, &'a str)>,
+) -> Result<(), StoreError> {
+    store.ack_new_mail(keys).map(|_| ())
 }

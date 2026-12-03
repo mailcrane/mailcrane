@@ -27,7 +27,7 @@ import javax.inject.Singleton
 /**
  * Turns new mail into notifications (M4-05). Live updates (in the app, or always-on in the
  * background) report changes as events; this asks the core what's new after each and shows it.
- * The workers run their background sync through [takeAndShow].
+ * The workers sync through [syncAndCheck].
  *
  * New mail is only shown when the app isn't on screen and notifications are on. Either way [show]
  * then acknowledges it to the core, so it's never notified later; mail whose caller is cancelled or
@@ -63,22 +63,30 @@ class NewMailChecker internal constructor(
         }
     }
 
-    /** Takes what the core has stored as new and shows it. */
+    /**
+     * Takes what the core has stored as new and shows it, one take at a time: two takes before either
+     * ack would both get the same mail and post it twice (#1350).
+     */
     suspend fun checkStored() {
         try {
-            takeAndShow { core.takeNewMail() }
+            serial.withLock { show(core.takeNewMail()) }
         } catch (_: SyncFailure) {
             // The database failed; the next change tries again.
         }
     }
 
     /**
-     * Takes new mail with [take] and [show]s it, one take at a time: two takes before either ack
-     * would both get the same mail and post it twice (#1350). The workers pass their background
-     * sync here. @throws SyncFailure from [take]
+     * For the workers: syncs every inbox (stopping before [deadlineSeconds]), then [checkStored]. The sync
+     * runs outside the lock, so a long one never holds up another check (#1350). A failed sync still
+     * shows what is stored.
      */
-    suspend fun takeAndShow(take: suspend () -> List<NewMailNotification>) {
-        serial.withLock { show(take()) }
+    suspend fun syncAndCheck(deadlineSeconds: Int) {
+        try {
+            core.backgroundSync(deadlineSeconds)
+        } catch (_: SyncFailure) {
+            // Accounts that failed are reported by the core; what is stored is still shown.
+        }
+        checkStored()
     }
 
     /**
@@ -94,7 +102,7 @@ class NewMailChecker internal constructor(
         // Only the short ack is non-cancellable: posted (or deliberately skipped) means done.
         withContext(NonCancellable) {
             try {
-                core.ackNewMail(mail.map { it.messageId })
+                core.ackNewMail(mail)
             } catch (_: SyncFailure) {
                 // The database failed; the mail comes back on a later take, at most twice more.
             }

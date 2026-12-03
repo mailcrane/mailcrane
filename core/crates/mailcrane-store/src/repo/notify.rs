@@ -15,6 +15,18 @@ pub struct NewMail {
     pub from_addr: Option<String>,
     /// When it arrived on the server, unix seconds UTC.
     pub internal_date: i64,
+    /// The key the account remembers it by (its Message-ID, else its folder
+    /// and UID). [`Store::ack_new_mail`] acknowledges by this, not by the
+    /// row, which may be gone or replaced by then (#1350).
+    pub key: String,
+}
+
+impl NewMail {
+    /// What [`Store::ack_new_mail`] takes for this message.
+    #[must_use]
+    pub fn ack_key(&self) -> (AccountId, &str) {
+        (self.account_id, self.key.as_str())
+    }
 }
 
 /// How long `notified` keeps a key: 90 days.
@@ -136,6 +148,7 @@ impl Store {
                         from_name,
                         from_addr,
                         internal_date,
+                        key: key.clone(),
                     },
                     key,
                 ));
@@ -182,19 +195,21 @@ impl Store {
     }
 
     /// Acknowledges new mail the app has notified, or decided not to
-    /// (#1350): no take returns these messages again. Unknown ids are
-    /// ignored. Returns how many keys were acknowledged.
-    pub fn ack_new_mail(&self, message_ids: &[MessageId]) -> Result<usize, StoreError> {
+    /// (#1350), by its account and key ([`NewMail::ack_key`]): no take
+    /// returns it again, even if its row was deleted or replaced after the
+    /// take (a move, a folder downloaded again). Unknown keys are ignored.
+    /// Returns how many keys were acknowledged.
+    pub fn ack_new_mail<'a>(
+        &self,
+        keys: impl IntoIterator<Item = (AccountId, &'a str)>,
+    ) -> Result<usize, StoreError> {
         let tx = self.write_tx()?;
         let mut acked = 0;
-        for id in message_ids {
+        for (account, key) in keys {
             acked += tx.execute(
-                &format!(
-                    "UPDATE notified SET acked = 1 WHERE acked = 0 AND (account_id, key) IN \
-                     (SELECT f.account_id, {KEY} FROM messages m \
-                      JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1)"
-                ),
-                params![id.0],
+                "UPDATE notified SET acked = 1 \
+                 WHERE account_id = ?1 AND key = ?2 AND acked = 0",
+                params![account.0, key],
             )?;
         }
         tx.commit()?;

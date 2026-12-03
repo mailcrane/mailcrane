@@ -346,10 +346,11 @@ class UniffiMailboxCore(
         withContext(io) { engine.unregisterJmapPush() }
     }
 
-    override suspend fun backgroundSync(deadlineSeconds: Int): List<NewMailNotification> =
+    override suspend fun backgroundSync(deadlineSeconds: Int) {
         withContext(io) { engine.backgroundSync(deadlineSeconds.coerceAtLeast(1).toUInt()) }
+    }
 
-    override suspend fun ackNewMail(messageIds: List<Long>) = withContext(io) { engine.ackNewMail(messageIds) }
+    override suspend fun ackNewMail(mail: List<NewMailNotification>) = withContext(io) { engine.ackNewMail(mail) }
 
     override suspend fun applyAction(
         messageId: Long,
