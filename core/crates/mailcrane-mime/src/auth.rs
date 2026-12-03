@@ -360,7 +360,8 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 /// - Suffixes that aren't listed count as ordinary domains, so two
 ///   registrants under one of them are one organisation: private-section
 ///   ones not in [`crate::org::HOSTING_SUFFIXES`] (`github.io`,
-///   `synology.me`, FreeDNS's `mooo.com`), regional or uncommon
+///   `synology.me`), shared domains the list doesn't name at all (FreeDNS's
+///   `mooo.com`, which even the list wouldn't close), regional or uncommon
 ///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
 ///   with three labels (`*.sch.uk`: every school under one local authority,
 ///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation). The
@@ -379,12 +380,13 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   `b.s3.us-west-2.amazonaws.com`, or a From name naming one Cloud Run
 ///   host on another, raises a warning even when one tenant owns both.
 /// - Also fail closed: mail from a hosting service's own bare domain
-///   (`ddnss.de`, `duckdns.org`, `dyndns.org`, #1257) signed `d=` that same
-///   domain doesn't align, since a listed suffix never does. Its DKIM
+///   (`ddnss.de`, `duckdns.org`, `dyndns.org`, `ngrok.io`, `noip.me`, #1257)
+///   signed `d=` that same domain doesn't align, since a listed suffix
+///   never does. Its DKIM
 ///   signature alone never makes it Verified, and one-click unsubscribe
 ///   isn't offered for it. Each of its hosts is also an organisation of its
 ///   own, so link text `duckdns.org` over `https://www.duckdns.org/`, or
-///   `dyndns.org` over `account.dyndns.org`, raises a mismatch warning, and
+///   `ngrok.io` over `dashboard.ngrok.io`, raises a mismatch warning, and
 ///   a From name `ddnss.de` on `noreply@mail.ddnss.de` warns too.
 ///
 /// JMAP credentials use the stricter [`crate::org::known_registrable_domain`].

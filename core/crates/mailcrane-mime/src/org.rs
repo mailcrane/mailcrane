@@ -20,13 +20,16 @@
 //! Known gaps: the list holds the common hosting, dynamic-DNS and
 //! free-subdomain suffixes (DuckDNS, No-IP, DynDNS, Shopify, ngrok and
 //! others, #1257), not the whole private section of the Public Suffix List.
-//! The other private suffixes (`pythonanywhere.com`, `github.io`) count as
-//! ordinary registrable domains, so two sites under one of them are one
-//! registrant (#1263). Shared domains the list doesn't name at all
-//! (FreeDNS's `mooo.com`) stay one registrant whatever we do. Blogger's
-//! country domains (`blogspot.de`, `blogspot.co.uk`) left the list, which
-//! keeps only `blogspot.com`, so they aren't here either (#1252). Bundling the Public Suffix List would close
-//! the first gap; that's a new dependency (the maintainer's call).
+//! The other private suffixes under a listed TLD (`pythonanywhere.com`)
+//! count as ordinary registrable domains, so two sites under one of them
+//! are one registrant. Under a TLD we don't list (`github.io`) there's no
+//! registrable domain, but `auth::org_domain` still merges the tenants
+//! (#1263). Shared domains the list doesn't name at all (FreeDNS's
+//! `mooo.com`) stay one registrant whatever we do. Blogger's country
+//! domains (`blogspot.de`, `blogspot.co.uk`) left the list, which keeps
+//! only `blogspot.com`, so they aren't here either (#1252). Bundling the
+//! Public Suffix List would close the first two gaps; that's a new
+//! dependency (the maintainer's call).
 
 /// Public suffixes with two labels that are common in mail. A domain
 /// directly under one of these is an organisational domain of its own.
@@ -49,8 +52,9 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// can open a tenant (`alice.herokuapp.com`, `mallory.herokuapp.com`) for
 /// free (#1191). Each sits under a TLD in [`SINGLE_LABEL_TLDS`] or a suffix
 /// in [`TWO_LABEL_SUFFIXES`] (anywhere else there's no registrable domain
-/// already), except the dynamic-DNS rules below, and each was checked against the private section of the Public
-/// Suffix List on 3 Dec 2026 (version 2026-12-02_10-00-59_UTC).
+/// already), except the dynamic-DNS rules below, and each was checked
+/// against the private section of the Public Suffix List on 3 Dec 2026
+/// (version 2026-12-02_10-00-59_UTC).
 /// `amazonaws.com` isn't an entry there itself, but its tenant entries
 /// (`s3.amazonaws.com`, `*.compute-1.amazonaws.com` and more) all sit below
 /// it, so it stands for them; `run.app` stands for `*.run.app`. The
