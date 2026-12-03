@@ -1,5 +1,6 @@
 package app.mailcrane.ui.search
 
+import android.os.SystemClock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +30,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -48,6 +50,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -63,6 +66,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.ColourFlag
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.MailboxCore
@@ -74,12 +78,26 @@ import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.ui.components.AccountDot
+import app.mailcrane.ui.components.CollectPending
 import app.mailcrane.ui.components.ColourFlagDots
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.NoResultsState
+import app.mailcrane.ui.components.PendingEvents
+import app.mailcrane.ui.components.UndoClock
+import app.mailcrane.ui.components.UndoSnackbarHost
 import app.mailcrane.ui.components.colourFlagName
+import app.mailcrane.ui.components.dismissShownUndo
+import app.mailcrane.ui.components.followUndoOffers
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.ui.messagelist.HandedNotice
+import app.mailcrane.ui.messagelist.HandedUndo
+import app.mailcrane.ui.messagelist.HandedUndoOffers
+import app.mailcrane.ui.messagelist.ListUndoOffer
 import app.mailcrane.ui.messagelist.MessageRow
+import app.mailcrane.ui.messagelist.UndoHandOff
+import app.mailcrane.ui.messagelist.UndoOffer
+import app.mailcrane.ui.messagelist.showListUndo
+import app.mailcrane.ui.messagelist.takesHandedFor
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -129,6 +147,8 @@ class SearchViewModel
         private val settings: AppSettings,
         @Assisted("account") private val accountId: Long,
         @Assisted("folder") private val folderId: Long,
+        clock: UndoClock = UndoClock { SystemClock.elapsedRealtime() },
+        handOff: UndoHandOff = UndoHandOff(),
     ) : ViewModel() {
         @AssistedFactory
         interface Factory {
@@ -290,6 +310,47 @@ class SearchViewModel
             }
         }
 
+        /** One-off messages, as string resources, held until shown: an Undo that came too late (#1369). */
+        val notices = PendingEvents<Int>()
+
+        // The reader opened from a result hands its Undo here, as it does to the list (#1369).
+        private val offers = HandedUndoOffers(handOff, clock) { if (it is UndoOffer) undo(it.messageId) }
+
+        /** The Undo on offer for a result archived or deleted in the reader, shown for its time left. */
+        val undoOffer: StateFlow<ListUndoOffer?> = offers.offer
+
+        /** Undo offers handed over by the reader (or a conversation) and not yet taken. */
+        val handedOffers: StateFlow<HandedUndo?> = offers.handed
+
+        /** Notices for swipes refused after their screen had gone. */
+        val handedNotices: StateFlow<HandedNotice?> = offers.notices
+
+        /** Whether search takes what was handed for [accountId]: its own account's, any when it searches all. */
+        fun takesFor(accountId: Long): Boolean = takesHandedFor(accountId, this.accountId, everyAccount)
+
+        fun undoTimeLeft(offer: ListUndoOffer): Long = offers.timeLeft(offer)
+
+        fun takeHanded(handed: HandedUndo): Boolean = offers.takeHanded(handed)
+
+        fun takeNotice(notice: HandedNotice): Boolean = offers.takeNotice(notice)
+
+        fun undoOfferDone(offer: ListUndoOffer) = offers.done(offer)
+
+        /** The snackbar's Undo, run once however often it's asked (#1135). */
+        fun undoOnce(offer: ListUndoOffer) = offers.undoOnce(offer)
+
+        private fun undo(messageId: Long) {
+            viewModelScope.launch {
+                val undone =
+                    try {
+                        core.undoAction(messageId)
+                    } catch (_: ActionFailure) {
+                        false
+                    }
+                if (!undone) notices.post(R.string.swipe_undo_too_late)
+            }
+        }
+
         companion object {
             const val TYPING_PAUSE_MS = 250L
             const val LIMIT = 200
@@ -315,7 +376,36 @@ fun SearchScreen(
     val recent by viewModel.recent.collectAsStateWithLifecycle()
     // Asked once each time the screen enters composition: only a new opening selects the old query.
     val fresh = remember { viewModel.claimOpening(opening) }
+    val snackbar = remember { SnackbarHostState() }
+    val resources = LocalResources.current
+    CollectPending(viewModel.notices) { snackbar.showSnackbar(resources.getString(it)) }
+    // The reader's Undo for a result (#1369), as the list shows it: the newest only, for its time left.
+    LaunchedEffect(viewModel) {
+        followUndoOffers(
+            offers = viewModel.undoOffer,
+            timeLeft = viewModel::undoTimeLeft,
+            show = { offer, timeLeft -> showListUndo(snackbar, resources, offer, timeLeft) },
+            onUndo = viewModel::undoOnce,
+            onDone = viewModel::undoOfferDone,
+            dismissShowing = snackbar::dismissShownUndo,
+        )
+    }
+    // What the reader opened from a result hands over: this search's account's, or any when it searches all.
+    LaunchedEffect(viewModel) {
+        viewModel.handedOffers.collect { handed ->
+            if (handed != null && viewModel.takesFor(handed.accountId)) viewModel.takeHanded(handed)
+        }
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.handedNotices.collect { notice ->
+            if (notice != null && viewModel.takesFor(notice.accountId) && viewModel.takeNotice(notice)) {
+                snackbar.showSnackbar(resources.getString(notice.message))
+            }
+        }
+    }
     SearchContent(
+        snackbar = snackbar,
+        onUndoTapped = { if (it is ListUndoOffer) viewModel.undoOnce(it) },
         selectQuery = fresh,
         state = state,
         recent = recent,
@@ -373,6 +463,9 @@ fun SearchContent(
     chips: SearchChipActions = SearchChipActions(),
     /** A fresh opening: the old query starts selected, so typing replaces it (#397). */
     selectQuery: Boolean = false,
+    snackbar: SnackbarHostState = remember { SnackbarHostState() },
+    /** An Undo tapped, told at the click so a rotation in the same frame can't lose it (#1135). */
+    onUndoTapped: (offer: Any) -> Unit = {},
 ) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -390,6 +483,7 @@ fun SearchContent(
     // Remember the moved cursor too, so a later chip that restores an earlier query doesn't bring back an old cursor.
     SideEffect { if (typed != field) typed = field }
     Scaffold(
+        snackbarHost = { UndoSnackbarHost(snackbar, onUndoTapped, Modifier.imePadding()) },
         topBar = {
             MailcraneTopBar(
                 navigationIcon = {

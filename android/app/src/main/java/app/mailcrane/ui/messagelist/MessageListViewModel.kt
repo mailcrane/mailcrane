@@ -21,7 +21,6 @@ import app.mailcrane.core.UNIFIED_FOLDER_ID
 import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.SwipeAction
 import app.mailcrane.ui.components.PendingEvents
-import app.mailcrane.ui.components.RecentKeys
 import app.mailcrane.ui.components.UndoClock
 import app.mailcrane.ui.folders.takesMoves
 import dagger.assisted.Assisted
@@ -41,7 +40,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import app.mailcrane.ui.components.undoTimeLeft as timeLeftOf
 
 data class MessageListState(
     /** The loaded part of the folder, newest first, as the core returned it. */
@@ -161,71 +159,52 @@ class MessageListViewModel
                 .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
         // Only the newest: it replaces an older offer still showing, whose action then goes ahead. A queue
-        // showed each offer only once the one before had gone, past the core's hold for it (#656).
-        private val _undoOffer = MutableStateFlow<ListUndoOffer?>(null)
+        // showed each offer only once the one before had gone, past the core's hold for it (#656). Shared with
+        // search, which takes the reader's offers the same way (#1369).
+        private val offers =
+            HandedUndoOffers(handOff, clock) { offer ->
+                when (offer) {
+                    is UndoOffer -> undo(offer.messageId)
+                    is BulkUndoOffer -> undoBulk(offer.messageIds)
+                }
+            }
 
         /**
          * The Undo on offer: "Archived · Undo" and "Deleted · Undo" after a swipe, "3 archived · Undo" after a
          * bulk action (and "3 deleted for good", with no Undo). Shown for what is left of [UNDO_WINDOW_MS]
          * from when the action was applied ([undoTimeLeft]), then handed back with [undoOfferDone].
          */
-        val undoOffer: StateFlow<ListUndoOffer?> = _undoOffer.asStateFlow()
+        val undoOffer: StateFlow<ListUndoOffer?> = offers.offer
 
         /** What is left of [offer]'s Undo window now; 0 when it has passed. */
-        fun undoTimeLeft(offer: ListUndoOffer): Long = timeLeftOf(offer.offeredAt, clock.now(), UNDO_WINDOW_MS)
+        fun undoTimeLeft(offer: ListUndoOffer): Long = offers.timeLeft(offer)
 
         /** An offer made elsewhere (a conversation that closed, #571), unless a newer one is on offer. */
-        fun takeOffer(offer: ListUndoOffer) {
-            _undoOffer.update { current ->
-                if (current == null || current.offeredAt <= offer.offeredAt) offer else current
-            }
-        }
+        fun takeOffer(offer: ListUndoOffer) = offers.take(offer)
 
         /** Undo offers a closed conversation handed to the list (#815). */
-        val handedOffers: StateFlow<HandedUndo?> = handOff.pending
+        val handedOffers: StateFlow<HandedUndo?> = offers.handed
 
         /** Notices for swipes that completed after their conversation closed (#815). */
-        val handedNotices: StateFlow<HandedNotice?> = handOff.notice
+        val handedNotices: StateFlow<HandedNotice?> = offers.notices
 
         /** Whether this list takes what was handed for [accountId]: its own account's, or any in All inboxes (#839). */
         fun takesFor(
             accountId: Long,
             listAccount: Long?,
-        ): Boolean = unified || listAccount == null || accountId == listAccount
+        ): Boolean = takesHandedFor(accountId, listAccount, unified)
 
-        /** The list on screen takes a handed offer. */
-        fun takeHanded(handed: HandedUndo) {
-            takeOffer(handed.offer)
-            handOff.taken(handed)
-        }
+        /** The list on screen takes a handed offer, unless another screen took it first (#1369). */
+        fun takeHanded(handed: HandedUndo): Boolean = offers.takeHanded(handed)
 
-        /** A handed notice was shown or dropped; true when still fresh enough to show (#839). */
-        fun takeNotice(notice: HandedNotice): Boolean {
-            handOff.noticeTaken(notice)
-            return clock.now() - notice.at < UNDO_WINDOW_MS
-        }
+        /** A handed notice was shown or dropped; true when this list took it and it is fresh enough to show (#839). */
+        fun takeNotice(notice: HandedNotice): Boolean = offers.takeNotice(notice)
 
         /** The screen is done with [offer]; a newer offer made meanwhile stays. */
-        fun undoOfferDone(offer: ListUndoOffer) {
-            _undoOffer.compareAndSet(offer, null)
-        }
+        fun undoOfferDone(offer: ListUndoOffer) = offers.done(offer)
 
-        // Main thread only: offers already undone, by an Undo's click or its snackbar's coroutine (#1135).
-        private val undone = RecentKeys<ListUndoOffer>()
-
-        /**
-         * The snackbar's Undo for [offer], run once however often it's asked: the tap's click asks first, so a
-         * rotation in the same frame can't lose it, and the snackbar's coroutine asks again when not cancelled
-         * (#1135). [offer] is no longer offered, so the screen after a rotation doesn't show it again.
-         */
-        fun undoOnce(offer: ListUndoOffer) {
-            if (!undone.add(offer)) return
-            undoOfferDone(offer)
-            when (offer) {
-                is UndoOffer -> undo(offer.messageId)
-                is BulkUndoOffer -> undoBulk(offer.messageIds)
-            }
-        }
+        /** The snackbar's Undo for [offer], run once however often it's asked (#1135). */
+        fun undoOnce(offer: ListUndoOffer) = offers.undoOnce(offer)
 
         /** One-off messages from swipes, as string resources, held until shown (#1149). */
         val notices = PendingEvents<Int>()
@@ -603,7 +582,7 @@ class MessageListViewModel
                         applied.messageIds.isEmpty() -> Unit
                         // Said, never silent, but with no Undo: it can't be promised for a permanent delete.
                         applied.deletedForGood -> deletedForGood.post(applied.messageIds.size)
-                        undo != null -> _undoOffer.value = BulkUndoOffer(applied.messageIds, undo, offeredAt)
+                        undo != null -> offers.offer(BulkUndoOffer(applied.messageIds, undo, offeredAt))
                     }
                     // Messages a wake is moving right now were left out (#544): say so, never silently.
                     if (applied.skippedWaking > 0u) notices.post(R.string.bulk_skipped_waking)
@@ -722,7 +701,7 @@ class MessageListViewModel
                 val refused = runSwipeAction(core, messageId, action, undoable)
                 when {
                     refused != null -> notices.post(refused)
-                    undoable -> _undoOffer.value = UndoOffer(messageId, swipe, offeredAt)
+                    undoable -> offers.offer(UndoOffer(messageId, swipe, offeredAt))
                 }
             }
         }

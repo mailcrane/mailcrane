@@ -7,6 +7,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import app.mailcrane.R
 import app.mailcrane.core.ActionFailure
 import app.mailcrane.core.UNDO_WINDOW_MS
 import app.mailcrane.settings.FakeAppSettings
@@ -24,6 +26,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /** Criterion 3 of #571: deleting a conversation's last message closes it, and its Undo goes to the list. */
@@ -61,6 +64,54 @@ class ConversationUndoHandOffTest {
         assertTrue("the empty conversation closed", closed)
         assertEquals("its Undo went to the list", UndoOffer(1, SwipeAction.DELETE, 0), handOff.pending.value?.offer)
         assertNull("and isn't left for the next opening", vm.undo.value.offer)
+    }
+
+    /**
+     * #1369: a message opened from the conversation and archived in the reader offers its Undo back here when the
+     * conversation shows again, and Undo runs once.
+     */
+    @Test
+    fun theReadersUndoShowsOnTheConversationAndUndoesOnce() {
+        val core = FakeThreadCore()
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(core, FakeAppSettings(), THREAD, TestUndoClock(), handOff)
+        compose.setContent {
+            MailcraneTheme {
+                ConversationScreen(
+                    threadId = THREAD,
+                    title = "Lunch",
+                    onBack = {},
+                    onOpenMessage = {},
+                    viewModel = vm,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { handOff.handToList(UndoOffer(42, SwipeAction.ARCHIVE, 0), ACCOUNT) }
+        compose.waitForIdle()
+        val app = RuntimeEnvironment.getApplication()
+        compose.onNodeWithText(app.getString(R.string.swipe_archived)).assertIsDisplayed()
+        assertNull("taken here, so the list won't show it again", handOff.pending.value)
+        compose.onNodeWithText(app.getString(R.string.undo_send_undo)).performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(42L), core.undoAsked)
+    }
+
+    /** #1369: another account's Undo isn't this conversation's; it stays for the list. */
+    @Test
+    fun anotherAccountsUndoIsLeftForTheList() {
+        val handOff = UndoHandOff()
+        val vm = ConversationViewModel(FakeThreadCore(), FakeAppSettings(), THREAD, TestUndoClock(), handOff)
+        compose.setContent {
+            MailcraneTheme {
+                ConversationScreen(threadId = THREAD, title = "Lunch", onBack = {}, onOpenMessage = {}, viewModel = vm)
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { handOff.handToList(UndoOffer(42, SwipeAction.ARCHIVE, 0), ACCOUNT + 1) }
+        compose.waitForIdle()
+        assertNotNull(handOff.pending.value)
+        assertNull(vm.undo.value.offer)
     }
 
     /** #572 review: leaving by Back while an Undo is on offer hands it to the list too. */
