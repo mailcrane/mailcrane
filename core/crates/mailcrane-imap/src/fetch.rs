@@ -682,8 +682,10 @@ pub fn parse_internal_date(text: &str) -> Option<i64> {
 
 /// Merges a later FETCH response for the same message into `kept`
 /// (#1396). `FLAGS` and `MODSEQ` are the message's state, so the later
-/// copy's win; any other item fills one `kept` doesn't have, and the first
-/// copy's stays when both have it.
+/// copy's win, as a pair: later `FLAGS` without a `MODSEQ` leave none, as
+/// the old one went with the old flags. Any other item fills one `kept`
+/// doesn't have, and the first copy's stays when both have it, so a
+/// repeat can't change a message already taken.
 fn merge_fetch(kept: &mut FetchData, later: FetchData) {
     let FetchData {
         seq: _,
@@ -699,8 +701,8 @@ fn merge_fetch(kept: &mut FetchData, later: FetchData) {
     } = later;
     if flags.is_some() {
         kept.flags = flags;
-    }
-    if modseq.is_some() {
+        kept.modseq = modseq;
+    } else if modseq.is_some() {
         kept.modseq = modseq;
     }
     kept.internal_date = kept.internal_date.take().or(internal_date);

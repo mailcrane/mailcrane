@@ -551,9 +551,26 @@ async fn a_flag_update_before_the_full_answer_keeps_the_message() {
     );
     assert_eq!(m.size, Some(120));
     assert!(m.internal_date.is_some());
-    // The full answer came last: its FLAGS are the newest.
+    // The full answer came last: its FLAGS are the newest, and the MODSEQ
+    // that went with the old flags goes with them.
     assert_eq!(m.flags.as_deref(), Some(&[][..]));
-    assert_eq!(m.modseq, Some(7));
+    assert_eq!(m.modseq, None);
+}
+
+#[tokio::test]
+async fn a_repeat_cannot_change_a_message_already_taken() {
+    let other = "* 12 FETCH (UID 42 RFC822.SIZE 999 ENVELOPE (NIL \"Spoof\" \
+         ((\"M\" NIL \"m\" \"example.com\")) NIL NIL NIL NIL NIL NIL NIL) \
+         BODY[HEADER.FIELDS (LIST-ID)] {12}\r\nList-Id: x\r\n)\r\n";
+    let m = fetch_42(FULL_42, other).await;
+    assert_eq!(m.size, Some(120));
+    let envelope = m.envelope.expect("envelope");
+    assert_eq!(envelope.subject.as_deref(), Some(&b"Hi"[..]));
+    assert_eq!(
+        envelope.message_id.as_deref(),
+        Some(&b"<1@example.org>"[..])
+    );
+    assert_eq!(m.header_fields.as_deref(), Some(&b"List-Id: x\r\n"[..]));
 }
 
 #[tokio::test]
