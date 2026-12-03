@@ -15,19 +15,29 @@ not run and counted as failed. So even several hangs end the run itself, with it
 GitHub's job timeout kills it with neither. Before this, a hang ran to the job's timeout, GitHub kept no
 log, and nobody could tell which test hung (#1122's ejection on 30 Nov).
 
+-Shard and -Shards split the tests between parallel jobs (#1351): with -Shards 2, shard 1 runs the 1st, 3rd,
+5th... test in name order and shard 2 the 2nd, 4th... So each fleet job has its own deadline for about half
+the tests, and a slow runner no longer fails a run whose tests all pass (the suite took 695 s of its 780).
+
 Exit code: 0 when every test passed, 1 when any failed, timed out or didn't run (or none was found), with
 the final "::error title=Fleet script tests::failed: <names>" line.
 
 .EXAMPLE
 scripts/fleet/run-fleet-tests.ps1
 Runs every fleet test with the 5-minute limit and the 13-minute deadline.
+
+.EXAMPLE
+scripts/fleet/run-fleet-tests.ps1 -Shard 2 -Shards 2
+Runs the second half of the tests (every other one in name order, starting with the 2nd).
 #>
 [CmdletBinding()]
 param(
     # Default: this script's folder (set below: Windows PowerShell leaves $PSScriptRoot empty in a param default).
     [string] $Dir = '',
     [int] $TimeoutSeconds = 300,
-    [int] $DeadlineSeconds = 780
+    [int] $DeadlineSeconds = 780,
+    [int] $Shard = 1,
+    [int] $Shards = 1
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = $PSScriptRoot }
@@ -35,12 +45,24 @@ if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
     Write-Host "::error title=Fleet script tests::no fleet test folder at $Dir"
     exit 1
 }
-$tests = @(Get-ChildItem -LiteralPath $Dir -File |
+if ($Shards -lt 1 -or $Shard -lt 1 -or $Shard -gt $Shards) {
+    Write-Host "::error title=Fleet script tests::-Shard $Shard of -Shards $Shards isn't a shard"
+    exit 1
+}
+$all = @(Get-ChildItem -LiteralPath $Dir -File |
         Where-Object { $_.Name -like '*.test.ps1' -or $_.Name -like 'test-*.ps1' } |
-        Sort-Object Name)
-if ($tests.Count -eq 0) {
+        Sort-Object Name -Culture '')
+if ($all.Count -eq 0) {
     # A wrong folder must not pass as "0 tests passed" (#1139 self-review).
     Write-Host "::error title=Fleet script tests::no fleet test scripts found in $Dir"
+    exit 1
+}
+# Every other one by name (the invariant culture's order, the same on every runner), so each shard gets a share
+# of every part of the alphabet.
+$tests = @(for ($i = $Shard - 1; $i -lt $all.Count; $i += $Shards) { $all[$i] })
+if ($tests.Count -eq 0) {
+    # More shards than tests: a shard that ran nothing must not pass either.
+    Write-Host "::error title=Fleet script tests::shard $Shard of $Shards has no tests ($($all.Count) in $Dir)"
     exit 1
 }
 # The fleet scripts target Windows PowerShell 5.1, whatever runs this script.
@@ -130,5 +152,6 @@ if ($failed.Count -gt 0) {
     Write-Host "::error title=Fleet script tests::failed: $($failed -join ', ')"
     exit 1
 }
-Write-Host "$($tests.Count) fleet test scripts passed"
+$of = if ($Shards -gt 1) { " (shard $Shard of $Shards, $($all.Count) in all)" } else { '' }
+Write-Host "$($tests.Count) fleet test scripts passed$of"
 exit 0

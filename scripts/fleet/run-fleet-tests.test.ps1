@@ -26,10 +26,10 @@ function New-Fakes([string] $Name, [hashtable] $Files) {
     foreach ($k in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $d $k), $Files[$k], $utf8) }
     return $d
 }
-function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780) {
+function Invoke-Runner([string] $Dir, [int] $Timeout, [int] $Deadline = 780, [int] $Shard = 1, [int] $Shards = 1) {
     $ErrorActionPreference = 'Continue'
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -TimeoutSeconds $Timeout -DeadlineSeconds $Deadline 2>&1 | ForEach-Object { "$_" }
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $runner -Dir $Dir -TimeoutSeconds $Timeout -DeadlineSeconds $Deadline -Shard $Shard -Shards $Shards 2>&1 | ForEach-Object { "$_" }
     $code = $LASTEXITCODE
     [pscustomobject]@{ Code = $code; Out = ($out -join "`n"); Seconds = $clock.Elapsed.TotalSeconds }
 }
@@ -91,6 +91,26 @@ a step 2") "a blank line in a test's output is kept:`n$($r.Out)"
     $d = New-Fakes 'empty' @{ 'readme.txt' = 'x' }
     $r = Invoke-Runner $d 20
     Check ($r.Code -eq 1 -and $r.Out -match 'no fleet test scripts found') "an empty folder fails (exit $($r.Code)):`n$($r.Out)"
+
+    # Shards (#1351): every other test by name, each test in exactly one shard, and a failure only in its own.
+    $d = New-Fakes 'shards' @{
+        'a.test.ps1' = "Write-Host 'ran a'`nexit 0`n"
+        'b.test.ps1' = "Write-Host 'ran b'`nexit 0`n"
+        'test-c.ps1' = "Write-Host 'ran c'`nexit 1`n"
+        'd.test.ps1' = "Write-Host 'ran d'`nexit 0`n"
+        'E.test.ps1' = "Write-Host 'ran E'`nexit 0`n"
+    }
+    # Sorted: a, b, d, E, test-c (case-blind). Shard 1: a, d, test-c; shard 2: b, E.
+    $one = Invoke-Runner $d 20 -Shard 1 -Shards 2
+    $two = Invoke-Runner $d 20 -Shard 2 -Shards 2
+    $ran = { param($r) @([regex]::Matches($r.Out, '(?m)^ran (\w+)') | ForEach-Object { $_.Groups[1].Value }) -join ',' }
+    Check ((& $ran $one) -ceq 'a,d,c' -and (& $ran $two) -ceq 'b,E') "each shard runs every other test by name (1: $(& $ran $one); 2: $(& $ran $two))"
+    Check ($one.Code -eq 1 -and $one.Out -match 'failed: test-c.ps1') "a failing test fails its own shard (exit $($one.Code)):`n$($one.Out)"
+    Check ($two.Code -eq 0 -and $two.Out -match '2 fleet test scripts passed \(shard 2 of 2, 5 in all\)') "the other shard passes and says which it was (exit $($two.Code)):`n$($two.Out)"
+    $r = Invoke-Runner $d 20 -Shard 3 -Shards 2
+    Check ($r.Code -eq 1 -and $r.Out -match "-Shard 3 of -Shards 2 isn't a shard") "a shard past the count is refused (exit $($r.Code)):`n$($r.Out)"
+    $r = Invoke-Runner $d 20 -Shard 6 -Shards 6
+    Check ($r.Code -eq 1 -and $r.Out -match 'shard 6 of 6 has no tests') "an empty shard fails rather than passing (exit $($r.Code)):`n$($r.Out)"
 } finally {
     Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
 }
