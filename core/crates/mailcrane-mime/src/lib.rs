@@ -36,6 +36,7 @@ pub use build::{
 pub use filename::is_invisible;
 pub use filename::safe_filename;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
+pub use snippet::{html_snippet, looks_like_html};
 
 /// The priority given by `X-Priority`, `Importance` and `Priority` header
 /// values (#264): for clients that get the header values on their own, as
@@ -150,6 +151,11 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             }
         }
     }
+    // A `text/plain` part that holds an HTML document previews as its text,
+    // like a `text/html` part (#1232). Only the snippet: `text_plain` keeps
+    // what the sender wrote, so the reader keeps its URLs and a draft that
+    // starts with `<html>` reopens as written.
+    let plain_holds_html = text_plain.as_deref().is_some_and(snippet::looks_like_html);
     if text_plain.is_none() {
         if let Some(h) = &html {
             // One line per block, so adjacent blocks don't run together in
@@ -185,7 +191,10 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
             .and_then(|h| headers::raw_value(h.raw_value()))
     };
 
-    let snippet = snippet::snippet(text_plain.as_deref().unwrap_or(""));
+    let snippet = match text_plain.as_deref() {
+        Some(t) if plain_holds_html => snippet::html_snippet(t),
+        t => snippet::snippet(t.unwrap_or("")),
+    };
 
     Ok(ParsedMessage {
         subject: headers::clean_opt(root.subject()),

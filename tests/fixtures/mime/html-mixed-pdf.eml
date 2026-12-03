@@ -1,0 +1,20 @@
+From: Parcels <notice@example.org>
+To: Bob <bob@example.com>
+Subject: Your parcel is on its way
+Date: Thu, 03 Dec 2026 09:00:00 +0000
+Message-ID: <html-pdf@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mx"
+
+--mx
+Content-Type: text/html; charset=utf-8
+
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Notice</title></head>
+<body><h1>Your parcel is on its way</h1><p>It arrives tomorrow.</p></body></html>
+--mx
+Content-Type: application/pdf; name="label.pdf"
+Content-Disposition: attachment; filename="label.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQKJSBzeW50aGV0aWMgdGVzdCBmaWxlCg==
+--mx--

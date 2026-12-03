@@ -287,18 +287,126 @@ pub(crate) fn jmap_header_row(folder: FolderId, e: &mailcrane_jmap::JmapEmail) -
         flags: f,
         keywords_json: json_strings(&keywords),
         has_attachments: e.has_attachment,
-        snippet: e
-            .preview
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect(),
+        snippet: jmap_snippet(&e.preview),
     }
+}
+
+/// The snippet for a JMAP `preview` (RFC 8621 §4.1.4). Some servers fill
+/// `preview` from a raw HTML part; one that starts with an HTML tag (see
+/// [`preview_starts_with_a_tag`]) is turned into its visible text like a
+/// `text/html` body, so the list never shows tags (#1232). Any other
+/// preview is kept, less control characters, to 200 characters.
+fn jmap_snippet(preview: &str) -> String {
+    if preview_starts_with_a_tag(preview) {
+        return mailcrane_mime::html_snippet(preview);
+    }
+    preview
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+/// HTML elements a raw HTML preview can open with (#1232).
+const PREVIEW_START_TAGS: &[&str] = &[
+    "a", "b", "base", "body", "br", "center", "div", "em", "font", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "hr", "html", "i", "img", "li", "link", "meta", "ol", "p", "script", "span",
+    "strong", "style", "table", "tbody", "td", "th", "thead", "title", "tr", "u", "ul",
+];
+
+/// Whether a JMAP `preview` starts, after white space or a BOM, with an
+/// HTML tag (#1232 review): `<!--`, `<!doctype`, `<?xml`, or `<` and a
+/// known element name followed by white space, `>` or `/`. Plain text that
+/// starts with `<`, such as `<ann@example.org> wrote:`, doesn't match.
+fn preview_starts_with_a_tag(preview: &str) -> bool {
+    let Some(rest) = preview
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .strip_prefix('<')
+    else {
+        return false;
+    };
+    let starts = |p: &str| {
+        rest.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    };
+    if starts("!--") || starts("!doctype") || starts("?xml") {
+        return true;
+    }
+    let name_end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(name_end);
+    PREVIEW_START_TAGS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(name))
+        && after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1232 review: a preview that opens with any HTML tag is cleaned, not
+    /// only `<html`, `<body` or `<!doctype`; text that starts with `<` but
+    /// no tag is kept.
+    #[test]
+    fn a_jmap_preview_opening_with_any_tag_is_cleaned() {
+        for (preview, want) in [
+            ("<meta charset=\"utf-8\"><p>Hi</p>", "Hi"),
+            ("<div style=\"color:red\">Hello</div>", "Hello"),
+            ("<head><title>x</title></head><p>Parcel</p>", "Parcel"),
+            ("<!-- [if mso]><p>x</p><![endif]--><p>Out</p>", "Out"),
+            (
+                "<?xml version=\"1.0\"?><!DOCTYPE html PUBLIC \"x\"><p>Doc</p>",
+                "Doc",
+            ),
+            ("\u{feff} <TABLE><tr><td>Cell</td></tr></TABLE>", "Cell"),
+            ("<br/>Line", "Line"),
+        ] {
+            let got = jmap_snippet(preview);
+            assert!(!got.contains('<'), "{preview:?} gave {got:?}");
+            assert!(got.contains(want), "{preview:?} gave {got:?}");
+        }
+        for plain in [
+            "<ann@example.org> wrote: hi",
+            "<3 see you soon",
+            "<boring> isn't a tag we know",
+            "<p",
+            "a <b>bold</b> start",
+        ] {
+            assert_eq!(jmap_snippet(plain), plain, "kept as it was");
+        }
+    }
+
+    /// #1232: a preview that is an HTML document becomes its text; a plain
+    /// one, even with a `<` in it, is kept as it was.
+    #[test]
+    fn a_jmap_preview_holding_html_is_cleaned() {
+        assert_eq!(
+            jmap_snippet(
+                "<HTML> <BODY> <meta charset=\"utf-8\"><style>p{color:red}</style>\
+                 <p>Your parcel was delivered</p><p>at 08:41.</p></BODY></HTML>"
+            ),
+            "Your parcel was delivered at 08:41."
+        );
+        assert_eq!(
+            jmap_snippet("  <!doctype html><html><body>Hi <b>Bob</b>"),
+            "Hi Bob"
+        );
+        assert_eq!(
+            jmap_snippet("<ann@example.org> wrote: a < b\u{7}"),
+            "<ann@example.org> wrote: a < b"
+        );
+        // A preview the server cut off inside the head (RFC 8621 caps it at
+        // 256 characters) has no text yet: an empty snippet, never tags.
+        assert_eq!(
+            jmap_snippet("<html><head><meta charset=\"utf-8\"><style>p { color: #333 } td {"),
+            ""
+        );
+    }
 
     #[test]
     fn encoded_words_are_decoded_and_control_characters_removed() {

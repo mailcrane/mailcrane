@@ -1,6 +1,6 @@
 //! Limits and property tests.
 
-use mailcrane_mime::{limits, parse_message, MimeError};
+use mailcrane_mime::{limits, looks_like_html, parse_message, MimeError};
 use proptest::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -230,5 +230,15 @@ proptest! {
         }
         // A hang guard per case; the linear-growth tests are the oracle (#673).
         prop_assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    /// #1232: the HTML check never panics, and text that doesn't start
+    /// with `<` (after whitespace and a byte-order mark) is never HTML.
+    #[test]
+    fn only_text_starting_with_a_tag_looks_like_html(text in "\\PC{0,40}") {
+        let starts_with_tag = text
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .starts_with('<');
+        prop_assert!(starts_with_tag || !looks_like_html(&text), "{:?}", text);
     }
 }

@@ -370,3 +370,31 @@ fn priority_values() {
     );
     assert_eq!(priority_of(None, None, None), Priority::Normal);
 }
+
+/// #1232: a `text/plain` part that holds an HTML document (bulk senders
+/// label it so) previews as its text, like a `text/html` part. The body
+/// text keeps what the sender wrote (its URLs, a draft as written).
+#[test]
+fn plain_part_holding_html_previews_as_text() -> R {
+    let m = load("plain-is-html.eml")?;
+    assert_eq!(
+        m.snippet,
+        "Your parcel was delivered at 08:41 to your door."
+    );
+    assert!(
+        plain(&m).contains("<p>Your parcel was delivered</p>"),
+        "{}",
+        plain(&m)
+    );
+    assert_eq!(m.attachments.len(), 1);
+    Ok(())
+}
+
+/// #1232: an HTML body followed by a PDF attachment previews as text.
+#[test]
+fn html_body_with_an_attachment_previews_as_text() -> R {
+    let m = load("html-mixed-pdf.eml")?;
+    assert_eq!(m.snippet, "Your parcel is on its way It arrives tomorrow.");
+    assert_eq!(m.attachments.len(), 1);
+    Ok(())
+}
