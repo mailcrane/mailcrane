@@ -10,8 +10,11 @@ import java.util.concurrent.ConcurrentHashMap
  * (#838 review). Checking puts a message left "sending" back in the queue unless it is in Sent, so it
  * must never run while another sender of the same account is mid-send: that message would go out twice.
  * The send loops of [OutboxSender] and [OutboxWorker] both go through [send], under the same lock.
+ * Each send attempt then tells [changed], [OutboxChanges] in the app, so an open Outbox re-reads (#1358).
  */
-internal class AccountSends {
+internal class AccountSends(
+    private val changed: (Long) -> Unit = OutboxChanges::changed,
+) {
     private val locks = ConcurrentHashMap<Long, Mutex>()
     private val recovered: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
@@ -34,7 +37,8 @@ internal class AccountSends {
     /**
      * Sends [accountId]'s outbox with [send], after checking its interrupted sends with [recover] if that
      * hasn't succeeded yet in this process. A failed check is tried again next time; queued mail is sent
-     * meanwhile, since a message left "sending" isn't picked up until it is checked.
+     * meanwhile, since a message left "sending" isn't picked up until it is checked. Afterwards, sent,
+     * failed or thrown, the account's outbox is marked changed.
      */
     suspend fun <T> send(
         accountId: Long,
@@ -43,7 +47,11 @@ internal class AccountSends {
     ): T =
         lock(accountId).withLock {
             if (needsRecovery(accountId)) tryRecover(accountId, recover)
-            send(accountId)
+            try {
+                send(accountId)
+            } finally {
+                changed(accountId)
+            }
         }
 
     private fun needsRecovery(accountId: Long): Boolean = accountId !in recovered && (!startUpRead || accountId in owed)

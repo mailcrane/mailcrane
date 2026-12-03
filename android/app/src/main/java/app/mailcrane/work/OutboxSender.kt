@@ -141,6 +141,9 @@ class OutboxSender
                             copies.replayActions(accountId)
                         } catch (_: SyncFailure) {
                             // Retried by the next sync or send.
+                        } finally {
+                            // A "sent, but not saved to Sent" row may have left the outbox (#1358).
+                            OutboxChanges.changed(accountId)
                         }
                         break
                     }

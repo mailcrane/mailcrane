@@ -96,4 +96,20 @@ class AccountSendsTest {
                 log,
             )
         }
+
+    @Test
+    fun everySendAttemptMarksTheAccountsOutboxChangedEvenWhenItThrows() =
+        runTest {
+            // #1358: an open Outbox re-reads after each try, sent, failed or thrown.
+            val changed = mutableListOf<Long>()
+            val sends = AccountSends(changed = { changed += it })
+            sends.send(3, ::recover, ::send)
+            assertEquals(listOf(3L), changed)
+            try {
+                sends.send(3, ::recover) { throw SyncFailure.Failed(SyncErrorKind.NETWORK) }
+            } catch (_: SyncFailure) {
+                // expected
+            }
+            assertEquals(listOf(3L, 3L), changed)
+        }
 }

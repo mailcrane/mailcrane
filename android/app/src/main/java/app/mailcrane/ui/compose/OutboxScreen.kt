@@ -35,14 +35,17 @@ import app.mailcrane.core.OutboxEntryState
 import app.mailcrane.core.ScheduledBy
 import app.mailcrane.ui.components.MailcraneTopBar
 import app.mailcrane.ui.components.tapThroughFling
+import app.mailcrane.work.OutboxChangeFlow
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 
 /** The outbox of one account: unsent messages, with Retry (or Send now), Edit and Delete. */
@@ -51,6 +54,7 @@ class OutboxViewModel
     @AssistedInject
     constructor(
         private val core: ComposeCore,
+        @OutboxChangeFlow changes: Flow<@JvmSuppressWildcards Long>,
         @Assisted private val accountId: Long,
     ) : ViewModel() {
         @AssistedFactory
@@ -61,8 +65,23 @@ class OutboxViewModel
         private val _entries = MutableStateFlow<List<OutboxEntry>>(emptyList())
         val entries: StateFlow<List<OutboxEntry>> = _entries.asStateFlow()
 
+        // Reads started so far, on the main thread only: a read that finishes after a newer one started
+        // is dropped, so overlapping reads never leave an older list on screen (#1358).
+        private var reads = 0L
+
+        init {
+            // The senders' attempts and Sent-copy saves change the queue while the screen is open (#1358).
+            viewModelScope.launch { changes.filter { it == accountId }.collect { load() } }
+        }
+
         fun refresh() {
-            viewModelScope.launch { _entries.value = quietly(emptyList()) { core.listOutbox(accountId) } }
+            viewModelScope.launch { load() }
+        }
+
+        private suspend fun load() {
+            val read = ++reads
+            val list = quietly(emptyList()) { core.listOutbox(accountId) }
+            if (read == reads) _entries.value = list
         }
 
         fun retry(id: Long) = act { core.retryOutbox(id) }
