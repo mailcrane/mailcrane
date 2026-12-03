@@ -60,8 +60,10 @@ pub const SINGLE_LABEL_TLDS: &[&str] = &[
 /// tenant of `be.eu.org`, while `alice.eu.org` keeps its subdomains.
 /// The dynamic-DNS blocks at the end (#1257) were checked against version
 /// 2026-12-02_10-00-59_UTC; rules of theirs under a TLD we don't list
-/// (`ngrok.io`, `ddns.me`) are left out, since there's no registrable domain
-/// there already.
+/// (`ngrok.io`, `ddns.me`) are left out: [`known_registrable_domain`] is
+/// already `None` there, but `auth::org_domain` still merges their tenants
+/// (`alice.ngrok.io` and `mallory.ngrok.io` are one organisation), the gap
+/// of private suffixes under unlisted TLDs that `auth.rs` names.
 pub const HOSTING_SUFFIXES: &[&str] = &[
     "herokuapp.com",
     "azurewebsites.net",

@@ -363,7 +363,8 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   `synology.me`, FreeDNS's `mooo.com`), regional or uncommon
 ///   ICANN ones (`waw.pl`, `gr.jp`, `msk.ru`, `geek.nz`), and wildcard ones
 ///   with three labels (`*.sch.uk`: every school under one local authority,
-///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation).
+///   `a.lea.sch.uk` and `b.lea.sch.uk`, is one organisation). That includes
+///   the dynamic-DNS rules under a TLD we don't list (`ngrok.io`, `ddns.me`).
 /// - The other way round, fail closed: a registrant whose own domain is a
 ///   generic label under a two-letter TLD (`id.me`) counts as a suffix, so
 ///   each of its hosts is an organisation of its own. Its DKIM signature
@@ -375,6 +376,11 @@ pub fn is_multi_part_suffix(suffix: &str) -> bool {
 ///   organisation, so link text `b.s3.amazonaws.com` over
 ///   `b.s3.us-west-2.amazonaws.com`, or a From name naming one Cloud Run
 ///   host on another, raises a warning even when one tenant owns both.
+/// - Also fail closed: mail from a hosting service's own bare domain
+///   (`ddnss.de`, `duckdns.org`, `dyndns.org`, #1257) signed `d=` that same
+///   domain doesn't align, since a listed suffix never does. Its DKIM
+///   signature alone never makes it Verified, and one-click unsubscribe
+///   isn't offered for it.
 ///
 /// JMAP credentials use the stricter [`crate::org::known_registrable_domain`].
 pub fn org_domain(domain: &str) -> String {
