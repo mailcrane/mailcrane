@@ -224,9 +224,7 @@ pub fn messages_still_listed(
 #[uniffi::export]
 pub fn is_draft_message(db_path: String, message_id: i64) -> Result<bool, SyncFailure> {
     let store = Store::open(&db_path).map_err(|_| storage())?;
-    store
-        .is_draft(MessageId(message_id))
-        .map_err(|_| storage())
+    store.is_draft(MessageId(message_id)).map_err(|_| storage())
 }
 
 /// The Unified Inbox (M4-01): every account's inbox, newest first, `limit`
