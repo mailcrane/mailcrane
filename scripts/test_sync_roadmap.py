@@ -86,16 +86,26 @@ class TrustedIssuesTest(unittest.TestCase):
         self.by_id(issues)
         self.assertEqual(self.asked, ["maintainer"])
 
-    def test_a_failed_permission_lookup_trusts_no_one(self):
-        def failing(_login):
-            raise sync_roadmap.subprocess.CalledProcessError(1, "gh")
-
+    def gh_answers(self, returncode, stdout="", stderr=""):
+        result = sync_roadmap.subprocess.CompletedProcess([], returncode, stdout, stderr)
         original = sync_roadmap.subprocess.run
-        sync_roadmap.subprocess.run = lambda *a, **k: failing(None)
-        try:
-            self.assertEqual(sync_roadmap.gh_permission("maintainer"), "none")
-        finally:
-            sync_roadmap.subprocess.run = original
+        sync_roadmap.subprocess.run = lambda *a, **k: result
+        self.addCleanup(setattr, sync_roadmap.subprocess, "run", original)
+
+    def test_reads_the_permission(self):
+        self.gh_answers(0, "write\n")
+        self.assertEqual(sync_roadmap.gh_permission("helper"), "write")
+
+    def test_an_unknown_user_has_no_permission(self):
+        self.gh_answers(1, stderr="gh: Not Found (HTTP 404)")
+        self.assertEqual(sync_roadmap.gh_permission("ghost"), "none")
+
+    def test_any_other_failure_stops_the_run_rather_than_ignoring_every_issue(self):
+        # A rate limit or a token without push access must not look like
+        # "no writers": that would close a pending sync PR (#1378 review).
+        self.gh_answers(1, stderr="gh: Must have push access to view repository collaborators. (HTTP 403)")
+        with self.assertRaises(RuntimeError):
+            sync_roadmap.gh_permission("maintainer")
 
 
 if __name__ == "__main__":

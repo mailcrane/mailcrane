@@ -41,15 +41,22 @@ WRITE = {"admin", "write"}
 
 
 def gh_permission(login: str) -> str:
-    """The user's permission on this repository, or "none" if unknown."""
-    try:
-        return subprocess.run(
-            ["gh", "api", f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission",
-             "--jq", ".permission"],
-            check=True, text=True, capture_output=True,
-        ).stdout.strip()
-    except subprocess.CalledProcessError:
+    """The user's permission on this repository; "none" for an unknown user.
+
+    Any other failure (rate limit, network, a token without push access,
+    which the endpoint needs) stops the run: treating it as "none" would
+    ignore every issue, so the sync would close a pending PR and
+    roadmap_to_issues.py would create every issue again."""
+    result = subprocess.run(
+        ["gh", "api", f"repos/{{owner}}/{{repo}}/collaborators/{login}/permission",
+         "--jq", ".permission"],
+        text=True, capture_output=True,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if "HTTP 404" in result.stderr:
         return "none"
+    raise RuntimeError(f"can't read {login}'s permission on the repository: {result.stderr.strip()}")
 
 
 def writers(permission=gh_permission):
