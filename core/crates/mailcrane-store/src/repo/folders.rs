@@ -179,6 +179,11 @@ impl Store {
         let tx = self.write_tx()?;
         let dropped = super::pending_ops::take_folder_ops(&tx, id)?;
         tx.execute("DELETE FROM messages WHERE folder_id = ?1", params![id.0])?;
+        // Its messages are only not loaded yet: their colour hides don't age (#1261).
+        tx.execute(
+            "UPDATE local_colour_hidden SET orphaned_at = NULL WHERE folder_id = ?1",
+            params![id.0],
+        )?;
         let n = tx.execute(
             "UPDATE folders SET uidvalidity = ?2, uidnext = ?3, highestmodseq = NULL \
              WHERE id = ?1",
@@ -195,7 +200,8 @@ impl Store {
     /// Records the folder's `UIDNEXT` and `HIGHESTMODSEQ` after a sync.
     /// Call it only once the changes up to that `HIGHESTMODSEQ` are stored
     /// (RFC 7162 §3.1.2.1), so a failure never skips changes. Returns
-    /// whether the folder exists.
+    /// whether the folder exists. Records the sync too, which ages out
+    /// orphan colour hides ([`Store::folder_synced`], #1261).
     pub fn set_folder_sync_state(
         &self,
         id: FolderId,
@@ -206,6 +212,9 @@ impl Store {
             "UPDATE folders SET uidnext = ?2, highestmodseq = ?3 WHERE id = ?1",
             params![id.0, uidnext, highestmodseq],
         )?;
+        if n > 0 {
+            self.folder_synced(id)?;
+        }
         Ok(n > 0)
     }
 

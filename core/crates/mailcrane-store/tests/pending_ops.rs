@@ -1482,10 +1482,12 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
     {
         // Back to schema 38: one session per copy, 7 for `a`'s, none for `b`'s.
         // 0040's outbox columns go too, so its re-run doesn't add them twice, and 0041's
-        // table and trigger (#1156), which 0041 makes again.
+        // table and trigger (#1156), which 0041 makes again, and 0042's column (#1261).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
             "DROP TRIGGER messages_local_colours;
+             DROP TRIGGER messages_hidden_orphaned;
+             ALTER TABLE folders DROP COLUMN synced_at;
              ALTER TABLE outbox DROP COLUMN draft_message_id;
              ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
              ALTER TABLE outbox DROP COLUMN draft_server_uid;
@@ -1904,5 +1906,210 @@ fn a_hidden_copy_isnt_a_candidate_member() -> R {
         .collect();
     assert!(!rows.contains(&inbox_copy.message_id), "{c:?}");
     assert_eq!(rows, vec![archive_copy.message_id], "{c:?}");
+    Ok(())
+}
+
+/// Seconds since the Unix epoch: migration 0042's trigger stamps an orphan hide with the clock.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Every folder of the fixture's account finishes a sync at `at`.
+fn sync_all(f: &Fixture, at: i64) -> R {
+    for folder in f.store.list_folders(f.account)? {
+        f.store.folder_synced_at(folder.id, at)?;
+    }
+    Ok(())
+}
+
+/// #1261: the user clears a kept colour on a Gmail message in INBOX, another client archives
+/// it (the INBOX row goes, the All Mail row stays), every folder syncs, and a label added much
+/// later brings a row in Work that shows the colour: no stale hide taken over.
+#[test]
+fn an_orphan_hide_goes_after_every_folder_synced() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, all_mail_copy) = two_copies_showing_work()?;
+    let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    sync_all(&f, unix_now() + 1)?;
+    let labelled = copy_arrives(&f, work, 7)?;
+    assert!(shows(&f.store, labelled, Work)?, "no stale hide");
+    assert!(shows(&f.store, all_mail_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1261: until every folder has synced, the orphan hide still goes with a move to a folder
+/// that hasn't synced yet.
+#[test]
+fn an_orphan_hide_waits_for_the_folders_not_synced_yet() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let later = unix_now() + 1;
+    f.store.folder_synced_at(f.inbox, later)?;
+    f.store.folder_synced_at(f.archive, later)?;
+    let moved = copy_arrives(&f, projects, 5)?;
+    assert!(!shows(&f.store, moved, Work)?, "cleared, and moved");
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1261: a folder that never syncs holds an orphan hide back only up to the time limit.
+#[test]
+fn an_orphan_hide_goes_after_the_time_limit() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let start = unix_now();
+    f.store
+        .folder_synced_at(f.inbox, start + ORPHAN_HIDE_LIMIT - 60)?;
+    assert!(
+        !shows(&f.store, copy_arrives(&f, projects, 5)?, Work)?,
+        "not yet"
+    );
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    f.store
+        .folder_synced_at(f.inbox, unix_now() + ORPHAN_HIDE_LIMIT + 1)?;
+    assert!(shows(&f.store, copy_arrives(&f, projects, 5)?, Work)?);
+    Ok(())
+}
+
+/// The colour hides and kept labels of message `<1@example.org>`, read underneath.
+fn hides_and_kept(dir: &tempfile::TempDir) -> Result<(i64, String), Box<dyn std::error::Error>> {
+    let db = rusqlite::Connection::open(dir.path().join("m.db"))?;
+    let hides = db.query_row(
+        "SELECT count(*) FROM local_colour_hidden WHERE message_id_header = '<1@example.org>'",
+        [],
+        |r| r.get(0),
+    )?;
+    let kept = db
+        .query_row(
+            "SELECT keywords_json FROM local_colours \
+             WHERE message_id_header = '<1@example.org>'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    Ok((hides, kept))
+}
+
+/// #1261: a message deleted on the server, every copy, loses its hide and the colour it hid
+/// from the copy kept on this device, once every folder has synced.
+#[test]
+fn a_message_deleted_on_the_server_settles_its_kept_copy() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (dir, f) = reuse_fixture()?;
+    let inbox_copy = f.messages[0];
+    let archive_copy = OpMessage {
+        message_id: f.store.upsert_message_header(&header(f.archive, 1))?,
+        uid: 1,
+    };
+    f.store
+        .set_local_colour(f.inbox, &[inbox_copy], Work, true)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    f.store
+        .apply_remote_changes(f.archive, &[archive_copy.uid], &[])?;
+    let (hides, kept) = hides_and_kept(&dir)?;
+    assert_eq!(hides, 1, "kept while it may be a move");
+    assert!(kept.contains("$label2"), "{kept}");
+    sync_all(&f, unix_now() + 1)?;
+    let (hides, kept) = hides_and_kept(&dir)?;
+    assert_eq!(hides, 0);
+    assert!(!kept.contains("$label2"), "{kept}");
+    Ok(())
+}
+
+/// #1261: a JMAP account's `Email/changes` syncs every mailbox at once, so a row it deleted
+/// leaves no hide behind.
+#[test]
+fn a_jmap_sync_ages_an_orphan_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let work = f.store.upsert_folder(&folder(f.account, "Work"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.delete_message_rows(&[inbox_copy.message_id])?;
+    f.store.account_synced_at(f.account, unix_now() + 1)?;
+    assert!(shows(&f.store, copy_arrives(&f, work, 7)?, Work)?);
+    Ok(())
+}
+
+/// #1261: a folder reset (UIDVALIDITY) only unloads its messages, so their hides don't age.
+#[test]
+fn a_folder_reset_keeps_the_hides_of_unloaded_messages() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.reset_folder_reporting(f.inbox, 2, 10)?;
+    sync_all(&f, unix_now() + ORPHAN_HIDE_LIMIT + 1)?;
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(!shows(&f.store, back, Work)?, "still hidden");
+    Ok(())
+}
+
+/// #1261 (#1156 review): a copy arriving elsewhere doesn't take the hide of a folder that was
+/// only reset; the copy, loaded there again, is still cleared there.
+#[test]
+fn a_reset_folders_hide_stays_with_it() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.reset_folder_reporting(f.inbox, 2, 10)?;
+    let elsewhere = copy_arrives(&f, projects, 5)?;
+    assert!(shows(&f.store, elsewhere, Work)?, "never cleared there");
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(!shows(&f.store, back, Work)?, "still cleared there");
+    Ok(())
+}
+
+/// #1261 (#1156 review): a refused set doesn't hide again a colour the kept copy has lost
+/// since, so a later set on another copy shows on this one too.
+#[test]
+fn a_refused_set_hides_nothing_the_kept_copy_lost() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.complete_op(clear, false)?;
+    let set = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::AddKeyword(Work),
+            f.inbox,
+            None,
+            &[inbox_copy],
+            101,
+        )?
+        .ok_or("queued")?;
+    clear_work(&f, f.inbox, inbox_copy, 102)?;
+    clear_work(&f, f.archive, archive_copy, 103)?;
+    f.store.fail_op(set)?;
+    f.store
+        .set_local_colour(f.archive, &[archive_copy], Work, true)?;
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    assert!(
+        shows(&f.store, inbox_copy.message_id, Work)?,
+        "no stale hide"
+    );
     Ok(())
 }

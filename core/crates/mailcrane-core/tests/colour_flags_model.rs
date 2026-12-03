@@ -566,6 +566,9 @@ impl Harness {
                  ALTER TABLE outbox DROP COLUMN draft_message_id;
                  ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
                  ALTER TABLE outbox DROP COLUMN draft_server_uid;
+                 DROP TRIGGER messages_hidden_orphaned;
+                 DROP INDEX idx_local_colour_hidden_folder;
+                 ALTER TABLE folders DROP COLUMN synced_at;
                  ALTER TABLE local_colour_hidden RENAME TO hidden_kept_aside;
                  PRAGMA user_version = 37;",
             )

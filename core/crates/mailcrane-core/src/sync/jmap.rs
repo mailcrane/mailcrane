@@ -889,6 +889,8 @@ impl<'a> JmapSyncer<'a> {
             } else {
                 self.store
                     .set_jmap_state(self.account, EMAIL, &changes.new_state)?;
+                // Every mailbox is up to date: orphan colour hides age (#1261).
+                self.store.account_synced(self.account)?;
             }
             for folder in changed {
                 self.listener
