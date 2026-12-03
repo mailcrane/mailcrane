@@ -168,9 +168,10 @@ function Find-NamedSessions([string] $SessionDir, [string] $Name) {
 # A seat's claude arguments. Attended: the development-channels flag first, because it takes a list of
 # values and would swallow the /loop prompt after it, so an ordinary option always follows it. Unattended
 # (#984): no channels flag, and --resume with a session ID when one is given. Both pass the per-seat
-# --settings file (#1098 B, see Get-SeatSettings), and with $McpConfig (the project's .mcp.json) only
-# its servers: --strict-mcp-config ignores every other MCP configuration, the user-scope servers in
-# ~/.claude.json, plugin servers and claude.ai connectors included (#1099 review; claude --help).
+# --settings file (#1098 B, see Get-SeatSettings), and with $McpConfig (the seat's own copy of the
+# project's synapse server, see Get-SeatMcpConfig, #1299) only that server: --strict-mcp-config ignores
+# every other MCP configuration, the user-scope servers in ~/.claude.json, plugin servers and claude.ai
+# connectors included (#1099 review; claude --help).
 # --mcp-config takes a list of values too, so --settings always follows it.
 function Get-SeatClaudeArgs([string] $Seat, [string] $Role, [string] $Mode, [string] $SeatModel = '',
     [string] $SettingsFile = '', [string] $ResumeId = '', [bool] $Unattended = $false, [string] $McpConfig = '') {
@@ -407,6 +408,57 @@ function Get-SubAgentWorktrees([string[]] $Started, [string] $Restart) {
     return , @(@('dev2', 'dev3', 'spec', 'docs', 'coach') | Where-Object { $_ -notin $Started })
 }
 
+# The Synapse channels each seat hears (#1299), defined only here. Without --channels the client hears
+# 'all', so a maintainer question in #lead reached every seat. A seat not listed (dev2, dev3 and the
+# lead's sub-agent roles started with -Seats) gets the dev list plus a channel of its own name. Direct
+# messages, dev_wake and dev_sync_alert reach a seat whatever its list; dev_msg_broadcast reaches all.
+$seatChannels = @{
+    lead   = 'all'
+    dev1   = 'code,build,tasks,alerts,dev1'
+    review = 'code,review,alerts'
+    qa     = 'qa,build,alerts'
+}
+function Get-SeatChannels([string] $Seat) {
+    if ($seatChannels.ContainsKey($Seat)) { return $seatChannels[$Seat] }
+    return "code,build,tasks,alerts,$Seat"
+}
+
+# A seat's own MCP config (#1299), passed with --strict-mcp-config. The project's .mcp.json stays as it
+# is, so claude started by hand still hears every channel.
+function Get-SeatMcpPath([string] $Seat, [string] $Base = $env:LOCALAPPDATA) {
+    return Join-Path $Base "mailcrane\mcp-$Seat.json"
+}
+
+# A seat's MCP config as JSON: only the synapse server of $ProjectMcp (other servers are left out), with
+# any --channels it already passes dropped and the seat's --channels appended. The client reads the
+# first --channels it's given, so an old one would win. Throws a message for start-fleet to show when
+# the file is missing, unreadable or has no synapse server.
+function Get-SeatMcpConfig([string] $Seat, [string] $ProjectMcp) {
+    if (-not ($ProjectMcp -and (Test-Path -LiteralPath $ProjectMcp))) {
+        throw "$ProjectMcp is missing, so no seat can reach Synapse. Run 'synapse add-project' for this repository first."
+    }
+    try {
+        # UTF-8, as Get-SeatSettings reads its files.
+        $json = Get-Content -Raw -Encoding UTF8 -LiteralPath $ProjectMcp | ConvertFrom-Json
+    } catch {
+        throw "can't read $ProjectMcp ($($_.Exception.Message))."
+    }
+    $server = $null
+    if ($json -and $json.mcpServers) { $server = $json.mcpServers.synapse }
+    if (-not $server) { throw "$ProjectMcp has no synapse server under mcpServers. Run 'synapse add-project' for this repository first." }
+    $copy = [ordered]@{}
+    foreach ($p in $server.PSObject.Properties) { $copy[$p.Name] = $p.Value }
+    $kept = @()
+    $old = @($server.args | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $old.Count; $i++) {
+        if ($old[$i] -eq '--channels') { $i++; continue }
+        if ("$($old[$i])".StartsWith('--channels=')) { continue }
+        $kept += $old[$i]
+    }
+    $copy['args'] = @($kept + @('--channels', (Get-SeatChannels $Seat)))
+    return ConvertTo-Json -InputObject ([ordered]@{ mcpServers = [ordered]@{ synapse = $copy } }) -Depth 10
+}
+
 if ($env:START_FLEET_LIB -eq '1') { return }
 
 # --- Checks ------------------------------------------------------------------
@@ -557,6 +609,9 @@ function Get-SeatSettingsFile([string] $Seat) { return Join-Path $root ".worktre
 # The project's MCP servers (synapse) and its plugin settings, for every seat (#1099 review).
 $projectMcp = Join-Path $root '.mcp.json'
 $projectSettings = @((Join-Path $root '.claude\settings.json'), (Join-Path $root '.claude\settings.local.json'))
+# Each seat gets its own copy of the synapse server with its --channels (#1299): read and checked here,
+# before any window is closed or opened.
+try { $null = Get-SeatMcpConfig 'lead' $projectMcp } catch { Stop-Fleet $_.Exception.Message }
 if ($Restart -and $Unattended) {
     if (-not $roles.ContainsKey($Restart)) { Stop-Fleet "unknown seat '$Restart'." }
     $Seats = @($Restart)
@@ -575,9 +630,11 @@ if ($Restart -and $Unattended) {
     $resumeText = if ($resumeId) { "resumes its newest session $resumeId (of $($named.Count) named mailbot.$Restart)" } else { 'a fresh session (none is named mailbot.' + $Restart + ')' }
     if ($DryRun) {
         $file = Get-SeatSettingsFile $Restart
-        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true $projectMcp
+        $seatMcp = Get-SeatMcpPath $Restart
+        $preview = Get-SeatClaudeArgs $Restart $roles[$Restart] $PermissionMode (Get-SeatModel $Restart) $file $resumeId $true $seatMcp
         foreach ($w in $leftover) { Write-Host "  would close the crashed seat's leftover window (PowerShell pid $w)" }
         Write-Host "  would write $file with $(Get-SeatSettings $Restart (Get-UserSettingsPath) $projectSettings)"
+        Write-Host "  would write $seatMcp with the synapse server and --channels $(Get-SeatChannels $Restart)"
         Write-Host "  would start mailbot.$Restart unattended in $seatDir, $resumeText, running:"
         Write-Host "    claude $(($preview | ForEach-Object { ConvertTo-Quoted $_ }) -join ' ') $(ConvertTo-Quoted ($loop + $unattendedNote))"
         exit 0
@@ -609,7 +666,7 @@ if ($DryRun) {
         $seatModel = Get-SeatModel $seat
         $modelText = if ($seatModel) { $seatModel } else { 'account default' }
         Write-Host "  would start mailbot.$seat ($($roles[$seat]), model: $modelText) in $dir ($state)"
-        Write-Host "    with --strict-mcp-config --mcp-config $projectMcp --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings)"
+        Write-Host "    with --strict-mcp-config --mcp-config $(Get-SeatMcpPath $seat) (synapse, --channels $(Get-SeatChannels $seat)) --settings $(Get-SeatSettingsFile $seat): $(Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings)"
     }
     exit 0
 }
@@ -694,7 +751,11 @@ foreach ($seat in $Seats) {
     [IO.File]::WriteAllText($settingsFile, (Get-SeatSettings $seat (Get-UserSettingsPath) $projectSettings), (New-Object Text.UTF8Encoding $false))
     # The file's name before #1098 B, written by -Unattended only: no longer read.
     Remove-Item -LiteralPath (Join-Path $root ".worktrees\unattended-$seat.settings.json") -ErrorAction SilentlyContinue
-    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $projectMcp
+    # Its own synapse server with its --channels (#1299), rewritten at every start and -Restart.
+    $seatMcp = Get-SeatMcpPath $seat
+    New-Item -ItemType Directory -Force (Split-Path $seatMcp -Parent) | Out-Null
+    [IO.File]::WriteAllText($seatMcp, (Get-SeatMcpConfig $seat $projectMcp), (New-Object Text.UTF8Encoding $false))
+    $claudeArgs = Get-SeatClaudeArgs $seat $roles[$seat] $PermissionMode (Get-SeatModel $seat) $settingsFile $resumeId $isUnattended $seatMcp
     $prompt = if ($isUnattended) { $loop + $unattendedNote } else { $loop }
     $cacheText = if ($useSccache) {
         "`$env:RUSTC_WRAPPER = 'sccache'; `$env:SCCACHE_DIR = $(ConvertTo-Quoted $sccacheDir); `$env:SCCACHE_CACHE_SIZE = '10G'"

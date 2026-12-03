@@ -119,6 +119,41 @@ Check (($strict -join '|') -eq "--dangerously-load-development-channels|server:s
 $strictUn = Get-SeatClaudeArgs 'dev1' 'mailcrane-dev' 'auto' '' $seatFile 'aaa' $true $mcp
 Check (($strictUn -join '|') -eq "--agent|mailcrane-dev|-n|mailbot.dev1|--permission-mode|auto|--autocompact|200000|--strict-mcp-config|--mcp-config|$mcp|--settings|$seatFile|--resume|aaa") "unattended: the same, then --resume (got $($strictUn -join '|'))"
 
+# #1299: each seat hears only its own Synapse channels, through an MCP config of its own: the project's
+# synapse server (and nothing else) with the seat's --channels appended.
+$mcpDir = Join-Path $tmp 'mcp dir with spaces'
+New-Item -ItemType Directory -Force -Path $mcpDir | Out-Null
+$projectMcpFile = Join-Path $mcpDir '.mcp.json'
+[IO.File]::WriteAllText($projectMcpFile, '{"mcpServers":{"other":{"command":"x","args":["y"]},"synapse":{"type":"stdio","command":"node","args":["C:/S/client/index.js","--project","mailcrane","--developer","mailbot"],"env":{"SYNAPSE_HOME":"C:/S"}}}}', $utf8)
+$expectChannels = @{ lead = 'all'; dev1 = 'code,build,tasks,alerts,dev1'; review = 'code,review,alerts'; qa = 'qa,build,alerts'
+    dev2 = 'code,build,tasks,alerts,dev2'; dev3 = 'code,build,tasks,alerts,dev3'; docs = 'code,build,tasks,alerts,docs' }
+foreach ($seat in $expectChannels.Keys) {
+    Check ((Get-SeatChannels $seat) -eq $expectChannels[$seat]) "$seat hears $($expectChannels[$seat]) (got $(Get-SeatChannels $seat))"
+    $seatMcp = Get-SeatMcpPath $seat $mcpDir
+    Check ($seatMcp -eq (Join-Path $mcpDir "mailcrane\mcp-$seat.json")) "$seat's MCP config is mailcrane\mcp-$seat.json under the base (got $seatMcp)"
+    $cfg = Get-SeatMcpConfig $seat $projectMcpFile | ConvertFrom-Json
+    $names = @($cfg.mcpServers.PSObject.Properties | ForEach-Object { $_.Name })
+    Check (($names -join ',') -eq 'synapse') "${seat}: only the synapse server is copied (got $($names -join ','))"
+    $sa = @($cfg.mcpServers.synapse.args)
+    Check (($sa -join '|') -eq "C:/S/client/index.js|--project|mailcrane|--developer|mailbot|--channels|$($expectChannels[$seat])") "${seat}: the synapse args end with its --channels (got $($sa -join '|'))"
+    Check ($cfg.mcpServers.synapse.command -eq 'node' -and $cfg.mcpServers.synapse.type -eq 'stdio' -and $cfg.mcpServers.synapse.env.SYNAPSE_HOME -eq 'C:/S') "${seat}: the synapse command, type and env are kept"
+    foreach ($un in $false, $true) {
+        $sargs = Get-SeatClaudeArgs $seat $roles[$seat] 'auto' '' $seatFile '' $un $seatMcp
+        $at = [array]::IndexOf($sargs, '--mcp-config')
+        Check ($sargs -contains '--strict-mcp-config' -and $at -ge 0 -and $sargs[$at + 1] -eq $seatMcp) "${seat} (unattended: $un): --strict-mcp-config --mcp-config <its own file> (got $($sargs -join '|'))"
+    }
+}
+# A --channels already in .mcp.json is replaced: the client reads the first one it's given.
+[IO.File]::WriteAllText($projectMcpFile, '{"mcpServers":{"synapse":{"command":"node","args":["i.js","--channels","all","--channels=all","--project","m"]}}}', $utf8)
+$sa = @((Get-SeatMcpConfig 'qa' $projectMcpFile | ConvertFrom-Json).mcpServers.synapse.args)
+Check (($sa -join '|') -eq 'i.js|--project|m|--channels|qa,build,alerts') "an existing --channels is dropped (got $($sa -join '|'))"
+# No synapse server, or no file: a clear error, so start-fleet stops before any window opens.
+[IO.File]::WriteAllText($projectMcpFile, '{"mcpServers":{"other":{"command":"x"}}}', $utf8)
+$err = ''; try { $null = Get-SeatMcpConfig 'qa' $projectMcpFile } catch { $err = $_.Exception.Message }
+Check ($err -match 'no synapse server') "no synapse server: a clear error (got '$err')"
+$err = ''; try { $null = Get-SeatMcpConfig 'qa' (Join-Path $mcpDir 'missing.json') } catch { $err = $_.Exception.Message }
+Check ($err -match 'is missing') "no .mcp.json: a clear error (got '$err')"
+
 # The refusals.
 $now = [datetime]'2026-11-29T16:00:00Z'
 Check ((Get-UnattendedRefusal 'lead' $false '' $null $now) -match "lead doesn't restart itself") 'never the lead'
