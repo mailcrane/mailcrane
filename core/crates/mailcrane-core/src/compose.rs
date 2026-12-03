@@ -333,6 +333,7 @@ pub fn build_for_sending(store: &Store, draft: &ComposeDraft) -> Result<BuiltMes
         is_draft: false,
         attachments: all_attachments(store, draft)?,
         rich: draft.rich.clone(),
+        calendar: None,
     })
     .map_err(|e| match e {
         BuildError::InvalidAddress { .. } => SendError::InvalidSender,

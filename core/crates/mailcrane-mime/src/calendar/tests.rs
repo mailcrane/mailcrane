@@ -1,0 +1,416 @@
+use super::*;
+use proptest::prelude::*;
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/calendar/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn invite(name: &str) -> Invite {
+    parse_invite(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn offset(local: &str, minutes: i32, label: &str) -> Option<EventTime> {
+    Some(EventTime::Offset {
+        local: local.into(),
+        offset_minutes: minutes,
+        label: label.into(),
+    })
+}
+
+fn utc(y: i64, mo: u8, d: u8, h: u8, mi: u8) -> i64 {
+    let date = Date::new(y, mo, d).expect("date");
+    LocalDateTime {
+        date,
+        hour: h,
+        minute: mi,
+        second: 0,
+    }
+    .seconds()
+}
+
+#[test]
+fn google_invite_with_an_iana_zone() {
+    let i = invite("google-iana.ics");
+    assert_eq!(i.method, Method::Request);
+    assert_eq!(i.uid, "7kq3h1example0abc@example.com");
+    assert_eq!(i.sequence, 0);
+    assert_eq!(i.summary.as_deref(), Some("Team sync"));
+    // §3.3.11: `\;` is a semicolon.
+    assert_eq!(i.location.as_deref(), Some("Room 4; second floor"));
+    assert_eq!(
+        i.start,
+        Some(EventTime::Zoned {
+            local: "2026-12-10T09:00:00".into(),
+            tzid: "Europe/Berlin".into()
+        })
+    );
+    assert_eq!(
+        i.end,
+        Some(EventTime::Zoned {
+            local: "2026-12-10T09:30:00".into(),
+            tzid: "Europe/Berlin".into()
+        })
+    );
+    assert_eq!(i.recurrence.as_deref(), Some("WEEKLY"));
+    let organizer = i.organizer.as_ref().expect("organizer");
+    assert_eq!(organizer.address, "olga@example.com");
+    assert_eq!(organizer.name.as_deref(), Some("Olga Organizer"));
+    assert_eq!(i.attendees.len(), 2);
+    // The attendee line is folded in the middle of `RSVP=TRUE`.
+    let me = i.attendee("ALICE@example.org").expect("attendee");
+    assert!(me.rsvp);
+    assert_eq!(me.partstat, PartStat::NeedsAction);
+    assert!(!i.changed_occurrence);
+    assert!(!i.cancelled);
+}
+
+#[test]
+fn outlook_windows_zone_resolves_from_its_vtimezone() {
+    let i = invite("outlook-windows.ics");
+    assert_eq!(i.sequence, 2);
+    assert_eq!(i.start, offset("2026-07-15T14:00:00", 120, "W. Europe Standard Time"));
+    assert_eq!(i.end, offset("2026-07-15T15:30:00", 120, "W. Europe Standard Time"));
+    // A quoted CN keeps its comma.
+    let organizer = i.organizer.as_ref().expect("organizer");
+    assert_eq!(organizer.name.as_deref(), Some("Bob, Builder"));
+    // The address is kept as written; matching ignores case.
+    assert_eq!(i.attendees.first().map(|a| a.address.as_str()), Some("Alice@Example.org"));
+    assert!(i.attendee("alice@example.org").is_some());
+
+    let winter = invite("outlook-winter.ics");
+    assert_eq!(winter.start, offset("2026-12-15T10:00:00", 60, "W. Europe Standard Time"));
+}
+
+#[test]
+fn us_summer_time_starts_before_the_eus() {
+    // 20 March 2026: New York is on summer time (since 8 March), Berlin
+    // isn't yet (29 March). A reader that assumed EU dates would say -05:00.
+    let i = invite("outlook-dst-gap.ics");
+    assert_eq!(i.start, offset("2026-03-20T09:00:00", -240, "Eastern Standard Time"));
+}
+
+#[test]
+fn offsets_change_at_the_onset_hour() {
+    // W. Europe: summer time from 02:00 on 29 March 2026, winter time from
+    // 03:00 on 25 October.
+    let cal = read_calendar(&fixture("outlook-windows.ics")).expect("calendar");
+    let tz = cal.children.iter().find(|c| c.name == "VTIMEZONE").expect("tz");
+    let at = |s: &str| tz::offset_at(tz, LocalDateTime::parse(s).expect("time"));
+    assert_eq!(at("20260329T015959"), Some(3600));
+    assert_eq!(at("20260329T020000"), Some(7200));
+    assert_eq!(at("20261025T025959"), Some(7200));
+    assert_eq!(at("20261025T030000"), Some(3600));
+    assert_eq!(at("20260101T000000"), Some(3600));
+}
+
+#[test]
+fn thunderbird_duration_and_iana_zone() {
+    let i = invite("thunderbird.ics");
+    assert_eq!(i.sequence, 1);
+    assert_eq!(
+        i.end,
+        Some(EventTime::Zoned {
+            local: "2027-01-06T21:00:00".into(),
+            tzid: "Europe/London".into()
+        })
+    );
+    assert_eq!(i.recurrence.as_deref(), Some("MONTHLY"));
+    // An organizer line with only an address.
+    assert_eq!(i.organizer.as_ref().map(|o| o.name.clone()), Some(None));
+}
+
+#[test]
+fn utc_floating_and_all_day_times() {
+    let u = invite("utc.ics");
+    assert_eq!(u.start, Some(EventTime::Utc { epoch: utc(2026, 12, 4, 15, 0) }));
+    assert_eq!(u.end, Some(EventTime::Utc { epoch: utc(2026, 12, 4, 16, 30) }));
+
+    let f = invite("floating.ics");
+    assert_eq!(f.method, Method::Publish);
+    assert_eq!(
+        f.start,
+        Some(EventTime::Floating {
+            local: "2026-12-24T18:00:00".into()
+        })
+    );
+    assert!(f.organizer.is_none());
+
+    let d = invite("all-day.ics");
+    assert_eq!(d.start, Some(EventTime::AllDay { date: "2026-12-31".into() }));
+    assert_eq!(d.end, Some(EventTime::AllDay { date: "2027-01-01".into() }));
+}
+
+#[test]
+fn cancel_and_changed_occurrence() {
+    let c = invite("cancel.ics");
+    assert_eq!(c.method, Method::Cancel);
+    assert!(c.cancelled);
+    assert_eq!(c.sequence, 1);
+
+    let o = invite("occurrence.ics");
+    assert!(o.changed_occurrence);
+    assert_eq!(o.start, offset("2026-07-16T11:30:00", 120, "W. Europe Standard Time"));
+    assert_eq!(
+        o.recurrence_id_line.as_deref(),
+        Some("RECURRENCE-ID;TZID=W. Europe Standard Time:20260716T100000")
+    );
+    // The zone the RECURRENCE-ID names goes into the reply.
+    assert_eq!(o.timezone_lines.first().map(String::as_str), Some("BEGIN:VTIMEZONE"));
+    assert_eq!(o.timezone_lines.last().map(String::as_str), Some("END:VTIMEZONE"));
+}
+
+#[test]
+fn unknown_tzid_and_wide_offsets_are_left_unresolved() {
+    let ics = b"BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VTIMEZONE\r\nTZID:Odd\r\n\
+BEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+1500\r\nTZOFFSETTO:+1500\r\n\
+END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:x@example.com\r\n\
+DTSTART;TZID=Odd:20261204T090000\r\nDTEND;TZID=Nowhere:20261204T100000\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let i = parse_invite(ics).expect("invite");
+    assert_eq!(
+        i.start,
+        Some(EventTime::Zoned {
+            local: "2026-12-04T09:00:00".into(),
+            tzid: "Odd".into()
+        })
+    );
+    assert_eq!(
+        i.end,
+        Some(EventTime::Zoned {
+            local: "2026-12-04T10:00:00".into(),
+            tzid: "Nowhere".into()
+        })
+    );
+}
+
+#[test]
+fn missing_method_reads_as_publish() {
+    let ics = b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a@example.com\nEND:VEVENT\nEND:VCALENDAR\n";
+    assert_eq!(parse_invite(ics).map(|i| i.method), Ok(Method::Publish));
+}
+
+#[test]
+fn hostile_calendars_are_errors() {
+    let deep = "BEGIN:VCALENDAR\nBEGIN:A\nBEGIN:B\nBEGIN:C\nBEGIN:D\nEND:D\nEND:C\nEND:B\nEND:A\nEND:VCALENDAR\n";
+    assert_eq!(parse_invite(deep.as_bytes()).err(), Some(CalendarError::TooDeep));
+
+    let crossed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VCALENDAR\nEND:VEVENT\n";
+    assert_eq!(parse_invite(crossed.as_bytes()).err(), Some(CalendarError::Unbalanced));
+
+    let unclosed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a@example.com\n";
+    assert_eq!(parse_invite(unclosed.as_bytes()).err(), Some(CalendarError::Unbalanced));
+
+    let mut many = String::from("BEGIN:VCALENDAR\n");
+    for i in 0..=crate::limits::MAX_CALENDAR_EVENTS {
+        many.push_str(&format!("BEGIN:VEVENT\nUID:{i}@example.com\nEND:VEVENT\n"));
+    }
+    many.push_str("END:VCALENDAR\n");
+    assert_eq!(parse_invite(many.as_bytes()).err(), Some(CalendarError::TooManyEvents));
+
+    let long = format!(
+        "BEGIN:VCALENDAR\nX-A:{}\n",
+        "a".repeat(crate::limits::MAX_CALENDAR_LINE_BYTES)
+    );
+    assert_eq!(parse_invite(long.as_bytes()).err(), Some(CalendarError::LineTooLong));
+
+    // Folding can't get around the line limit.
+    let folded = format!("BEGIN:VCALENDAR\nX-A:a\n{}", " aaaaaaaaaa\n".repeat(1100));
+    assert_eq!(parse_invite(folded.as_bytes()).err(), Some(CalendarError::LineTooLong));
+
+    let lines = "X-A:a\n".repeat(crate::limits::MAX_CALENDAR_PROPERTIES + 1);
+    assert_eq!(
+        parse_invite(format!("BEGIN:VCALENDAR\n{lines}").as_bytes()).err(),
+        Some(CalendarError::TooManyProperties)
+    );
+
+    let big = vec![b' '; crate::limits::MAX_CALENDAR_BYTES + 1];
+    assert_eq!(parse_invite(&big).err(), Some(CalendarError::TooLarge));
+
+    let no_uid = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:x\nEND:VEVENT\nEND:VCALENDAR\n";
+    assert_eq!(parse_invite(no_uid.as_bytes()).err(), Some(CalendarError::NoUid));
+
+    let long_uid = format!(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{}\nEND:VEVENT\nEND:VCALENDAR\n",
+        "u".repeat(crate::limits::MAX_CALENDAR_UID_BYTES + 1)
+    );
+    assert_eq!(parse_invite(long_uid.as_bytes()).err(), Some(CalendarError::NoUid));
+
+    assert_eq!(parse_invite(b"").err(), Some(CalendarError::NoCalendar));
+    assert_eq!(
+        parse_invite(b"BEGIN:VCALENDAR\nEND:VCALENDAR\n").err(),
+        Some(CalendarError::NoEvent)
+    );
+}
+
+#[test]
+fn bad_values_are_left_out() {
+    let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:a@example.com\n\
+DTSTART:20260230T090000Z\nDTEND:99999999T000000\nSEQUENCE:-4\n\
+ORGANIZER:http://example.com/\nATTENDEE:mailto:not an address\n\
+ATTENDEE;CN=Ok:mailto:ok@example.org?subject=x\nRRULE:FREQ=SOMETIMES\n\
+END:VEVENT\nEND:VCALENDAR\n";
+    let i = parse_invite(ics.as_bytes()).expect("invite");
+    assert_eq!(i.start, None, "30 February doesn't exist");
+    assert_eq!(i.end, None);
+    assert_eq!(i.sequence, 0);
+    assert!(i.organizer.is_none());
+    assert_eq!(i.attendees.len(), 1);
+    assert_eq!(i.attendees.first().map(|a| a.address.as_str()), Some("ok@example.org"));
+    assert_eq!(i.recurrence, None);
+}
+
+#[test]
+fn debug_output_holds_no_personal_data() {
+    let i = invite("google-iana.ics");
+    let shown = format!("{i:?} {:?}", i.attendees);
+    for secret in ["Team sync", "olga", "alice", "Room 4", "7kq3h1"] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+}
+
+#[test]
+fn reply_has_what_rfc_5546_asks_for() {
+    let i = invite("outlook-windows.ics");
+    let ics = reply_ics(&ReplyEvent {
+        invite: &i,
+        attendee: "Alice@Example.org",
+        attendee_name: Some("Alice Example"),
+        answer: PartStat::Accepted,
+        now: utc(2026, 12, 3, 12, 0),
+    })
+    .expect("reply");
+    assert!(ics.ends_with("END:VCALENDAR\r\n"));
+    assert!(ics.lines().all(|l| l.len() <= 76), "folded at 75 octets + CR");
+    let back = parse_invite(ics.as_bytes()).expect("reads back");
+    assert_eq!(back.method, Method::Reply);
+    assert_eq!(back.uid, i.uid);
+    assert_eq!(back.sequence, 2);
+    assert_eq!(back.attendees.len(), 1, "only the attendee replying");
+    let me = back.attendees.first().expect("attendee");
+    assert_eq!(me.address, "Alice@Example.org");
+    assert_eq!(me.partstat, PartStat::Accepted);
+    assert_eq!(me.name.as_deref(), Some("Alice Example"));
+    assert_eq!(
+        back.organizer.as_ref().map(|o| (o.address.as_str(), o.name.as_deref())),
+        Some(("bob@example.com", Some("Bob, Builder")))
+    );
+    assert!(ics.contains("DTSTAMP:20261203T120000Z\r\n"));
+    assert!(!ics.contains("SUMMARY"), "nothing beyond what the reply needs");
+}
+
+#[test]
+fn reply_to_an_occurrence_names_it_with_its_zone() {
+    let i = invite("occurrence.ics");
+    let ics = reply_ics(&ReplyEvent {
+        invite: &i,
+        attendee: "alice@example.org",
+        attendee_name: None,
+        answer: PartStat::Declined,
+        now: 0,
+    })
+    .expect("reply");
+    let back = parse_invite(ics.as_bytes()).expect("reads back");
+    assert!(back.changed_occurrence);
+    assert_eq!(back.recurrence_id_line, i.recurrence_id_line);
+    assert!(ics.contains("BEGIN:VTIMEZONE\r\nTZID:W. Europe Standard Time\r\n"));
+    assert!(ics.contains("PARTSTAT=DECLINED"));
+}
+
+#[test]
+fn no_reply_without_an_organizer() {
+    let i = invite("floating.ics");
+    let r = ReplyEvent {
+        invite: &i,
+        attendee: "alice@example.org",
+        attendee_name: None,
+        answer: PartStat::Accepted,
+        now: 0,
+    };
+    assert_eq!(reply_ics(&r), None);
+}
+
+#[test]
+fn text_escapes_round_trip() {
+    let text = "a,b;c\\d\ne";
+    assert_eq!(escape_text(text), "a\\,b\\;c\\\\d\\ne");
+    assert_eq!(unescape_text(&escape_text(text)), text);
+}
+
+#[test]
+fn caret_encoded_parameters() {
+    // RFC 6868: ^' is a DQUOTE, ^^ a caret.
+    let p = lines::parse_line("ATTENDEE;CN=\"A ^'B^' ^^\":mailto:a@example.org").expect("line");
+    assert_eq!(p.param("CN"), Some("A \"B\" ^"));
+}
+
+#[test]
+fn durations() {
+    assert_eq!(time::parse_duration("PT1H30M"), Some(5400));
+    assert_eq!(time::parse_duration("P1W"), Some(7 * 86_400));
+    assert_eq!(time::parse_duration("-PT15M"), Some(-900));
+    assert_eq!(time::parse_duration("P1DT2H"), Some(93_600));
+    for bad in ["", "P", "PT", "1H", "P1H", "PT1D", "P99999999999D", "P1"] {
+        assert_eq!(time::parse_duration(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn utc_offsets() {
+    assert_eq!(time::parse_utc_offset("+0100"), Some(3600));
+    assert_eq!(time::parse_utc_offset("-0430"), Some(-16_200));
+    assert_eq!(time::parse_utc_offset("+1400"), Some(50_400));
+    for bad in ["+1401", "0100", "+01", "+0160", "-9999"] {
+        assert_eq!(time::parse_utc_offset(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn dates_round_trip_through_days() {
+    for (y, m, d) in [(1, 1, 1), (1970, 1, 1), (2000, 2, 29), (2026, 12, 3), (9999, 12, 31)] {
+        let date = Date::new(y, m, d).expect("date");
+        assert_eq!(Date::from_days(date.days()), Some(date));
+    }
+    assert_eq!(Date::new(2026, 12, 3).map(Date::weekday), Some(4), "a Thursday");
+    assert_eq!(Date::new(2100, 2, 29), None);
+}
+
+proptest! {
+    #[test]
+    fn unfold_undoes_fold(line in "[A-Z]{1,8}:[ -~\u{e9}\u{4e2d}\u{1f600}]{0,400}") {
+        let folded = fold(&line);
+        prop_assert!(folded.split("\r\n").all(|l| l.len() <= 75));
+        prop_assert_eq!(lines::unfold(&folded).ok(), Some(vec![line]));
+    }
+
+    #[test]
+    fn any_bytes_are_an_answer_or_an_error(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+        let _ = parse_invite(&bytes);
+    }
+
+    #[test]
+    fn calendar_shaped_noise_never_panics(
+        body in proptest::collection::vec(
+            prop_oneof![
+                Just("BEGIN:VEVENT".to_owned()),
+                Just("END:VEVENT".to_owned()),
+                Just("BEGIN:VTIMEZONE".to_owned()),
+                Just("END:VTIMEZONE".to_owned()),
+                Just("UID:x".to_owned()),
+                "DTSTART(;TZID=[A-Za-z/ ]{0,10})?:[0-9TZ]{0,16}",
+                "DTEND(;VALUE=DATE)?:[0-9TZ]{0,16}",
+                "DURATION:[-+PTWDHMS0-9]{0,10}",
+                "TZOFFSET(TO|FROM):[-+0-9]{0,7}",
+                "RRULE:[A-Z=;,0-9-]{0,40}",
+                "ATTENDEE(;CN=\"[^\"]{0,5}\")?:mailto:[a-z@.]{0,12}",
+            ],
+            0..40,
+        )
+    ) {
+        let ics = format!("BEGIN:VCALENDAR\r\n{}\r\nEND:VCALENDAR\r\n", body.join("\r\n"));
+        let _ = parse_invite(ics.as_bytes());
+    }
+}
