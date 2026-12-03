@@ -267,6 +267,22 @@ fn sanitize_deep_nesting_behind_ignored_closers_falls_back() -> R {
     Ok(())
 }
 
+/// #1296: a shallow newsletter with a big minified script and stylesheet,
+/// full of `i<n` and `a<b`, keeps its HTML rather than falling back to text.
+#[test]
+fn sanitize_big_shallow_script_keeps_the_html() -> R {
+    let html = read_fixture("shallow-big-script.html")?;
+    let out = run(&html, false);
+    assert!(
+        !out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("<p>The week in review</p>"));
+    assert!(!out.html.contains("i&lt;n") && !out.html.contains("i<n"));
+    Ok(())
+}
+
 #[test]
 fn sanitize_script_and_style_contents_are_removed() {
     let out = run(
