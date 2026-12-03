@@ -15,8 +15,9 @@ mailcrane-store = { path = "../mailcrane-store" }
 rustls = "0.23.46"
 rustls-platform-verifier = "0.7.1"
 thiserror = "2.0.21"
-# `macros` for `tokio::select!` in IDLE (idle.rs).
-tokio = { version = "1.54.1", features = ["macros", "net", "time", "io-util"] }
+# `macros` for `tokio::select!` in IDLE (idle.rs); `rt` for `yield_now` in
+# the skip past an over-limit answer (connection.rs, #1395).
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "time", "io-util"] }
 tokio-rustls = "0.26.6"
 tracing = "0.1"
 # Wipes passwords, tokens and the command lines carrying them (#521).

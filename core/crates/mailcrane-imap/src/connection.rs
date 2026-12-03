@@ -11,6 +11,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+/// How many lines [`Connection::skip_to_tagged`] reads between yields to
+/// the runtime, so a command timeout around it can fire (#1395).
+pub(crate) const SKIP_YIELD_LINES: usize = 4096;
+
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
@@ -219,11 +223,20 @@ impl Connection {
     /// After a command's answer went over a limit (the command budget, a
     /// literal cap or the response count), reads and drops the rest of it
     /// up to and including the tagged reply `tag` (#1285 review), so the
-    /// connection is in step again and the next command can run. One line
-    /// is held at a time and literals are skipped by count, so nothing more
-    /// is buffered; the caller's command timeout bounds how long it takes.
-    /// The response being read starts at the front of the buffer. A line
-    /// over `max_line` or a failed read poisons the connection.
+    /// connection is in step again and the next command can run. The
+    /// response being read starts at the front of the buffer, and what
+    /// follows the tagged reply stays there for the next read.
+    ///
+    /// Bounded however the server answers (#1395): the bytes are walked
+    /// with a read offset and the read part is dropped once per read, so
+    /// the cost is linear in what's skipped; literals are stepped over by
+    /// count, and only the line being looked for is held; it yields to the
+    /// runtime every [`SKIP_YIELD_LINES`] lines, so the caller's command
+    /// timeout can fire even when everything is already buffered. How much
+    /// it reads isn't capped: the bodies a command refused are read past so
+    /// the session goes on (#1285 review), and the timeout bounds the time.
+    /// A line over `max_line`, a malformed literal or a failed read poisons
+    /// the connection.
     pub(crate) async fn skip_to_tagged(&mut self, tag: &str) -> Result<(), ImapError> {
         let result = self.skip_to_tagged_inner(tag).await;
         self.note(&result);
@@ -234,64 +247,69 @@ impl Connection {
 
     async fn skip_to_tagged_inner(&mut self, tag: &str) -> Result<(), ImapError> {
         self.scan = FrameScan::default();
+        // Where the unread bytes start in `buf`; the bytes before it are
+        // read and dropped together.
+        let mut pos = 0usize;
+        // Literal bytes still to step over, across reads.
+        let mut literal = 0usize;
+        let mut lines = 0usize;
         // Whether the next line starts a response, rather than following a
         // literal inside one: only a first line can be a status line or the
         // tagged reply, as in `frame_resume`.
         let mut first = true;
         loop {
-            let line = self.take_line().await?;
-            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+            let rest = self.buf.get(pos..).unwrap_or_default();
+            if literal > 0 {
+                let here = literal.min(rest.len());
+                pos = pos.saturating_add(here);
+                literal = literal.saturating_sub(here);
+                if literal > 0 {
+                    self.drop_read(&mut pos);
+                    self.fill().await?;
+                }
+                continue;
+            }
+            let Some(lf) = rest.iter().position(|&b| b == b'\n') else {
+                if rest.len() > self.active.max_line {
+                    return Err(ImapError::LineTooLong);
+                }
+                self.drop_read(&mut pos);
+                self.fill().await?;
+                continue;
+            };
+            let line = rest.get(..lf).unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let next = pos.saturating_add(lf).saturating_add(1);
             if first && ends_at_line(line) {
                 let ours = line
                     .strip_prefix(tag.as_bytes())
                     .is_some_and(|rest| rest.first() == Some(&b' '));
                 if ours {
+                    self.buf.drain(..next.min(self.buf.len()));
                     return Ok(());
                 }
-                continue;
-            }
-            match literal_suffix(line) {
-                Some(Some(len)) => {
-                    self.skip(len).await?;
-                    first = false;
+            } else {
+                match literal_suffix(line) {
+                    Some(Some(len)) => {
+                        literal = len;
+                        first = false;
+                    }
+                    Some(None) => return Err(ImapError::Protocol),
+                    None => first = true,
                 }
-                Some(None) => return Err(ImapError::Protocol),
-                None => first = true,
+            }
+            pos = next;
+            lines = lines.wrapping_add(1);
+            if lines.is_multiple_of(SKIP_YIELD_LINES) {
+                tokio::task::yield_now().await;
             }
         }
     }
 
-    /// Takes the next line off the buffer, without its LF, reading more as
-    /// needed; longer than `max_line` fails.
-    async fn take_line(&mut self) -> Result<Vec<u8>, ImapError> {
-        let mut scanned = 0usize;
-        loop {
-            let rest = self.buf.get(scanned..).unwrap_or_default();
-            if let Some(lf) = rest.iter().position(|&b| b == b'\n') {
-                let end = scanned.saturating_add(lf);
-                let mut line: Vec<u8> = self.buf.drain(..=end).collect();
-                line.pop();
-                return Ok(line);
-            }
-            scanned = self.buf.len();
-            if scanned > self.active.max_line {
-                return Err(ImapError::LineTooLong);
-            }
-            self.fill().await?;
-        }
-    }
-
-    /// Reads and drops `len` bytes, the buffered ones first.
-    async fn skip(&mut self, mut len: usize) -> Result<(), ImapError> {
-        loop {
-            let here = len.min(self.buf.len());
-            self.buf.drain(..here);
-            len = len.saturating_sub(here);
-            if len == 0 {
-                return Ok(());
-            }
-            self.fill().await?;
-        }
+    /// Drops the bytes before `pos` from the buffer, all at once.
+    fn drop_read(&mut self, pos: &mut usize) {
+        self.buf.drain(..(*pos).min(self.buf.len()));
+        *pos = 0;
     }
 
     /// Counts a framed response of `len` bytes against the command's budget.

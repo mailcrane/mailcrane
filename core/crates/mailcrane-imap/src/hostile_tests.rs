@@ -553,3 +553,102 @@ async fn status_lines_ending_in_braces_frame_alone() {
         Ok(Response::Untagged(Untagged::Exists(1)))
     ));
 }
+
+// ---- #1395: reading past an over-limit answer is linear and yields ------
+
+/// Limits whose frame cap (`max_literal` + `max_line`) is about 4 MiB.
+const SKIP_LIMITS: Limits = Limits {
+    max_line: 1024,
+    max_literal: 4 * 1024 * 1024,
+    max_command_bytes: 128 * 1024 * 1024,
+};
+
+/// `* 1 FETCH (A ` and then `unit` repeated until `total` bytes, closed by
+/// `)`: one response past `SKIP_LIMITS`' frame cap, all of it continuation
+/// lines after literals.
+fn past_the_frame_cap(first: &str, unit: &str, total: usize) -> Script {
+    let mut bytes = format!("* 1 FETCH (A {first}").into_bytes();
+    bytes.extend(unit.repeat(total / unit.len() + 1).into_bytes());
+    bytes.extend_from_slice(b")\r\n");
+    let mut script = Script::new();
+    script.parts.push_back(Part::Bytes(bytes, 0));
+    script
+}
+
+/// Runs `script` on its own thread: NOOP, then NOOP again. Gives the two
+/// results and whether the session was poisoned in between, or `None` if it
+/// took over 5 s (a skip that never yields can't be stopped by a tokio
+/// timeout, so the test waits on a channel instead).
+#[allow(clippy::type_complexity)]
+fn two_noops_within_5s(
+    script: Script,
+    limits: Limits,
+) -> Option<(Result<(), ImapError>, bool, Result<(), ImapError>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let out = runtime.block_on(async {
+            let (mut session, _) = script.session_with(limits);
+            let first = session.noop().await;
+            let poisoned = session.is_poisoned();
+            (first, poisoned, session.noop().await)
+        });
+        let _ = tx.send(out);
+    });
+    rx.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+#[test]
+fn millions_of_empty_literals_past_the_cap_are_read_past_quickly() {
+    // About 860,000 five-byte lines, all buffered by the framer before it
+    // gives up: dropping each off the front of the buffer took hours.
+    let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 4 * 1024 * 1024 + 4096)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n");
+    let (first, poisoned, second) =
+        two_noops_within_5s(script, SKIP_LIMITS).expect("done within 5 s");
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(!poisoned, "read past, in step");
+    assert!(second.is_ok(), "{second:?}");
+}
+
+#[test]
+fn one_byte_literals_past_the_cap_are_read_past_quickly() {
+    // `{1}\r\nX {1}\r\nX ...`: the literals' bytes are stepped over too.
+    let script = past_the_frame_cap("{1}\r\n", "X {1}\r\n", 4 * 1024 * 1024 + 4096)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n");
+    let (first, poisoned, second) =
+        two_noops_within_5s(script, SKIP_LIMITS).expect("done within 5 s");
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(!poisoned, "read past, in step");
+    assert!(second.is_ok(), "{second:?}");
+}
+
+#[test]
+fn reading_past_an_answer_yields_to_the_runtime() {
+    use std::future::Future;
+    let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 100_000 * 5).text("A0001 OK done\r\n");
+    let mut conn = Connection::new(Box::new(script), SKIP_LIMITS);
+    let mut skip = Box::pin(conn.skip_to_tagged("A0001"));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut pending = 0usize;
+    // `Script` never returns Pending, so each Pending is a yield.
+    let result = loop {
+        match skip.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => break result,
+            Poll::Pending => pending += 1,
+        }
+    };
+    assert!(result.is_ok(), "{result:?}");
+    assert!(pending > 0, "yielded");
+}
