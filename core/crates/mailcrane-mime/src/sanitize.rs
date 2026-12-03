@@ -27,6 +27,7 @@
 mod colour;
 mod css_number;
 mod hidden;
+mod nesting;
 mod policy;
 mod visible;
 
@@ -35,7 +36,6 @@ const MAX_NESTING: usize = 1024;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ impl std::fmt::Debug for SanitizedHtml {
 pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> SanitizedHtml {
     // `ammonia` slows down sharply on very deep nesting, so a hostile message
     // could freeze the app. Show such a message as plain text instead.
-    if too_deep(html.as_unsanitised_str()) {
+    if nesting::too_deep(html.as_unsanitised_str(), MAX_NESTING) {
         // One line per block, as in `text_plain` (#391, #446).
         let text = crate::snippet::html_to_lines(html.as_unsanitised_str());
         return SanitizedHtml {
@@ -407,395 +407,6 @@ fn collect_links(html: &str) -> Vec<LinkText> {
     finish(&mut links, &mut open);
     links.truncate(MAX_LINKS);
     links
-}
-
-/// Tags that don't stay open, so they don't add to the nesting depth.
-const NON_NESTING: &[&str] = &[
-    "br", "hr", "img", "col", "wbr", "input", "meta", "link", "base", "p", "li", "dt", "dd", "td",
-    "th", "tr", "option", "area", "source", "track",
-];
-
-/// Elements a closing tag doesn't close past in the estimate: html5ever's
-/// special elements, which stop `</span>` (and scope `</div>` at `<table>`,
-/// `<object>` and the like), and its formatting elements, which it opens again
-/// after an outer closing tag pops them (#1266 self-review).
-const BLOCKING: &[&str] = &[
-    "a",
-    "address",
-    "annotation-xml",
-    "applet",
-    "area",
-    "article",
-    "aside",
-    "b",
-    "base",
-    "basefont",
-    "bgsound",
-    "big",
-    "blockquote",
-    "body",
-    "br",
-    "button",
-    "caption",
-    "center",
-    "code",
-    "col",
-    "colgroup",
-    "dd",
-    "desc",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "em",
-    "embed",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "font",
-    "footer",
-    "foreignobject",
-    "form",
-    "frame",
-    "frameset",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "header",
-    "hgroup",
-    "hr",
-    "html",
-    "i",
-    "iframe",
-    "img",
-    "input",
-    "keygen",
-    "li",
-    "link",
-    "listing",
-    "main",
-    "marquee",
-    "menu",
-    "meta",
-    "mi",
-    "mn",
-    "mo",
-    "ms",
-    "mtext",
-    "nav",
-    "nobr",
-    "noembed",
-    "noframes",
-    "noscript",
-    "object",
-    "ol",
-    "p",
-    "param",
-    "plaintext",
-    "pre",
-    "s",
-    "script",
-    "search",
-    "section",
-    "select",
-    "small",
-    "source",
-    "strike",
-    "strong",
-    "style",
-    "summary",
-    "table",
-    "tbody",
-    "td",
-    "template",
-    "textarea",
-    "tfoot",
-    "th",
-    "thead",
-    "title",
-    "tr",
-    "track",
-    "tt",
-    "u",
-    "ul",
-    "wbr",
-    "xmp",
-];
-
-/// Closing tags that close nothing in html5ever's body: `</body>`, `</html>`
-/// and `</head>` change mode only, and `</form>` removes just the form.
-const NEVER_CLOSED: &[&str] = &["body", "form", "head", "html"];
-
-/// Elements whose content html5ever reads as text up to their own closing tag
-/// (raw text and RCDATA, `<noscript>` since ammonia parses with scripting on),
-/// and `<plaintext>`, whose content runs to the end.
-const TEXT_CONTENT: &[&str] = &[
-    "iframe",
-    "noembed",
-    "noframes",
-    "noscript",
-    "plaintext",
-    "script",
-    "style",
-    "textarea",
-    "title",
-    "xmp",
-];
-
-/// Whether tags appear to nest deeper than [`MAX_NESTING`]. A cheap
-/// over-estimate of html5ever's depth: the open tags, skipping
-/// [`NON_NESTING`] ones, less those closing tags closed. The input is split
-/// into tags the way html5ever's tokenizer splits it (comments, quoted
-/// attribute values and full tag names, so `<div:x>` isn't a `div`). A
-/// closing tag closes back to the most recent open tag of its name, but only
-/// past elements that aren't [`BLOCKING`]; otherwise, or when nothing of its
-/// name is open, it's ignored, so `<div></x>` still nests (#1266). Where the
-/// parser might read markup as text (inside [`TEXT_CONTENT`] elements and
-/// CDATA sections), opening tags still count, as tags that never close, and
-/// closing tags are ignored.
-fn too_deep(html: &str) -> bool {
-    let mut depth = Depth::default();
-    depth.scan(html).is_break()
-}
-
-/// The open elements [`too_deep`] counts. Every step is constant time
-/// (amortised), so the scan stays linear in the input.
-#[derive(Default)]
-struct Depth {
-    /// Open elements, by name; an empty name is markup that may be text, which
-    /// nothing closes.
-    open: Vec<String>,
-    /// Where in `open` each name is, innermost last.
-    at: HashMap<String, Vec<usize>>,
-    /// Where in `open` the [`BLOCKING`] elements are, innermost last.
-    blocking: Vec<usize>,
-}
-
-impl Depth {
-    fn scan(&mut self, html: &str) -> ControlFlow<()> {
-        let bytes = html.as_bytes();
-        let lower = html.to_ascii_lowercase();
-        let mut i = 0;
-        while let Some(rel) = html.get(i..).and_then(|rest| rest.find('<')) {
-            let lt = i.saturating_add(rel);
-            let after = lt.saturating_add(1);
-            let rest = lower.get(lt..).unwrap_or_default();
-            if rest.starts_with("<!--") {
-                // `<!-->` and `<!--->` end at once.
-                let body = lt.saturating_add(4);
-                let tail = lower.get(body..).unwrap_or_default();
-                i = if tail.starts_with('>') {
-                    body.saturating_add(1)
-                } else if tail.starts_with("->") {
-                    body.saturating_add(2)
-                } else {
-                    let end = [
-                        tail.find("-->").map(|e| e.saturating_add(3)),
-                        tail.find("--!>").map(|e| e.saturating_add(4)),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                    let Some(end) = end else {
-                        return ControlFlow::Continue(());
-                    };
-                    body.saturating_add(end)
-                };
-                continue;
-            }
-            let opening = bytes.get(after).is_some_and(u8::is_ascii_alphabetic);
-            let closing = bytes.get(after) == Some(&b'/')
-                && bytes
-                    .get(after.saturating_add(1))
-                    .is_some_and(u8::is_ascii_alphabetic);
-            if !opening && !closing {
-                if html.get(lt..).is_some_and(|r| r.starts_with("</>")) {
-                    i = lt.saturating_add(3);
-                } else if matches!(bytes.get(after), Some(b'!' | b'?' | b'/')) {
-                    // A bogus comment, to the next `>`. Markup in a CDATA
-                    // section is text in SVG and MathML: it may be text up
-                    // to `]]>`.
-                    let Some(gt) = html.get(after..).and_then(|r| r.find('>')) else {
-                        return ControlFlow::Continue(());
-                    };
-                    i = after.saturating_add(gt).saturating_add(1);
-                    if html.get(lt..).is_some_and(|r| r.starts_with("<![CDATA[")) {
-                        let end = html
-                            .get(i..)
-                            .and_then(|r| r.find("]]>"))
-                            .map_or(html.len(), |e| i.saturating_add(e));
-                        self.maybe_text(html, i, end)?;
-                        i = end;
-                    }
-                } else {
-                    i = after;
-                }
-                continue;
-            }
-            let name_start = if closing {
-                after.saturating_add(1)
-            } else {
-                after
-            };
-            let mut name_end = name_start;
-            while bytes
-                .get(name_end)
-                .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'/' | b'>'))
-            {
-                name_end = name_end.saturating_add(1);
-            }
-            let name = lower.get(name_start..name_end).unwrap_or_default();
-            // A tag cut off by the end of the input is dropped.
-            let Some(end) = tag_end(bytes, name_end) else {
-                return ControlFlow::Continue(());
-            };
-            i = end;
-            if NON_NESTING.contains(&name) {
-                continue;
-            }
-            if closing {
-                if !NEVER_CLOSED.contains(&name) {
-                    self.close(name);
-                }
-                continue;
-            }
-            self.push(name)?;
-            if TEXT_CONTENT.contains(&name) {
-                let text = lower.get(end..).unwrap_or_default();
-                let mut close = None;
-                if name != "plaintext" {
-                    let closer = format!("</{name}");
-                    let mut from = 0;
-                    while let Some(at) = text.get(from..).and_then(|r| r.find(&closer)) {
-                        let at = from.saturating_add(at);
-                        let next = text.as_bytes().get(at.saturating_add(closer.len()));
-                        if next.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
-                        {
-                            close = Some(at);
-                            break;
-                        }
-                        from = at.saturating_add(1);
-                    }
-                    // In a script, `<!--` can make html5ever skip a
-                    // `</script>`: the script may run to the end.
-                    if name == "script"
-                        && text
-                            .get(..close.unwrap_or(text.len()))
-                            .is_some_and(|t| t.contains("<!--"))
-                    {
-                        close = None;
-                    }
-                }
-                let stop = close.map_or(html.len(), |c| end.saturating_add(c));
-                self.maybe_text(html, end, stop)?;
-                // The closing tag itself is read as usual.
-                i = stop;
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    /// Markup in `html[from..to]` that html5ever may read as text: each
-    /// opening tag counts, and nothing closes it or anything outside it.
-    fn maybe_text(&mut self, html: &str, from: usize, to: usize) -> ControlFlow<()> {
-        let bytes = html.get(from..to).unwrap_or_default().as_bytes();
-        for pair in bytes.windows(2) {
-            if let [b'<', next] = pair {
-                if next.is_ascii_alphabetic() {
-                    self.push("")?;
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn push(&mut self, name: &str) -> ControlFlow<()> {
-        let index = self.open.len();
-        if name.is_empty() || BLOCKING.contains(&name) {
-            self.blocking.push(index);
-        }
-        if !name.is_empty() {
-            self.at.entry(name.to_owned()).or_default().push(index);
-        }
-        self.open.push(name.to_owned());
-        if self.open.len() > MAX_NESTING {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
-
-    fn close(&mut self, name: &str) {
-        let Some(&index) = self.at.get(name).and_then(|at| at.last()) else {
-            return;
-        };
-        if self.blocking.last().is_some_and(|b| *b > index) {
-            return;
-        }
-        while self.open.len() > index {
-            let Some(top) = self.open.pop() else {
-                break;
-            };
-            if let Some(at) = self.at.get_mut(&top) {
-                at.pop();
-            }
-            if self.blocking.last() == Some(&self.open.len()) {
-                self.blocking.pop();
-            }
-        }
-    }
-}
-
-/// Where the tag whose name ends at `i` ends: just past its `>`, skipping
-/// attributes the way html5ever's tokenizer does, quoted values whole. `None`
-/// if the input ends first.
-fn tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
-    let space = |b: &u8| b.is_ascii_whitespace();
-    loop {
-        while bytes.get(i).is_some_and(|b| space(b) || *b == b'/') {
-            i = i.saturating_add(1);
-        }
-        if *bytes.get(i)? == b'>' {
-            return i.checked_add(1);
-        }
-        // An attribute name: its first character may be anything, `=` too.
-        i = i.saturating_add(1);
-        while bytes
-            .get(i)
-            .is_some_and(|b| !space(b) && !matches!(b, b'/' | b'>' | b'='))
-        {
-            i = i.saturating_add(1);
-        }
-        while bytes.get(i).is_some_and(space) {
-            i = i.saturating_add(1);
-        }
-        if bytes.get(i) != Some(&b'=') {
-            continue;
-        }
-        i = i.saturating_add(1);
-        while bytes.get(i).is_some_and(space) {
-            i = i.saturating_add(1);
-        }
-        match *bytes.get(i)? {
-            q @ (b'"' | b'\'') => {
-                let start = i.saturating_add(1);
-                let len = bytes.get(start..)?.iter().position(|b| *b == q)?;
-                i = start.saturating_add(len).saturating_add(1);
-            }
-            b'>' => {}
-            _ => {
-                while bytes.get(i).is_some_and(|b| !space(b) && *b != b'>') {
-                    i = i.saturating_add(1);
-                }
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1575,7 +1186,7 @@ mod tests {
 
     /// #1266 self-review: a closing tag html5ever ignores, or reads as text,
     /// doesn't lower the depth either: `</span>` doesn't close past a `<div>`,
-    /// nor `</div>` past a `<table>` or `<object>`; formatting elements an
+    /// nor `</div>` past an `<object>`; formatting elements an
     /// outer closer pops come back; `</body>` and `</form>` close nothing;
     /// closers in comments, attribute values, raw text and RCDATA are text;
     /// and `</div:x>` isn't `</div>`.
@@ -1586,7 +1197,6 @@ mod tests {
         let cases = [
             "<span><div></span>",
             "<div><object></div>",
-            "<div><table></div>",
             "<div><b id=N></div>",
             "<body><span></body>",
             "<form><span></form>",

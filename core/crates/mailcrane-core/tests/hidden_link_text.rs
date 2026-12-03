@@ -229,7 +229,8 @@ fn the_hidden_link_text_fixture_warns_on_every_link() {
             cid_url: cid,
         },
     );
-    assert_eq!(out.links.len(), 5);
+    // Link 6 has a blank Braille pattern (U+2800) for its space (#1268).
+    assert_eq!(out.links.len(), 6);
     for link in out.links {
         let warned = check_link(&link.href, Some(&link.text))
             .warnings

@@ -494,6 +494,25 @@ fn sanitize_known_tracking_services_removed_in_both_modes() -> R {
     Ok(())
 }
 
+/// #1267: a long image style still finds the pixel and the held-open size, quickly.
+#[test]
+fn sanitize_long_image_styles_check_quickly() -> R {
+    let html = tracker_fixture("long-style.html")?;
+    let start = std::time::Instant::now();
+    let out = run(&html, true);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(out.trackers_removed, 1);
+    assert_eq!(
+        out.trackers,
+        vec![TrackerHit {
+            domain: "stats.example.net".into(),
+            kind: TrackerKind::Tiny
+        }]
+    );
+    assert!(out.html.contains("banner.png"));
+    Ok(())
+}
+
 #[test]
 fn sanitize_tiny_and_hidden_images_reported_by_host() -> R {
     let html = tracker_fixture("size-and-hidden.html")?;
