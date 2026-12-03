@@ -270,8 +270,12 @@ class UniffiComposeCore(
     }
 
     override suspend fun sendOutboxNow(outboxId: Long) {
-        withContext(io) { app.mailcrane.core.sendOutboxNow(dbPath, outboxId) }
-        outbox?.kickAll()
+        try {
+            withContext(io) { app.mailcrane.core.sendOutboxNow(dbPath, outboxId) }
+        } finally {
+            // Also when it's NotFound because its next try came due meanwhile: it should go now all the same.
+            outbox?.kickAll()
+        }
     }
 
     override suspend fun deleteOutbox(outboxId: Long) =

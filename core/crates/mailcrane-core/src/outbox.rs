@@ -478,7 +478,8 @@ pub fn can_send_now(message: &OutboxMessage, now: i64) -> bool {
 /// message queued offline waited up to 15 minutes after the network
 /// returned. A scheduled message still waits for its time; one refused by
 /// the server for now (4xx), one whose server doesn't offer STARTTLS, or
-/// one waiting for the user to sign in again (#766), keeps its delay. Returns how many messages were made due.
+/// one waiting for the user to sign in again (#766), keeps its delay. Returns how many messages were made due or had their
+/// back-off reset.
 pub fn network_back(store: &Store, now: i64) -> Result<usize, StoreError> {
     // Failures to reach the server at all, which a connection coming back
     // can cure. TLS trouble is among them: a captive portal looks like that.

@@ -6,27 +6,35 @@ package app.mailcrane.work
  * registered and when the default network changes (Wi-Fi to mobile), and resetting then would retry a down
  * server every 30 seconds instead of backing off.
  *
+ * Works from the callback's own events alone: asking ConnectivityManager inside a callback is racy, as it can
+ * still report the network being lost (#1307 review). [N] is the network's type (android.net.Network).
+ *
  * [initiallyOffline]: whether the device had no network when the callback was registered.
  */
-internal class NetworkBack(
+internal class NetworkBack<N : Any>(
     initiallyOffline: Boolean,
 ) {
     private var offline = initiallyOffline
+    private var current: N? = null
 
-    /** A network is available. True when it came back after none: reset the delays, then send. */
+    /** [network] is the default network now. True when it came back after none: reset the delays, then send. */
     @Synchronized
-    fun onAvailable(): Boolean {
+    fun onAvailable(network: N): Boolean {
         val back = offline
         offline = false
+        current = network
         return back
     }
 
     /**
-     * A network was lost. [noNetworkLeft]: the device has no active network now. A network that goes while
-     * another takes over (Wi-Fi drops, mobile data stays) isn't "offline" (#1307 review).
+     * [network] was lost. Offline only if it was still the default network: one that goes after another took
+     * over (Wi-Fi drops, mobile data stays) leaves the device online (#1307 review).
      */
     @Synchronized
-    fun onLost(noNetworkLeft: Boolean) {
-        if (noNetworkLeft) offline = true
+    fun onLost(network: N) {
+        if (current == null || network == current) {
+            offline = true
+            current = null
+        }
     }
 }

@@ -599,7 +599,8 @@ impl Store {
     /// server (`last_error` one of `connection_errors`) due now, if it
     /// isn't already, and starts its back-off again (#1307: the network
     /// came back). `not_before` still holds a scheduled message back.
-    /// Returns how many changed.
+    /// Returns how many changed: made due, or due already with their
+    /// back-off reset.
     pub fn outbox_due_now_after(
         &self,
         connection_errors: &[&str],

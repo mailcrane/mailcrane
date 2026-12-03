@@ -8,34 +8,36 @@ import org.junit.Test
 class NetworkBackTest {
     @Test
     fun registering_with_a_network_does_not_reset() {
-        val back = NetworkBack(initiallyOffline = false)
+        val back = NetworkBack<String>(initiallyOffline = false)
         // The callback fires once when it's registered.
-        assertFalse(back.onAvailable())
+        assertFalse(back.onAvailable("wifi"))
     }
 
     @Test
     fun switching_from_wifi_to_mobile_does_not_reset() {
-        val back = NetworkBack(initiallyOffline = false)
-        assertFalse(back.onAvailable())
-        // Wi-Fi goes while mobile data takes over: the default network changes, it was never offline.
-        back.onLost(noNetworkLeft = false)
-        assertFalse(back.onAvailable())
+        val back = NetworkBack<String>(initiallyOffline = false)
+        assertFalse(back.onAvailable("wifi"))
+        // Mobile data takes over as the default network, never offline in between.
+        assertFalse(back.onAvailable("mobile"))
+        // Wi-Fi's loss arrives after the switch: mobile is still up.
+        back.onLost("wifi")
+        assertFalse(back.onAvailable("mobile"))
     }
 
     @Test
     fun losing_the_network_then_getting_it_back_resets_once() {
-        val back = NetworkBack(initiallyOffline = false)
-        assertFalse(back.onAvailable())
-        back.onLost(noNetworkLeft = true)
-        assertTrue(back.onAvailable())
+        val back = NetworkBack<String>(initiallyOffline = false)
+        assertFalse(back.onAvailable("wifi"))
+        back.onLost("wifi")
+        assertTrue(back.onAvailable("wifi"))
         // Back already: the next default-network change just sends.
-        assertFalse(back.onAvailable())
+        assertFalse(back.onAvailable("mobile"))
     }
 
     @Test
     fun starting_offline_then_getting_a_network_resets() {
-        val back = NetworkBack(initiallyOffline = true)
-        assertTrue(back.onAvailable())
-        assertFalse(back.onAvailable())
+        val back = NetworkBack<String>(initiallyOffline = true)
+        assertTrue(back.onAvailable("wifi"))
+        assertFalse(back.onAvailable("wifi"))
     }
 }

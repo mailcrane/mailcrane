@@ -65,15 +65,15 @@ class OutboxSender
             }
             val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return
             // Only a network that comes back after none resets the retry delays (#1307); see NetworkBack.
-            val back = NetworkBack(initiallyOffline = connectivity.activeNetwork == null)
+            val back = NetworkBack<Network>(initiallyOffline = connectivity.activeNetwork == null)
             connectivity.registerDefaultNetworkCallback(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
-                        if (back.onAvailable()) networkBack() else kickAll()
+                        if (back.onAvailable(network)) networkBack() else kickAll()
                     }
 
                     override fun onLost(network: Network) {
-                        back.onLost(noNetworkLeft = connectivity.activeNetwork == null)
+                        back.onLost(network)
                     }
                 },
             )
