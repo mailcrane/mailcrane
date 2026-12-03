@@ -18,10 +18,37 @@ CREATE TABLE local_colour_hidden (
 
 -- A row that arrives for a message with kept colours gets them, less what
 -- is hidden in its folder (0032's trigger, which copied them all).
+--
+-- A server expunge can't be told from another client's move, so it keeps
+-- the folder's hides. When the message then arrives in a folder that has no
+-- row of it and hides nothing for it, it takes the hides of one folder left
+-- with none of its rows: a copy the user cleared stays cleared where it was
+-- moved (#1156 review).
 DROP TRIGGER IF EXISTS messages_local_colours;
 CREATE TRIGGER messages_local_colours AFTER INSERT ON messages
 WHEN new.message_id_header IS NOT NULL
 BEGIN
+    UPDATE OR IGNORE local_colour_hidden SET folder_id = new.folder_id
+    WHERE message_id_header = new.message_id_header
+      AND folder_id = (
+          SELECT x.folder_id FROM local_colour_hidden x
+          JOIN folders f ON f.id = new.folder_id AND f.account_id = x.account_id
+          WHERE x.message_id_header = new.message_id_header
+            AND x.folder_id <> new.folder_id
+            AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.folder_id = x.folder_id
+                  AND m.message_id_header = new.message_id_header)
+            AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.folder_id = new.folder_id
+                  AND m.message_id_header = new.message_id_header
+                  AND m.id <> new.id)
+            AND NOT EXISTS (
+                SELECT 1 FROM local_colour_hidden y
+                WHERE y.folder_id = new.folder_id
+                  AND y.message_id_header = new.message_id_header)
+          ORDER BY x.folder_id LIMIT 1);
     UPDATE messages SET local_keywords_json = coalesce((
         SELECT json_group_array(j.value)
         FROM local_colours lc

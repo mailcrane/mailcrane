@@ -1658,10 +1658,10 @@ fn override_survives_row_replacement() -> R {
     Ok(())
 }
 
-/// #1156: when the server expunges the last copy in a folder, its hides go too, so a copy
-/// that arrives there later shows the shared colour.
+/// #1156 review: a server expunge of the last copy in a folder may be another client's move,
+/// so its hides stay: the copy, back in the folder, is still cleared there.
 #[test]
-fn override_goes_with_the_last_row_in_its_folder() -> R {
+fn override_stays_after_a_server_expunge() -> R {
     use mailcrane_store::ColourLabel::Work;
     let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
     let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
@@ -1671,7 +1671,7 @@ fn override_goes_with_the_last_row_in_its_folder() -> R {
     let mut h = header(f.inbox, 8);
     h.message_id_header = Some("<1@example.org>".into());
     let back = f.store.upsert_message_header(&h)?;
-    assert!(shows(&f.store, back, Work)?, "nothing hides it any more");
+    assert!(!shows(&f.store, back, Work)?, "still cleared there");
     assert!(shows(&f.store, archive_copy.message_id, Work)?);
     Ok(())
 }
@@ -1767,18 +1767,89 @@ fn a_moved_copy_keeps_its_hide() -> R {
     Ok(())
 }
 
-/// #1156 review: once the last copy that showed the colour is expunged, the shared copy drops
-/// it, so it can't come back on a copy that arrives elsewhere.
+/// #1156 review: a server expunge of the copy that showed the colour may be another client's
+/// move, so the colour stays for the copy that arrives in the destination.
 #[test]
-fn a_cleared_colour_doesnt_come_back_when_its_last_showing_copy_goes() -> R {
+fn a_server_expunge_of_the_showing_copy_keeps_its_colour_for_the_move() -> R {
     use mailcrane_store::ColourLabel::Work;
     let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
     let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
     clear_work(&f, f.inbox, inbox_copy, 100)?;
     f.store
         .apply_remote_changes(f.archive, &[archive_copy.uid], &[])?;
-    let elsewhere = copy_arrives(&f, projects, 5)?;
-    assert!(!shows(&f.store, elsewhere, Work)?);
+    let moved = copy_arrives(&f, projects, 5)?;
+    assert!(shows(&f.store, moved, Work)?);
+    assert!(!shows(&f.store, inbox_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156 review: a copy the user cleared, moved by another client (a server expunge, then the
+/// copy in the destination), stays cleared there; the other copy still shows it.
+#[test]
+fn a_cleared_copy_moved_elsewhere_stays_cleared() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store
+        .apply_remote_changes(f.inbox, &[inbox_copy.uid], &[])?;
+    let moved = copy_arrives(&f, projects, 5)?;
+    assert!(!shows(&f.store, moved, Work)?, "cleared, and moved");
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156 review: the same for a JMAP mailbox change, which deletes the row.
+#[test]
+fn a_cleared_copy_moved_by_jmap_stays_cleared() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.delete_message_rows(&[inbox_copy.message_id])?;
+    let moved = copy_arrives(&f, projects, 5)?;
+    assert!(!shows(&f.store, moved, Work)?);
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156 review: completing a move into a folder that already holds a cleared copy of the
+/// message keeps that copy cleared.
+#[test]
+fn a_move_keeps_the_destinations_own_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.archive, archive_copy, 100)?;
+    let moved = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(f.archive),
+            &[inbox_copy],
+            101,
+        )?
+        .ok_or("queued")?;
+    f.store.complete_op(moved, true)?;
+    assert!(!shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156 review: a refused clear whose row is gone, after the other copy's clear dropped the
+/// colour, doesn't put it back hidden everywhere, where no proof could ever drop it.
+#[test]
+fn a_refused_clear_without_its_row_leaves_nothing_hidden_everywhere() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    let clear = clear_work(&f, f.inbox, inbox_copy, 100)?;
+    clear_work(&f, f.archive, archive_copy, 101)?;
+    f.store.delete_message_row(inbox_copy.message_id)?;
+    f.store.fail_op(clear)?;
+    assert!(!shows(&f.store, archive_copy.message_id, Work)?);
+    let later = copy_arrives(&f, projects, 6)?;
+    assert!(!shows(&f.store, later, Work)?);
     Ok(())
 }
 
@@ -1832,6 +1903,6 @@ fn a_hidden_copy_isnt_a_candidate_member() -> R {
         .flat_map(|c| c.rows.iter().map(|r| r.message_id))
         .collect();
     assert!(!rows.contains(&inbox_copy.message_id), "{c:?}");
-    let _ = archive_copy;
+    assert_eq!(rows, vec![archive_copy.message_id], "{c:?}");
     Ok(())
 }

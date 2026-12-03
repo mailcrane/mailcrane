@@ -294,32 +294,8 @@ impl Store {
     pub fn delete_message_rows(&self, ids: &[MessageId]) -> Result<usize, StoreError> {
         let tx = self.write_tx()?;
         let mut n = 0usize;
-        let mut gone: Vec<(i64, Vec<String>)> = Vec::new();
         for id in ids {
-            let row: Option<(i64, Option<String>)> = tx
-                .query_row(
-                    "SELECT folder_id, message_id_header FROM messages WHERE id = ?1",
-                    params![id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((folder, header)) = row {
-                let at = match gone.iter().position(|(f, _)| *f == folder) {
-                    Some(at) => at,
-                    None => {
-                        gone.push((folder, Vec::new()));
-                        gone.len() - 1
-                    }
-                };
-                if let Some((_, headers)) = gone.get_mut(at) {
-                    headers.extend(header.filter(|h| !h.is_empty() && !headers.contains(h)));
-                }
-            }
             n = n.saturating_add(tx.execute("DELETE FROM messages WHERE id = ?1", params![id.0])?);
-        }
-        // What was hidden in a folder goes with a message's last row there (#1156).
-        for (folder, headers) in gone {
-            super::pending_ops::forget_hidden_for(&tx, crate::FolderId(folder), &headers, true)?;
         }
         tx.commit()?;
         Ok(n)

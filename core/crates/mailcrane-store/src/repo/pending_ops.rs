@@ -535,6 +535,10 @@ fn session_of(column: &str, label: ColourLabel) -> String {
 /// hides it; on the last folder showing it, the label leaves the shared copy and every hide of
 /// it goes ([`drop_shared`]).
 ///
+/// A restore whose folder has no row of the message left (its row was moved or deleted before
+/// the refusal) does nothing when the shared copy lacks the label: there's no row to show it on,
+/// and putting it back would only hide it on every other row (#1156 review).
+///
 /// The override is per folder, not per row: two rows of one message in the same folder (a
 /// cross-posted list mail) still share one setting there.
 fn local_colour_by_header(
@@ -549,6 +553,9 @@ fn local_colour_by_header(
     let keyword = label.keyword().to_ascii_lowercase();
     let shared = shared_has(tx, account, header, label)?;
     if on {
+        if !shared && restore && !folder_has(tx, folder, header)? {
+            return Ok(());
+        }
         if !shared {
             set_shared(tx, account, header, label, true)?;
         }
@@ -587,6 +594,15 @@ fn local_colour_by_header(
         params![account, header, folder.0, keyword],
     )?;
     materialize(tx, account, header)
+}
+
+/// Whether `folder` holds a row of the message with Message-ID `header`.
+fn folder_has(tx: &Transaction<'_>, folder: FolderId, header: &str) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND message_id_header = ?2)",
+        params![folder.0, header],
+        |r| r.get(0),
+    )?)
 }
 
 /// Drops `label` from the copy kept on this device for `header` in `account`, and every hide of
@@ -668,8 +684,8 @@ fn materialize(tx: &Transaction<'_>, account: i64, header: &str) -> Result<(), S
 }
 
 /// The Message-IDs of `folder`'s rows that `filter` (an SQL condition on `m`, with `?1` the
-/// folder) picks, read before they are deleted, for [`forget_hidden_for`].
-pub(crate) fn headers_of(
+/// folder) picks, read before they are deleted, for [`forget_expunged`] and [`carry_hidden`].
+fn headers_of(
     tx: &Transaction<'_>,
     folder: FolderId,
     filter: &str,
@@ -685,36 +701,25 @@ pub(crate) fn headers_of(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// After rows of `headers` were deleted from `folder` (#1156): what was hidden there for a
-/// message with no row left in the folder goes (only theirs: a message not loaded yet, after a
-/// folder reset, keeps its hide). With `settle` (an expunge, not a move), a label of the shared
-/// copy that every remaining row hides is dropped too, so it can't come back on a new copy.
-pub(crate) fn forget_hidden_for(
+/// After this device's own expunge deleted rows of `headers` from `folder` (#1156): what was
+/// hidden there for a message with no row left in the folder goes, and a label of the shared
+/// copy that every remaining row hides is dropped, so it can't come back on a new copy.
+///
+/// Only here: a server expunge or a JMAP mailbox change may be another client's move, so those
+/// keep the hides, and 0041's trigger hands a hide left in a folder with no row of the message
+/// to the next folder the message arrives in (#1156 review).
+fn forget_expunged(
     tx: &Transaction<'_>,
+    account: i64,
     folder: FolderId,
     headers: &[String],
-    settle: bool,
 ) -> Result<(), StoreError> {
-    let Some(account) = tx
-        .query_row(
-            "SELECT account_id FROM folders WHERE id = ?1",
-            params![folder.0],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    else {
-        return Ok(());
-    };
     for header in headers {
         tx.execute(
-            "DELETE FROM local_colour_hidden WHERE folder_id = ?1 AND message_id_header = ?2 \
-             AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = ?1 \
-               AND m.message_id_header = ?2)",
+            "DELETE FROM local_colour_hidden WHERE folder_id = ?1 AND message_id_header = ?2              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = ?1                AND m.message_id_header = ?2)",
             params![folder.0, header],
         )?;
-        if settle {
-            drop_unshown(tx, account, header)?;
-        }
+        drop_unshown(tx, account, header)?;
     }
     Ok(())
 }
@@ -753,36 +758,26 @@ fn drop_unshown(tx: &Transaction<'_>, account: i64, header: &str) -> Result<(), 
     Ok(())
 }
 
-/// A move carries what its rows hid in `from` to `to` (#1156 review): the moved copy shows
-/// there what the user chose for it, replacing what `to` hid for the same message.
+/// This device's move carries what its rows hid in `from` to `to` (#1156 review), unless `to`
+/// already hides something for the message: a copy already there keeps what the user chose for
+/// it (the override is per folder). What `from` hid goes once it has no row of the message.
 fn carry_hidden(
     tx: &Transaction<'_>,
+    account: i64,
     from: FolderId,
     to: FolderId,
     headers: &[String],
 ) -> Result<(), StoreError> {
     for header in headers {
         tx.execute(
-            "DELETE FROM local_colour_hidden WHERE folder_id = ?1 AND message_id_header = ?2",
-            params![to.0, header],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO local_colour_hidden \
-             (account_id, folder_id, message_id_header, label) \
-             SELECT account_id, ?2, message_id_header, label FROM local_colour_hidden \
-             WHERE folder_id = ?1 AND message_id_header = ?3",
+            "INSERT OR IGNORE INTO local_colour_hidden              (account_id, folder_id, message_id_header, label)              SELECT account_id, ?2, message_id_header, label FROM local_colour_hidden              WHERE folder_id = ?1 AND message_id_header = ?3              AND NOT EXISTS (SELECT 1 FROM local_colour_hidden y WHERE y.folder_id = ?2                AND y.message_id_header = ?3)",
             params![from.0, to.0, header],
         )?;
-        let account: Option<i64> = tx
-            .query_row(
-                "SELECT account_id FROM folders WHERE id = ?1",
-                params![to.0],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(account) = account {
-            materialize(tx, account, header)?;
-        }
+        tx.execute(
+            "DELETE FROM local_colour_hidden WHERE folder_id = ?1 AND message_id_header = ?2              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.folder_id = ?1                AND m.message_id_header = ?2)",
+            params![from.0, header],
+        )?;
+        materialize(tx, account, header)?;
     }
     Ok(())
 }
@@ -864,7 +859,11 @@ impl Store {
         folder: FolderId,
     ) -> Result<Vec<KeptCandidate>, StoreError> {
         // The shared copy for a row with a Message-ID, even where its folder hides it (#1156):
-        // a copy hidden on every row left is still to be proven and dropped.
+        // the rows that show it must read it (P4). A label every row left hides isn't proven
+        // here: no row can read it. It stays until a copy that shows it arrives (another
+        // client's move, whose destination hasn't synced), or until this device's own expunge,
+        // or an Undo of a set settles it (`drop_unshown`); a server expunge can't be told from a
+        // move, so it doesn't settle (#1156 review).
         const VALID: &str = "CASE WHEN lc.message_id_header IS NOT NULL              THEN (CASE WHEN json_valid(lc.keywords_json) THEN lc.keywords_json ELSE '[]' END)              WHEN json_valid(m.local_keywords_json) THEN m.local_keywords_json ELSE '[]' END";
         // #1154 review 7: the keyword lists are read once, not once per label. Each row comes
         // back once per colour it keeps, with that colour's keeping sessions; they're grouped by
@@ -1521,14 +1520,24 @@ impl Store {
                 params![op.0],
             )?;
         }
-        // #1156: a move carries what its rows hid to the destination; what was hidden in the
-        // source goes with the message's last row there, and an expunge settles the shared copy.
+        // #1156: a move carries what its rows hid to the destination; an expunge forgets what
+        // the source hid for its last row there and settles the shared copy.
         if let Some((kind, folder, dest, headers)) = gone {
-            if let (OpKind::Move, Some(dest)) = (kind, dest) {
-                carry_hidden(&tx, folder, dest, &headers)?;
-            }
-            if remove_messages {
-                forget_hidden_for(&tx, folder, &headers, matches!(kind, OpKind::Expunge))?;
+            let account: Option<i64> = tx
+                .query_row(
+                    "SELECT account_id FROM folders WHERE id = ?1",
+                    params![folder.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match (kind, dest, account) {
+                (OpKind::Move, Some(dest), Some(account)) => {
+                    carry_hidden(&tx, account, folder, dest, &headers)?;
+                }
+                (OpKind::Expunge, _, Some(account)) if remove_messages => {
+                    forget_expunged(&tx, account, folder, &headers)?;
+                }
+                _ => {}
             }
         }
         delete_op(&tx, op)?;
