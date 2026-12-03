@@ -283,6 +283,36 @@ fn sanitize_big_shallow_script_keeps_the_html() -> R {
     Ok(())
 }
 
+/// #1359: an `<a>` inside a `<select>` takes the old `<a>` out of the middle
+/// of the stack while what it holds stays open; the nesting still counts.
+#[test]
+fn sanitize_deep_a_in_select_falls_back() -> R {
+    let html = read_fixture("deep-a-in-select.html")?;
+    let out = run(&html, false);
+    assert!(
+        out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("deep text"));
+    Ok(())
+}
+
+/// #1354: options after a paragraph left in a `<font>` stay siblings, so a
+/// long list keeps its HTML.
+#[test]
+fn sanitize_reopened_options_keep_the_html() -> R {
+    let html = read_fixture("shallow-reopened-options.html")?;
+    let out = run(&html, false);
+    assert!(
+        !out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("<p>end</p>"));
+    Ok(())
+}
+
 #[test]
 fn sanitize_script_and_style_contents_are_removed() {
     let out = run(
@@ -798,6 +828,23 @@ fn layout_fixture(name: &str) -> Result<String, Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&path)?.replace("\r\n", "\n");
     let (_, body) = raw.split_once("\n\n").ok_or("no body")?;
     Ok(body.to_owned())
+}
+
+/// #1296 follow-up: a paragraph left inside a `<font>` and then 1,500
+/// options keeps its HTML: html5ever opens the `<font>` again under the
+/// select, so the options stay siblings.
+#[test]
+fn a_long_option_list_after_reopened_formatting_keeps_the_html() -> R {
+    let body = layout_fixture("nesting-reopened-font-options.eml")?;
+    let out = run(&body, false);
+    assert!(
+        !out.html.starts_with("<pre>"),
+        "{}",
+        out.html.get(..80).unwrap_or_default()
+    );
+    assert!(out.html.contains("Size 1500"));
+    assert!(out.html.contains("Thanks, the Example shop"));
+    Ok(())
 }
 
 #[test]

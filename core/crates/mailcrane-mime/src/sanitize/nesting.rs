@@ -21,8 +21,15 @@
 //!
 //! Where it errs high: the adoption agency with a special element inside the
 //! formatting element (everything stays open), Noah's Ark (ignored), a
-//! `</form>` that removes a form from the middle (still counted), and foster
-//! parenting (counted as nesting).
+//! `</form>` that removes a form from the middle (still counted), foster
+//! parenting (counted as nesting), formatting elements an adoption pops
+//! (counted open and pending at once), a link `<a>` takes off the list while
+//! it stays open (counted, inert, until a closer pops below it), copies the
+//! link took with it (still counted), and a form closed over copies opened
+//! again (counted until a closer pops below it). Snippets mixing these, such
+//! as `<a><select></a><a><form><input></form><span><form>` repeated, can
+//! grow the estimate a few levels per repeat while html5ever stays shallow:
+//! that falls back to plain text, never the other way.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::ControlFlow;
@@ -77,6 +84,10 @@ enum Mode {
     ColumnGroup,
     Template,
 }
+
+/// The key of an element no tag names: the scan splits tag names at
+/// spaces, so none holds one.
+const UNNAMED: &str = " unnamed";
 
 /// Classes of open elements, each with a stack of where they are.
 const SPECIAL: usize = 0;
@@ -343,6 +354,9 @@ struct Tag {
     /// `application/xhtml+xml`, which makes `annotation-xml` an integration
     /// point.
     html_encoding: bool,
+    /// The first `type` attribute is `hidden`, which keeps a table's
+    /// `<input>` out of the in-body rules.
+    hidden: bool,
 }
 
 /// What the scan reads as text after the element it just opened.
@@ -436,12 +450,25 @@ struct Depth {
     template_modes: Vec<Mode>,
     /// html5ever's form element pointer: where the form is, and its `seq`.
     form: Option<(usize, u64)>,
-    /// Where html5ever last opened the current segment's pending formatting
-    /// elements again: just under `open[r]`, the element whose insertion
-    /// reconstructed the list (or on top, for a void element, with `r` the
-    /// length then). `None` while some may still wait to be opened again by
-    /// text or a void element at whatever the current node is.
-    reopened_under: Option<usize>,
+    /// Where html5ever opened the current segment's pending formatting
+    /// elements again, and the copies are still open: each `r` is just
+    /// under `open[r]`, the element whose insertion reconstructed the list
+    /// (or on top, for text or a void element, with `r` the length then).
+    /// Increasing; a place goes when `open[r - 1]` is popped.
+    reopened: Vec<usize>,
+    /// Whether some pending elements haven't been opened again since they
+    /// became pending: the next reconstruct point opens them on top.
+    not_yet: bool,
+    /// Just past a `<pre>` or `<listing>` start tag: html5ever drops a
+    /// newline that starts the text there.
+    lf_at: Option<usize>,
+    /// Copies of pending elements html5ever took out of the middle of the
+    /// stack (a misnested `<a>`, #1359): what they hold stays open, so each
+    /// still counts while `open` is longer than its place. Sorted, with
+    /// how many sit at each place.
+    removed_copies: Vec<(usize, usize)>,
+    /// The sum of `removed_copies`' counts.
+    removed: usize,
     seq: u64,
     /// Text that follows the element just opened.
     text: Option<Text>,
@@ -462,7 +489,11 @@ impl Depth {
             pending: 0,
             template_modes: Vec::new(),
             form: None,
-            reopened_under: None,
+            reopened: Vec::new(),
+            not_yet: false,
+            lf_at: None,
+            removed_copies: Vec::new(),
+            removed: 0,
             seq: 0,
             text: None,
         }
@@ -475,6 +506,19 @@ impl Depth {
         while let Some(rel) = lower.get(i..).and_then(|rest| rest.find('<')) {
             let lt = i.saturating_add(rel);
             let after = lt.saturating_add(1);
+            if rel > 0 {
+                let mut text = lower.get(i..lt).unwrap_or_default();
+                if self.lf_at.take() == Some(i) {
+                    text = text
+                        .strip_prefix("\r\n")
+                        .or_else(|| text.strip_prefix(['\r', '\n']))
+                        .unwrap_or(text);
+                }
+                if !text.is_empty() {
+                    self.text_gap(text);
+                }
+            }
+            self.lf_at = None;
             let rest = lower.get(lt..).unwrap_or_default();
             if rest.starts_with("<!--") {
                 // `<!-->` and `<!--->` end at once.
@@ -525,6 +569,8 @@ impl Depth {
                     };
                     i = after.saturating_add(gt).saturating_add(1);
                 } else {
+                    // A `<` that starts no tag is text.
+                    self.text_gap("<");
                     i = after;
                 }
                 continue;
@@ -598,6 +644,7 @@ impl Depth {
             .open
             .len()
             .saturating_add(self.pending)
+            .saturating_add(self.removed)
             .saturating_add(self.in_text)
             .saturating_add(extra);
         self.peak = self.peak.max(depth);
@@ -623,21 +670,64 @@ impl Depth {
     /// Whether html5ever's current node may be a formatting element it
     /// opened again rather than the top of `open`. Text and void elements
     /// such as `<input>` reconstruct the list of active formatting elements
-    /// without pushing anything the model keeps, and the model doesn't see
-    /// text at all. So while the current segment has pending elements that
-    /// may be on top, a body-mode check of the current node leaves it open,
-    /// which errs high. They're under the current node once an element
-    /// that reconstructs them is pushed, until it's popped.
+    /// without pushing anything the model keeps. So while the current
+    /// segment has pending elements opened again on top, a body-mode check
+    /// of the current node leaves it open. They're under the current node
+    /// once anything is pushed, until it's popped.
     fn may_have_reopened(&self) -> bool {
+        let len = self.open.len();
         self.segments.last().is_some_and(|s| s.count > 0)
-            && self.reopened_under.is_none_or(|r| self.open.len() <= r)
+            && self.reopened.last().is_some_and(|&r| len <= r)
     }
 
     /// Pushes an element whose insertion first opens the pending formatting
     /// elements again, under it.
     fn push_reopening(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
-        self.reopened_under = Some(self.open.len());
+        self.reopen_at_top();
         self.push(name, ns, tag)
+    }
+
+    /// A reconstruct point: html5ever opens the pending formatting elements
+    /// that aren't open again, on top of `open`. Those already opened again
+    /// are the list's entries now, so they aren't opened twice.
+    fn reopen_at_top(&mut self) {
+        if self.not_yet && self.segments.last().is_some_and(|s| s.count > 0) {
+            self.maybe_reopen_at_top();
+            self.not_yet = false;
+        }
+    }
+
+    /// A point that may reconstruct (text where the model doesn't follow
+    /// html5ever's mode): the copies may be on top, and may still wait to
+    /// be opened again, which errs high both ways.
+    fn maybe_reopen_at_top(&mut self) {
+        if self.not_yet && self.segments.last().is_some_and(|s| s.count > 0) {
+            let len = self.open.len();
+            if self.reopened.last().is_none_or(|&r| r < len) {
+                self.reopened.push(len);
+            }
+        }
+    }
+
+    /// Text between tags: html5ever's in-body rules reconstruct for any
+    /// character, whitespace too, and so do cells, captions and templates,
+    /// and the table modes for text they foster parent. Whitespace in a
+    /// table, and text in SVG or MathML, may not.
+    fn text_gap(&mut self, text: &str) {
+        if !self.not_yet {
+            return;
+        }
+        let body = matches!(
+            self.mode(),
+            Mode::Body | Mode::Cell | Mode::Caption | Mode::Template
+        );
+        let fostered = matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row)
+            && text.bytes().any(|b| !b.is_ascii_whitespace());
+        if !self.foreign() && (body || fostered) {
+            self.reopen_at_top();
+        } else {
+            self.maybe_reopen_at_top();
+        }
     }
 
     fn top_inert(&self) -> bool {
@@ -752,8 +842,13 @@ impl Depth {
         let index = self.open.len();
         // Popped below where they were opened again, html5ever's copies
         // went too: pending again, for text to open on top.
-        if self.reopened_under.is_some_and(|r| index < r) {
-            self.reopened_under = None;
+        while self.reopened.last().is_some_and(|&r| index < r) {
+            self.reopened.pop();
+            self.not_yet = true;
+        }
+        while let Some(&(_, n)) = self.removed_copies.last().filter(|&&(at, _)| at >= index) {
+            self.removed_copies.pop();
+            self.removed = self.removed.saturating_sub(n);
         }
         while self.inert.last().is_some_and(|&(from, _)| from >= index) {
             self.inert.pop();
@@ -784,7 +879,7 @@ impl Depth {
                     .push((elem.seq, self.seq));
                 segment.count = segment.count.saturating_add(1);
                 self.pending = self.pending.saturating_add(1);
-                self.reopened_under = None;
+                self.not_yet = true;
             }
         }
     }
@@ -803,7 +898,11 @@ impl Depth {
     fn last(&mut self, class: usize) -> Option<usize> {
         let stack = self.class.get_mut(class)?;
         while let Some(&j) = stack.last() {
-            if self.open.get(j).is_some_and(|e| !e.dead) {
+            if self
+                .open
+                .get(j)
+                .is_some_and(|e| !e.dead && e.key != UNNAMED)
+            {
                 return Some(j);
             }
             stack.pop();
@@ -815,7 +914,7 @@ impl Depth {
     fn last_named(&mut self, key: &str) -> Option<usize> {
         let at = self.at.get_mut(key)?;
         while let Some(&j) = at.last() {
-            let live = self.open.get(j).is_some_and(|e| !e.dead);
+            let live = self.open.get(j).is_some_and(|e| !e.dead && e.key == key);
             // Inert until popped, and popping it drops it from `at` too.
             if live && !is_inert(&self.inert, j) {
                 return Some(j);
@@ -1029,6 +1128,9 @@ impl Depth {
             | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "search" | "section"
             | "summary" | "ul" | "pre" | "listing" | "table" => {
                 self.close_p();
+                if matches!(name, "pre" | "listing") {
+                    self.lf_at = Some(tag.end);
+                }
                 self.push_html(name)
             }
             _ if heading(name) => {
@@ -1087,7 +1189,7 @@ impl Depth {
             }
             "a" => {
                 if self.has_formatting("a") {
-                    self.adopt("a");
+                    self.misnested_a();
                 }
                 self.push_reopening(name, Ns::Html, tag)
             }
@@ -1099,13 +1201,13 @@ impl Depth {
             }
             // These open the pending formatting elements again, on top.
             "area" | "br" | "embed" | "img" | "image" | "keygen" | "wbr" => {
-                self.reopened_under = Some(self.open.len());
+                self.reopen_at_top();
                 ControlFlow::Continue(())
             }
             "param" | "source" | "track" => ControlFlow::Continue(()),
             "input" => {
                 self.close_in_scope("select", SCOPE);
-                self.reopened_under = Some(self.open.len());
+                self.reopen_at_top();
                 ControlFlow::Continue(())
             }
             "hr" => {
@@ -1118,6 +1220,7 @@ impl Depth {
             "textarea" | "iframe" | "noembed" | "noscript" => self.raw(name, Text::Raw),
             "xmp" => {
                 self.close_p();
+                self.reopen_at_top();
                 self.raw(name, Text::Raw)
             }
             "select" => {
@@ -1180,7 +1283,10 @@ impl Depth {
                 }
             }
             _ if formatting(name) => self.adopt(name),
-            "br" | "body" | "html" => {}
+            // html5ever reads `</br>` as `<br>`, which opens the pending
+            // formatting elements again, on top.
+            "br" => self.reopen_at_top(),
+            "body" | "html" => {}
             "template" => self.template_end(),
             _ => self.close_generic(name),
         }
@@ -1214,12 +1320,32 @@ impl Depth {
             return;
         }
         self.generate_implied_end(None);
-        if index.saturating_add(1) == self.open.len() {
+        // html5ever removes just the form. Pending formatting elements it
+        // opened again inside the form, on top or under a child, stay open
+        // where they are, so the form's level stays, as an element no tag
+        // closes by name, standing for them (review of #1354). Text or
+        // elements after it find them open, so a next form keeps nothing.
+        let reopened_inside = self.segments.last().is_some_and(|s| s.count > 0)
+            && self.reopened.last().is_some_and(|&r| r > index);
+        if reopened_inside {
+            self.unname(index);
+        } else if index.saturating_add(1) == self.open.len() {
             self.pop();
         } else if let Some(form) = self.open.get_mut(index) {
-            // html5ever removes just the form.
             form.dead = true;
         }
+    }
+
+    /// Turns `open[index]` into an element no tag names and no class
+    /// holds: it still counts, and only a closer that pops past it, or
+    /// the end, takes it off.
+    fn unname(&mut self, index: usize) {
+        let Some(elem) = self.open.get_mut(index) else {
+            return;
+        };
+        // `last` and `last_named` skip it, and drop it from their stacks
+        // once it's on top, which keeps this constant time.
+        elem.key = String::from(UNNAMED);
     }
 
     /// Whether the list has a `name` formatting element after its last
@@ -1231,6 +1357,92 @@ impl Depth {
         let start = segment.start;
         let pending = segment.pending.get(name).is_some_and(|h| !h.is_empty());
         pending || self.last_named(name).is_some_and(|i| i >= start)
+    }
+
+    /// html5ever's `handle_misnested_a_tags`: the adoption agency for `a`,
+    /// then the latest `a` on the list after its last marker comes off the
+    /// list and out of the stack, even when the agency left it there (a
+    /// `<select>` stops it, #1359). What it holds stays open, so an open
+    /// one stays counted, inert, until a closer pops below it.
+    fn misnested_a(&mut self) {
+        let Some(start) = self.segments.last().map(|s| s.start) else {
+            return;
+        };
+        let open = self
+            .last_named("a")
+            .filter(|&i| i >= start)
+            .and_then(|i| Some((i, self.open.get(i)?.seq)));
+        let pending = self
+            .segments
+            .last()
+            .and_then(|s| s.pending.get("a"))
+            .and_then(|h| h.peek().copied());
+        self.adopt("a");
+        match (open, pending) {
+            (Some((index, seq)), p) if p.is_none_or(|(opened, _)| opened < seq) => {
+                if let Some(elem) = self.open.get_mut(index).filter(|e| e.seq == seq) {
+                    elem.entry = None;
+                    self.make_inert(index, index.saturating_add(1));
+                }
+            }
+            (_, Some(latest)) => {
+                if let Some(segment) = self.segments.last_mut() {
+                    if let Some(heap) = segment.pending.get_mut("a") {
+                        if heap.peek() == Some(&latest) {
+                            heap.pop();
+                            segment.count = segment.count.saturating_sub(1);
+                            self.pending = self.pending.saturating_sub(1);
+                            // Its copy may hold elements still open: it
+                            // counts until they close. The lowest copy
+                            // errs high.
+                            if let Some(at) = self
+                                .reopened
+                                .first()
+                                .copied()
+                                .filter(|&c| c < self.open.len())
+                            {
+                                let mut n = 1usize;
+                                while let Some(&(_, m)) =
+                                    self.removed_copies.last().filter(|&&(a, _)| a >= at)
+                                {
+                                    self.removed_copies.pop();
+                                    n = n.saturating_add(m);
+                                }
+                                self.removed_copies.push((at, n));
+                                self.removed = self.removed.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What html5ever may have popped from `open[from..]`: it stays counted
+    /// but inert. Formatting elements among them stay on the list, so if
+    /// html5ever popped them they're pending, and the next reconstruct
+    /// point opens them again: counted both ways, which errs high. So are
+    /// copies opened again among them.
+    fn popped_inert(&mut self, from: usize) {
+        self.make_inert(from, self.open.len());
+        let seq = self.seq;
+        for index in from..self.open.len() {
+            let Some(elem) = self.open.get_mut(index) else {
+                break;
+            };
+            let Some((at, id)) = elem.entry.take() else {
+                continue;
+            };
+            let key = elem.key.clone();
+            let opened = elem.seq;
+            if let Some(segment) = self.segments.get_mut(at).filter(|s| s.id == id) {
+                segment.pending.entry(key).or_default().push((opened, seq));
+                segment.count = segment.count.saturating_add(1);
+                self.pending = self.pending.saturating_add(1);
+            }
+        }
+        self.not_yet = true;
     }
 
     /// The adoption agency for `</name>` (and `<a>`, `<nobr>`), as far as the
@@ -1261,7 +1473,7 @@ impl Depth {
                     // was among what opened since the pop, so all of that
                     // stays counted but inert. `open` is in `seq` order.
                     let from = self.open.partition_point(|e| e.seq < popped);
-                    self.make_inert(from, self.open.len());
+                    self.popped_inert(from);
                     if let Some(segment) = self.segments.last_mut() {
                         if let Some(heap) = segment.pending.get_mut(name) {
                             heap.pop();
@@ -1281,7 +1493,23 @@ impl Depth {
         }
         // A special element above it is a furthest block: html5ever moves
         // things around without making the stack deeper. Leave it all open.
-        if self.last(SPECIAL).is_some_and(|s| s > index) {
+        // Each of its 8 rounds moves the clone above the next special
+        // element; past the last, the clone goes off the stack and the list
+        // with everything above that special element. Then nothing opens
+        // the clone again, and no closer finds what went with it.
+        if let Some(top) = self.last(SPECIAL).filter(|&s| s > index) {
+            let specials = self.class.get(SPECIAL).map_or(0, |stack| {
+                stack
+                    .len()
+                    .saturating_sub(stack.partition_point(|&j| j <= index))
+            });
+            if specials < 8 {
+                if let Some(elem) = self.open.get_mut(index) {
+                    elem.entry = None;
+                }
+                self.make_inert(index, index.saturating_add(1));
+                self.popped_inert(top.saturating_add(1));
+            }
             return;
         }
         // Off the list, so not pending.
@@ -1324,10 +1552,11 @@ impl Depth {
                 }
                 ControlFlow::Continue(())
             }
-            // Hidden inputs go in and out; others are foster parented.
-            // Either way nothing stays open, and not closing a select errs
-            // high.
-            "input" => ControlFlow::Continue(()),
+            // A hidden input goes in and out. Any other is foster
+            // parented by the in-body rules, which close a select open in
+            // scope: left open, it would hold what html5ever puts under the
+            // table, and an end tag closing it could close those too.
+            "input" if tag.hidden => ControlFlow::Continue(()),
             _ => self.body_start(name, tag),
         }
     }
@@ -1653,6 +1882,7 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
     let space = |b: &u8| b.is_ascii_whitespace();
     let mut tag = Tag::default();
     let mut encoding_seen = false;
+    let mut type_seen = false;
     loop {
         let mut slash = false;
         while let Some(&b) = bytes.get(i) {
@@ -1723,7 +1953,54 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
                 || value.eq_ignore_ascii_case(b"application/xhtml+xml")
                 || value.contains(&b'&');
         }
+        if name.eq_ignore_ascii_case(b"type") && !type_seen {
+            type_seen = true;
+            tag.hidden = is_hidden(value);
+        }
     }
+}
+
+/// Whether an attribute value reads `hidden`, ignoring ASCII case, once
+/// html5ever decodes its character references. No named reference stands
+/// for an ASCII letter, so only numeric ones need decoding.
+fn is_hidden(value: &[u8]) -> bool {
+    let mut letters = Vec::new();
+    let mut i = 0;
+    while let Some(&b) = value.get(i) {
+        i = i.saturating_add(1);
+        if b != b'&' || value.get(i) != Some(&b'#') {
+            letters.push(b);
+            continue;
+        }
+        let hex = value
+            .get(i.saturating_add(1))
+            .is_some_and(|b| matches!(b, b'x' | b'X'));
+        let start = i.saturating_add(if hex { 2 } else { 1 });
+        let mut end = start;
+        let mut code: u32 = 0;
+        while let Some(d) = value
+            .get(end)
+            .and_then(|&d| char::from(d).to_digit(if hex { 16 } else { 10 }))
+        {
+            code = code
+                .saturating_mul(if hex { 16 } else { 10 })
+                .saturating_add(d);
+            end = end.saturating_add(1);
+        }
+        if end == start {
+            // No digits: html5ever leaves `&#` as it is.
+            letters.push(b);
+            continue;
+        }
+        // Anything not ASCII can't spell `hidden`.
+        letters.push(u8::try_from(code).ok().filter(u8::is_ascii).unwrap_or(0));
+        i = if value.get(end) == Some(&b';') {
+            end.saturating_add(1)
+        } else {
+            end
+        };
+    }
+    letters.eq_ignore_ascii_case(b"hidden")
 }
 
 /// Whether `open[j]` is in one of the sorted, disjoint `ranges`.
@@ -1912,15 +2189,168 @@ mod tests {
         }
     }
 
+    /// `</form>` takes only the form off the stack: a `<b>` opened again
+    /// inside it, by an `<optgroup>`, an `<option>` or text, stays open as
+    /// its child, so each repeat adds two levels (review of #1354).
+    #[test]
+    fn formatting_opened_again_inside_a_form_counts() {
+        for (case, real) in [
+            ("<div><b></div><form><optgroup></form>", 101),
+            ("<div><b></div><form><option></form>", 101),
+            ("<div><b></div><form>x</form>", 100),
+            ("<div><b></div><form><span></form></span>", 101),
+        ] {
+            let html = repeat(case, 50);
+            assert_eq!(oracle(&html), real, "{case}");
+            assert!(estimate(&html) >= real, "{case}: {}", estimate(&html));
+        }
+    }
+
+    /// The `<a>` start tag takes the old `a` out of the middle of the stack
+    /// even when the adoption agency stops at a `<select>`, and what it
+    /// holds stays open (#1359). `<nobr>` has no such step: a control.
+    #[test]
+    fn a_adopted_under_a_select_counts() {
+        for (case, real) in [
+            ("<select></a><a><span>", 31),
+            ("</a><a><option><select>", 33),
+            ("<a><optgroup><select></a>", 33),
+            ("<a><table><td></a><a>", 151),
+            ("<select></nobr><nobr><span>", 5),
+        ] {
+            let html = repeat(case, 30);
+            assert_eq!(oracle(&html), real, "{case}");
+            assert!(estimate(&html) >= real, "{case}: {}", estimate(&html));
+        }
+    }
+
+    /// Cases a sweep of repeated snippets found estimating low, each for a
+    /// step the model follows now: a link's copy taken out of the middle
+    /// of the stack, a link left open under a `<select>`, copies opened
+    /// again at several places, formatting elements an adoption popped
+    /// staying on the list, and a link closed past a block in it, which
+    /// html5ever's further rounds take off the list (#1359).
+    #[test]
+    fn adoption_leftovers_count() {
+        for case in [
+            "<select></a><a><form><br></form><h1>a<h2>b<p>",
+            "<p><font>x</p><select><a>x",
+            "<h1><b>x</h1><p>x<h1>a<h2>b",
+            "<p><b>x</p><i></b><h1>a<h2>b",
+            "<a><p>x</a><xmp></xmp><span>",
+            "<a><p>x</a></p><span>",
+        ] {
+            let html = repeat(case, 300);
+            let real = oracle(&html);
+            assert!(real > 100, "{case}: {real}");
+            assert!(
+                estimate(&html) >= real,
+                "{case}: {} < {real}",
+                estimate(&html)
+            );
+        }
+        // The last round pops what sits above the last special element
+        // too, so `</annotation-xml>` finds nothing to close and `<svg>`
+        // stays open around `<xmp>` (a property test seed).
+        for case in [
+            "<font><li><annotation-xml encoding=\"text/html\"></font>x<svg></annotation-xml><xmp><ol><dt><span><div>",
+            "<b><li><span></b><svg></span><xmp><div>",
+        ] {
+            for n in [1, 30] {
+                let html = repeat(case, n);
+                let real = oracle(&html);
+                assert!(estimate(&html) >= real, "{case} x{n}: {} < {real}", estimate(&html));
+            }
+        }
+    }
+
+    /// `</br>` opens pending formatting elements again, as `<br>` does,
+    /// and the newline right after `<pre>` or `<listing>` doesn't: html5ever
+    /// drops it, and the text after it is where they open (self-review).
+    #[test]
+    fn reconstruct_points_after_a_pending_element_count() {
+        for case in [
+            "<p><b>x</p><h1></br><h2>",
+            "<p><b>x</p><pre>\n<h1>a<h2>",
+            "<p><b>x</p><pre>\r\n<h1>a<h2>",
+            "<p><b>x</p><pre>\r<h1>a<h2>",
+            "<p><b>x</p><listing>\n<h1>a<h2>",
+            "<p><b>x</p><pre>\n\n<h1>a<h2>",
+            "<p><b>x</p><pre><!---->\n<h1>a<h2>",
+        ] {
+            let html = repeat(case, 30);
+            let real = oracle(&html);
+            assert!(
+                estimate(&html) >= real,
+                "{case:?}: {} < {real}",
+                estimate(&html)
+            );
+        }
+    }
+
+    /// An `<input>` in a table closes a select open in scope, unless it's
+    /// hidden: left open, the select holds the `<math>` html5ever puts under
+    /// the table, and `</span>` closes it, so `<textarea>` reads the rest as
+    /// text (a property test seed).
+    #[test]
+    fn an_input_in_a_table_closes_the_select() {
+        for case in [
+            "<div><table><select><annotation-xml encoding=\"text/html\"><input><math></annotation-xml><textarea><span><td><span>",
+            "<table><select><span><input><math></span><textarea><span><td><span>",
+            "<table><select><span><input type=hidden><div>",
+            "<table><select><span><input type=h&#x69;dden><div>",
+            "<table><select><span><input type=hidde><div>",
+            "<table><select><span><input type=hidden type=text><div>",
+        ] {
+            assert!(estimate(case) >= oracle(case), "{case}: {} < {}", estimate(case), oracle(case));
+            let html = repeat(case, 30);
+            assert!(estimate(&html) >= oracle(&html), "{case} x30: {} < {}", estimate(&html), oracle(&html));
+        }
+    }
+
     /// Pending formatting elements opened again under an element stay
     /// under it, so the elements in it still close each other (review of
-    /// #1322): a thousand options in a select stay shallow.
+    /// #1322): 2,000 options in a select stay shallow, also when each
+    /// holds a `<br>`, an `<img>` or a closed `<span>` (review of #1354),
+    /// and so do 2,000 headings or list items after the paragraph.
     #[test]
     fn formatting_opened_again_underneath_stays_shallow() {
         for (case, depth) in [("<p><font>x</p><select>", 4), ("<p><b>x</p><div>", 4)] {
-            let html = format!("{case}{}", repeat("<option>a", 2_000));
-            assert!(oracle(&html) <= depth, "{case}: {}", oracle(&html));
-            assert!(estimate(&html) <= depth, "{case}: {}", estimate(&html));
+            for option in [
+                "<option>a",
+                "<option>a<br>",
+                "<option>a<img>",
+                "<option><span>a</span>",
+            ] {
+                let html = format!("{case}{}", repeat(option, 2_000));
+                assert!(oracle(&html) <= depth, "{case}{option}: {}", oracle(&html));
+                assert!(
+                    estimate(&html) <= depth,
+                    "{case}{option}: {}",
+                    estimate(&html)
+                );
+            }
+        }
+        for (item, real) in [("<h1>a", 3), ("<li>a", 2)] {
+            let html = format!("<p><font>x</p>{}", repeat(item, 2_000));
+            assert_eq!(oracle(&html), real, "{item}");
+            assert!(estimate(&html) <= 4, "{item}: {}", estimate(&html));
+        }
+    }
+
+    /// Forms after the first find the copy of the pending `<b>` already
+    /// open, so those `</form>` closes leave nothing behind (#1359 spec).
+    #[test]
+    fn forms_after_pending_formatting_stay_shallow() {
+        for (case, form) in [
+            ("<p><b>x</p>", "<form></form>"),
+            ("<p><b></p>", "<form>x</form>"),
+            ("<p><font>x</p>", "<form><input></form>"),
+            ("<p><font>x</p>", "<form>a</form>"),
+        ] {
+            let html = format!("{case}{}", repeat(form, 2_000));
+            assert!(oracle(&html) <= 3, "{case}{form}: {}", oracle(&html));
+            assert!(estimate(&html) <= 4, "{case}{form}: {}", estimate(&html));
         }
     }
 
@@ -2137,6 +2567,9 @@ mod tests {
         "</ul>",
         "<ol>",
         "<pre>",
+        "</br>",
+        "<pre>\n",
+        "<listing>\n",
         "<template>",
         "</template>",
         "<object>",
@@ -2172,8 +2605,14 @@ mod tests {
         "<br>",
         "<hr>",
         "<input>",
+        "<input type=hidden>",
+        "<input type=h&#105;dden>",
         "<g/>",
         "x",
+        " ",
+        "a<1",
+        "<font>",
+        "</nobr>",
         "<!--c-->",
         "<![CDATA[>",
         "]]>",
