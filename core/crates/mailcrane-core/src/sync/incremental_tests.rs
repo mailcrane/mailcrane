@@ -1641,3 +1641,62 @@ async fn a_failed_sync_record_doesnt_fail_the_sync() {
     assert_eq!(report.new, 3);
     assert_eq!(store.list_uids(folder).expect("uids").len(), 3);
 }
+
+/// A hostile server's many VANISHED ranges against a large folder (#1328):
+/// matching each stored UID against each range was stored × ranges.
+#[test]
+fn in_ranges_matches_many_ranges_quickly() {
+    use std::collections::HashSet;
+    let stored: Vec<u32> = (1..=100_000).collect();
+    // Every odd UID up to 199,999 as its own range, newest first: half lie
+    // above every stored UID.
+    let odd: Vec<u32> = (1..=199_999).rev().step_by(2).collect();
+    let mut ranges: Vec<(u32, u32)> = odd.iter().map(|&u| (u, u)).collect();
+    ranges.extend([(10, 20), (15, 30), (u32::MAX - 1, u32::MAX)]);
+    ranges.extend(std::iter::repeat_n((7, 7), 1_000));
+    // The oracle expands the ranges the test made itself.
+    let mut wanted: HashSet<u32> = odd.iter().copied().collect();
+    wanted.extend(10..=30);
+    wanted.extend([u32::MAX - 1, u32::MAX, 7]);
+    let mut expected: Vec<u32> = stored
+        .iter()
+        .copied()
+        .filter(|u| wanted.contains(u))
+        .collect();
+    expected.sort_unstable();
+
+    let started = std::time::Instant::now();
+    let got = super::in_ranges(&stored, &ranges);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn in_ranges_edge_cases() {
+    use super::in_ranges;
+    assert!(in_ranges(&[], &[]).is_empty());
+    assert!(in_ranges(&[], &[(1, 5)]).is_empty());
+    assert!(in_ranges(&[1, 2, 3], &[]).is_empty());
+    // The whole UID space.
+    assert_eq!(
+        in_ranges(&[1, 9, u32::MAX], &[(1, u32::MAX)]),
+        [1, 9, u32::MAX]
+    );
+    // Touching ranges, given out of order.
+    assert_eq!(in_ranges(&[1, 2, 3, 4, 5], &[(3, 4), (1, 2)]), [1, 2, 3, 4]);
+    // Nested and overlapping ranges.
+    assert_eq!(
+        in_ranges(&[1, 5, 6, 10, 11, 20, 21], &[(5, 20), (6, 10), (18, 21)]),
+        [5, 6, 10, 11, 20, 21]
+    );
+    // A gap between ranges, and UIDs either side of all of them.
+    assert_eq!(in_ranges(&[1, 4, 6, 9], &[(2, 4), (7, 8)]), [4]);
+    // A range given high to low still counts.
+    assert_eq!(in_ranges(&[3, 4, 5], &[(5, 4)]), [4, 5]);
+    // Stored order is kept, duplicates too.
+    assert_eq!(in_ranges(&[9, 2, 9, 30], &[(1, 10)]), [9, 2, 9]);
+}
