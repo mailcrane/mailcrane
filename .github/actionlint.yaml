@@ -1,0 +1,10 @@
+# actionlint configuration (#1201). Read by ci.yml's changes job and by prepush when actionlint is on PATH.
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      # Single quotes that keep $ from expanding are the point in jq filters, GraphQL queries and
+      # literal text, which these run: blocks are full of.
+      - 'shellcheck reported issue in this script: SC2016:.+'
+      # Functions called only through another function's arguments (the queue gate's
+      # `fetch OUT entries`), which shellcheck can't follow.
+      - 'shellcheck reported issue in this script: SC2329:.+'

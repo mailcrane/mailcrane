@@ -264,7 +264,7 @@ jobs:
       # status, schedule or workflow_run event runs only from main's copy, so its PR can't try it.
       # actionlint at a pinned version, its download checked against the SHA-256 GitHub lists for that
       # release asset, lints every file in .github/workflows when one changed, with the runner's
-      # shellcheck on run: blocks. Each finding is an error annotation on its line, which ci-ok's summary
+      # shellcheck on run: blocks (.github/actionlint.yaml lists the codes it leaves out). Each finding is an error annotation on its line, which ci-ok's summary
       # quotes. First a canary: the fixture's toLower() must fail, or the check itself is broken.
       - name: Workflow files pass actionlint
         if: steps.pick.outputs.actionlint == 'true'
@@ -1188,7 +1188,8 @@ jobs:
           if [ -n "$first" ] && [ -n "$failed_check" ]; then
             notes=$(gh api "repos/$REPO/check-runs/$failed_check/annotations?per_page=100" \
               --jq '[.[] | select(.annotation_level == "failure" and (.message | test("^Process completed with exit code") | not))
-                | "- `\(.path):\(.start_line)`: \(.message | gsub("[`\r\n]+"; " ") | .[0:300])"] | .[0:5] | .[]') \
+                | . as $a | ($a.message | gsub("[`\r\n]+"; " ") | .[0:300]) as $m
+                | if ($m | startswith($a.path + ":")) then "- \($m)" else "- `\($a.path):\($a.start_line)`: \($m)" end] | .[0:5] | .[]') \
               || { echo "::warning::Couldn't read the failed job's annotations."; notes=""; }
           fi
           if [ -n "$notes" ]; then

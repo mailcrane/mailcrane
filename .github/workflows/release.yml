@@ -308,14 +308,14 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          files="mailcrane-$VERSION.apk mailcrane-$VERSION-arm64-v8a.apk mailcrane-$VERSION-x86_64.apk mailcrane-$VERSION.aab SHA256SUMS"
+          files=("mailcrane-$VERSION.apk" "mailcrane-$VERSION-arm64-v8a.apk" "mailcrane-$VERSION-x86_64.apk" "mailcrane-$VERSION.aab" SHA256SUMS)
           if gh release view "$TAG" > /dev/null 2>&1; then
             # A re-run: replace the files, keep the text a maintainer may have edited.
-            gh release upload "$TAG" $files --clobber
+            gh release upload "$TAG" "${files[@]}" --clobber
           else
-            pre=""
-            case "$TAG" in *-*) pre="--prerelease" ;; esac
-            gh release create "$TAG" $files --draft --verify-tag $pre \
+            pre=()
+            case "$TAG" in *-*) pre=(--prerelease) ;; esac
+            gh release create "$TAG" "${files[@]}" --draft --verify-tag "${pre[@]}" \
               --title "Mailcrane $VERSION" --notes-file release-notes.md
           fi
           echo "Draft release: $(gh release view "$TAG" --json url --jq .url)"
