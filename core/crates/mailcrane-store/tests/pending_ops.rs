@@ -1720,3 +1720,118 @@ fn every_reader_agrees_on_a_hidden_copy() -> R {
     );
     Ok(())
 }
+
+/// A row of message `<1@example.org>` arriving in `folder` with `uid`.
+fn copy_arrives(f: &Fixture, folder: FolderId, uid: u32) -> Result<MessageId, StoreError> {
+    let mut h = header(folder, uid);
+    h.message_id_header = Some("<1@example.org>".into());
+    f.store.upsert_message_header(&h)
+}
+
+/// #1156 review: a set on one copy still shows on the other copies, as before: the user hid it
+/// nowhere.
+#[test]
+fn a_set_reaches_the_other_copies() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let f = fixture(Store::open_in_memory()?)?;
+    let archive_copy = copy_arrives(&f, f.archive, 1)?;
+    f.store
+        .set_local_colour(f.inbox, &[f.messages[0]], Work, true)?;
+    assert!(shows(&f.store, archive_copy, Work)?);
+    Ok(())
+}
+
+/// #1156 review: a move carries the hide with the copy, so a colour cleared on it stays cleared
+/// in the destination.
+#[test]
+fn a_moved_copy_keeps_its_hide() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    let moved = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Move,
+            f.inbox,
+            Some(projects),
+            &[inbox_copy],
+            101,
+        )?
+        .ok_or("queued")?;
+    f.store.complete_op(moved, true)?;
+    let there = copy_arrives(&f, projects, 4)?;
+    assert!(!shows(&f.store, there, Work)?, "cleared, and moved");
+    assert!(shows(&f.store, archive_copy.message_id, Work)?);
+    Ok(())
+}
+
+/// #1156 review: once the last copy that showed the colour is expunged, the shared copy drops
+/// it, so it can't come back on a copy that arrives elsewhere.
+#[test]
+fn a_cleared_colour_doesnt_come_back_when_its_last_showing_copy_goes() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store
+        .apply_remote_changes(f.archive, &[archive_copy.uid], &[])?;
+    let elsewhere = copy_arrives(&f, projects, 5)?;
+    assert!(!shows(&f.store, elsewhere, Work)?);
+    Ok(())
+}
+
+/// #1156 review: the same when the other copy's own delete was queued before the clear.
+#[test]
+fn a_clear_after_a_queued_delete_of_the_other_copy_settles_on_expunge() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    let projects = f.store.upsert_folder(&folder(f.account, "Projects"))?;
+    let gone = f
+        .store
+        .queue_op(
+            f.account,
+            OpKind::Expunge,
+            f.archive,
+            None,
+            &[archive_copy],
+            100,
+        )?
+        .ok_or("queued")?;
+    clear_work(&f, f.inbox, inbox_copy, 101)?;
+    f.store.complete_op(gone, true)?;
+    let elsewhere = copy_arrives(&f, projects, 6)?;
+    assert!(!shows(&f.store, elsewhere, Work)?);
+    Ok(())
+}
+
+/// #1156 review: an expunge forgets only the hides of the rows it removed; a message not
+/// loaded since a folder reset keeps its hide.
+#[test]
+fn an_unrelated_expunge_keeps_the_hide_of_an_unloaded_copy() -> R {
+    use mailcrane_store::ColourLabel::Work;
+    let (f, inbox_copy, _archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    f.store.delete_message_row(inbox_copy.message_id)?;
+    f.store.apply_remote_changes(f.inbox, &[2], &[])?;
+    let back = copy_arrives(&f, f.inbox, 9)?;
+    assert!(!shows(&f.store, back, Work)?, "still hidden");
+    Ok(())
+}
+
+/// #1156 review: a copy whose folder hides the colour isn't one that must read it (P4), so the
+/// copies that show it can still be proven.
+#[test]
+fn a_hidden_copy_isnt_a_candidate_member() -> R {
+    let (f, inbox_copy, archive_copy) = two_copies_showing_work()?;
+    clear_work(&f, f.inbox, inbox_copy, 100)?;
+    let c = f.store.kept_colour_candidates(f.archive)?;
+    let rows: Vec<MessageId> = c
+        .iter()
+        .flat_map(|c| c.rows.iter().map(|r| r.message_id))
+        .collect();
+    assert!(!rows.contains(&inbox_copy.message_id), "{c:?}");
+    let _ = archive_copy;
+    Ok(())
+}

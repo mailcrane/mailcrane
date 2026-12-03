@@ -7,8 +7,8 @@
 //! - **I1** a colour the user set is shown until the user clears it, an Undo or refusal takes it
 //!   back, or another client changes it;
 //! - **I2** a copy kept on this device disappears in a sync only on proof: the server holds the
-//!   label for good on every row of that copy (P1, P4), the connection that kept it has ended
-//!   (P2), and nothing is queued or owed for those rows (P3);
+//!   label for good on every row of that copy whose folder doesn't hide it (P1, P4, #1156), the
+//!   connection that kept it has ended (P2), and nothing is queued or owed for those rows (P3);
 //! - **I3** an upgrade keeps every copy (I2 then covers every later drop);
 //! - **I4** liveness: after two later full syncs, a copy the server holds for good on every row is
 //!   gone, and a remote clear then shows;
@@ -638,6 +638,13 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                 (r, l, k, s)
             })
             .collect();
+        // #1156: the rows whose folder hides a label of the shared copy (kept, not shown there):
+        // the user cleared it there, so they aren't rows that must read it (P4).
+        let hid_before: BTreeSet<(usize, usize)> = kept_before
+            .iter()
+            .filter(|(r, l, k, _)| *k && *r < 2 && !h.kept_on_row(*r, *l))
+            .map(|(r, l, _, _)| (*r, *l))
+            .collect();
         match step.clone() {
             Step::LocalSet(row, label) | Step::LocalClear(row, label) => {
                 let on = matches!(step, Step::LocalSet(..));
@@ -779,7 +786,10 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
         if let Step::Sync(..) = step {
             for (r, l, was, session) in &kept_before {
                 if *was && !h.kept(*r, *l).0 {
-                    for g in group(*r) {
+                    for g in group(*r)
+                        .into_iter()
+                        .filter(|g| !hid_before.contains(&(*g, *l)))
+                    {
                         prop_assert!(
                             h.server_has(g, *l).await,
                             "I2/P1+P4: step {i} {step:?} dropped label {l} of row {r}'s copy, but the server doesn't hold it for good on row {g}"
