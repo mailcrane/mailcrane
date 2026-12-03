@@ -13,5 +13,5 @@ Our winter sale starts today.
 --alt
 Content-Type: text/html; charset=utf-8
 
-<html><body><img src="https://img.example.net/sale.png" alt=""></body></html>
+<html><body><img src="https://img.example.net/sale.png" alt="">&zwnj;&nbsp;&zwnj;&nbsp;&#847;</body></html>
 --alt--

@@ -4,15 +4,29 @@
 pub const SNIPPET_CHARS: usize = 200;
 
 /// The first [`SNIPPET_CHARS`] characters of `text`, with every run of
-/// whitespace (and control characters) collapsed to one space.
+/// whitespace (and control characters) collapsed to one space. The
+/// invisible characters bulk mail pads its preheader with
+/// ([`is_padding`]) are left out, so they never fill the preview or make
+/// an empty one look full (#1277 review); a zero-width non-joiner between
+/// two letters, where Persian and other scripts need it, is kept.
 pub fn snippet(text: &str) -> String {
     let mut out = String::new();
     let mut count: usize = 0;
     let mut pending_space = false;
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         if c.is_whitespace() || c.is_control() {
             pending_space = !out.is_empty();
             continue;
+        }
+        if is_padding(c) {
+            let joins_letters = c == '\u{200c}'
+                && !pending_space
+                && out.chars().next_back().is_some_and(char::is_alphabetic)
+                && chars.peek().is_some_and(|n| n.is_alphabetic());
+            if !joins_letters {
+                continue;
+            }
         }
         if pending_space {
             // Only with room for a character after it, so the snippet
@@ -31,6 +45,18 @@ pub fn snippet(text: &str) -> String {
         count += 1;
     }
     out
+}
+
+/// Characters that draw nothing and that preheader padding is made of
+/// (`&zwnj;&nbsp;`, `&#847;`, `&shy;` repeated): soft hyphen, combining
+/// grapheme joiner, zero-width space and non-joiner, word joiner and BOM.
+/// Not the zero-width joiner or variation selectors, which emoji need, nor
+/// bidi controls, which right-to-left text needs.
+fn is_padding(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{34f}' | '\u{200b}' | '\u{200c}' | '\u{2060}' | '\u{feff}'
+    )
 }
 
 /// Whether `text` is an HTML document rather than plain text: after any
@@ -670,6 +696,27 @@ fn tidy_lines(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1277 review: preheader padding never fills the snippet, and padding
+    /// alone gives an empty one; a non-joiner inside a word, emoji joiners
+    /// and bidi controls are kept.
+    #[test]
+    fn preheader_padding_is_left_out_of_the_snippet() {
+        let padding = "\u{200c}\u{a0}\u{34f}\u{ad}\u{200b}\u{2060}\u{feff}".repeat(60);
+        assert_eq!(snippet(&format!("Sale!{padding}Hi Ann")), "Sale! Hi Ann");
+        assert_eq!(snippet(&padding), "");
+        assert_eq!(
+            html_snippet("<div>&zwnj;&nbsp;&#847;&shy;&zwnj;&nbsp;</div><p>Body</p>"),
+            "Body"
+        );
+        assert_eq!(snippet("می\u{200c}خواهم"), "می\u{200c}خواهم");
+        assert_eq!(snippet("a \u{200c}b"), "a b");
+        assert_eq!(
+            snippet("\u{1f469}\u{200d}\u{1f4bb} \u{2764}\u{fe0f}"),
+            "\u{1f469}\u{200d}\u{1f4bb} \u{2764}\u{fe0f}"
+        );
+        assert_eq!(snippet("\u{2067}שלום\u{2069}"), "\u{2067}שלום\u{2069}");
+    }
 
     /// #1232: only a body that starts as an HTML document counts as HTML.
     #[test]

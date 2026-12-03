@@ -163,7 +163,9 @@ pub fn parse_message(raw: &[u8]) -> Result<ParsedMessage, MimeError> {
     // comes from it too: a `text/plain` alternative that says something
     // else, such as an unfilled `{{MailBody}}` placeholder, never reaches
     // the list (#1277). An HTML part with no text (one image) falls back
-    // to the plain part below.
+    // to the plain part below. Like an HTML-only message's, the snippet
+    // holds text the sanitiser hides (`display:none`, so a preheader):
+    // `html_to_lines` drops only head, style, script and template content.
     let html_snippet = html_lines
         .as_deref()
         .map(snippet::snippet)

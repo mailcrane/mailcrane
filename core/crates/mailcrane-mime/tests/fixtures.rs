@@ -424,8 +424,8 @@ fn a_placeholder_in_every_part_is_kept() -> R {
     Ok(())
 }
 
-/// #1277: an HTML part with no text (one image) falls back to the plain
-/// part's text, rather than an empty preview.
+/// #1277: an HTML part with no text (one image and preheader padding)
+/// falls back to the plain part's text, rather than an empty preview.
 #[test]
 fn an_html_part_with_no_text_falls_back_to_the_plain_part() -> R {
     let m = load("placeholder-image-only-html.eml")?;
