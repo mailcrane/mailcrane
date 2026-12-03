@@ -71,5 +71,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "ics_parse"
+path = "fuzz_targets/ics_parse.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

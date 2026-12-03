@@ -14,6 +14,7 @@ target for 10 minutes and keeps the corpus between runs.
 | `address_list` | `mailcrane_mime::parse_address_list` and `split_address_list`, on the input as lossy UTF-8 | `tests/fixtures/address/*.txt` |
 | `sieve_response` | `mailcrane_sieve::parse_response`, over a stream of responses | `tests/fixtures/sieve/*.sieve` |
 | `pgp_key_parse` | `mailcrane_pgp::parse_keys`, then each key's info, armored export and a merge with itself | `tests/fixtures/pgp/*.asc` |
+| `ics_parse` | `mailcrane_mime::calendar::method_of` and `parse_invite`, then `reply_ics` for the first attendee | `tests/fixtures/calendar/*.ics` |
 
 ## Running a target
 

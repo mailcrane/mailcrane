@@ -196,6 +196,12 @@ impl Invite {
             .iter()
             .find(|a| a.address.eq_ignore_ascii_case(email.trim()))
     }
+
+    /// The RECURRENCE-ID line as written, for an invite about one
+    /// occurrence: with the UID, it names what a reply answers.
+    pub fn recurrence_id(&self) -> Option<&str> {
+        self.recurrence_id_line.as_deref()
+    }
 }
 
 /// A component and what's inside it.
@@ -273,10 +279,11 @@ pub(crate) fn read_calendar(bytes: &[u8]) -> Result<Component, CalendarError> {
                     None => return Ok(done),
                 }
             }
-            _ => match stack.last_mut() {
-                Some(current) => current.props.push(prop),
-                None => {}
-            },
+            _ => {
+                if let Some(current) = stack.last_mut() {
+                    current.props.push(prop);
+                }
+            }
         }
     }
     if stack.is_empty() {

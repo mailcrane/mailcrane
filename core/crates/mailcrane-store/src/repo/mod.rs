@@ -6,6 +6,7 @@ mod contacts;
 mod drafts;
 mod flags_owed;
 mod folders;
+mod invite_replies;
 mod jmap;
 mod messages;
 mod notify;
@@ -27,6 +28,7 @@ pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, ServerCopy,
     MAX_DRAFT_ATTACHMENT_BYTES,
 };
+pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use jmap::{JmapRow, JmapUpserted, Protocol};
 pub use notify::NewMail;
 pub use outbox::{
