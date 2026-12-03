@@ -121,7 +121,12 @@ fn yearly_rule(rule: &str, start: LocalDateTime) -> Option<YearlyRule> {
                 let (ordinal, code) = (value.get(..split)?, value.get(split..)?);
                 let ordinal = match ordinal {
                     "" => None,
-                    o => Some(o.trim_start_matches('+').parse::<i8>().ok().filter(|n| *n != 0 && n.abs() <= 5)?),
+                    o => Some(
+                        o.trim_start_matches('+')
+                            .parse::<i8>()
+                            .ok()
+                            .filter(|n| *n != 0 && n.abs() <= 5)?,
+                    ),
                 };
                 byday = Some((ordinal, weekday_code(code)?));
             }
@@ -130,13 +135,24 @@ fn yearly_rule(rule: &str, start: LocalDateTime) -> Option<YearlyRule> {
                     monthdays.push(d.trim().parse().ok().filter(|d| (1..=31).contains(d))?);
                 }
             }
-            "BYSETPOS" => setpos = Some(value.parse().ok().filter(|n: &i8| *n != 0 && n.abs() <= 5)?),
+            "BYSETPOS" => {
+                setpos = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|n: &i8| *n != 0 && n.abs() <= 5)?,
+                )
+            }
             "UNTIL" => {
                 let v = value.trim_end_matches(['Z', 'z']);
-                until = Some(
-                    LocalDateTime::parse(v)
-                        .or_else(|| Date::parse(v).map(|date| LocalDateTime { date, hour: 23, minute: 59, second: 59 }))?,
-                );
+                until = Some(LocalDateTime::parse(v).or_else(|| {
+                    Date::parse(v).map(|date| LocalDateTime {
+                        date,
+                        hour: 23,
+                        minute: 59,
+                        second: 59,
+                    })
+                })?);
             }
             "COUNT" => count = Some(value.parse().ok()?),
             "WKST" => {}
@@ -179,9 +195,9 @@ fn day_in(year: u16, month: u8, rule: &DayRule) -> Option<Date> {
         DayRule::WeekdayIn(wd, days) => {
             let mut sorted: Vec<u8> = days.iter().copied().filter(|d| *d <= dim).collect();
             sorted.sort_unstable();
-            sorted
-                .into_iter()
-                .find(|d| Date::new(i64::from(year), month, *d).is_some_and(|date| date.weekday() == *wd))?
+            sorted.into_iter().find(|d| {
+                Date::new(i64::from(year), month, *d).is_some_and(|date| date.weekday() == *wd)
+            })?
         }
     };
     Date::new(i64::from(year), month, day)

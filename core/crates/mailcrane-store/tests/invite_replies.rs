@@ -69,12 +69,21 @@ fn a_reply_goes_pending_then_sent() -> R {
     assert!(store.get_outbox(id)?.is_some());
 
     assert!(store.claim_outbox(id)?);
-    assert_eq!(store.invite_reply(&k)?.map(|r| r.state), Some(InviteReplyState::Pending));
+    assert_eq!(
+        store.invite_reply(&k)?.map(|r| r.state),
+        Some(InviteReplyState::Pending)
+    );
     store.outbox_sent(id, &[], NOW + 1)?;
-    assert_eq!(store.invite_reply(&k)?.map(|r| r.state), Some(InviteReplyState::Sent));
+    assert_eq!(
+        store.invite_reply(&k)?.map(|r| r.state),
+        Some(InviteReplyState::Sent)
+    );
     // Clearing the sent message from the outbox keeps the answer.
     let _ = store.take_outbox(id)?;
-    assert_eq!(store.invite_reply(&k)?.map(|r| r.state), Some(InviteReplyState::Sent));
+    assert_eq!(
+        store.invite_reply(&k)?.map(|r| r.state),
+        Some(InviteReplyState::Sent)
+    );
     Ok(())
 }
 
@@ -85,9 +94,15 @@ fn a_failed_reply_can_be_answered_again_and_a_retry_is_pending() -> R {
     let id = store.insert_invite_reply(&k, 0, InviteAnswer::Declined, &reply(account), NOW)?;
     assert!(store.claim_outbox(id)?);
     store.outbox_failed(id, 3, "rejected")?;
-    assert_eq!(store.invite_reply(&k)?.map(|r| r.state), Some(InviteReplyState::Failed));
+    assert_eq!(
+        store.invite_reply(&k)?.map(|r| r.state),
+        Some(InviteReplyState::Failed)
+    );
     assert!(store.requeue_outbox(id, NOW + 5)?);
-    assert_eq!(store.invite_reply(&k)?.map(|r| r.state), Some(InviteReplyState::Pending));
+    assert_eq!(
+        store.invite_reply(&k)?.map(|r| r.state),
+        Some(InviteReplyState::Pending)
+    );
 
     // A new answer replaces the old one.
     let again = store.insert_invite_reply(&k, 0, InviteAnswer::Tentative, &reply(account), NOW)?;
@@ -99,7 +114,10 @@ fn a_failed_reply_can_be_answered_again_and_a_retry_is_pending() -> R {
     // The old message going through no longer moves the new answer.
     assert!(store.claim_outbox(id)?);
     store.outbox_sent(id, &[], NOW + 6)?;
-    assert_eq!(store.invite_reply(&k)?.map(|r| r.state), Some(InviteReplyState::Pending));
+    assert_eq!(
+        store.invite_reply(&k)?.map(|r| r.state),
+        Some(InviteReplyState::Pending)
+    );
     Ok(())
 }
 
@@ -123,8 +141,14 @@ fn occurrences_are_answered_apart() -> R {
     };
     store.insert_invite_reply(&whole, 1, InviteAnswer::Accepted, &reply(account), NOW)?;
     store.insert_invite_reply(&one, 1, InviteAnswer::Declined, &reply(account), NOW)?;
-    assert_eq!(store.invite_reply(&whole)?.map(|r| r.answer), Some(InviteAnswer::Accepted));
-    assert_eq!(store.invite_reply(&one)?.map(|r| r.answer), Some(InviteAnswer::Declined));
+    assert_eq!(
+        store.invite_reply(&whole)?.map(|r| r.answer),
+        Some(InviteAnswer::Accepted)
+    );
+    assert_eq!(
+        store.invite_reply(&one)?.map(|r| r.answer),
+        Some(InviteAnswer::Declined)
+    );
     Ok(())
 }
 

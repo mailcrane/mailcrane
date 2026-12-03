@@ -112,9 +112,20 @@ fn accept_sends_an_imip_reply_to_the_organizer() {
     // the Content-Type, the same UID, only the replying ATTENDEE.
     let mut s = Setup::new("alice@example.org");
     let m = s.deliver(&fixture("invite-request.eml"));
-    let id = reply(&s.store, m, InviteAnswer::Accepted, "Accepted: Team sync", 0, NOW)
-        .expect("queued");
-    let out = s.store.get_outbox(id).expect("store").expect("in the outbox");
+    let id = reply(
+        &s.store,
+        m,
+        InviteAnswer::Accepted,
+        "Accepted: Team sync",
+        0,
+        NOW,
+    )
+    .expect("queued");
+    let out = s
+        .store
+        .get_outbox(id)
+        .expect("store")
+        .expect("in the outbox");
     assert_eq!(out.envelope_to, ["olga@example.com"]);
     assert_eq!(out.fields.subject, "Accepted: Team sync");
     assert_eq!(
@@ -156,7 +167,10 @@ fn every_answer_sets_its_partstat() {
         let m = s.deliver(&fixture("invite-request.eml"));
         let id = reply(&s.store, m, answer, "Answer", 0, NOW).expect("queued");
         let out = s.store.get_outbox(id).expect("store").expect("queued");
-        let r = parse_message(&out.raw).expect("parses").invite.expect("reply");
+        let r = parse_message(&out.raw)
+            .expect("parses")
+            .invite
+            .expect("reply");
         assert_eq!(r.attendees[0].partstat, want);
     }
 }
@@ -214,7 +228,10 @@ fn a_sent_reply_shows_until_the_organizer_updates_the_invite() {
     assert!(s.store.claim_outbox(id).expect("claim"));
     s.store.outbox_sent(id, &[], NOW).expect("sent");
     let state = s.state(m);
-    assert_eq!(state.my_answer.map(|a| a.state), Some(InviteReplyState::Sent));
+    assert_eq!(
+        state.my_answer.map(|a| a.state),
+        Some(InviteReplyState::Sent)
+    );
     assert!(!state.can_reply);
 
     // The organizer sends SEQUENCE:1: the buttons come back.
@@ -233,12 +250,22 @@ fn a_sent_reply_shows_until_the_organizer_updates_the_invite() {
 fn undo_takes_the_reply_back_and_never_makes_a_draft() {
     let mut s = Setup::new("alice@example.org");
     let m = s.deliver(&fixture("invite-request.eml"));
-    let id = reply(&s.store, m, InviteAnswer::Accepted, "Accepted", NOW + 10, NOW)
-        .expect("queued");
+    let id = reply(
+        &s.store,
+        m,
+        InviteAnswer::Accepted,
+        "Accepted",
+        NOW + 10,
+        NOW,
+    )
+    .expect("queued");
     // The plain undo send refuses: the reply has no draft to go back to,
     // and stays queued.
     let err = crate::outbox::undo_send(&s.store, id, NOW).expect_err("no draft");
-    assert!(matches!(err, crate::outbox::OutboxError::NotFound), "{err:?}");
+    assert!(
+        matches!(err, crate::outbox::OutboxError::NotFound),
+        "{err:?}"
+    );
     assert_eq!(
         s.store.get_outbox(id).expect("store").map(|o| o.state),
         Some(OutboxState::Queued)
@@ -255,7 +282,10 @@ fn undo_takes_the_reply_back_and_never_makes_a_draft() {
 
 #[test]
 fn the_reply_text_is_one_short_line() {
-    let long = format!("Accepted:\r\nBcc: x@example.net \u{202E}{}", "a".repeat(400));
+    let long = format!(
+        "Accepted:\r\nBcc: x@example.net \u{202E}{}",
+        "a".repeat(400)
+    );
     let line = one_line(&long);
     assert!(!line.contains('\r') && !line.contains('\n'));
     assert!(!line.chars().any(mailcrane_mime::is_bidi_control));

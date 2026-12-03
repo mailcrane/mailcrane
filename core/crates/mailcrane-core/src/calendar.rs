@@ -13,8 +13,8 @@
 use mailcrane_mime::calendar::{reply_ics, Invite, Method, PartStat, ReplyEvent};
 use mailcrane_mime::{parse_message, CalendarPart};
 use mailcrane_store::{
-    AccountId, InviteAnswer, InviteKey, InviteReply, InviteReplyState, MessageId,
-    NewOutboxMessage, OutboxId, Store, StoreError,
+    AccountId, InviteAnswer, InviteKey, InviteReply, InviteReplyState, MessageId, NewOutboxMessage,
+    OutboxId, Store, StoreError,
 };
 
 use crate::compose::{build_with_calendar, ComposeDraft, SendError};
@@ -124,7 +124,8 @@ pub fn reply(
     not_before: i64,
     now: i64,
 ) -> Result<OutboxId, InviteError> {
-    let (account, own_email, invite, message_id) = load(store, message)?.ok_or(InviteError::NotFound)?;
+    let (account, own_email, invite, message_id) =
+        load(store, message)?.ok_or(InviteError::NotFound)?;
     if !answerable(&invite) {
         return Err(InviteError::NotAnswerable);
     }

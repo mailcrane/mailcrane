@@ -541,14 +541,20 @@ fn calendar_part_goes_last_in_an_alternative() {
     assert_wire_format(&bytes);
     let t = text(&bytes);
     assert!(t.contains("Content-Type: multipart/alternative;"));
-    assert!(t.contains("text/calendar; charset=utf-8; method=REPLYXEVIL"), "method is letters only");
+    assert!(
+        t.contains("text/calendar; charset=utf-8; method=REPLYXEVIL"),
+        "method is letters only"
+    );
     assert!(!t.contains("X-Evil:"));
     let plain_at = t.find("text/plain").expect("plain");
     let cal_at = t.find("text/calendar").expect("calendar");
     assert!(plain_at < cal_at);
 
     let parsed = parse_message(&bytes).expect("parses");
-    assert_eq!(parsed.text_plain.as_deref(), Some("Hello Bob,\r\nsee you at noon.\r\n"));
+    assert_eq!(
+        parsed.text_plain.as_deref(),
+        Some("Hello Bob,\r\nsee you at noon.\r\n")
+    );
     let invite = parsed.invite.expect("invite");
     assert_eq!(invite.method, crate::calendar::Method::Reply);
     assert_eq!(invite.uid, "u1@example.com");
@@ -569,7 +575,10 @@ fn calendar_part_with_rich_text_follows_the_html() {
     let html_at = t.find("text/html").expect("html");
     let cal_at = t.find("text/calendar").expect("calendar");
     assert!(html_at < cal_at);
-    assert_eq!(crate::imip_method(t.as_bytes()).ok().flatten().as_deref(), Some("REPLY"));
+    assert_eq!(
+        crate::imip_method(t.as_bytes()).ok().flatten().as_deref(),
+        Some("REPLY")
+    );
 }
 
 #[test]

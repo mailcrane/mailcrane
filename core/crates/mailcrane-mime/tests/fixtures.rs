@@ -442,9 +442,17 @@ fn cancellation_is_read() -> R {
 
 #[test]
 fn imip_method_names_the_calendar_parts_method() -> R {
-    let path = |n: &str| format!("{}/../../../tests/fixtures/mime/{n}", env!("CARGO_MANIFEST_DIR"));
+    let path = |n: &str| {
+        format!(
+            "{}/../../../tests/fixtures/mime/{n}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    };
     let request = std::fs::read(path("invite-request.eml"))?;
-    assert_eq!(mailcrane_mime::imip_method(&request)?.as_deref(), Some("REQUEST"));
+    assert_eq!(
+        mailcrane_mime::imip_method(&request)?.as_deref(),
+        Some("REQUEST")
+    );
     let attached = std::fs::read(path("invite-ics-attachment.eml"))?;
     assert_eq!(mailcrane_mime::imip_method(&attached)?, None);
     Ok(())
@@ -459,7 +467,10 @@ fn mail_without_a_calendar_has_no_invite() -> R {
 
 #[test]
 fn invite_inside_a_forwarded_message_is_not_this_messages_invite() -> R {
-    let path = format!("{}/../../../tests/fixtures/mime/invite-request.eml", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../../../tests/fixtures/mime/invite-request.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let inner = std::fs::read_to_string(path)?;
     let outer = format!(
         "From: a@example.org\r\nTo: b@example.org\r\nSubject: Fwd\r\nMIME-Version: 1.0\r\n\

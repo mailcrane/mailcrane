@@ -44,7 +44,12 @@ pub fn reply_ics(r: &ReplyEvent<'_>) -> Option<String> {
         "DTSTAMP:{:04}{:02}{:02}T{:02}{:02}{:02}Z",
         stamp.date.year, stamp.date.month, stamp.date.day, stamp.hour, stamp.minute, stamp.second
     ));
-    lines.push(participant_line("ORGANIZER", "", organizer.name.as_deref(), &organizer.address));
+    lines.push(participant_line(
+        "ORGANIZER",
+        "",
+        organizer.name.as_deref(),
+        &organizer.address,
+    ));
     lines.push(participant_line(
         "ATTENDEE",
         &format!(";PARTSTAT={}", r.answer.as_ical()),

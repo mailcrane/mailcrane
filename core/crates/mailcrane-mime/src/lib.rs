@@ -32,8 +32,7 @@ pub use address::{
 pub use bidi::{is_bidi_control, strip_bidi};
 pub use build::{
     build_message, format_date, new_message_id, AddressField, BuildError, CalendarPart,
-    OutgoingAttachment,
-    OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
+    OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::is_invisible;
 pub use filename::safe_filename;

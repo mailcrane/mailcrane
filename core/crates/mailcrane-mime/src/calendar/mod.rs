@@ -301,11 +301,11 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
     let method = Method::parse(cal.value("METHOD"));
     let events: Vec<&Component> = cal.children.iter().filter(|c| c.name == "VEVENT").collect();
     // The master event; failing that, the first changed occurrence.
-    let (event, changed_occurrence) = match events.iter().find(|e| e.prop("RECURRENCE-ID").is_none())
-    {
-        Some(master) => (*master, false),
-        None => (*events.first().ok_or(CalendarError::NoEvent)?, true),
-    };
+    let (event, changed_occurrence) =
+        match events.iter().find(|e| e.prop("RECURRENCE-ID").is_none()) {
+            Some(master) => (*master, false),
+            None => (*events.first().ok_or(CalendarError::NoEvent)?, true),
+        };
     let uid = event
         .value("UID")
         .map(|u| lines::unescape_text(u).trim().to_owned())
@@ -321,8 +321,9 @@ pub fn parse_invite(bytes: &[u8]) -> Result<Invite, CalendarError> {
     let end = match event.prop("DTEND") {
         Some(p) => event_time(p, &timezones),
         None => match (start_prop, event.value("DURATION")) {
-            (Some(p), Some(d)) => time::parse_duration(d.trim())
-                .and_then(|secs| shifted_time(p, secs, &timezones)),
+            (Some(p), Some(d)) => {
+                time::parse_duration(d.trim()).and_then(|secs| shifted_time(p, secs, &timezones))
+            }
             _ => None,
         },
     };
@@ -387,8 +388,12 @@ pub(crate) fn mailto_address(value: &str) -> Option<String> {
     // No query part, no list: one plain address.
     let addr = addr.split(['?', ',']).next()?.trim();
     let ok = addr.len() <= 254
-        && addr.split_once('@').is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
-        && !addr.chars().any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>');
+        && addr
+            .split_once('@')
+            .is_some_and(|(l, d)| !l.is_empty() && !d.is_empty())
+        && !addr
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>');
     ok.then(|| addr.to_owned())
 }
 
@@ -400,7 +405,9 @@ fn participant(p: &Property) -> Option<Participant> {
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty()),
         partstat: PartStat::parse(p.param("PARTSTAT")),
-        rsvp: p.param("RSVP").is_some_and(|r| r.eq_ignore_ascii_case("TRUE")),
+        rsvp: p
+            .param("RSVP")
+            .is_some_and(|r| r.eq_ignore_ascii_case("TRUE")),
     })
 }
 
@@ -431,9 +438,12 @@ fn looks_iana(tzid: &str) -> bool {
     let path = tzid.contains('/')
         && tzid.len() <= 64
         && tzid.starts_with(|c: char| c.is_ascii_alphabetic())
-        && tzid
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')));
+        && tzid.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        });
     plain || path
 }
 
@@ -446,7 +456,10 @@ enum RawTime {
 
 fn raw_time(p: &Property) -> Option<RawTime> {
     let value = p.value.trim();
-    let is_date = p.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE")) || value.len() == 8;
+    let is_date = p
+        .param("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        || value.len() == 8;
     if is_date {
         return Date::parse(value).map(RawTime::Day);
     }
@@ -498,11 +511,16 @@ fn event_time(p: &Property, timezones: &[&Component]) -> Option<EventTime> {
 /// the same zone; the offset is resolved again for the new time.
 fn shifted_time(p: &Property, secs: i64, timezones: &[&Component]) -> Option<EventTime> {
     let raw = match raw_time(p)? {
-        RawTime::Utc(t) => RawTime::Utc(LocalDateTime::from_seconds(t.seconds().checked_add(secs)?)?),
-        RawTime::Local(t, tzid) => {
-            RawTime::Local(LocalDateTime::from_seconds(t.seconds().checked_add(secs)?)?, tzid)
+        RawTime::Utc(t) => {
+            RawTime::Utc(LocalDateTime::from_seconds(t.seconds().checked_add(secs)?)?)
         }
-        RawTime::Day(d) => RawTime::Day(Date::from_days(d.days().checked_add(secs.div_euclid(time::DAY))?)?),
+        RawTime::Local(t, tzid) => RawTime::Local(
+            LocalDateTime::from_seconds(t.seconds().checked_add(secs)?)?,
+            tzid,
+        ),
+        RawTime::Day(d) => RawTime::Day(Date::from_days(
+            d.days().checked_add(secs.div_euclid(time::DAY))?,
+        )?),
     };
     Some(resolve(raw, timezones))
 }

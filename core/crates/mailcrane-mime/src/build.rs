@@ -410,7 +410,12 @@ fn write_text(out: &mut Vec<u8>, subtype: &str, text: &str, encoding: TransferEn
 
 /// A UTF-8 text part with this Content-Type (as header units): the
 /// headers, then the text in 8bit or quoted-printable.
-fn write_text_part(out: &mut Vec<u8>, content_type: &[String], text: &str, encoding: TransferEncoding) {
+fn write_text_part(
+    out: &mut Vec<u8>,
+    content_type: &[String],
+    text: &str,
+    encoding: TransferEncoding,
+) {
     header(out, "Content-Type", content_type);
 
     let lines = body_lines(text);

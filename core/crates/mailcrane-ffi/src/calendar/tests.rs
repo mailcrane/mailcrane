@@ -140,8 +140,14 @@ fn a_reply_shows_on_the_card_and_undo_brings_the_buttons_back() {
 fn a_sent_reply_is_marked_sent() {
     let (_dir, path, folder) = setup("alice@example.org");
     let m = deliver(&path, folder, 1, &fixture("mime", "invite-request.eml"));
-    let outbox = reply_to_invite(path.clone(), m, InviteAnswer::Accepted, "Accepted".into(), 0)
-        .expect("queued");
+    let outbox = reply_to_invite(
+        path.clone(),
+        m,
+        InviteAnswer::Accepted,
+        "Accepted".into(),
+        0,
+    )
+    .expect("queued");
     let store = Store::open(&path).expect("store");
     assert!(store.claim_outbox(OutboxId(outbox)).expect("claim"));
     store
@@ -161,7 +167,13 @@ fn someone_not_invited_is_told_and_nothing_is_sent() {
     assert!(!c.is_attendee);
     assert!(!c.can_reply);
     assert_eq!(
-        reply_to_invite(path.clone(), m, InviteAnswer::Accepted, "Accepted".into(), 0),
+        reply_to_invite(
+            path.clone(),
+            m,
+            InviteAnswer::Accepted,
+            "Accepted".into(),
+            0
+        ),
         Err(InviteFailure::NotAnAttendee)
     );
     let store = Store::open(&path).expect("store");
@@ -178,7 +190,13 @@ fn a_cancel_is_shown_cancelled_without_buttons() {
     assert!(c.cancelled);
     assert!(!c.can_reply);
     assert_eq!(
-        reply_to_invite(path.clone(), m, InviteAnswer::Accepted, "Accepted".into(), 0),
+        reply_to_invite(
+            path.clone(),
+            m,
+            InviteAnswer::Accepted,
+            "Accepted".into(),
+            0
+        ),
         Err(InviteFailure::NotAnswerable)
     );
 }
@@ -206,6 +224,11 @@ MIME-Version: 1.0\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\
 #[test]
 fn a_message_without_an_invite_has_no_card() {
     let (_dir, path, folder) = setup("alice@example.org");
-    let m = deliver(&path, folder, 1, b"From: a@example.com\r\nSubject: Hi\r\n\r\nHello\r\n");
+    let m = deliver(
+        &path,
+        folder,
+        1,
+        b"From: a@example.com\r\nSubject: Hi\r\n\r\nHello\r\n",
+    );
     assert_eq!(get_message(path, m, false).expect("message").invite, None);
 }
