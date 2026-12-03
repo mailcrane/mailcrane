@@ -19,7 +19,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -90,12 +90,14 @@ class RemoteImagesBannerTest {
     }
 
     private fun bounds(text: String): Rect {
-        val b = compose.onNodeWithText(text).getBoundsInRoot()
+        val b = compose.onNodeWithText(text).getUnclippedBoundsInRoot()
         return Rect(b.left.value, b.top.value, b.right.value, b.bottom.value)
     }
 
+    // Unclipped: in the horizontal scroll the banner runs past the 800 dp screen, and clipped bounds would stop
+    // at its edge.
     private fun hostBounds(): Rect {
-        val b = compose.onNodeWithTag(HOST).getBoundsInRoot()
+        val b = compose.onNodeWithTag(HOST).getUnclippedBoundsInRoot()
         return Rect(b.left.value, b.top.value, b.right.value, b.bottom.value)
     }
 
