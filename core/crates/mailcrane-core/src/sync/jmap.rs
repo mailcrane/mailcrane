@@ -665,9 +665,12 @@ impl<'a> JmapSyncer<'a> {
         if self.store.jmap_state(self.account, EMAIL)?.is_none() {
             let state =
                 mailcrane_jmap::email_state(&self.session, &self.auth, &self.config).await?;
-            if !state.is_empty() {
-                self.store.set_jmap_state(self.account, EMAIL, &state)?;
+            // RFC 8620 §5.1 requires it: without one, no later sync could
+            // ask for changes, so the folder isn't marked synced either.
+            if state.is_empty() {
+                return Err(mailcrane_jmap::JmapError::Malformed.into());
             }
+            self.store.set_jmap_state(self.account, EMAIL, &state)?;
         }
         let page = mailcrane_jmap::query_mailbox(
             &self.session,
@@ -1037,7 +1040,8 @@ impl<'a> JmapSyncer<'a> {
     }
 
     /// Stores the email in each synced folder it's now in, and removes it
-    /// from the folders it left.
+    /// from the folders it left. A folder whose first sync was cut off
+    /// keeps and updates the rows it already holds (#1327 review).
     /// Adds to `held` the rows whose flag change was left out for a queued
     /// action.
     fn place(
@@ -1047,6 +1051,7 @@ impl<'a> JmapSyncer<'a> {
         held: &mut Vec<MessageId>,
     ) -> Result<usize, SyncError> {
         let mut n = 0usize;
+        let rows = self.store.jmap_rows(self.account, &e.id)?;
         let mut wanted = Vec::new();
         for (folder, mailbox) in self.store.jmap_mailboxes(self.account)? {
             if !e.mailbox_ids.iter().any(|m| m == &mailbox) {
@@ -1056,11 +1061,11 @@ impl<'a> JmapSyncer<'a> {
                 .store
                 .get_folder(folder)?
                 .is_some_and(|f| f.details.uidvalidity.is_some());
-            if synced {
+            if synced || rows.iter().any(|r| r.folder_id == folder) {
                 wanted.push(folder);
             }
         }
-        for row in self.store.jmap_rows(self.account, &e.id)? {
+        for row in rows {
             if !wanted.contains(&row.folder_id) {
                 self.store.delete_message_rows(&[row.message_id])?;
                 changed.insert(row.folder_id);

@@ -1980,7 +1980,20 @@ async fn an_interrupted_first_sync_is_finished_by_the_next_sync() {
     };
 
     s.server.accept_api();
+    // Another folder's sync applies a change to the stored email: the
+    // half-synced Inbox keeps its row (#1327 review).
+    s.server.set_keyword("m2", "$flagged");
+    let sent = s
+        .store
+        .jmap_mailboxes(s.account)
+        .expect("mailboxes")
+        .into_iter()
+        .find_map(|(f, m)| (m == "mb-sent").then_some(f))
+        .expect("sent folder");
     let mut j = syncer(&s).await;
+    j.sync_folder(sent).await.expect("sent sync");
+    assert_eq!(subjects(&s.store, inbox), ["Subject m2"]);
+
     j.sync_folder(inbox).await.expect("next sync");
     assert_eq!(subjects(&s.store, inbox), ["Subject m1", "Subject m2"]);
 }

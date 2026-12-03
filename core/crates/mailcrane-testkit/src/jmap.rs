@@ -561,6 +561,17 @@ impl FakeJmap {
         lock(&self.state).refuse_api = false;
     }
 
+    /// Adds `keyword` to email `id` on the server, as another client would.
+    /// `Email/changes` reports it as updated.
+    pub fn set_keyword(&self, id: &str, keyword: &str) {
+        let mut state = lock(&self.state);
+        let Some(e) = state.emails.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        e.keywords.insert(keyword.to_owned());
+        state.bump(Change::Updated, id);
+    }
+
     /// Moves email `id` out of mailbox `from` into `to` on the server, as
     /// another client would, without an API request (so it works while a
     /// request is held). `Email/changes` reports it as updated.
