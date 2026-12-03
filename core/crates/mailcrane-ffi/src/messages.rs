@@ -412,6 +412,10 @@ pub struct MessageDetail {
     /// <domain>"; `None` offers only the one-off load (#555).
     #[uniffi(default = None)]
     pub image_trust_offer: Option<crate::trusted_images::ImageTrustOffer>,
+    /// The calendar invite the message carries (#263), for the card at the
+    /// top; `None` if it has none or the body isn't downloaded.
+    #[uniffi(default = None)]
+    pub invite: Option<crate::calendar::InviteCard>,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -662,6 +666,7 @@ pub fn get_message(
         ]),
         images_allowed: false,
         image_trust_offer: None,
+        invite: None,
     };
     let Some(raw) = raw else {
         return Ok(detail);
@@ -711,6 +716,20 @@ pub fn get_message(
                 address: o.address,
                 domain: o.domain,
             });
+            // The card is extra: if it can't be read the message still opens,
+            // without it.
+            if let Some(invite) = parsed.invite {
+                let account = store
+                    .get_folder(d.folder_id)
+                    .ok()
+                    .flatten()
+                    .map(|f| f.details.account_id);
+                if let Some(account) = account {
+                    detail.invite = crate::calendar::card_for(&store, account, invite)
+                        .ok()
+                        .flatten();
+                }
+            }
             detail.to = parsed.to.into_iter().map(address).collect();
             detail.cc = parsed.cc.into_iter().map(address).collect();
             // A trusted, authenticated sender's images load without the tap (#555), through the

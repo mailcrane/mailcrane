@@ -76,6 +76,29 @@ pub struct OutgoingMessage {
     /// (Highest)` and `Importance: high`, Low `X-Priority: 5 (Lowest)` and
     /// `Importance: low`; Normal writes nothing.
     pub priority: crate::Priority,
+    /// A calendar object to send as iMIP (RFC 6047 §2.4), such as an invite
+    /// reply (#263). With it, the body is `multipart/alternative` with the
+    /// `text/calendar` part last (RFC 2046 §5.1.4: the richest version).
+    pub calendar: Option<CalendarPart>,
+}
+
+/// An iMIP calendar part (RFC 6047 §2.4).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct CalendarPart {
+    /// The iTIP method, written as the part's `method` parameter; it must
+    /// be the calendar object's METHOD. Letters only.
+    pub method: String,
+    /// The calendar object, CRLF line breaks.
+    pub ics: String,
+}
+
+impl std::fmt::Debug for CalendarPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Invites hold names, addresses and places; keep them out of logs.
+        f.debug_struct("CalendarPart")
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A file attached to a new message.
@@ -135,6 +158,9 @@ pub enum BuildError {
     /// The system's random number source failed.
     #[error("no random numbers available")]
     Random,
+    /// The calendar part's method is empty or not letters only.
+    #[error("invalid calendar method")]
+    InvalidCalendarMethod,
 }
 
 /// Builds the message, with the current time as `Date` and a new random
@@ -157,7 +183,15 @@ pub(crate) fn build_with(
     random: &[u8; 16],
 ) -> Result<Vec<u8>, BuildError> {
     check_addresses(draft)?;
+    if let Some(calendar) = &draft.calendar {
+        let m = &calendar.method;
+        if m.is_empty() || m.len() > 32 || !m.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(BuildError::InvalidCalendarMethod);
+        }
+    }
+    let calendar_len = draft.calendar.as_ref().map_or(0, |c| c.ics.len());
     if draft.body_text.len() > MAX_BODY_BYTES
+        || calendar_len > MAX_BODY_BYTES
         || draft
             .attachments
             .iter()
@@ -315,12 +349,13 @@ fn param(name: &str, value: &str) -> String {
 
 /// The message body: plain text, or with [`OutgoingMessage::rich`] a
 /// `multipart/alternative` of the plain text and then the HTML (RFC 2046
-/// §5.1.4: the preferred, richer version last).
+/// §5.1.4: the preferred, richer version last). An
+/// [`OutgoingMessage::calendar`] goes last of all (RFC 6047 §2.4).
 fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
-    let Some(rich) = &draft.rich else {
+    if draft.rich.is_none() && draft.calendar.is_none() {
         write_text(out, "plain", &draft.body_text, draft.encoding);
         return;
-    };
+    }
     let boundary = format!("=_mca_{id}");
     header(
         out,
@@ -332,29 +367,61 @@ fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
     );
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    write_text(
-        out,
-        "plain",
-        &crate::richtext::to_plain(rich),
-        draft.encoding,
-    );
-    out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
-    let html = format!(
-        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body>\n{}</body></html>",
-        crate::richtext::to_html(rich)
-    );
-    write_text(out, "html", &html, draft.encoding);
+    match &draft.rich {
+        Some(rich) => {
+            write_text(
+                out,
+                "plain",
+                &crate::richtext::to_plain(rich),
+                draft.encoding,
+            );
+            out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+            let html = format!(
+                "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body>\n{}</body></html>",
+                crate::richtext::to_html(rich)
+            );
+            write_text(out, "html", &html, draft.encoding);
+        }
+        None => write_text(out, "plain", &draft.body_text, draft.encoding),
+    }
+    if let Some(calendar) = &draft.calendar {
+        out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        // Letters only, checked in build_with.
+        let method = calendar.method.to_ascii_uppercase();
+        write_text_part(
+            out,
+            &[
+                "text/calendar;".to_owned(),
+                "charset=utf-8;".to_owned(),
+                format!("method={method}"),
+            ],
+            &calendar.ics,
+            draft.encoding,
+        );
+    }
     out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 }
 
 /// One `text/<subtype>` part in UTF-8: its Content-Type and transfer
 /// encoding, then the text.
 fn write_text(out: &mut Vec<u8>, subtype: &str, text: &str, encoding: TransferEncoding) {
-    header(
+    write_text_part(
         out,
-        "Content-Type",
         &[format!("text/{subtype};"), "charset=utf-8".to_owned()],
+        text,
+        encoding,
     );
+}
+
+/// A UTF-8 text part with this Content-Type (as header units): the
+/// headers, then the text in 8bit or quoted-printable.
+fn write_text_part(
+    out: &mut Vec<u8>,
+    content_type: &[String],
+    text: &str,
+    encoding: TransferEncoding,
+) {
+    header(out, "Content-Type", content_type);
 
     let lines = body_lines(text);
     let eight_bit = encoding == TransferEncoding::EightBit

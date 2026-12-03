@@ -32,6 +32,8 @@ fn every_table_and_index_exists() -> R {
             "flags_owed",
             "folders",
             "held_syncs",
+            // Answers to calendar invites (#263).
+            "invite_replies",
             // JMAP (M3-04).
             "jmap_emails",
             "jmap_mailboxes",
@@ -83,6 +85,7 @@ fn every_table_and_index_exists() -> R {
         "idx_pending_op_messages_message",
         "idx_notified_at",
         "idx_pgp_keys_account",
+        "idx_invite_replies_outbox",
     ] {
         assert!(indexes.iter().any(|i| i == want), "missing index {want}");
     }
@@ -114,7 +117,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("m.db");
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 42);
+    assert_eq!(store.schema_version()?, 43);
     drop(store);
     let conn = Connection::open(&path)?;
     conn.execute(
@@ -125,7 +128,7 @@ fn reopen_runs_no_migrations_and_keeps_data() -> R {
     )?;
     drop(conn);
     let store = Store::open(&path)?;
-    assert_eq!(store.schema_version()?, 42);
+    assert_eq!(store.schema_version()?, 43);
     assert_eq!(store.list_accounts()?.len(), 1);
     Ok(())
 }

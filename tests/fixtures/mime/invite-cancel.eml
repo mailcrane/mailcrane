@@ -1,0 +1,34 @@
+From: Olga Organizer <olga@example.com>
+To: alice@example.org
+Subject: Cancelled event: Team sync
+Date: Sat, 05 Dec 2026 10:15:00 +0000
+Message-ID: <invite-cancel-1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt3"
+
+--alt3
+Content-Type: text/plain; charset=UTF-8
+
+This event has been cancelled.
+
+--alt3
+Content-Type: text/calendar; charset=UTF-8; method=CANCEL
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example Corp//Example Calendar 70.9054//EN
+METHOD:CANCEL
+BEGIN:VEVENT
+DTSTART;TZID=Europe/Berlin:20261210T090000
+DTEND;TZID=Europe/Berlin:20261210T093000
+DTSTAMP:20261205T101500Z
+ORGANIZER;CN=Olga Organizer:mailto:olga@example.com
+UID:7kq3h1example0abc@example.com
+ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=alice@example.org:mailto:alice@example.org
+SEQUENCE:1
+STATUS:CANCELLED
+SUMMARY:Team sync
+END:VEVENT
+END:VCALENDAR
+
+--alt3--

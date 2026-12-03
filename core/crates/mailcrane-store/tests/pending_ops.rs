@@ -1482,11 +1482,14 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
     {
         // Back to schema 38: one session per copy, 7 for `a`'s, none for `b`'s.
         // 0040's outbox columns go too, so its re-run doesn't add them twice, and 0041's
-        // table and trigger (#1156), which 0041 makes again, and 0042's column (#1261).
+        // table and trigger (#1156), which 0041 makes again, 0042's column (#1261), and 0043's table and triggers (#263).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
             "DROP TRIGGER messages_local_colours;
              DROP TRIGGER messages_hidden_orphaned;
+             DROP TRIGGER outbox_invite_reply_state;
+             DROP TRIGGER outbox_invite_reply_deleted;
+             DROP TABLE invite_replies;
              ALTER TABLE folders DROP COLUMN synced_at;
              ALTER TABLE outbox DROP COLUMN draft_message_id;
              ALTER TABLE outbox DROP COLUMN draft_server_folder_id;
