@@ -303,8 +303,9 @@ impl Store {
 
     /// Stores one batch of fetched headers in one transaction (#1326): upserts
     /// `headers`, then sets the List-Ids (M4-09) and non-normal priorities (#264) of
-    /// messages of `folder` by UID. Either all of it is saved or, on error, none,
-    /// so a header is never left without the List-Id a rule needs. A batch with no
+    /// messages of `folder` by UID. Either all of it is saved or, on error, none, so a
+    /// failed write never leaves a row without the List-Id or priority it was given
+    /// (that row would not be fetched again, and a List-Id rule would miss it). A batch with no
     /// List-Id and no priority costs what [`Self::upsert_message_headers`] does.
     /// Returns the row ids in the order of `headers`.
     pub fn store_header_batch(

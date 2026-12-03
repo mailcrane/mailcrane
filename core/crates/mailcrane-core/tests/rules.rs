@@ -535,9 +535,10 @@ fn stored(s: &Setup, subject: &str) -> Vec<mailcrane_store::MessageHeader> {
         .collect()
 }
 
-/// Syncs the inbox once, ignoring the result: the injected failure may fail it.
-async fn sync_once(imap: &FakeImap, s: &Setup) {
+/// Syncs the inbox once and says whether the sync succeeded.
+async fn sync_once(imap: &FakeImap, s: &Setup) -> bool {
     let mut session = connect(imap).await;
+    let ok;
     {
         let mut syncer = FolderSyncer::new(
             &s.store,
@@ -546,9 +547,10 @@ async fn sync_once(imap: &FakeImap, s: &Setup) {
             s.account,
             SyncConfig::default(),
         );
-        let _ = syncer.sync_folder(s.inbox).await;
+        ok = syncer.sync_folder(s.inbox).await.is_ok();
     }
     session.logout().await;
+    ok
 }
 
 #[tokio::test]
@@ -589,7 +591,10 @@ async fn a_failed_list_id_write_is_fetched_again() {
         "CREATE TRIGGER no_list_id BEFORE UPDATE OF list_id ON messages \
          BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     );
-    sync_once(&imap, &s).await;
+    assert!(
+        !sync_once(&imap, &s).await,
+        "the injected failure fails the sync"
+    );
     for m in stored(&s, "Sale!") {
         assert!(
             s.store.message_list_id(m.id).expect("list id").is_some(),
@@ -617,7 +622,7 @@ async fn a_failed_priority_write_is_fetched_again() {
         .expect("imap");
     let (file, store) = file_store();
     let s = setup_with(&imap, store).await;
-    sync_once(&imap, &s).await;
+    assert!(sync_once(&imap, &s).await);
     imap.mailbox()
         .deliver(
             "INBOX",
@@ -631,7 +636,10 @@ async fn a_failed_priority_write_is_fetched_again() {
         "CREATE TRIGGER no_priority BEFORE UPDATE OF priority ON messages \
          BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     );
-    sync_once(&imap, &s).await;
+    assert!(
+        !sync_once(&imap, &s).await,
+        "the injected failure fails the sync"
+    );
     for m in stored(&s, "Urgent") {
         assert_eq!(
             m.priority,
@@ -640,7 +648,7 @@ async fn a_failed_priority_write_is_fetched_again() {
         );
     }
     on_second_connection(&file.path, "DROP TRIGGER no_priority;");
-    sync_once(&imap, &s).await;
+    assert!(sync_once(&imap, &s).await);
     let rows = stored(&s, "Urgent");
     assert_eq!(rows.len(), 1, "stored once");
     assert_eq!(rows[0].priority, Priority::High);
