@@ -1,0 +1,1 @@
+The colour-label model test no longer fails on a seed where another client cleared a label before the app synced: undoing a clear over that stale view now lets the sync show the other client's clear, as the app does.

@@ -17,7 +17,8 @@
 //!   other row changes;
 //! - **I7** a colour the user restored with an Undo stays shown on that row until the user
 //!   changes it there, or another client changes it (#1156): a sibling's clear, queued or
-//!   replayed, doesn't take it away.
+//!   replayed, doesn't take it away. A colour shown only by a stale mirror (another client
+//!   changed it, not synced yet) isn't the user's, so a sync may take it away (#1309).
 //!
 //! 96 cases by default, about 50 s on a debug build (spec's 60 s budget: the cases are cut, not
 //! the step kinds); `PROPTEST_CASES` overrides it, for a long soak.
@@ -722,7 +723,12 @@ async fn run_case(case: Case) -> Result<(), TestCaseError> {
                                     );
                                 }
                             }
-                            if before.shown {
+                            // Only a colour the user's own state backs: a copy kept on this
+                            // row, or a label the server holds now. One shown only by a stale
+                            // mirror (another client cleared it, not synced yet) is the other
+                            // client's change, which a sync may show (#1309; the same reason as
+                            // I1's `already` rule, seed 481655df).
+                            if before.shown && (before.kept || h.server_has(r, l).await) {
                                 restored.insert((r, l));
                             }
                         }
@@ -1052,6 +1058,34 @@ fn an_undo_on_one_copy_doesnt_show_the_colour_on_the_other() {
             Step::Replay(0, false),
             Step::Sync(0, 0),
             Step::Sync(0, 1),
+        ],
+    };
+    if let Err(e) = run_fixed(case) {
+        panic!("{e}");
+    }
+}
+
+/// #1309, seed 59118549: another client clears Work on row 0 before the app syncs, so row 0
+/// still shows it from a stale mirror. The user sets it (nothing to queue), clears it, and
+/// undoes the clear: the stale colour shows again, and the next sync shows the other client's
+/// clear. Nothing the user has kept backs it, so I7 doesn't claim it.
+#[test]
+fn an_undo_of_a_clear_on_a_stale_mirror_lets_the_sync_show_the_remote_clear() {
+    let case = Case {
+        session_only: [false, false],
+        bump: false,
+        mode: 0,
+        upgrade_at: None,
+        refuse_archive_reads: false,
+        steps: vec![
+            Step::RemoteSet(0, 1),
+            Step::Sync(0, 0),
+            Step::RemoteClear(0, 1),
+            Step::LocalSet(0, 1),
+            Step::LocalClear(0, 1),
+            Step::Undo(0),
+            Step::LocalClear(1, 1),
+            Step::Sync(0, 0),
         ],
     };
     if let Err(e) = run_fixed(case) {
