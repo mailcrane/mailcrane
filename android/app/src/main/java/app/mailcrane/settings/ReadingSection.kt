@@ -1,24 +1,10 @@
 package app.mailcrane.settings
 
 import androidx.annotation.StringRes
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -63,54 +49,41 @@ fun ReadingSection(viewModel: ReadingSettingsViewModel = hiltViewModel()) {
 
 @Composable
 internal fun ReadingContent(
-    /** Null until read, as [afterMove]: no choice is selected and a tap picks nothing (#921). */
+    /** Null until read, as [afterMove]: the row shows no value and a tap opens nothing (#921). */
     markRead: MarkReadMode?,
     onMarkReadChange: (MarkReadMode) -> Unit,
     afterMove: AfterMoveAction?,
     onAfterMoveChange: (AfterMoveAction) -> Unit,
 ) {
-    ChoiceGroup(
+    ReadingChoice(
         title = R.string.settings_mark_read,
-        choices = MarkReadMode.entries.map { it to markReadLabel(it) },
+        options = MarkReadMode.entries.map { ChoiceOption(it, markReadLabel(it)) },
         current = markRead,
         onChange = onMarkReadChange,
     )
-    ChoiceGroup(
+    ReadingChoice(
         title = R.string.settings_after_move,
-        choices = AfterMoveAction.entries.map { it to stringResource(afterMoveLabel(it)) },
+        options = AfterMoveAction.entries.map { ChoiceOption(it, stringResource(afterMoveLabel(it))) },
         current = afterMove,
         onChange = onAfterMoveChange,
     )
 }
 
+/** One of Reading's choices as a row that opens its list (#1281). */
 @Composable
-private fun <T> ChoiceGroup(
+private fun <T> ReadingChoice(
     @StringRes title: Int,
-    choices: List<Pair<T, String>>,
+    options: List<ChoiceOption<T>>,
     current: T?,
     onChange: (T) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        Text(
-            text = stringResource(title),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
-        for ((value, label) in choices) {
-            ListItem(
-                leadingContent = { RadioButton(selected = current == value, onClick = null) },
-                modifier =
-                    Modifier.selectable(
-                        selected = current == value,
-                        role = Role.RadioButton,
-                        onClick = { if (current != null) onChange(value) },
-                    ),
-            ) {
-                Text(label)
-            }
-        }
-    }
+    ChoiceRow(
+        title = stringResource(title),
+        valueLabel = options.firstOrNull { it.value == current }?.label,
+        options = options,
+        selected = current,
+        onSelect = onChange,
+    )
 }
 
 /** The delay comes from [MARK_READ_DELAY_SECONDS], so the label follows it (#372 review, #514). */

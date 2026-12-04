@@ -3,12 +3,9 @@ package app.mailcrane.settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -127,24 +124,15 @@ fun AppLockSection(viewModel: AppLockSettingsViewModel = hiltViewModel()) {
             Text(stringResource(R.string.app_lock_title))
         }
         if (enabled == true) {
-            Column(Modifier.fillMaxWidth().selectableGroup()) {
-                Text(
-                    text = stringResource(R.string.app_lock_after),
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
-                )
-                for (choice in APP_LOCK_TIMEOUT_CHOICES) {
-                    ListItem(
-                        leadingContent = { RadioButton(selected = timeout == choice, onClick = null) },
-                        modifier =
-                            Modifier.selectable(
-                                selected = timeout == choice,
-                                role = Role.RadioButton,
-                                onClick = { if (timeout != null) viewModel.setTimeoutSeconds(choice) },
-                            ),
-                    ) { Text(lockAfterLabel(choice)) }
-                }
-            }
+            // One row that opens the list of timeouts (#1281); null until read, it shows no value and opens nothing.
+            val options = APP_LOCK_TIMEOUT_CHOICES.map { ChoiceOption(it, lockAfterLabel(it)) }
+            ChoiceRow(
+                title = stringResource(R.string.app_lock_after),
+                valueLabel = options.firstOrNull { it.value == timeout }?.label,
+                options = options,
+                selected = timeout,
+                onSelect = viewModel::setTimeoutSeconds,
+            )
             ListItem(
                 supportingContent = { Text(stringResource(R.string.app_lock_screenshots_summary)) },
                 trailingContent = { LoadingSwitch(screenshots) },

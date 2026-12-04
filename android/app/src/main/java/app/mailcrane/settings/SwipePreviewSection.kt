@@ -3,17 +3,8 @@ package app.mailcrane.settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,19 +12,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.MessageSummary
 import app.mailcrane.core.Priority
-import app.mailcrane.ui.components.tapThroughFling
 import app.mailcrane.ui.messagelist.MessageRow
 import app.mailcrane.ui.messagelist.SwipeableRow
 import app.mailcrane.ui.messagelist.swipeA11yLabel
@@ -46,7 +34,7 @@ internal const val SWIPE_PREVIEW_TAG = "swipe-preview"
  * Settings' swipe section (#553): a made-up message row the user swipes to try each direction. A swipe runs
  * no mail action: the row springs back and the picker for that direction opens; picking saves the setting
  * and the sample shows it at once. A direction set to "none" can't be swiped, as in the list, so the two
- * pickers below stay too, for that and for TalkBack and keyboards.
+ * choice rows below stay too, for that and for TalkBack and keyboards. Both open the same [ChoiceDialog].
  */
 @Composable
 internal fun SwipePreviewSection(swipe: SwipeSettings) {
@@ -104,10 +92,12 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
     picking?.let { startToEnd ->
         // A picker restored after the process ended waits for the stored swipes, then shows again as the user left it.
         val current = (if (startToEnd) swipe.right else swipe.left) ?: return@let
-        SwipePicker(
-            title = if (startToEnd) R.string.settings_swipe_right else R.string.settings_swipe_left,
-            current = current,
-            onPick = {
+        val title = stringResource(if (startToEnd) R.string.settings_swipe_right else R.string.settings_swipe_left)
+        ChoiceDialog(
+            title = title,
+            options = swipeOptions(),
+            selected = current,
+            onSelect = {
                 picking = null
                 if (startToEnd) swipe.onRightChange(it) else swipe.onLeftChange(it)
             },
@@ -116,42 +106,10 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
     }
 }
 
-/** Picks one direction's swipe action. */
+/** The swipe actions to choose from, in the order the list always showed them. */
 @Composable
-private fun SwipePicker(
-    title: Int,
-    current: SwipeAction,
-    onPick: (SwipeAction) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(title)) },
-        text = {
-            // Scrolls: six choices don't fit in landscape or at large text sizes (#594 review).
-            Column(
-                Modifier.verticalScroll(rememberScrollState(), flingBehavior = tapThroughFling()).selectableGroup(),
-            ) {
-                for (action in SwipeAction.entries) {
-                    ListItem(
-                        leadingContent = { RadioButton(selected = current == action, onClick = null) },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        modifier =
-                            Modifier.selectable(
-                                selected = current == action,
-                                role = Role.RadioButton,
-                                onClick = { onPick(action) },
-                            ),
-                    ) {
-                        Text(stringResource(swipeLabel(action)))
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.settings_swipe_cancel)) } },
-    )
-}
+internal fun swipeOptions(): List<ChoiceOption<SwipeAction>> =
+    SwipeAction.entries.map { ChoiceOption(it, stringResource(swipeLabel(it))) }
 
 /** A made-up message for the sample row: an example.com sender, never real mail. */
 private fun sampleMessage(

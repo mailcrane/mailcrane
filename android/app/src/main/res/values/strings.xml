@@ -695,7 +695,6 @@
     <!-- TalkBack action on the sample row; %1$s is the action, such as "Archive". -->
     <string name="swipe_preview_right">Swipe right: %1$s</string>
     <string name="swipe_preview_left">Swipe left: %1$s</string>
-    <string name="settings_swipe_cancel">Cancel</string>
     <string name="swipe_none">Nothing</string>
     <string name="swipe_archive">Archive</string>
     <string name="swipe_delete">Delete</string>

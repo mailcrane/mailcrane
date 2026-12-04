@@ -3,17 +3,12 @@ package app.mailcrane.settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -57,7 +52,7 @@ fun AdvancedSection(
 
 @Composable
 fun AdvancedContent(
-    /** Null until read: no choice is selected and a tap picks nothing (#921). */
+    /** Null until read: the row shows no value and a tap opens nothing (#921). */
     backgroundDownload: BackgroundDownloadSetting?,
     showHeading: Boolean = true,
     // Last, so callers can pass it as a trailing lambda.
@@ -73,26 +68,17 @@ fun AdvancedContent(
                     Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
             )
         }
-        ListItem(
-            supportingContent = { Text(stringResource(R.string.settings_background_download_summary)) },
-        ) {
-            Text(stringResource(R.string.settings_background_download))
-        }
-        Column(Modifier.fillMaxWidth().selectableGroup()) {
-            for (choice in BackgroundDownloadSetting.entries) {
-                ListItem(
-                    leadingContent = { RadioButton(selected = backgroundDownload == choice, onClick = null) },
-                    modifier =
-                        Modifier.selectable(
-                            selected = backgroundDownload == choice,
-                            role = Role.RadioButton,
-                            onClick = { if (backgroundDownload != null) onBackgroundDownloadChange(choice) },
-                        ),
-                ) {
-                    Text(stringResource(backgroundDownloadLabel(choice)))
-                }
-            }
-        }
+        val options =
+            BackgroundDownloadSetting.entries.map { ChoiceOption(it, stringResource(backgroundDownloadLabel(it))) }
+        // One row (#1281); the long explanation moves into its list, above the choices.
+        ChoiceRow(
+            title = stringResource(R.string.settings_background_download),
+            valueLabel = options.firstOrNull { it.value == backgroundDownload }?.label,
+            options = options,
+            selected = backgroundDownload,
+            onSelect = onBackgroundDownloadChange,
+            description = stringResource(R.string.settings_background_download_summary),
+        )
     }
 }
 

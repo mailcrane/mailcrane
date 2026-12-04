@@ -1,23 +1,11 @@
 package app.mailcrane.settings.groups
 
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.settings.AppearanceSettings
+import app.mailcrane.settings.ChoiceOption
+import app.mailcrane.settings.ChoiceRow
 import app.mailcrane.settings.MailboxDensity
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.SwitchRow
@@ -38,24 +26,15 @@ internal fun AppearanceScreen(
 @Composable
 internal fun AppearanceRows(a: AppearanceSettings) {
     Highlightable(listOf("theme_mode")) {
-        // The three theme choices are one labelled group (#394), like Mailbox density below.
-        Column(Modifier.fillMaxWidth().selectableGroup()) {
-            ChoiceHeading(R.string.settings_theme_label)
-            for ((mode, label) in THEME_CHOICES) {
-                ListItem(
-                    leadingContent = { RadioButton(selected = a.mode == mode, onClick = null) },
-                    modifier =
-                        Modifier.selectable(
-                            selected = a.mode == mode,
-                            role = Role.RadioButton,
-                            // Null until read: nothing is selected and a tap picks nothing (#921).
-                            onClick = { if (a.mode != null) a.onModeChange(mode) },
-                        ),
-                ) {
-                    Text(stringResource(label))
-                }
-            }
-        }
+        val options = THEME_CHOICES.map { (mode, label) -> ChoiceOption(mode, stringResource(label)) }
+        // Null until read: the row shows no value and a tap opens nothing (#921).
+        ChoiceRow(
+            title = stringResource(R.string.settings_theme_label),
+            valueLabel = options.firstOrNull { it.value == a.mode }?.label,
+            options = options,
+            selected = a.mode,
+            onSelect = a.onModeChange,
+        )
     }
     // Hidden where the system has no wallpaper colours (before Android 12).
     if (dynamicColorAvailable) {
@@ -77,24 +56,18 @@ internal fun AppearanceRows(a: AppearanceSettings) {
         )
     }
     Highlightable(listOf("mailbox_density")) {
-        // Mailbox density (M4-24).
-        Column(Modifier.fillMaxWidth().selectableGroup()) {
-            ChoiceHeading(R.string.settings_density)
-            for ((choice, label, summary) in DENSITY_CHOICES) {
-                ListItem(
-                    leadingContent = { RadioButton(selected = a.density == choice, onClick = null) },
-                    supportingContent = { Text(stringResource(summary)) },
-                    modifier =
-                        Modifier.selectable(
-                            selected = a.density == choice,
-                            role = Role.RadioButton,
-                            onClick = { if (a.density != null) a.onDensityChange(choice) },
-                        ),
-                ) {
-                    Text(stringResource(label))
-                }
+        // Mailbox density (M4-24); each choice says what it shows in the list.
+        val options =
+            DENSITY_CHOICES.map { (choice, label, summary) ->
+                ChoiceOption(choice, stringResource(label), stringResource(summary))
             }
-        }
+        ChoiceRow(
+            title = stringResource(R.string.settings_density),
+            valueLabel = options.firstOrNull { it.value == a.density }?.label,
+            options = options,
+            selected = a.density,
+            onSelect = a.onDensityChange,
+        )
     }
     Highlightable(listOf("contact_photos")) {
         SwitchRow(
@@ -104,16 +77,6 @@ internal fun AppearanceRows(a: AppearanceSettings) {
             onChange = a.onContactPhotosChange,
         )
     }
-}
-
-/** The label over a group of radio choices, read by TalkBack as a heading. */
-@Composable
-internal fun ChoiceHeading(text: Int) {
-    Text(
-        text = stringResource(text),
-        style = MaterialTheme.typography.titleSmall,
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp).semantics { heading() },
-    )
 }
 
 internal val DENSITY_CHOICES =

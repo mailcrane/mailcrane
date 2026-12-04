@@ -67,12 +67,12 @@ class SettingsStructureTest {
     }
 
     @Test
-    fun theThemeChoicesAreOneLabelledGroup() {
+    fun theThemeIsOneRowWhoseChoicesAreOneGroup() {
         showGroup(SettingsScreenId.Appearance)
-        compose.onNode(hasText("Theme") and heading).performScrollTo().assertIsDisplayed()
+        // One row (#1281); its list, titled "Theme", holds the choices as one group.
+        compose.choiceRow("Theme").performScrollTo().performClick()
         val group =
             SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup) and
-                hasAnyDescendant(hasText("Theme")) and
                 hasAnyDescendant(hasText("Follow the system")) and
                 hasAnyDescendant(hasText("Light")) and
                 hasAnyDescendant(hasText("Dark"))

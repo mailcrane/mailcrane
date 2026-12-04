@@ -1,34 +1,21 @@
 package app.mailcrane.settings
 
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -202,33 +189,23 @@ fun SaveSentSection(
     SaveSentContent(current, viewModel::onSaveSentChange)
 }
 
+/** "Save sent messages to the Sent folder" as one row that opens its three choices (#1281). */
 @Composable
 fun SaveSentContent(
     current: SaveSentSetting,
     onChange: (SaveSentSetting) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().selectableGroup()) {
-        Text(
-            text = stringResource(R.string.settings_save_sent_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
-        )
-        for ((setting, label, summary) in SAVE_SENT_OPTIONS) {
-            ListItem(
-                leadingContent = { RadioButton(selected = current == setting, onClick = null) },
-                supportingContent = summary?.let { { Text(stringResource(it)) } },
-                modifier =
-                    Modifier.selectable(
-                        selected = current == setting,
-                        role = Role.RadioButton,
-                        onClick = { onChange(setting) },
-                    ),
-            ) {
-                Text(stringResource(label))
-            }
+    val options =
+        SAVE_SENT_OPTIONS.map { (setting, label, summary) ->
+            ChoiceOption(setting, stringResource(label), summary?.let { stringResource(it) })
         }
-    }
+    ChoiceRow(
+        title = stringResource(R.string.settings_save_sent_header),
+        valueLabel = options.firstOrNull { it.value == current }?.label,
+        options = options,
+        selected = current,
+        onSelect = onChange,
+    )
 }
 
 private val SAVE_SENT_OPTIONS =
@@ -331,67 +308,49 @@ fun AccountColorSection(
     AccountColorContent(color) { viewModel.onColorChange(it, onChanged) }
 }
 
-/** "Automatic", then one swatch per marker colour. Each is a radio button named after its colour. */
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * The account colour as one row (#1281): the chosen colour's dot and name, or "Automatic" with the dot it picked.
+ * Its list offers "Automatic", then one row per marker colour, each with its dot and named after its colour, so
+ * the colour is never the only cue (P8).
+ */
 @Composable
 fun AccountColorContent(
     state: AccountColorState,
     onChange: (Int?) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.settings_account_color_header),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+    val auto =
+        ChoiceOption(
+            value = ColorChoice(null),
+            label = stringResource(R.string.settings_account_color_auto),
+            summary = stringResource(R.string.settings_account_color_auto_summary),
+            graphic = { AccountDot(state.automatic, size = 16.dp) },
         )
-        ListItem(
-            leadingContent = { RadioButton(selected = state.chosen == null, onClick = null) },
-            trailingContent = { AccountDot(state.automatic, size = 16.dp) },
-            supportingContent = { Text(stringResource(R.string.settings_account_color_auto_summary)) },
-            modifier =
-                Modifier
-                    .testTag("account-color-auto")
-                    .selectable(selected = state.chosen == null, role = Role.RadioButton, onClick = { onChange(null) }),
-        ) {
-            Text(stringResource(R.string.settings_account_color_auto))
+    val swatches =
+        ACCOUNT_COLOR_NAMES.mapIndexed { index, name ->
+            ChoiceOption(
+                value = ColorChoice(index),
+                label = stringResource(name),
+                graphic = { AccountDot(index, size = 16.dp) },
+            )
         }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).selectableGroup(),
-        ) {
-            ACCOUNT_COLOR_NAMES.forEachIndexed { index, name ->
-                val selected = state.chosen == index
-                val label = stringResource(name)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier =
-                        Modifier
-                            .size(48.dp)
-                            .testTag("account-color-$index")
-                            .semantics { contentDescription = label }
-                            .selectable(selected = selected, role = Role.RadioButton, onClick = { onChange(index) }),
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier =
-                            Modifier
-                                .size(36.dp)
-                                .then(
-                                    if (selected) {
-                                        Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
-                                    } else {
-                                        Modifier
-                                    },
-                                ),
-                    ) {
-                        AccountDot(index, size = 28.dp)
-                    }
-                }
-            }
-        }
-    }
+    val options = listOf(auto) + swatches
+    val selected = ColorChoice(state.chosen)
+    // A stored colour outside the palette is named after the colour it's drawn in (accountMarkerColor wraps it),
+    // and the list shows nothing chosen.
+    val drawnAs = state.chosen?.let { stringResource(ACCOUNT_COLOR_NAMES[Math.floorMod(it, ACCOUNT_COLOR_NAMES.size)]) }
+    ChoiceRow(
+        title = stringResource(R.string.settings_account_color_header),
+        valueLabel = options.firstOrNull { it.value == selected }?.label ?: drawnAs,
+        options = options,
+        selected = selected,
+        onSelect = { onChange(it.index) },
+    )
 }
+
+/** A choice of account colour: a palette [index], or null for automatic. */
+private data class ColorChoice(
+    val index: Int?,
+)
 
 /** Names of the marker colours, in palette order (see accountMarkerColor). */
 private val ACCOUNT_COLOR_NAMES =

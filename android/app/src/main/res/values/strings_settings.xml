@@ -27,4 +27,7 @@
     </plurals>
     <string name="rules_run_confirm">Run</string>
     <string name="rules_run_none">No messages in Inbox match this rule.</string>
+    <!-- #1281: a multiple-choice setting is one row that opens a list of its choices. TalkBack reads "Double-tap to open the list". -->
+    <string name="settings_choice_open">open the list</string>
+    <string name="settings_choice_cancel">Cancel</string>
 </resources>
