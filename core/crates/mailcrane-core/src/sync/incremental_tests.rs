@@ -1700,3 +1700,72 @@ fn in_ranges_edge_cases() {
     // Stored order is kept, duplicates too.
     assert_eq!(in_ranges(&[9, 2, 9, 30], &[(1, 10)]), [9, 2, 9]);
 }
+
+/// A server sharing `imap`'s mailbox, with CONDSTORE but not QRESYNC, whose
+/// first SELECT reports `exists` (`None`: no EXISTS line) in place of the
+/// real count (#1496).
+async fn lying_about_exists(imap: &FakeImap, exists: Option<&str>) -> FakeImap {
+    FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .quirk(Quirk::NoQresync)
+        .fault(Fault::SelectExistsOnce(exists.map(str::to_owned)))
+        .start()
+        .await
+        .expect("fake imap starts")
+}
+
+/// #1496: a CONDSTORE sync whose SELECT says 0, an unreadable number, or no
+/// count at all deletes nothing on the strength of it; it compares UIDs. The
+/// next sync, told the right count, is CONDSTORE again and deletes nothing.
+#[tokio::test]
+async fn a_condstore_sync_told_no_messages_deletes_nothing() {
+    for exists in [Some("0"), Some("4294967296"), None] {
+        let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        // A flag change, so HIGHESTMODSEQ moves past the stored one.
+        imap.mailbox().add_flag(INBOX, 2, FLAGGED).await;
+
+        let liar = lying_about_exists(&imap, exists).await;
+        let mut session = connect(&liar).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(store_state(&store, folder).len(), 10, "{exists:?}");
+        assert_eq!(report.strategy, Strategy::Compare, "{exists:?}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{exists:?}"
+        );
+
+        imap.mailbox().add_flag(INBOX, 3, FLAGGED).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Condstore, "{exists:?}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{exists:?}"
+        );
+    }
+}
+
+/// #1496: a folder the server really emptied still empties, through the
+/// compare.
+#[tokio::test]
+async fn a_condstore_sync_of_a_really_emptied_folder_deletes_everything() {
+    let imap = fake(10, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    for uid in 1..=10 {
+        imap.mailbox().expunge(INBOX, uid).await;
+    }
+
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    assert_eq!(store_state(&store, folder), []);
+    assert_eq!(server_state(&imap).await, []);
+}

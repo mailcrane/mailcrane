@@ -478,22 +478,28 @@ impl Cursor<'_> {
     fn untagged(&mut self) -> Result<Untagged, ParseError> {
         if self.peek().is_some_and(|b| b.is_ascii_digit()) {
             // "* 3 EXISTS", "* 1 FETCH (...)" and the like.
+            // RFC 9051 §9: `number` is a 32-bit unsigned value. One that
+            // doesn't fit is unreadable, never 0 (#1496): `* 4294967296
+            // EXISTS` must not read as an empty folder.
             let digits = self.take_while(|b| b.is_ascii_digit());
-            let seq = String::from_utf8_lossy(digits).parse::<u32>().unwrap_or(0);
+            let seq = std::str::from_utf8(digits)
+                .ok()
+                .and_then(|d| d.parse::<u32>().ok());
             self.expect(b' ')?;
             let name = self.atom()?.to_ascii_uppercase();
             if name == "FETCH" {
                 return self.fetch_response(seq);
             }
-            if name == "EXISTS" {
+            // RFC 9051 §7.4.1: EXISTS may be 0 (an empty folder).
+            if let Some(n) = seq.filter(|_| name == "EXISTS") {
                 self.skip_to_end();
-                return Ok(Untagged::Exists(seq));
+                return Ok(Untagged::Exists(n));
             }
             // RFC 9051 §7.5.1: the number is an nz-number; a zero (or one
             // too large to read) is kept as an unknown response.
-            if name == "EXPUNGE" && seq > 0 {
+            if let Some(n) = seq.filter(|n| *n > 0 && name == "EXPUNGE") {
                 self.skip_to_end();
-                return Ok(Untagged::Expunge(seq));
+                return Ok(Untagged::Expunge(n));
             }
             self.skip_to_end();
             return Ok(Untagged::Other { name });

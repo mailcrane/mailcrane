@@ -822,3 +822,53 @@ fn a_status_line_in_pieces_is_classified_from_its_start() {
         assert_eq!(end, Some(input.len()), "chunk {chunk}");
     }
 }
+
+/// RFC 9051 §9: `number` is a 32-bit unsigned value. A number too large to
+/// read is never 0 (#1496), whatever keyword follows it.
+#[test]
+fn an_unreadable_number_is_never_zero() {
+    let other = |name: &str| {
+        Response::Untagged(Untagged::Other {
+            name: name.to_owned(),
+        })
+    };
+    assert_eq!(parse(b"* 4294967296 EXISTS\r\n"), other("EXISTS"));
+    assert_eq!(parse(b"* 99999999999999999999 EXISTS\r\n"), other("EXISTS"));
+    assert_eq!(parse(b"* 4294967296 EXPUNGE\r\n"), other("EXPUNGE"));
+    assert_eq!(parse(b"* 4294967296 RECENT\r\n"), other("RECENT"));
+    assert_eq!(
+        parse(b"* 4294967295 EXISTS\r\n"),
+        Response::Untagged(Untagged::Exists(4_294_967_295))
+    );
+    // RFC 9051 §7.4.1: an empty folder.
+    assert_eq!(
+        parse(b"* 0 EXISTS\r\n"),
+        Response::Untagged(Untagged::Exists(0))
+    );
+    // Leading zeros are digits like any other.
+    assert_eq!(
+        parse(b"* 007 EXISTS\r\n"),
+        Response::Untagged(Untagged::Exists(7))
+    );
+}
+
+/// RFC 9051 §7.5.2: a FETCH's number is an `nz-number`. One that is 0 or
+/// too large to read goes the malformed way, with its UID (#1496).
+#[test]
+fn a_fetch_numbered_zero_or_unreadable_is_malformed() {
+    for line in [
+        "* 0 FETCH (UID 5 FLAGS ())\r\n",
+        "* 4294967296 FETCH (UID 5 FLAGS ())\r\n",
+    ] {
+        assert_eq!(
+            parse(line.as_bytes()),
+            Response::Untagged(Untagged::FetchMalformed { uid: Some(5) }),
+            "{line}"
+        );
+    }
+    // A literal in it is still read past.
+    assert_eq!(
+        parse(b"* 0 FETCH (UID 6 BODY[] {3}\r\nabc)\r\n"),
+        Response::Untagged(Untagged::FetchMalformed { uid: Some(6) })
+    );
+}

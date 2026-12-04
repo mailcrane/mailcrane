@@ -329,10 +329,14 @@ impl Cursor<'_> {
 
     /// `* n FETCH ...`. A response that cannot be read becomes
     /// [`Untagged::FetchMalformed`], carrying the UID if one can be found.
-    pub(super) fn fetch_response(&mut self, seq: u32) -> Result<Untagged, ParseError> {
+    /// So does one whose number is 0 or too large to read (`seq` is
+    /// `None`): RFC 9051 §7.5.2 makes it an `nz-number` (#1496). Its items
+    /// are still read, so a literal in them is consumed.
+    pub(super) fn fetch_response(&mut self, seq: Option<u32>) -> Result<Untagged, ParseError> {
         let start = self.pos;
-        match self.fetch_items(seq) {
-            Ok(data) => Ok(Untagged::Fetch(Box::new(data))),
+        match self.fetch_items(seq.unwrap_or(0)) {
+            Ok(data) if seq.is_some_and(|n| n > 0) => Ok(Untagged::Fetch(Box::new(data))),
+            Ok(data) => Ok(Untagged::FetchMalformed { uid: data.uid }),
             Err(ParseError::Invalid { .. }) => {
                 let uid = find_uid(self.buf.get(start..).unwrap_or_default());
                 self.skip_to_end();

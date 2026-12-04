@@ -43,6 +43,9 @@ fn is_change(untagged: &Untagged) -> Result<bool, ImapError> {
         | Untagged::Expunge(_)
         | Untagged::Fetch(_)
         | Untagged::FetchMalformed { .. } => true,
+        // An EXISTS or EXPUNGE whose number can't be read (#1496): the
+        // count changed somehow, so sync and let it find out.
+        Untagged::Other { name } if name == "EXISTS" || name == "EXPUNGE" => true,
         // RFC 7162 §3.2.10: with QRESYNC enabled, VANISHED replaces EXPUNGE.
         Untagged::Vanished { earlier, .. } => !earlier,
         // `* OK still here`, `* n RECENT` and the like change nothing.
@@ -221,6 +224,19 @@ mod tests {
 
     fn never() -> std::future::Pending<()> {
         std::future::pending()
+    }
+
+    /// #1496 self-review: an unreadable EXISTS or EXPUNGE still wakes the
+    /// sync; an unrelated response doesn't.
+    #[test]
+    fn an_unreadable_count_is_a_change() {
+        let change = |raw: &[u8]| match crate::parser::parse_response(raw) {
+            Ok((crate::parser::Response::Untagged(u), _)) => is_change(&u).ok(),
+            _ => None,
+        };
+        assert_eq!(change(b"* 4294967296 EXISTS\r\n"), Some(true));
+        assert_eq!(change(b"* 0 EXPUNGE\r\n"), Some(true));
+        assert_eq!(change(b"* 3 RECENT\r\n"), Some(false));
     }
 
     #[test]
