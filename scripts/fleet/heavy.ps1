@@ -12,7 +12,7 @@ tool's shell, Git Bash, a terminal). So the run is never a long-lived shell, and
 stop it, and everything it started, as one tree (#649).
 
 Waiting never holds the mutex (#649):
-- Before a Gradle command it waits until at least 5.5 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
+- Before a Gradle command it waits until at least 4 GB of memory is available (MAILCRANE_HEAVY_MIN_FREE_MB
   changes the limit), and before any other heavy command until at least 1.5 GB is
   (MAILCRANE_HEAVY_MIN_FREE_MB_OTHER), saying every 30 s what uses the most, and only then takes the mutex.
   Once it holds the mutex it checks memory again; if another job took it meanwhile, it lets go and waits
@@ -375,8 +375,9 @@ $isCargo = $exe -match '(^|[\\/])cargo(\.exe)?$'
 # Available memory each kind of command waits for (#763).
 # A Gradle run takes about 3 GB of available memory, and the seat harness's low-memory guard kills idle
 # waiters at about 2.4 GB available, so Gradle starts only with room above that (the coach's measurements,
-# 22:58). Both are parameters, to lower with data.
-$DefaultMinGradleMB = 5632   # 5.5 GB
+# 22:58). The maintainer lowered Gradle's gate from 5.5 GB to 4 GB on 4 Dec (12:11 UTC). Both are
+# parameters, to lower with data.
+$DefaultMinGradleMB = 4096   # 4 GB (maintainer decision, 4 Dec 12:11 UTC)
 $DefaultMinOtherMB = 1536    # 1.5 GB
 # More than this below its gate at the start, a job doesn't wait at all (#809): the memory rarely comes
 # back within the 9 minutes, and the wait only delayed the push that lets CI build it.
