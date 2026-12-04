@@ -327,9 +327,13 @@ pub fn protect(
     }
 
     let mut parts = parts_for(draft)?;
+    // The sender's own address, as a To or Cc, is never gossiped and doesn't count towards the
+    // "more than one recipient" of Level 1 "Key Gossip".
     let mut visible_once: Vec<&str> = Vec::new();
     for address in &visible {
-        if !visible_once.iter().any(|have| same_address(have, address)) {
+        if !same_address(address, &draft.from.email)
+            && !visible_once.iter().any(|have| same_address(have, address))
+        {
             visible_once.push(address);
         }
     }

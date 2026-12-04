@@ -11,7 +11,8 @@ use crate::settings::SettingsFailure;
 /// Level 1 "Provide a recommendation", weakest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum AutocryptRecommendation {
-    /// No usable key for some recipient: don't offer encryption.
+    /// Encryption isn't possible now (no usable key for some recipient, or none of the account's
+    /// own): don't offer it. A recipient with a key imported by hand is never `Disable`.
     Disable,
     /// Encryption is possible but may not be readable: offer it, off.
     Discourage,
@@ -67,7 +68,8 @@ pub fn set_autocrypt_prefer_encrypt(
 }
 
 /// The recommendation for a message from the account to `recipients` (To, Cc and Bcc addresses),
-/// now. `reply_to_encrypted` when the draft replies to an encrypted message.
+/// now. `reply_to_encrypted` when the draft replies to an encrypted message. `NotFound` for an
+/// unknown account, as for the setting above.
 #[uniffi::export]
 pub fn autocrypt_recommendation(
     db_path: String,
@@ -76,6 +78,13 @@ pub fn autocrypt_recommendation(
     reply_to_encrypted: bool,
 ) -> Result<AutocryptRecommendation, SettingsFailure> {
     let store = open(&db_path)?;
+    if store
+        .get_account(AccountId(account_id))
+        .map_err(|_| SettingsFailure::Storage)?
+        .is_none()
+    {
+        return Err(SettingsFailure::NotFound);
+    }
     let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
     autocrypt::recommend(
         &store,
@@ -192,8 +201,13 @@ mod tests {
         let path = dir.path().join("a.db").to_string_lossy().into_owned();
         let id = account(&path);
         assert_eq!(
-            autocrypt_recommendation(path, id, vec!["bob@example.org".into()], true),
+            autocrypt_recommendation(path.clone(), id, vec!["bob@example.org".into()], true),
             Ok(AutocryptRecommendation::Disable)
+        );
+        assert_eq!(
+            autocrypt_recommendation(path, id + 1, vec!["bob@example.org".into()], true),
+            Err(SettingsFailure::NotFound),
+            "an unknown account, as for the setting"
         );
     }
 }

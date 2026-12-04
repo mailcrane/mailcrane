@@ -769,6 +769,8 @@ fn autocrypt_intake(store: &Store, message: MessageId, raw: &[u8]) {
             return;
         }
     };
+    // The returned `KeyChange` isn't kept yet: recording it, so the key-change mark has
+    // something to show, is the first part of the key management UI (#529).
     if let Err(e) =
         crate::pgp::autocrypt::intake(store, folder.account_id, folder.role, raw, received)
     {

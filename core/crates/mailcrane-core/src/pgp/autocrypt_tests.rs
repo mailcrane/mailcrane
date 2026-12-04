@@ -132,7 +132,48 @@ fn the_level_1_recommendation_table() {
     ];
     for (i, (p, own_mutual, reply, want)) in rows.into_iter().enumerate() {
         assert_eq!(
-            for_peer(p.as_ref(), own_mutual, reply, now),
+            for_peer(p.as_ref(), false, own_mutual, reply, now),
+            want,
+            "row {i}"
+        );
+    }
+}
+
+/// A key imported by hand makes encryption possible whatever the Autocrypt state: never Disable
+/// (review finding 2 on #1517). The reply and mutual rules still apply on top.
+#[test]
+fn a_key_on_file_is_at_least_available() {
+    let (k, now) = key();
+    let t = now - 10 * DAY;
+    let k = Some(k.as_slice());
+    let rows: Vec<(Option<AutocryptPeer>, bool, bool, Recommendation)> = vec![
+        (None, false, false, Available),
+        (None, true, false, Available),
+        (None, false, true, Encrypt),
+        (
+            Some(peer(None, false, None, Some(t), None)),
+            true,
+            false,
+            Available,
+        ),
+        // Gossip only would be Discourage; the key on file lifts it.
+        (
+            Some(peer(None, false, None, None, k)),
+            false,
+            false,
+            Available,
+        ),
+        // A mutual peer with its own key still gives Encrypt.
+        (
+            Some(peer(k, true, Some(t), Some(t), None)),
+            true,
+            false,
+            Encrypt,
+        ),
+    ];
+    for (i, (p, own_mutual, reply, want)) in rows.into_iter().enumerate() {
+        assert_eq!(
+            for_peer(p.as_ref(), true, own_mutual, reply, now),
             want,
             "row {i}"
         );

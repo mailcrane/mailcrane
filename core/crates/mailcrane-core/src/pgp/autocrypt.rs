@@ -6,8 +6,9 @@
 //! (`autocrypt_peers`, which applies the date rules in one transaction).
 //!
 //! Every header read here comes from a message anyone could have sent (AGENTS.md §3). A header
-//! that doesn't count is treated as absent, never as an error, and logs carry no address and no
-//! key: a key change is logged by fingerprint only, the one identifier #529 shows.
+//! that doesn't count is treated as absent, never as an error, and logs carry no address, no key
+//! and no fingerprint (AGENTS.md §4.4): a key change is logged without them, and its fingerprints
+//! go to the caller in a [`KeyChange`].
 
 use mailcrane_mime::autocrypt::{autocrypt_fields, AutocryptFields};
 use mailcrane_pgp::{
@@ -78,16 +79,9 @@ fn effective_date(date: Option<i64>, received: i64) -> i64 {
     date.map_or(received, |d| d.min(received))
 }
 
-/// The header that counts for `from`, if one does (Level 1 "The Autocrypt Header" and "Updating
-/// Autocrypt Peer State"): exactly one `Autocrypt` value, valid, whose `addr` is the From address
-/// ignoring case, and whose key parses.
-fn counted_header(fields: &AutocryptFields, from: &str, now: i64) -> Option<AutocryptHeader> {
-    let [value] = fields.autocrypt.as_slice() else {
-        if fields.autocrypt.len() > 1 {
-            tracing::debug!("several Autocrypt headers: none counts");
-        }
-        return None;
-    };
+/// One `Autocrypt` value, if it's valid for `from` (Level 1 "The Autocrypt Header"): it parses,
+/// its `addr` is the From address ignoring case, and its key parses.
+fn valid_header(value: &str, from: &str, now: i64) -> Option<AutocryptHeader> {
     let header = match parse_autocrypt(HeaderKind::Autocrypt, value) {
         Ok(h) => h,
         Err(e) => {
@@ -101,6 +95,28 @@ fn counted_header(fields: &AutocryptFields, from: &str, now: i64) -> Option<Auto
     }
     if let Err(e) = mailcrane_pgp::public_key_info_at(&header.keydata, now) {
         tracing::debug!(error = %e, "Autocrypt key doesn't parse: ignored");
+        return None;
+    }
+    Some(header)
+}
+
+/// The header that counts for `from`, if one does (Level 1 "Updating Autocrypt Peer State"):
+/// exactly one valid value ([`valid_header`]). Invalid ones, such as a list's header for its own
+/// address, are dropped first and don't void it; more than one valid value voids them all. Past
+/// [`mailcrane_mime::autocrypt::MAX_AUTOCRYPT_VALUES`] values none counts, since an unread one
+/// could be a second valid one.
+fn counted_header(fields: &AutocryptFields, from: &str, now: i64) -> Option<AutocryptHeader> {
+    if fields.more_autocrypt {
+        tracing::debug!("too many Autocrypt headers: none counts");
+        return None;
+    }
+    let mut valid = fields
+        .autocrypt
+        .iter()
+        .filter_map(|value| valid_header(value, from, now));
+    let header = valid.next()?;
+    if valid.next().is_some() {
+        tracing::debug!("several valid Autocrypt headers: none counts");
         return None;
     }
     Some(header)
@@ -261,14 +277,21 @@ fn preliminary(peer: Option<&AutocryptPeer>, now: i64) -> Recommendation {
     }
 }
 
-/// Level 1 "Provide a recommendation" for one peer.
+/// Level 1 "Provide a recommendation" for one peer. `on_file` when a key imported by hand can be
+/// encrypted to: encryption is then possible whatever the Autocrypt state says, so the
+/// preliminary result is at least [`Recommendation::Available`] (Level 1 disables only "if
+/// encryption is not immediately possible").
 fn for_peer(
     peer: Option<&AutocryptPeer>,
+    on_file: bool,
     own_mutual: bool,
     reply_to_encrypted: bool,
     now: i64,
 ) -> Recommendation {
-    let pre = preliminary(peer, now);
+    let pre = match preliminary(peer, now) {
+        pre if on_file => pre.max(Recommendation::Available),
+        pre => pre,
+    };
     let peer_mutual = peer.is_some_and(|p| p.public_key.is_some() && p.prefer_encrypt);
     match pre {
         Recommendation::Available if own_mutual && peer_mutual => Recommendation::Encrypt,
@@ -282,8 +305,10 @@ fn for_peer(
 /// Level 1 "Provide a recommendation" for a message from `account` to `recipients` (To, Cc and
 /// Bcc), at `now`: the weakest of each recipient's. `reply_to_encrypted` when the draft replies to
 /// an encrypted message. [`Recommendation::Disable`] with no recipients, or when the account has no
-/// key of its own to encrypt with (the send would fail). Only Autocrypt state counts here, as in
-/// Level 1; keys imported by hand still encrypt when the user turns encryption on.
+/// key of its own to encrypt with (the send would fail). A recipient with a key imported by hand
+/// that [`super::protect`] can encrypt to is at least [`Recommendation::Available`]. With only the
+/// account's own address as a recipient (a note to self), no peer counts: `Available`, or
+/// `Encrypt` when the account prefers encryption.
 pub fn recommend(
     store: &Store,
     account: AccountId,
@@ -298,7 +323,9 @@ pub fn recommend(
         return Ok(Recommendation::Disable);
     }
     let own_mutual = store.autocrypt_prefer_encrypt(account)?.unwrap_or(false);
-    let mut overall = Recommendation::Encrypt;
+    let rows = usable(store.pgp_keys()?, now);
+    let can_encrypt: Vec<_> = rows.iter().filter(|u| u.encrypt).collect();
+    let mut overall: Option<Recommendation> = None;
     for address in recipients {
         let address = address.trim().to_ascii_lowercase();
         if address == own {
@@ -306,9 +333,15 @@ pub fn recommend(
             continue;
         }
         let peer = store.autocrypt_peer(account, &address)?;
-        overall = overall.min(for_peer(peer.as_ref(), own_mutual, reply_to_encrypted, now));
+        let on_file = newest_for(&can_encrypt, &address, false).is_some();
+        let this = for_peer(peer.as_ref(), on_file, own_mutual, reply_to_encrypted, now);
+        overall = Some(overall.map_or(this, |o| o.min(this)));
     }
-    Ok(overall)
+    Ok(overall.unwrap_or(if own_mutual {
+        Recommendation::Encrypt
+    } else {
+        Recommendation::Available
+    }))
 }
 
 /// The user's newest own key (with its secret part) for `address` that can be encrypted to at

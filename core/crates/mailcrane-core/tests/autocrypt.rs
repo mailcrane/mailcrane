@@ -172,6 +172,50 @@ fn two_headers_both_ignored_but_last_seen_moves() {
     assert_eq!(p.last_seen, Some(t));
 }
 
+/// Review finding 1 on #1517: only more than one *valid* header voids them. A list's header for
+/// its own address, or one that doesn't parse, next to the sender's valid one leaves it counted,
+/// in either order.
+#[test]
+fn an_invalid_header_beside_a_valid_one_doesnt_void_it() {
+    let k = &keys()[0];
+    let valid = header("bob@example.org", k, false);
+    for invalid in [
+        header("list@example.org", &keys()[1], false),
+        "addr=bob@example.org; keydata=!!!".to_owned(),
+        format!(
+            "addr=bob@example.org; _x=1; future=1; keydata={}",
+            base64_encode(&keys()[1])
+        ),
+    ] {
+        for order in [
+            [valid.clone(), invalid.clone()],
+            [invalid.clone(), valid.clone()],
+        ] {
+            let (s, a) = ann();
+            let raw = message("bob@example.org", Some(now() - DAY), &order);
+            intake(&s, a, None, &raw, now()).unwrap();
+            assert_eq!(
+                bob(&s, a).public_key.as_deref(),
+                Some(k.as_slice()),
+                "{invalid}"
+            );
+        }
+    }
+    // Past the cap, none counts: an unread value could be a second valid one.
+    let (s, a) = ann();
+    let mut many = vec![header("list@example.org", &keys()[1], false); 8];
+    many.push(valid);
+    intake(
+        &s,
+        a,
+        None,
+        &message("bob@example.org", Some(now() - DAY), &many),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(bob(&s, a).public_key, None);
+}
+
 /// Level 1 "Updating Autocrypt Peer State": which messages don't count at all.
 #[test]
 fn messages_that_dont_count() {
@@ -562,6 +606,41 @@ fn the_recommendation_from_received_mail() {
     );
 }
 
+/// Review findings 2 and 3 on #1517: a recipient whose key was imported by hand (no Autocrypt
+/// state) is Available, since `protect` encrypts to it, and a note to self follows the account's
+/// own preference rather than coming back Encrypt.
+#[test]
+fn a_hand_imported_key_and_a_note_to_self() {
+    let carol = seat("carol@example.org");
+    let alice = sender(&[&carol]);
+    let (s, a, n) = (&alice.store, alice.account, now());
+    assert_eq!(
+        recommend(s, a, &["carol@example.org"], false, n).unwrap(),
+        Recommendation::Available
+    );
+    assert_eq!(
+        recommend(s, a, &["Carol@example.org"], true, n).unwrap(),
+        Recommendation::Encrypt,
+        "a reply to encrypted mail"
+    );
+    assert_eq!(
+        recommend(s, a, &["carol@example.org", "dave@example.org"], false, n).unwrap(),
+        Recommendation::Disable,
+        "dave has no key at all"
+    );
+    assert_eq!(
+        recommend(s, a, &["alice@example.org"], false, n).unwrap(),
+        Recommendation::Available,
+        "a note to self"
+    );
+    s.set_autocrypt_prefer_encrypt(a, true).unwrap();
+    assert_eq!(
+        recommend(s, a, &["Alice@example.org"], false, n).unwrap(),
+        Recommendation::Encrypt,
+        "a note to self, preferring encryption"
+    );
+}
+
 fn addr(email: &str) -> Address {
     Address {
         name: None,
@@ -774,6 +853,12 @@ fn a_single_recipient_gets_no_gossip() {
         to: vec![addr("b@example.org")],
         body_text: "hello".into(),
         ..OutgoingMessage::default()
+    };
+    assert!(gossiped(&b, &encrypted(&alice, &d).main).is_empty());
+    // The sender in Cc isn't a second recipient (review finding 5 on #1517).
+    let d = OutgoingMessage {
+        cc: vec![addr("Alice@example.org")],
+        ..d
     };
     assert!(gossiped(&b, &encrypted(&alice, &d).main).is_empty());
 }

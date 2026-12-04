@@ -8,9 +8,11 @@ use std::fmt;
 use crate::model::Address;
 use crate::{headers, parse_limited, MimeError};
 
-/// At most this many `Autocrypt` values are kept: one is all that counts, and a second makes the
-/// header invalid (Level 1 "Updating Autocrypt Peer State"), so two tell the core all it needs.
-pub const MAX_AUTOCRYPT_VALUES: usize = 2;
+/// At most this many `Autocrypt` values are kept, the first ones. Only one valid value counts, but
+/// invalid ones (a relay's, or one for another address) don't void it (Level 1 "Updating Autocrypt
+/// Peer State"), so the core parses each. Past this many, [`AutocryptFields::more_autocrypt`] is
+/// set and none counts.
+pub const MAX_AUTOCRYPT_VALUES: usize = 8;
 
 /// At most this many `Autocrypt-Gossip` values are kept, the first ones: one per recipient, and
 /// an encrypted message never names more than the sender encrypts to.
@@ -32,6 +34,8 @@ pub struct AutocryptFields {
     pub is_report: bool,
     /// The `Autocrypt` values, at most [`MAX_AUTOCRYPT_VALUES`].
     pub autocrypt: Vec<String>,
+    /// Whether there were more `Autocrypt` values than [`MAX_AUTOCRYPT_VALUES`].
+    pub more_autocrypt: bool,
     /// The `Autocrypt-Gossip` values, at most [`MAX_GOSSIP_VALUES`]. They count only in a
     /// decrypted entity (Level 1 "Key Gossip").
     pub gossip: Vec<String>,
@@ -47,6 +51,7 @@ impl fmt::Debug for AutocryptFields {
             .field("date", &self.date)
             .field("is_report", &self.is_report)
             .field("autocrypt", &self.autocrypt.len())
+            .field("more_autocrypt", &self.more_autocrypt)
             .field("gossip", &self.gossip.len())
             .finish()
     }
@@ -72,13 +77,17 @@ pub fn autocrypt_fields(raw: &[u8]) -> Result<AutocryptFields, MimeError> {
                 .subtype()
                 .is_some_and(|sub| sub.eq_ignore_ascii_case("report"))
     });
+    let mut autocrypt = values("Autocrypt", MAX_AUTOCRYPT_VALUES.saturating_add(1));
+    let more_autocrypt = autocrypt.len() > MAX_AUTOCRYPT_VALUES;
+    autocrypt.truncate(MAX_AUTOCRYPT_VALUES);
     Ok(AutocryptFields {
         from: headers::addresses(root.from()),
         to: headers::addresses(root.to()),
         cc: headers::addresses(root.cc()),
         date: root.date().map(|d| d.to_timestamp()),
         is_report,
-        autocrypt: values("Autocrypt", MAX_AUTOCRYPT_VALUES),
+        autocrypt,
+        more_autocrypt,
         gossip: values("Autocrypt-Gossip", MAX_GOSSIP_VALUES),
     })
 }
@@ -124,7 +133,7 @@ Content-Type: text/plain\r\n\r\nhi\r\n";
     }
 
     #[test]
-    fn a_report_and_two_headers_are_seen() {
+    fn a_report_and_several_headers_are_seen() {
         let raw = b"From: a@example.org\r\n\
 Autocrypt: addr=a@example.org; keydata=AAAA\r\n\
 autocrypt: addr=a@example.org; keydata=BBBB\r\n\
@@ -133,11 +142,26 @@ Content-Type: multipart/report; report-type=delivery-status; boundary=x\r\n\r\n\
 --x\r\nContent-Type: text/plain\r\n\r\nbounced\r\n--x--\r\n";
         let f = autocrypt_fields(raw).unwrap();
         assert!(f.is_report);
-        assert_eq!(
-            f.autocrypt.len(),
-            MAX_AUTOCRYPT_VALUES,
-            "capped, case-insensitive"
-        );
+        assert_eq!(f.autocrypt.len(), 3, "case-insensitive");
+        assert!(!f.more_autocrypt);
+    }
+
+    #[test]
+    fn values_past_the_cap_are_flagged() {
+        let at = |n: usize| {
+            let mut raw = String::from("From: a@example.org\r\n");
+            for i in 0..n {
+                raw.push_str(&format!("Autocrypt: addr=a@example.org; keydata=A{i}\r\n"));
+            }
+            raw.push_str("\r\nhi\r\n");
+            autocrypt_fields(raw.as_bytes()).unwrap()
+        };
+        let full = at(MAX_AUTOCRYPT_VALUES);
+        assert_eq!(full.autocrypt.len(), MAX_AUTOCRYPT_VALUES);
+        assert!(!full.more_autocrypt);
+        let over = at(MAX_AUTOCRYPT_VALUES + 1);
+        assert_eq!(over.autocrypt.len(), MAX_AUTOCRYPT_VALUES);
+        assert!(over.more_autocrypt);
     }
 
     #[test]
