@@ -47,6 +47,7 @@ import app.mailcrane.settings.RulesList
 import app.mailcrane.settings.RulesState
 import app.mailcrane.settings.SETTINGS_GROUPS
 import app.mailcrane.settings.SettingsContent
+import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.SettingsGroupScreen
@@ -474,7 +475,7 @@ class A11yScreensTest {
     fun settingsGroups() {
         var group by mutableStateOf(SETTINGS_GROUPS.first())
         show { SettingsGroupScreen(group, GroupSettings(), GroupSections(), onBack = {}) }
-        for (each in SETTINGS_GROUPS) {
+        for (each in SETTINGS_GROUPS + SettingsScreenId.PushWakeUps) {
             group = each
             for (scale in listOf(1f, 2f)) {
                 fontScale = scale

@@ -95,9 +95,7 @@ class SettingsLoadGateTest {
 
     private val groupsWithValues =
         listOf(
-            SettingsScreenId.InboxAndReading,
-            SettingsScreenId.Writing,
-            SettingsScreenId.SwipeActions,
+            SettingsScreenId.General,
             SettingsScreenId.Appearance,
             SettingsScreenId.PrivacyAndSecurity,
         )
@@ -178,9 +176,7 @@ class SettingsLoadGateTest {
         val expected =
             mapOf(
                 // Grouping and contact photos are switches; the rest are choices.
-                SettingsScreenId.InboxAndReading to (false to true),
-                SettingsScreenId.Writing to (true to false),
-                SettingsScreenId.SwipeActions to (true to false),
+                SettingsScreenId.General to (true to true),
                 SettingsScreenId.Appearance to (true to true),
                 SettingsScreenId.PrivacyAndSecurity to (false to true),
             )
@@ -236,8 +232,6 @@ class SettingsLoadGateTest {
             SettingsStatus(
                 grouped = null,
                 undoSendSeconds = null,
-                swipeRight = null,
-                swipeLeft = null,
                 notificationsOn = null,
                 theme = null,
                 density = null,

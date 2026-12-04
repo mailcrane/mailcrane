@@ -1,8 +1,13 @@
 package app.mailcrane.settings
 
 import android.app.Application
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -84,6 +89,65 @@ class SettingsRegistryTest {
         val signatures = search("signature").filter { it.entry.key == "signature" }
         assertEquals(listOf(1L, 2L), signatures.map { it.accountId })
         assertEquals(listOf("Ann", "Bob"), signatures.map { it.breadcrumb })
+    }
+
+    @Test
+    fun regroupedSettingsAreFoundWithTheirNewPlace() {
+        // #1282: General took Inbox and reading, Writing and Swipe actions; UnifiedPush moved below Advanced.
+        val expected =
+            mapOf(
+                "undo" to ("undo_send_seconds" to "General"),
+                "swipe" to ("swipe_right" to "General"),
+                "conversation" to ("group_by_conversation" to "General"),
+                "push" to ("unifiedpush.enabled" to "Advanced › Push wake-ups"),
+            )
+        for ((query, place) in expected) {
+            val (key, breadcrumb) = place
+            val result = search(query).firstOrNull { it.entry.key == key }
+            assertEquals(query, breadcrumb, result?.breadcrumb)
+        }
+        assertEquals("General", search("swipe").first { it.entry.key == "swipe_left" }.breadcrumb)
+    }
+
+    @Test
+    fun theScreenIsSavedByNameAndARemovedNameOpensTheTopLevel() {
+        // #1282: a config change restores General or Push wake-ups; a name an update removed doesn't fail.
+        val scope = SaverScope { true }
+        for (screen in SettingsScreenId.entries) {
+            val saved = with(settingsScreenIdSaver) { scope.save(screen) }
+            assertEquals(screen.name, saved)
+            assertEquals(screen, settingsScreenIdSaver.restore(saved!!))
+        }
+        assertEquals(SettingsScreenId.Top, settingsScreenIdSaver.restore("InboxAndReading"))
+        assertEquals(SettingsScreenId.Advanced, SettingsScreenId.PushWakeUps.parent)
+        assertEquals(SettingsScreenId.Top, SettingsScreenId.Advanced.parent)
+        assertEquals(null, SettingsScreenId.Top.parent)
+    }
+
+    @Test
+    fun backFromPushWakeUpsGoesToAdvancedThenTheTopLevel() {
+        // #1282 criterion 4: the step SettingsScreen's Back (arrow and system Back) takes.
+        var screen = SettingsScreenId.PushWakeUps
+        screen = settingsBack(screen)
+        assertEquals(SettingsScreenId.Advanced, screen)
+        screen = settingsBack(screen)
+        assertEquals(SettingsScreenId.Top, screen)
+        assertEquals(SettingsScreenId.Top, settingsBack(SettingsScreenId.Top))
+        for (group in SETTINGS_GROUPS) assertEquals(group.name, SettingsScreenId.Top, settingsBack(group))
+    }
+
+    @Test
+    fun aConfigChangeRestoresGeneralAndPushWakeUps() {
+        val restorer = StateRestorationTester(compose)
+        var screen: MutableState<SettingsScreenId>? = null
+        restorer.setContent {
+            screen = rememberSaveable(stateSaver = settingsScreenIdSaver) { mutableStateOf(SettingsScreenId.Top) }
+        }
+        for (target in listOf(SettingsScreenId.General, SettingsScreenId.PushWakeUps)) {
+            compose.runOnIdle { screen?.value = target }
+            restorer.emulateSavedInstanceStateRestore()
+            compose.runOnIdle { assertEquals(target, screen?.value) }
+        }
     }
 
     @Test
