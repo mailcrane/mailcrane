@@ -85,7 +85,8 @@ data class SettingsShown(
 data class SettingEntry(
     /**
      * A stable id that parts 2 and 3 navigate by. It is the storage key where the setting has one (the DataStore
-     * key, or `file.key` for SharedPreferences); `about`, `rules` and `sign_in` aren't stored. Don't rename one.
+     * key, or `file.key` for SharedPreferences); `about`, `rules`, `sign_in` and `account_notifications` aren't
+     * stored. Don't rename one.
      */
     val key: String,
     @StringRes val title: Int,
@@ -166,6 +167,13 @@ val settingsRegistry: List<SettingEntry> =
             listOf(R.string.search_syn_battery, R.string.search_syn_push),
             SettingsScreenId.Notifications,
             available = { it.notificationsOn },
+        ),
+        // Each account's sound and vibration, in the phone's settings, one row per account (#1503).
+        SettingEntry(
+            "account_notifications",
+            R.string.settings_notifications_per_account,
+            synonyms = listOf(R.string.search_syn_notification_sound),
+            screen = SettingsScreenId.Notifications,
         ),
         SettingEntry(
             "unifiedpush.enabled",

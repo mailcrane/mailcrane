@@ -40,6 +40,12 @@
     <string name="settings_push_wake_ups_row_summary">Let a UnifiedPush distributor app wake Mailcrane to check for mail</string>
     <!-- #1282: where a search result lives when it's a screen below a group, for example "Advanced › Push wake-ups". -->
     <string name="settings_breadcrumb">%1$s › %2$s</string>
-    <!-- #1282: on Notifications, pointing to the settings each account has on its own page. -->
-    <string name="settings_notifications_per_account">Sound and vibration are set per account, on each account’s page.</string>
+    <!-- #1282, #1503: on Notifications, the header above one row per account, each opening that account's notification settings in the phone's settings. -->
+    <string name="settings_notifications_per_account">Sound and vibration for each account</string>
+    <!-- #1503: on Notifications when there is no account yet. -->
+    <string name="settings_notifications_no_accounts">Sound and vibration settings appear here once you add an account.</string>
+    <!-- #1503: TalkBack reads "Double-tap to open notification sound and vibration" on each account's row. -->
+    <string name="settings_notifications_account_open">open notification sound and vibration</string>
+    <!-- #1503: more words Settings search finds each account's sound and vibration rows by, comma-separated like the other search_syn strings. -->
+    <string name="search_syn_notification_sound">notification, ringtone, tone</string>
 </resources>

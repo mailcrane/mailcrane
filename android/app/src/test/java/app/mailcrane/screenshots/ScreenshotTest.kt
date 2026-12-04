@@ -189,6 +189,20 @@ class ScreenshotTest {
             }
         }
 
+    /** Notifications with two accounts, each with its own sound and vibration row (#1503). */
+    @Test
+    fun settingsNotifications() =
+        capture("settings_notifications") {
+            val accounts =
+                listOf(AccountSummary(1, "ann@example.org", "Ann"), AccountSummary(2, "ann@example.net", "Ann (work)"))
+            SettingsGroupScreen(
+                SettingsScreenId.Notifications,
+                GroupSettings(),
+                GroupSections(accounts = accounts),
+                onBack = {},
+            )
+        }
+
     @Test
     fun accountSettings() =
         capture("account_settings") {
