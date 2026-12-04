@@ -92,7 +92,7 @@
 
 use super::{format_keyword, snoozed_folder, KEYWORD_PREFIX};
 use crate::actions::backoff_secs;
-use crate::events::{CoreEvent, EventListener};
+use crate::events::{CoreEvent, EventListener, SyncErrorKind};
 use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{save_folders, ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{AccountId, Folder, FolderId, Snooze, SnoozeState, Store, StoreError};
@@ -139,7 +139,8 @@ pub struct SnoozeReport {
 /// a snooze's Snoozed folder) with `config`, once each, so the moved
 /// message's row is stored before that folder's `MessagesChanged` (#1387).
 /// That sync is best effort: a failure is logged and the next sync brings
-/// the row.
+/// the row. None is tried after a failure that may pass (the connection is
+/// likely gone), whether in the moves or in an earlier folder's sync.
 pub async fn sync_snoozes(
     store: &Store,
     session: &mut Session,
@@ -158,6 +159,9 @@ pub async fn sync_snoozes(
         let mut syncer = FolderSyncer::new(store, session, listener, account, config);
         if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
             tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a snooze move failed");
+            if matches!(e.kind(), SyncErrorKind::Network) {
+                break;
+            }
         }
     }
     Ok(report)
@@ -179,7 +183,8 @@ pub(crate) async fn sync_snooze_rows(
 }
 
 /// Carries out `work`. Returns the report and the folders a finished move
-/// landed in, each once (#1387).
+/// landed in, each once (#1387); none after a failure that may pass, which
+/// ends the run on a connection that's likely gone.
 async fn move_rows(
     store: &Store,
     session: &mut Session,
@@ -292,6 +297,7 @@ async fn move_rows(
                 report.remaining = report
                     .remaining
                     .saturating_add(work.len().saturating_sub(index));
+                landed.clear();
                 break;
             }
             Err(_) if cur.step == STEP_ROLLBACK => {

@@ -141,7 +141,8 @@ internal suspend fun snoozeWork(
     try {
         val left =
             wakeInBackground(
-                wake = core::wakeDueSnoozes,
+                // Replayed below, once, with WorkManager retrying (not the app's own loop too).
+                wake = core::wakeDueSnoozesWithoutReplay,
                 notify = notify,
                 ack = core::ackWokenSnoozes,
                 replay = core::replayActionsNow,

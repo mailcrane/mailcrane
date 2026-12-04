@@ -9,3 +9,10 @@
 -- `sender` is the display name if it isn't blank, else the address.
 ALTER TABLE snoozes ADD COLUMN subject TEXT NOT NULL DEFAULT '';
 ALTER TABLE snoozes ADD COLUMN sender TEXT NOT NULL DEFAULT '';
+
+-- A notice keeps the folder its wake moves the message to (#1368): only the
+-- message's row there says it was read or deleted since it came back. A
+-- copy elsewhere (a Gmail label, All Mail) can still carry the read flag it
+-- had before the snooze. NULL (a notice made before this migration, or a
+-- folder deleted since): the account's Inbox.
+ALTER TABLE snooze_notices ADD COLUMN destination_folder_id INTEGER;

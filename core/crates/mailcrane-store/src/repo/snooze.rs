@@ -297,15 +297,27 @@ const SNOOZED_ROW: &str = concat!(
 
 /// The current row of notice `n`'s message (#1368): a visible row in its
 /// account with that `Message-ID`, outside the Snoozed folder; a live row
-/// first, then one outside All Mail (the moved-back copy wins over Gmail's
-/// All Mail copy), then the newest.
+/// first, then one outside the `\All` folder (RFC 6154 §2: the moved-back
+/// copy wins over the copy every message also has there), then the newest.
+/// Rows in Trash and Junk don't count.
 const CURRENT_ROW: &str = concat!(
     "(SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id \
      WHERE f.account_id = n.account_id AND m.message_id_header = n.message_id_header \
-     AND m.hidden = 0 AND COALESCE(NOT ",
+     AND m.hidden = 0 AND COALESCE(f.role, '') NOT IN ('trash', 'junk') AND COALESCE(NOT ",
     snoozed_folder_sql!(),
     ", 1) ORDER BY m.deleted, COALESCE(f.role, '') = 'all', m.id DESC LIMIT 1)"
 );
+
+/// Notice `n`'s message's visible row in the folder its wake moved it to
+/// (#1368), live first: its destination while that folder exists, else the
+/// account's Inbox by role.
+const DESTINATION_ROW: &str = "(SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id \
+     WHERE f.account_id = n.account_id AND m.message_id_header = n.message_id_header \
+     AND m.hidden = 0 AND f.id = COALESCE( \
+     (SELECT d.id FROM folders d WHERE d.id = n.destination_folder_id), \
+     (SELECT i.id FROM folders i WHERE i.account_id = n.account_id AND i.role = 'inbox' \
+      ORDER BY i.remote_name LIMIT 1)) \
+     ORDER BY m.deleted, m.id DESC LIMIT 1)";
 
 /// What [`Store::snooze_messages`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -469,12 +481,15 @@ impl Store {
                 .optional()?;
             let local = row.map(|(m, _)| m);
             tx.execute(
-                "INSERT INTO snooze_notices (account_id, message_id_header, woken_at, \
-                 local_message_id, subject, sender) \
-                 SELECT s.account_id, s.message_id_header, ?2, m.id, \
-                 COALESCE(NULLIF(s.subject, ''), m.subject, ''), \
-                 COALESCE(NULLIF(s.sender, ''), NULLIF(TRIM(m.from_name), ''), m.from_addr, '') \
-                 FROM snoozes s LEFT JOIN messages m ON m.id = ?3 WHERE s.id = ?1",
+                concat!(
+                    "INSERT INTO snooze_notices (account_id, message_id_header, woken_at, \
+                     local_message_id, subject, sender, destination_folder_id) \
+                     SELECT s.account_id, s.message_id_header, ?2, m.id, \
+                     COALESCE(NULLIF(s.subject, ''), m.subject, ''), \
+                     COALESCE(NULLIF(s.sender, ''), NULLIF(TRIM(m.from_name), ''), m.from_addr, ''), ",
+                    wake_destination_sql!(),
+                    " FROM snoozes s LEFT JOIN messages m ON m.id = ?3 WHERE s.id = ?1"
+                ),
                 params![s.id.0, now, local],
             )?;
             if let Some(m) = local {
@@ -501,8 +516,9 @@ impl Store {
     /// dropped instead. So is one that no longer applies (#1368), as
     /// `take_new_mail` drops new mail that no longer qualifies: its message
     /// was snoozed again, a newer notice exists for it, or, once the move
-    /// back is done, its current row (outside All Mail) is read or deleted.
-    /// With no such row the notice is kept. One transaction.
+    /// back is done, its row in the folder the wake moved it to is read or
+    /// deleted, or its only visible copies are in Trash or Junk. With no
+    /// such row the notice is kept. One transaction.
     pub fn pending_snooze_notices(&self, now: i64) -> Result<Vec<SnoozeNotice>, StoreError> {
         let tx = self.write_tx()?;
         tx.execute(
@@ -523,16 +539,21 @@ impl Store {
              AND o.id > n.id)",
             [],
         )?;
-        // Back, and read or deleted since. A row only in All Mail doesn't
-        // count: Gmail's copy there can still be marked read from before the
-        // snooze until All Mail is synced again.
+        // Back, and read or deleted since: only the row where the wake put
+        // it counts. A copy elsewhere (a Gmail label, All Mail) can still be
+        // marked read from before the snooze until that folder syncs. Moved
+        // to Trash or Junk since, with no other visible copy, counts as
+        // deleted.
         tx.execute(
             &format!(
                 "DELETE FROM snooze_notices AS n WHERE NOT EXISTS (SELECT 1 FROM snoozes s \
                  WHERE s.account_id = n.account_id AND s.message_id_header = n.message_id_header) \
-                 AND EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
-                 WHERE c.id = {CURRENT_ROW} AND COALESCE(cf.role, '') <> 'all' \
-                 AND (c.seen = 1 OR c.deleted = 1))"
+                 AND (EXISTS (SELECT 1 FROM messages c WHERE c.id = {DESTINATION_ROW} \
+                 AND (c.seen = 1 OR c.deleted = 1)) \
+                 OR ({CURRENT_ROW} IS NULL AND EXISTS (SELECT 1 FROM messages t \
+                 JOIN folders tf ON tf.id = t.folder_id WHERE tf.account_id = n.account_id \
+                 AND t.message_id_header = n.message_id_header AND t.hidden = 0 \
+                 AND tf.role IN ('trash', 'junk'))))"
             ),
             [],
         )?;

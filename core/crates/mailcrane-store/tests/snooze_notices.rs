@@ -572,6 +572,95 @@ fn a_notice_for_an_unread_returned_message_stays() -> R {
     Ok(())
 }
 
+/// #1368 item 5c (self-review): only the row in the folder the wake moved
+/// the message to counts. A Gmail label copy still marked read from before
+/// the snooze doesn't drop the notice, with or without the moved-back row.
+#[test]
+fn a_read_label_copy_keeps_the_notice() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let (id, inbox) = snoozed_from_inbox(&store, a, "<m1@example.org>", Some("Bob"), None)?;
+    store.take_due_snoozes(WAKE)?;
+    store.delete_snooze(id, false)?;
+    let work = folder(&store, a, "Work", None)?;
+    let label = row_in(&store, work, 1, "<m1@example.org>", "Lunch", None, None)?;
+    seen(&store, label)?;
+    assert_eq!(
+        store.pending_snooze_notices(WAKE)?.len(),
+        1,
+        "the label's read copy, no Inbox row yet"
+    );
+    let back = row_in(&store, inbox, 9, "<m1@example.org>", "Lunch", None, None)?;
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(notices.len(), 1, "the moved-back row is unread");
+    assert_eq!(notices[0].local_message_id, Some(back));
+    seen(&store, back)?;
+    assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "read");
+    Ok(())
+}
+
+/// #1368 item 5c: the destination is the folder the message was snoozed
+/// from, not the Inbox, when that folder still exists.
+#[test]
+fn the_wake_destination_decides_not_the_inbox() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let inbox = folder(&store, a, "INBOX", Some(FolderRole::Inbox))?;
+    let work = folder(&store, a, "Work", None)?;
+    let row = row_in(&store, work, 2, "<m1@example.org>", "Lunch", None, None)?;
+    let id = store
+        .snooze_message(&NewSnooze {
+            account_id: a,
+            message_id_header: "<m1@example.org>".into(),
+            original_folder_id: Some(work),
+            hide_message: Some(row),
+            snapshot_from: Some(row),
+            wake_at: WAKE,
+        })?
+        .ok_or("snooze refused")?;
+    store.finish_snooze(id, true)?;
+    store.take_due_snoozes(WAKE)?;
+    store.delete_snooze(id, false)?;
+    let copy = row_in(&store, inbox, 4, "<m1@example.org>", "Lunch", None, None)?;
+    seen(&store, copy)?;
+    assert_eq!(
+        store.pending_snooze_notices(WAKE)?.len(),
+        1,
+        "an Inbox copy"
+    );
+    let back = row_in(&store, work, 5, "<m1@example.org>", "Lunch", None, None)?;
+    seen(&store, back)?;
+    assert!(
+        store.pending_snooze_notices(WAKE)?.is_empty(),
+        "read where it went back"
+    );
+    Ok(())
+}
+
+/// #1368 item 5c (self-review): a message moved to Trash since it came back
+/// counts as deleted once no other visible copy is left, and a Trash row is
+/// never the notice's row.
+#[test]
+fn a_notice_for_a_message_moved_to_trash_is_dropped() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let (id, inbox) = snoozed_from_inbox(&store, a, "<m1@example.org>", Some("Bob"), None)?;
+    store.take_due_snoozes(WAKE)?;
+    store.delete_snooze(id, false)?;
+    let back = row_in(&store, inbox, 9, "<m1@example.org>", "Lunch", None, None)?;
+    let trash = folder(&store, a, "Trash", Some(FolderRole::Trash))?;
+    row_in(&store, trash, 1, "<m1@example.org>", "Lunch", None, None)?;
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(notices.len(), 1, "still in the Inbox too");
+    assert_eq!(notices[0].local_message_id, Some(back));
+    store.delete_message_row(back)?;
+    assert!(
+        store.pending_snooze_notices(WAKE)?.is_empty(),
+        "only in Trash"
+    );
+    Ok(())
+}
+
 /// Two accounts with the same `Message-ID`: each notice keeps its own
 /// account's text, and reading one account's copy drops only its notice.
 #[test]

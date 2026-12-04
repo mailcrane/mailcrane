@@ -151,6 +151,12 @@ interface MailboxCore {
     suspend fun wakeDueSnoozes(): List<WokenMessage> = emptyList()
 
     /**
+     * [wakeDueSnoozes] without starting the app's own replay of the woken accounts: for a caller that
+     * replays them itself and retries ([app.mailcrane.work.SnoozeWorker]), so each is replayed once.
+     */
+    suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> = wakeDueSnoozes()
+
+    /**
      * Acknowledges "back from snooze" notices ([WokenMessage.noticeId]) once they are posted, or
      * deliberately not: [wakeDueSnoozes] doesn't return them again. @throws SnoozeFailure
      */
@@ -440,6 +446,8 @@ class UniffiMailboxCore(
         woken.map { it.accountId }.distinct().forEach { replaySoon(it) }
         return woken
     }
+
+    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> = withContext(io) { engine.wakeDueSnoozes() }
 
     override suspend fun ackWokenSnoozes(noticeIds: List<Long>) = withContext(io) { engine.ackWokenSnoozes(noticeIds) }
 

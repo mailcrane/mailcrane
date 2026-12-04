@@ -39,6 +39,11 @@ private class FakeSnoozes : MailboxCore {
         return pending
     }
 
+    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> {
+        calls += "wake without replay"
+        return pending
+    }
+
     override suspend fun ackWokenSnoozes(noticeIds: List<Long>) {
         calls += "ack $noticeIds"
         acks += noticeIds
@@ -217,9 +222,10 @@ class SnoozeWakerTest {
     @Test
     fun theWorkerWorksOnTheCoreItIsGiven() =
         runTest {
-            // #1387: the app's core, so the events reach the lists it shows.
+            // #1387: the app's core, so the events reach the lists it shows. Its wake doesn't start the
+            // app's own replay loop: the worker replays each account once and WorkManager retries.
             val result = snoozeWork(core, ::post) { scheduled += it }
-            assertEquals(listOf("wake", "ack [5]", "replay 1", "next"), core.calls)
+            assertEquals(listOf("wake without replay", "ack [5]", "replay 1", "next"), core.calls)
             assertEquals(listOf<Long?>(2_000), scheduled)
             assertEquals(ListenableWorker.Result.success(), result)
         }
