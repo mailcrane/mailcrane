@@ -1273,7 +1273,8 @@ fn select_exists_fault(shared: &Shared, faults: &[Fault], reply: String) -> Stri
     else {
         return reply;
     };
-    let key = "select-exists".to_string();
+    // A key no command text can match (the other once-faults record theirs).
+    let key = "\0select-exists".to_string();
     let first = match shared.fired.lock() {
         Ok(mut fired) if !fired.contains(&key) => {
             fired.push(key);
