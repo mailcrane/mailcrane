@@ -1319,10 +1319,14 @@ async fn an_over_cap_answer_after_the_last_login_segment_poisons_the_session() {
         let error = result.err().map(|f| f.error).expect("over the cap");
         refused_and_poisoned(&mut session, &written, error).await;
     }
+    // XOAUTH2 reaches its final read only after the error challenge
+    // (RFC 7628 §3.2.3): the empty line is the last segment sent.
     let (mut session, written) = Script::new()
         .text("+ \r\n")
+        .text("+ eyJzdGF0dXMiOiI0MDEifQ==\r\n")
         .text(&flood)
         .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
         .session_as(&["IMAP4rev1", "AUTH=XOAUTH2"], LONG_TIMEOUT);
     let auth = crate::ImapAuth::XOAuth2(crate::Secret::new("token"));
     let result = session.login("user@example.org", &auth).await;
@@ -1339,6 +1343,35 @@ async fn a_noop_or_capability_over_a_cap_poisons_the_session() {
         .text("A0001 OK done\r\n")
         .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
     let error = session.noop().await.expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session
+        .run_command("CAPABILITY", &[])
+        .await
+        .map(|_| ())
+        .expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+#[tokio::test]
+async fn an_over_cap_examine_poisons_the_session() {
+    // RFC 9051 §6.3.3: after `OK` the server has the folder selected
+    // read-only, as with SELECT.
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK [READ-ONLY] done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session
+        .run_command("EXAMINE", &[Arg::Str(b"INBOX")])
+        .await
+        .map(|_| ())
+        .expect_err("over the cap");
     refused_and_poisoned(&mut session, &written, error).await;
 }
 
@@ -1411,8 +1444,10 @@ async fn a_mutating_uid_command_over_a_cap_poisons_the_session() {
 }
 
 /// STARTTLS answered over a cap: the connection is consumed by the error,
-/// so no session exists to reuse (#1512). Played by a bare TCP server, as
-/// the part before TLS is plain text.
+/// so no session exists to reuse. Needs no change for #1512, and passed
+/// before it: it guards the one state-changing command outside `run`,
+/// which has no poisoning of its own. Played by a bare TCP server, as the
+/// part before TLS is plain text.
 #[tokio::test]
 async fn an_over_cap_starttls_answer_leaves_no_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

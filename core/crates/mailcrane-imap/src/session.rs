@@ -676,7 +676,9 @@ impl Session {
 
     /// Whether an earlier error left this session's connection in an
     /// unknown state: it closed, a command timed out (its reply may still
-    /// arrive), or the server sent something unreadable (#614). Never cleared;
+    /// arrive), the server sent something unreadable (#614), or an answer
+    /// over a limit was read past to a command that may have changed the
+    /// server's state (#1512). Never cleared;
     /// such a session should be dropped, not used again.
     pub fn is_poisoned(&self) -> bool {
         self.conn.is_poisoned()
@@ -1405,7 +1407,7 @@ async fn exchange_counted(
                 // (RFC 9051 §6.2.2). It would get back in step, but the
                 // session would still not be logged in, so every caller
                 // drops it, and it is a path only a hostile server reaches.
-                Err(ImapError::ResponseTooLarge) => return Err(ImapError::ResponseTooLarge),
+                // `ResponseTooLarge` takes the same arm as every other error.
                 Err(e) => return Err(e),
             }
         }
