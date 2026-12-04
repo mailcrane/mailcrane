@@ -126,7 +126,8 @@ class SettingsGroupsTest {
             listOf("Conversations", "Reading", "Writing", "Swipe actions").map { name ->
                 val nodes = compose.onAllNodes(hasText(name) and heading).fetchSemanticsNodes()
                 assertEquals("one $name heading", 1, nodes.size)
-                nodes.single().boundsInRoot.top
+                // Unclipped: headings below the fold would all read as the viewport's bottom edge.
+                nodes.single().positionInRoot.y
             }
         assertTrue("headings in order", tops.zipWithNext().all { (a, b) -> a < b })
     }
