@@ -52,11 +52,16 @@ pub struct SnoozeNotice {
     pub account_id: AccountId,
     /// The woken message's `Message-ID` header.
     pub message_id_header: String,
-    /// Its row in the Snoozed folder when it woke, if it was synced.
+    /// The message's current row (#1368): a visible row outside the
+    /// Snoozed folder, the moved-back copy before Gmail's All Mail copy;
+    /// else its row in the Snoozed folder when it woke, while that row
+    /// still exists; else `None`. Never an id whose row is gone.
     pub local_message_id: Option<MessageId>,
-    /// That row's subject, copied when it woke (empty if not synced).
+    /// The subject the snooze kept when it was made (#1386), else the
+    /// Snoozed folder row's when it woke; empty if neither was known.
     pub subject: String,
-    /// That row's sender name, else address, copied when it woke.
+    /// The sender (display name if not blank, else address), by the same
+    /// rule as [`SnoozeNotice::subject`].
     pub sender: String,
     /// When it woke, unix seconds UTC.
     pub woken_at: i64,
@@ -74,8 +79,20 @@ pub struct NewSnooze {
     pub original_folder_id: Option<FolderId>,
     /// The local row to hide until the server move is done, if any.
     pub hide_message: Option<MessageId>,
+    /// The row whose subject and sender the snooze keeps for its "back from
+    /// snooze" notice (#1386): the row the user snoozed. A snooze made
+    /// again keeps what it had where this gives nothing.
+    pub snapshot_from: Option<MessageId>,
     /// Wake time, unix seconds UTC.
     pub wake_at: i64,
+}
+
+/// A snooze [`Store::take_due_snoozes`] woke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueSnooze {
+    pub snooze: Snooze,
+    /// The Snoozed folder whose row of the message it hid, if it found one.
+    pub hidden_in: Option<FolderId>,
 }
 
 /// A stored snooze.
@@ -105,6 +122,11 @@ pub struct Snooze {
     /// The copy's UID in the target, from the server's COPYUID
     /// (`migrations/0025_snooze_copy_uid.sql`, #450); `None` if it sent none.
     pub copy_uid: Option<u32>,
+    /// The message's subject when it was snoozed
+    /// (`migrations/0045_snooze_snapshot.sql`, #1386); empty if unknown.
+    pub subject: String,
+    /// Its sender then: display name if not blank, else address.
+    pub sender: String,
 }
 
 impl Snooze {
@@ -213,7 +235,7 @@ pub struct KeywordedMessage {
 
 const COLS: &str = "id, account_id, message_id_header, original_folder_id, local_message_id, \
     wake_at, state, on_server, mark_unread, attempts, next_attempt_at, step, target_uidnext, \
-    rollback_since, copy_uid";
+    rollback_since, copy_uid, subject, sender";
 
 fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
     Ok(Snooze {
@@ -238,8 +260,52 @@ fn from_row(r: &Row<'_>) -> Result<Snooze, StoreError> {
             .get::<_, Option<i64>>(14)?
             .map(|v| narrow(v, "copy_uid"))
             .transpose()?,
+        subject: r.get(15)?,
+        sender: r.get(16)?,
     })
 }
+
+/// Subject and sender of message row ?1, for a snooze's snapshot (#1386).
+/// The sender is the display name if it isn't blank, else the address, the
+/// rule new-mail notifications use.
+const SNAPSHOT: &str = "SELECT subject, COALESCE(NULLIF(TRIM(from_name), ''), from_addr, '') \
+    FROM messages WHERE id = ?1";
+
+/// The snapshot of `message`, or two empty strings if there's none.
+fn snapshot(
+    conn: &rusqlite::Connection,
+    message: Option<MessageId>,
+) -> Result<(String, String), StoreError> {
+    let Some(m) = message else {
+        return Ok(Default::default());
+    };
+    Ok(conn
+        .query_row(SNAPSHOT, params![m.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// The message's row in its account's Snoozed folder (?1 the account, ?2
+/// the `Message-ID`), as `find_message_by_header` orders them, with that
+/// folder's id.
+const SNOOZED_ROW: &str = concat!(
+    "SELECT m.id, f.id FROM messages m JOIN folders f ON f.id = m.folder_id \
+     WHERE f.account_id = ?1 AND ",
+    snoozed_folder_sql!(),
+    " AND m.message_id_header = ?2 ORDER BY m.deleted, m.id LIMIT 1"
+);
+
+/// The current row of notice `n`'s message (#1368): a visible row in its
+/// account with that `Message-ID`, outside the Snoozed folder; a live row
+/// first, then one outside All Mail (the moved-back copy wins over Gmail's
+/// All Mail copy), then the newest.
+const CURRENT_ROW: &str = concat!(
+    "(SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id \
+     WHERE f.account_id = n.account_id AND m.message_id_header = n.message_id_header \
+     AND m.hidden = 0 AND COALESCE(NOT ",
+    snoozed_folder_sql!(),
+    ", 1) ORDER BY m.deleted, COALESCE(f.role, '') = 'all', m.id DESC LIMIT 1)"
+);
 
 /// What [`Store::snooze_messages`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +348,8 @@ impl Store {
         }
         let mut ids = Vec::with_capacity(plans.len());
         for s in plans {
+            // Read before hiding, while the row is known for sure (#1386).
+            let (subject, sender) = snapshot(&tx, s.snapshot_from)?;
             if let Some(message) = s.hide_message {
                 tx.execute(
                     "UPDATE messages SET hidden = 1 WHERE id = ?1",
@@ -290,9 +358,12 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO snoozes (account_id, message_id_header, original_folder_id, \
-                 local_message_id, wake_at, state) VALUES (?1, ?2, ?3, ?4, ?5, 'to_snooze') \
+                 local_message_id, wake_at, state, subject, sender) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'to_snooze', ?6, ?7) \
                  ON CONFLICT (account_id, message_id_header) DO UPDATE SET \
                  wake_at = excluded.wake_at, state = 'to_snooze', mark_unread = 1, \
+                 subject = CASE WHEN excluded.subject <> '' THEN excluded.subject ELSE subject END, \
+                 sender = CASE WHEN excluded.sender <> '' THEN excluded.sender ELSE sender END, \
                  local_message_id = COALESCE(excluded.local_message_id, local_message_id), \
                  original_folder_id = COALESCE(original_folder_id, excluded.original_folder_id), \
                  attempts = 0, next_attempt_at = 0, \
@@ -304,7 +375,9 @@ impl Store {
                     s.message_id_header,
                     s.original_folder_id.map(|f| f.0),
                     s.hide_message.map(|m| m.0),
-                    s.wake_at
+                    s.wake_at,
+                    subject,
+                    sender
                 ],
             )?;
             ids.push(SnoozeId(tx.query_row(
@@ -318,18 +391,24 @@ impl Store {
     }
 
     /// Records a snooze another install made (learnt from the server
-    /// keyword). Does nothing if this message already has one.
+    /// keyword on `message`, its row in the Snoozed folder, whose subject
+    /// and sender it keeps, #1386). Does nothing if this message already
+    /// has one.
     pub fn learn_snooze(
         &self,
         account: AccountId,
         message_id_header: &str,
         wake_at: i64,
+        message: Option<MessageId>,
     ) -> Result<bool, StoreError> {
-        let n = self.conn.execute(
+        let tx = self.write_tx()?;
+        let (subject, sender) = snapshot(&tx, message)?;
+        let n = tx.execute(
             "INSERT OR IGNORE INTO snoozes (account_id, message_id_header, wake_at, state, \
-             on_server) VALUES (?1, ?2, ?3, 'snoozed', 1)",
-            params![account.0, message_id_header, wake_at],
+             on_server, subject, sender) VALUES (?1, ?2, ?3, 'snoozed', 1, ?4, ?5)",
+            params![account.0, message_id_header, wake_at, subject, sender],
         )?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -361,11 +440,14 @@ impl Store {
     }
 
     /// Turns every snooze due at `now` from `Snoozed` into `ToWake` and
-    /// returns them. Each is returned once. Each also gets a "back from
-    /// snooze" notice, in the same transaction, which
+    /// returns them. Each is returned once. In the same transaction (#1368)
+    /// each also gets a "back from snooze" notice, which
     /// [`Store::pending_snooze_notices`] returns until the app acknowledges
-    /// it (#1350).
-    pub fn take_due_snoozes(&self, now: i64) -> Result<Vec<Snooze>, StoreError> {
+    /// it (#1350), and its message's row in the account's Snoozed folder, if
+    /// there is one, is hidden until the move back. The notice keeps that
+    /// row, and the subject and sender the snooze kept when it was made
+    /// (#1386), or that row's where the snooze kept none.
+    pub fn take_due_snoozes(&self, now: i64) -> Result<Vec<DueSnooze>, StoreError> {
         let tx = self.write_tx()?;
         let due = {
             let sql = format!(
@@ -376,12 +458,33 @@ impl Store {
             let rows = stmt.query_map(params![now], |r| Ok(from_row(r)))?;
             rows.map(|r| r?).collect::<Result<Vec<_>, _>>()?
         };
-        tx.execute(
-            "INSERT INTO snooze_notices (account_id, message_id_header, woken_at) \
-             SELECT account_id, message_id_header, ?1 FROM snoozes \
-             WHERE state = 'snoozed' AND wake_at <= ?1",
-            params![now],
-        )?;
+        let mut woken = Vec::with_capacity(due.len());
+        for s in due {
+            let row: Option<(i64, i64)> = tx
+                .query_row(
+                    SNOOZED_ROW,
+                    params![s.account_id.0, s.message_id_header],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let local = row.map(|(m, _)| m);
+            tx.execute(
+                "INSERT INTO snooze_notices (account_id, message_id_header, woken_at, \
+                 local_message_id, subject, sender) \
+                 SELECT s.account_id, s.message_id_header, ?2, m.id, \
+                 COALESCE(NULLIF(s.subject, ''), m.subject, ''), \
+                 COALESCE(NULLIF(s.sender, ''), NULLIF(TRIM(m.from_name), ''), m.from_addr, '') \
+                 FROM snoozes s LEFT JOIN messages m ON m.id = ?3 WHERE s.id = ?1",
+                params![s.id.0, now, local],
+            )?;
+            if let Some(m) = local {
+                tx.execute("UPDATE messages SET hidden = 1 WHERE id = ?1", params![m])?;
+            }
+            woken.push(DueSnooze {
+                snooze: s,
+                hidden_in: row.map(|(_, f)| FolderId(f)),
+            });
+        }
         tx.execute(
             "UPDATE snoozes SET state = 'to_wake', attempts = 0, next_attempt_at = 0, \
              step = 0, target_uidnext = NULL, rollback_since = NULL \
@@ -389,45 +492,58 @@ impl Store {
             params![now],
         )?;
         tx.commit()?;
-        Ok(due)
-    }
-
-    /// Records the woken message's row in the Snoozed folder on its
-    /// notices that don't have one yet (#1350), with its subject and sender
-    /// (name, else address), so a notice delivered again keeps the same
-    /// message and text even after the row is moved back or gone.
-    pub fn set_snooze_notice_message(
-        &self,
-        account: AccountId,
-        message_id_header: &str,
-        message: MessageId,
-    ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "UPDATE snooze_notices SET local_message_id = ?3, \
-             subject = COALESCE((SELECT subject FROM messages WHERE id = ?3), ''), \
-             sender = COALESCE((SELECT COALESCE(from_name, from_addr) FROM messages \
-                                WHERE id = ?3), '') \
-             WHERE account_id = ?1 AND message_id_header = ?2 AND local_message_id IS NULL",
-            params![account.0, message_id_header, message.0],
-        )?;
-        Ok(())
+        Ok(woken)
     }
 
     /// The "back from snooze" notices the app hasn't acknowledged, oldest
     /// first (#1350). Each call counts as a delivery: a notice delivered
     /// [`MAX_DELIVERIES`] times, or woken more than 90 days before `now`, is
-    /// dropped instead. One transaction.
+    /// dropped instead. So is one that no longer applies (#1368), as
+    /// `take_new_mail` drops new mail that no longer qualifies: its message
+    /// was snoozed again, a newer notice exists for it, or, once the move
+    /// back is done, its current row (outside All Mail) is read or deleted.
+    /// With no such row the notice is kept. One transaction.
     pub fn pending_snooze_notices(&self, now: i64) -> Result<Vec<SnoozeNotice>, StoreError> {
         let tx = self.write_tx()?;
         tx.execute(
             "DELETE FROM snooze_notices WHERE deliveries >= ?1 OR woken_at < ?2",
             params![MAX_DELIVERIES, now.saturating_sub(NOTICE_KEEP_SECS)],
         )?;
+        // Snoozed again: the next wake makes a fresh notice.
+        tx.execute(
+            "DELETE FROM snooze_notices AS n WHERE EXISTS (SELECT 1 FROM snoozes s \
+             WHERE s.account_id = n.account_id AND s.message_id_header = n.message_id_header \
+             AND s.state IN ('to_snooze', 'snoozed'))",
+            [],
+        )?;
+        // Woke twice: the newest stays.
+        tx.execute(
+            "DELETE FROM snooze_notices AS n WHERE EXISTS (SELECT 1 FROM snooze_notices o \
+             WHERE o.account_id = n.account_id AND o.message_id_header = n.message_id_header \
+             AND o.id > n.id)",
+            [],
+        )?;
+        // Back, and read or deleted since. A row only in All Mail doesn't
+        // count: Gmail's copy there can still be marked read from before the
+        // snooze until All Mail is synced again.
+        tx.execute(
+            &format!(
+                "DELETE FROM snooze_notices AS n WHERE NOT EXISTS (SELECT 1 FROM snoozes s \
+                 WHERE s.account_id = n.account_id AND s.message_id_header = n.message_id_header) \
+                 AND EXISTS (SELECT 1 FROM messages c JOIN folders cf ON cf.id = c.folder_id \
+                 WHERE c.id = {CURRENT_ROW} AND COALESCE(cf.role, '') <> 'all' \
+                 AND (c.seen = 1 OR c.deleted = 1))"
+            ),
+            [],
+        )?;
         let notices = {
-            let mut stmt = tx.prepare(
-                "SELECT id, account_id, message_id_header, local_message_id, woken_at, \
-                 deliveries, subject, sender FROM snooze_notices ORDER BY woken_at, id",
-            )?;
+            let mut stmt = tx.prepare(&format!(
+                "SELECT n.id, n.account_id, n.message_id_header, \
+                 COALESCE({CURRENT_ROW}, (SELECT k.id FROM messages k \
+                 WHERE k.id = n.local_message_id)), \
+                 n.woken_at, n.deliveries, n.subject, n.sender FROM snooze_notices n \
+                 ORDER BY n.woken_at, n.id"
+            ))?;
             let rows = stmt.query_map([], |r| {
                 Ok(SnoozeNotice {
                     id: r.get(0)?,

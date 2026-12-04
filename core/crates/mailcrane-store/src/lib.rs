@@ -62,11 +62,12 @@ pub use repo::{
     SearchFilter, SentCopy, ServerCopy, SignatureSetting, ThreadSummary, UnthreadedMessage,
     ACCOUNT_COLOR_COUNT, MAX_DRAFT_ATTACHMENT_BYTES, MAX_SIGNATURE_BYTES, ORPHAN_HIDE_MAX_AGE,
 };
+pub use repo::{
+    DueSnooze, KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen,
+    SnoozeState, Snoozing,
+};
 pub use repo::{InviteAnswer, InviteKey, InviteReply, InviteReplyState};
 pub use repo::{JmapRow, JmapUpserted, Protocol};
-pub use repo::{
-    KeywordedMessage, NewSnooze, Snooze, SnoozeId, SnoozeNotice, SnoozeSeen, SnoozeState, Snoozing,
-};
 pub use repo::{NewMail, MAX_NOTICE_DELIVERIES};
 pub use repo::{PgpKeyRow, WrappedPrivate};
 pub use repo::{ServerRules, ServerRulesState};

@@ -24,6 +24,7 @@ fn new(account: AccountId) -> NewSnooze {
         message_id_header: "m1@example.org".into(),
         original_folder_id: None,
         hide_message: None,
+        snapshot_from: None,
         wake_at: 1_795_600_000,
     }
 }

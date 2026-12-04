@@ -299,6 +299,7 @@ mod tests {
                 message_id_header: "lunch@example.net".into(),
                 original_folder_id: None,
                 hide_message: None,
+                snapshot_from: None,
                 wake_at: 1_000,
             })
             .expect("snooze")

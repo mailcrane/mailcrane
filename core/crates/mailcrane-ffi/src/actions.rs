@@ -500,6 +500,8 @@ impl SyncEngine {
         }
         // On the engine's clock (#1389), read as each step starts.
         let clock = self.clock();
+        // The folder sync after a snooze move uses the engine's settings (#1387).
+        let config = self.config;
         // JMAP accounts (M3-04): actions only. Drafts stay on this device and
         // snoozes are local until JMAP gets its own way to share them.
         if let Some(r) = self.run_jmap(account, |s| {
@@ -529,6 +531,7 @@ impl SyncEngine {
                     listener,
                     account,
                     clock.now(),
+                    config,
                 ))
                 .await?;
                 Ok(replayed

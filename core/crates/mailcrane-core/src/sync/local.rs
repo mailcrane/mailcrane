@@ -24,6 +24,7 @@ pub async fn push_local_changes(
     listener: &dyn EventListener,
     account: AccountId,
     now: i64,
+    config: crate::sync::SyncConfig,
 ) {
     let _ = crate::actions::replay(store, session, listener, account, now).await;
     let _ = crate::drafts::upload_drafts(store, session, account, now).await;
@@ -31,7 +32,7 @@ pub async fn push_local_changes(
     // Boxed: the snooze sync's future is large, and it runs on threads with
     // the default 2 MB stack (#459 review).
     let _ = Box::pin(crate::snooze::sync_snoozes(
-        store, session, listener, account, now,
+        store, session, listener, account, now, config,
     ))
     .await;
 }

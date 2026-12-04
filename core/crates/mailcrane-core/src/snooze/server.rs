@@ -93,7 +93,7 @@
 use super::{format_keyword, snoozed_folder, KEYWORD_PREFIX};
 use crate::actions::backoff_secs;
 use crate::events::{CoreEvent, EventListener};
-use crate::sync::SyncError;
+use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{save_folders, ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{AccountId, Folder, FolderId, Snooze, SnoozeState, Store, StoreError};
 
@@ -134,24 +134,40 @@ pub struct SnoozeReport {
 /// wake-time keyword when allowed) and woken ones back, unread. Failures
 /// that may pass are retried later with back-off; refusals undo the snooze
 /// locally. Only a local database failure comes back as an error.
+///
+/// Then syncs each folder a finished move landed in (a wake's destination,
+/// a snooze's Snoozed folder) with `config`, once each, so the moved
+/// message's row is stored before that folder's `MessagesChanged` (#1387).
+/// That sync is best effort: a failure is logged and the next sync brings
+/// the row.
 pub async fn sync_snoozes(
     store: &Store,
     session: &mut Session,
     listener: &dyn EventListener,
     account: AccountId,
     now: i64,
+    config: SyncConfig,
 ) -> Result<SnoozeReport, SyncError> {
     let work: Vec<Snooze> = store
         .list_snoozes(Some(account))?
         .into_iter()
         .filter(|s| s.state != SnoozeState::Snoozed && s.next_attempt_at <= now)
         .collect();
-    sync_snooze_rows(store, session, listener, now, work).await
+    let (report, landed) = move_rows(store, session, listener, now, work).await?;
+    for folder in landed {
+        let mut syncer = FolderSyncer::new(store, session, listener, account, config);
+        if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
+            tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a snooze move failed");
+        }
+    }
+    Ok(report)
 }
 
-/// [`sync_snoozes`] on `work`, the rows as the caller read them. The fault
-/// table (#459) reads them, lets the user change one, then hands the old
-/// copy here: the race between a sync's read and its writes.
+/// [`sync_snoozes`] on `work`, the rows as the caller read them, without
+/// the folder syncs after it. The fault table (#459) reads them, lets the
+/// user change one, then hands the old copy here: the race between a
+/// sync's read and its writes.
+#[cfg(test)]
 pub(crate) async fn sync_snooze_rows(
     store: &Store,
     session: &mut Session,
@@ -159,9 +175,22 @@ pub(crate) async fn sync_snooze_rows(
     now: i64,
     work: Vec<Snooze>,
 ) -> Result<SnoozeReport, SyncError> {
+    Ok(move_rows(store, session, listener, now, work).await?.0)
+}
+
+/// Carries out `work`. Returns the report and the folders a finished move
+/// landed in, each once (#1387).
+async fn move_rows(
+    store: &Store,
+    session: &mut Session,
+    listener: &dyn EventListener,
+    now: i64,
+    work: Vec<Snooze>,
+) -> Result<(SnoozeReport, Vec<FolderId>), SyncError> {
     let mut report = SnoozeReport::default();
+    let mut landed: Vec<FolderId> = Vec::new();
     if work.is_empty() {
-        return Ok(report);
+        return Ok((report, landed));
     }
     for (index, s) in work.iter().enumerate() {
         if s.state == SnoozeState::Snoozed {
@@ -225,9 +254,20 @@ pub(crate) async fn sync_snooze_rows(
                         .get_snooze_by_id(s.id)?
                         .is_none_or(|now| now.seen() != cur.seen()) => {}
             Ok(Some(changed)) => {
-                match s.state {
-                    SnoozeState::ToSnooze => report.snoozed += 1,
-                    _ => report.woken += 1,
+                // Where the message is now on the server; its row there
+                // comes with that folder's sync (#1387).
+                let into = match s.state {
+                    SnoozeState::ToSnooze => {
+                        report.snoozed += 1;
+                        snoozed_folder(store, s.account_id)?.map(|f| f.id)
+                    }
+                    _ => {
+                        report.woken += 1;
+                        wake_destination(store, &cur).ok().map(|f| f.id)
+                    }
+                };
+                if let Some(folder) = into.filter(|f| !landed.contains(f)) {
+                    landed.push(folder);
                 }
                 for folder_id in changed {
                     listener.on_event(CoreEvent::MessagesChanged { folder_id });
@@ -300,7 +340,7 @@ pub(crate) async fn sync_snooze_rows(
             }
         }
     }
-    Ok(report)
+    Ok((report, landed))
 }
 
 #[cfg(test)]
