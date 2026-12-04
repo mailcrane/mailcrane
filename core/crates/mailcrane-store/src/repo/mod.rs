@@ -34,7 +34,8 @@ pub use invite_replies::{InviteAnswer, InviteKey, InviteReply, InviteReplyState}
 pub use jmap::{JmapRow, JmapUpserted, Protocol};
 pub use notify::{NewMail, MAX_DELIVERIES as MAX_NOTICE_DELIVERIES};
 pub use outbox::{
-    NewOutboxMessage, OutboxId, OutboxMessage, OutboxState, SaveSentCopy, ScheduleMode, SentCopy,
+    NewOutboxMessage, OutboxBccCopy, OutboxId, OutboxMessage, OutboxState, SaveSentCopy,
+    ScheduleMode, SentCopy,
 };
 pub use pending_ops::{
     CancelReport, ColourLabel, DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow,

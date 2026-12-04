@@ -49,6 +49,7 @@ pub(crate) fn text_fields_of_compose(draft: &ComposeDraft) -> DraftFields {
 /// The compose draft for stored `fields` of `account`.
 pub fn compose_of_fields(account: AccountId, fields: DraftFields) -> ComposeDraft {
     ComposeDraft {
+        security: Default::default(),
         account_id: account,
         priority: crate::mime_priority(fields.priority),
         rich: fields.rich_json.as_deref().and_then(rich_from_json),

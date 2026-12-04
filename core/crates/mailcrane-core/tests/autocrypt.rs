@@ -897,6 +897,7 @@ fn an_autocrypt_key_encrypts_when_none_is_on_file() {
 #[test]
 fn a_sent_message_carries_the_header_when_the_account_has_a_key() {
     let compose = |account: AccountId| mailcrane_core::compose::ComposeDraft {
+        security: Default::default(),
         account_id: account,
         to: vec!["bob@example.org".into()],
         cc: vec![],

@@ -8,9 +8,10 @@
 use mailcrane_store::{AccountId, OutboxId, ScheduleMode, Store, StoreError};
 
 use crate::compose::{smtp_settings, ComposeDraft, SendError, SendOptions};
+use crate::secret_at_rest::KeyWrap;
 use crate::secrets::SecretStore;
 
-use super::{enqueue, error_code, OutboxError};
+use super::{enqueue, enqueue_protected, error_code, OutboxError};
 
 /// Puts the draft in the outbox to be sent at `send_at` (Unix seconds).
 /// Validated and built now, like Send.
@@ -21,6 +22,22 @@ pub fn schedule(
     now: i64,
 ) -> Result<OutboxId, SendError> {
     let id = enqueue(store, draft, send_at, now)?;
+    store
+        .set_schedule_mode(id, ScheduleMode::Pending)
+        .map_err(|_| SendError::Storage)?;
+    Ok(id)
+}
+
+/// [`schedule`] with the draft's OpenPGP choices applied (#527), as
+/// [`super::enqueue_protected`] does.
+pub fn schedule_protected(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    draft: &ComposeDraft,
+    send_at: i64,
+    now: i64,
+) -> Result<OutboxId, SendError> {
+    let id = enqueue_protected(store, kw, draft, None, send_at, now)?;
     store
         .set_schedule_mode(id, ScheduleMode::Pending)
         .map_err(|_| SendError::Storage)?;

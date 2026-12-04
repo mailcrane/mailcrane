@@ -64,6 +64,7 @@ fn options(s: &Setup) -> core::SendOptions {
 
 fn draft(s: &Setup, subject: &str) -> ComposeDraft {
     ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["Bob <bob@example.net>".into()],

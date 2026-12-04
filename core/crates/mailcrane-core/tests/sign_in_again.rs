@@ -48,6 +48,7 @@ fn keep_refresh_token(secrets: &MemorySecretStore, account: AccountId) {
 
 fn draft(account: AccountId) -> ComposeDraft {
     ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: account,
         to: vec!["bob@example.net".into()],

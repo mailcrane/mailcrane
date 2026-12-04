@@ -385,6 +385,7 @@ async fn a_refused_upload_fails_that_send_not_the_account() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["bob@example.net".into()],
@@ -459,6 +460,7 @@ async fn sending_submits_and_files_the_message_in_sent() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: s.account,
         to: vec!["Bob Example <bob@example.net>".into()],
@@ -531,6 +533,7 @@ async fn a_sender_without_an_identity_is_refused_clearly() {
         )
         .expect("password");
     let draft = ComposeDraft {
+        security: Default::default(),
         priority: Default::default(),
         account_id: other,
         to: vec!["bob@example.net".into()],
@@ -690,6 +693,7 @@ async fn sender(mailboxes: &[(&str, &str)], faults: &[mailcrane_testkit::Fault])
 impl Sender {
     fn draft(&self, subject: &str) -> mailcrane_core::compose::ComposeDraft {
         mailcrane_core::compose::ComposeDraft {
+            security: Default::default(),
             priority: Default::default(),
             account_id: self.account,
             to: vec!["bob@example.net".into()],

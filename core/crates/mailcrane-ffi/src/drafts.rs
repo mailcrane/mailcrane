@@ -154,6 +154,7 @@ mod tests {
 
     fn compose(account_id: i64, body: &str) -> ComposeDraft {
         ComposeDraft {
+            security: Default::default(),
             priority: Default::default(),
             account_id,
             to: vec!["Bob <bob@example.net>".into()],

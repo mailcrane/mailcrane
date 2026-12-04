@@ -200,6 +200,44 @@ pub struct ComposeDraft {
     /// The priority to send it with (#264). High and Low mark the message;
     /// Normal adds nothing.
     pub priority: crate::messages::Priority,
+    /// Whether to sign or encrypt it with OpenPGP (#527); `None` sends it
+    /// as it is. A protected message goes through the outbox
+    /// (`send_via_outbox`, `enqueue_with_delay`, `schedule_message`).
+    #[uniffi(default = None)]
+    pub security: Option<ComposeSecurity>,
+}
+
+/// The OpenPGP choices for a message being sent (#527).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
+pub struct ComposeSecurity {
+    /// Sign it with the sender's own key.
+    pub sign: bool,
+    /// Encrypt it to every recipient and the sender.
+    pub encrypt: bool,
+    /// The user confirmed sending it unencrypted (signed, if `sign`) when
+    /// a recipient's key is missing; otherwise that send fails with
+    /// `SendFailure::MissingKeys`.
+    pub allow_unencrypted: bool,
+}
+
+impl From<ComposeSecurity> for core::ComposeSecurity {
+    fn from(s: ComposeSecurity) -> Self {
+        Self {
+            sign: s.sign,
+            encrypt: s.encrypt,
+            allow_unencrypted: s.allow_unencrypted,
+        }
+    }
+}
+
+impl From<core::ComposeSecurity> for ComposeSecurity {
+    fn from(s: core::ComposeSecurity) -> Self {
+        Self {
+            sign: s.sign,
+            encrypt: s.encrypt,
+            allow_unencrypted: s.allow_unencrypted,
+        }
+    }
 }
 
 /// A run of text with the same formatting.
@@ -342,6 +380,7 @@ impl From<ComposeDraft> for core::ComposeDraft {
             forward_attachments_of: d.forward_attachments_of.map(mailcrane_store::MessageId),
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
+            security: d.security.map(Into::into).unwrap_or_default(),
         }
     }
 }
@@ -370,6 +409,7 @@ impl From<core::ComposeDraft> for ComposeDraft {
             // Undo send and a saved draft keep the formatting (#975).
             rich: d.rich.map(Into::into),
             priority: d.priority.into(),
+            security: d.security.any().then(|| d.security.into()),
         }
     }
 }
@@ -536,6 +576,18 @@ pub enum SendFailure {
     /// The app has not called `install_secret_store` yet.
     #[error("the core is not ready")]
     NotReady,
+    /// Encryption was asked for, but these recipients have no usable key
+    /// (#527). Nothing was queued; send again with `allow_unencrypted` once
+    /// the user confirms.
+    #[error("recipient keys are missing")]
+    MissingKeys { addresses: Vec<String> },
+    /// The account has no OpenPGP key of its own to sign or encrypt with.
+    #[error("no own key")]
+    NoOwnKey,
+    /// The account's own key couldn't be unlocked (the screen lock, or the
+    /// key wrap isn't installed yet).
+    #[error("the key is unavailable")]
+    KeyUnavailable,
 }
 
 impl From<core::SendError> for SendFailure {
@@ -562,6 +614,9 @@ impl From<core::SendError> for SendFailure {
             E::RecipientsRejected { rejected } => Self::RecipientsRejected { rejected },
             E::Refused { temporary } => Self::Refused { temporary },
             E::Internal => Self::Internal,
+            E::MissingKeys { addresses } => Self::MissingKeys { addresses },
+            E::NoOwnKey => Self::NoOwnKey,
+            E::KeyUnavailable => Self::KeyUnavailable,
         }
     }
 }
@@ -642,6 +697,7 @@ mod tests {
 
     fn draft(account_id: i64) -> ComposeDraft {
         ComposeDraft {
+            security: Default::default(),
             priority: Default::default(),
             account_id,
             to: vec!["Bob <bob@example.net>".into()],
