@@ -20,7 +20,7 @@ import org.junit.Test
 private fun woken(notice: Long) = WokenMessage(1, 10 + notice, "Lunch", "Ana", notice)
 
 /** Like the core (#1350): a notice comes back on every wake until it is acknowledged. */
-private class FakeSnoozes : MailboxCore {
+internal class FakeSnoozes : MailboxCore {
     var pending = listOf(woken(5))
     val acks = mutableListOf<List<Long>>()
 
