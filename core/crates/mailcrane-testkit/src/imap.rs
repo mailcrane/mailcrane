@@ -547,7 +547,7 @@ async fn handle_connection_inner(
                     &shared,
                     false,
                     &command_count,
-                    &mut ConnState::default(),
+                    state,
                 )
                 .await?;
             } else {
@@ -613,12 +613,12 @@ async fn handle_connection_inner(
     Ok(())
 }
 
-/// The account whose user name and password are exactly these.
-fn account_index(shared: &Shared, name: &str, pass: &str) -> Option<usize> {
+/// The account whose user name and password are exactly these bytes.
+fn account_index(shared: &Shared, name: &[u8], pass: &[u8]) -> Option<usize> {
     shared
         .accounts
         .iter()
-        .position(|a| a.user == name && a.password == pass)
+        .position(|a| a.user.as_bytes() == name && a.password.as_bytes() == pass)
 }
 
 /// A login as account `index` succeeded: the connection uses its mailbox
@@ -785,7 +785,7 @@ async fn handle_imap_command(
         "LOGIN" => {
             let refusal = login_refusal(tag, &faults[..]);
             let found = match (parts.get(2), parts.get(3)) {
-                (Some(name), Some(pass)) => account_index(shared, name, pass),
+                (Some(name), Some(pass)) => account_index(shared, name.as_bytes(), pass.as_bytes()),
                 _ => None,
             };
             if let Some(no) = refusal {
@@ -861,11 +861,7 @@ async fn handle_imap_command(
                 let decoded = decode_base64(line.trim()).unwrap_or_default();
                 let mut fields = decoded.split(|byte| *byte == 0).skip(1);
                 let found = match (fields.next(), fields.next()) {
-                    (Some(name), Some(pass)) => account_index(
-                        shared,
-                        &String::from_utf8_lossy(name),
-                        &String::from_utf8_lossy(pass),
-                    ),
+                    (Some(name), Some(pass)) => account_index(shared, name, pass),
                     _ => None,
                 };
                 if let Some(index) = found {
