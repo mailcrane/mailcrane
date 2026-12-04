@@ -1,1 +1,1 @@
-An encrypted message no longer leaves a preview or search text made from its ciphertext, and a test checks that its decrypted text never reaches the database or its write-ahead log (#526, part 2b-iii).
+An encrypted message no longer shows a preview made from its scrambled text, and that text isn't added to search. This applies to messages downloaded from now on; previews of ones already downloaded stay until they're downloaded again.
