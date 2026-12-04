@@ -353,6 +353,20 @@ fn a_recipient_without_a_usable_key_is_named() {
     }
 }
 
+/// Missing keys are reported before the signing key is unwrapped, so the user isn't asked for
+/// the screen lock for a send that can't happen.
+#[test]
+fn missing_keys_are_found_before_anything_is_unwrapped() {
+    let w = world(&[]);
+    w.kw.remove_key(WrapPolicy::Plain);
+    match protect(&w, &draft(&["nobody@example.net"], &[]), BOTH) {
+        Err(ProtectError::MissingKeys { addresses }) => {
+            assert_eq!(addresses, ["nobody@example.net"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_user_id_that_only_contains_the_address_does_not_match() {
     let w = world(&["Mallory <grace@example.org.evil.example>"]);

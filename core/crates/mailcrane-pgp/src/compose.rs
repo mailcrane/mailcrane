@@ -221,10 +221,38 @@ pub fn recipient_key_ids(message: &[u8]) -> Result<Vec<String>, crate::MessageEr
     Ok(esk
         .iter()
         .filter_map(|e| match e {
-            Esk::PublicKeyEncryptedSessionKey(p) => p.id().ok().map(|id| hex_upper(id.as_ref())),
+            // An id that can't be read (v6, or anonymous) counts as the
+            // wildcard, so every session key packet is listed.
+            Esk::PublicKeyEncryptedSessionKey(p) => Some(
+                p.id()
+                    .map(|id| hex_upper(id.as_ref()))
+                    .unwrap_or_else(|_| "0".repeat(16)),
+            ),
             Esk::SymKeyEncryptedSessionKey(_) => None,
         })
         .collect())
+}
+
+/// The newest subkey binding signature among `signatures` that `verifies`,
+/// or `None` when none does or any verified one is a revocation: a subkey its
+/// owner revoked stays revoked whatever binding comes later or in the same
+/// second (RFC 9580 §5.2.1.11), so a merged or supplied update can't bring
+/// it back.
+fn live_binding(
+    signatures: &[Signature],
+    verifies: impl Fn(&Signature) -> bool,
+) -> Option<&Signature> {
+    let valid: Vec<&Signature> = signatures.iter().filter(|sig| verifies(sig)).collect();
+    if valid
+        .iter()
+        .any(|sig| sig.typ() == Some(SignatureType::SubkeyRevocation))
+    {
+        return None;
+    }
+    valid
+        .into_iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding))
+        .max_by_key(|sig| created(sig))
 }
 
 /// Which of a public key's parts a message is encrypted to.
@@ -256,14 +284,9 @@ fn encryption_target(key: &SignedPublicKey, now: i64) -> Result<Target<'_>, Comp
         .iter()
         .enumerate()
         .filter_map(|(i, sub)| {
-            let binding = sub
-                .signatures
-                .iter()
-                .filter(|sig| sig.verify_subkey_binding(primary, &sub.key).is_ok())
-                .max_by_key(|sig| created(sig))?;
-            if binding.typ() != Some(SignatureType::SubkeyBinding) {
-                return None; // revoked
-            }
+            let binding = live_binding(&sub.signatures, |sig| {
+                sig.verify_subkey_binding(primary, &sub.key).is_ok()
+            })?;
             let sub_created = i64::from(sub.key.created_at().as_secs());
             let expired = binding
                 .key_expiration_time()
@@ -317,14 +340,9 @@ fn signing_part(key: &pgp::composed::SignedSecretKey) -> Result<SigningPart, Com
         .enumerate()
         .filter_map(|(i, sub)| {
             let sub_public = sub.key.public_key();
-            let binding = sub
-                .signatures
-                .iter()
-                .filter(|sig| sig.verify_subkey_binding(primary, sub_public).is_ok())
-                .max_by_key(|sig| created(sig))?;
-            if binding.typ() != Some(SignatureType::SubkeyBinding) {
-                return None;
-            }
+            let binding = live_binding(&sub.signatures, |sig| {
+                sig.verify_subkey_binding(primary, sub_public).is_ok()
+            })?;
             let sub_created = i64::from(sub_public.created_at().as_secs());
             let expired = binding
                 .key_expiration_time()

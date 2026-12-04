@@ -120,7 +120,12 @@ pub fn encryption_keys(
     addresses: &[&str],
     now: i64,
 ) -> Result<EncryptionKeys, PgpError> {
-    let rows = usable(store.pgp_keys()?, now, |info| info.can_encrypt);
+    Ok(lookup(&usable(store.pgp_keys()?, now), addresses))
+}
+
+/// [`encryption_keys`] over rows already parsed.
+fn lookup(rows: &[Usable], addresses: &[&str]) -> EncryptionKeys {
+    let rows: Vec<&Usable> = rows.iter().filter(|u| can_encrypt(&u.info)).collect();
     let mut out = EncryptionKeys {
         found: Vec::new(),
         missing: Vec::new(),
@@ -133,7 +138,13 @@ pub fn encryption_keys(
             None => out.missing.push((*address).to_owned()),
         }
     }
-    Ok(out)
+    out
+}
+
+/// A key this version can encrypt to: v4 (SEIPD v1, ADR 0010) and able to encrypt. A newer v6
+/// key is passed over for an older v4 one rather than failing the send.
+fn can_encrypt(info: &KeyInfo) -> bool {
+    info.can_encrypt && info.version == 4
 }
 
 /// Signs or encrypts `draft` as `security` asks, with the keys on file. `Ok(None)` when it asks
@@ -156,28 +167,36 @@ pub fn protect(
     if !security.sign && !security.encrypt {
         return Ok(None);
     }
-    let rows = store.pgp_keys().map_err(PgpError::from)?;
+    let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
     let own_for = |test: fn(&KeyInfo) -> bool| {
-        newest_for(&usable(rows.clone(), now, test), &draft.from.email, true).cloned()
+        let fit: Vec<&Usable> = rows.iter().filter(|u| test(&u.info)).collect();
+        newest_for(&fit, &draft.from.email, true)
     };
-    let signer = if security.sign {
-        let row = own_for(|info| info.can_sign).ok_or(ProtectError::NoOwnKey)?;
-        Some(secret_key(store, kw, &row.fingerprint)?)
+    // Unwraps the signing key, which may ask for the screen lock: only once everything else
+    // that can refuse the send has been checked.
+    let signer = |row: Option<&PgpKeyRow>| -> Result<_, ProtectError> {
+        match row {
+            Some(row) => Ok(Some(secret_key(store, kw, &row.fingerprint)?)),
+            None => Ok(None),
+        }
+    };
+    let sign_row = if security.sign {
+        Some(own_for(|info| info.can_sign).ok_or(ProtectError::NoOwnKey)?)
     } else {
         None
     };
 
     if !security.encrypt {
         let parts = build_parts(draft)?;
-        let signer = signer.as_ref().ok_or(ProtectError::NoOwnKey)?;
-        let signature = mailcrane_pgp::sign_detached(&parts.entity, signer)?;
+        let signer = signer(sign_row)?.ok_or(ProtectError::NoOwnKey)?;
+        let signature = mailcrane_pgp::sign_detached(&parts.entity, &signer)?;
         return Ok(Some(Protected {
             main: pgp_signed_message(&parts, mailcrane_pgp::MICALG, &signature),
             bcc: Vec::new(),
         }));
     }
 
-    let own = own_for(|info| info.can_encrypt).ok_or(ProtectError::NoOwnKey)?;
+    let own = own_for(can_encrypt).ok_or(ProtectError::NoOwnKey)?;
     let visible: Vec<&str> = draft
         .to
         .iter()
@@ -191,10 +210,10 @@ pub fn protect(
         .filter(|b| !visible.iter().any(|v| same_address(v, b)))
         .collect();
     let all: Vec<&str> = visible.iter().chain(&hidden).copied().collect();
-    let lookup = encryption_keys(store, &all, now)?;
-    if !lookup.missing.is_empty() {
+    let found = lookup(&rows, &all);
+    if !found.missing.is_empty() {
         let mut addresses: Vec<String> = Vec::new();
-        for a in lookup.missing {
+        for a in found.missing {
             if !addresses.iter().any(|have| same_address(have, &a)) {
                 addresses.push(a);
             }
@@ -202,7 +221,7 @@ pub fn protect(
         return Err(ProtectError::MissingKeys { addresses });
     }
     let key_for = |address: &str| {
-        lookup
+        found
             .found
             .iter()
             .find(|(a, _)| same_address(a, address))
@@ -210,6 +229,7 @@ pub fn protect(
     };
 
     let parts = build_parts(draft)?;
+    let signer = signer(sign_row)?;
     let mut keys: Vec<&[u8]> = visible.iter().filter_map(|a| key_for(a)).collect();
     keys.push(&own.public_key);
     let armored = mailcrane_pgp::encrypt(&parts.entity, &keys, signer.as_ref())?;
@@ -234,27 +254,28 @@ pub fn protect(
 }
 
 /// A stored key with what it says about itself.
-#[derive(Clone)]
 struct Usable {
     row: PgpKeyRow,
     info: KeyInfo,
 }
 
-/// The rows whose public key parses and is neither revoked nor expired at `now`, and that pass
-/// `test`.
-fn usable(rows: Vec<PgpKeyRow>, now: i64, test: fn(&KeyInfo) -> bool) -> Vec<Usable> {
+/// The rows whose public key parses and is neither revoked nor expired at `now`, each parsed
+/// once.
+fn usable(rows: Vec<PgpKeyRow>, now: i64) -> Vec<Usable> {
     rows.into_iter()
         .filter_map(|row| {
             let info = mailcrane_pgp::public_key_info(&row.public_key).ok()?;
             let live = !info.revoked && info.expires_at.is_none_or(|at| at > now);
-            (live && test(&info)).then_some(Usable { row, info })
+            live.then_some(Usable { row, info })
         })
         .collect()
 }
 
 /// The newest key (by creation time) whose user ids name `address`; with `own`, only the user's
-/// own keys (those with a secret part).
-fn newest_for<'r>(rows: &'r [Usable], address: &str, own: bool) -> Option<&'r PgpKeyRow> {
+/// own keys (those with a secret part). Encrypt-to-self takes an own key too, never a public one
+/// that merely names the user's address: that one could be anybody's, and would read every Sent
+/// copy.
+fn newest_for<'r>(rows: &[&'r Usable], address: &str, own: bool) -> Option<&'r PgpKeyRow> {
     let wanted = address.trim().to_ascii_lowercase();
     rows.iter()
         .filter(|u| !own || u.row.wrapped.is_some())

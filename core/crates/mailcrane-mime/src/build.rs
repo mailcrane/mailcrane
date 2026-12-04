@@ -252,6 +252,12 @@ pub fn pgp_signed_message(parts: &MessageParts, micalg: &str, signature: &str) -
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .take(32)
         .collect();
+    // An empty `micalg=` is invalid (RFC 3156 §5); SHA-256 is what we sign with.
+    let micalg = if micalg.is_empty() {
+        "pgp-sha256".to_owned()
+    } else {
+        micalg
+    };
     let mut out =
         Vec::with_capacity(parts.headers.len() + parts.entity.len() + signature.len() + 512);
     out.extend_from_slice(&parts.headers);

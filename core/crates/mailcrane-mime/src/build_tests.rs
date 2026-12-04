@@ -706,6 +706,9 @@ fn a_hostile_micalg_cant_break_the_header() {
     let headers = header_block(&raw);
     assert!(headers.contains("micalg=pgp-sha256Bccx;"), "{headers}");
     assert!(!headers.to_ascii_lowercase().contains("\r\nbcc"));
+    // Nothing left after filtering: never an empty `micalg=`.
+    let raw = pgp_signed_message(&parts(&draft()), "\"\r\n", ARMORED_SIGNATURE);
+    assert!(header_block(&raw).contains("micalg=pgp-sha256;"));
 }
 
 /// The wrappers' output for a fixed draft, kept as fixtures so changes to
