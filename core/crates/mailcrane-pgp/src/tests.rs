@@ -370,6 +370,10 @@ fn a_key_with_no_valid_self_signature_is_unusable() {
     let info = KeyInfo::from_public(&key).unwrap();
     assert!(!info.can_sign && !info.can_encrypt);
     assert!(info.user_ids.is_empty());
+    // The compose rule agrees (#527 round 1): it neither signs nor is encrypted to.
+    let now = 1_800_000_000;
+    assert!(!can_sign_with(&binary(&key), now));
+    assert!(!can_encrypt_to(&binary(&key), now));
 }
 
 #[test]

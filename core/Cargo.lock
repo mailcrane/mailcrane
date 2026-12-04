@@ -1696,6 +1696,7 @@ dependencies = [
  "pgp",
  "proptest",
  "quick-xml",
+ "rand 0.8.8",
  "rusqlite",
  "rustls",
  "rustls-platform-verifier",

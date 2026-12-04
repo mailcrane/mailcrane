@@ -345,6 +345,59 @@ proptest! {
         prop_assert_eq!(parsed.to.len(), 1);
         prop_assert_eq!(parsed.to[0].email.as_str(), "bob@example.net");
     }
+
+    /// The entity that gets signed (RFC 3156 §3): whatever the text, every
+    /// line is 7-bit and at most 76 characters (RFC 2045 §6.7), none starts
+    /// with "From " or "." (which relays rewrite), none ends in white space,
+    /// and the quoted-printable decodes back to the text, CRLF-terminated.
+    #[test]
+    fn the_signed_entity_is_strict_7bit_and_decodes_back(
+        body in "(From |\\.|  |\t|\n|\\PC){0,400}",
+    ) {
+        let mut d = draft();
+        d.body_text = body.clone();
+        let parts = build_parts(&d).expect("builds");
+        let entity = &parts.entity;
+        prop_assert!(entity.is_ascii());
+        let text = String::from_utf8(entity.clone()).expect("ascii");
+        prop_assert!(text.ends_with("\r\n"));
+        let (head, qp) = text.split_once("\r\n\r\n").expect("a header block");
+        prop_assert!(head.to_ascii_lowercase().contains("content-transfer-encoding: quoted-printable"));
+        for line in text[..text.len() - 2].split("\r\n") {
+            prop_assert!(!line.contains('\r') && !line.contains('\n'), "bare CR or LF");
+            prop_assert!(line.len() <= 76, "{line:?}");
+            prop_assert!(!line.starts_with("From ") && !line.starts_with('.'), "{line:?}");
+            prop_assert!(!line.ends_with(' ') && !line.ends_with('\t'), "{line:?}");
+        }
+        let mut want = body.replace('\n', "\r\n");
+        if !want.ends_with("\r\n") || want.is_empty() {
+            want.push_str("\r\n");
+        }
+        prop_assert_eq!(decode_quoted_printable(qp), want.into_bytes());
+    }
+}
+
+/// Quoted-printable decoding for the test above (RFC 2045 §6.7): `=XX` is a
+/// byte, `=` at the end of a line a soft line break.
+fn decode_quoted_printable(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            if bytes[i + 1..].starts_with(b"\r\n") {
+                i += 3;
+                continue;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).expect("hex");
+            out.push(u8::from_str_radix(hex, 16).expect("hex"));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The builder's output for a fixed draft, kept as a fixture so changes to

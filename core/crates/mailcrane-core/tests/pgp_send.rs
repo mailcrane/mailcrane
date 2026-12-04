@@ -397,22 +397,234 @@ fn without_an_own_key_for_the_sender_nothing_is_sent() {
     ));
 }
 
+/// A v4 Ed25519 key with a Cv25519 encryption subkey, both made at `created` (Unix seconds),
+/// with `uids` (the first primary), as the unwrapped bytes the store hands back.
+fn key_at(uids: &[&str], created: u32) -> SecretKeyMaterial {
+    use ::pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    use ::pgp::ser::Serialize;
+    let at = ::pgp::types::Timestamp::from_secs(created);
+    let mut encrypt = SubkeyParamsBuilder::default();
+    encrypt
+        .key_type(KeyType::ECDH(
+            ::pgp::crypto::ecc_curve::ECCCurve::Curve25519Legacy,
+        ))
+        .can_encrypt(EncryptionCaps::All)
+        .created_at(at);
+    let mut params = SecretKeyParamsBuilder::default();
+    params
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id(uids[0].to_owned())
+        .user_ids(uids[1..].iter().map(|u| (*u).to_owned()).collect())
+        .created_at(at)
+        .subkeys(vec![encrypt.build().unwrap()]);
+    let key = params.build().unwrap().generate(rand::rngs::OsRng).unwrap();
+    SecretKeyMaterial::from_unwrapped(zeroize::Zeroizing::new(key.to_bytes().unwrap())).unwrap()
+}
+
+/// Puts the public part of `secret` on file.
+fn import_public(w: &World, secret: &SecretKeyMaterial) {
+    let public = secret.public_key_bytes().unwrap();
+    pgp::import(&w.store, &w.kw, &public, None, None, WrapPolicy::Plain, NOW).unwrap();
+}
+
+/// The fingerprint of the key [`pgp::encryption_keys`] picks for `address`.
+fn chosen(w: &World, address: &str) -> String {
+    let keys = pgp::encryption_keys(&w.store, &[address], NOW).unwrap();
+    assert!(keys.missing.is_empty(), "{address}");
+    mailcrane_pgp::public_key_info(&keys.found[0].1)
+        .unwrap()
+        .fingerprint
+}
+
+/// Creation time decides, not the fingerprint: the newer key's fingerprint sorts lower, so a
+/// pick by fingerprint alone would take the older one.
 #[test]
 fn the_newest_usable_key_for_an_address_is_used() {
-    let w = world(&[
-        "Grace Old <grace@example.org>",
-        "Grace New <grace@example.org>",
-    ]);
-    let keys = pgp::encryption_keys(&w.store, &["grace@example.org"], NOW).unwrap();
-    assert!(keys.missing.is_empty());
-    let chosen = mailcrane_pgp::public_key_info(&keys.found[0].1).unwrap();
-    let newest = w
-        .others
-        .iter()
-        .map(|s| s.info().clone())
-        .max_by_key(|i| (i.created_at, i.fingerprint.clone()))
-        .unwrap();
-    assert_eq!(chosen.fingerprint, newest.fingerprint);
+    let w = world(&[]);
+    let old = key_at(&["Grace Old <grace@example.org>"], 1_600_000_000);
+    let new = loop {
+        let candidate = key_at(&["Grace New <grace@example.org>"], 1_700_000_000);
+        if candidate.info().fingerprint < old.info().fingerprint {
+            break candidate;
+        }
+    };
+    // Imported newest first, so the order on file doesn't decide either.
+    import_public(&w, &new);
+    import_public(&w, &old);
+    assert_eq!(chosen(&w, "grace@example.org"), new.info().fingerprint);
+}
+
+/// Tricky input: an expired key that is newer than a valid one for the same address is passed
+/// over, and the message goes to the valid key.
+#[test]
+fn an_expired_key_is_passed_over_for_an_older_valid_one() {
+    let w = world(&[]);
+    pgp::import(
+        &w.store,
+        &w.kw,
+        &fixture("dave-expired.pub.asc"),
+        None,
+        None,
+        WrapPolicy::Plain,
+        NOW,
+    )
+    .unwrap();
+    // Dave's expired key was made on 1 Jan 2020; this one in 2017.
+    let valid = key_at(&["Dave Example <dave@example.org>"], 1_500_000_000);
+    import_public(&w, &valid);
+    assert_eq!(chosen(&w, "dave@example.org"), valid.info().fingerprint);
+    let p = protect(&w, &draft(&["dave@example.org"], &[]), BOTH).unwrap();
+    let opened = open_as(&p.main, valid);
+    assert_eq!(opened.status.encryption, Encryption::Decrypted);
+    assert_eq!(opened.status.signature, valid_alice());
+}
+
+/// Tricky input: a key found by its second user id.
+#[test]
+fn a_key_is_found_by_any_of_its_user_ids() {
+    let w = world(&[]);
+    let zed = key_at(
+        &[
+            "Zed Example <zed@example.org>",
+            "Zed at work <Zed@Work.example.org>",
+        ],
+        1_700_000_000,
+    );
+    import_public(&w, &zed);
+    assert_eq!(chosen(&w, "zed@work.example.org"), zed.info().fingerprint);
+    assert_eq!(chosen(&w, "zed@example.org"), zed.info().fingerprint);
+    let p = protect(&w, &draft(&["zed@work.example.org"], &[]), BOTH).unwrap();
+    assert_eq!(
+        open_as(&p.main, zed).status.encryption,
+        Encryption::Decrypted
+    );
+}
+
+/// Tricky input: UTF-8 text with trailing spaces and tabs, signed only, still verifies (RFC
+/// 3156 §3: the signed entity is quoted-printable, so no relay can strip the trailing white
+/// space), and comes back as written.
+#[test]
+fn utf8_with_trailing_white_space_signed_only_verifies() {
+    let w = world(&[]);
+    let mut d = draft(&["nokey@example.net"], &[]);
+    d.body_text = format!("Grüße aus Köln  \n{CANARY}\t\nline with ✉ \n");
+    let p = protect(
+        &w,
+        &d,
+        Security {
+            sign: true,
+            encrypt: false,
+        },
+    )
+    .unwrap();
+    assert!(p.main.is_ascii(), "the signed message is 7-bit");
+    let opened = open_as(&p.main, alice_secret());
+    assert_eq!(opened.status.signature, valid_alice());
+    let parsed = mailcrane_mime::parse_message(&opened.content.unwrap().bytes).unwrap();
+    let text = parsed.text_plain.unwrap();
+    assert!(text.contains("Grüße aus Köln  \r\n") || text.contains("Grüße aus Köln  \n"));
+    assert!(text.contains(&format!("{CANARY}\t")));
+}
+
+/// Tricky input: attachments and rich text inside the protection, signed and encrypted, and
+/// signed only.
+#[test]
+fn attachments_and_rich_text_are_inside_the_protection() {
+    use mailcrane_mime::richtext::{Block, RichDoc, Span};
+    let w = world(&["Grace Example <grace@example.org>"]);
+    let mut d = draft(&["grace@example.org"], &[]);
+    d.rich = Some(RichDoc {
+        blocks: vec![Block::Paragraph(vec![Span {
+            text: format!("Rich {CANARY}"),
+            bold: true,
+            ..Span::default()
+        }])],
+    });
+    let file: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+    d.attachments = vec![mailcrane_mime::OutgoingAttachment {
+        filename: "plan-ä.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        bytes: file.clone(),
+    }];
+
+    let both = protect(&w, &d, BOTH).unwrap();
+    assert!(!contains(&both.main, CANARY));
+    assert!(
+        !contains(&both.main, "plan-"),
+        "the file name is encrypted too"
+    );
+    let signed = protect(
+        &w,
+        &d,
+        Security {
+            sign: true,
+            encrypt: false,
+        },
+    )
+    .unwrap();
+    assert!(signed.main.is_ascii());
+
+    for (raw, reader) in [
+        (&both.main, dup(&w.others[0])),
+        (&signed.main, alice_secret()),
+    ] {
+        let opened = open_as(raw, reader);
+        assert_eq!(opened.status.signature, valid_alice());
+        let content = opened.content.unwrap().bytes;
+        let parsed = mailcrane_mime::parse_message(&content).unwrap();
+        assert!(parsed
+            .text_html
+            .unwrap()
+            .as_unsanitised_str()
+            .contains("Rich CANARY-527"));
+        let files = mailcrane_mime::attachments_of(&content).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].bytes, file);
+    }
+}
+
+/// A large message to many Bcc recipients is refused before anything is encrypted or unwrapped,
+/// rather than held in memory once per recipient.
+#[test]
+fn too_many_large_copies_are_refused_before_encrypting() {
+    let bcc: Vec<String> = (0..9).map(|i| format!("bcc{i}@example.org")).collect();
+    let uids: Vec<String> = bcc.iter().map(|a| format!("Bcc Example <{a}>")).collect();
+    let w = world(&uids.iter().map(String::as_str).collect::<Vec<_>>());
+    w.kw.remove_key(WrapPolicy::Plain);
+    let mut d = draft(
+        &["alice@example.org"],
+        &bcc.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    d.attachments = vec![mailcrane_mime::OutgoingAttachment {
+        filename: "big.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        bytes: vec![0x5a; 10 * 1024 * 1024],
+    }];
+    match protect(&w, &d, BOTH) {
+        Err(ProtectError::TooLarge { max }) => assert_eq!(max, pgp::MAX_PROTECTED_BYTES),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_message_over_the_encrypt_limit_is_refused_before_the_unwrap() {
+    // Under the copies' cap, over what `encrypt` takes: refused before the screen lock, not after.
+    let w = world(&["Grace Example <grace@example.org>"]);
+    w.kw.remove_key(WrapPolicy::Plain);
+    let mut d = draft(&["grace@example.org"], &[]);
+    d.attachments = vec![mailcrane_mime::OutgoingAttachment {
+        filename: "big.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        bytes: vec![0x5a; 18 * 1024 * 1024],
+    }];
+    match protect(&w, &d, BOTH) {
+        Err(ProtectError::Compose(mailcrane_pgp::ComposeError::TooLarge { max })) => {
+            assert_eq!(max, mailcrane_pgp::MAX_ENCRYPT_BYTES)
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

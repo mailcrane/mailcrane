@@ -31,8 +31,8 @@ use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey, Tag
 use zeroize::Zeroizing;
 
 pub use compose::{
-    encrypt, recipient_key_ids, sign_detached, ComposeError, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS,
-    MAX_SIGN_BYTES, MICALG,
+    can_encrypt_to, can_sign_with, encrypt, recipient_key_ids, sign_detached, ComposeError,
+    Detached, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS, MAX_SIGN_BYTES,
 };
 pub use info::KeyInfo;
 pub use read::{
@@ -369,6 +369,13 @@ pub fn public_key_info(public_key: &[u8]) -> Result<KeyInfo, KeyError> {
     let key =
         SignedPublicKey::from_bytes(Cursor::new(public_key)).map_err(|_| KeyError::Malformed)?;
     KeyInfo::from_public(&key)
+}
+
+/// [`public_key_info`] as of `now` (Unix seconds) rather than the clock.
+pub fn public_key_info_at(public_key: &[u8], now: i64) -> Result<KeyInfo, KeyError> {
+    let key =
+        SignedPublicKey::from_bytes(Cursor::new(public_key)).map_err(|_| KeyError::Malformed)?;
+    KeyInfo::from_public_at(&key, now)
 }
 
 /// Merges a newly received copy of a key into the stored one (both binary

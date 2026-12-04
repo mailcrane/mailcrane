@@ -20,6 +20,7 @@ pub use open::{
 };
 pub use send::{
     encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected, Security,
+    MAX_PROTECTED_BYTES,
 };
 
 use std::collections::BTreeMap;

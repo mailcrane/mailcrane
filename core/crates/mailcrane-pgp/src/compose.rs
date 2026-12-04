@@ -3,23 +3,36 @@
 //! inside when asked, RFC 3156 §6.2) to a set of public keys.
 //!
 //! Encryption is always SEIPD v1 with MDC (RFC 9580 §5.13.1) and AES-256,
-//! never the old unprotected SED packet. Signatures use SHA-256, so the
-//! `micalg` is always [`MICALG`]. The plaintext passed in is the caller's;
-//! nothing here writes it anywhere or puts it in an error.
+//! never the old unprotected SED packet. Signatures use the hash the signing
+//! key needs (SHA-256, or SHA-384 or SHA-512 for the larger curves, RFC 9580
+//! §5.2.3.2). The plaintext passed in is the caller's; nothing here writes it
+//! anywhere or puts it in an error.
+//!
+//! Whether a key may be encrypted to or signed with is decided here only:
+//! [`can_encrypt_to`] and [`can_sign_with`] apply the same rule [`encrypt`]
+//! and [`sign_detached`] do, at the same `now`, so a key chosen for a send is
+//! never refused while sending.
 
 use std::io::Cursor;
 
 use pgp::composed::{ArmorOptions, Deserializable, MessageBuilder, SignedPublicKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{KeyFlags, Signature, SignatureType};
-use pgp::types::{KeyDetails, Password, SigningKey, Tag};
+use pgp::packet::{KeyFlags, PublicKey, PublicSubkey, Signature, SignatureType};
+use pgp::types::{EcdsaPublicParams, KeyDetails, Password, PublicParams, SigningKey, Tag};
 
 use crate::info::{allows, created, hex_upper, key_flags, Use};
 use crate::{parse_secret, KeyInfo, SecretKeyMaterial, MAX_MESSAGE_BYTES};
 
-/// The `micalg` parameter for what [`sign_detached`] writes (RFC 3156 §5).
-pub const MICALG: &str = "pgp-sha256";
+/// An armored detached signature, with the `micalg` naming the hash it was
+/// made with (RFC 3156 §5), to write on the `multipart/signed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detached {
+    /// The signature, ASCII-armored.
+    pub armored: String,
+    /// `pgp-sha256`, `pgp-sha384` or `pgp-sha512`.
+    pub micalg: &'static str,
+}
 
 /// The largest entity [`encrypt`] takes. Its armored ciphertext (about 1.36
 /// times as large, plus the session key packets) then stays under
@@ -83,25 +96,30 @@ pub enum ComposeError {
 
 /// A detached signature over `entity` (the signed MIME entity, headers
 /// included, CRLF line ends, exactly as it goes into the first part of a
-/// `multipart/signed`; RFC 3156 §5), ASCII-armored, made with SHA-256 by the
-/// key's signing part. Write it with `micalg=`[`MICALG`].
+/// `multipart/signed`; RFC 3156 §5), ASCII-armored, made at `now` (Unix
+/// seconds, for which keys are valid) by the key's signing part with the hash
+/// that part needs. Write it with the returned `micalg`.
 ///
 /// It's a binary-mode signature (type 0x00) over the bytes as given: the
 /// caller passes the canonical CRLF form, which is what RFC 3156 §5 signs.
-pub fn sign_detached(entity: &[u8], signer: &SecretKeyMaterial) -> Result<String, ComposeError> {
+pub fn sign_detached(
+    entity: &[u8],
+    signer: &SecretKeyMaterial,
+    now: i64,
+) -> Result<Detached, ComposeError> {
     if entity.len() > MAX_SIGN_BYTES {
         return Err(ComposeError::TooLarge {
             max: MAX_SIGN_BYTES,
         });
     }
     let key = parse_secret(signer.expose()).map_err(|_| ComposeError::Operation)?;
-    let part = signing_part(&key)?;
+    let (part, hash) = signing_part(&key, now)?;
     let sig = match part {
         SigningPart::Primary => pgp::composed::DetachedSignature::sign_binary_data(
             rand::rngs::OsRng,
             &key.primary_key,
             &Password::empty(),
-            HashAlgorithm::Sha256,
+            hash.algorithm,
             entity,
         ),
         SigningPart::Subkey(i) => {
@@ -110,14 +128,43 @@ pub fn sign_detached(entity: &[u8], signer: &SecretKeyMaterial) -> Result<String
                 rand::rngs::OsRng,
                 &sub.key,
                 &Password::empty(),
-                HashAlgorithm::Sha256,
+                hash.algorithm,
                 entity,
             )
         }
     }
     .map_err(|_| ComposeError::Operation)?;
-    sig.to_armored_string(ArmorOptions::default())
-        .map_err(|_| ComposeError::Operation)
+    let armored = sig
+        .to_armored_string(ArmorOptions::default())
+        .map_err(|_| ComposeError::Operation)?;
+    Ok(Detached {
+        armored,
+        micalg: hash.micalg,
+    })
+}
+
+/// Whether [`encrypt`] at `now` takes `public_key` (a binary transferable
+/// public key) as a recipient: a v4 key, neither revoked nor expired, with a
+/// bound, unrevoked, unexpired part that may encrypt. Anything that doesn't
+/// parse is `false`.
+pub fn can_encrypt_to(public_key: &[u8], now: i64) -> bool {
+    SignedPublicKey::from_bytes(Cursor::new(public_key))
+        .is_ok_and(|key| encryption_target(&key, now).is_ok())
+}
+
+/// Whether [`sign_detached`] at `now` could sign with the key whose public
+/// part is `public_key` (binary), given its secret: neither revoked nor
+/// expired, and its primary key or a bound, back-signed, unrevoked, unexpired
+/// subkey may sign. Anything that doesn't parse is `false`.
+pub fn can_sign_with(public_key: &[u8], now: i64) -> bool {
+    let Ok(key) = SignedPublicKey::from_bytes(Cursor::new(public_key)) else {
+        return false;
+    };
+    own_key_live(&key, now).is_ok()
+        && (primary_signs(&key)
+            || key.public_subkeys.iter().any(|sub| {
+                subkey_signs(&key.primary_key, &sub.key, &sub.signatures, now).is_some()
+            }))
 }
 
 /// One OpenPGP message holding `entity` (the inner MIME entity, RFC 3156 §4),
@@ -134,6 +181,7 @@ pub fn encrypt(
     entity: &[u8],
     recipients: &[&[u8]],
     signer: Option<&SecretKeyMaterial>,
+    now: i64,
 ) -> Result<String, ComposeError> {
     if entity.len() > MAX_ENCRYPT_BYTES {
         return Err(ComposeError::TooLarge {
@@ -145,7 +193,6 @@ pub fn encrypt(
             max: MAX_RECIPIENT_KEYS,
         });
     }
-    let now = unix_now();
     let mut keys: Vec<SignedPublicKey> = Vec::new();
     for bytes in recipients {
         let key = SignedPublicKey::from_bytes(Cursor::new(*bytes))
@@ -165,7 +212,10 @@ pub fn encrypt(
     let secret = signer
         .map(|s| parse_secret(s.expose()).map_err(|_| ComposeError::Operation))
         .transpose()?;
-    let signing = secret.as_ref().map(signing_part).transpose()?;
+    let signing = secret
+        .as_ref()
+        .map(|key| signing_part(key, now))
+        .transpose()?;
 
     let mut builder = MessageBuilder::from_bytes("", entity.to_vec())
         .seipd_v1(rand::rngs::OsRng, SymmetricKeyAlgorithm::AES256);
@@ -179,7 +229,7 @@ pub fn encrypt(
         };
         result.map_err(encrypt_error)?;
     }
-    if let (Some(key), Some(part)) = (secret.as_ref(), signing) {
+    if let (Some(key), Some((part, hash))) = (secret.as_ref(), signing) {
         let signing_key: &dyn SigningKey = match part {
             SigningPart::Primary => &key.primary_key,
             SigningPart::Subkey(i) => {
@@ -189,7 +239,7 @@ pub fn encrypt(
                     .key
             }
         };
-        builder.sign(signing_key, Password::empty(), HashAlgorithm::Sha256);
+        builder.sign(signing_key, Password::empty(), hash.algorithm);
     }
     builder
         .to_armored_string(rand::rngs::OsRng, ArmorOptions::default())
@@ -314,52 +364,113 @@ fn encryption_target(key: &SignedPublicKey, now: i64) -> Result<Target<'_>, Comp
 #[derive(Clone, Copy)]
 enum SigningPart {
     Primary,
+    /// An index into the secret key's `secret_subkeys`.
     Subkey(usize),
 }
 
-/// The part of the user's own key that signs: refused when the key is
-/// revoked or expired; else the primary key if it may sign, else the newest
-/// bound, back-signed, unrevoked, unexpired secret subkey that may.
-fn signing_part(key: &pgp::composed::SignedSecretKey) -> Result<SigningPart, ComposeError> {
-    let public = key.to_public_key();
-    let now = unix_now();
-    let info = KeyInfo::from_public_at(&public, now).map_err(|_| ComposeError::Operation)?;
+/// A signature hash and its `micalg` name.
+#[derive(Clone, Copy)]
+struct Hash {
+    algorithm: HashAlgorithm,
+    micalg: &'static str,
+}
+
+/// The hash a key with these parameters signs with: one at least as long as
+/// its field (RFC 9580 §5.2.3.2; rPGP refuses a shorter one), so SHA-384 for
+/// NIST P-384, SHA-512 for P-521 and Ed448, SHA-256 for everything else.
+fn hash_for(params: &PublicParams) -> Hash {
+    match params {
+        PublicParams::ECDSA(EcdsaPublicParams::P384 { .. }) => Hash {
+            algorithm: HashAlgorithm::Sha384,
+            micalg: "pgp-sha384",
+        },
+        PublicParams::ECDSA(EcdsaPublicParams::P521 { .. }) | PublicParams::Ed448(_) => Hash {
+            algorithm: HashAlgorithm::Sha512,
+            micalg: "pgp-sha512",
+        },
+        _ => Hash {
+            algorithm: HashAlgorithm::Sha256,
+            micalg: "pgp-sha256",
+        },
+    }
+}
+
+/// Refuses the user's own key when it's revoked or expired at `now`.
+fn own_key_live(key: &SignedPublicKey, now: i64) -> Result<(), ComposeError> {
+    let info = KeyInfo::from_public_at(key, now).map_err(|_| ComposeError::Operation)?;
     if info.revoked {
         return Err(ComposeError::SigningKeyRevoked);
     }
     if info.expires_at.is_some_and(|at| at <= now) {
         return Err(ComposeError::SigningKeyExpired);
     }
-    let primary = &public.primary_key;
-    if allows(primary_flags(&public).as_ref(), Use::Sign) && primary.algorithm().can_sign() {
-        return Ok(SigningPart::Primary);
+    // A key with no valid self-signature says nothing about itself: unusable, not unrestricted
+    // (`KeyInfo`'s gate, #824 review), so neither its primary nor a subkey signs.
+    if !info.can_sign {
+        return Err(ComposeError::CannotSign);
     }
-    let best = key
-        .secret_subkeys
+    Ok(())
+}
+
+/// Whether the primary key itself may sign.
+fn primary_signs(key: &SignedPublicKey) -> bool {
+    allows(primary_flags(key).as_ref(), Use::Sign) && key.primary_key.algorithm().can_sign()
+}
+
+/// When `sub` (with its `signatures`) may sign for `primary` at `now`, its
+/// creation time: bound, back-signed (RFC 9580 §5.2.3.29), unrevoked,
+/// unexpired, flagged to sign and of an algorithm that can.
+fn subkey_signs(
+    primary: &PublicKey,
+    sub: &PublicSubkey,
+    signatures: &[Signature],
+    now: i64,
+) -> Option<i64> {
+    let binding = live_binding(signatures, |sig| {
+        sig.verify_subkey_binding(primary, sub).is_ok()
+    })?;
+    let sub_created = i64::from(sub.created_at().as_secs());
+    let expired = binding
+        .key_expiration_time()
+        .map(|d| d.as_secs())
+        .filter(|secs| *secs > 0)
+        .is_some_and(|secs| sub_created.saturating_add(i64::from(secs)) <= now);
+    let back_signed = binding
+        .embedded_signature()
+        .is_some_and(|back| back.verify_primary_key_binding(sub, primary).is_ok());
+    let may = !expired
+        && back_signed
+        && allows(key_flags(binding).as_ref(), Use::Sign)
+        && sub.algorithm().can_sign();
+    may.then_some(sub_created)
+}
+
+/// The part of the user's own key that signs at `now`, and its hash: refused
+/// when the key is revoked or expired; else the primary key if it may sign,
+/// else the newest secret subkey that [`subkey_signs`].
+fn signing_part(
+    key: &pgp::composed::SignedSecretKey,
+    now: i64,
+) -> Result<(SigningPart, Hash), ComposeError> {
+    let public = key.to_public_key();
+    own_key_live(&public, now)?;
+    if primary_signs(&public) {
+        return Ok((
+            SigningPart::Primary,
+            hash_for(public.primary_key.public_params()),
+        ));
+    }
+    let primary = &public.primary_key;
+    key.secret_subkeys
         .iter()
         .enumerate()
         .filter_map(|(i, sub)| {
             let sub_public = sub.key.public_key();
-            let binding = live_binding(&sub.signatures, |sig| {
-                sig.verify_subkey_binding(primary, sub_public).is_ok()
-            })?;
-            let sub_created = i64::from(sub_public.created_at().as_secs());
-            let expired = binding
-                .key_expiration_time()
-                .map(|d| d.as_secs())
-                .filter(|secs| *secs > 0)
-                .is_some_and(|secs| sub_created.saturating_add(i64::from(secs)) <= now);
-            let back_signed = binding
-                .embedded_signature()
-                .is_some_and(|back| back.verify_primary_key_binding(sub_public, primary).is_ok());
-            let may = !expired
-                && back_signed
-                && allows(key_flags(binding).as_ref(), Use::Sign)
-                && sub_public.algorithm().can_sign();
-            may.then_some((i, sub_created))
+            subkey_signs(primary, sub_public, &sub.signatures, now)
+                .map(|created| (i, created, hash_for(sub_public.public_params())))
         })
-        .max_by_key(|(_, created)| *created);
-    best.map(|(i, _)| SigningPart::Subkey(i))
+        .max_by_key(|(_, created, _)| *created)
+        .map(|(i, _, hash)| (SigningPart::Subkey(i), hash))
         .ok_or(ComposeError::CannotSign)
 }
 
@@ -402,10 +513,4 @@ fn encrypt_error(e: pgp::errors::Error) -> ComposeError {
         },
         _ => ComposeError::Operation,
     }
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
