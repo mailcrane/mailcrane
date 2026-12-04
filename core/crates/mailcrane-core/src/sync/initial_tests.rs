@@ -1004,3 +1004,88 @@ fn jmap_401_asks_to_sign_in_again_and_403_is_the_providers() {
     );
     assert_eq!(SyncError::from(J::Network).kind(), SyncErrorKind::Network);
 }
+
+/// The encrypted fixtures and the token in each one's plaintext (`tests/fixtures/pgp/README.md`).
+const PGP_CANARIES: &[(&str, &str)] = &[
+    ("encrypted.eml", "canary-6f1c2a9e0d4b7e35"),
+    ("encrypted-html-cid.eml", "canary-a83d5f10c2e97b64"),
+    ("signed-then-encrypted.eml", "canary-90e3c6a1b5d27f48"),
+    ("signed-encrypted-combined.eml", "canary-d4096be1735fa2c8"),
+    ("inline-encrypted.eml", "canary-1c8f07e4a29b6d53"),
+    ("partial-signed-in-encrypted.eml", "canary-3e7b90d14a6f2c58"),
+    (
+        "combined-around-unknown-signed.eml",
+        "canary-b5c2e8019d7a4f63",
+    ),
+];
+
+fn pgp_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/pgp/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn alice_secret() -> mailcrane_pgp::SecretKeyMaterial {
+    let key = mailcrane_pgp::parse_keys(&pgp_fixture("alice.sec.asc"))
+        .expect("parses")
+        .into_iter()
+        .next()
+        .expect("a key");
+    mailcrane_pgp::unlock(key, None).expect("unlocks")
+}
+
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// #526's canary on disk: an encrypted message is saved and opened, and its plaintext is in
+/// neither the database nor its WAL, before or after a checkpoint. No snippet, no search text.
+#[test]
+fn decrypted_text_never_reaches_the_database() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    for (uid, (name, canary)) in (1..).zip(PGP_CANARIES) {
+        let raw = pgp_fixture(name);
+        let id = stored_header(&store, folder, uid);
+        super::save_body(&store, id, None, &raw).expect("saved");
+        let mut secrets = || crate::pgp::Secrets {
+            keys: vec![alice_secret()],
+            missing: None,
+        };
+        // Opening reads nothing from the store and writes nothing to it.
+        let opened = crate::pgp::open_protected(&raw, USER, &[], &mut secrets).expect("protected");
+        let content = opened.content.expect(name);
+        assert!(
+            holds(&content.bytes, canary.as_bytes()),
+            "{name}: the canary is in what's shown"
+        );
+        let header = store.get_message_header(id).expect("read").expect("row");
+        assert_eq!(header.details.snippet, "", "{name}: no snippet");
+    }
+    // Encrypted to someone else: saved, never opened.
+    let other = stored_header(&store, folder, 100);
+    super::save_body(&store, other, None, &pgp_fixture("encrypted-other-key.eml")).expect("saved");
+
+    let canaries = PGP_CANARIES
+        .iter()
+        .map(|(_, canary)| *canary)
+        .chain(["canary-2b7e41d09f6c3a85"]);
+    let scan = |when: &str| {
+        for file in ["m.db", "m.db-wal"] {
+            let bytes = std::fs::read(dir.path().join(file)).unwrap_or_default();
+            for canary in canaries.clone() {
+                assert!(
+                    !holds(&bytes, canary.as_bytes()),
+                    "{canary} in {file} {when}"
+                );
+            }
+        }
+    };
+    scan("before the checkpoint");
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    drop(conn);
+    scan("after the checkpoint");
+}
