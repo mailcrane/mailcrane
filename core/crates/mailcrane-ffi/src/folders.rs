@@ -10,6 +10,16 @@ use mailcrane_store::{AccountId, Folder, FolderRole as StoreRole, NewFolder, Sto
 use crate::messages::one_line;
 use crate::sync::{SyncErrorKind, SyncFailure};
 use mailcrane_core::folder_admin;
+use mailcrane_mime::joiner::ZWJ;
+
+mod role_names {
+    //! `ROLE_NAMES`: every name the apps show a standard folder by, in every
+    //! shipped language (the `folder_*` strings `roleName()` uses), read
+    //! from `android/app/src/main/res/values*/strings*.xml` by `build.rs`
+    //! when the core builds (#1408). Sorted and without duplicates.
+    include!(concat!(env!("OUT_DIR"), "/role_names.rs"));
+}
+use role_names::ROLE_NAMES;
 
 /// A folder name as the apps show it (#1397). Modified UTF-7 (RFC 3501
 /// §5.1.3) can encode any character, so a server can name a folder to look
@@ -17,12 +27,20 @@ use mailcrane_core::folder_admin;
 /// `INBOX`) and invisible characters ([`mailcrane_mime::is_invisible`],
 /// such as a zero-width space in `IN&IAs-BOX`) are removed, and every other
 /// control or blank, such as a TAB from `&AAk-` or a line separator, is a
-/// space. Cut to length as [`one_line`] cuts it.
+/// space. A zero-width joiner stays where it joins two emoji, as in 👩‍💻, or
+/// two letters of one non-Latin script ([`mailcrane_mime::is_kept_joiner`],
+/// #1411); it can't sit next to a Latin letter, a digit or a blank there.
+/// Cut to length as [`one_line`] cuts it.
 pub(crate) fn folder_name_line(name: &str) -> String {
-    let visible: String = name
-        .chars()
-        .filter(|&c| !mailcrane_mime::is_bidi_control(c) && !mailcrane_mime::is_invisible(c))
-        .map(|c| {
+    let chars: Vec<char> = name.chars().collect();
+    let visible: String = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            let hidden = mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
+            !hidden || mailcrane_mime::is_kept_joiner(&chars, i)
+        })
+        .map(|(_, &c)| {
             if c.is_control() || c.is_whitespace() {
                 ' '
             } else {
@@ -30,7 +48,16 @@ pub(crate) fn folder_name_line(name: &str) -> String {
             }
         })
         .collect();
-    one_line(&visible)
+    without_final_joiner(one_line(&visible))
+}
+
+/// `name` without a zero-width joiner at its end, where cutting to length
+/// can leave one with nothing to join.
+fn without_final_joiner(mut name: String) -> String {
+    while name.ends_with(ZWJ) {
+        name.pop();
+    }
+    name
 }
 
 /// Folders nested deeper than this are shown at this depth, so a hostile
@@ -145,6 +172,16 @@ pub struct FolderSummary {
 /// `db_path` is the same database file the app gives `SyncEngine`.
 #[uniffi::export]
 pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummary>, SyncFailure> {
+    list_folders_with(db_path, account_id, ROLE_NAMES)
+}
+
+/// [`list_folders`], telling rows apart from the standard folders' names in
+/// `role_names` ([`tell_apart`]).
+fn list_folders_with(
+    db_path: String,
+    account_id: i64,
+    role_names: &[&str],
+) -> Result<Vec<FolderSummary>, SyncFailure> {
     let storage = || SyncFailure::Failed {
         kind: SyncErrorKind::Storage,
     };
@@ -173,7 +210,7 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
             can_hold_subfolders: folder_admin::can_hold_subfolders(folder),
         });
     }
-    tell_apart(&mut rows, &looks);
+    tell_apart(&mut rows, &looks, role_names);
     Ok(rows)
 }
 
@@ -181,8 +218,8 @@ pub fn list_folders(db_path: String, account_id: i64) -> Result<Vec<FolderSummar
 struct Look {
     /// The nearest listed ancestor's path, empty at the top level.
     parent: Vec<String>,
-    /// The row's name with its case folded; `inbox` for every standard
-    /// Inbox, which the apps show translated.
+    /// The row's name as compared ([`look_key`]); `inbox` for every
+    /// standard Inbox.
     key: String,
     /// The row's raw name in modified UTF-7, when cleaning changed the name
     /// shown ([`folder_name_line`]); `None` when it didn't, or when nothing
@@ -199,12 +236,7 @@ impl Look {
         let key = if FolderRole::of(&folder.details) == Some(FolderRole::Inbox) {
             "inbox".to_owned()
         } else {
-            // Blanks at the ends or in a run look like none or one.
-            shown_name(folder, &place.name)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase()
+            look_key(&shown_name(folder, &place.name))
         };
         Self {
             parent: place.parent.clone(),
@@ -214,7 +246,22 @@ impl Look {
     }
 }
 
-/// Whether [`folder_name_line`] removes `c` or shows it as a space.
+/// What two shown names are compared by (#1399, #1408): blanks at the ends
+/// or in a run look like none or one, so they go; case is folded; and a
+/// zero-width joiner [`folder_name_line`] kept is dropped, since `👨‍👩` can
+/// look like `👨👩` (#1411). Rows and role names go through this same
+/// function, so a translation's own case or blanks don't matter.
+fn look_key(shown: &str) -> String {
+    let unjoined: String = shown.chars().filter(|&c| c != ZWJ).collect();
+    unjoined
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether [`folder_name_line`] removes `c` or shows it as a space. A
+/// joiner it keeps counts too: the row reads differently from its raw name.
 fn cleaned_away(c: char) -> bool {
     mailcrane_mime::is_bidi_control(c)
         || mailcrane_mime::is_invisible(c)
@@ -229,7 +276,36 @@ fn cleaned_away(c: char) -> bool {
 /// name, so a server can't make the real folder show an encoded one, and the
 /// outcome doesn't depend on the order or the row ids. Siblings share the
 /// nearest listed ancestor, or are both at the top level.
-fn tell_apart(rows: &mut [FolderSummary], looks: &[Look]) {
+///
+/// The apps show standard folders by a translated name (#1408), so at the
+/// top level, where standard folders are shown, a changed row that matches
+/// any of `role_names` (every shipped language's, [`ROLE_NAMES`]) is
+/// encoded too, whether or not the account has that standard folder:
+/// `Tr&IAs-ash` must not read "Trash" next to a Trash named `Deleted Items`.
+///
+/// Then an encoded name that matches an unchanged sibling, or at the top
+/// level a role name, is encoded again (`Rec&IA4-eipts` to `Rec&-IA4-eipts`)
+/// until it matches neither. Each round adds a character, because a changed
+/// name's encoding always holds `&`, so one row stops within siblings + 1
+/// rounds; two encoded names can't be equal, modified UTF-7 being one to
+/// one, and an unchanged row still never changes. A changed row left as it
+/// was that reads like an encoded row's final name is encoded too
+/// (#1487 review).
+///
+/// The rounds a name needs depend only on its key, so they're remembered per
+/// sibling group and key ([`rounds_for`]): many rows that share a key, or
+/// whose rounds pass through the same keys, walk the chain of matching
+/// siblings once between them, and `list_folders` stays near linear on a
+/// hostile list (#1487 review). Only a name cut at the length limit can end
+/// on a different key than its rounds predict; it's then encoded again one
+/// round at a time, within one budget shared by every row.
+fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
+    let roles: HashSet<String> = role_names
+        .iter()
+        .map(|n| look_key(&folder_name_line(n)))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let is_role = |parent: &[String], key: &str| parent.is_empty() && roles.contains(key);
     let mut seen: HashMap<(&[String], &str), usize> = HashMap::new();
     for look in looks {
         let n = seen
@@ -237,15 +313,135 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look]) {
             .or_default();
         *n = n.saturating_add(1);
     }
+    let plain: HashSet<(&[String], &str)> = looks
+        .iter()
+        .filter(|l| l.encoded.is_none())
+        .map(|l| (l.parent.as_slice(), l.key.as_str()))
+        .collect();
+    let taken =
+        |parent: &[String], key: &str| plain.contains(&(parent, key)) || is_role(parent, key);
+    let mut walk = Rounds {
+        memo: HashMap::new(),
+        budget: rows.len().saturating_add(plain.len()),
+    };
+    // The final names shown so far, still to check the changed rows left
+    // as they were against.
+    let mut finals: Vec<(&[String], String)> = Vec::new();
+    let mut left: LeftAsTheyWere = HashMap::new();
     for (row, look) in rows.iter_mut().zip(looks) {
         let Some(encoded) = look.encoded.as_ref() else {
             continue;
         };
-        let at = (look.parent.as_slice(), look.key.as_str());
-        if seen.get(&at).copied().unwrap_or(0) > 1 {
-            row.display_name.clone_from(encoded);
+        let parent = look.parent.as_slice();
+        if seen.get(&(parent, look.key.as_str())).copied().unwrap_or(0) > 1
+            || is_role(parent, &look.key)
+        {
+            row.display_name = walk.final_name(parent, encoded, &taken);
+            finals.push((parent, look_key(&row.display_name)));
+        } else {
+            left.entry((parent, look.key.clone()))
+                .or_default()
+                .push((row, encoded.as_str()));
         }
     }
+    // Each row leaves `left` when it's encoded, so this ends within one pass
+    // over the rows, whatever their names.
+    while let Some((parent, key)) = finals.pop() {
+        let Some(matching) = left.remove(&(parent, key)) else {
+            continue;
+        };
+        for (row, encoded) in matching {
+            row.display_name = walk.final_name(parent, encoded, &taken);
+            finals.push((parent, look_key(&row.display_name)));
+        }
+    }
+}
+
+/// Changed rows [`tell_apart`] left as they were, by sibling group and key,
+/// with their encoded names.
+type LeftAsTheyWere<'a> = HashMap<(&'a [String], String), Vec<(&'a mut FolderSummary, &'a str)>>;
+
+/// [`tell_apart`]'s second pass: how many rounds each key needs, and what's
+/// left of the shared budget for names cut at the length limit.
+struct Rounds<'a> {
+    memo: HashMap<&'a [String], HashMap<String, usize>>,
+    budget: usize,
+}
+
+impl<'a> Rounds<'a> {
+    /// `encoded`, encoded again until it matches no `taken` name.
+    fn final_name(
+        &mut self,
+        parent: &'a [String],
+        encoded: &str,
+        taken: &impl Fn(&[String], &str) -> bool,
+    ) -> String {
+        let rounds = self.rounds_for(parent, look_key(encoded), taken);
+        let mut name = one_line(&with_dashes(encoded, rounds));
+        while self.budget > 0 && taken(parent, &look_key(&name)) {
+            self.budget -= 1;
+            // `one_line` may cut a name at the length limit back to what it
+            // was; stop rather than go round.
+            let again = one_line(&mailcrane_imap::mutf7::encode(&name));
+            if again == name {
+                break;
+            }
+            name = again;
+        }
+        name
+    }
+
+    /// How many rounds `key` needs to match no `taken` name. A round turns
+    /// each `&` into `&-`, in the key as in the name (both are printable
+    /// ASCII, and folding case doesn't touch `&` or `-`), so the rounds are
+    /// counted on keys alone. Every key passed on the way is remembered with
+    /// its own count. A key with no `&` can't change and needs none.
+    fn rounds_for(
+        &mut self,
+        parent: &'a [String],
+        start: String,
+        taken: &impl Fn(&[String], &str) -> bool,
+    ) -> usize {
+        let memo = self.memo.entry(parent).or_default();
+        let mut passed: Vec<String> = Vec::new();
+        let mut key = start;
+        let mut after = 0;
+        loop {
+            if let Some(&n) = memo.get(&key) {
+                after = n;
+                break;
+            }
+            if !taken(parent, &key) {
+                break;
+            }
+            let next = key.replace('&', "&-");
+            if next == key {
+                break;
+            }
+            passed.push(std::mem::replace(&mut key, next));
+        }
+        memo.entry(key).or_insert(after);
+        let mut total = after;
+        for key in passed.into_iter().rev() {
+            total = total.saturating_add(1);
+            memo.insert(key, total);
+        }
+        total
+    }
+}
+
+/// `name` after `rounds` rounds of modified UTF-7 encoding, uncut: for
+/// printable ASCII, each round only turns `&` into `&-`.
+fn with_dashes(name: &str, rounds: usize) -> String {
+    let dashes = "-".repeat(rounds);
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        out.push(c);
+        if c == '&' {
+            out.push_str(&dashes);
+        }
+    }
+    out
 }
 
 /// The name `list_folders` shows for `folder` at its place: `name`
@@ -749,7 +945,9 @@ mod tests {
                 "Aardvark",
                 "abc",
                 "Alpha",
-                "INBOX",
+                // Cleaned it would read as the standard Inbox's name, so it
+                // shows encoded (#1408).
+                "IN&IAs-B&,v8-O&AK0-X",
                 "Tab and bell",
                 "Work Mail",
                 "XOBNI",
@@ -981,6 +1179,486 @@ mod tests {
             Err(SyncFailure::Failed {
                 kind: SyncErrorKind::Storage
             })
+        );
+    }
+
+    /// Server name → shown name, for comparing lists in any order.
+    fn shown_by_remote(path: &str, account: AccountId) -> Vec<(String, String)> {
+        let store = Store::open(path).expect("store");
+        let remote: HashMap<i64, String> = store
+            .list_folders(account)
+            .expect("folders")
+            .into_iter()
+            .map(|f| (f.id.0, f.details.remote_name))
+            .collect();
+        let mut out: Vec<(String, String)> = list_folders(path.to_owned(), account.0)
+            .expect("list")
+            .into_iter()
+            .map(|r| {
+                (
+                    remote.get(&r.id).cloned().unwrap_or_default(),
+                    r.display_name,
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_hidden_role_name_next_to_a_translated_standard_folder_is_encoded() {
+        // #1408: the apps show "Trash" for the standard Trash, whatever its
+        // server name. `Tr&IAs-ash` is `Tr`, U+200B, `ash`.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Deleted Items", "Deleted Items", Some(StoreRole::Trash)),
+            ("Tr\u{200B}ash", "Tr&IAs-ash", None),
+        ]);
+        assert_eq!(shown_names(&path, account), ["Deleted Items", "Tr&IAs-ash"]);
+    }
+
+    #[test]
+    fn a_hidden_role_name_is_encoded_even_without_that_standard_folder() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+            ("Sp\u{200B}am", "Sp&IAs-am", None),
+            ("All\u{A0}mail", "All&AKA-mail", None),
+            ("\u{202E}Starred", "&IC4-Starred", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(
+            names,
+            ["&IC4-Starred", "All&AKA-mail", "INBOX", "Sp&IAs-am"]
+        );
+    }
+
+    #[test]
+    fn a_hidden_role_name_under_a_parent_and_plain_role_names_keep_their_names() {
+        // Standard folders are only ever shown at the top level.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Work", "Work", None),
+            ("Work/Tr\u{200B}ash", "Work/Tr&IAs-ash", None),
+            ("Trash", "Trash", None),
+            ("Spam", "Spam", None),
+        ]);
+        assert_eq!(
+            shown_names(&path, account),
+            ["Spam", "Trash", "Work", "Trash"]
+        );
+    }
+
+    #[test]
+    fn role_names_in_any_shipped_language_count() {
+        // A German UI shows the Inbox as "Posteingang".
+        let (_dir, path, account, _) = setup_remote(&[
+            ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+            ("Post\u{200B}eingang", "Post&IAs-eingang", None),
+            ("Pa\u{200B}pierkorb", "Pa&IAs-pierkorb", None),
+        ]);
+        let names = |role_names: &[&str]| -> Vec<String> {
+            list_folders_with(path.clone(), account.0, role_names)
+                .expect("list")
+                .into_iter()
+                .map(|r| r.display_name)
+                .collect()
+        };
+        assert_eq!(
+            names(&["Posteingang"]),
+            ["INBOX", "Papierkorb", "Post&IAs-eingang"]
+        );
+        // Escaped, quoted or spaced translations match once cleaned.
+        assert_eq!(
+            names(&[" Papier\u{200B}korb ", "POSTEINGANG"]),
+            ["INBOX", "Pa&IAs-pierkorb", "Post&IAs-eingang"]
+        );
+    }
+
+    #[test]
+    fn an_encoded_name_never_matches_a_literal_sibling() {
+        // `Rec&-IA4-eipts` is the server name of a folder literally named
+        // `Rec&IA4-eipts` (RFC 3501 §5.1.3: `&` is `&-`).
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Receipts", "Receipts", None),
+            ("Rec&IA4-eipts", "Rec&-IA4-eipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+        ]);
+        assert_eq!(
+            shown_by_remote(&path, account),
+            [
+                ("Rec&-IA4-eipts".to_owned(), "Rec&IA4-eipts".to_owned()),
+                ("Rec&IA4-eipts".to_owned(), "Rec&-IA4-eipts".to_owned()),
+                ("Receipts".to_owned(), "Receipts".to_owned()),
+            ]
+        );
+        // A third literal pushes it one step further.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Receipts", "Receipts", None),
+            ("Rec&IA4-eipts", "Rec&-IA4-eipts", None),
+            ("Rec&-IA4-eipts", "Rec&--IA4-eipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+        ]);
+        assert_eq!(
+            shown_by_remote(&path, account),
+            [
+                ("Rec&--IA4-eipts".to_owned(), "Rec&-IA4-eipts".to_owned()),
+                ("Rec&-IA4-eipts".to_owned(), "Rec&IA4-eipts".to_owned()),
+                ("Rec&IA4-eipts".to_owned(), "Rec&--IA4-eipts".to_owned()),
+                ("Receipts".to_owned(), "Receipts".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_outcome_does_not_depend_on_order_or_ids() {
+        let folders = [
+            ("Receipts", "Receipts", None),
+            ("Rec&IA4-eipts", "Rec&-IA4-eipts", None),
+            ("Rec&-IA4-eipts", "Rec&--IA4-eipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+            ("Tr\u{200B}ash", "Tr&IAs-ash", None),
+            ("Trash", "Trash", None),
+            ("Deleted Items", "Deleted Items", Some(StoreRole::Trash)),
+        ];
+        let (_dir, path, account, _) = setup_remote(&folders);
+        let forward = shown_by_remote(&path, account);
+        let mut reversed = folders;
+        reversed.reverse();
+        let (_dir, path, account, _) = setup_remote(&reversed);
+        assert_eq!(shown_by_remote(&path, account), forward);
+    }
+
+    #[test]
+    fn a_standard_folder_with_a_hidden_character_encodes_nothing_else() {
+        // The apps show the role name for it, so its own name doesn't matter.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Tr\u{200B}ash", "Tr&IAs-ash", Some(StoreRole::Trash)),
+            ("Notes", "Notes", None),
+            ("Trash", "Trash", None),
+        ]);
+        let names = shown_names(&path, account);
+        assert_eq!(
+            names.get(1..),
+            Some(&["Notes".to_owned(), "Trash".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn a_hidden_role_name_under_the_namespace_or_on_jmap_is_encoded() {
+        let (_dir, path, account, _) = setup_with(
+            &[
+                ("INBOX", "INBOX", Some(StoreRole::Inbox)),
+                ("INBOX.Tr\u{200B}ash", "INBOX.Tr&IAs-ash", None),
+            ],
+            ".",
+        );
+        assert_eq!(shown_names(&path, account), ["INBOX", "Tr&IAs-ash"]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_jmap_account(
+                &NewAccount {
+                    display_name: "Alice".into(),
+                    email: "alice@example.org".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_security: Security::Tls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: Security::Tls,
+                    username: "alice@example.org".into(),
+                },
+                "https://jmap.example.org/.well-known/jmap",
+            )
+            .expect("account");
+        store
+            .upsert_folders(&[folder(account, "Tr\u{200B}ash", None)])
+            .expect("folders");
+        drop(store);
+        assert_eq!(shown_names(&path, account), ["Tr&IAs-ash"]);
+    }
+
+    #[test]
+    fn the_move_picker_shows_a_hidden_role_name_encoded() {
+        let (_dir, path, _account, ids) = setup_remote(&[
+            ("Deleted Items", "Deleted Items", Some(StoreRole::Trash)),
+            ("Tr\u{200B}ash", "Tr&IAs-ash", None),
+            ("Notes", "Notes", None),
+        ]);
+        let notes = ids.get(2).expect("notes").0;
+        let targets: Vec<String> = move_targets(path.clone(), notes)
+            .expect("targets")
+            .folders
+            .into_iter()
+            .map(|r| r.display_name)
+            .collect();
+        assert!(targets.contains(&"Tr&IAs-ash".to_owned()), "{targets:?}");
+        assert!(!targets.contains(&"Trash".to_owned()), "{targets:?}");
+    }
+
+    #[test]
+    fn the_role_name_table_holds_the_english_names() {
+        // Copied by hand from values/strings.xml (folder_inbox ... folder_important).
+        let keys: HashSet<String> = ROLE_NAMES
+            .iter()
+            .map(|n| look_key(&folder_name_line(n)))
+            .collect();
+        for name in [
+            "inbox",
+            "drafts",
+            "sent",
+            "archive",
+            "spam",
+            "trash",
+            "all mail",
+            "starred",
+            "important",
+        ] {
+            assert!(keys.contains(name), "{name}");
+        }
+        // Sorted and without duplicates, whatever the directory order.
+        assert!(ROLE_NAMES.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+    }
+
+    #[test]
+    fn a_cut_folder_name_does_not_end_in_a_joiner() {
+        let long = "\u{1F469}\u{200D}".repeat(600);
+        let want = format!("{}\u{1F469}", "\u{1F469}\u{200D}".repeat(498));
+        assert_eq!(folder_name_line(&long), want);
+    }
+
+    #[test]
+    fn emoji_joiners_stay_in_folder_names() {
+        // #1411, code points from Unicode's emoji-zwj-sequences.txt.
+        for name in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Family",
+            "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
+            "\u{1F468}\u{200D}\u{2695}\u{FE0F}",
+            // Letters of one non-Latin script (the lead's rule on #1411).
+            "\u{915}\u{94D}\u{200D}\u{937}",
+            "\u{D28}\u{D4D}\u{200D}\u{D2E}",
+        ] {
+            assert_eq!(folder_name_line(name), name, "{name:?}");
+        }
+        for (name, shown) in [
+            ("Rec\u{200D}eipts", "Receipts"),
+            ("IN\u{200D}BOX", "INBOX"),
+            ("\u{200D}\u{1F469}", "\u{1F469}"),
+            ("\u{1F469}\u{200D}", "\u{1F469}"),
+            ("\u{1F469}\u{200D}\u{200D}\u{1F4BB}", "\u{1F469}\u{1F4BB}"),
+            ("\u{1F469}\u{200D}a", "\u{1F469}a"),
+            ("a\u{200D}\u{1F469}", "a\u{1F469}"),
+            ("\u{1F469}\u{200B}\u{200D}\u{1F4BB}", "\u{1F469}\u{1F4BB}"),
+            ("\u{1F469}\u{200D}\u{202E}\u{1F4BB}", "\u{1F469}\u{1F4BB}"),
+            ("\u{430}\u{200D}b", "\u{430}b"),
+        ] {
+            assert_eq!(folder_name_line(name), shown, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn only_joiners_differ_from_the_old_cleaning() {
+        // Every string of up to 4 chars from an alphabet of joiners, emoji,
+        // modifiers, letters and other hidden characters: removing every
+        // ZWJ from the output gives what #1400's cleaning (which removed
+        // them all) gave.
+        let alphabet = [
+            '\u{200D}',
+            '\u{1F469}',
+            '\u{1F4BB}',
+            '\u{FE0F}',
+            '\u{1F3FD}',
+            'a',
+            '\u{915}',
+            '\u{94D}',
+            '\u{200B}',
+            '\u{202E}',
+            ' ',
+            '\t',
+        ];
+        let old = |name: &str| -> String {
+            let visible: String = name
+                .chars()
+                .filter(|&c| {
+                    !mailcrane_mime::is_bidi_control(c) && !mailcrane_mime::is_invisible(c)
+                })
+                .map(|c| {
+                    if c.is_control() || c.is_whitespace() {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            one_line(&visible)
+        };
+        let mut names = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|n| alphabet.iter().map(move |c| format!("{n}{c}")))
+                .collect();
+            names.extend(level.iter().cloned());
+        }
+        for name in &names {
+            let shown: String = folder_name_line(name)
+                .chars()
+                .filter(|&c| c != '\u{200D}')
+                .collect();
+            assert_eq!(shown, old(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn an_emoji_name_sorts_as_shown_and_is_told_apart_from_its_unjoined_twin() {
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{1F468}\u{1F466} Boys", "&2D3caNg93GY- Boys", None),
+            (
+                "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Family",
+                "&2D3caCAN2D3caSAN2D3cZw- Family",
+                None,
+            ),
+        ]);
+        // U+200D sorts before U+1F466, so the family comes first.
+        assert_eq!(
+            shown_names(&path, account),
+            [
+                "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Family",
+                "\u{1F468}\u{1F466} Boys",
+            ]
+        );
+        // `&2D3caCAN2D3caQ-` is U+1F468 U+200D U+1F469 (RFC 3501 §5.1.3).
+        let (_dir, path, account, _) = setup_remote(&[
+            ("\u{1F468}\u{200D}\u{1F469}", "&2D3caCAN2D3caQ-", None),
+            ("\u{1F468}\u{1F469}", "&2D3caNg93Gk-", None),
+        ]);
+        let mut names = shown_names(&path, account);
+        names.sort();
+        assert_eq!(names, ["&2D3caCAN2D3caQ-", "\u{1F468}\u{1F469}"]);
+    }
+
+    fn row(id: i64, name: &str) -> FolderSummary {
+        FolderSummary {
+            id,
+            display_name: name.to_owned(),
+            role: None,
+            depth: 0,
+            unread_count: 0,
+            can_change: false,
+            can_take_moves: true,
+            can_hold_subfolders: true,
+        }
+    }
+
+    #[test]
+    fn many_look_alikes_over_a_chain_of_siblings_stay_fast() {
+        // #1487 review: 9,000 case variants of `abcdefghijklmn<U+200E>`
+        // share one key, and 900 unchanged siblings read like each round of
+        // their encoding. Walked row by row, that's 8.1M rounds.
+        let base = "abcdefghijklmn";
+        let mut rows = Vec::new();
+        let mut looks = Vec::new();
+        for i in 0..9_000_u32 {
+            let variant: String = base
+                .chars()
+                .enumerate()
+                .map(|(bit, c)| {
+                    if i >> bit & 1 == 1 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let shown = format!("{variant}&IA4-");
+            rows.push(row(i64::from(i), &variant));
+            looks.push(Look {
+                parent: Vec::new(),
+                key: base.to_owned(),
+                encoded: Some(shown),
+            });
+        }
+        for dashes in 0..900 {
+            let name = format!("{base}&{}IA4-", "-".repeat(dashes));
+            rows.push(row(100_000 + i64::try_from(dashes).expect("small"), &name));
+            looks.push(Look {
+                parent: Vec::new(),
+                key: look_key(&name),
+                encoded: None,
+            });
+        }
+        let started = std::time::Instant::now();
+        tell_apart(&mut rows, &looks, &[]);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        let want_tail = format!("&{}IA4-", "-".repeat(900));
+        let plain: HashSet<String> = looks
+            .iter()
+            .filter(|l| l.encoded.is_none())
+            .map(|l| l.key.clone())
+            .collect();
+        for r in rows.iter().take(9_000) {
+            assert!(r.display_name.ends_with(&want_tail), "{}", r.display_name);
+            assert!(!plain.contains(&look_key(&r.display_name)));
+        }
+    }
+
+    #[test]
+    fn rounds_are_the_same_as_encoding_one_at_a_time() {
+        // A row next to `Rec&IA4-eipts` and `Rec&-IA4-eipts` needs two rounds.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Receipts", "Receipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+            ("Rec&IA4-eipts", "Rec&-IA4-eipts", None),
+            ("Rec&-IA4-eipts", "Rec&--IA4-eipts", None),
+        ]);
+        let names = shown_names(&path, account);
+        assert!(names.contains(&"Rec&--IA4-eipts".to_owned()), "{names:?}");
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "Rec&-IA4-eipts")
+                .count(),
+            1,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_row_reading_like_an_encoded_one_is_encoded_too() {
+        // #1487 review nit: `Rec&IA4-eipts<U+200B>` cleans to the name the
+        // look-alike of `Receipts` is shown by.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Receipts", "Receipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+            ("Rec&IA4-eipts\u{200B}", "Rec&-IA4-eipts&IAs-", None),
+            // And one that reads like that row's new name, in turn.
+            (
+                "Rec&-IA4-eipts&IAs-\u{200C}",
+                "Rec&--IA4-eipts&-IAs-&IAw-",
+                None,
+            ),
+        ]);
+        let names = shown_names(&path, account);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "Rec&IA4-eipts")
+                .count(),
+            1,
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"Rec&-IA4-eipts&IAs-".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"Rec&--IA4-eipts&-IAs-&IAw-".to_owned()),
+            "{names:?}"
         );
     }
 }

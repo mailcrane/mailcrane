@@ -14,6 +14,7 @@ pub mod build;
 pub mod calendar;
 pub mod filename;
 mod headers;
+pub mod joiner;
 pub mod limits;
 mod model;
 pub mod org;
@@ -37,6 +38,7 @@ pub use build::{
 };
 pub use filename::is_invisible;
 pub use filename::safe_filename;
+pub use joiner::is_kept_joiner;
 pub use model::{Address, AttachmentInfo, Disposition, ParsedMessage, Priority, UnsanitisedHtml};
 pub use snippet::{html_snippet, looks_like_html};
 
