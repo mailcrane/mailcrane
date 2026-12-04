@@ -238,6 +238,34 @@ impl ConnectionPool {
         }
     }
 
+    /// Closes and forgets `account`'s connection, waiting for a call using
+    /// it to finish first, as [`Self::close_all`] does. For a removed
+    /// account (#1452). No slot: does nothing.
+    pub(crate) fn close_account(&self, account: AccountId, reason: CloseReason) {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&account.0);
+        let Some(slot) = slot else {
+            return;
+        };
+        let conn = slot.lock().unwrap_or_else(|p| p.into_inner()).conn.take();
+        if let Some(conn) = conn {
+            conn.close_on_job_thread(reason);
+        }
+    }
+
+    /// Whether `account` has a slot at all (tests): [`Self::is_open`]
+    /// makes one.
+    #[cfg(test)]
+    pub(crate) fn has_slot(&self, account: AccountId) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&account.0)
+    }
+
     /// Closes connections idle for longer than `close_after`. Connections
     /// in use are skipped; they are fresh anyway.
     fn sweep(&self) {

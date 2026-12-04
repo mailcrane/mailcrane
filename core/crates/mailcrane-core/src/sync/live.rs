@@ -208,6 +208,9 @@ pub struct LiveAccount {
 trait Source {
     type Conn: Conn;
     async fn connect(&mut self) -> Result<Self::Conn, SyncErrorKind>;
+    /// Whether the account itself is gone (removed while the loop ran,
+    /// #1452), as opposed to something it has missing, such as an inbox.
+    fn account_gone(&self) -> bool;
 }
 
 /// One live connection.
@@ -266,13 +269,16 @@ async fn run<S: Source>(
                 // Retrying a refused login every few minutes can get the
                 // account locked by the provider. Stop until the app starts
                 // live updates again (next foreground, or a fixed password).
+                // An account removed while this loop ran never comes back
+                // (#1452); a missing inbox may, so that keeps backing off.
                 if matches!(
                     kind,
                     SyncErrorKind::Auth
                         | SyncErrorKind::SignInAgain
                         | SyncErrorKind::LoginDisabled
                         | SyncErrorKind::AccountRefused
-                ) {
+                ) || (kind == SyncErrorKind::NotFound && source.account_gone())
+                {
                     return;
                 }
             }
@@ -428,6 +434,11 @@ struct ImapSource<'a, L> {
 
 impl<'a, L: Fn() -> Result<ImapLogin, SyncErrorKind>> Source for ImapSource<'a, L> {
     type Conn = ImapConn<'a>;
+
+    fn account_gone(&self) -> bool {
+        // A read that fails says nothing: keep trying.
+        matches!(self.store.get_account(self.account), Ok(None))
+    }
 
     async fn connect(&mut self) -> Result<ImapConn<'a>, SyncErrorKind> {
         let login = (self.login)()?;

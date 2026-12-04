@@ -1,6 +1,8 @@
 package app.mailcrane.ui.account
 
+import app.mailcrane.core.AccountRemoval
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.AccountsChanged
 import app.mailcrane.core.ConnectionSecurity
 import app.mailcrane.core.MailServer
 import app.mailcrane.core.MailcraneCore
@@ -9,6 +11,7 @@ import app.mailcrane.core.RemoveAccountFailure
 import app.mailcrane.core.SyncErrorKind
 import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.UNIFIED_FOLDER_ID
+import app.mailcrane.settings.AppSettings
 import app.mailcrane.settings.FakeAppSettings
 import app.mailcrane.settings.StartView
 import kotlinx.coroutines.Dispatchers
@@ -56,11 +59,32 @@ private class FakeAccounts(
         return accounts.toList()
     }
 
-    override suspend fun removeAccount(accountId: Long) {
-        if (failRemove) throw RemoveAccountFailure.Storage()
-        accounts.removeAll { it.id == accountId }
+    /** The accounts removed, in order, through [removal]. */
+    val removed = mutableListOf<Long>()
+
+    /** Removes through the engine, as the app does (#1452). */
+    val removal =
+        AccountRemoval { accountId ->
+            if (failRemove) throw RemoveAccountFailure.Storage()
+            removed += accountId
+            accounts.removeAll { it.id == accountId }
+        }
+}
+
+/** Counts the times live updates were told the accounts changed (#1422). */
+private class CountChanges : AccountsChanged {
+    var calls = 0
+
+    override fun accountsChanged() {
+        calls++
     }
 }
+
+private fun accountsVm(
+    core: FakeAccounts,
+    settings: AppSettings,
+    changes: AccountsChanged = CountChanges(),
+) = AccountsViewModel(core, settings, core.removal, changes)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccountsViewModelTest {
@@ -80,7 +104,7 @@ class AccountsViewModelTest {
     fun theLastAccountIsOpenedAgain() =
         runTest {
             val settings = FakeAppSettings().apply { setLastAccountId(2) }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertEquals(2L, vm.state.value.currentId)
             vm.select(1)
             assertEquals(1L, vm.state.value.currentId)
@@ -92,9 +116,9 @@ class AccountsViewModelTest {
     @Test
     fun withoutAMemoryTheFirstAccountOpens() =
         runTest {
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(3), acct(4))), FakeAppSettings())
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(3), acct(4))), FakeAppSettings())
             assertEquals(3L, vm.state.value.currentId)
-            val empty = AccountsViewModel(FakeAccounts(mutableListOf()), FakeAppSettings())
+            val empty = accountsVm(FakeAccounts(mutableListOf()), FakeAppSettings())
             assertEquals(emptyList<AccountSummary>(), empty.state.value.accounts)
             assertEquals(null, empty.state.value.currentId)
         }
@@ -105,7 +129,7 @@ class AccountsViewModelTest {
             // #792: the first-run screen (accounts empty) must not show for a read that failed.
             val core = FakeAccounts(mutableListOf(acct(1)))
             core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
-            val vm = AccountsViewModel(core, FakeAppSettings())
+            val vm = accountsVm(core, FakeAppSettings())
             assertTrue(vm.state.value.loadFailed)
             assertEquals("unknown, not empty", null, vm.state.value.accounts)
             core.listFailure = null
@@ -119,7 +143,7 @@ class AccountsViewModelTest {
         runTest {
             // #808 review: removed, then the re-read fails: the account is gone from what's shown anyway.
             val core = FakeAccounts(mutableListOf(acct(1), acct(2)))
-            val vm = AccountsViewModel(core, FakeAppSettings())
+            val vm = accountsVm(core, FakeAppSettings())
             vm.select(1)
             core.listFailure = SyncFailure.Failed(SyncErrorKind.STORAGE)
             vm.remove(1)
@@ -136,7 +160,7 @@ class AccountsViewModelTest {
         runTest {
             // #838: never "nothing was saved". One failure: the retry shows the new account.
             val core = FakeAccounts(mutableListOf(acct(1)))
-            val vm = AccountsViewModel(core, FakeAppSettings())
+            val vm = accountsVm(core, FakeAppSettings())
             core.accounts += acct(2)
             core.failingReads = 1
             vm.added(2)
@@ -159,7 +183,7 @@ class AccountsViewModelTest {
     fun addingOpensTheNewAccountAndRemovingFallsBack() =
         runTest {
             val core = FakeAccounts(mutableListOf(acct(1)))
-            val vm = AccountsViewModel(core, FakeAppSettings())
+            val vm = accountsVm(core, FakeAppSettings())
             core.accounts.add(acct(5))
             vm.added(5)
             assertEquals(5L, vm.state.value.currentId)
@@ -176,18 +200,54 @@ class AccountsViewModelTest {
             assertEquals(1L, vm.state.value.currentId)
         }
 
+    @Test
+    fun addingAndRemovingTellLiveUpdatesButAFailedRemovalDoesNot() =
+        runTest {
+            // #1422: live updates start for an added account, and stop for a removed one, without a relaunch.
+            val core = FakeAccounts(mutableListOf(acct(1)))
+            val changes = CountChanges()
+            val vm = accountsVm(core, FakeAppSettings(), changes)
+            assertEquals("not at start: the lifecycle starts them", 0, changes.calls)
+            core.accounts.add(acct(2))
+            vm.added(2)
+            assertEquals(1, changes.calls)
+            vm.remove(2)
+            assertEquals(listOf(2L), core.removed)
+            assertEquals(2, changes.calls)
+            core.failRemove = true
+            vm.remove(1)
+            assertTrue(vm.state.value.removeFailed)
+            assertEquals("a failed removal changed nothing", 2, changes.calls)
+            assertEquals(listOf(2L), core.removed)
+        }
+
+    @Test
+    fun anAccountAddedWhileTheReadFailedGetsLiveUpdatesOnTryAgain() =
+        runTest {
+            val core = FakeAccounts(mutableListOf(acct(1)))
+            val changes = CountChanges()
+            val vm = accountsVm(core, FakeAppSettings(), changes)
+            core.accounts += acct(2)
+            core.failingReads = 2
+            vm.added(2)
+            assertEquals(0, changes.calls)
+            vm.retryStart()
+            assertEquals(2L, vm.state.value.currentId)
+            assertEquals(1, changes.calls)
+        }
+
     // M4-16: "Open the app on".
 
     @Test
     fun lastUsedIsTheDefaultAndBringsBackTheUnifiedInbox() =
         runTest {
             val settings = FakeAppSettings().apply { setLastAccountId(2) }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertEquals(2L, vm.state.value.currentId)
             assertFalse(vm.state.value.startInUnified)
 
             settings.setLastFolderId(UNIFIED_FOLDER_ID)
-            val again = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val again = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertEquals(2L, again.state.value.currentId)
             assertTrue(again.state.value.startInUnified)
             again.startShown()
@@ -198,7 +258,7 @@ class AccountsViewModelTest {
     fun theUnifiedInboxChoiceOpensIt() =
         runTest {
             val settings = FakeAppSettings().apply { start.value = StartView.Unified }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertTrue(vm.state.value.startInUnified)
         }
 
@@ -211,7 +271,7 @@ class AccountsViewModelTest {
                     setLastAccountId(2)
                     setLastFolderId(UNIFIED_FOLDER_ID)
                 }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertEquals(1L, vm.state.value.currentId)
             assertFalse(vm.state.value.startInUnified)
         }
@@ -220,7 +280,7 @@ class AccountsViewModelTest {
     fun aRemovedChosenAccountFallsBackToTheFirstAndLastUsed() =
         runTest {
             val settings = FakeAppSettings().apply { start.value = StartView.Account(9) }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(3), acct(4))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(3), acct(4))), settings)
             assertEquals(3L, vm.state.value.currentId)
             assertEquals(StartView.Last, settings.start.value)
         }
@@ -229,7 +289,7 @@ class AccountsViewModelTest {
     fun removingTheChosenAccountResetsTheSetting() =
         runTest {
             val settings = FakeAppSettings().apply { start.value = StartView.Account(4) }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(3), acct(4))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(3), acct(4))), settings)
             assertEquals(4L, vm.state.value.currentId)
             vm.remove(4)
             assertEquals(3L, vm.state.value.currentId)
@@ -240,7 +300,7 @@ class AccountsViewModelTest {
     fun theShownFolderIsRemembered() =
         runTest {
             val settings = FakeAppSettings()
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1))), settings)
             vm.folderShown(UNIFIED_FOLDER_ID)
             assertEquals(UNIFIED_FOLDER_ID, settings.lastFolder.value)
         }
@@ -275,7 +335,7 @@ class AccountsViewModelTest {
                     lastAccount.value = 2
                     lastFolder.value = 7
                 }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertEquals(2L, vm.state.value.currentId)
             assertEquals(7L, vm.state.value.startFolderId)
             assertFalse(vm.state.value.startInUnified)
@@ -291,7 +351,7 @@ class AccountsViewModelTest {
                     lastAccount.value = 9
                     lastFolder.value = 7
                 }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             assertTrue(vm.state.value.startInUnified)
             assertEquals(null, vm.state.value.startFolderId)
         }
@@ -304,7 +364,7 @@ class AccountsViewModelTest {
                     lastAccount.value = 2
                     lastFolder.value = 7
                 }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             vm.select(1)
             assertEquals(null, vm.state.value.startFolderId)
         }
@@ -313,7 +373,7 @@ class AccountsViewModelTest {
     fun withOneAccountTheUnifiedChoiceFallsBackToLastUsed() =
         runTest {
             val settings = FakeAppSettings().apply { start.value = StartView.Unified }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1))), settings)
             assertFalse(vm.state.value.startInUnified)
             assertEquals(StartView.Last, settings.start.value)
         }
@@ -322,7 +382,7 @@ class AccountsViewModelTest {
     fun removingTheSecondAccountResetsTheUnifiedChoice() =
         runTest {
             val settings = FakeAppSettings().apply { start.value = StartView.Unified }
-            val vm = AccountsViewModel(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
+            val vm = accountsVm(FakeAccounts(mutableListOf(acct(1), acct(2))), settings)
             vm.remove(2)
             assertEquals(StartView.Last, settings.start.value)
         }

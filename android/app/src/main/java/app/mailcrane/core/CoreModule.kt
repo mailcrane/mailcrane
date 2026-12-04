@@ -13,6 +13,9 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 import javax.inject.Singleton
@@ -45,6 +48,23 @@ object CoreModule {
 
     @Provides
     fun provideLiveUpdatesEngine(core: UniffiMailboxCore): LiveUpdatesEngine = core
+
+    // The same engine as live updates (#1452): removing an account stops its live updates and closes its
+    // connections. The other cores' engines hold no live updates.
+    @Provides
+    fun provideAccountRemoval(core: UniffiMailboxCore): AccountRemoval = core
+
+    // One for the process: the app registers it with the lifecycle, and the accounts screen tells it when
+    // an account is added or removed (#1422).
+    @Provides
+    @Singleton
+    fun provideLiveUpdatesObserver(engine: LiveUpdatesEngine): LiveUpdatesObserver =
+        LiveUpdatesObserver(engine, CoroutineScope(SupervisorJob()), Dispatchers.IO) {
+            app.mailcrane.sync.AlwaysOnSyncService.running
+        }
+
+    @Provides
+    fun provideAccountsChanged(observer: LiveUpdatesObserver): AccountsChanged = observer
 
     @Provides
     fun provideJmapPushCore(core: UniffiMailboxCore): JmapPushCore = core

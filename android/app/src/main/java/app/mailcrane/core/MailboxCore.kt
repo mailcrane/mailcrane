@@ -273,6 +273,7 @@ class UniffiMailboxCore(
     FolderAdminCore,
     MessageCore,
     LiveUpdatesEngine,
+    AccountRemoval,
     NotificationsCore,
     JmapPushCore {
     private val hub = EventHub()
@@ -725,6 +726,9 @@ class UniffiMailboxCore(
         }
 
     override fun stop(accountId: Long) = engine.stopLiveUpdates(accountId)
+
+    // Stops the account's live updates and closes its connections, then removes it (#1452).
+    override suspend fun remove(accountId: Long) = withContext(io) { engine.removeAccount(accountId) }
 }
 
 /** One account the Unified Inbox couldn't sync (#770): which, and why. */

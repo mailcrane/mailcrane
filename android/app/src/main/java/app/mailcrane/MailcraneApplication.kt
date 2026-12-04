@@ -3,7 +3,6 @@ package app.mailcrane
 import android.app.Application
 import androidx.lifecycle.ProcessLifecycleOwner
 import app.mailcrane.core.CoreLog
-import app.mailcrane.core.LiveUpdatesEngine
 import app.mailcrane.core.LiveUpdatesObserver
 import app.mailcrane.core.TlsSetup
 import app.mailcrane.core.installSecretStore
@@ -11,17 +10,11 @@ import app.mailcrane.security.AppLock
 import app.mailcrane.security.KeystoreSecretStore
 import app.mailcrane.work.OutboxSender
 import dagger.hilt.android.HiltAndroidApp
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import javax.inject.Inject
 
 @HiltAndroidApp
 class MailcraneApplication : Application() {
-    @Inject lateinit var liveUpdates: LiveUpdatesEngine
-
-    // Lives as long as the process.
-    private val appScope = CoroutineScope(SupervisorJob())
+    @Inject lateinit var liveUpdates: LiveUpdatesObserver
 
     @Inject lateinit var outbox: OutboxSender
 
@@ -48,15 +41,12 @@ class MailcraneApplication : Application() {
         // The core reads and writes credentials only through this store.
         installSecretStore(KeystoreSecretStore(this))
         // New mail arrives within seconds while the app is in the foreground (IMAP IDLE); live
-        // updates stop when it goes to the background.
+        // updates stop when it goes to the background. Accounts added or removed meanwhile are picked up
+        // too (#1422).
         ProcessLifecycleOwner
             .get()
             .lifecycle
-            .addObserver(
-                LiveUpdatesObserver(liveUpdates, appScope, Dispatchers.IO) {
-                    app.mailcrane.sync.AlwaysOnSyncService.running
-                },
-            )
+            .addObserver(liveUpdates)
         // New mail becomes notifications (M4-05): after live updates, and in the background either
         // every ~15 minutes or always-on, as the settings say.
         newMail.start()

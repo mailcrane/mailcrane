@@ -1281,20 +1281,10 @@ pub enum RemoveAccountFailure {
 
 /// Removes an account (M4-01): its password and tokens from secure storage
 /// first, then everything stored for it (folders, messages, drafts, outbox,
-/// rules…, by the database's cascades). The app stops its sync jobs.
-#[uniffi::export]
-pub fn remove_account(db_path: String, account_id: i64) -> Result<(), RemoveAccountFailure> {
-    let secrets = crate::secrets::secret_store().map_err(|_| RemoveAccountFailure::Storage)?;
-    // Telling a JMAP server to stop pushing is network work: never on the
-    // caller's stack (#462). If the thread doesn't start, nothing was
-    // removed. (A panic part-way, which the code never does on purpose,
-    // could leave it half done; it also comes back as `Storage`.)
-    crate::worker::on_job_thread(|| remove_account_with(&db_path, secrets.as_ref(), account_id))
-        .unwrap_or(Err(RemoveAccountFailure::Storage))
-}
-
-/// [`remove_account`] with the secret store given, so tests needn't install
-/// the process-wide one (which parallel tests share).
+/// rules…, by the database's cascades), with the secret store given. Only
+/// [`crate::sync::SyncEngine::remove_account`] calls it outside tests: the
+/// engine stops the account's live updates and closes its connections
+/// around it (#1452). A free export left that to the app, which never did.
 pub(crate) fn remove_account_with(
     db_path: &str,
     secrets: &dyn SecretStore,

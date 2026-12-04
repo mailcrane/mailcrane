@@ -881,6 +881,25 @@ impl SyncEngine {
         }
     }
 
+    /// Removes an account (M4-01) and everything this engine runs for it
+    /// (#1452): stops its live updates, then removes its secrets and stored
+    /// data as `remove_account_with` does, then closes its reused connection
+    /// and forgets its per-account state, so its live updates and reused
+    /// connection are closed. A start that races the removal ends at its
+    /// next connect, which finds no account. Blocks for up to
+    /// about 2 seconds while live updates stop, then for the removal.
+    ///
+    /// On an error, nothing was removed, and live updates that were running
+    /// for the account start again.
+    pub fn remove_account(
+        &self,
+        account_id: i64,
+    ) -> Result<(), crate::account::RemoveAccountFailure> {
+        use crate::account::RemoveAccountFailure;
+        let secrets = crate::secrets::secret_store().map_err(|_| RemoveAccountFailure::Storage)?;
+        self.remove_account_using(secrets.as_ref(), account_id)
+    }
+
     /// Tells every running live update to drop its connection and connect
     /// again now, skipping any back-off wait (M4-05). Call it when the
     /// device's default network changes or comes back: an IDLE connection
@@ -1107,6 +1126,89 @@ impl SyncEngine {
             folder,
             sync_config: self.config,
         });
+    }
+
+    /// [`Self::remove_account`] with the secret store given, so tests needn't
+    /// install the process-wide one.
+    pub(crate) fn remove_account_using(
+        &self,
+        secrets: &dyn mailcrane_core::secrets::SecretStore,
+        account_id: i64,
+    ) -> Result<(), crate::account::RemoveAccountFailure> {
+        use crate::account::RemoveAccountFailure;
+        // A stop that runs over its limit leaves the thread marked as
+        // stopping; it ends by itself at its next connect, which finds no
+        // account (`NotFound` ends the loop).
+        let was_live = self
+            .live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&account_id)
+            .is_some_and(|t| !t.stopping && !t.thread.is_finished());
+        self.stop_live_updates(account_id);
+        // Telling a JMAP server to stop pushing is network work: never on
+        // the caller's stack (#462). A thread that can't start removed
+        // nothing.
+        let db_path = self.db_path.as_str();
+        let removed = crate::worker::on_job_thread(|| {
+            crate::account::remove_account_with(db_path, secrets, account_id)
+        })
+        .unwrap_or(Err(RemoveAccountFailure::Storage));
+        if let Err(e) = removed {
+            // Still saved, so its new mail keeps coming (#1452 review).
+            if was_live {
+                let _ = self.start_live_updates(account_id);
+            }
+            return Err(e);
+        }
+        let account = AccountId(account_id);
+        self.pool
+            .close_account(account, pool::CloseReason::Background);
+        // A finished thread is joined; one still stopping is let go (its
+        // `LiveStop` is dropped, which also tells it to stop).
+        let left = self
+            .live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&account_id);
+        if let Some(left) = left {
+            if left.thread.is_finished() {
+                let _ = left.thread.join();
+            }
+        }
+        self.busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&account_id);
+        Ok(())
+    }
+
+    /// Whether the engine holds live updates or a per-account lock for
+    /// `account_id` (tests).
+    #[cfg(test)]
+    pub(crate) fn holds_account(&self, account_id: i64) -> (bool, bool) {
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&account_id);
+        let busy = self
+            .busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&account_id);
+        (live, busy)
+    }
+
+    /// Whether the account's live-updates thread has finished, if the
+    /// engine still holds one (tests).
+    #[cfg(test)]
+    pub(crate) fn live_finished(&self, account_id: i64) -> Option<bool> {
+        self.live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&account_id)
+            .map(|t| t.thread.is_finished())
     }
 
     /// The lock serialising `account`'s calls.
@@ -1520,6 +1622,8 @@ mod prefetch_tests;
 mod push_tests;
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(test)]
+mod remove_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
