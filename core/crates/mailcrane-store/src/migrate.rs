@@ -366,7 +366,7 @@ mod tests {
         // Columns later migrations add on purpose: 0032's (#262 part A2), 0033's and 0034's
         // (#264, #949), 0035's (#975), 0037's (#999), 0038's (#1053), 0039's (#1129; 0038's
         // per-copy session columns are dropped again), 0040's (#1042), 0042's (#1261), 0044's
-        // (#1350).
+        // (#1350), 0045's (#1386).
         let mut out = sql
             .replace(" AUTOINCREMENT", "")
             .replace(", rich_json TEXT, forward_of INTEGER", "")
@@ -388,6 +388,10 @@ mod tests {
             )
             .replace(", kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
             .replace(", synced_at INTEGER", "")
+            .replace(
+                ", subject TEXT NOT NULL DEFAULT '', sender TEXT NOT NULL DEFAULT ''",
+                "",
+            )
             .replace(", local_kept_sessions_json TEXT NOT NULL DEFAULT '{}'", "")
             .replace(
                 ", draft_message_id TEXT, draft_server_folder_id INTEGER, draft_server_uid INTEGER",
