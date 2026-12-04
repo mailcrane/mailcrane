@@ -788,6 +788,38 @@ async fn a_greeting_with_too_many_capabilities_keeps_none() {
     assert!(matches!(read, Err(ImapError::ResponseTooLarge)), "{read:?}");
 }
 
+/// #1507 review: the same greeting through `Session::connect`. Over
+/// STARTTLS, the part before TLS is plain text, so a bare TCP server plays
+/// it: the refusal comes back as `ResponseTooLarge`, with no session and so
+/// no capabilities kept.
+#[tokio::test]
+async fn connect_refuses_a_greeting_with_too_many_capabilities() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let raw = include_str!("../../../../tests/fixtures/imap/capability-over-cap.imap");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        // Read until the client hangs up.
+        let mut sink = [0u8; 1024];
+        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+    let mut config = crate::ImapConfig::new("localhost", port, crate::ImapSecurity::StartTls);
+    config.command_timeout = Duration::from_secs(60);
+    config.connect_timeout = Duration::from_secs(60);
+    let result =
+        Session::connect(&config, "test@example.org", &crate::Secret::new("password")).await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{:?}",
+        result.err()
+    );
+    server.await.expect("server");
+}
+
 #[tokio::test]
 async fn one_capability_response_over_the_cap_is_refused() {
     let line = format!(

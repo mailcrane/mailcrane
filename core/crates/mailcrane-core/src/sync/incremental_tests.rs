@@ -785,6 +785,43 @@ async fn the_compare_reads_a_big_folders_flags_in_windows() {
     assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
+/// #1497 review: the CONDSTORE `CHANGEDSINCE` fetch is windowed too, so a
+/// bulk change over a big folder never comes back as one answer past the
+/// per-command item cap.
+#[tokio::test]
+async fn condstore_reads_a_big_folders_changes_in_windows() {
+    let count = 4200;
+    let imap = fake(count, Some(Quirk::NoQresync), &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    let all = SyncConfig {
+        initial_count: count,
+        ..SyncConfig::default()
+    };
+    FolderSyncer::new(&store, &mut session, &events, account, all)
+        .sync_folder(folder)
+        .await
+        .expect("first sync");
+    assert_eq!(store.list_uids(folder).expect("uids").len(), count);
+
+    imap.mailbox().add_flag(INBOX, 7, "\\Flagged").await;
+    imap.mailbox().add_flag(INBOX, 4150, "\\Flagged").await;
+    let before = imap.received_commands().await.len();
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Condstore);
+    assert_eq!(report.changed, 2, "one change in each window");
+    let fetches = imap
+        .received_commands()
+        .await
+        .iter()
+        .skip(before)
+        .filter(|c| *c == "UID FETCH")
+        .count();
+    assert_eq!(fetches, 2, "4200 stored UIDs in windows of 4096");
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+}
+
 /// Each strategy, and a CONDSTORE server whose `SELECT` answers `NOMODSEQ`
 /// once (so the compare runs with a modseq stored): (quirk, NOMODSEQ once).
 const HELD_CASES: [(Option<Quirk>, bool); 4] = [
