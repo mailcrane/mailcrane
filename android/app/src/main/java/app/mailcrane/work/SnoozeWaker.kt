@@ -13,20 +13,20 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.mailcrane.MainActivity
 import app.mailcrane.R
-import app.mailcrane.core.CoreEvent
-import app.mailcrane.core.CoreEventListener
 import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.SnoozeFailure
-import app.mailcrane.core.SyncEngine
-import app.mailcrane.core.SyncFailure
 import app.mailcrane.core.WokenMessage
-import app.mailcrane.core.databasePath
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -44,7 +44,7 @@ import javax.inject.Singleton
 @Singleton
 class SnoozeWaker internal constructor(
     private val core: MailboxCore,
-    private val notify: (List<WokenMessage>) -> Unit,
+    private val notify: (List<WokenMessage>) -> List<Long>,
     private val schedule: (Long?) -> Unit,
 ) {
     @Inject
@@ -77,7 +77,7 @@ private val noticeLock = Mutex()
 /** Wakes with [wake], then [notifyAndAck], under [noticeLock]. Returns the woken notices. */
 internal suspend fun wakeNotifyAndAck(
     wake: suspend () -> List<WokenMessage>,
-    notify: (List<WokenMessage>) -> Unit,
+    notify: (List<WokenMessage>) -> List<Long>,
     ack: suspend (List<Long>) -> Unit,
 ): List<WokenMessage> =
     noticeLock.withLock {
@@ -87,20 +87,22 @@ internal suspend fun wakeNotifyAndAck(
     }
 
 /**
- * Posts [woken] with [notify], then acknowledges them with [ack] (#1350). Cancelled before the ack,
- * nothing is acknowledged and the next wake returns them again; only the short ack is
- * non-cancellable.
+ * Posts [woken] with [notify], then acknowledges with [ack] the notice ids [notify] returned: the
+ * ones it posted or deliberately skipped (#1350, #1368). The rest come back on the next wake, and
+ * nothing is acknowledged when that list is empty. Cancelled before the ack, nothing is
+ * acknowledged; only the short ack is non-cancellable.
  */
 internal suspend fun notifyAndAck(
     woken: List<WokenMessage>,
-    notify: (List<WokenMessage>) -> Unit,
+    notify: (List<WokenMessage>) -> List<Long>,
     ack: suspend (List<Long>) -> Unit,
 ) {
     if (woken.isEmpty()) return
-    notify(woken)
+    val handled = notify(woken)
+    if (handled.isEmpty()) return
     withContext(NonCancellable) {
         try {
-            ack(woken.map { it.noticeId })
+            ack(handled)
         } catch (_: SnoozeFailure) {
             // The database failed; they come back on a later wake, at most twice more.
         }
@@ -113,7 +115,7 @@ internal suspend fun notifyAndAck(
  */
 internal suspend fun wakeInBackground(
     wake: suspend () -> List<WokenMessage>,
-    notify: (List<WokenMessage>) -> Unit,
+    notify: (List<WokenMessage>) -> List<Long>,
     ack: suspend (List<Long>) -> Unit,
     replay: suspend (Long) -> UInt,
 ): UInt {
@@ -125,34 +127,50 @@ internal suspend fun wakeInBackground(
     return left
 }
 
+/**
+ * [SnoozeWorker]'s work on [core], the app's own, so the wake's and the moves' events reach the lists
+ * the app shows (#1387): wakes, notifies with [notify] and acknowledges, replays each woken account,
+ * then [schedule]s the next wake. Retries while actions are left (offline: the messages are already
+ * back on this device; the server move is tried later) or the database failed.
+ */
+internal suspend fun snoozeWork(
+    core: MailboxCore,
+    notify: (List<WokenMessage>) -> List<Long>,
+    schedule: (Long?) -> Unit,
+): ListenableWorker.Result =
+    try {
+        val left =
+            wakeInBackground(
+                wake = core::wakeDueSnoozes,
+                notify = notify,
+                ack = core::ackWokenSnoozes,
+                replay = core::replayActionsNow,
+            )
+        schedule(core.nextSnoozeWake())
+        if (left == 0u) ListenableWorker.Result.success() else ListenableWorker.Result.retry()
+    } catch (_: SnoozeFailure) {
+        ListenableWorker.Result.retry()
+    }
+
 /** Wakes due snoozes in the background and moves the messages back on the server. */
 class SnoozeWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    interface Deps {
+        fun mailbox(): MailboxCore
+    }
+
     override suspend fun doWork(): Result =
         withContext(Dispatchers.IO) {
-            val engine = SyncEngine(databasePath(applicationContext), NoSnoozeEvents)
-            try {
-                val left =
-                    wakeInBackground(
-                        wake = { engine.wakeDueSnoozes() },
-                        notify = { SnoozeNotifier.notify(applicationContext, it) },
-                        ack = { engine.ackWokenSnoozes(it) },
-                        replay = { account ->
-                            try {
-                                engine.replayActions(account)
-                            } catch (_: SyncFailure) {
-                                1u
-                            }
-                        },
-                    )
-                scheduleAt(applicationContext, engine.nextSnoozeWake())
-                // Offline: the messages are already back on this device; try the server move later.
-                if (left == 0u) Result.success() else Result.retry()
-            } catch (_: SnoozeFailure) {
-                Result.retry()
-            }
+            val core = EntryPointAccessors.fromApplication(applicationContext, Deps::class.java).mailbox()
+            snoozeWork(
+                core,
+                { SnoozeNotifier.notify(applicationContext, it) },
+                { scheduleAt(applicationContext, it) },
+            )
         }
 
     companion object {
@@ -181,19 +199,26 @@ class SnoozeWorker(
     }
 }
 
-private object NoSnoozeEvents : CoreEventListener {
-    override fun onEvent(event: CoreEvent) {}
-}
-
 /** Posts "Back from snooze" notifications, when the user allowed notifications. */
 object SnoozeNotifier {
     private const val CHANNEL = "snoozed"
 
+    /** The tag every snooze notice is posted with, so its ids never meet [app.mailcrane.notify.MailNotifier]'s. */
+    internal const val TAG = "app.mailcrane.snooze"
+
+    /** The notification id of notice [noticeId]: its own, never negative (#1368). */
+    internal fun notificationId(noticeId: Long): Int = (noticeId and 0x3fffffff).toInt()
+
+    /**
+     * Posts [woken] and returns the notice ids it handled, to acknowledge: all of them when
+     * notifications aren't allowed (deliberately skipped), else the ones posted before a revoked
+     * permission stopped it (#1368).
+     */
     fun notify(
         context: Context,
         woken: List<WokenMessage>,
-    ) {
-        if (woken.isEmpty() || !allowed(context)) return
+    ): List<Long> {
+        if (woken.isEmpty() || !allowed(context)) return woken.map { it.noticeId }
         val manager = NotificationManagerCompat.from(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel =
@@ -211,6 +236,7 @@ object SnoozeNotifier {
                 Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+        val posted = mutableListOf<Long>()
         for (message in woken) {
             val subject = message.subject.ifBlank { context.getString(R.string.snooze_woken_no_subject) }
             val notification =
@@ -225,11 +251,13 @@ object SnoozeNotifier {
                     .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                     .build()
             try {
-                manager.notify(id(message), notification)
+                manager.notify(TAG, notificationId(message.noticeId), notification)
             } catch (_: SecurityException) {
-                return
+                return posted
             }
+            posted += message.noticeId
         }
+        return posted
     }
 
     private fun allowed(context: Context): Boolean =
@@ -239,6 +267,4 @@ object SnoozeNotifier {
                     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
                     PackageManager.PERMISSION_GRANTED
             )
-
-    private fun id(message: WokenMessage): Int = (message.messageId ?: message.subject.hashCode().toLong()).toInt()
 }

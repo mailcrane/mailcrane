@@ -76,7 +76,7 @@ impl From<&Snooze> for SnoozeInfo {
 pub struct WokenMessage {
     /// Its account (replay that account's queue next).
     pub account_id: i64,
-    /// Its row in the Snoozed folder, if it was synced.
+    /// The message's current row; `None` if none is known (#1368).
     pub message_id: Option<i64>,
     /// Subject (may be empty).
     pub subject: String,

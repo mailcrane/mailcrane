@@ -215,6 +215,13 @@ interface MailboxCore {
 
     /** The next time a snoozed message wakes (Unix seconds), or null. @throws SnoozeFailure */
     suspend fun nextSnoozeWake(): Long? = null
+
+    /**
+     * Sends [accountId]'s queued actions (snoozes and wakes included) to the server now, once, and
+     * returns how many are left to retry; 1 when the sync failed. For [app.mailcrane.work.SnoozeWorker],
+     * which retries itself (#1387).
+     */
+    suspend fun replayActionsNow(accountId: Long): UInt = 0u
 }
 
 /** The folder id the apps use for the Unified Inbox, every account's inbox together (M4-01). */
@@ -437,6 +444,15 @@ class UniffiMailboxCore(
     override suspend fun ackWokenSnoozes(noticeIds: List<Long>) = withContext(io) { engine.ackWokenSnoozes(noticeIds) }
 
     override suspend fun nextSnoozeWake(): Long? = withContext(io) { engine.nextSnoozeWake() }
+
+    override suspend fun replayActionsNow(accountId: Long): UInt =
+        withContext(io) {
+            try {
+                engine.replayActions(accountId)
+            } catch (_: SyncFailure) {
+                1u
+            }
+        }
 
     override suspend fun listUnifiedInbox(
         offset: Int,

@@ -1806,3 +1806,35 @@ async fn a_failed_sync_after_the_wake_keeps_the_report() {
     sync_changes_all(&imap, &store, account).await;
     assert_eq!(visible(&store, inbox).len(), 1);
 }
+
+/// #1386: the move to Snoozed finished, but the Snoozed folder was never
+/// synced (its sync is cut off), so no Snoozed row exists at the wake: the
+/// notice still has the subject and sender the message had when snoozed.
+#[tokio::test]
+async fn a_wake_without_a_synced_snoozed_row_keeps_subject_and_sender() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    let flaky = same_mailbox(
+        &imap,
+        vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
+    )
+    .await;
+    assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 1);
+    let snoozed = folder(&store, account, "Snoozed");
+    assert!(visible(&store, snoozed).is_empty(), "Snoozed never synced");
+    assert!(visible(&store, inbox).is_empty());
+
+    let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].subject, "Lunch");
+    assert_eq!(woken[0].from, "Bob");
+    assert_eq!(woken[0].message_id, None);
+}
