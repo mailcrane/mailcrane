@@ -60,6 +60,27 @@ pub enum Fault {
     /// the EXISTS line out. The mailbox itself is unchanged. Only once per
     /// server (#1496).
     SelectExistsOnce(Option<String>),
+    /// IMAP: the first command (on any connection) whose line contains
+    /// `text`, ignoring case, is carried out as usual, but extra untagged
+    /// responses come before the usual reply, so the answer holds `count`
+    /// untagged responses in all. They are `* OK` lines, or with `flags`
+    /// above 0, `* 1 FETCH (FLAGS (...))` lines with that many keywords
+    /// each, to pass a per-command item cap with fewer responses. Only for
+    /// commands whose reply has no literals: every line of the usual reply
+    /// that starts with `* ` counts as a response, so message bytes would
+    /// be miscounted. It runs after [`Fault::HoldOnce`] and [`Fault::Delay`],
+    /// and before the other drop checks: with [`Fault::DropAfterCommandOnce`]
+    /// on the same command, the extra responses are sent, then the
+    /// connection closes (with [`Fault::DropMidResponse`], after half the
+    /// usual reply).
+    /// A fault that answers the command instead ([`Fault::RefuseCommand`],
+    /// [`Fault::MalformedReplyOnce`]) keeps it from firing. Only once per
+    /// server (#1510).
+    FloodBeforeTaggedOnce {
+        text: String,
+        count: usize,
+        flags: usize,
+    },
     /// IMAP: the first command whose line contains `text`, ignoring case;
     /// JMAP: the first API request whose body contains `text`. The server
     /// waits on `hold` (see [`Hold`]), then carries it out as usual. Only

@@ -480,8 +480,13 @@ fn breaks_connection(error: &CoreSyncError) -> bool {
     )
 }
 
-/// Whether a new connection may do better: the old one dropped or timed
-/// out. A malformed or oversized answer would only come again.
+/// Whether a new connection may do better at once: the old one dropped or
+/// timed out. After a QRESYNC SELECT timed out, the mod-sequence is
+/// forgotten, so this retry compares in windows (#1510). A malformed answer
+/// would only come again. An oversized one
+/// isn't retried here: from a QRESYNC SELECT, the mod-sequence is already
+/// forgotten and the next sync compares in windows (#1510); from any other
+/// command, it would come again.
 fn worth_retrying(error: &CoreSyncError) -> bool {
     matches!(
         error,
