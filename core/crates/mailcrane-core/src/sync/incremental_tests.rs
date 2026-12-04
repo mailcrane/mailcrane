@@ -4,8 +4,9 @@
 use super::{Strategy, SyncReport};
 use crate::events::{CoreEvent, EventListener};
 use crate::sync::convert::remote_flags;
+use crate::sync::SyncError;
 use crate::sync::{FolderSyncer, SyncConfig};
-use mailcrane_imap::{ImapConfig, ImapSecurity, Secret, Session};
+use mailcrane_imap::{ImapConfig, ImapError, ImapSecurity, Secret, Session};
 use mailcrane_store::{
     AccountId, ColourLabel, FolderId, NewAccount, NewFolder, OpKind, OpMessage, RemoteFlags,
     Security, Store,
@@ -69,9 +70,15 @@ async fn fake(count: usize, quirk: Option<Quirk>, faults: &[Fault]) -> FakeImap 
 }
 
 async fn connect(imap: &FakeImap) -> Session {
+    connect_within(imap, Duration::from_millis(500)).await
+}
+
+/// [`connect`] with another command timeout: a flood of untagged responses
+/// takes longer than 500 ms to read in a debug build (#1510).
+async fn connect_within(imap: &FakeImap, command_timeout: Duration) -> Session {
     let mut config = ImapConfig::new("localhost", imap.addr().port(), ImapSecurity::ImplicitTls)
         .with_extra_root_cert(imap.root_cert_der().to_vec());
-    config.command_timeout = Duration::from_millis(500);
+    config.command_timeout = command_timeout;
     Session::connect(&config, USER, &Secret::new(PASSWORD))
         .await
         .expect("connects")
@@ -1806,4 +1813,182 @@ async fn a_condstore_sync_of_a_really_emptied_folder_deletes_everything() {
     assert_eq!(report.strategy, Strategy::Compare);
     assert_eq!(store_state(&store, folder), []);
     assert_eq!(server_state(&imap).await, []);
+}
+
+/// Untagged responses one command may keep; `mailcrane_imap::session`'s
+/// `MAX_COMMAND_RESPONSES` is private, so it is copied here (#1510).
+const MAX_COMMAND_RESPONSES: usize = 100_000;
+
+/// The items one command may keep, as `mailcrane_imap::session`'s
+/// `MAX_COMMAND_ITEMS` (#1497).
+const MAX_COMMAND_ITEMS: usize = 2_500_000;
+
+/// A server sharing `imap`'s mailbox whose first command matching `text`
+/// answers with `count` untagged responses in all (see
+/// [`Fault::FloodBeforeTaggedOnce`]), plus `extra` faults.
+async fn flooding(
+    imap: &FakeImap,
+    text: &str,
+    count: usize,
+    flags: usize,
+    extra: &[Fault],
+) -> FakeImap {
+    let mut builder = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .fault(Fault::FloodBeforeTaggedOnce {
+            text: text.into(),
+            count,
+            flags,
+        });
+    for fault in extra {
+        builder = builder.fault(fault.clone());
+    }
+    builder.start().await.expect("flooding imap starts")
+}
+
+/// A session on a [`flooding`] server, patient enough to read the flood.
+async fn connect_flooded(imap: &FakeImap) -> Session {
+    connect_within(imap, Duration::from_secs(60)).await
+}
+
+/// #1510: a QRESYNC SELECT whose answer is over a per-command cap fails once
+/// and forgets the stored mod-sequence; the next sync compares and stores a
+/// fresh one, and the one after that uses QRESYNC again. Before the fix every
+/// later sync sent the same SELECT and failed the same way.
+#[tokio::test]
+async fn a_qresync_answer_over_the_cap_falls_back_to_one_compare() {
+    // Over the response cap; over the item cap with fewer responses (31 items
+    // each); and over the response cap with the connection closed before the
+    // tagged reply, so reading past the rest fails too.
+    // The usual reply's few responses take the place of padding lines, so
+    // pad with a margin over the exact quotient.
+    let item_flood = MAX_COMMAND_ITEMS / 31 + 100;
+    assert!(item_flood < MAX_COMMAND_RESPONSES);
+    let cases: [(&str, usize, usize, Vec<Fault>); 3] = [
+        ("responses", MAX_COMMAND_RESPONSES + 1, 0, vec![]),
+        ("items", item_flood, 30, vec![]),
+        // The usual reply is never sent here, so its lines don't count.
+        (
+            "poisoned",
+            MAX_COMMAND_RESPONSES + 100,
+            0,
+            vec![Fault::DropAfterCommandOnce("(QRESYNC".into())],
+        ),
+    ];
+    for (case, count, flags, extra) in cases {
+        let imap = fake(10, None, &[]).await;
+        let (store, account, folder) = setup();
+        let events = Events::default();
+        let mut session = connect(&imap).await;
+        synced(&store, &mut session, &events, account, folder).await;
+        assert!(stored_modseq(&store, folder).is_some(), "{case}");
+        // The bulk change, as far as the store can tell.
+        imap.mailbox().add_flag(INBOX, 2, FLAGGED).await;
+        let before = store_state(&store, folder);
+
+        // "(QRESYNC" is in the SELECT's parameters, not in ENABLE QRESYNC.
+        let flood = flooding(&imap, "(QRESYNC", count, flags, &extra).await;
+        let mut flooded = connect_flooded(&flood).await;
+        let failed = FolderSyncer::new(
+            &store,
+            &mut flooded,
+            &events,
+            account,
+            SyncConfig::default(),
+        )
+        .sync_changes(folder)
+        .await;
+        assert!(
+            matches!(failed, Err(SyncError::Imap(ImapError::ResponseTooLarge))),
+            "{case}: {failed:?}"
+        );
+        assert_eq!(stored_modseq(&store, folder), None, "{case}: forgotten");
+        assert_eq!(
+            store_state(&store, folder),
+            before,
+            "{case}: nothing applied"
+        );
+
+        // A fresh connection, as the pool opens after `ResponseTooLarge`.
+        imap.mailbox().add_flag(INBOX, 3, "\\Seen").await;
+        let mut session = connect(&imap).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Compare, "{case}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{case}"
+        );
+        assert!(
+            stored_modseq(&store, folder).is_some(),
+            "{case}: stored again"
+        );
+
+        imap.mailbox().add_flag(INBOX, 4, FLAGGED).await;
+        let report = sync_changes(&store, &mut session, &events, account, folder).await;
+        assert_eq!(report.strategy, Strategy::Qresync, "{case}");
+        assert_eq!(
+            store_state(&store, folder),
+            server_state(&imap).await,
+            "{case}"
+        );
+    }
+}
+
+/// #1510: an answer of exactly the responses a command may keep is read as
+/// usual: a normal QRESYNC sync that keeps its mod-sequence.
+#[tokio::test]
+async fn a_qresync_answer_at_the_cap_syncs_as_usual() {
+    let imap = fake(10, None, &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    imap.mailbox().add_flag(INBOX, 2, FLAGGED).await;
+
+    let flood = flooding(&imap, "(QRESYNC", MAX_COMMAND_RESPONSES, 0, &[]).await;
+    let mut flooded = connect_flooded(&flood).await;
+    let report = sync_changes(&store, &mut flooded, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Qresync);
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+    assert_eq!(
+        stored_modseq(&store, folder),
+        imap.mailbox()
+            .highest_modseq(INBOX)
+            .await
+            .and_then(|m| i64::try_from(m).ok())
+    );
+}
+
+/// #1510: only the SELECT's answer forgets the mod-sequence; an answer over
+/// the cap later in the same sync (new mail's `UID SEARCH`) leaves it as it
+/// was.
+#[tokio::test]
+async fn a_later_answer_over_the_cap_keeps_the_modseq() {
+    let imap = fake(10, None, &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    let modseq = stored_modseq(&store, folder);
+    assert!(modseq.is_some());
+    imap.mailbox().deliver(INBOX, raw(11)).await;
+
+    let flood = flooding(&imap, "UID SEARCH", MAX_COMMAND_RESPONSES + 1, 0, &[]).await;
+    let mut flooded = connect_flooded(&flood).await;
+    let failed = FolderSyncer::new(
+        &store,
+        &mut flooded,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await;
+    assert!(
+        matches!(failed, Err(SyncError::Imap(ImapError::ResponseTooLarge))),
+        "{failed:?}"
+    );
+    assert_eq!(stored_modseq(&store, folder), modseq);
 }

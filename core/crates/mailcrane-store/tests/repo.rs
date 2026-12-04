@@ -371,6 +371,33 @@ fn remote_changes_delete_and_reflag_only_stored_messages() -> R {
     Ok(())
 }
 
+/// #1510: only `highestmodseq` goes; `uidnext` and `uidvalidity` stay.
+#[test]
+fn forget_folder_modseq_clears_only_the_modseq() -> R {
+    let s = Store::open_in_memory()?;
+    let acc = s.insert_account(&account())?;
+    let f = s.upsert_folder(&folder(acc, "INBOX"))?;
+    let other = s.upsert_folder(&folder(acc, "Archive"))?;
+    assert!(s.set_folder_sync_state(f, 40, Some(77))?);
+    assert!(s.set_folder_sync_state(other, 9, Some(5))?);
+
+    assert!(s.forget_folder_modseq(f)?);
+    let stored = s.get_folder(f)?.ok_or("folder")?;
+    assert_eq!(
+        (
+            stored.details.uidvalidity,
+            stored.details.uidnext,
+            stored.details.highestmodseq
+        ),
+        (Some(1), Some(40), None)
+    );
+    // Another folder keeps its own.
+    let kept = s.get_folder(other)?.ok_or("other")?;
+    assert_eq!(kept.details.highestmodseq, Some(5));
+    assert!(!s.forget_folder_modseq(FolderId(999))?);
+    Ok(())
+}
+
 #[test]
 fn prefetch_candidates_keep_to_the_newest_recent_small_uncached() -> R {
     let s = Store::open_in_memory()?;

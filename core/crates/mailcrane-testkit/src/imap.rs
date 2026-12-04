@@ -35,8 +35,8 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce`, `MalformedReplyOnce` and
-    /// `SelectExistsOnce` faults that have fired.
+    /// The `DropAfterCommandOnce`, `MalformedReplyOnce`, `SelectExistsOnce`
+    /// and `FloodBeforeTaggedOnce` faults that have fired.
     fired: std::sync::Mutex<Vec<String>>,
 }
 use tokio::task::JoinHandle;
@@ -1085,6 +1085,12 @@ async fn handle_imap_command(
     };
     let response: Vec<u8> = uid_reply.unwrap_or_else(|| text_response.into_bytes());
     let response = mailbox.spoil_flags(response).await;
+    if let Some(flood) = flood_fault(shared, faults, &line, &response) {
+        stream
+            .write_all(flood.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     if faults.contains(&Fault::DropMidResponse) {
         if let Some(split) = response.len().checked_div(2) {
             stream
@@ -1261,6 +1267,37 @@ fn qresync_params(text: &str) -> Option<QresyncParams> {
         uidvalidity,
         modseq,
         known,
+    })
+}
+
+/// The extra untagged responses [`Fault::FloodBeforeTaggedOnce`] sends
+/// before `response`, the answer to `line` (upper-cased), the first time it
+/// matches.
+fn flood_fault(shared: &Shared, faults: &[Fault], line: &str, response: &[u8]) -> Option<String> {
+    faults.iter().find_map(|fault| {
+        let Fault::FloodBeforeTaggedOnce { text, count, flags } = fault else {
+            return None;
+        };
+        if !line.contains(&text.to_ascii_uppercase()) {
+            return None;
+        }
+        // A key no command text can match (the other once-faults record theirs).
+        let key = format!("\0flood:{text}");
+        match shared.fired.lock() {
+            Ok(mut fired) if !fired.contains(&key) => fired.push(key),
+            _ => return None,
+        }
+        let one = if *flags == 0 {
+            "* OK padding\r\n".to_string()
+        } else {
+            let keywords: Vec<String> = (0..*flags).map(|n| format!("$pad{n}")).collect();
+            format!("* 1 FETCH (FLAGS ({}))\r\n", keywords.join(" "))
+        };
+        let usual = response
+            .split(|b| *b == b'\n')
+            .filter(|l| l.starts_with(b"* "))
+            .count();
+        Some(one.repeat(count.saturating_sub(usual)))
     })
 }
 

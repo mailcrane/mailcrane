@@ -25,7 +25,7 @@
 use super::convert::remote_flags;
 use super::initial::{FolderSyncer, SyncError};
 use crate::events::{CoreEvent, FolderId};
-use mailcrane_imap::{FetchedFlags, QresyncParams, SelectInfo, SEARCH_WINDOW};
+use mailcrane_imap::{FetchedFlags, ImapError, QresyncParams, SelectInfo, SEARCH_WINDOW};
 use mailcrane_store::{RemoteApplied, RemoteFlags, Store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -528,10 +528,31 @@ impl FolderSyncer<'_> {
             modseq,
             known_uids: Some((cached.low, cached.high)),
         };
-        let answer = self
+        let answer = match self
             .session
             .select_qresync(&cached.remote_name, params)
-            .await?;
+            .await
+        {
+            Ok(answer) => answer,
+            // §3.2.5: every change since `modseq` comes in this one answer,
+            // which can't be asked for in windows. Over the per-command caps
+            // (a bulk flag change over a big folder), the same SELECT would
+            // fail on every sync, so the stored mod-sequence is forgotten: the
+            // next sync compares in windows (`fetch_flags_windowed`), stores a
+            // fresh one, and the one after that uses QRESYNC again. Another
+            // bulk change later means the same cycle: one failed sync, then a
+            // compare (#1510). Only this answer: a later step over a cap
+            // keeps the mod-sequence, since its changes are already applied
+            // or owed and its own commands are windowed.
+            Err(ImapError::ResponseTooLarge) => {
+                // A store write, so it holds even if the connection is gone.
+                if let Err(e) = self.store.forget_folder_modseq(folder) {
+                    tracing::warn!(folder = folder.0, error = %e, "mod-sequence not forgotten");
+                }
+                return Err(SyncError::Imap(ImapError::ResponseTooLarge));
+            }
+            Err(e) => return Err(e.into()),
+        };
         // §3.2.5.2: with another UIDVALIDITY the server sent no changes.
         if self
             .reset_if_renumbered(folder, Some(cached.uidvalidity), &answer.info)

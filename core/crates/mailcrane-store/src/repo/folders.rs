@@ -221,6 +221,18 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Forgets the folder's stored `HIGHESTMODSEQ`, leaving `UIDNEXT`,
+    /// `UIDVALIDITY` and everything else as they are, so the next sync
+    /// compares flags instead of asking for the changes since it (#1510).
+    /// Returns whether the folder exists.
+    pub fn forget_folder_modseq(&self, id: FolderId) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE folders SET highestmodseq = NULL WHERE id = ?1",
+            params![id.0],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Lists an account's folders ordered by remote name.
     pub fn list_folders(&self, account: AccountId) -> Result<Vec<Folder>, StoreError> {
         let mut stmt = self.conn.prepare(
