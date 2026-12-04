@@ -73,7 +73,11 @@ class MailcraneApplication : Application() {
             app.mailcrane.ui.message
                 .clearOldAttachments(this)
             app.mailcrane.ui.message
-                .clearProtectedAttachments(app.mailcrane.ui.message.attachmentCacheDir(this), startedAt)
+                .clearProtectedAttachments(
+                    app.mailcrane.ui.message
+                        .attachmentCacheDir(this),
+                    startedAt,
+                )
         }.start()
     }
 }

@@ -139,7 +139,10 @@ private class FakeMessageCore(
     ): String {
         duringSave()
         java.io.File(destDir).mkdirs()
-        return java.io.File(destDir, partId.substringAfterLast('/') + ".txt").apply { writeText("text") }.path
+        return java.io
+            .File(destDir, partId.substringAfterLast('/') + ".txt")
+            .apply { writeText("text") }
+            .path
     }
 
     override val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 8)
@@ -1490,7 +1493,10 @@ class MessageViewModelTest {
     fun decryptedAttachmentsAreDeletedWhenTheMessageCloses() =
         runTest {
             // #526: a decrypted part's file holds plaintext, so it never stays in the cache.
-            val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+            val cache =
+                kotlin.io.path
+                    .createTempDirectory("attachments")
+                    .toFile()
             try {
                 val vm = messageViewModel()
                 val plain = requireNotNull(vm.attachmentFile("2", cache))
@@ -1518,7 +1524,10 @@ class MessageViewModelTest {
     fun aSaveThatEndsAfterTheMessageClosedLeavesNoFile() =
         runTest {
             // #526 self-review: the blocking save can't be cancelled, so it can finish after the close.
-            val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+            val cache =
+                kotlin.io.path
+                    .createTempDirectory("attachments")
+                    .toFile()
             try {
                 val core = FakeMessageCore()
                 val vm = messageViewModel(core = core)
@@ -1533,7 +1542,10 @@ class MessageViewModelTest {
     @Test
     fun closingOneCopyOfAMessageKeepsTheOthersDecryptedFiles() =
         runTest {
-            val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+            val cache =
+                kotlin.io.path
+                    .createTempDirectory("attachments")
+                    .toFile()
             try {
                 val first = messageViewModel()
                 val second = messageViewModel()

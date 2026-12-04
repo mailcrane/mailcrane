@@ -63,7 +63,10 @@ class AttachmentFilesTest {
     @Test
     fun startUpDeletesOnlyTheDecryptedFoldersLeftFromBefore() {
         // #526: a message open when the app stopped left its folder; this run's are kept.
-        val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+        val cache =
+            kotlin.io.path
+                .createTempDirectory("attachments")
+                .toFile()
         try {
             val root = protectedAttachmentRoot(cache)
             val left = java.io.File(root, "left").apply { mkdirs() }
@@ -81,7 +84,10 @@ class AttachmentFilesTest {
 
     @Test
     fun theDayOldClearLeavesFolders() {
-        val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+        val cache =
+            kotlin.io.path
+                .createTempDirectory("attachments")
+                .toFile()
         try {
             val old = java.io.File(cache, "old.pdf").apply { writeText("x") }
             old.setLastModified(0L)

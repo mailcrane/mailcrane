@@ -734,7 +734,10 @@ class MessageViewModel
 
         // This screen's folder of decrypted attachments (#526): its own, so closing it never deletes a
         // file another open copy of the message is showing. A new name after each close.
-        @Volatile private var decryptedFolderName = java.util.UUID.randomUUID().toString()
+        @Volatile private var decryptedFolderName =
+            java.util.UUID
+                .randomUUID()
+                .toString()
 
         @Volatile private var decryptedDir: java.io.File? = null
 
@@ -743,8 +746,13 @@ class MessageViewModel
          * message leaves the screen: the view model can outlive that, kept by the mailbox's back-stack entry.
          * A viewer still reading one of them loses it; plaintext on disk is the worse outcome.
          */
-        fun closeDecryptedAttachments(delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() }) {
-            decryptedFolderName = java.util.UUID.randomUUID().toString()
+        fun closeDecryptedAttachments(
+            delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() },
+        ) {
+            decryptedFolderName =
+                java.util.UUID
+                    .randomUUID()
+                    .toString()
             val folder = decryptedDir ?: return
             decryptedDir = null
             delete(folder)
