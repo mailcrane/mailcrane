@@ -5,11 +5,16 @@
 #![cfg(test)]
 
 use mailcrane_core::compose::{ComposeDraft, SendOptions};
+use mailcrane_core::events::{CoreEvent, EventListener};
 use mailcrane_core::outbox::*;
 use mailcrane_core::secrets::{Secret, SecretKey, SecretStore};
+use mailcrane_core::sync::SyncConfig;
 use mailcrane_imap::{save_folders, ImapConfig, ImapSecurity};
-use mailcrane_store::{AccountId, NewAccount, SaveSentCopy, Security, SentCopy, Store};
+use mailcrane_store::{
+    AccountId, FolderId, FolderRole, NewAccount, SaveSentCopy, Security, SentCopy, Store,
+};
 use mailcrane_testkit::{FakeImap, FakeSmtp, Fault, MemorySecretStore, Quirk};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Only a hang guard: a busy machine (a Gradle build, disk or memory
@@ -118,12 +123,135 @@ async fn send_one_message(s: &Setup) -> mailcrane_store::OutboxId {
 }
 
 async fn save(s: &Setup, imap: &FakeImap, now: i64) -> SaveReport {
+    save_with(s, imap, now, &Recorder::default()).await
+}
+
+async fn save_with(s: &Setup, imap: &FakeImap, now: i64, listener: &Recorder) -> SaveReport {
     let mut session = connect(imap).await;
-    let report = save_sent_copies(&s.store, &mut session, s.account, now)
-        .await
-        .expect("save");
+    let report = save_sent_copies(
+        &s.store,
+        &mut session,
+        listener,
+        s.account,
+        now,
+        SyncConfig::default(),
+    )
+    .await
+    .expect("save");
     session.logout().await;
     report
+}
+
+/// The folders of the `MessagesChanged` events it heard.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<FolderId>>);
+
+impl EventListener for Recorder {
+    fn on_event(&self, event: CoreEvent) {
+        if let CoreEvent::MessagesChanged { folder_id } = event {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(folder_id);
+        }
+    }
+}
+
+impl Recorder {
+    fn changed(&self) -> Vec<FolderId> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn sent_folder_id(s: &Setup) -> FolderId {
+    s.store
+        .list_folders(s.account)
+        .expect("folders")
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Sent))
+        .expect("a Sent folder")
+        .id
+}
+
+fn header_of(s: &Setup, id: mailcrane_store::OutboxId) -> String {
+    s.store
+        .get_outbox(id)
+        .expect("read")
+        .expect("there")
+        .message_id_header
+}
+
+/// #1417: the saved copy's row is in Sent when that folder's
+/// `MessagesChanged` arrives, with no folder sync of its own, so an open
+/// Sent list shows it without a pull.
+#[tokio::test]
+async fn a_saved_copy_is_listed_in_sent_without_a_separate_sync() {
+    let s = setup(with_sent().await).await;
+    let id = send_one_message(&s).await;
+    let sent = sent_folder_id(&s);
+    let header = header_of(&s, id);
+    assert!(s
+        .store
+        .find_message_by_header(sent, &header)
+        .expect("find")
+        .is_none());
+
+    let listener = Recorder::default();
+    assert_eq!(save_with(&s, &s.imap, NOW, &listener).await.saved, 1);
+
+    assert!(
+        s.store
+            .find_message_by_header(sent, &header)
+            .expect("find")
+            .is_some(),
+        "the copy's row is stored right after it's saved"
+    );
+    assert!(listener.changed().contains(&sent), "Sent is told");
+}
+
+/// #1417, a server that files sent mail itself: nothing is appended, and
+/// its own copy is listed in Sent the same way.
+#[tokio::test]
+async fn a_copy_the_server_files_is_listed_in_sent_too() {
+    let imap = imap_builder()
+        .folder("Sent", vec![])
+        .special_use("Sent", "\\Sent")
+        .quirk(Quirk::GmailLabels)
+        .start()
+        .await
+        .expect("imap");
+    let s = setup(imap).await;
+    let id = send_one_message(&s).await;
+    // What the server's SMTP side does with a message it sends.
+    let raw = s.smtp.sent().await[0].data.clone();
+    s.imap.mailbox().deliver("Sent", raw).await;
+    let sent = sent_folder_id(&s);
+
+    let listener = Recorder::default();
+    assert_eq!(save_with(&s, &s.imap, NOW, &listener).await.skipped, 1);
+
+    assert!(s
+        .store
+        .find_message_by_header(sent, &header_of(&s, id))
+        .expect("find")
+        .is_some());
+    assert!(listener.changed().contains(&sent));
+}
+
+/// Under `never` there is no copy: Sent isn't synced.
+#[tokio::test]
+async fn never_saving_a_copy_doesnt_sync_sent() {
+    let s = setup(with_sent().await).await;
+    s.store
+        .set_save_sent_copy(s.account, SaveSentCopy::Never)
+        .expect("setting");
+    send_one_message(&s).await;
+    let listener = Recorder::default();
+    assert_eq!(save_with(&s, &s.imap, NOW, &listener).await.skipped, 1);
+    assert!(listener.changed().is_empty());
 }
 
 fn copy_state(s: &Setup, id: mailcrane_store::OutboxId) -> SentCopy {
