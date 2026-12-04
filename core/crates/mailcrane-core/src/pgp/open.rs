@@ -1,0 +1,595 @@
+//! Opening an OpenPGP-protected message when it's read (#526, ADR 0010): decrypting and verifying
+//! in memory, with a status the app shows beside it.
+//!
+//! The stored message stays as it came: ciphertext. [`open_protected`] finds the message's own
+//! top-level structure ([`mailcrane_mime::protected`]), decrypts it with the user's secret keys and
+//! checks its signatures against the stored public keys. The result's [`Content`] then goes through
+//! the normal MIME parser and sanitiser, like any body. Nothing here writes to disk or logs message
+//! content, and decrypted bytes are held as `Zeroizing`.
+//!
+//! Inside a decrypted entity, a further layer is opened (signed then encrypted, RFC 3156 §6.1), up
+//! to [`MAX_LAYERS`] in all. Inside a signed entity nothing more is decrypted: a signed wrapper
+//! round someone's old ciphertext would otherwise show its plaintext under the wrapper's signature
+//! (the decryption-oracle rule, see the module docs of [`mailcrane_mime::protected`]).
+//!
+//! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
+
+use std::fmt;
+
+use mailcrane_mime::protected::{self, InlineKind, Protection, ProtectionError};
+use mailcrane_pgp::{MessageError, SecretKeyMaterial, SignatureStatus, MAX_VERIFIERS};
+use mailcrane_store::Store;
+use zeroize::Zeroizing;
+
+pub use mailcrane_mime::protected::Coverage;
+
+use super::{secret_key, PgpError};
+use crate::secret_at_rest::KeyWrap;
+
+/// The most protection layers opened in one message (encrypted, then signed inside, …). A layer
+/// past this is shown as it is.
+pub const MAX_LAYERS: usize = 3;
+
+/// A public key to check signatures against.
+#[derive(Clone, Copy)]
+pub struct PublicKey<'a> {
+    /// The binary transferable public key.
+    pub key: &'a [u8],
+    /// Whether the user put it on file (imported or made it, ADR 0010), as opposed to a key learnt
+    /// some other way. Only a key on file can be [`Binding::OnFileForSender`].
+    pub on_file: bool,
+}
+
+/// The user's secret keys, unwrapped, to decrypt with. Asked for only when a message is encrypted,
+/// so a signed message never raises a screen-lock prompt.
+pub struct Secrets {
+    /// The keys that unwrapped.
+    pub keys: Vec<SecretKeyMaterial>,
+    /// Why some keys couldn't be used, if any: the reason given when none of `keys` decrypts it.
+    pub missing: Option<CannotDecrypt>,
+}
+
+/// A protected message, opened.
+#[derive(Debug)]
+pub struct Opened {
+    /// What to show in place of the message's body: `None` when it couldn't be decrypted, and then
+    /// only the outer headers are shown.
+    pub content: Option<Content>,
+    /// What the protection says.
+    pub status: CryptoStatus,
+}
+
+/// The opened content. Use it in memory, never store it.
+pub struct Content {
+    /// The bytes, zeroed when dropped.
+    pub bytes: Zeroizing<Vec<u8>>,
+    /// What they are.
+    pub kind: ContentKind,
+}
+
+/// What [`Content`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    /// A MIME entity, headers included (RFC 3156): parse it like a message.
+    Entity,
+    /// The text of an inline block, shown as plain text only, never as HTML.
+    Text,
+}
+
+/// The status of a protected message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CryptoStatus {
+    /// Whether it was encrypted, and whether it opened.
+    pub encryption: Encryption,
+    /// What its signature says.
+    pub signature: Signature,
+    /// How much of what's shown the protection covers. With [`Coverage::Partial`] the rest is shown
+    /// apart from [`Opened::content`], never in the same document (EFAIL).
+    pub coverage: Coverage,
+}
+
+/// Whether the message was encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encryption {
+    /// It wasn't.
+    None,
+    /// It was, and it's decrypted.
+    Decrypted,
+    /// It was, and it couldn't be decrypted.
+    CannotDecrypt(CannotDecrypt),
+}
+
+/// Why an encrypted message couldn't be decrypted: a code, never library text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotDecrypt {
+    /// None of the user's keys can: it was encrypted to others.
+    NoSecretKey,
+    /// The user's secret keys can't be unlocked on this device any more (the platform key is gone).
+    KeysUnavailable,
+    /// The secret keys need the user's screen lock first.
+    AuthenticationRequired,
+    /// The encryption has no integrity protection (no MDC or AEAD), or the check failed: it's
+    /// refused and nothing is shown (EFAIL).
+    NotIntegrityProtected,
+    /// The structure or the OpenPGP data is malformed.
+    Malformed,
+    /// It's past a size or nesting limit (a compression bomb, say).
+    OverLimit,
+    /// It uses something this version doesn't support.
+    Unsupported,
+}
+
+/// What the message's signature says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signature {
+    /// It isn't signed.
+    None,
+    /// It verifies by a known key.
+    Valid {
+        /// The signer's primary key fingerprint.
+        fingerprint: String,
+        /// Whether that key is the one on file for the sender.
+        binding: Binding,
+    },
+    /// None of the known keys made it.
+    UnknownKey {
+        /// The issuer it names (a fingerprint or a 64-bit key id), if any.
+        key_id: Option<String>,
+    },
+    /// It doesn't verify: the content or the signature was changed.
+    Bad {
+        /// The claimed signer's fingerprint.
+        fingerprint: String,
+    },
+    /// It verifies, but the key had expired when it was made.
+    KeyExpired {
+        /// The signer's fingerprint.
+        fingerprint: String,
+    },
+    /// It verifies, but the key is revoked.
+    KeyRevoked {
+        /// The signer's fingerprint.
+        fingerprint: String,
+    },
+    /// It verifies, but the signature itself has expired.
+    Expired {
+        /// The signer's fingerprint.
+        fingerprint: String,
+    },
+    /// It verifies, over a hash that's no longer safe (RFC 9580 §9.5).
+    WeakHash {
+        /// The signer's fingerprint.
+        fingerprint: String,
+    },
+    /// The signature data couldn't be read.
+    Unreadable,
+}
+
+/// How a valid signature's key relates to the From address (#526 spec amendment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Binding {
+    /// The key is on file and one of its user ids is the From address.
+    OnFileForSender,
+    /// The signature checks, but the key isn't one on file for the From address. A user id that
+    /// matches From proves nothing on its own: anyone can make a key with any user id.
+    NotOnFileForSender,
+}
+
+impl fmt::Debug for Content {
+    // Never print message content (AGENTS.md §4.4): its size only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Content")
+            .field("bytes", &self.bytes.len())
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+/// Opens `raw` if it's an OpenPGP-protected message; `None` if it isn't (then show it as usual).
+///
+/// `from` is the From address shown with it. `keys` are the public keys to check signatures
+/// against; past [`MAX_VERIFIERS`], those whose user ids name `from` come first. `secrets` is asked
+/// for once, only if there's something to decrypt.
+pub fn open_protected(
+    raw: &[u8],
+    from: &str,
+    keys: &[PublicKey<'_>],
+    secrets: &mut dyn FnMut() -> Secrets,
+) -> Option<Opened> {
+    let protection = match protected::protection(raw) {
+        Ok(Protection::None) | Err(ProtectionError::Mime(_)) => return None,
+        Err(ProtectionError::Malformed) => {
+            return Some(Opened {
+                content: None,
+                status: CryptoStatus {
+                    encryption: Encryption::CannotDecrypt(CannotDecrypt::Malformed),
+                    signature: Signature::None,
+                    coverage: Coverage::Whole,
+                },
+            })
+        }
+        Ok(p) => p,
+    };
+    let mut walk = Walk {
+        verifiers: Verifiers::new(keys, from),
+        secrets,
+        loaded: None,
+        status: CryptoStatus {
+            encryption: Encryption::None,
+            signature: Signature::None,
+            coverage: Coverage::Whole,
+        },
+    };
+    let content = walk.open(protection, 1);
+    Some(Opened {
+        content,
+        status: walk.status,
+    })
+}
+
+/// [`open_protected`] with the stored keys: every public key on file, and the secret keys unwrapped
+/// through `kw` (only if the message is encrypted). A secret key that's damaged is skipped.
+pub fn open_stored(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    raw: &[u8],
+    from: &str,
+) -> Result<Option<Opened>, PgpError> {
+    let rows = store.pgp_keys()?;
+    let keys: Vec<PublicKey<'_>> = rows
+        .iter()
+        .map(|row| PublicKey {
+            key: &row.public_key,
+            on_file: true,
+        })
+        .collect();
+    let mut secrets = || {
+        let mut out = Secrets {
+            keys: Vec::new(),
+            missing: None,
+        };
+        for row in rows.iter().filter(|row| row.wrapped.is_some()) {
+            match secret_key(store, kw, &row.fingerprint) {
+                Ok(key) => out.keys.push(key),
+                Err(PgpError::KeysUnavailable) => {
+                    out.missing.get_or_insert(CannotDecrypt::KeysUnavailable);
+                }
+                Err(PgpError::AuthenticationRequired) => {
+                    out.missing = Some(CannotDecrypt::AuthenticationRequired);
+                }
+                Err(e) => {
+                    // The error names no key material; the fingerprint isn't secret.
+                    tracing::warn!(fingerprint = %row.fingerprint, error = %e, "secret key skipped");
+                }
+            }
+        }
+        out
+    };
+    Ok(open_protected(raw, from, &keys, &mut secrets))
+}
+
+struct Walk<'k, 's> {
+    verifiers: Verifiers<'k>,
+    secrets: &'s mut dyn FnMut() -> Secrets,
+    loaded: Option<Secrets>,
+    status: CryptoStatus,
+}
+
+impl Walk<'_, '_> {
+    /// Opens one layer, `depth` counting from 1.
+    fn open(&mut self, protection: Protection, depth: usize) -> Option<Content> {
+        match protection {
+            Protection::None => None,
+            Protection::Encrypted(e) => {
+                let bytes = self.decrypt(&e.ciphertext)?;
+                self.inside_decrypted(bytes, depth)
+            }
+            Protection::Signed(s) => {
+                self.cover(s.coverage);
+                // Moved, not copied: inside a decrypted layer it's plaintext.
+                let signed = Zeroizing::new(s.signed);
+                self.status.signature = match mailcrane_pgp::verify_detached_signature(
+                    &signed,
+                    &s.signature,
+                    &self.verifiers.bytes,
+                ) {
+                    Ok(sigs) => self.verifiers.judge(&sigs),
+                    Err(_) => Signature::Unreadable,
+                };
+                Some(Content {
+                    bytes: signed,
+                    kind: ContentKind::Entity,
+                })
+            }
+            Protection::Inline(i) => {
+                self.cover(i.coverage);
+                let armored = Zeroizing::new(i.armored);
+                match i.kind {
+                    InlineKind::Encrypted => {
+                        let bytes = self.decrypt(&armored)?;
+                        Some(Content {
+                            bytes,
+                            kind: ContentKind::Text,
+                        })
+                    }
+                    InlineKind::Signed => {
+                        match mailcrane_pgp::verify_cleartext(&armored, &self.verifiers.bytes) {
+                            Ok(v) => {
+                                self.status.signature = self.verifiers.judge(&v.signatures);
+                                Some(Content {
+                                    bytes: Zeroizing::new(v.text.into_bytes()),
+                                    kind: ContentKind::Text,
+                                })
+                            }
+                            Err(_) => {
+                                self.status.signature = Signature::Unreadable;
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A decrypted entity: opens a whole signed or encrypted layer inside it. A partial one (other
+    /// parts beside it, all of them encrypted) is verified, and the whole entity is shown with
+    /// [`Coverage::Partial`], so no decrypted part is dropped. An inline block inside is left as it is.
+    ///
+    /// `None` when an encrypted layer inside doesn't decrypt.
+    fn inside_decrypted(&mut self, bytes: Zeroizing<Vec<u8>>, depth: usize) -> Option<Content> {
+        let entity = |bytes| {
+            Some(Content {
+                bytes,
+                kind: ContentKind::Entity,
+            })
+        };
+        if depth >= MAX_LAYERS {
+            return entity(bytes);
+        }
+        match protected::protection(&bytes) {
+            Ok(inner @ Protection::Encrypted(_)) => self.open(inner, depth + 1),
+            Ok(Protection::Signed(s)) if s.coverage == Coverage::Partial => {
+                let _verified_part = self.open(Protection::Signed(s), depth + 1);
+                entity(bytes)
+            }
+            Ok(inner @ Protection::Signed(_)) => self.open(inner, depth + 1),
+            _ => entity(bytes),
+        }
+    }
+
+    fn decrypt(&mut self, message: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let secrets = match &self.loaded {
+            Some(s) => s,
+            None => self.loaded.insert((self.secrets)()),
+        };
+        let keys: Vec<&SecretKeyMaterial> = secrets.keys.iter().collect();
+        let missing = secrets.missing;
+        match mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes) {
+            Ok(d) => {
+                self.status.encryption = Encryption::Decrypted;
+                if !d.signatures().is_empty() {
+                    self.status.signature = self.verifiers.judge(d.signatures());
+                }
+                Some(Zeroizing::new(d.plaintext().to_vec()))
+            }
+            Err(e) => {
+                let reason = match e {
+                    MessageError::NoKey => missing.unwrap_or(CannotDecrypt::NoSecretKey),
+                    MessageError::Integrity => CannotDecrypt::NotIntegrityProtected,
+                    MessageError::TooLarge { .. }
+                    | MessageError::PlaintextTooLarge { .. }
+                    | MessageError::TooDeep
+                    | MessageError::TooManyKeys { .. } => CannotDecrypt::OverLimit,
+                    MessageError::Unsupported { .. } => CannotDecrypt::Unsupported,
+                    MessageError::Malformed | MessageError::NotEncrypted => {
+                        CannotDecrypt::Malformed
+                    }
+                };
+                self.status.encryption = Encryption::CannotDecrypt(reason);
+                None
+            }
+        }
+    }
+
+    fn cover(&mut self, coverage: Coverage) {
+        if coverage == Coverage::Partial {
+            self.status.coverage = Coverage::Partial;
+        }
+    }
+}
+
+/// The public keys signatures are checked against, with what's needed to judge the binding.
+struct Verifiers<'k> {
+    bytes: Vec<&'k [u8]>,
+    /// Fingerprints of the keys on file whose user ids name the From address.
+    for_sender: Vec<String>,
+}
+
+impl<'k> Verifiers<'k> {
+    fn new(keys: &[PublicKey<'k>], from: &str) -> Self {
+        let from = normalise(from);
+        let mut naming: Vec<&'k [u8]> = Vec::new();
+        let mut others: Vec<&'k [u8]> = Vec::new();
+        let mut for_sender = Vec::new();
+        for key in keys {
+            // A key that no longer parses can't verify anything.
+            let Ok(info) = mailcrane_pgp::public_key_info(key.key) else {
+                continue;
+            };
+            let names_from = !from.is_empty()
+                && info
+                    .user_ids
+                    .iter()
+                    .any(|uid| user_id_address(uid).as_deref() == Some(from.as_str()));
+            if names_from {
+                naming.push(key.key);
+                if key.on_file {
+                    for_sender.push(info.fingerprint);
+                }
+            } else {
+                others.push(key.key);
+            }
+        }
+        let bytes = naming
+            .into_iter()
+            .chain(others)
+            .take(MAX_VERIFIERS)
+            .collect();
+        Self { bytes, for_sender }
+    }
+
+    /// One status for all of a layer's signatures: a valid one if any (one on file for the sender
+    /// first), else the first.
+    fn judge(&self, sigs: &[SignatureStatus]) -> Signature {
+        let valid = |s: &&SignatureStatus| matches!(s, SignatureStatus::Valid { .. });
+        let chosen = sigs
+            .iter()
+            .filter(valid)
+            .find(|s| {
+                matches!(s, SignatureStatus::Valid { fingerprint } if self.for_sender.contains(fingerprint))
+            })
+            .or_else(|| sigs.iter().find(valid))
+            .or_else(|| sigs.first());
+        let Some(status) = chosen else {
+            return Signature::None;
+        };
+        match status.clone() {
+            SignatureStatus::Valid { fingerprint } => {
+                let binding = if self.for_sender.contains(&fingerprint) {
+                    Binding::OnFileForSender
+                } else {
+                    Binding::NotOnFileForSender
+                };
+                Signature::Valid {
+                    fingerprint,
+                    binding,
+                }
+            }
+            SignatureStatus::ExpiredKey { fingerprint } => Signature::KeyExpired { fingerprint },
+            SignatureStatus::RevokedKey { fingerprint } => Signature::KeyRevoked { fingerprint },
+            SignatureStatus::Expired { fingerprint } => Signature::Expired { fingerprint },
+            SignatureStatus::WeakHash { fingerprint } => Signature::WeakHash { fingerprint },
+            SignatureStatus::Bad { fingerprint } => Signature::Bad { fingerprint },
+            SignatureStatus::UnknownKey { issuer } => Signature::UnknownKey { key_id: issuer },
+        }
+    }
+}
+
+/// The address in a user id: inside its last `<…>`, else the whole user id if it's a bare address.
+/// Lower-case, for comparing.
+fn user_id_address(user_id: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(user_id).ok()?;
+    let address = match (text.rfind('<'), text.rfind('>')) {
+        (Some(open), Some(close)) if open < close => text.get(open + 1..close)?,
+        _ => text,
+    };
+    let address = normalise(address);
+    address.contains('@').then_some(address)
+}
+
+fn normalise(address: &str) -> String {
+    address.trim().to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp(f: &str) -> String {
+        f.to_string()
+    }
+
+    /// Every library status maps to its own code; a valid one wins, one on file for the sender
+    /// first; no signature is `None`.
+    #[test]
+    fn signature_statuses_map_to_codes() {
+        let v = Verifiers {
+            bytes: Vec::new(),
+            for_sender: vec![fp("A")],
+        };
+        let one = |s: SignatureStatus| v.judge(&[s]);
+        assert_eq!(v.judge(&[]), Signature::None);
+        assert_eq!(
+            one(SignatureStatus::ExpiredKey {
+                fingerprint: fp("A")
+            }),
+            Signature::KeyExpired {
+                fingerprint: fp("A")
+            }
+        );
+        assert_eq!(
+            one(SignatureStatus::RevokedKey {
+                fingerprint: fp("A")
+            }),
+            Signature::KeyRevoked {
+                fingerprint: fp("A")
+            }
+        );
+        assert_eq!(
+            one(SignatureStatus::Expired {
+                fingerprint: fp("A")
+            }),
+            Signature::Expired {
+                fingerprint: fp("A")
+            }
+        );
+        assert_eq!(
+            one(SignatureStatus::WeakHash {
+                fingerprint: fp("A")
+            }),
+            Signature::WeakHash {
+                fingerprint: fp("A")
+            }
+        );
+        assert_eq!(
+            one(SignatureStatus::Bad {
+                fingerprint: fp("A")
+            }),
+            Signature::Bad {
+                fingerprint: fp("A")
+            }
+        );
+        assert_eq!(
+            one(SignatureStatus::UnknownKey { issuer: None }),
+            Signature::UnknownKey { key_id: None }
+        );
+        let valid = |f: &str| SignatureStatus::Valid { fingerprint: fp(f) };
+        assert_eq!(
+            v.judge(&[
+                SignatureStatus::Bad {
+                    fingerprint: fp("A")
+                },
+                valid("B"),
+                valid("A")
+            ]),
+            Signature::Valid {
+                fingerprint: fp("A"),
+                binding: Binding::OnFileForSender
+            }
+        );
+        assert_eq!(
+            v.judge(&[valid("B")]),
+            Signature::Valid {
+                fingerprint: fp("B"),
+                binding: Binding::NotOnFileForSender
+            }
+        );
+    }
+
+    #[test]
+    fn a_user_id_gives_its_address() {
+        assert_eq!(
+            user_id_address(b"Alice Example <Alice@Example.org>").as_deref(),
+            Some("alice@example.org")
+        );
+        assert_eq!(
+            user_id_address(b" alice@example.org ").as_deref(),
+            Some("alice@example.org")
+        );
+        assert_eq!(user_id_address(b"Alice Example"), None);
+        assert_eq!(user_id_address(b"Alice <>"), None);
+        assert_eq!(user_id_address(b"x > y <"), None);
+        assert_eq!(user_id_address(&[0xff, b'@']), None);
+    }
+}

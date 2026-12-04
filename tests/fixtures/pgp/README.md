@@ -21,7 +21,9 @@ has LF on purpose.
 
 `mailcrane_mime::protected::protection` finds the structure;
 `mailcrane-mime/tests/protected.rs` checks every row, and fails if a new
-`.eml` has none.
+`.eml` has none. Opened with alice's keys (alice's on file, From alice),
+`mailcrane_core::pgp::open_protected` gives the status `mailcrane-core/tests/pgp_open.rs` lists for each;
+it too fails if a new `.eml` has no row.
 
 | Fixture | Structure found | With alice's keys |
 |---|---|---|

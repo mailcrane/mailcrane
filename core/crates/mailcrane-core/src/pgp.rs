@@ -6,7 +6,16 @@
 //! (a device transfer, the screen lock removed) the secret keys are [`PgpError::KeysUnavailable`]
 //! and [`remove_unusable_secret_keys`] clears them so a new platform key can be made.
 //!
+//! [`open_protected`] opens an encrypted or signed message with them when it's read (#526).
+//!
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
+
+mod open;
+
+pub use open::{
+    open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind, Coverage,
+    CryptoStatus, Encryption, Opened, PublicKey, Secrets, Signature, MAX_LAYERS,
+};
 
 use std::collections::BTreeMap;
 
