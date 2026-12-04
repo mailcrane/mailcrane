@@ -27,9 +27,18 @@ fun isProtectedPart(partId: String): Boolean = partId.startsWith(PROTECTED_PART_
  */
 fun protectedAttachmentRoot(attachments: File): File = File(attachments, "protected")
 
-/** Deletes every decrypted attachment (#526); at start-up no message is open. Call off the main thread. */
-fun clearProtectedAttachments(context: Context) {
-    protectedAttachmentRoot(attachmentCacheDir(context)).deleteRecursively()
+/**
+ * Deletes the decrypted attachments left from before [startedAt] (#526): a message open when the app was
+ * stopped never closed its own. Later ones belong to a message this run already opened. Call off the main
+ * thread.
+ */
+fun clearProtectedAttachments(
+    attachments: File,
+    startedAt: Long,
+) {
+    protectedAttachmentRoot(attachments).listFiles()?.forEach { f ->
+        if (f.lastModified() < startedAt) f.deleteRecursively()
+    }
 }
 
 /** How long a downloaded attachment is kept in the cache. */
@@ -39,8 +48,14 @@ private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
 fun clearOldAttachments(
     context: Context,
     now: Long = System.currentTimeMillis(),
+) = clearOldAttachments(attachmentCacheDir(context), now)
+
+/** Deletes the files in [attachments] older than a day; folders (decrypted ones, #526) have their own rules. */
+fun clearOldAttachments(
+    attachments: File,
+    now: Long,
 ) {
-    attachmentCacheDir(context).listFiles()?.forEach { f ->
+    attachments.listFiles()?.forEach { f ->
         if (f.isFile && now - f.lastModified() > CACHE_MAX_AGE_MS) f.delete()
     }
 }

@@ -39,6 +39,7 @@ import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -55,6 +56,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** One-off things the message screen does after an action. */
 sealed interface MessageEffect {
@@ -696,38 +698,60 @@ class MessageViewModel
         /**
          * Writes an attachment into [dir] (created if needed) and returns the file, or null if it couldn't
          * be written (M2-04). A decrypted message's attachment goes to this screen's own folder under
-         * [protectedAttachmentRoot] instead, deleted when the message closes (#526).
+         * [protectedAttachmentRoot] instead, deleted by [closeDecryptedAttachments] (#526).
          */
         suspend fun attachmentFile(
             partId: String,
             dir: java.io.File,
         ): java.io.File? =
             try {
-                val target =
-                    if (isProtectedPart(partId)) {
-                        java.io.File(protectedAttachmentRoot(dir), decryptedFolderName).also { decryptedDir = it }
-                    } else {
-                        dir
-                    }
-                target.mkdirs()
-                java.io.File(core.saveAttachment(messageId, partId, target.path))
+                if (isProtectedPart(partId)) decryptedFile(partId, dir) else savedFile(partId, dir)
             } catch (_: app.mailcrane.core.AttachmentFailure) {
                 null
             }
 
-        // This screen's folder of decrypted attachments (#526), its own so that closing it never deletes
-        // a file another open copy of the message is showing.
-        private val decryptedFolderName = java.util.UUID.randomUUID().toString()
+        private suspend fun savedFile(
+            partId: String,
+            dir: java.io.File,
+        ): java.io.File {
+            dir.mkdirs()
+            return java.io.File(core.saveAttachment(messageId, partId, dir.path))
+        }
+
+        // The save is a blocking call that cancelling doesn't stop, so the message can close while it
+        // writes. A close moves on to a new folder: a save that ends in an old one deletes it again.
+        private suspend fun decryptedFile(
+            partId: String,
+            dir: java.io.File,
+        ): java.io.File? {
+            val folder = java.io.File(protectedAttachmentRoot(dir), decryptedFolderName)
+            decryptedDir = folder
+            val file = savedFile(partId, folder)
+            if (folder.name == decryptedFolderName) return file
+            withContext(Dispatchers.IO) { folder.deleteRecursively() }
+            return null
+        }
+
+        // This screen's folder of decrypted attachments (#526): its own, so closing it never deletes a
+        // file another open copy of the message is showing. A new name after each close.
+        @Volatile private var decryptedFolderName = java.util.UUID.randomUUID().toString()
 
         @Volatile private var decryptedDir: java.io.File? = null
 
-        /** Deletes the decrypted attachments this screen wrote (#526). Blocking. */
-        internal fun deleteDecryptedAttachments() {
-            decryptedDir?.deleteRecursively()
+        /**
+         * Deletes the decrypted attachments this screen wrote (#526), off the main thread. Called when the
+         * message leaves the screen: the view model can outlive that, kept by the mailbox's back-stack entry.
+         * A viewer still reading one of them loses it; plaintext on disk is the worse outcome.
+         */
+        fun closeDecryptedAttachments(delete: (java.io.File) -> Unit = { f -> Thread { f.deleteRecursively() }.start() }) {
+            decryptedFolderName = java.util.UUID.randomUUID().toString()
+            val folder = decryptedDir ?: return
+            decryptedDir = null
+            delete(folder)
         }
 
         override fun onCleared() {
-            if (decryptedDir != null) Thread { deleteDecryptedAttachments() }.start()
+            closeDecryptedAttachments()
         }
 
         /** Sets ([on]) or clears colour flag [flag] (#262); the screen shows the new state at once. */

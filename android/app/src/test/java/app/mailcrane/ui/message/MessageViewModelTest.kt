@@ -128,12 +128,19 @@ private class FakeMessageCore(
     var remoteBlocked: UInt = 2u,
     var plain: Boolean = false,
 ) : MessageCore {
+    // Runs while a save is under way, before the file is written (#526).
+    var duringSave: () -> Unit = {}
+
     // Writes a real file, as the core does (#526).
     override suspend fun saveAttachment(
         messageId: Long,
         partId: String,
         destDir: String,
-    ): String = java.io.File(destDir, partId.substringAfterLast('/') + ".txt").apply { writeText("text") }.path
+    ): String {
+        duringSave()
+        java.io.File(destDir).mkdirs()
+        return java.io.File(destDir, partId.substringAfterLast('/') + ".txt").apply { writeText("text") }.path
+    }
 
     override val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 8)
 
@@ -1486,16 +1493,38 @@ class MessageViewModelTest {
             val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
             try {
                 val vm = messageViewModel()
-                val plain = vm.attachmentFile("2", cache)!!
-                val decrypted = vm.attachmentFile("pgp/2", cache)!!
+                val plain = requireNotNull(vm.attachmentFile("2", cache))
+                val decrypted = requireNotNull(vm.attachmentFile("pgp/2", cache))
+                val folder = requireNotNull(decrypted.parentFile)
                 assertEquals(cache, plain.parentFile)
-                assertEquals(protectedAttachmentRoot(cache), decrypted.parentFile!!.parentFile)
+                assertEquals(protectedAttachmentRoot(cache), folder.parentFile)
                 assertTrue(decrypted.exists())
 
-                vm.deleteDecryptedAttachments()
-                assertFalse(decrypted.exists())
-                assertFalse(decrypted.parentFile!!.exists())
+                vm.closeDecryptedAttachments { it.deleteRecursively() }
+                assertFalse(folder.exists())
                 assertTrue("an ordinary attachment keeps its 24 h", plain.exists())
+
+                // Opened again (the view model outlives the screen): a new folder, closed in turn.
+                val again = requireNotNull(vm.attachmentFile("pgp/2", cache))
+                assertTrue(again.exists())
+                vm.closeDecryptedAttachments { it.deleteRecursively() }
+                assertFalse(again.exists())
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun aSaveThatEndsAfterTheMessageClosedLeavesNoFile() =
+        runTest {
+            // #526 self-review: the blocking save can't be cancelled, so it can finish after the close.
+            val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+            try {
+                val core = FakeMessageCore()
+                val vm = messageViewModel(core = core)
+                core.duringSave = { vm.closeDecryptedAttachments { it.deleteRecursively() } }
+                assertNull(vm.attachmentFile("pgp/2", cache))
+                assertEquals(emptyList<java.io.File>(), protectedAttachmentRoot(cache).listFiles()?.toList().orEmpty())
             } finally {
                 cache.deleteRecursively()
             }
@@ -1508,9 +1537,9 @@ class MessageViewModelTest {
             try {
                 val first = messageViewModel()
                 val second = messageViewModel()
-                val kept = second.attachmentFile("pgp/2", cache)!!
-                first.attachmentFile("pgp/2", cache)!!
-                first.deleteDecryptedAttachments()
+                val kept = requireNotNull(second.attachmentFile("pgp/2", cache))
+                requireNotNull(first.attachmentFile("pgp/2", cache))
+                first.closeDecryptedAttachments { it.deleteRecursively() }
                 assertTrue(kept.exists())
             } finally {
                 cache.deleteRecursively()
