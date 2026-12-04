@@ -1,5 +1,6 @@
 package app.mailcrane.work
 
+import androidx.work.ListenableWorker
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
@@ -12,7 +13,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
-import androidx.work.ListenableWorker
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test

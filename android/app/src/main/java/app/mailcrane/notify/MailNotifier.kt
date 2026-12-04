@@ -204,8 +204,8 @@ class MailNotifier
             email: String,
         ): String = ensureChannel(context, account, email)
 
-        @Suppress("MissingPermission") // allowed() is checked before every post
         /** Posts [notification]; false if the permission was revoked between the check and now. */
+        @Suppress("MissingPermission") // allowed() is checked before every post
         private fun notify(
             id: Int,
             notification: android.app.Notification,
