@@ -1,0 +1,1 @@
+OpenPGP in core: a damaged encrypted layer inside a decrypted message is no longer shown as decrypted, a decrypted copy past the nesting limit is wiped from memory, and your own keys on file are always among the keys a signature is checked against (#526).
