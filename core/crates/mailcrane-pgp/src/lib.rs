@@ -1,8 +1,9 @@
 //! OpenPGP keys for Mailcrane, on bytes only (ADR 0010).
 //!
 //! This crate parses, generates, unlocks and exports OpenPGP keys with rPGP,
-//! and decrypts and verifies messages ([`decrypt`], [`verify_detached_signature`],
-//! [`verify_cleartext`]).
+//! decrypts and verifies messages ([`decrypt`], [`verify_detached_signature`],
+//! [`verify_cleartext`]), and signs and encrypts them for sending
+//! ([`sign_detached`], [`encrypt`]).
 //! It knows nothing about the database, `SecretStore` or any platform: the
 //! core stores what it returns and wraps secret key material at rest.
 //!
@@ -12,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod compose;
 mod info;
 mod read;
 
@@ -28,6 +30,10 @@ use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey, Tag};
 use zeroize::Zeroizing;
 
+pub use compose::{
+    can_encrypt_to, can_sign_with, encrypt, recipient_key_ids, sign_detached, ComposeError,
+    Detached, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS, MAX_SIGN_BYTES,
+};
 pub use info::KeyInfo;
 pub use read::{
     decrypt, verify_cleartext, verify_detached_signature, CleartextVerified, Decrypted,
@@ -363,6 +369,13 @@ pub fn public_key_info(public_key: &[u8]) -> Result<KeyInfo, KeyError> {
     let key =
         SignedPublicKey::from_bytes(Cursor::new(public_key)).map_err(|_| KeyError::Malformed)?;
     KeyInfo::from_public(&key)
+}
+
+/// [`public_key_info`] as of `now` (Unix seconds) rather than the clock.
+pub fn public_key_info_at(public_key: &[u8], now: i64) -> Result<KeyInfo, KeyError> {
+    let key =
+        SignedPublicKey::from_bytes(Cursor::new(public_key)).map_err(|_| KeyError::Malformed)?;
+    KeyInfo::from_public_at(&key, now)
 }
 
 /// Merges a newly received copy of a key into the stored one (both binary
