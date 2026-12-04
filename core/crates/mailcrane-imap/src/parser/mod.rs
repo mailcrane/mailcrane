@@ -42,7 +42,10 @@ impl Default for Limits {
 /// Most atoms kept from one `CAPABILITY` or `ENABLED` response, or one
 /// `[CAPABILITY ...]` response code (#1497). Real servers send a few dozen;
 /// each atom costs a `String` (about 20 times its 2 raw bytes), so a
-/// response with more is refused as [`ParseError::TooLarge`].
+/// response with more is refused as [`ParseError::TooLarge`]. A response
+/// code with more is dropped instead (the status line keeps no code): the
+/// tagged reply it rides on still says whether the command was done, and
+/// without the code the caller asks with `CAPABILITY`, which is refused.
 pub const MAX_CAPABILITIES: usize = 512;
 /// Most attributes kept from one `LIST` response (#1497). Real servers send
 /// a handful; a response with more is refused as [`ParseError::TooLarge`].
@@ -599,16 +602,22 @@ impl Cursor<'_> {
             let name = self.atom()?;
             if name.eq_ignore_ascii_case("CAPABILITY") {
                 let mut caps = Vec::new();
+                let mut over = false;
                 while self.eat(b' ') {
                     if self.peek() == Some(b']') {
                         break;
                     }
-                    if caps.len() >= MAX_CAPABILITIES {
-                        return Err(ParseError::TooLarge);
+                    let atom = self.atom()?;
+                    if !over && caps.len() >= MAX_CAPABILITIES {
+                        // Read past the rest, keeping none (#1497).
+                        over = true;
+                        caps = Vec::new();
                     }
-                    caps.push(self.atom()?);
+                    if !over {
+                        caps.push(atom);
+                    }
                 }
-                code = Some(Code::Capability(caps));
+                code = (!over).then_some(Code::Capability(caps));
             } else {
                 let args = if self.eat(b' ') {
                     let bytes = self.take_while(|b| b != b']' && b != b'\r' && b != b'\n');

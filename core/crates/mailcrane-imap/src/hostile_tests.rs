@@ -771,14 +771,19 @@ async fn refused_and_in_step(
 }
 
 #[tokio::test]
-async fn a_greeting_with_too_many_capabilities_is_refused() {
+async fn a_greeting_with_too_many_capabilities_keeps_none() {
     // Before any command, so outside any budget: only the per-response
-    // cap guards it.
-    let greeting = format!(
-        "* OK [CAPABILITY IMAP4rev1{}] hi\r\n",
-        repeated("a", crate::parser::MAX_CAPABILITIES)
-    );
-    let mut conn = Connection::new(Box::new(Script::new().text(&greeting)), Limits::default());
+    // cap guards it. The greeting is read without its code, so the
+    // session asks with `CAPABILITY`, which is refused.
+    let raw = include_str!("../../../../tests/fixtures/imap/capability-over-cap.imap");
+    let mut conn = Connection::new(Box::new(Script::new().text(raw)), Limits::default());
+    match conn.read_response().await {
+        Ok(Response::Untagged(Untagged::Condition { condition, text })) => {
+            assert_eq!(condition, crate::parser::Condition::Ok);
+            assert_eq!(text.code, None);
+        }
+        other => panic!("{other:?}"),
+    }
     let read = conn.read_response().await;
     assert!(matches!(read, Err(ImapError::ResponseTooLarge)), "{read:?}");
 }
@@ -796,11 +801,11 @@ async fn one_capability_response_over_the_cap_is_refused() {
 
 #[tokio::test]
 async fn capability_responses_under_the_cap_add_up_to_the_command_total() {
-    // Each line is under the per-response cap; about 2,000 of them hold
-    // a million atoms, from 2 MiB read.
+    // Each line is under the per-response cap; about 5,000 of them pass
+    // the total, from 5 MiB read.
     let atoms = crate::parser::MAX_CAPABILITIES;
     let line = format!("* CAPABILITY{}\r\n", repeated("a", atoms));
-    let count = 1_000_000 / (atoms + 1) + 1;
+    let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
     let (mut session, read, len) = flood(&line, count);
     let result = session.noop().await;
     refused_and_in_step(session, &read, len, result).await;
@@ -813,7 +818,7 @@ async fn flags_under_the_cap_add_up_to_the_command_total() {
         "* 1 FETCH (UID 1 FLAGS ({}))\r\n",
         repeated("f", flags).trim_start()
     );
-    let count = 1_000_000 / (flags + 1) + 1;
+    let count = crate::session::MAX_COMMAND_ITEMS / (flags + 1) + 1;
     let (mut session, read, len) = flood(&line, count);
     let result = session.uid_fetch_flags(1, 10, None).await.map(|_| ());
     refused_and_in_step(session, &read, len, result).await;
@@ -823,7 +828,7 @@ async fn flags_under_the_cap_add_up_to_the_command_total() {
 async fn search_numbers_add_up_to_the_command_total() {
     // 30,000 numbers a line, under the 64 KiB line limit.
     let line = format!("* SEARCH{}\r\n", repeated("1", 30_000));
-    let (mut session, read, len) = flood(&line, 1_000_000 / 30_000 + 1);
+    let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 30_000 + 1);
     let result = session.noop().await;
     refused_and_in_step(session, &read, len, result).await;
 }
@@ -831,7 +836,7 @@ async fn search_numbers_add_up_to_the_command_total() {
 #[tokio::test]
 async fn vanished_ranges_add_up_to_the_command_total() {
     let line = format!("* VANISHED {}1\r\n", "1,".repeat(30_000));
-    let (mut session, read, len) = flood(&line, 1_000_000 / 30_000 + 1);
+    let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 30_000 + 1);
     let result = session.noop().await;
     refused_and_in_step(session, &read, len, result).await;
 }
@@ -842,20 +847,20 @@ async fn envelope_addresses_add_up_to_the_command_total() {
     let to = "(NIL NIL \"a\" \"b\")".repeat(3_000);
     let line =
         format!("* 1 FETCH (UID 1 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL))\r\n");
-    let (mut session, read, len) = flood(&line, 1_000_000 / 12_000 + 1);
+    let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 12_000 + 1);
     let result = session.noop().await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
 #[tokio::test]
 async fn the_largest_real_answers_fit_the_command_total() {
-    // A 4,096-UID SEARCH window, and a FLAGS fetch of 100,000 messages
-    // (the response cap, less the window) with four flags each.
-    let uids: String = (1..=4096).map(|n| format!(" {n}")).collect();
-    let mut text = format!("* SEARCH{uids}\r\n");
-    for uid in 1..=95_000 {
+    // An unwindowed CONDSTORE flag fetch: as many FETCH responses as the
+    // response cap allows, 20 flags each (#1497 review).
+    let flags = repeated("$flag", 18);
+    let mut text = String::new();
+    for uid in 1..100_000 {
         text.push_str(&format!(
-            "* {uid} FETCH (UID {uid} FLAGS (\\Seen \\Answered $label1 $Forwarded))\r\n"
+            "* {uid} FETCH (UID {uid} FLAGS (\\Seen \\Answered{flags}))\r\n"
         ));
     }
     let (mut session, _) = Script::new()
@@ -863,4 +868,31 @@ async fn the_largest_real_answers_fit_the_command_total() {
         .text("A0001 OK done\r\n")
         .session();
     session.noop().await.expect("fits");
+}
+
+#[tokio::test]
+async fn list_attributes_add_up_to_the_command_total() {
+    let attributes = crate::parser::MAX_LIST_ATTRIBUTES;
+    let line = format!(
+        "* LIST ({}) \"/\" INBOX\r\n",
+        repeated(r"\a", attributes).trim_start()
+    );
+    let count = crate::session::MAX_COMMAND_ITEMS / (attributes + 1) + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn enabled_and_status_codes_add_up_to_the_command_total() {
+    let atoms = crate::parser::MAX_CAPABILITIES;
+    for line in [
+        format!("* ENABLED{}\r\n", repeated("a", atoms)),
+        format!("* OK [CAPABILITY{}] hi\r\n", repeated("a", atoms)),
+    ] {
+        let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
+        let (mut session, read, len) = flood(&line, count);
+        let result = session.noop().await;
+        refused_and_in_step(session, &read, len, result).await;
+    }
 }

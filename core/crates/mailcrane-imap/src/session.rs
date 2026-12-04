@@ -1376,12 +1376,13 @@ const MAX_COMMAND_RESPONSES: usize = 100_000;
 /// each response counts 1, plus its capability atoms, LIST attributes,
 /// FETCH flags, SEARCH numbers and VANISHED ranges, and 4 for each ENVELOPE
 /// address (it holds three byte strings). The byte budget counts what was
-/// read, not what parsing it kept, which can be about 20 times as much: a
-/// million items is a few tens of MiB. The largest real answers are far
-/// below it: a 4,096-UID SEARCH window, a FLAGS fetch of the 100,000
-/// messages the response count allows with a few flags each, a big
-/// `VANISHED (EARLIER)`.
-const MAX_COMMAND_ITEMS: usize = 1_000_000;
+/// read, not what parsing it kept, which can be about 20 times as much.
+/// At about 50 bytes an item this is about 125 MiB at worst, where the
+/// byte budget alone allowed a few GiB. It is sized for the largest real
+/// answer: an unwindowed CONDSTORE or QRESYNC flag fetch, up to the
+/// 100,000 responses [`MAX_COMMAND_RESPONSES`] allows, with 20 flags each
+/// (`the_largest_real_answers_fit_the_command_total`).
+pub(crate) const MAX_COMMAND_ITEMS: usize = 2_500_000;
 
 /// How many items `u` counts for in [`MAX_COMMAND_ITEMS`].
 fn items(u: &Untagged) -> usize {

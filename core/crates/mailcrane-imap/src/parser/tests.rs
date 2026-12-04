@@ -854,33 +854,40 @@ fn capability_and_enabled_keep_at_most_the_cap() {
 }
 
 #[test]
-fn a_capability_code_keeps_at_most_the_cap() {
+fn a_capability_code_over_the_cap_is_dropped_not_fatal() {
     // The greeting (`* OK` or `* PREAUTH`), any other status line, and a
     // tagged reply all carry it.
+    let code_of = |input: &str| match parse(input.as_bytes()) {
+        Response::Untagged(Untagged::Condition { condition, text }) => {
+            (format!("{condition:?}"), text)
+        }
+        Response::Tagged { status, text, .. } => (format!("{status:?}"), text),
+        other => panic!("{input}: {other:?}"),
+    };
     for line in [
         "* OK [CAPABILITY{}] hi",
         "* PREAUTH [CAPABILITY{}] hi",
         "A1 OK [CAPABILITY{}] done",
     ] {
         let at = format!("{}\r\n", line.replace("{}", &items("a", MAX_CAPABILITIES)));
-        let code = match parse(at.as_bytes()) {
-            Response::Untagged(Untagged::Condition { text, .. })
-            | Response::Tagged { text, .. } => text.code,
-            other => panic!("{line}: {other:?}"),
-        };
+        let (_, text) = code_of(&at);
         assert!(
-            matches!(code, Some(Code::Capability(ref l)) if l.len() == MAX_CAPABILITIES),
+            matches!(text.code, Some(Code::Capability(ref l)) if l.len() == MAX_CAPABILITIES),
             "{line}"
         );
+        // Past the cap the code is dropped, but the status stays: a tagged
+        // OK still says the command was done (#1497 review).
         let over = format!(
             "{}\r\n",
             line.replace("{}", &items("a", MAX_CAPABILITIES + 1))
         );
-        assert_eq!(
-            parse_response(over.as_bytes()),
-            Err(ParseError::TooLarge),
-            "{line}"
+        let (status, text) = code_of(&over);
+        assert!(
+            status.contains("Ok") || status.contains("PreAuth"),
+            "{line}: {status}"
         );
+        assert_eq!(text.code, None, "{line}");
+        assert_eq!(text.text, if line.ends_with("hi") { "hi" } else { "done" });
     }
 }
 
