@@ -1,1 +1,1 @@
-An encrypted message no longer shows a preview made from its scrambled text, and that text isn't added to search. This applies to messages downloaded from now on; previews of ones already downloaded stay until they're downloaded again.
+An encrypted message no longer shows a preview made from its scrambled text, and that text isn't added to search. This applies to messages downloaded from now on: ones already downloaded keep their old preview.
