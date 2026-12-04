@@ -163,6 +163,8 @@ class MessageHeaderLargeTextTest {
         val replies = mutableListOf<ReplyKind>()
         show(onReply = { replies += it })
         compose.waitForIdle()
+        // Before the long-presses: each open tooltip is a popup, another root, and onRoot() wants exactly one.
+        compose.assertAccessible("message at 320 dp and 2.0, icon-only bar")
         val kinds = listOf(ReplyKind.REPLY, ReplyKind.REPLY_ALL, ReplyKind.FORWARD)
         for ((label, kind) in replyLabels.zip(kinds)) {
             val button = compose.onNodeWithContentDescription(label)
@@ -177,7 +179,6 @@ class MessageHeaderLargeTextTest {
             compose.waitForIdle()
             compose.onNodeWithText(label).assertExists("a long-press shows '$label'")
         }
-        compose.assertAccessible("message at 320 dp and 2.0, icon-only bar")
     }
 
     @Test
