@@ -112,7 +112,7 @@ class SettingsRegistryTest {
     @Test
     fun soundAndVibrationLandOnNotifications() {
         // #1503: each account's sound and vibration are rows on Notifications, under this entry's header.
-        for (query in listOf("sound", "vibration")) {
+        for (query in listOf("sound", "vibration", "notification sound", "ringtone")) {
             val result = search(query).firstOrNull { it.entry.key == "account_notifications" }
             assertEquals(query, "Notifications", result?.breadcrumb)
             assertEquals(query, SettingsScreenId.Notifications, result?.entry?.screen)

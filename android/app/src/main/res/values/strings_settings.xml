@@ -46,4 +46,6 @@
     <string name="settings_notifications_no_accounts">Sound and vibration settings appear here once you add an account.</string>
     <!-- #1503: TalkBack reads "Double-tap to open notification sound and vibration" on each account's row. -->
     <string name="settings_notifications_account_open">open notification sound and vibration</string>
+    <!-- #1503: more words Settings search finds each account's sound and vibration rows by, comma-separated like the other search_syn strings. -->
+    <string name="search_syn_notification_sound">notification, ringtone, tone</string>
 </resources>

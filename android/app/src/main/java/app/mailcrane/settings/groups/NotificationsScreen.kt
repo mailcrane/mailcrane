@@ -7,16 +7,16 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.mailcrane.R
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.settings.SectionHeading
 import app.mailcrane.settings.SettingsScreenId
 import app.mailcrane.settings.accountName
 import app.mailcrane.settings.openNotificationSettings
@@ -51,35 +51,32 @@ private fun AccountNotificationRows(accounts: List<AccountSummary>) {
         )
         return
     }
-    Text(
-        text = stringResource(R.string.settings_notifications_per_account),
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier =
-            Modifier
-                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp)
-                .semantics { heading() }
-                .testTag(PER_ACCOUNT_NOTIFICATIONS_TAG),
+    SectionHeading(
+        R.string.settings_notifications_per_account,
+        Modifier.testTag(PER_ACCOUNT_NOTIFICATIONS_TAG),
     )
     val context = LocalContext.current
     // TalkBack: "Ann, ann@example.org, double-tap to open notification sound and vibration".
     val openLabel = stringResource(R.string.settings_notifications_account_open)
     accounts.forEach { account ->
-        ListItem(
-            headlineContent = { Text(accountName(account), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            // The address tells apart accounts with one name, and a name posing as another account (#1503).
-            supportingContent =
-                if (showsAddressApart(account)) {
-                    { Text(account.email, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                } else {
-                    null
-                },
-            modifier =
-                Modifier
-                    .heightIn(min = 48.dp)
-                    .clickable(onClickLabel = openLabel) { openNotificationSettings(context, account) }
-                    .testTag(accountNotificationsTag(account.id)),
-        )
+        // Keyed by account, so a row's press and ripple state follows its account when the list changes.
+        key(account.id) {
+            ListItem(
+                headlineContent = { Text(accountName(account), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                // The address tells apart accounts with one name, and a name posing as another account (#1503).
+                supportingContent =
+                    if (showsAddressApart(account)) {
+                        { Text(account.email, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    } else {
+                        null
+                    },
+                modifier =
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .clickable(onClickLabel = openLabel) { openNotificationSettings(context, account) }
+                        .testTag(accountNotificationsTag(account.id)),
+            )
+        }
     }
 }
 

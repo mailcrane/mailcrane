@@ -532,12 +532,18 @@ data class AppearanceSettings(
 
 /** A settings section's heading: the same look and TalkBack heading as every other group's. */
 @Composable
-internal fun SectionHeading(text: Int) {
+internal fun SectionHeading(
+    text: Int,
+    modifier: Modifier = Modifier,
+) {
     Text(
         text = stringResource(text),
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp).semantics { heading() },
+        modifier =
+            modifier
+                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 8.dp)
+                .semantics { heading() },
     )
 }
 
