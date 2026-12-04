@@ -216,6 +216,22 @@ fn an_invalid_header_beside_a_valid_one_doesnt_void_it() {
     assert_eq!(bob(&s, a).public_key, None);
 }
 
+/// The same with a whole message from `tests/fixtures/autocrypt`: the list's header for its own
+/// address leaves alice's valid one counting.
+#[test]
+fn the_list_header_fixture_keeps_the_senders_key() {
+    let path = format!(
+        "{}/../../../tests/fixtures/autocrypt/list-header.eml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let raw = std::fs::read(path).unwrap();
+    let (s, a) = ann();
+    intake(&s, a, None, &raw, now()).unwrap();
+    let alice = s.autocrypt_peer(a, "alice@example.org").unwrap().unwrap();
+    assert!(alice.public_key.is_some());
+    assert!(alice.prefer_encrypt);
+}
+
 /// Level 1 "Updating Autocrypt Peer State": which messages don't count at all.
 #[test]
 fn messages_that_dont_count() {
@@ -632,6 +648,11 @@ fn a_hand_imported_key_and_a_note_to_self() {
         recommend(s, a, &["alice@example.org"], false, n).unwrap(),
         Recommendation::Available,
         "a note to self"
+    );
+    assert_eq!(
+        recommend(s, a, &["alice@example.org"], true, n).unwrap(),
+        Recommendation::Encrypt,
+        "a note to self replying to an encrypted message"
     );
     s.set_autocrypt_prefer_encrypt(a, true).unwrap();
     assert_eq!(

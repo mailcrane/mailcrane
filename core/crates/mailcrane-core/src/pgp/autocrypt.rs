@@ -67,7 +67,7 @@ fn skipped(role: Option<FolderRole>, fields: &AutocryptFields) -> bool {
 }
 
 /// The account's address, lower-cased; `None` when the account is gone.
-fn own_address(store: &Store, account: AccountId) -> Result<Option<String>, PgpError> {
+pub(super) fn own_address(store: &Store, account: AccountId) -> Result<Option<String>, PgpError> {
     Ok(store
         .get_account(account)?
         .map(|a| a.details.email.trim().to_ascii_lowercase()))
@@ -280,7 +280,9 @@ fn preliminary(peer: Option<&AutocryptPeer>, now: i64) -> Recommendation {
 /// Level 1 "Provide a recommendation" for one peer. `on_file` when a key imported by hand can be
 /// encrypted to: encryption is then possible whatever the Autocrypt state says, so the
 /// preliminary result is at least [`Recommendation::Available`] (Level 1 disables only "if
-/// encryption is not immediately possible").
+/// encryption is not immediately possible"). The mutual upgrade to [`Recommendation::Encrypt`]
+/// needs the Autocrypt state alone to be `Available`: a stale or unusable Autocrypt key doesn't
+/// turn encryption on by default because a key is on file.
 fn for_peer(
     peer: Option<&AutocryptPeer>,
     on_file: bool,
@@ -288,11 +290,14 @@ fn for_peer(
     reply_to_encrypted: bool,
     now: i64,
 ) -> Recommendation {
-    let pre = match preliminary(peer, now) {
-        pre if on_file => pre.max(Recommendation::Available),
-        pre => pre,
+    let autocrypt = preliminary(peer, now);
+    let pre = if on_file {
+        autocrypt.max(Recommendation::Available)
+    } else {
+        autocrypt
     };
-    let peer_mutual = peer.is_some_and(|p| p.public_key.is_some() && p.prefer_encrypt);
+    let peer_mutual = autocrypt == Recommendation::Available
+        && peer.is_some_and(|p| p.public_key.is_some() && p.prefer_encrypt);
     match pre {
         Recommendation::Available if own_mutual && peer_mutual => Recommendation::Encrypt,
         Recommendation::Available | Recommendation::Discourage if reply_to_encrypted => {
@@ -308,7 +313,7 @@ fn for_peer(
 /// key of its own to encrypt with (the send would fail). A recipient with a key imported by hand
 /// that [`super::protect`] can encrypt to is at least [`Recommendation::Available`]. With only the
 /// account's own address as a recipient (a note to self), no peer counts: `Available`, or
-/// `Encrypt` when the account prefers encryption.
+/// `Encrypt` when the account prefers encryption or the draft replies to an encrypted message.
 pub fn recommend(
     store: &Store,
     account: AccountId,
@@ -319,12 +324,16 @@ pub fn recommend(
     let Some(own) = own_address(store, account)? else {
         return Ok(Recommendation::Disable);
     };
-    if recipients.is_empty() || own_key(store, &own, now)?.is_none() {
+    if recipients.is_empty() {
+        return Ok(Recommendation::Disable);
+    }
+    let rows = usable(store.pgp_keys()?, now);
+    let can_encrypt: Vec<_> = rows.iter().filter(|u| u.encrypt).collect();
+    // The key `protect` encrypts to self with, as `own_key` finds it, from the rows parsed once.
+    if newest_for(&can_encrypt, &own, true).is_none() {
         return Ok(Recommendation::Disable);
     }
     let own_mutual = store.autocrypt_prefer_encrypt(account)?.unwrap_or(false);
-    let rows = usable(store.pgp_keys()?, now);
-    let can_encrypt: Vec<_> = rows.iter().filter(|u| u.encrypt).collect();
     let mut overall: Option<Recommendation> = None;
     for address in recipients {
         let address = address.trim().to_ascii_lowercase();
@@ -337,7 +346,7 @@ pub fn recommend(
         let this = for_peer(peer.as_ref(), on_file, own_mutual, reply_to_encrypted, now);
         overall = Some(overall.map_or(this, |o| o.min(this)));
     }
-    Ok(overall.unwrap_or(if own_mutual {
+    Ok(overall.unwrap_or(if own_mutual || reply_to_encrypted {
         Recommendation::Encrypt
     } else {
         Recommendation::Available

@@ -170,6 +170,13 @@ fn a_key_on_file_is_at_least_available() {
             false,
             Encrypt,
         ),
+        // A stale mutual peer is Discourage; the key on file lifts it to Available, not Encrypt.
+        (
+            Some(peer(k, true, Some(now - 100 * DAY), Some(now), None)),
+            true,
+            false,
+            Available,
+        ),
     ];
     for (i, (p, own_mutual, reply, want)) in rows.into_iter().enumerate() {
         assert_eq!(

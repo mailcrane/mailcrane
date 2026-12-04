@@ -327,13 +327,19 @@ pub fn protect(
     }
 
     let mut parts = parts_for(draft)?;
-    // The sender's own address, as a To or Cc, is never gossiped and doesn't count towards the
-    // "more than one recipient" of Level 1 "Key Gossip".
+    // The sender's own addresses (From, which may be an alias, and the account's), as a To or Cc,
+    // are never gossiped and don't count towards the "more than one recipient" of Level 1 "Key
+    // Gossip", as for `autocrypt::recommend`.
+    let account_address = super::autocrypt::own_address(store, account)?;
+    let is_self = |address: &str| {
+        same_address(address, &draft.from.email)
+            || account_address
+                .as_deref()
+                .is_some_and(|own| same_address(address, own))
+    };
     let mut visible_once: Vec<&str> = Vec::new();
     for address in &visible {
-        if !same_address(address, &draft.from.email)
-            && !visible_once.iter().any(|have| same_address(have, address))
-        {
+        if !is_self(address) && !visible_once.iter().any(|have| same_address(have, address)) {
             visible_once.push(address);
         }
     }
