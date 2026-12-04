@@ -1284,6 +1284,8 @@ async fn exchange_counted(
     in_step: &mut bool,
 ) -> Result<Done, ImapError> {
     let mut untagged = Vec::new();
+    // Items kept so far, for MAX_COMMAND_ITEMS.
+    let mut items_kept = 0usize;
     // When asked, every segment is wiped when this returns, however it
     // returns (#521); otherwise they're freed as they are.
     struct Segments {
@@ -1312,7 +1314,7 @@ async fn exchange_counted(
         loop {
             match conn.read_response_unnoted().await? {
                 Response::Continuation { .. } => break,
-                Response::Untagged(u) => push_untagged(&mut untagged, u)?,
+                Response::Untagged(u) => push_untagged(&mut untagged, &mut items_kept, u)?,
                 // The server refused before we sent the rest.
                 Response::Tagged {
                     tag: t,
@@ -1332,7 +1334,7 @@ async fn exchange_counted(
     }
     loop {
         let kept = match conn.read_response_unnoted().await {
-            Ok(Response::Untagged(u)) => push_untagged(&mut untagged, u),
+            Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u),
             Ok(Response::Tagged {
                 tag: t,
                 status,
@@ -1367,7 +1369,55 @@ async fn exchange_counted(
     }
 }
 
-fn push_untagged(untagged: &mut Vec<Untagged>, u: Untagged) -> Result<(), ImapError> {
+/// Most untagged responses kept for one command.
+const MAX_COMMAND_RESPONSES: usize = 100_000;
+
+/// Most list items kept across one command's untagged responses (#1497):
+/// each response counts 1, plus its capability atoms, LIST attributes,
+/// FETCH flags, SEARCH numbers and VANISHED ranges, and 4 for each ENVELOPE
+/// address (it holds three byte strings). The byte budget counts what was
+/// read, not what parsing it kept, which can be about 20 times as much.
+/// At about 50 bytes an item this is about 125 MiB at worst, where the
+/// byte budget alone allowed a few GiB. It is sized for the largest real
+/// answer: a QRESYNC SELECT's flag changes (CONDSTORE fetches are
+/// windowed), up to the 100,000 responses [`MAX_COMMAND_RESPONSES`]
+/// allows, with 20 flags each
+/// (`the_largest_real_answers_fit_the_command_total`).
+pub(crate) const MAX_COMMAND_ITEMS: usize = 2_500_000;
+
+/// How many items `u` counts for in [`MAX_COMMAND_ITEMS`].
+fn items(u: &Untagged) -> usize {
+    let inner = match u {
+        Untagged::Capability(list) | Untagged::Enabled(list) => list.len(),
+        Untagged::Condition { text, .. } => match &text.code {
+            Some(Code::Capability(list)) => list.len(),
+            _ => 0,
+        },
+        Untagged::List(item) => item.attributes.len(),
+        Untagged::Fetch(data) => {
+            let flags = data.flags.as_ref().map_or(0, Vec::len);
+            let addresses = data
+                .envelope
+                .as_ref()
+                .map_or(0, |e| e.from.len() + e.to.len() + e.cc.len());
+            flags.saturating_add(addresses.saturating_mul(4))
+        }
+        Untagged::Search(list) => list.len(),
+        Untagged::Vanished { uids, .. } => uids.len(),
+        Untagged::FetchMalformed { .. }
+        | Untagged::Exists(_)
+        | Untagged::Expunge(_)
+        | Untagged::Namespace { .. }
+        | Untagged::Other { .. } => 0,
+    };
+    inner.saturating_add(1)
+}
+
+fn push_untagged(
+    untagged: &mut Vec<Untagged>,
+    items_kept: &mut usize,
+    u: Untagged,
+) -> Result<(), ImapError> {
     if let Untagged::Condition {
         condition: Condition::Bye,
         ..
@@ -1376,8 +1426,13 @@ fn push_untagged(untagged: &mut Vec<Untagged>, u: Untagged) -> Result<(), ImapEr
         return Err(ImapError::ServerBye);
     }
     // A hostile server could send untagged data forever; each response is
-    // already size-limited, and this caps how many we keep per command.
-    if untagged.len() >= 100_000 {
+    // already size-limited, and this caps how many we keep per command, and
+    // how many items they hold in all (#1497).
+    if untagged.len() >= MAX_COMMAND_RESPONSES {
+        return Err(ImapError::ResponseTooLarge);
+    }
+    *items_kept = items_kept.saturating_add(items(&u));
+    if *items_kept > MAX_COMMAND_ITEMS {
         return Err(ImapError::ResponseTooLarge);
     }
     untagged.push(u);

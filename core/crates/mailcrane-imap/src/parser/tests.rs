@@ -823,6 +823,109 @@ fn a_status_line_in_pieces_is_classified_from_its_start() {
     }
 }
 
+// ---- #1497: list items per response ------------------------------------
+
+/// `n` space-separated copies of `item`, each preceded by a space.
+fn items(item: &str, n: usize) -> String {
+    let mut out = String::with_capacity(n * (item.len() + 1));
+    for _ in 0..n {
+        out.push(' ');
+        out.push_str(item);
+    }
+    out
+}
+
+#[test]
+fn capability_and_enabled_keep_at_most_the_cap() {
+    for keyword in ["CAPABILITY", "ENABLED"] {
+        let at = format!("* {keyword}{}\r\n", items("a", MAX_CAPABILITIES));
+        let kept = match parse(at.as_bytes()) {
+            Response::Untagged(Untagged::Capability(l) | Untagged::Enabled(l)) => l.len(),
+            other => panic!("{keyword}: {other:?}"),
+        };
+        assert_eq!(kept, MAX_CAPABILITIES, "{keyword}");
+        let over = format!("* {keyword}{}\r\n", items("a", MAX_CAPABILITIES + 1));
+        assert_eq!(
+            parse_response(over.as_bytes()),
+            Err(ParseError::TooLarge),
+            "{keyword}"
+        );
+    }
+}
+
+#[test]
+fn a_capability_code_over_the_cap_is_dropped_not_fatal() {
+    // The greeting (`* OK` or `* PREAUTH`), any other status line, and a
+    // tagged reply all carry it.
+    let code_of = |input: &str| match parse(input.as_bytes()) {
+        Response::Untagged(Untagged::Condition { condition, text }) => {
+            (format!("{condition:?}"), text)
+        }
+        Response::Tagged { status, text, .. } => (format!("{status:?}"), text),
+        other => panic!("{input}: {other:?}"),
+    };
+    for line in [
+        "* OK [CAPABILITY{}] hi",
+        "* PREAUTH [CAPABILITY{}] hi",
+        "A1 OK [CAPABILITY{}] done",
+    ] {
+        let at = format!("{}\r\n", line.replace("{}", &items("a", MAX_CAPABILITIES)));
+        let (_, text) = code_of(&at);
+        assert!(
+            matches!(text.code, Some(Code::Capability(ref l)) if l.len() == MAX_CAPABILITIES),
+            "{line}"
+        );
+        // Past the cap the code is dropped, but the status stays: a tagged
+        // OK still says the command was done (#1497 review).
+        let over = format!(
+            "{}\r\n",
+            line.replace("{}", &items("a", MAX_CAPABILITIES + 1))
+        );
+        let (status, text) = code_of(&over);
+        assert!(
+            status.contains("Ok") || status.contains("PreAuth"),
+            "{line}: {status}"
+        );
+        assert_eq!(text.code, None, "{line}");
+        assert_eq!(text.text, if line.ends_with("hi") { "hi" } else { "done" });
+    }
+}
+
+#[test]
+fn list_keeps_at_most_the_attribute_cap() {
+    let line = |n: usize| {
+        let attributes = items(r"\a", n);
+        format!("* LIST ({}) \"/\" INBOX\r\n", attributes.trim_start())
+    };
+    match parse(line(MAX_LIST_ATTRIBUTES).as_bytes()) {
+        Response::Untagged(Untagged::List(item)) => {
+            assert_eq!(item.attributes.len(), MAX_LIST_ATTRIBUTES);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        parse_response(line(MAX_LIST_ATTRIBUTES + 1).as_bytes()),
+        Err(ParseError::TooLarge)
+    );
+}
+
+#[test]
+fn flags_over_the_cap_spoil_only_that_message() {
+    let line = |n: usize| {
+        let flags = items("f", n);
+        format!("* 1 FETCH (UID 7 FLAGS ({}))\r\n", flags.trim_start())
+    };
+    match fetch(&line(MAX_FLAGS)) {
+        Untagged::Fetch(data) => assert_eq!(data.flags.map(|f| f.len()), Some(MAX_FLAGS)),
+        other => panic!("{other:?}"),
+    }
+    // FetchMalformed, not an error: the batch goes on (#1497).
+    assert_eq!(
+        fetch(&line(MAX_FLAGS + 1)),
+        Untagged::FetchMalformed { uid: Some(7) }
+    );
+}
+
 /// RFC 9051 §9: `number` is a 32-bit unsigned value. A number too large to
 /// read is never 0 (#1496), whatever keyword follows it.
 #[test]

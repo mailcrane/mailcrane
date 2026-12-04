@@ -586,13 +586,14 @@ impl FolderSyncer<'_> {
         if info.exists == 0 {
             return self.compare(folder, cached, info).await;
         }
-        // An unchanged HIGHESTMODSEQ means no flag changed (§3.1.2.1).
+        let stored = self.store.list_uids(folder)?;
+        // An unchanged HIGHESTMODSEQ means no flag changed (§3.1.2.1). Read in windows, as the
+        // compare does: one answer for a bulk change over a big folder could pass the per-command
+        // item cap, fail every run and never save the new HIGHESTMODSEQ (#1497).
         let fetched = if highest == modseq {
             FetchedFlags::default()
         } else {
-            self.session
-                .uid_fetch_flags(cached.low, cached.high, Some(modseq))
-                .await?
+            self.fetch_flags_windowed(&stored, Some(modseq)).await?
         };
         log_skipped(&fetched);
         let present: HashSet<u32> = self
@@ -601,9 +602,7 @@ impl FolderSyncer<'_> {
             .await?
             .into_iter()
             .collect();
-        let expunged: Vec<u32> = self
-            .store
-            .list_uids(folder)?
+        let expunged: Vec<u32> = stored
             .into_iter()
             .filter(|uid| !present.contains(uid))
             .collect();
@@ -629,7 +628,7 @@ impl FolderSyncer<'_> {
         info: &SelectInfo,
     ) -> Result<SyncReport, SyncError> {
         let stored = self.store.list_uids(folder)?;
-        let fetched = self.fetch_flags_windowed(&stored).await?;
+        let fetched = self.fetch_flags_windowed(&stored, None).await?;
         log_skipped(&fetched);
         // A response without a UID could be any message: delete nothing
         // rather than delete one that still exists.
@@ -672,7 +671,11 @@ impl FolderSyncer<'_> {
     /// inside a single command timeout (as #282 did for `UID SEARCH`; #612
     /// review). Each command covers the UID range from one stored UID to
     /// another, so every stored UID is asked about exactly once.
-    async fn fetch_flags_windowed(&mut self, stored: &[u32]) -> Result<FetchedFlags, SyncError> {
+    async fn fetch_flags_windowed(
+        &mut self,
+        stored: &[u32],
+        changed_since: Option<u64>,
+    ) -> Result<FetchedFlags, SyncError> {
         let mut sorted = stored.to_vec();
         sorted.sort_unstable();
         let mut fetched = FetchedFlags::default();
@@ -681,7 +684,10 @@ impl FolderSyncer<'_> {
             let (Some(&low), Some(&high)) = (chunk.first(), chunk.last()) else {
                 continue;
             };
-            let part = self.session.uid_fetch_flags(low, high, None).await?;
+            let part = self
+                .session
+                .uid_fetch_flags(low, high, changed_since)
+                .await?;
             fetched.updates.extend(part.updates);
             fetched.skipped.extend(part.skipped);
         }

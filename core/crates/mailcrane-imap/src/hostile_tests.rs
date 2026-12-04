@@ -730,6 +730,206 @@ async fn reading_past_a_buffered_answer_moves_little() {
     assert!(conn.skip_moved < 1 << 20, "moved {}", conn.skip_moved);
 }
 
+// ---- #1497: list items kept, per response and per command --------------
+
+/// `n` space-separated copies of `item`, each preceded by a space.
+fn repeated(item: &str, n: usize) -> String {
+    format!(" {item}").repeat(n)
+}
+
+/// A script of `count` copies of `line`, then two tagged OKs: the first
+/// ends the command under test, the second the next one.
+fn flood(line: &str, count: usize) -> (Session, Arc<AtomicUsize>, usize) {
+    let mut script = Script::new();
+    script
+        .parts
+        .push_back(Part::Bytes(line.repeat(count).into_bytes(), 0));
+    let flood_len = line.len() * count;
+    let (session, read) = script
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    (session, read, flood_len)
+}
+
+/// The command failed with `ResponseTooLarge`, well under the byte budget,
+/// read past the flood and left the session usable.
+async fn refused_and_in_step(
+    mut session: Session,
+    read: &AtomicUsize,
+    flood_len: usize,
+    result: Result<(), ImapError>,
+) {
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(flood_len < Limits::default().max_command_bytes / 8);
+    assert!(read.load(Ordering::Relaxed) >= flood_len, "read past");
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_greeting_with_too_many_capabilities_keeps_none() {
+    // Before any command, so outside any budget: only the per-response
+    // cap guards it. The greeting is read without its code, so the
+    // session asks with `CAPABILITY`, which is refused.
+    let raw = include_str!("../../../../tests/fixtures/imap/capability-over-cap.imap");
+    let mut conn = Connection::new(Box::new(Script::new().text(raw)), Limits::default());
+    match conn.read_response().await {
+        Ok(Response::Untagged(Untagged::Condition { condition, text })) => {
+            assert_eq!(condition, crate::parser::Condition::Ok);
+            assert_eq!(text.code, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    let read = conn.read_response().await;
+    assert!(matches!(read, Err(ImapError::ResponseTooLarge)), "{read:?}");
+}
+
+/// #1507 review: the same greeting through `Session::connect`. Over
+/// STARTTLS, the part before TLS is plain text, so a bare TCP server plays
+/// it: the refusal comes back as `ResponseTooLarge`, with no session and so
+/// no capabilities kept.
+#[tokio::test]
+async fn connect_refuses_a_greeting_with_too_many_capabilities() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let raw = include_str!("../../../../tests/fixtures/imap/capability-over-cap.imap");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        stream.write_all(raw.as_bytes()).await.expect("write");
+        // Read until the client hangs up.
+        let mut sink = [0u8; 1024];
+        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+    let mut config = crate::ImapConfig::new("localhost", port, crate::ImapSecurity::StartTls);
+    config.command_timeout = Duration::from_secs(60);
+    config.connect_timeout = Duration::from_secs(60);
+    let result =
+        Session::connect(&config, "test@example.org", &crate::Secret::new("password")).await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{:?}",
+        result.err()
+    );
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn one_capability_response_over_the_cap_is_refused() {
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    );
+    let (mut session, read, len) = flood(&line, 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn capability_responses_under_the_cap_add_up_to_the_command_total() {
+    // Each line is under the per-response cap; about 5,000 of them pass
+    // the total, from 5 MiB read.
+    let atoms = crate::parser::MAX_CAPABILITIES;
+    let line = format!("* CAPABILITY{}\r\n", repeated("a", atoms));
+    let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn flags_under_the_cap_add_up_to_the_command_total() {
+    let flags = crate::parser::MAX_FLAGS;
+    let line = format!(
+        "* 1 FETCH (UID 1 FLAGS ({}))\r\n",
+        repeated("f", flags).trim_start()
+    );
+    let count = crate::session::MAX_COMMAND_ITEMS / (flags + 1) + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = session.uid_fetch_flags(1, 10, None).await.map(|_| ());
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn search_numbers_add_up_to_the_command_total() {
+    // 30,000 numbers a line, under the 64 KiB line limit.
+    let line = format!("* SEARCH{}\r\n", repeated("1", 30_000));
+    let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 30_000 + 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn vanished_ranges_add_up_to_the_command_total() {
+    let line = format!("* VANISHED {}1\r\n", "1,".repeat(30_000));
+    let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 30_000 + 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn envelope_addresses_add_up_to_the_command_total() {
+    // 3,000 `To` addresses a response (under the node cap), 4 items each.
+    let to = "(NIL NIL \"a\" \"b\")".repeat(3_000);
+    let line =
+        format!("* 1 FETCH (UID 1 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL))\r\n");
+    let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 12_000 + 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn the_largest_real_answers_fit_the_command_total() {
+    // A QRESYNC SELECT's flag changes, the one unwindowed flag answer: as
+    // many FETCH responses as the response cap allows, 20 flags each
+    // (#1497 review).
+    let flags = repeated("$flag", 18);
+    let mut text = String::new();
+    for uid in 1..100_000 {
+        text.push_str(&format!(
+            "* {uid} FETCH (UID {uid} FLAGS (\\Seen \\Answered{flags}))\r\n"
+        ));
+    }
+    let (mut session, _) = Script::new()
+        .text(&text)
+        .text("A0001 OK done\r\n")
+        .session();
+    session.noop().await.expect("fits");
+}
+
+#[tokio::test]
+async fn list_attributes_add_up_to_the_command_total() {
+    let attributes = crate::parser::MAX_LIST_ATTRIBUTES;
+    let line = format!(
+        "* LIST ({}) \"/\" INBOX\r\n",
+        repeated(r"\a", attributes).trim_start()
+    );
+    let count = crate::session::MAX_COMMAND_ITEMS / (attributes + 1) + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn enabled_and_status_codes_add_up_to_the_command_total() {
+    let atoms = crate::parser::MAX_CAPABILITIES;
+    for line in [
+        format!("* ENABLED{}\r\n", repeated("a", atoms)),
+        format!("* OK [CAPABILITY{}] hi\r\n", repeated("a", atoms)),
+    ] {
+        let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
+        let (mut session, read, len) = flood(&line, count);
+        let result = session.noop().await;
+        refused_and_in_step(session, &read, len, result).await;
+    }
+}
+
 /// RFC 9051 §7.4.1: the count only drops through EXPUNGE or VANISHED, so a
 /// lower EXISTS during the scan must not stop it before sequence 1 (#1496).
 #[tokio::test]

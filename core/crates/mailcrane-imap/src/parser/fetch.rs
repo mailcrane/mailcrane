@@ -12,6 +12,9 @@ use super::{Cursor, ParseError, Untagged};
 const MAX_DEPTH: usize = 32;
 /// Most list items and strings accepted in one `FETCH` response.
 const MAX_NODES: usize = 20_000;
+/// Most flags kept from one message's `FLAGS` (#1497). A message with more
+/// is [`Untagged::FetchMalformed`], so it alone is skipped, not the batch.
+pub(crate) const MAX_FLAGS: usize = 4096;
 
 /// One address of an `ENVELOPE` (RFC 9051 §7.5.2). Text is as sent: it can
 /// hold RFC 2047 encoded words.
@@ -286,7 +289,10 @@ impl Cursor<'_> {
                     let Value::List(items) = value else {
                         return Err(self.err());
                     };
-                    let mut flags = Vec::new();
+                    if items.len() > MAX_FLAGS {
+                        return Err(self.err());
+                    }
+                    let mut flags = Vec::with_capacity(items.len());
                     for item in items {
                         match item {
                             Value::Text(t) => flags.push(String::from_utf8_lossy(&t).into_owned()),
