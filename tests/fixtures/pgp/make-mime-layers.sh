@@ -14,7 +14,8 @@ set -euo pipefail
 export GNUPGHOME
 GNUPGHOME="$(mktemp -d)"
 WORK="$(mktemp -d)"
-trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$WORK"' EXIT
+# Set before anything runs: the .entity files below are removed even if a step fails.
+trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$WORK" encrypted.entity signed.entity' EXIT
 
 PY="$(python3 -c "" >/dev/null 2>&1 && echo python3 || echo python)"
 g() { gpg --batch --yes --quiet --utf8-strings --pinentry-mode loopback --trust-model always "$@"; }
@@ -54,7 +55,6 @@ for name in ("encrypted", "signed"):
     at = next(i for i, l in enumerate(lines) if l.startswith(b"Content-Type:"))
     open(name + ".entity", "wb").write(b"\r\n".join(lines[at:]) + b"\r\n\r\n" + body)
 EOF
-trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$WORK" encrypted.entity signed.entity' EXIT
 
 # Someone's old, unsigned ciphertext (encrypted.eml's), wrapped in a new
 # message that alice signs and encrypts: the plaintext inside must not show as

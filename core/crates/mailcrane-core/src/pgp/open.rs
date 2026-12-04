@@ -258,21 +258,35 @@ pub fn open_stored(
             match secret_key(store, kw, &row.fingerprint) {
                 Ok(key) => out.keys.push(key),
                 Err(PgpError::KeysUnavailable) => {
-                    out.missing.get_or_insert(CannotDecrypt::KeysUnavailable);
+                    out.missing = first_reason(out.missing, CannotDecrypt::KeysUnavailable);
                 }
                 Err(PgpError::AuthenticationRequired) => {
-                    out.missing = Some(CannotDecrypt::AuthenticationRequired);
+                    out.missing = first_reason(out.missing, CannotDecrypt::AuthenticationRequired);
                 }
                 Err(e) => {
                     // Error codes only (AGENTS.md §4.4): the error names no key.
                     tracing::warn!(error = %e, "secret key skipped");
-                    out.missing.get_or_insert(CannotDecrypt::KeyDamaged);
+                    out.missing = first_reason(out.missing, CannotDecrypt::KeyDamaged);
                 }
             }
         }
         out
     };
     Ok(open_protected(raw, from, &keys, &mut secrets))
+}
+
+/// Of two reasons keys couldn't be used, the one to give, whatever order the keys came in: the
+/// screen lock first (the user can fix it now), then a platform key that's gone, then a damaged key.
+fn first_reason(have: Option<CannotDecrypt>, new: CannotDecrypt) -> Option<CannotDecrypt> {
+    let rank = |r: CannotDecrypt| match r {
+        CannotDecrypt::AuthenticationRequired => 0,
+        CannotDecrypt::KeysUnavailable => 1,
+        _ => 2,
+    };
+    Some(match have {
+        Some(have) if rank(have) <= rank(new) => have,
+        _ => new,
+    })
 }
 
 struct Walk<'k, 's> {
@@ -335,6 +349,7 @@ impl Walk<'_, '_> {
                             None
                         }
                     },
+                    // A cleartext signature (RFC 9580 §7): dash-escaped text, then the signature.
                     InlineKind::Signed => {
                         match mailcrane_pgp::verify_cleartext(&armored, &self.verifiers.bytes) {
                             Ok(v) => {
@@ -368,10 +383,17 @@ impl Walk<'_, '_> {
                 kind: ContentKind::Entity,
             })
         };
+        let found = protected::protection(&bytes);
         if depth >= MAX_LAYERS {
+            // An encrypted layer past the limit wasn't decrypted: never under a "decrypted" status.
+            if let Ok(Protection::Encrypted(_)) | Err(ProtectionError::Malformed) = found {
+                self.status.signature = Signature::None;
+                self.status.encryption = Encryption::CannotDecrypt(CannotDecrypt::OverLimit);
+                return None;
+            }
             return entity(bytes);
         }
-        match protected::protection(&bytes) {
+        match found {
             Ok(inner @ Protection::Encrypted(_)) => {
                 self.status.signature = Signature::None;
                 self.open(inner, depth + 1)
@@ -407,6 +429,8 @@ impl Walk<'_, '_> {
             },
         }?;
         self.status.encryption = Encryption::Decrypted;
+        // Signed and encrypted in one OpenPGP message (RFC 3156 §6.2): the signature is inside the
+        // encryption, over the plaintext (RFC 9580 §10.3), so it counts for what's shown.
         if !decrypted.signatures().is_empty() {
             let found = self.verifiers.judge(decrypted.signatures());
             self.sign(found);
@@ -443,12 +467,14 @@ impl Walk<'_, '_> {
     }
 }
 
-/// The status of an outer signature and one inside it, on what's shown. A bad outer signature
-/// stays (something was changed). A valid outer one stays unless the inner one is valid too, and
-/// then the sender's key wins. Otherwise the inner one says more about what's shown.
+/// The status of an outer signature and one inside it, on what's shown. A bad signature at either
+/// level wins, the outer one first: something was changed, and that must show. A valid outer one
+/// stays unless the inner one is valid too, and then the sender's key wins. Otherwise the inner one
+/// says more about what's shown.
 fn combined(outer: Signature, inner: Signature) -> Signature {
     match (&outer, &inner) {
         (_, Signature::None) | (Signature::Bad { .. }, _) => outer,
+        (_, Signature::Bad { .. }) => inner,
         (
             Signature::Valid {
                 binding: Binding::OnFileForSender,
@@ -475,6 +501,7 @@ struct Verifiers<'k> {
 impl<'k> Verifiers<'k> {
     fn new(keys: &[PublicKey<'k>], from: &str) -> Self {
         let from = normalise(from);
+        let mut on_file_naming: Vec<&'k [u8]> = Vec::new();
         let mut naming: Vec<&'k [u8]> = Vec::new();
         let mut others: Vec<&'k [u8]> = Vec::new();
         let mut for_sender = Vec::new();
@@ -488,17 +515,20 @@ impl<'k> Verifiers<'k> {
                     .user_ids
                     .iter()
                     .any(|uid| user_id_address(uid).as_deref() == Some(from.as_str()));
-            if names_from {
+            if names_from && key.on_file {
+                on_file_naming.push(key.key);
+                for_sender.push(info.fingerprint);
+            } else if names_from {
                 naming.push(key.key);
-                if key.on_file {
-                    for_sender.push(info.fingerprint);
-                }
             } else {
                 others.push(key.key);
             }
         }
-        let bytes = naming
+        // Past the cap, the keys on file for the sender go first: keys that only claim the From
+        // address (anyone can make one) can't push them out.
+        let bytes = on_file_naming
             .into_iter()
+            .chain(naming)
             .chain(others)
             .take(MAX_VERIFIERS)
             .collect();
@@ -661,8 +691,107 @@ mod tests {
         assert_eq!(combined(on_file.clone(), elsewhere.clone()), on_file);
         assert_eq!(combined(elsewhere.clone(), on_file.clone()), on_file);
         assert_eq!(combined(bad.clone(), on_file.clone()), bad);
+        // A tampered inner part isn't hidden by a valid signature around it.
+        assert_eq!(combined(on_file.clone(), bad.clone()), bad);
+        assert_eq!(combined(elsewhere.clone(), bad.clone()), bad);
+        assert_eq!(combined(unknown.clone(), bad.clone()), bad);
         assert_eq!(combined(unknown.clone(), on_file.clone()), on_file);
         assert_eq!(combined(on_file.clone(), Signature::None), on_file);
+    }
+
+    /// The reason keys couldn't be used doesn't depend on the order the keys came in.
+    #[test]
+    fn the_missing_key_reason_has_a_fixed_priority() {
+        use CannotDecrypt::{
+            AuthenticationRequired as Auth, KeyDamaged as Damaged, KeysUnavailable as Gone,
+        };
+        let over =
+            |reasons: &[CannotDecrypt]| reasons.iter().fold(None, |have, r| first_reason(have, *r));
+        for order in [
+            [Damaged, Gone, Auth],
+            [Auth, Gone, Damaged],
+            [Gone, Damaged, Auth],
+        ] {
+            assert_eq!(over(&order), Some(Auth), "{order:?}");
+        }
+        for order in [[Damaged, Gone], [Gone, Damaged]] {
+            assert_eq!(over(&order), Some(Gone), "{order:?}");
+        }
+    }
+
+    /// The 4th encrypted layer is past [`MAX_LAYERS`]: it isn't decrypted, so the status says it
+    /// couldn't be, never "decrypted", and nothing is shown.
+    #[test]
+    fn an_encrypted_layer_past_the_limit_is_not_shown_as_decrypted() {
+        let path = format!(
+            "{}/../../../tests/fixtures/pgp/encrypted.eml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let still_encrypted = std::fs::read(&path).expect("fixture");
+        let mut asked = 0;
+        let mut secrets = || {
+            asked += 1;
+            Secrets {
+                keys: Vec::new(),
+                missing: None,
+            }
+        };
+        let mut walk = Walk {
+            verifiers: Verifiers::new(&[], ""),
+            secrets: &mut secrets,
+            loaded: None,
+            status: CryptoStatus {
+                encryption: Encryption::Decrypted,
+                signature: Signature::Valid {
+                    fingerprint: "A".into(),
+                    binding: Binding::OnFileForSender,
+                },
+                coverage: Coverage::Whole,
+            },
+        };
+        let shown = walk.inside_decrypted(Zeroizing::new(still_encrypted.clone()), MAX_LAYERS);
+        assert!(shown.is_none(), "the ciphertext isn't shown");
+        assert_eq!(
+            walk.status.encryption,
+            Encryption::CannotDecrypt(CannotDecrypt::OverLimit)
+        );
+        assert_eq!(
+            walk.status.signature,
+            Signature::None,
+            "the outer one signed ciphertext"
+        );
+        // One layer short of the limit, it's opened (and asks for keys).
+        let shown = walk.inside_decrypted(Zeroizing::new(still_encrypted), MAX_LAYERS - 1);
+        assert!(shown.is_none(), "no key here");
+        drop(walk);
+        assert_eq!(asked, 1, "a layer under the limit is tried");
+    }
+
+    /// Past the cap, keys that only claim the From address can't push out the sender's key on file.
+    #[test]
+    fn the_senders_key_on_file_is_never_cut() {
+        let public = |uid: &str| {
+            mailcrane_pgp::generate(uid)
+                .expect("generates")
+                .public_key_bytes()
+                .expect("public")
+        };
+        let on_file = public("Alice <alice@example.org>");
+        let claims = public("Not Alice <alice@example.org>");
+        let mut keys: Vec<PublicKey<'_>> = (0..MAX_VERIFIERS)
+            .map(|_| PublicKey {
+                key: &claims,
+                on_file: false,
+            })
+            .collect();
+        keys.push(PublicKey {
+            key: &on_file,
+            on_file: true,
+        });
+        let v = Verifiers::new(&keys, "alice@example.org");
+        assert_eq!(v.bytes.len(), MAX_VERIFIERS);
+        assert_eq!(v.bytes.first().copied(), Some(on_file.as_slice()));
+        assert_eq!(v.for_sender.len(), 1);
     }
 
     #[test]
