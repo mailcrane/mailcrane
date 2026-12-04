@@ -886,8 +886,9 @@ async fn envelope_addresses_add_up_to_the_command_total() {
 
 #[tokio::test]
 async fn the_largest_real_answers_fit_the_command_total() {
-    // An unwindowed CONDSTORE flag fetch: as many FETCH responses as the
-    // response cap allows, 20 flags each (#1497 review).
+    // A QRESYNC SELECT's flag changes, the one unwindowed flag answer: as
+    // many FETCH responses as the response cap allows, 20 flags each
+    // (#1497 review).
     let flags = repeated("$flag", 18);
     let mut text = String::new();
     for uid in 1..100_000 {
