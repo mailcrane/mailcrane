@@ -95,6 +95,13 @@ fn names_cannot_hide_or_reverse_characters() {
         "日本\u{200C}",
         "日\u{200C}\u{200C}本",
         "a\u{3000}b",
+        // #1411: a joiner only between emoji or letters of one non-Latin
+        // script, the rule the folder list shows by.
+        "\u{E9}\u{200D}\u{E9}",
+        "日\u{200D}\u{628}",
+        "\u{1F469}\u{200D}a",
+        "\u{1F469}\u{200D}\u{200D}\u{1F4BB}",
+        "\u{1F469}\u{200D}",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),
@@ -113,6 +120,11 @@ fn names_cannot_hide_or_reverse_characters() {
         "می\u{200C}خواهم",
         "👩\u{200D}💻 Work",
         "仕事\u{3000}メール",
+        "日\u{200D}本",
+        "\u{430}\u{200D}\u{431}",
+        "\u{915}\u{94D}\u{200D}\u{937}",
+        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+        "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
     ] {
         assert_eq!(
             clean_folder_name(name, Some('/')),

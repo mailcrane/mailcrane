@@ -153,18 +153,12 @@ impl From<RuleAction> for RuleActionInfo {
 /// control or blank as a space, trimmed, on one line.
 fn rule_name(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
-    let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
     let kept: String = chars
         .iter()
         .enumerate()
         .filter(|&(i, &c)| {
             let hidden = mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
-            !hidden
-                || mailcrane_core::folder_admin::joiner_in_word(
-                    at(i.checked_sub(1)),
-                    c,
-                    at(i.checked_add(1)),
-                )
+            !hidden || mailcrane_core::folder_admin::joiner_in_word(&chars, i)
         })
         .map(|(_, &c)| {
             if c.is_control() || (c.is_whitespace() && c != '\u{3000}') {

@@ -35,6 +35,9 @@ pub mod secrets;
 pub mod settings;
 pub mod snooze;
 pub mod store_check;
+// `build.rs` reads the role names with this; compiled here for its tests.
+#[cfg(test)]
+mod strings_reader;
 pub mod sync;
 pub mod threads;
 pub mod trusted_images;

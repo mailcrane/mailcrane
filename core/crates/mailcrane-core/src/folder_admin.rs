@@ -168,12 +168,10 @@ pub fn clean_folder_name(name: &str, delimiter: Option<char>) -> Result<String, 
         return Err(FolderNameError::TooLong);
     }
     let chars: Vec<char> = name.chars().collect();
-    let bad = (0..chars.len()).any(|i| {
-        let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
-        chars.get(i).is_some_and(|&c| {
-            bad_in_name(c) && !joiner_in_word(at(i.checked_sub(1)), c, at(i.checked_add(1)))
-        })
-    });
+    let bad = chars
+        .iter()
+        .enumerate()
+        .any(|(i, &c)| bad_in_name(c) && !joiner_in_word(&chars, i));
     if bad {
         return Err(FolderNameError::BadCharacter);
     }
@@ -200,13 +198,24 @@ fn bad_in_name(c: char) -> bool {
         || (c.is_whitespace() && c != ' ')
 }
 
-/// Whether `c`, between `prev` and `next`, is a zero-width non-joiner or
-/// joiner (U+200C, U+200D) or an ideographic space (U+3000) inside a word
-/// of non-ASCII letters or symbols: Persian and Indic words need the
-/// joiners, emoji sequences such as 👩‍💻 are joined by ZWJ, and an IME types
-/// U+3000 between CJK words (#1399 review). Between ASCII letters, as in
-/// `Rec<U+200C>eipts`, or at either end, it only hides.
-pub fn joiner_in_word(prev: Option<char>, c: char, next: Option<char>) -> bool {
+/// Whether `chars[i]` is a joiner or space that belongs in the word around
+/// it. A zero-width joiner (U+200D) follows the rule the folder list shows
+/// names by ([`mailcrane_mime::is_kept_joiner`], #1411): between two emoji,
+/// as in 👩‍💻, or two letters of one non-Latin script, as Indic words need.
+/// A zero-width non-joiner (U+200C) or an ideographic space (U+3000) is
+/// kept between non-ASCII letters or symbols: Persian words need the
+/// non-joiner, and an IME types U+3000 between CJK words (#1399 review).
+/// Between ASCII letters, as in `Rec<U+200C>eipts`, or at either end, each
+/// only hides.
+pub fn joiner_in_word(chars: &[char], i: usize) -> bool {
+    let Some(&c) = chars.get(i) else {
+        return false;
+    };
+    if c == mailcrane_mime::joiner::ZWJ {
+        return mailcrane_mime::is_kept_joiner(chars, i);
+    }
+    let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+    let next = i.checked_add(1).and_then(|j| chars.get(j)).copied();
     let letter = |x: Option<char>| {
         x.is_some_and(|x| {
             !x.is_ascii()
@@ -216,7 +225,7 @@ pub fn joiner_in_word(prev: Option<char>, c: char, next: Option<char>) -> bool {
                 && !mailcrane_mime::is_invisible(x)
         })
     };
-    matches!(c, '\u{200C}' | '\u{200D}' | '\u{3000}') && letter(prev) && letter(next)
+    matches!(c, '\u{200C}' | '\u{3000}') && letter(prev) && letter(next)
 }
 
 fn delimiter_of(f: &Folder) -> Option<char> {

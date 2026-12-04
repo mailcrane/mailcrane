@@ -151,7 +151,10 @@ pub(crate) fn display_line(text: &str) -> String {
 /// An attachment's file name as the message view shows it (#1373): no
 /// control, bidi or invisible characters
 /// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
-/// same rules as the saved name, so neither can hide the real extension; at
+/// same rules as the saved name, so neither can hide the real extension. The
+/// one exception is a zero-width joiner between two emoji or two letters of
+/// one non-Latin script ([`mailcrane_mime::is_kept_joiner`], the folder
+/// list's rule, #1411), which can't sit next to an ASCII letter or dot; at
 /// most [`MAX_TEXT_CHARS`] chars, cut before the extension so the extension
 /// stays. Unlike the saved name it keeps leading dots and the whole path:
 /// the app checks this name for a risky extension (#1258), and `.html` must
@@ -159,8 +162,11 @@ pub(crate) fn display_line(text: &str) -> String {
 /// its own label for an unnamed attachment.
 fn display_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_control() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c) {
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let hidden =
+            c.is_control() || mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
+        if hidden && !mailcrane_mime::is_kept_joiner(&chars, i) {
             continue;
         }
         if c.is_whitespace() {
@@ -1620,6 +1626,22 @@ b@example.net"
         let shown = display_filename(&long);
         assert_eq!(shown.chars().count(), MAX_TEXT_CHARS);
         assert!(shown.ends_with("a.exe"));
+    }
+
+    #[test]
+    fn display_filename_keeps_an_emoji_joiner_only() {
+        // #1411: the same joiner rule as the folder list.
+        assert_eq!(
+            display_filename("\u{1F469}\u{200D}\u{1F4BB}.pdf"),
+            "\u{1F469}\u{200D}\u{1F4BB}.pdf"
+        );
+        assert_eq!(
+            display_filename("\u{915}\u{94D}\u{200D}\u{937}.pdf"),
+            "\u{915}\u{94D}\u{200D}\u{937}.pdf"
+        );
+        assert_eq!(display_filename("a\u{200D}.exe"), "a.exe");
+        assert_eq!(display_filename("\u{1F469}\u{200D}.exe"), "\u{1F469}.exe");
+        assert_eq!(display_filename("e\u{200D}x\u{200D}e"), "exe");
     }
 
     #[test]
