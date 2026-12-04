@@ -725,10 +725,22 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
         a
     };
     {
-        // Back to schema 44: 0045's columns go.
+        // Back to schema 44: 0045's columns go, and 0046's table and triggers (#1364).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "ALTER TABLE snoozes DROP COLUMN subject;
+            "DROP TRIGGER outbox_deleted_invite_reply_purged;
+             DROP TABLE outbox_deleted;
+             DROP TRIGGER outbox_invite_reply_deleted;
+             CREATE TRIGGER outbox_invite_reply_deleted AFTER DELETE ON outbox
+             BEGIN
+                 UPDATE invite_replies
+                 SET sequence = prev_sequence, partstat = prev_partstat, replied_at = prev_replied_at,
+                     state = 'sent', outbox_id = NULL,
+                     prev_sequence = NULL, prev_partstat = NULL, prev_replied_at = NULL
+                 WHERE outbox_id = old.id AND state <> 'sent' AND prev_sequence IS NOT NULL;
+                 DELETE FROM invite_replies WHERE outbox_id = old.id AND state <> 'sent';
+             END;
+             ALTER TABLE snoozes DROP COLUMN subject;
              ALTER TABLE snoozes DROP COLUMN sender;
              ALTER TABLE snooze_notices DROP COLUMN destination_folder_id;
              PRAGMA user_version = 44;",

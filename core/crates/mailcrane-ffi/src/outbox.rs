@@ -115,9 +115,11 @@ fn record_one(
     outbox::record(&store, id, result, now()).map_err(|_| core::SendError::Storage)
 }
 
+/// Takes a message the send refused for good back out at once, with no
+/// Undo hold (#1364): compose shows the error and keeps the draft.
 fn delete_quietly(db_path: &str, id: OutboxId) {
     if let Ok(store) = Store::open(db_path) {
-        let _ = outbox::delete(&store, id);
+        let _ = store.take_outbox(id);
     }
 }
 
@@ -283,6 +285,14 @@ pub struct OutboxStatus {
     pub next_attempt_at: Option<i64>,
 }
 
+/// Forgets deleted messages whose Undo hold has ended (#1364). A failure
+/// only keeps them a little longer; nothing sends them either way.
+fn purge_deleted(db_path: &str) {
+    if let Ok(store) = Store::open(db_path) {
+        let _ = outbox::purge_deleted(&store, now());
+    }
+}
+
 fn due_ids(db_path: &str, account: AccountId) -> Result<Vec<OutboxId>, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| failed(events::SyncErrorKind::Storage))?;
     Ok(store
@@ -335,6 +345,7 @@ pub(crate) async fn send_outbox_with(
 ) -> Result<OutboxStatus, SyncFailure> {
     let storage = |_| failed(events::SyncErrorKind::Storage);
     crate::secrets::refresh_oauth(db_path, secrets, account).await;
+    purge_deleted(db_path);
     for id in due_ids(db_path, account)? {
         let prepared = match prepare_one(db_path, secrets, id, options) {
             Ok(Some(p)) => p,
@@ -358,10 +369,13 @@ pub(crate) async fn send_outbox_with(
 /// The account's unsent messages (queued, sending, failed), oldest first.
 #[uniffi::export]
 pub fn list_outbox(db_path: String, account_id: i64) -> Result<Vec<OutboxEntry>, OutboxFailure> {
-    let list = open(&db_path)?
+    let store = open(&db_path)?;
+    let now = now();
+    // Deleted messages whose Undo hold has ended go for good (#1364).
+    let _ = outbox::purge_deleted(&store, now);
+    let list = store
         .list_outbox(AccountId(account_id))
         .map_err(|_| OutboxFailure::Storage)?;
-    let now = now();
     Ok(list
         .into_iter()
         .filter_map(|m| {
@@ -448,11 +462,22 @@ pub fn retry_outbox(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure
     Ok(outbox::retry(&open(&db_path)?, OutboxId(outbox_id), now())?)
 }
 
-/// Removes a message from the outbox (not while it's being sent).
+/// Removes a message from the outbox (not while it's being sent). It is
+/// held for `undo_delete_outbox` for a short while, and nothing sends it
+/// (#1364). `NotFound` if it is gone or being sent right now.
 #[uniffi::export]
 pub fn delete_outbox(db_path: String, outbox_id: i64) -> Result<(), OutboxFailure> {
-    outbox::delete(&open(&db_path)?, OutboxId(outbox_id))?;
+    outbox::delete(&open(&db_path)?, OutboxId(outbox_id), now())?;
     Ok(())
+}
+
+/// Undo for `delete_outbox` (#1364): puts the message back exactly as it
+/// was, same id and state. `false` when it is too late (its hold ended) or
+/// it is gone; nothing changed then.
+#[uniffi::export]
+pub fn undo_delete_outbox(db_path: String, outbox_id: i64) -> Result<bool, OutboxFailure> {
+    outbox::undo_delete(&open(&db_path)?, OutboxId(outbox_id), now())
+        .map_err(|_| OutboxFailure::Storage)
 }
 
 /// Takes a message out of the outbox and makes it a draft again. Returns
@@ -472,6 +497,9 @@ impl SyncEngine {
         let account = AccountId(account_id);
         let interrupted = {
             let store = self.open_store()?;
+            // Messages deleted before the app stopped: their delete stands
+            // once the Undo hold has ended (#1364).
+            let _ = outbox::purge_deleted(&store, now());
             store
                 .interrupted_outbox(account)
                 .map_err(|_| failed(events::SyncErrorKind::Storage))?

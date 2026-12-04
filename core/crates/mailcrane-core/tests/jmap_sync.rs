@@ -2095,3 +2095,25 @@ async fn a_first_sync_whose_empty_get_is_refused_takes_the_first_batchs_state() 
         Some("e1".to_owned())
     );
 }
+
+#[tokio::test]
+async fn a_deleted_message_is_not_submitted_over_jmap_while_held() {
+    // #1364: the JMAP send pass skips a message held after Delete; after
+    // Undo it is submitted once.
+    use mailcrane_core::outbox::{delete, enqueue, send_due, undo_delete};
+    let s = sender(&[], &[]).await;
+    let id = enqueue(&s.store, &s.draft("Deleted"), 0, NOW).expect("queued");
+    delete(&s.store, id, NOW).expect("deleted");
+    let report = send_due(&s.store, &s.secrets, s.account, &s.options(), NOW)
+        .await
+        .expect("send pass");
+    assert_eq!((report.sent, report.remaining), (0, 0));
+    assert!(s.server.submissions().is_empty(), "no EmailSubmission");
+
+    assert!(undo_delete(&s.store, id, NOW + 1).expect("undo"));
+    let report = send_due(&s.store, &s.secrets, s.account, &s.options(), NOW + 1)
+        .await
+        .expect("send pass");
+    assert_eq!(report.sent, 1);
+    assert_eq!(s.server.submissions().len(), 1, "submitted once");
+}

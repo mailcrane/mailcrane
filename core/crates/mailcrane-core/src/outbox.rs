@@ -316,6 +316,9 @@ pub async fn send_due(
     now: i64,
 ) -> Result<OutboxReport, StoreError> {
     let mut report = OutboxReport::default();
+    // A failed purge only keeps held messages a little longer; nothing
+    // sends them either way.
+    let _ = purge_deleted(store, now);
     // Scheduled messages the server can hold go to it now (M4-07).
     decide_scheduled(store, secrets, account, options, now).await?;
     for message in store.due_outbox(account, now)? {
@@ -500,9 +503,31 @@ pub fn network_back(store: &Store, now: i64) -> Result<usize, StoreError> {
     store.outbox_due_now_after(&codes, now)
 }
 
-/// Removes a message from the outbox (not while it's being sent).
-pub fn delete(store: &Store, id: OutboxId) -> Result<OutboxMessage, OutboxError> {
-    store.take_outbox(id)?.ok_or(OutboxError::NotFound)
+/// How long a deleted message is held for Undo (#1364), in seconds. The
+/// app offers Undo for 5 s on a monotonic clock; this margin covers a wall
+/// clock moved forward during the window, so a visible Undo never finds
+/// the message purged already.
+pub const DELETE_HOLD_SECS: i64 = 30;
+
+/// Removes a message from the outbox (not while it's being sent), held for
+/// [`undo_delete`] for [`DELETE_HOLD_SECS`]: nothing sends it meanwhile
+/// (#1364). Returns it as it was.
+pub fn delete(store: &Store, id: OutboxId, now: i64) -> Result<OutboxMessage, OutboxError> {
+    store.hold_outbox(id, now)?.ok_or(OutboxError::NotFound)
+}
+
+/// Undo for [`delete`]: puts message `id` back in the outbox exactly as it
+/// was, same id and state; a sent message whose Sent copy failed comes back
+/// sent and is never sent again. Returns `false` (nothing changed) when its
+/// hold has ended or it is gone.
+pub fn undo_delete(store: &Store, id: OutboxId, now: i64) -> Result<bool, StoreError> {
+    store.restore_outbox(id, now, DELETE_HOLD_SECS)
+}
+
+/// Forgets the deleted messages whose hold has ended: their delete stands.
+/// Runs on each list, each send pass and at start-up (#1364).
+pub fn purge_deleted(store: &Store, now: i64) -> Result<usize, StoreError> {
+    store.purge_deleted_outbox(now.saturating_sub(DELETE_HOLD_SECS))
 }
 
 /// Takes a message out of the outbox and makes it a draft again, to edit

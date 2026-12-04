@@ -125,6 +125,15 @@ impl Store {
               WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3)",
             k,
         )?;
+        // One deleted and held for its Undo (#1364) is let go now: its purge
+        // trigger puts back the answer sent before it, and an Undo can't
+        // bring back a second answer to go with the new one.
+        tx.execute(
+            "DELETE FROM outbox_deleted WHERE id = \
+             (SELECT outbox_id FROM invite_replies \
+              WHERE account_id = ?1 AND ical_uid = ?2 AND recurrence_id = ?3)",
+            k,
+        )?;
         // The answer already sent, kept while the new one hasn't gone.
         let prev: Option<(i64, String, i64)> = tx
             .query_row(

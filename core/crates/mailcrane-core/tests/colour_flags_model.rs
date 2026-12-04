@@ -569,6 +569,8 @@ impl Harness {
                  ALTER TABLE outbox DROP COLUMN draft_server_uid;
                  DROP TRIGGER messages_hidden_orphaned;
                  DROP TRIGGER outbox_invite_reply_state;
+                 DROP TRIGGER outbox_deleted_invite_reply_purged;
+                 DROP TABLE outbox_deleted;
                  DROP TRIGGER outbox_invite_reply_deleted;
                  DROP TABLE invite_replies;
                  DROP TABLE snooze_notices;

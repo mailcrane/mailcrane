@@ -207,3 +207,42 @@ async fn outbox_entries_can_be_edited_or_deleted() {
         .expect("list")
         .is_empty());
 }
+
+#[tokio::test]
+async fn a_deleted_entry_is_not_sent_and_undo_brings_it_back_as_it_was() {
+    // #1364: Delete holds the message; Undo puts back the same entry.
+    let s = setup(&[]).await;
+    s.smtp.set_down(true);
+    for subject in ["Keep me", "Other"] {
+        send_via_outbox_with(&s.db_path, &s.secrets, draft(&s, subject), &options(&s))
+            .await
+            .expect("queued");
+    }
+    let before = list_outbox(s.db_path.clone(), s.account).expect("list");
+    let id = before[0].id;
+    assert_eq!(delete_outbox(s.db_path.clone(), id), Ok(()));
+    let held = list_outbox(s.db_path.clone(), s.account).expect("list");
+    assert_eq!(
+        held.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [before[1].id]
+    );
+
+    // Due now and the server back: only the other message goes.
+    let store = Store::open(&s.db_path).expect("store");
+    store
+        .outbox_retry_at(OutboxId(before[1].id), 1, 0, "network")
+        .expect("due");
+    s.smtp.set_down(false);
+    send_outbox_with(&s.db_path, &s.secrets, AccountId(s.account), &options(&s))
+        .await
+        .expect("send pass");
+    let sent = s.smtp.sent().await;
+    assert_eq!(sent.len(), 1);
+    assert!(String::from_utf8_lossy(&sent[0].data).contains("Subject: Other"));
+
+    assert_eq!(undo_delete_outbox(s.db_path.clone(), id), Ok(true));
+    let after = list_outbox(s.db_path.clone(), s.account).expect("list");
+    assert_eq!(after.first(), before.first(), "the same entry, same id");
+    assert_eq!(undo_delete_outbox(s.db_path.clone(), id), Ok(false));
+    assert_eq!(undo_delete_outbox(s.db_path.clone(), 999), Ok(false));
+}
