@@ -729,3 +729,138 @@ async fn reading_past_a_buffered_answer_moves_little() {
     // hundreds of MiB here.
     assert!(conn.skip_moved < 1 << 20, "moved {}", conn.skip_moved);
 }
+
+// ---- #1497: list items kept, per response and per command --------------
+
+/// `n` space-separated copies of `item`, each preceded by a space.
+fn repeated(item: &str, n: usize) -> String {
+    format!(" {item}").repeat(n)
+}
+
+/// A script of `count` copies of `line`, then two tagged OKs: the first
+/// ends the command under test, the second the next one.
+fn flood(line: &str, count: usize) -> (Session, Arc<AtomicUsize>, usize) {
+    let mut script = Script::new();
+    script
+        .parts
+        .push_back(Part::Bytes(line.repeat(count).into_bytes(), 0));
+    let flood_len = line.len() * count;
+    let (session, read) = script
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session();
+    (session, read, flood_len)
+}
+
+/// The command failed with `ResponseTooLarge`, well under the byte budget,
+/// read past the flood and left the session usable.
+async fn refused_and_in_step(
+    mut session: Session,
+    read: &AtomicUsize,
+    flood_len: usize,
+    result: Result<(), ImapError>,
+) {
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(flood_len < Limits::default().max_command_bytes / 8);
+    assert!(read.load(Ordering::Relaxed) >= flood_len, "read past");
+    assert!(!session.is_poisoned());
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_greeting_with_too_many_capabilities_is_refused() {
+    // Before any command, so outside any budget: only the per-response
+    // cap guards it.
+    let greeting = format!(
+        "* OK [CAPABILITY IMAP4rev1{}] hi\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES)
+    );
+    let mut conn = Connection::new(Box::new(Script::new().text(&greeting)), Limits::default());
+    let read = conn.read_response().await;
+    assert!(matches!(read, Err(ImapError::ResponseTooLarge)), "{read:?}");
+}
+
+#[tokio::test]
+async fn one_capability_response_over_the_cap_is_refused() {
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    );
+    let (mut session, read, len) = flood(&line, 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn capability_responses_under_the_cap_add_up_to_the_command_total() {
+    // Each line is under the per-response cap; about 2,000 of them hold
+    // a million atoms, from 2 MiB read.
+    let atoms = crate::parser::MAX_CAPABILITIES;
+    let line = format!("* CAPABILITY{}\r\n", repeated("a", atoms));
+    let count = 1_000_000 / (atoms + 1) + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn flags_under_the_cap_add_up_to_the_command_total() {
+    let flags = crate::parser::MAX_FLAGS;
+    let line = format!(
+        "* 1 FETCH (UID 1 FLAGS ({}))\r\n",
+        repeated("f", flags).trim_start()
+    );
+    let count = 1_000_000 / (flags + 1) + 1;
+    let (mut session, read, len) = flood(&line, count);
+    let result = session.uid_fetch_flags(1, 10, None).await.map(|_| ());
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn search_numbers_add_up_to_the_command_total() {
+    // 30,000 numbers a line, under the 64 KiB line limit.
+    let line = format!("* SEARCH{}\r\n", repeated("1", 30_000));
+    let (mut session, read, len) = flood(&line, 1_000_000 / 30_000 + 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn vanished_ranges_add_up_to_the_command_total() {
+    let line = format!("* VANISHED {}1\r\n", "1,".repeat(30_000));
+    let (mut session, read, len) = flood(&line, 1_000_000 / 30_000 + 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn envelope_addresses_add_up_to_the_command_total() {
+    // 3,000 `To` addresses a response (under the node cap), 4 items each.
+    let to = "(NIL NIL \"a\" \"b\")".repeat(3_000);
+    let line =
+        format!("* 1 FETCH (UID 1 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL))\r\n");
+    let (mut session, read, len) = flood(&line, 1_000_000 / 12_000 + 1);
+    let result = session.noop().await;
+    refused_and_in_step(session, &read, len, result).await;
+}
+
+#[tokio::test]
+async fn the_largest_real_answers_fit_the_command_total() {
+    // A 4,096-UID SEARCH window, and a FLAGS fetch of 100,000 messages
+    // (the response cap, less the window) with four flags each.
+    let uids: String = (1..=4096).map(|n| format!(" {n}")).collect();
+    let mut text = format!("* SEARCH{uids}\r\n");
+    for uid in 1..=95_000 {
+        text.push_str(&format!(
+            "* {uid} FETCH (UID {uid} FLAGS (\\Seen \\Answered $label1 $Forwarded))\r\n"
+        ));
+    }
+    let (mut session, _) = Script::new()
+        .text(&text)
+        .text("A0001 OK done\r\n")
+        .session();
+    session.noop().await.expect("fits");
+}

@@ -10,6 +10,8 @@
 use std::fmt;
 
 mod fetch;
+#[cfg(test)]
+pub(crate) use fetch::MAX_FLAGS;
 pub use fetch::{Envelope, EnvelopeAddress, FetchData};
 
 /// Size limits applied while reading responses.
@@ -37,6 +39,15 @@ impl Default for Limits {
     }
 }
 
+/// Most atoms kept from one `CAPABILITY` or `ENABLED` response, or one
+/// `[CAPABILITY ...]` response code (#1497). Real servers send a few dozen;
+/// each atom costs a `String` (about 20 times its 2 raw bytes), so a
+/// response with more is refused as [`ParseError::TooLarge`].
+pub const MAX_CAPABILITIES: usize = 512;
+/// Most attributes kept from one `LIST` response (#1497). Real servers send
+/// a handful; a response with more is refused as [`ParseError::TooLarge`].
+pub const MAX_LIST_ATTRIBUTES: usize = 4096;
+
 /// Why bytes could not be parsed as a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
@@ -46,7 +57,9 @@ pub enum ParseError {
     /// A line is longer than [`Limits::max_line`].
     #[error("response line too long")]
     LineTooLong,
-    /// A literal or the whole response is over the limit.
+    /// A literal or the whole response is over the limit, or the response
+    /// holds more list items than [`MAX_CAPABILITIES`] or
+    /// [`MAX_LIST_ATTRIBUTES`] allow (#1497).
     #[error("response too large")]
     TooLarge,
     /// The bytes are not a valid response; `offset` is where it went wrong.
@@ -516,13 +529,13 @@ impl Cursor<'_> {
         match upper.as_str() {
             // RFC 9051 §7.2.2
             "CAPABILITY" => {
-                let caps = self.atom_list()?;
+                let caps = self.atom_list(MAX_CAPABILITIES)?;
                 self.crlf()?;
                 Ok(Untagged::Capability(caps))
             }
             // RFC 5161 §3.2
             "ENABLED" => {
-                let caps = self.atom_list()?;
+                let caps = self.atom_list(MAX_CAPABILITIES)?;
                 self.crlf()?;
                 Ok(Untagged::Enabled(caps))
             }
@@ -545,13 +558,17 @@ impl Cursor<'_> {
         }
     }
 
-    /// Zero or more space-separated atoms up to the end of the line.
-    /// Tolerates a trailing space.
-    fn atom_list(&mut self) -> Result<Vec<String>, ParseError> {
+    /// Zero or more space-separated atoms up to the end of the line, at most
+    /// `cap` of them ([`ParseError::TooLarge`] past it, #1497). Tolerates a
+    /// trailing space.
+    fn atom_list(&mut self, cap: usize) -> Result<Vec<String>, ParseError> {
         let mut out = Vec::new();
         while self.eat(b' ') {
             if self.at_eol() {
                 break;
+            }
+            if out.len() >= cap {
+                return Err(ParseError::TooLarge);
             }
             out.push(self.atom()?);
         }
@@ -585,6 +602,9 @@ impl Cursor<'_> {
                 while self.eat(b' ') {
                     if self.peek() == Some(b']') {
                         break;
+                    }
+                    if caps.len() >= MAX_CAPABILITIES {
+                        return Err(ParseError::TooLarge);
                     }
                     caps.push(self.atom()?);
                 }
@@ -667,6 +687,9 @@ impl Cursor<'_> {
             }
             if !attributes.is_empty() {
                 self.expect(b' ')?;
+            }
+            if attributes.len() >= MAX_LIST_ATTRIBUTES {
+                return Err(ParseError::TooLarge);
             }
             let backslash = self.eat(b'\\');
             let atom = self.atom()?;
