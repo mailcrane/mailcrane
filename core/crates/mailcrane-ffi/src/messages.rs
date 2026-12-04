@@ -834,6 +834,12 @@ fn get_message_with(
                 address: o.address,
                 domain: o.domain,
             });
+            if !matches!(protected.body, ProtectedBody::Unprotected) {
+                // A decrypted body never loads images without the tap (`protected_body`), so
+                // neither the trust nor the offer applies to it.
+                detail.images_allowed = false;
+                detail.image_trust_offer = None;
+            }
             // The card is extra: if it can't be read the message still opens,
             // without it.
             if let Some(invite) = parsed.invite {
@@ -884,11 +890,10 @@ struct Protected<'a> {
 }
 
 enum ProtectedBody<'a> {
-    /// Not encrypted (only signed, or its protection couldn't be read): the stored message, as
-    /// usual. Nothing in it is secret, so there's nothing for unprotected parts to exfiltrate.
+    /// Nothing decrypted (only signed, not decrypted, or its protection couldn't be read): the
+    /// stored message, as usual. Nothing in it was decrypted, so there's nothing for unprotected
+    /// parts to exfiltrate, and ciphertext the app can't open stays there to copy elsewhere.
     Unprotected,
-    /// Encrypted and not decrypted: nothing is shown, only the outer headers.
-    Hidden,
     /// The decrypted part, a MIME entity.
     Entity(&'a [u8]),
     /// The decrypted text of an inline block, shown as plain text only.
@@ -908,12 +913,11 @@ impl<'a> Protected<'a> {
         let whole = opened.status.coverage == pgp::Coverage::Whole;
         let decrypted = opened.status.encryption == pgp::Encryption::Decrypted;
         let body = match (&opened.content, opened.status.encryption) {
-            (_, pgp::Encryption::CannotDecrypt(_)) => ProtectedBody::Hidden,
             (Some(c), pgp::Encryption::Decrypted) if c.kind == pgp::ContentKind::Entity => {
                 ProtectedBody::Entity(&c.bytes)
             }
             (Some(c), pgp::Encryption::Decrypted) => ProtectedBody::Text(&c.bytes),
-            // Only signed: shown as received (see `get_message`).
+            // Only signed, or not decrypted: shown as received (see `get_message`).
             _ => ProtectedBody::Unprotected,
         };
         let entity = match body {
@@ -930,7 +934,7 @@ impl<'a> Protected<'a> {
 }
 
 /// The body of an encrypted message: the decrypted part alone, never the unprotected parts beside
-/// it (EFAIL), or nothing. A trusted sender's images aren't let in without the tap here: the trust
+/// it (EFAIL). A trusted sender's images aren't let in without the tap here: the trust
 /// is in the outer, unprotected headers.
 fn protected_body(
     body: ProtectedBody<'_>,
@@ -944,7 +948,7 @@ fn protected_body(
         (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => MessageBody::Plain {
             text: plain_text(&String::from_utf8_lossy(bytes)),
         },
-        (ProtectedBody::Hidden | ProtectedBody::Unprotected, _) => MessageBody::Plain {
+        (ProtectedBody::Unprotected, _) => MessageBody::Plain {
             text: String::new(),
         },
     }
@@ -1040,11 +1044,9 @@ fn get_inline_part_with(
         Some((Some(c), pgp::Encryption::Decrypted)) if c.kind == pgp::ContentKind::Entity => {
             &c.bytes
         }
-        // Inline text or nothing decrypted: no parts are shown.
-        Some((_, pgp::Encryption::Decrypted | pgp::Encryption::CannotDecrypt(_))) => {
-            return Ok(None)
-        }
-        // Not encrypted: shown as received.
+        // Inline text: no parts are shown.
+        Some((_, pgp::Encryption::Decrypted)) => return Ok(None),
+        // Nothing decrypted: shown as received.
         _ => &raw,
     };
     let part = mailcrane_mime::inline_part(source, content_id).unwrap_or(None);
@@ -2249,7 +2251,7 @@ b@example.net"
     }
 
     #[test]
-    fn an_encrypted_message_that_cannot_be_decrypted_shows_only_its_headers() {
+    fn an_encrypted_message_that_cannot_be_decrypted_is_shown_as_received() {
         use crate::crypto_status::{CannotDecryptReason, CryptoEncryption};
         let (_dir, path, folder) = setup();
         let kw = with_alice_key(&path, true);
@@ -2265,12 +2267,14 @@ b@example.net"
                 reason: CannotDecryptReason::NoSecretKey
             })
         );
+        // As before decryption: the ciphertext, to copy into another app.
         assert_eq!(
             m.body,
-            MessageBody::Plain {
-                text: String::new()
-            }
+            get_message_with(&path, id, false, None)
+                .expect("message")
+                .body
         );
+        assert!(!format!("{:?}", m.body).contains("canary-"));
         assert_eq!(m.from.email, "alice@example.org");
     }
 
