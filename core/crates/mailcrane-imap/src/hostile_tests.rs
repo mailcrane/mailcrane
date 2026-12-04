@@ -1,8 +1,10 @@
 //! A hostile or odd server (#1285, #1286, #1287). The server's output is
 //! scripted in advance, since the tags are known (`A0001`, `A0002`, ...);
 //! large literals are generated as they are read, and the bytes the session
-//! read are counted, so a test can tell what was buffered.
+//! read are counted, so a test can tell what was buffered, and what the
+//! session wrote is recorded, so a test can tell what was sent (#1511).
 
+use crate::command::Arg;
 use crate::connection::Connection;
 use crate::parser::{Limits, Response, StatusKind, Untagged};
 use crate::{ImapError, Session, PREFETCH_MAX_OCTETS};
@@ -10,7 +12,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -23,10 +25,11 @@ enum Part {
 }
 
 /// The server's whole output, then end of stream. What the client writes is
-/// accepted and dropped.
+/// accepted and recorded in `written`.
 struct Script {
     parts: VecDeque<Part>,
     read: Arc<AtomicUsize>,
+    written: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Script {
@@ -34,6 +37,7 @@ impl Script {
         Self {
             parts: VecDeque::new(),
             read: Arc::new(AtomicUsize::new(0)),
+            written: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -70,6 +74,15 @@ impl Script {
             limits,
         );
         (session, read)
+    }
+
+    /// The session over this script with these capabilities and command
+    /// timeout, and what it writes.
+    fn session_as(self, caps: &[&str], timeout: Duration) -> (Session, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::clone(&self.written);
+        let session =
+            Session::from_io_with_limits(Box::new(self), caps, timeout, Limits::default());
+        (session, written)
     }
 }
 
@@ -115,6 +128,9 @@ impl AsyncWrite for Script {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Ok(mut written) = self.written.lock() {
+            written.extend_from_slice(buf);
+        }
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -125,6 +141,15 @@ impl AsyncWrite for Script {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+/// `UID SEARCH ALL`: a read-only command, so an answer over a limit that
+/// was read past keeps the session (#1512).
+async fn search(session: &mut Session) -> Result<(), ImapError> {
+    session
+        .run_command("UID", &[Arg::Raw("SEARCH"), Arg::Raw("ALL")])
+        .await
+        .map(|_| ())
 }
 
 // ---- #1286: a byte budget per command ----------------------------------
@@ -141,7 +166,7 @@ async fn whole_bodies_past_the_command_budget_fail_and_the_rest_is_read_past() {
         .text("A0002 OK done\r\n")
         .session();
     assert!(matches!(
-        session.noop().await,
+        session.uid_fetch_flags(1, 10, None).await,
         Err(ImapError::ResponseTooLarge)
     ));
     // The second body is refused as soon as its size is announced; it and
@@ -635,13 +660,14 @@ fn past_the_frame_cap(first: &str, unit: &str, total: usize) -> Script {
     script
 }
 
-/// Runs `script` on its own thread: NOOP, then NOOP again. Gives the two
+/// Runs `script` on its own thread: `UID SEARCH` (whose over-cap answer
+/// keeps the session, #1512), then NOOP. Gives the two
 /// results and whether the session was poisoned in between, or `None` if it
 /// took over 30 s (a skip that never yields can't be stopped by a tokio
 /// timeout, so the test waits on a channel instead). A linear skip takes
 /// well under a second even in a debug build; the old one took hours.
 #[allow(clippy::type_complexity)]
-fn two_noops_in_time(
+fn search_then_noop_in_time(
     script: Script,
     limits: Limits,
 ) -> Option<(Result<(), ImapError>, bool, Result<(), ImapError>)> {
@@ -653,7 +679,7 @@ fn two_noops_in_time(
             .expect("runtime");
         let out = runtime.block_on(async {
             let (mut session, _) = script.session_with(limits);
-            let first = session.noop().await;
+            let first = search(&mut session).await;
             let poisoned = session.is_poisoned();
             (first, poisoned, session.noop().await)
         });
@@ -669,7 +695,8 @@ fn millions_of_empty_literals_past_the_cap_are_read_past_quickly() {
     let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 4 * 1024 * 1024 + 4096)
         .text("A0001 OK done\r\n")
         .text("A0002 OK done\r\n");
-    let (first, poisoned, second) = two_noops_in_time(script, SKIP_LIMITS).expect("done in time");
+    let (first, poisoned, second) =
+        search_then_noop_in_time(script, SKIP_LIMITS).expect("done in time");
     assert!(
         matches!(first, Err(ImapError::ResponseTooLarge)),
         "{first:?}"
@@ -684,7 +711,8 @@ fn one_byte_literals_past_the_cap_are_read_past_quickly() {
     let script = past_the_frame_cap("{1}\r\n", "X {1}\r\n", 4 * 1024 * 1024 + 4096)
         .text("A0001 OK done\r\n")
         .text("A0002 OK done\r\n");
-    let (first, poisoned, second) = two_noops_in_time(script, SKIP_LIMITS).expect("done in time");
+    let (first, poisoned, second) =
+        search_then_noop_in_time(script, SKIP_LIMITS).expect("done in time");
     assert!(
         matches!(first, Err(ImapError::ResponseTooLarge)),
         "{first:?}"
@@ -827,7 +855,7 @@ async fn one_capability_response_over_the_cap_is_refused() {
         repeated("a", crate::parser::MAX_CAPABILITIES + 1)
     );
     let (mut session, read, len) = flood(&line, 1);
-    let result = session.noop().await;
+    let result = search(&mut session).await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
@@ -839,7 +867,7 @@ async fn capability_responses_under_the_cap_add_up_to_the_command_total() {
     let line = format!("* CAPABILITY{}\r\n", repeated("a", atoms));
     let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
     let (mut session, read, len) = flood(&line, count);
-    let result = session.noop().await;
+    let result = search(&mut session).await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
@@ -861,7 +889,7 @@ async fn search_numbers_add_up_to_the_command_total() {
     // 30,000 numbers a line, under the 64 KiB line limit.
     let line = format!("* SEARCH{}\r\n", repeated("1", 30_000));
     let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 30_000 + 1);
-    let result = session.noop().await;
+    let result = search(&mut session).await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
@@ -869,7 +897,7 @@ async fn search_numbers_add_up_to_the_command_total() {
 async fn vanished_ranges_add_up_to_the_command_total() {
     let line = format!("* VANISHED {}1\r\n", "1,".repeat(30_000));
     let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 30_000 + 1);
-    let result = session.noop().await;
+    let result = search(&mut session).await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
@@ -880,7 +908,7 @@ async fn envelope_addresses_add_up_to_the_command_total() {
     let line =
         format!("* 1 FETCH (UID 1 ENVELOPE (NIL NIL NIL NIL NIL ({to}) NIL NIL NIL NIL))\r\n");
     let (mut session, read, len) = flood(&line, crate::session::MAX_COMMAND_ITEMS / 12_000 + 1);
-    let result = session.noop().await;
+    let result = search(&mut session).await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
@@ -912,7 +940,7 @@ async fn list_attributes_add_up_to_the_command_total() {
     );
     let count = crate::session::MAX_COMMAND_ITEMS / (attributes + 1) + 1;
     let (mut session, read, len) = flood(&line, count);
-    let result = session.noop().await;
+    let result = search(&mut session).await;
     refused_and_in_step(session, &read, len, result).await;
 }
 
@@ -925,7 +953,7 @@ async fn enabled_and_status_codes_add_up_to_the_command_total() {
     ] {
         let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
         let (mut session, read, len) = flood(&line, count);
-        let result = session.noop().await;
+        let result = search(&mut session).await;
         refused_and_in_step(session, &read, len, result).await;
     }
 }
@@ -949,4 +977,503 @@ async fn a_lower_exists_mid_scan_still_scans_down_to_the_first_message() {
             .expect("scanned");
         assert_eq!(uids, [5000, 4999, 3, 2], "EXISTS {exists}");
     }
+}
+
+// ---- #1511: over a cap while the server waits for our continuation -----
+
+/// What the session wrote, as text.
+fn sent(written: &Mutex<Vec<u8>>) -> String {
+    String::from_utf8_lossy(&written.lock().expect("lock")).into_owned()
+}
+
+/// A command timeout far longer than any of these tests should take: a
+/// session that waited for a tagged reply the server never sends (it waits
+/// for our data) would time out instead of failing at once.
+const LONG_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The session failed with `ResponseTooLarge` well before the timeout, is
+/// poisoned, wrote only `first_line`, and sends nothing more.
+async fn poisoned_after_first_line(
+    session: &mut Session,
+    written: &Mutex<Vec<u8>>,
+    started: Instant,
+    error: Option<ImapError>,
+    first_line: &str,
+) {
+    assert!(
+        matches!(error, Some(ImapError::ResponseTooLarge)),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "no timeout wait"
+    );
+    assert!(session.is_poisoned());
+    assert_eq!(sent(written), first_line, "nothing after the first line");
+    // RFC 9051 §7.5: the server still waits for the rest of the command;
+    // nothing more is ever sent on this connection.
+    assert!(matches!(
+        session.noop().await,
+        Err(ImapError::ConnectionClosed)
+    ));
+    assert_eq!(sent(written), first_line, "the next command wrote nothing");
+}
+
+#[tokio::test]
+async fn authenticate_plain_over_a_cap_before_the_continuation_sends_no_credentials() {
+    let raw = include_str!(
+        "../../../../tests/fixtures/imap/authenticate-over-cap-before-continuation.imap"
+    );
+    let (mut session, written) = Script::new()
+        .text(raw)
+        .session_as(&["IMAP4rev1", "AUTH=PLAIN"], LONG_TIMEOUT);
+    let started = Instant::now();
+    let auth = crate::ImapAuth::Password(crate::Secret::new("password"));
+    let result = session.login("user@example.org", &auth).await;
+    poisoned_after_first_line(
+        &mut session,
+        &written,
+        started,
+        result.err().map(|f| f.error),
+        "A0001 AUTHENTICATE PLAIN\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn authenticate_xoauth2_over_the_item_cap_before_the_continuation_sends_no_token() {
+    let atoms = crate::parser::MAX_CAPABILITIES;
+    let line = format!("* CAPABILITY{}\r\n", repeated("a", atoms));
+    let count = crate::session::MAX_COMMAND_ITEMS / (atoms + 1) + 1;
+    let (mut session, written) = Script::new()
+        .text(&line.repeat(count))
+        .text("+ \r\n")
+        .text("A0001 OK done\r\n")
+        .session_as(&["IMAP4rev1", "AUTH=XOAUTH2"], LONG_TIMEOUT);
+    let started = Instant::now();
+    let auth = crate::ImapAuth::XOAuth2(crate::Secret::new("token"));
+    let result = session.login("user@example.org", &auth).await;
+    poisoned_after_first_line(
+        &mut session,
+        &written,
+        started,
+        result.err().map(|f| f.error),
+        "A0001 AUTHENTICATE XOAUTH2\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn xoauth2_never_sends_its_empty_line_after_a_cap_error() {
+    // The token goes after the first `+`; an error challenge would be a
+    // second `+`, answered with an empty line. A flood before it ends the
+    // session with the empty line unsent.
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    );
+    let (mut session, written) = Script::new()
+        .text("+ \r\n")
+        .text(&line)
+        .text("+ eyJzdGF0dXMiOiI0MDEifQ==\r\n")
+        .text("A0001 NO denied\r\n")
+        .session_as(&["IMAP4rev1", "AUTH=XOAUTH2"], LONG_TIMEOUT);
+    let auth = crate::ImapAuth::XOAuth2(crate::Secret::new("token"));
+    let result = session.login("user@example.org", &auth).await;
+    assert!(
+        matches!(&result, Err(f) if matches!(f.error, ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(session.is_poisoned());
+    let text = sent(&written);
+    let lines: Vec<&str> = text.split_inclusive("\r\n").collect();
+    assert_eq!(lines.len(), 2, "the command and the token only: {lines:?}");
+    assert_eq!(lines.first(), Some(&"A0001 AUTHENTICATE XOAUTH2\r\n"));
+}
+
+#[tokio::test]
+async fn append_over_a_cap_before_the_continuation_sends_no_message_byte() {
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    );
+    let message = b"Subject: hi\r\n\r\nbody\r\n";
+    let (mut session, written) = Script::new()
+        .text(&line)
+        .text("+ go ahead\r\n")
+        .text("A0001 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let started = Instant::now();
+    let result = session
+        .append("Drafts", crate::AppendFlags::Draft, message)
+        .await;
+    let error = match result {
+        Err(crate::ChangeError::Imap(e)) => Some(e),
+        other => panic!("{other:?}"),
+    };
+    let first = format!(
+        "A0001 APPEND Drafts (\\Seen \\Draft) {{{}}}\r\n",
+        message.len()
+    );
+    poisoned_after_first_line(&mut session, &written, started, error, &first).await;
+}
+
+#[tokio::test]
+async fn a_literal_argument_over_a_cap_before_the_continuation_is_never_sent() {
+    // RFC 9051 §4.3: a non-ASCII password or folder name goes as a
+    // synchronizing literal, sent only after the server's `+`.
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    );
+    let script = || {
+        Script::new()
+            .text(&line)
+            .text("+ go ahead\r\n")
+            .text("A0001 OK done\r\n")
+    };
+
+    let (mut session, written) = script().session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let started = Instant::now();
+    let auth = crate::ImapAuth::Password(crate::Secret::new("pässword"));
+    let result = session.login("user@example.org", &auth).await;
+    let first = format!("A0001 LOGIN user@example.org {{{}}}\r\n", "pässword".len());
+    poisoned_after_first_line(
+        &mut session,
+        &written,
+        started,
+        result.err().map(|f| f.error),
+        &first,
+    )
+    .await;
+
+    let (mut session, written) = script().session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let started = Instant::now();
+    let result = session.create_folder("Entwürfe").await;
+    let error = match result {
+        Err(crate::ChangeError::Imap(e)) => Some(e),
+        other => panic!("{other:?}"),
+    };
+    let first = format!("A0001 CREATE {{{}}}\r\n", "Entwürfe".len());
+    poisoned_after_first_line(&mut session, &written, started, error, &first).await;
+}
+
+#[tokio::test]
+async fn the_tagged_refusal_after_a_flood_before_the_continuation_still_poisons() {
+    // The flood is followed by `NO` and no `+`: reading stopped at the cap,
+    // so the refusal is never seen.
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    );
+    let (mut session, written) = Script::new()
+        .text(&line)
+        .text("A0001 NO no\r\n")
+        .session_as(&["IMAP4rev1", "AUTH=PLAIN"], LONG_TIMEOUT);
+    let started = Instant::now();
+    let auth = crate::ImapAuth::Password(crate::Secret::new("password"));
+    let result = session.login("user@example.org", &auth).await;
+    poisoned_after_first_line(
+        &mut session,
+        &written,
+        started,
+        result.err().map(|f| f.error),
+        "A0001 AUTHENTICATE PLAIN\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_continuation_past_the_response_cap_still_poisons() {
+    // The cap keeps `MAX_COMMAND_RESPONSES` untagged responses: a `+` right
+    // after them is read and the exchange goes on; one more response before
+    // it, and the cap fires first.
+    let max = crate::session::MAX_COMMAND_RESPONSES;
+    for (count, over) in [(max, false), (max + 1, true)] {
+        let (mut session, written) = Script::new()
+            .text(&"* 1 EXISTS\r\n".repeat(count))
+            .text("+ \r\n")
+            .text("A0001 OK [CAPABILITY IMAP4rev1] done\r\n")
+            .session_as(&["IMAP4rev1", "AUTH=PLAIN"], LONG_TIMEOUT);
+        let auth = crate::ImapAuth::Password(crate::Secret::new("password"));
+        let result = session.login("user@example.org", &auth).await;
+        if over {
+            assert!(
+                matches!(&result, Err(f) if matches!(f.error, ImapError::ResponseTooLarge)),
+                "{result:?}"
+            );
+            assert!(session.is_poisoned());
+            assert_eq!(sent(&written), "A0001 AUTHENTICATE PLAIN\r\n");
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            assert!(!session.is_poisoned());
+        }
+    }
+}
+
+#[tokio::test]
+async fn capabilities_at_the_cap_before_the_continuation_are_accepted() {
+    // Exactly 512 atoms: under the per-response cap, so the exchange goes on.
+    let line = format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES)
+    );
+    let (mut session, written) = Script::new()
+        .text(&line)
+        .text("+ \r\n")
+        .text("A0001 OK [CAPABILITY IMAP4rev1] done\r\n")
+        .session_as(&["IMAP4rev1", "AUTH=PLAIN"], LONG_TIMEOUT);
+    let auth = crate::ImapAuth::Password(crate::Secret::new("password"));
+    session
+        .login("user@example.org", &auth)
+        .await
+        .expect("logged in");
+    assert!(!session.is_poisoned());
+    assert_eq!(
+        sent(&written).matches("\r\n").count(),
+        2,
+        "credentials sent"
+    );
+}
+
+// ---- #1512: an over-cap answer to a command that changes state ---------
+
+/// The command failed with `ResponseTooLarge` although the server's reply
+/// was `OK`: the session is poisoned, and the next command sends nothing.
+async fn refused_and_poisoned(session: &mut Session, written: &Mutex<Vec<u8>>, error: ImapError) {
+    assert!(matches!(error, ImapError::ResponseTooLarge), "{error:?}");
+    assert!(session.is_poisoned(), "the server's state is unknown");
+    let before = sent(written);
+    assert!(matches!(
+        session.noop().await,
+        Err(ImapError::ConnectionClosed)
+    ));
+    assert_eq!(sent(written), before, "nothing more sent");
+}
+
+/// One `* CAPABILITY` response over the per-response cap.
+fn over_cap_line() -> String {
+    format!(
+        "* CAPABILITY{}\r\n",
+        repeated("a", crate::parser::MAX_CAPABILITIES + 1)
+    )
+}
+
+#[tokio::test]
+async fn an_over_cap_enabled_poisons_the_session() {
+    // RFC 7162 §3.2.10, RFC 5161 §3.1: after ENABLE QRESYNC the server
+    // sends VANISHED, which a client that thinks QRESYNC is off misreads.
+    let raw = include_str!("../../../../tests/fixtures/imap/enable-over-cap.imap");
+    let (mut session, written) = Script::new()
+        .text(raw)
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1", "QRESYNC"], LONG_TIMEOUT);
+    let error = session.enable_qresync().await.expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+#[tokio::test]
+async fn an_over_cap_select_poisons_the_session() {
+    // RFC 9051 §6.3.2: the server has the folder selected after `OK`.
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK [READ-WRITE] done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session.select("INBOX").await.expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+#[tokio::test]
+async fn an_over_cap_answer_after_the_last_login_segment_poisons_the_session() {
+    // The server may have logged the session in (RFC 9051 §6.2.2, §6.2.3).
+    let flood = over_cap_line();
+    for (caps, password, script) in [
+        (
+            &["IMAP4rev1", "AUTH=PLAIN"][..],
+            "password",
+            Script::new()
+                .text("+ \r\n")
+                .text(&flood)
+                .text("A0001 OK done\r\n"),
+        ),
+        (
+            &["IMAP4rev1"][..],
+            "password",
+            Script::new().text(&flood).text("A0001 OK done\r\n"),
+        ),
+        (
+            &["IMAP4rev1"][..],
+            "pässword",
+            Script::new()
+                .text("+ \r\n")
+                .text(&flood)
+                .text("A0001 OK done\r\n"),
+        ),
+    ] {
+        let (mut session, written) = script
+            .text("A0002 OK done\r\n")
+            .session_as(caps, LONG_TIMEOUT);
+        let auth = crate::ImapAuth::Password(crate::Secret::new(password));
+        let result = session.login("user@example.org", &auth).await;
+        let error = result.err().map(|f| f.error).expect("over the cap");
+        refused_and_poisoned(&mut session, &written, error).await;
+    }
+    // XOAUTH2 reaches its final read only after the error challenge
+    // (RFC 7628 §3.2.3): the empty line is the last segment sent.
+    let (mut session, written) = Script::new()
+        .text("+ \r\n")
+        .text("+ eyJzdGF0dXMiOiI0MDEifQ==\r\n")
+        .text(&flood)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1", "AUTH=XOAUTH2"], LONG_TIMEOUT);
+    let auth = crate::ImapAuth::XOAuth2(crate::Secret::new("token"));
+    let result = session.login("user@example.org", &auth).await;
+    let error = result.err().map(|f| f.error).expect("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+#[tokio::test]
+async fn a_noop_or_capability_over_a_cap_poisons_the_session() {
+    // NOOP's EXISTS and EXPUNGE, and CAPABILITY's answer, drive what the
+    // session does next: losing them while staying in step would desync.
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session.noop().await.expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session
+        .run_command("CAPABILITY", &[])
+        .await
+        .map(|_| ())
+        .expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+#[tokio::test]
+async fn an_over_cap_examine_poisons_the_session() {
+    // RFC 9051 §6.3.3: after `OK` the server has the folder selected
+    // read-only, as with SELECT.
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK [READ-ONLY] done\r\n")
+        .text("A0002 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session
+        .run_command("EXAMINE", &[Arg::Str(b"INBOX")])
+        .await
+        .map(|_| ())
+        .expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+#[tokio::test]
+async fn read_only_commands_over_a_cap_keep_the_session() {
+    let flood = over_cap_line();
+    let script = || {
+        Script::new()
+            .text(&flood)
+            .text("A0001 OK done\r\n")
+            .text("A0002 OK done\r\n")
+            .session_as(&["IMAP4rev1"], LONG_TIMEOUT)
+            .0
+    };
+
+    let mut session = script();
+    let result = search(&mut session).await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(!session.is_poisoned(), "UID SEARCH");
+    session.noop().await.expect("the next command runs");
+
+    let mut session = script();
+    let result = session.list_folders().await.map(|_| ());
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(!session.is_poisoned(), "LIST");
+    session.noop().await.expect("the next command runs");
+
+    // Lower case goes through the same label.
+    let mut session = script();
+    let result = session
+        .run_command(
+            "uid",
+            &[Arg::Raw("fetch"), Arg::Raw("1"), Arg::Raw("FLAGS")],
+        )
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{result:?}"
+    );
+    assert!(!session.is_poisoned(), "uid fetch");
+    session.noop().await.expect("the next command runs");
+}
+
+#[tokio::test]
+async fn a_mutating_uid_command_over_a_cap_poisons_the_session() {
+    let (mut session, written) = Script::new()
+        .text(&over_cap_line())
+        .text("A0001 OK done\r\n")
+        .session_as(&["IMAP4rev1"], LONG_TIMEOUT);
+    let error = session
+        .run_command(
+            "UID",
+            &[
+                Arg::Raw("STORE"),
+                Arg::Raw("1"),
+                Arg::Raw("+FLAGS (\\Seen)"),
+            ],
+        )
+        .await
+        .map(|_| ())
+        .expect_err("over the cap");
+    refused_and_poisoned(&mut session, &written, error).await;
+}
+
+/// STARTTLS answered over a cap: the connection is consumed by the error,
+/// so no session exists to reuse. Needs no change for #1512, and passed
+/// before it: it guards the one state-changing command outside `run`,
+/// which has no poisoning of its own. Played by a bare TCP server, as the
+/// part before TLS is plain text.
+#[tokio::test]
+async fn an_over_cap_starttls_answer_leaves_no_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let script = format!(
+        "* OK hi\r\n* CAPABILITY IMAP4rev1 STARTTLS\r\nA0001 OK done\r\n{}A0002 OK begin\r\n",
+        over_cap_line()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        stream.write_all(script.as_bytes()).await.expect("write");
+        let mut sink = [0u8; 1024];
+        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+    let mut config = crate::ImapConfig::new("localhost", port, crate::ImapSecurity::StartTls);
+    config.command_timeout = Duration::from_secs(60);
+    config.connect_timeout = Duration::from_secs(60);
+    let result =
+        Session::connect(&config, "test@example.org", &crate::Secret::new("password")).await;
+    assert!(
+        matches!(result, Err(ImapError::ResponseTooLarge)),
+        "{:?}",
+        result.err()
+    );
+    server.await.expect("server");
 }

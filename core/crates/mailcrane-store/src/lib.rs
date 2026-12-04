@@ -54,6 +54,7 @@ pub use error::StoreError;
 pub use model::*;
 pub use repo::PushSubscriptionRow;
 pub use repo::{is_valid_authserv_id, MAX_AUTHSERV_ID_LEN};
+pub use repo::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
 pub use repo::{
     CancelReport, ColourLabel, Correspondent, Draft, DraftAttachment, DraftFields, DraftId,
     DraftOrigin, DroppedOp, HalfDoneMessage, HalfDoneOp, KeptCandidate, KeptRow, NewOp,

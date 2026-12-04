@@ -1,0 +1,16 @@
+From: Alice <alice@example.org>
+To: bob@example.org
+Date: Tue, 1 Dec 2026 10:00:00 +0000
+Subject: hi
+Autocrypt: addr=alice@example.org; prefer-encrypt=mutual; keydata=
+ mDMEawuc6BYJKwYBBAHaRw8BAQdAkabW5wQ3DoaPrKn3CoPv8ZOiIzG0va4G9iiIUuOAXxO0
+ IUFsaWNlIEV4YW1wbGUgPGFsaWNlQGV4YW1wbGUub3JnPoiQBBMWCgA4FiEEfGAhyYVgApVX
+ gZNaA5JHK3go4SMFAmsLnOgCGwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQA5JHK3go
+ 4SOaLQD+I0l2nYFtQ0S2GlVYE8sSAD5nwU8ZfWfUVsNpDJ3jfgsBAK6tiKpXB1UeVXc7F86F
+ HH0IDVxtZkNWdMQkDcGPuSYKuDgEawuc6RIKKwYBBAGXVQEFAQEHQFQky86t1KBqwkZkGQPe
+ jtyUtmTz7xAMm68l3cXMqJlkAwEIB4h4BBgWCgAgFiEEfGAhyYVgApVXgZNaA5JHK3go4SMF
+ AmsLnOkCGwwACgkQA5JHK3go4SNVYAD+N7nfHGV+dwNzl1yhklEK/UXIzE3IXSM4tZtI5Ssa
+ m9UA/04Gbes5YDjoo0UW3FuI/BYfoYSFmMzpcRP4P7G676UP
+Content-Type: text/plain
+
+hello

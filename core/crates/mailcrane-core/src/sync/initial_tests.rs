@@ -1187,3 +1187,45 @@ MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n
     );
     assert!(!signed.body_text.is_empty(), "and its search text");
 }
+
+/// Autocrypt Level 1 (#528): a downloaded body updates the sender's peer state, after the save
+/// and with the time of receipt (the row's internal date) as the cap on a forged future Date.
+#[test]
+fn a_saved_body_updates_autocrypt_peer_state_with_its_time_of_receipt() {
+    let (store, account, folder) = setup_synced();
+    let id = stored_header(&store, folder, 1);
+    let received = store
+        .get_message_header(id)
+        .expect("get")
+        .expect("header")
+        .details
+        .internal_date;
+    let key = mailcrane_pgp::generate("Ana <ana@example.net>")
+        .expect("key")
+        .public_key_bytes()
+        .expect("public");
+    let field = mailcrane_pgp::format_autocrypt(
+        mailcrane_pgp::HeaderKind::Autocrypt,
+        "ana@example.net",
+        mailcrane_pgp::PreferEncrypt::Mutual,
+        &key,
+    )
+    .expect("header");
+    let raw = format!(
+        "From: ana@example.net\r\nTo: {USER}\r\nDate: Fri, 1 Jan 2100 00:00:00 +0000\r\n\
+         Subject: Lunch\r\n{field}\r\n\r\nSee you at noon\r\n"
+    );
+    super::save_body(&store, id, Some(imap(folder, 1)), raw.as_bytes()).expect("saved");
+    let peer = store
+        .autocrypt_peer(account, "ana@example.net")
+        .expect("read")
+        .expect("peer");
+    assert_eq!(peer.public_key.as_deref(), Some(key.as_slice()));
+    assert!(peer.prefer_encrypt);
+    assert_eq!(
+        peer.autocrypt_timestamp,
+        Some(received),
+        "capped at receipt"
+    );
+    assert_eq!(peer.last_seen, Some(received));
+}

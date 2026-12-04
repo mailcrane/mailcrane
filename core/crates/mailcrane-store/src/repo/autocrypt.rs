@@ -1,0 +1,259 @@
+//! Autocrypt Level 1 peer state (#528): `migrations/0047_autocrypt_peers.sql`.
+//!
+//! The update rules of Level 1 "Updating Autocrypt Peer State" and "Key Gossip" run here, each in
+//! one write transaction, so two messages from the same sender processed at once can't interleave.
+//! The core decides which header counts; this repository only compares dates and keeps the newest.
+//!
+//! One rule goes beyond Level 1, which leaves it open: two headers with the same effective date
+//! keep the one whose key (then preference) sorts last, so the result doesn't depend on which
+//! message was processed first.
+
+use std::fmt;
+
+use crate::{AccountId, Store, StoreError};
+use rusqlite::{params, OptionalExtension, Row};
+
+/// The largest key a row holds, as the table's CHECK (`mailcrane_pgp::MAX_KEYDATA_BYTES`).
+pub const MAX_AUTOCRYPT_KEY_BYTES: usize = 64 * 1024;
+
+/// One correspondent's Autocrypt state for one account.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AutocryptPeer {
+    /// The address, lower-cased.
+    pub addr: String,
+    /// The newest effective date of any message from them, Unix seconds; `None` when they're
+    /// known only from gossip.
+    pub last_seen: Option<i64>,
+    /// The effective date of the message whose header gave `public_key`.
+    pub autocrypt_timestamp: Option<i64>,
+    /// Their key from their own newest Autocrypt header, binary.
+    pub public_key: Option<Vec<u8>>,
+    /// Whether that header said `prefer-encrypt=mutual`.
+    pub prefer_encrypt: bool,
+    /// The effective date of the message whose gossip gave `gossip_key`.
+    pub gossip_timestamp: Option<i64>,
+    /// The newest key gossiped for them, binary.
+    pub gossip_key: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for AutocryptPeer {
+    // The address and keys identify a person: only dates and sizes reach a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutocryptPeer")
+            .field("last_seen", &self.last_seen)
+            .field("autocrypt_timestamp", &self.autocrypt_timestamp)
+            .field("public_key_len", &self.public_key.as_ref().map(Vec::len))
+            .field("prefer_encrypt", &self.prefer_encrypt)
+            .field("gossip_timestamp", &self.gossip_timestamp)
+            .field("gossip_key_len", &self.gossip_key.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// A valid Autocrypt header's key and preference, as the core accepted it.
+#[derive(Clone, Copy)]
+pub struct AutocryptSeen<'a> {
+    /// The binary transferable public key.
+    pub key: &'a [u8],
+    /// `prefer-encrypt=mutual`.
+    pub prefer_encrypt: bool,
+}
+
+/// What an update changed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PeerUpdate {
+    /// Whether the key (the header's or the gossiped one) was stored.
+    pub key_stored: bool,
+    /// The key it replaced, when that was a different one: for the core to log the change by
+    /// fingerprint.
+    pub replaced: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for PeerUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerUpdate")
+            .field("key_stored", &self.key_stored)
+            .field("replaced", &self.replaced.is_some())
+            .finish()
+    }
+}
+
+const COLUMNS: &str = "addr, last_seen, autocrypt_timestamp, public_key, prefer_encrypt, \
+                       gossip_timestamp, gossip_key";
+
+fn row(r: &Row<'_>) -> rusqlite::Result<AutocryptPeer> {
+    Ok(AutocryptPeer {
+        addr: r.get(0)?,
+        last_seen: r.get(1)?,
+        autocrypt_timestamp: r.get(2)?,
+        public_key: r.get(3)?,
+        prefer_encrypt: r.get::<_, i64>(4)? != 0,
+        gossip_timestamp: r.get(5)?,
+        gossip_key: r.get(6)?,
+    })
+}
+
+fn check(addr: &str, key: Option<&[u8]>) -> Result<(), StoreError> {
+    if addr.len() < 3 || addr.len() > 254 {
+        return Err(StoreError::Invalid { field: "addr" });
+    }
+    if key.is_some_and(|k| k.is_empty() || k.len() > MAX_AUTOCRYPT_KEY_BYTES) {
+        return Err(StoreError::Invalid { field: "key" });
+    }
+    Ok(())
+}
+
+fn peer_in(
+    conn: &rusqlite::Connection,
+    account: AccountId,
+    addr: &str,
+) -> Result<Option<AutocryptPeer>, StoreError> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM autocrypt_peers WHERE account_id = ?1 AND addr = ?2"),
+            params![account.0, addr],
+            row,
+        )
+        .optional()?)
+}
+
+impl Store {
+    /// The state kept for `addr` (lower-cased) in `account`, if any.
+    pub fn autocrypt_peer(
+        &self,
+        account: AccountId,
+        addr: &str,
+    ) -> Result<Option<AutocryptPeer>, StoreError> {
+        peer_in(&self.conn, account, addr)
+    }
+
+    /// Level 1 "Updating Autocrypt Peer State" for one message from `addr` (lower-cased) with
+    /// effective date `effective`: `header` is its valid Autocrypt header, or `None` when it had
+    /// none that counts. A message older than the stored header changes nothing; otherwise
+    /// `last_seen` moves forward, and a header replaces the key and preference.
+    pub fn update_autocrypt_peer(
+        &self,
+        account: AccountId,
+        addr: &str,
+        effective: i64,
+        header: Option<AutocryptSeen<'_>>,
+    ) -> Result<PeerUpdate, StoreError> {
+        check(addr, header.map(|h| h.key))?;
+        let tx = self.write_tx()?;
+        let old = peer_in(&tx, account, addr)?;
+        let stored_at = old.as_ref().and_then(|p| p.autocrypt_timestamp);
+        if stored_at.is_some_and(|at| effective < at) {
+            return Ok(PeerUpdate::default());
+        }
+        let last_seen = old
+            .as_ref()
+            .and_then(|p| p.last_seen)
+            .map_or(effective, |seen| seen.max(effective));
+        let old_key = old.as_ref().and_then(|p| p.public_key.as_deref());
+        let old_prefer = old.as_ref().is_some_and(|p| p.prefer_encrypt);
+        // The tie rule (module docs): at the same date, the larger (key, preference) wins.
+        let take = header.filter(|h| {
+            stored_at != Some(effective)
+                || old_key.is_none_or(|k| (h.key, h.prefer_encrypt) > (k, old_prefer))
+        });
+        let update = match take {
+            Some(h) => {
+                tx.execute(
+                    "INSERT INTO autocrypt_peers (account_id, addr, last_seen, \
+                     autocrypt_timestamp, public_key, prefer_encrypt) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                     ON CONFLICT (account_id, addr) DO UPDATE SET last_seen = excluded.last_seen, \
+                     autocrypt_timestamp = excluded.autocrypt_timestamp, \
+                     public_key = excluded.public_key, prefer_encrypt = excluded.prefer_encrypt",
+                    params![
+                        account.0,
+                        addr,
+                        last_seen,
+                        effective,
+                        h.key,
+                        h.prefer_encrypt
+                    ],
+                )?;
+                PeerUpdate {
+                    key_stored: true,
+                    replaced: old_key.filter(|k| *k != h.key).map(<[u8]>::to_vec),
+                }
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO autocrypt_peers (account_id, addr, last_seen) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (account_id, addr) DO UPDATE SET last_seen = excluded.last_seen",
+                    params![account.0, addr, last_seen],
+                )?;
+                PeerUpdate::default()
+            }
+        };
+        tx.commit()?;
+        Ok(update)
+    }
+
+    /// Level 1 "Key Gossip" for one `Autocrypt-Gossip` header naming `addr` (lower-cased) in a
+    /// message with effective date `effective`: the gossiped key replaces `gossip_key` unless the
+    /// stored one came from a newer message (same date: the tie rule in the module docs). The
+    /// peer's own `public_key` is never touched.
+    pub fn update_autocrypt_gossip(
+        &self,
+        account: AccountId,
+        addr: &str,
+        effective: i64,
+        key: &[u8],
+    ) -> Result<PeerUpdate, StoreError> {
+        check(addr, Some(key))?;
+        let tx = self.write_tx()?;
+        let old = peer_in(&tx, account, addr)?;
+        let stored_at = old.as_ref().and_then(|p| p.gossip_timestamp);
+        let old_key = old.as_ref().and_then(|p| p.gossip_key.as_deref());
+        let newer = match (stored_at, old_key) {
+            (Some(at), Some(k)) => effective > at || (effective == at && key > k),
+            _ => true,
+        };
+        if !newer {
+            return Ok(PeerUpdate::default());
+        }
+        tx.execute(
+            "INSERT INTO autocrypt_peers (account_id, addr, gossip_timestamp, gossip_key) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (account_id, addr) DO UPDATE SET \
+             gossip_timestamp = excluded.gossip_timestamp, gossip_key = excluded.gossip_key",
+            params![account.0, addr, effective, key],
+        )?;
+        let update = PeerUpdate {
+            key_stored: true,
+            replaced: old_key.filter(|k| *k != key).map(<[u8]>::to_vec),
+        };
+        tx.commit()?;
+        Ok(update)
+    }
+
+    /// The account's own `prefer-encrypt` setting; `None` when the account doesn't exist.
+    pub fn autocrypt_prefer_encrypt(&self, account: AccountId) -> Result<Option<bool>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT autocrypt_prefer_encrypt FROM accounts WHERE id = ?1",
+                params![account.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v != 0))
+    }
+
+    /// Saves the account's own `prefer-encrypt` setting. Returns whether the account exists.
+    pub fn set_autocrypt_prefer_encrypt(
+        &self,
+        account: AccountId,
+        mutual: bool,
+    ) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET autocrypt_prefer_encrypt = ?2 WHERE id = ?1",
+            params![account.0, mutual],
+        )?;
+        Ok(n > 0)
+    }
+}
