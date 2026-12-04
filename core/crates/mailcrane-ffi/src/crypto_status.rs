@@ -3,34 +3,61 @@
 //! Plain FFI copies of `mailcrane_core::pgp::CryptoStatus`: codes only, never library text. The
 //! app shows them behind the crypto flag (#529).
 //!
-//! Signatures are checked against every key in `pgp_keys`. Nothing is decrypted here yet: the
-//! FFI has no way to unwrap the user's secret keys until the platform key wrap is installed
-//! (#1425), so an encrypted message reports why it can't be opened, and its body stays as it is.
-//! The body isn't split by coverage yet either (#526): see [`CryptoCoverage::Partial`].
+//! Signatures are checked against every key in `pgp_keys`. An encrypted message is decrypted with
+//! the user's secret keys, unwrapped through the key wrap the app installed (#1425), in memory
+//! only: the opened content is shown and dropped (zeroised), never stored. The body is built from
+//! the protected part alone, so unprotected parts beside it never share its document (EFAIL); see
+//! [`CryptoCoverage::Partial`].
+
+use std::sync::Arc;
 
 use mailcrane_core::pgp;
+use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_mime::protected::{self, Protection};
 use mailcrane_store::Store;
 
-/// The status of the stored message `raw` sent by `from`, or `None` if it has no OpenPGP
-/// protection or the status couldn't be worked out: it's extra, so the message opens either way.
-/// Plain mail never reads `pgp_keys`. Nothing is decrypted, and the opened content is dropped
-/// (zeroised) here.
-pub(crate) fn crypto_status_for(store: &Store, raw: &[u8], from: &str) -> Option<CryptoStatus> {
+/// Opens the stored message `raw` sent by `from`: `None` if it has no OpenPGP protection or it
+/// couldn't be worked out. Protection is extra, so the message opens either way. Plain mail never
+/// reads `pgp_keys`.
+///
+/// `kw` is the app's key wrap (`None` before [`crate::key_wrap::install_key_wrap`]). Secret keys
+/// are unwrapped only when the message is encrypted, so a signed message never raises a
+/// screen-lock prompt. Unwrapping may block: call this off the main thread and async workers.
+pub(crate) fn open_message(
+    store: &Store,
+    kw: Option<&Arc<dyn KeyWrap>>,
+    raw: &[u8],
+    from: &str,
+) -> Option<pgp::Opened> {
     if matches!(
         protected::protection(raw),
         Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
     ) {
         return None;
     }
-    let rows = match store.pgp_keys() {
-        Ok(rows) => rows,
+    let opened = match kw {
+        Some(kw) => pgp::open_stored(store, kw.as_ref(), raw, from),
+        None => open_without_secrets(store, raw, from),
+    };
+    match opened {
+        Ok(opened) => opened,
         Err(e) => {
             // Error codes only (AGENTS.md §4.4).
-            tracing::warn!(error = %e, "keys unreadable: no crypto status");
-            return None;
+            tracing::warn!(error = %e, "keys unreadable: message opened unprotected");
+            None
         }
-    };
+    }
+}
+
+/// Checks signatures only: no key wrap is installed yet (a call that raced app start-up), so no
+/// secret key can be unwrapped. That's transient, so the reason is `Unsupported`, never
+/// `KeysUnavailable`, which says the keys are lost.
+fn open_without_secrets(
+    store: &Store,
+    raw: &[u8],
+    from: &str,
+) -> Result<Option<pgp::Opened>, pgp::PgpError> {
+    let rows = store.pgp_keys()?;
     let keys: Vec<pgp::PublicKey<'_>> = rows
         .iter()
         .map(|row| pgp::PublicKey {
@@ -40,14 +67,11 @@ pub(crate) fn crypto_status_for(store: &Store, raw: &[u8], from: &str) -> Option
         })
         .collect();
     let has_secret = rows.iter().any(|row| row.wrapped.is_some());
-    // Asked for only when the message is encrypted. No secret key: "not for you". With one, it
-    // can't be unwrapped here yet (#1425): `Unsupported`, not `KeysUnavailable`, which says the
-    // keys are lost.
     let mut secrets = || pgp::Secrets {
         keys: Vec::new(),
         missing: has_secret.then_some(pgp::CannotDecrypt::Unsupported),
     };
-    pgp::open_protected(raw, from, &keys, &mut secrets).map(|opened| opened.status.into())
+    Ok(pgp::open_protected(raw, from, &keys, &mut secrets))
 }
 
 /// The status of a protected message.
@@ -147,10 +171,10 @@ pub enum CryptoSignature {
 pub enum CryptoCoverage {
     /// All of it.
     Whole,
-    /// Only part of it: other parts or text sit beside the protected part. Those must be shown
-    /// apart from it, never in the same document (EFAIL). Until the body is built from the
-    /// protected part (#526, before #529 shows any of this), `MessageDetail::body` still holds the
-    /// whole message, so no signature or encryption may be shown as covering it.
+    /// Only part of it: other parts or text sit beside the protected part. `MessageDetail::body`
+    /// then holds the protected part alone; the unprotected text beside it isn't shown, and the
+    /// unprotected attachments are listed apart from the protected ones (EFAIL: never in the same
+    /// document).
     Partial,
 }
 
