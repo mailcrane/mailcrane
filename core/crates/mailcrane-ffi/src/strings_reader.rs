@@ -6,8 +6,9 @@
 //! CDATA and inline tags such as `<xliff:g>`, XML entities and Android's
 //! backslash escapes. Std only, so the build adds no dependency.
 
-/// The `(name, value)` of every `<string>` in `xml`, in file order, with
-/// comments skipped and each value as the app shows it ([`unescape`]).
+/// The `(name, body)` of every `<string>` in `xml`, in file order, with
+/// comments skipped. Each body is raw: only the strings a caller needs go
+/// through [`unescape`], so a string it doesn't use can't fail the build.
 /// `Err` names what couldn't be read.
 pub fn strings(xml: &str) -> Result<Vec<(String, String)>, String> {
     let xml = without_comments(xml)?;
@@ -35,10 +36,7 @@ pub fn strings(xml: &str) -> Result<Vec<(String, String)>, String> {
             .find("</string>")
             .ok_or_else(|| format!("<string name=\"{name}\"> isn't closed"))?;
         let body = body_and_rest.get(..close).unwrap_or_default();
-        out.push((
-            name.clone(),
-            unescape(body).map_err(|e| format!("{name}: {e}"))?,
-        ));
+        out.push((name, body.to_owned()));
         rest = body_and_rest
             .get(close + "</string>".len()..)
             .unwrap_or_default();
@@ -88,9 +86,10 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 
 /// A `<string>` body as the app shows it: CDATA kept as written, inline
 /// tags dropped with their text kept, XML entities decoded, and then, as
-/// Android's resource compiler does, surrounding double quotes removed and
-/// the backslash escapes `\'`, `\"`, `\\`, `\n`, `\t`, `\@`, `\?` and
-/// `\uXXXX` decoded.
+/// Android's resource compiler (aapt2) does, unescaped double quotes
+/// removed wherever they are, `\n`, `\t` and `\uXXXX` decoded, and any
+/// other backslash dropped with the character after it kept (`\'`, `\"`,
+/// `\\`, `\@`, `\?`, `\#`).
 pub fn unescape(body: &str) -> Result<String, String> {
     // XML first: tags, CDATA and entities.
     let mut text = String::with_capacity(body.len());
@@ -123,14 +122,12 @@ pub fn unescape(body: &str) -> Result<String, String> {
         }
     }
     // Then Android's own quoting.
-    let trimmed = text.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|t| t.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    let mut out = String::with_capacity(unquoted.len());
-    let mut chars = unquoted.chars();
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.trim().chars();
     while let Some(c) = chars.next() {
+        if c == '"' {
+            continue;
+        }
         if c != '\\' {
             out.push(c);
             continue;
@@ -147,8 +144,7 @@ pub fn unescape(body: &str) -> Result<String, String> {
                     .ok_or_else(|| format!("bad escape \\u{hex}"))?;
                 out.push(code);
             }
-            Some(c @ ('\'' | '"' | '\\' | '@' | '?')) => out.push(c),
-            Some(c) => return Err(format!("unknown escape \\{c}")),
+            Some(c) => out.push(c),
             None => return Err("a value ends in a backslash".to_owned()),
         }
     }
@@ -178,6 +174,7 @@ fn entity_char(entity: &str) -> Option<char> {
 mod tests {
     use super::*;
 
+    /// Bodies are raw, so an escape no caller unescapes can't fail.
     fn one(xml: &str) -> Vec<(String, String)> {
         strings(xml).unwrap_or_else(|e| vec![("error".to_owned(), e)])
     }
@@ -191,6 +188,7 @@ mod tests {
             <plurals name="p"><item quantity="one">No</item></plurals>
             <string name="empty"></string>
             <string name="closed"/>
+            <string name="raw">a\q &amp;</string>
         </resources>"#;
         assert_eq!(
             one(xml),
@@ -199,6 +197,7 @@ mod tests {
                 ("folder_spam", "Spam"),
                 ("empty", ""),
                 ("closed", ""),
+                ("raw", r"a\q &amp;"),
             ]
             .map(|(n, v)| (n.to_owned(), v.to_owned()))
         );
@@ -225,7 +224,10 @@ mod tests {
             (r"\?x", "?x"),
             (r"\u00e9t\u00E9", "\u{e9}t\u{e9}"),
             (r#""  quoted  ""#, "  quoted  "),
-            ("&amp;&lt;&gt;&quot;&apos;", "&<>\"'"),
+            (r#""Alle" Mails"#, "Alle Mails"),
+            (r"\#work \x", "#work x"),
+            // An `&quot;` is an unescaped quote to aapt2 too.
+            ("&amp;&lt;&gt;&quot;&apos;", "&<>'"),
             ("&#233;&#xE9;", "\u{e9}\u{e9}"),
             ("<![CDATA[<b>&amp;</b>]]>", "<b>&amp;</b>"),
             (r#"<xliff:g id="n">Alle</xliff:g> Mails"#, "Alle Mails"),
@@ -237,7 +239,7 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_read() {
-        for body in [r"\x", r"a\", r"\u12", "&nope;", "&amp", "<b", "<![CDATA[x"] {
+        for body in [r"a\", r"\u12", "&nope;", "&amp", "<b", "<![CDATA[x"] {
             assert!(unescape(body).is_err(), "{body}");
         }
         assert!(strings("<string name=\"a\">x").is_err());

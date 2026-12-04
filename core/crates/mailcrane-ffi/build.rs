@@ -67,8 +67,13 @@ fn main() -> Result<(), String> {
                 .map_err(|e| format!("can't read {}: {e}", file.display()))?;
             let strings = strings_reader::strings(&xml)
                 .map_err(|e| format!("can't read {}: {e}", file.display()))?;
-            for (name, value) in strings {
-                if !ROLE_STRINGS.contains(&name.as_str()) || value.trim().is_empty() {
+            for (name, body) in strings {
+                if !ROLE_STRINGS.contains(&name.as_str()) {
+                    continue;
+                }
+                let value = strings_reader::unescape(&body)
+                    .map_err(|e| format!("can't read {name} in {}: {e}", file.display()))?;
+                if value.trim().is_empty() {
                     continue;
                 }
                 if dir.ends_with("values") {

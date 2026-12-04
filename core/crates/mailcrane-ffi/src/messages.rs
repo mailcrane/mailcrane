@@ -151,8 +151,8 @@ pub(crate) fn display_line(text: &str) -> String {
 /// An attachment's file name as the message view shows it (#1373): no
 /// control, bidi or invisible characters
 /// ([`mailcrane_mime::is_invisible`]) and every run of blanks one space, the
-/// same rules as the saved name, so neither can hide the real extension. The
-/// one exception is a zero-width joiner between two emoji or two letters of
+/// rules of the saved name, so neither can hide the real extension. The one
+/// exception, which the saved name doesn't make, is a zero-width joiner between two emoji or two letters of
 /// one non-Latin script ([`mailcrane_mime::is_kept_joiner`], the folder
 /// list's rule, #1411), which can't sit next to an ASCII letter or dot; at
 /// most [`MAX_TEXT_CHARS`] chars, cut before the extension so the extension
@@ -189,7 +189,12 @@ fn display_filename(name: &str) -> String {
         .chars()
         .take(MAX_TEXT_CHARS - ext.chars().count())
         .collect();
-    format!("{}{ext}", stem.trim_end())
+    // Cutting can leave a kept joiner with nothing after it.
+    format!(
+        "{}{ext}",
+        stem.trim_end_matches(mailcrane_mime::joiner::ZWJ)
+            .trim_end()
+    )
 }
 
 impl From<MessageHeader> for MessageSummary {
@@ -1642,6 +1647,10 @@ b@example.net"
         assert_eq!(display_filename("a\u{200D}.exe"), "a.exe");
         assert_eq!(display_filename("\u{1F469}\u{200D}.exe"), "\u{1F469}.exe");
         assert_eq!(display_filename("e\u{200D}x\u{200D}e"), "exe");
+        // A cut that ends on a kept joiner drops it.
+        let long = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(600));
+        let want = format!("{}\u{1F469}.pdf", "\u{1F469}\u{200D}".repeat(496));
+        assert_eq!(display_filename(&long), want);
     }
 
     #[test]

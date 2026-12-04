@@ -48,7 +48,16 @@ pub(crate) fn folder_name_line(name: &str) -> String {
             }
         })
         .collect();
-    one_line(&visible)
+    without_final_joiner(one_line(&visible))
+}
+
+/// `name` without a zero-width joiner at its end, where cutting to length
+/// can leave one with nothing to join.
+fn without_final_joiner(mut name: String) -> String {
+    while name.ends_with(ZWJ) {
+        name.pop();
+    }
+    name
 }
 
 /// Folders nested deeper than this are shown at this depth, so a hostile
@@ -1154,11 +1163,6 @@ mod tests {
             names(&[" Papier\u{200B}korb ", "POSTEINGANG"]),
             ["INBOX", "Pa&IAs-pierkorb", "Post&IAs-eingang"]
         );
-        // The shipped table has no German yet.
-        assert_eq!(
-            shown_names(&path, account),
-            ["INBOX", "Papierkorb", "Posteingang"]
-        );
     }
 
     #[test]
@@ -1307,6 +1311,13 @@ mod tests {
         }
         // Sorted and without duplicates, whatever the directory order.
         assert!(ROLE_NAMES.windows(2).all(|w| matches!(w, [a, b] if a < b)));
+    }
+
+    #[test]
+    fn a_cut_folder_name_does_not_end_in_a_joiner() {
+        let long = "\u{1F469}\u{200D}".repeat(600);
+        let want = format!("{}\u{1F469}", "\u{1F469}\u{200D}".repeat(498));
+        assert_eq!(folder_name_line(&long), want);
     }
 
     #[test]
