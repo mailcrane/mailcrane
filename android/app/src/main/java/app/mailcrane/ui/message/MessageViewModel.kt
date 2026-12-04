@@ -259,6 +259,15 @@ class MessageViewModel
         /** The message shown: the one opened until a move is followed, then the copy (#1025). */
         val shownId: StateFlow<Long> = _shownId.asStateFlow()
 
+        // This screen's folder of decrypted attachments (#526): its own, so closing it never deletes a
+        // file another open copy of the message is showing. A new name after each close.
+        @Volatile private var decryptedFolderName =
+            java.util.UUID
+                .randomUUID()
+                .toString()
+
+        @Volatile private var decryptedDir: java.io.File? = null
+
         @AssistedFactory
         interface Factory {
             fun create(messageId: Long): MessageViewModel
@@ -731,15 +740,6 @@ class MessageViewModel
             withContext(Dispatchers.IO) { folder.deleteRecursively() }
             return null
         }
-
-        // This screen's folder of decrypted attachments (#526): its own, so closing it never deletes a
-        // file another open copy of the message is showing. A new name after each close.
-        @Volatile private var decryptedFolderName =
-            java.util.UUID
-                .randomUUID()
-                .toString()
-
-        @Volatile private var decryptedDir: java.io.File? = null
 
         /**
          * Deletes the decrypted attachments this screen wrote (#526), off the main thread. Called when the
