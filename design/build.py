@@ -230,6 +230,10 @@ ICONS = {
     "compose":  ["M4 20h4L19 9l-4-4L4 16z", "M13.5 6.5l4 4"],
     "reply":    ["M9 7l-5 5 5 5", "M4 12h10a6 6 0 0 1 6 6v1"],
     "forward":  ["M15 7l5 5-5 5", "M20 12H10a6 6 0 0 0-6 6v1"],
+    # Reply with a second arrowhead, so the two differ as icon-only buttons (#1361).
+    "reply_all": ["M7 7l-5 5 5 5", "M12 7l-5 5 5 5", "M7 12h8a6 6 0 0 1 6 6v1"],
+    # A chevron down: shows more; turned over, shows less (#1361).
+    "expand":   ["M6 9l6 6 6-6"],
     "attach":   ["M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.2-8.2a3.4 3.4 0 0 1 4.8 4.8l-8.2 8.2a1.7 1.7 0 0 1-2.4-2.4l7.4-7.4"],
     "settings": ["M4 7h9", "M17 7h3", "M4 17h3", "M11 17h9",
                  "M15 5a2 2 0 1 1 0 4a2 2 0 1 1 0-4z", "M9 15a2 2 0 1 1 0 4a2 2 0 1 1 0-4z"],

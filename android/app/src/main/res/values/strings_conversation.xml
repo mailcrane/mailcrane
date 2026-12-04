@@ -15,4 +15,10 @@
     <string name="sync_error_message_moved">This message was moved to another folder.</string>
     <string name="sync_error_message_in_trash">This message was moved to Trash.</string>
     <string name="sync_error_message_in_spam">This message was moved to Spam.</string>
+    <!-- #1361: the open message's header starts compact; this toggle shows every field in full. -->
+    <string name="message_header_show_details">Show details</string>
+    <string name="message_header_hide_details">Hide details</string>
+    <!-- #1361: what TalkBack says the header toggle's state is. -->
+    <string name="message_header_details_expanded">Expanded</string>
+    <string name="message_header_details_collapsed">Collapsed</string>
 </resources>

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,13 +30,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
-import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.PlainTooltip
@@ -53,7 +54,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +62,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -93,20 +94,18 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.isUnspecified
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -138,7 +137,6 @@ import app.mailcrane.ui.theme.LocalDarkTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
-import java.text.BreakIterator
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.ZoneId
@@ -431,6 +429,10 @@ fun MessageContent(
     /** Opens the folder the message was found to have moved to (#979). */
     onOpenFolder: (Long) -> Unit = {},
 ) {
+    // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
+    // message again through the loading state, which takes the header out (#1367 review). Kept across a
+    // rotation; the next message opens compact.
+    var expandedFor by rememberSaveable { mutableStateOf<Long?>(null) }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -502,6 +504,8 @@ fun MessageContent(
                 is MessageState.Ready ->
                     Message(
                         state,
+                        expandedFor == state.message.id,
+                        { id -> expandedFor = if (expandedFor == id) null else id },
                         onLoadRemoteImages,
                         inlinePart,
                         onOpenLink,
@@ -520,6 +524,8 @@ fun MessageContent(
 @Composable
 private fun Message(
     state: MessageState.Ready,
+    headerExpanded: Boolean,
+    onToggleHeader: (Long) -> Unit,
     onLoadRemoteImages: () -> Unit,
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
@@ -531,8 +537,8 @@ private fun Message(
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
 ) {
     val message = state.message
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        Headers(message)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
+        Headers(message, headerExpanded) { onToggleHeader(message.id) }
         DisplayNameBanner(message.senderCheck?.displayNameWarning)
         state.unsubscribe?.let {
             UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
@@ -575,36 +581,52 @@ private fun Message(
     }
 }
 
+/**
+ * The subject, sender, recipients and date. Compact at first (#1361), so at a large font size the header doesn't
+ * fill the screen: the subject in at most three lines, the sender's name, To and Cc on one line each, all ellipsized
+ * at their logical end, and the date, never cut (its time is at the end). The sender's address is never cut: on
+ * its own line when compact, in `From Name <address>` when expanded, so a display name that copies a brand can't
+ * hide it. The toggle shows every field in full; it is kept per message
+ * across a rotation, and the next message opens compact. TalkBack reads every field whole: an ellipsized Text keeps
+ * its whole text in semantics.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Headers(message: MessageDetail) {
+private fun Headers(
+    message: MessageDetail,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
     val locale = LocalConfiguration.current.locales[0]
     val date = remember(message.date, locale) { formatFullDate(message.date, ZoneId.systemDefault(), locale) }
+    val lines = if (expanded) Int.MAX_VALUE else 1
     Column(
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp).testTag(MESSAGE_HEADER),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         SelectionContainer {
             Text(
                 text = message.subject.ifBlank { stringResource(R.string.message_no_subject) },
                 style = MaterialTheme.typography.headlineSmall,
+                maxLines = if (expanded) Int.MAX_VALUE else COLLAPSED_SUBJECT_LINES,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.semantics { heading() },
             )
         }
-        val sender =
-            label(message.from).ifBlank { stringResource(R.string.message_unknown_sender) }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            HeaderLine(stringResource(R.string.message_header_from), sender)
-            SenderAuthChip(message.senderCheck)
-        }
+        SenderRow(message, expanded, onToggle)
         if (message.to.isNotEmpty()) {
-            HeaderLine(stringResource(R.string.message_header_to), message.to.joinToString(", ") { label(it) })
+            HeaderLine(
+                stringResource(R.string.message_header_to),
+                message.to.joinToString(", ") { label(it) },
+                maxLines = lines,
+            )
         }
         if (message.cc.isNotEmpty()) {
-            HeaderLine(stringResource(R.string.message_header_cc), message.cc.joinToString(", ") { label(it) })
+            HeaderLine(
+                stringResource(R.string.message_header_cc),
+                message.cc.joinToString(", ") { label(it) },
+                maxLines = lines,
+            )
         }
         if (date.isNotEmpty()) {
             Text(
@@ -613,6 +635,81 @@ private fun Headers(message: MessageDetail) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+/**
+ * The sender, its check chip and the toggle, which stays in one place in both forms so it keeps focus (#1367
+ * review). Compact: the name on one line and the address whole on its own line, never ellipsized; with no name
+ * the address takes its place, still whole; with neither, "Unknown sender". The chip wraps under the name rather
+ * than squeezing it. A name that is just the address counts as none.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SenderRow(
+    message: MessageDetail,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val email = message.from.email.trim()
+    val name =
+        message.from.name
+            .trim()
+            .takeUnless { it.equals(email, ignoreCase = true) }
+            .orEmpty()
+    val from = stringResource(R.string.message_header_from)
+    val unknown = stringResource(R.string.message_unknown_sender)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                when {
+                    expanded -> HeaderLine(from, label(message.from).ifBlank { unknown })
+                    name.isNotEmpty() -> HeaderLine(from, name, maxLines = 1)
+                    email.isNotEmpty() -> HeaderLine(from, email, Modifier.testTag(SENDER_ADDRESS))
+                    else -> HeaderLine(from, unknown)
+                }
+                SenderAuthChip(message.senderCheck)
+            }
+            if (!expanded && name.isNotEmpty() && email.isNotEmpty()) {
+                SelectionContainer {
+                    Text(
+                        text = email,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag(SENDER_ADDRESS),
+                    )
+                }
+            }
+        }
+        HeaderToggle(expanded, onToggle)
+    }
+}
+
+/** Shows or hides the header's details (#1361): a 48 dp button whose label and state say which. */
+@Composable
+private fun HeaderToggle(
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val state =
+        stringResource(
+            if (expanded) R.string.message_header_details_expanded else R.string.message_header_details_collapsed,
+        )
+    IconButton(
+        onClick = onToggle,
+        modifier = Modifier.testTag(HEADER_TOGGLE).semantics { stateDescription = state },
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_mc_expand),
+            contentDescription =
+                stringResource(
+                    if (expanded) R.string.message_header_hide_details else R.string.message_header_show_details,
+                ),
+            modifier = Modifier.rotate(if (expanded) 180f else 0f),
+        )
     }
 }
 
@@ -684,9 +781,14 @@ internal fun TrackersSheet(trackers: List<TrackerInfo>) {
 private fun HeaderLine(
     name: String,
     value: String,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
 ) {
     SelectionContainer {
         Text(
+            modifier = modifier,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
             text =
                 buildAnnotatedString {
                     pushStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant))
@@ -901,128 +1003,116 @@ private fun formatSize(
     size: ULong,
 ): String = Formatter.formatShortFileSize(context, size.coerceAtMost(Long.MAX_VALUE.toULong()).toLong())
 
-/** Reply, Reply all and Forward, along the bottom of an open message. */
-@OptIn(ExperimentalLayoutApi::class)
+/** One of the reply bar's buttons: its icon, its label and what it starts. */
+private data class ReplyAction(
+    @param:DrawableRes val icon: Int,
+    val label: String,
+    val kind: ReplyKind,
+)
+
+/**
+ * Reply, Reply all and Forward, pinned along the bottom of an open message, always on one row (#1361), so reply is
+ * one tap away and the bar never takes two rows of a small screen. Each shows its icon and label when the three fit
+ * side by side at full size ([labelsFit]); otherwise all three switch together to icon buttons that read their
+ * labels to TalkBack and show them on a long-press. No label is wrapped, shrunk or cut (#995, #1050, #1127).
+ */
 @Composable
 internal fun ReplyBar(onReply: (ReplyKind) -> Unit) {
-    Surface(tonalElevation = 2.dp) {
-        // A button that doesn't fit moves to a second line rather than being squeezed ("Forwa / rd", #995).
-        FlowRow(
+    val actions =
+        listOf(
+            ReplyAction(R.drawable.ic_mc_reply, stringResource(R.string.message_reply), ReplyKind.REPLY),
+            ReplyAction(R.drawable.ic_mc_reply_all, stringResource(R.string.message_reply_all), ReplyKind.REPLY_ALL),
+            ReplyAction(R.drawable.ic_mc_forward, stringResource(R.string.message_forward), ReplyKind.FORWARD),
+        )
+    Surface(tonalElevation = 2.dp, modifier = Modifier.testTag(REPLY_BAR)) {
+        BoxWithConstraints(
             Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            ReplyButton(R.drawable.ic_mc_reply, stringResource(R.string.message_reply)) { onReply(ReplyKind.REPLY) }
-            ReplyButton(R.drawable.ic_mc_reply, stringResource(R.string.message_reply_all)) {
-                onReply(ReplyKind.REPLY_ALL)
-            }
-            ReplyButton(R.drawable.ic_mc_forward, stringResource(R.string.message_forward)) {
-                onReply(ReplyKind.FORWARD)
+            // TextButton draws its label in labelLarge. Measured once per label, style and density (a font-scale
+            // change is a new density), not on every pass (#1106 self-review and review).
+            val style = MaterialTheme.typography.labelLarge
+            val measurer = rememberTextMeasurer()
+            val density = LocalDensity.current
+            val labels = actions.map { it.label }
+            val widths =
+                remember(labels, style, measurer, density) {
+                    labels.map {
+                        with(density) {
+                            measurer
+                                .measure(it, style, softWrap = false)
+                                .size.width
+                                .toDp()
+                        }
+                    }
+                }
+            val labelled = labelsFit(widths, maxWidth)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (action in actions) {
+                    if (labelled) {
+                        LabelledReplyButton(action.icon, action.label) { onReply(action.kind) }
+                    } else {
+                        // An equal share each. In a bar narrower than three 48 dp buttons the touch areas overlap
+                        // rather than shrink: IconButton keeps its minimum interactive size.
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                            IconReplyButton(action.icon, action.label) { onReply(action.kind) }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** A reply button with its icon and its label side by side, on one line. */
 @Composable
-internal fun ReplyButton(
+private fun LabelledReplyButton(
     @DrawableRes icon: Int,
     text: String,
     onClick: () -> Unit,
 ) {
-    // Set when even at its smallest the label is cut short (#1127): TalkBack and a long-press then give it whole.
-    var cut by remember(text) { mutableStateOf(false) }
+    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = REPLY_PADDING, vertical = 8.dp)) {
+        Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
+        Text(text, modifier = Modifier.padding(start = REPLY_GAP), maxLines = 1, softWrap = false)
+    }
+}
+
+/**
+ * A reply button showing only its icon (#1361): one control that reads [text] to TalkBack, acts on a tap and
+ * shows [text] in a tooltip on a long-press. The tooltip's long-press would otherwise be a control of its own with
+ * no label around the button.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun IconReplyButton(
+    @DrawableRes icon: Int,
+    text: String,
+    onClick: () -> Unit,
+) {
     val tooltip = rememberTooltipState()
     val scope = rememberCoroutineScope()
-    // One left open when the label stops being cut (a rotation) goes with it (#1127 self-review).
-    LaunchedEffect(cut) { if (!cut) tooltip.dismiss() }
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text(text) } },
         state = tooltip,
-        enableUserInput = cut,
-        // The tooltip's long-press would be a control of its own with no label around the button: cut, the two
-        // are one button that reads the whole label, replies on a tap and shows the tooltip on a long-press.
         modifier =
-            if (cut) {
-                Modifier.clearAndSetSemantics {
-                    contentDescription = text
-                    role = Role.Button
-                    onClick {
-                        onClick()
-                        true
-                    }
-                    onLongClick {
-                        scope.launch { tooltip.show() }
-                        true
-                    }
+            Modifier.clearAndSetSemantics {
+                contentDescription = text
+                role = Role.Button
+                onClick {
+                    onClick()
+                    true
                 }
-            } else {
-                Modifier
+                onLongClick {
+                    scope.launch { tooltip.show() }
+                    true
+                }
             },
     ) {
-        ReplyButtonContent(icon, text, onClick, onCut = { cut = it })
-    }
-}
-
-@Composable
-private fun ReplyButtonContent(
-    @DrawableRes icon: Int,
-    text: String,
-    onClick: () -> Unit,
-    onCut: (Boolean) -> Unit,
-) {
-    TextButton(onClick = onClick) {
-        // The icon above the label when they don't fit side by side (a narrow screen at a large font size, or a
-        // long translation): both stay, and the label is never squeezed mid-word (#1050).
-        BoxWithConstraints {
-            val measurer = rememberTextMeasurer()
-            val style = LocalTextStyle.current
-            val density = LocalDensity.current
-            // Measured once per label, style and density (a font-scale change is a new density), not on every pass
-            // (#1106 self-review and review).
-            val measured = remember(text, style, measurer, density) { measurer.measure(text, style).size.width }
-            val wide = with(density) { measured.toDp() }
-            if (!stacksIcon(wide, maxWidth)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    Text(text, modifier = Modifier.padding(start = REPLY_GAP))
-                }
-            } else {
-                // Wrapping between words at full size reads better than shrinking (#1127 self-review): only a piece
-                // that can't wrap and doesn't fit on its own shrinks the label. Read here: maxWidth isn't reachable
-                // inside Column.
-                // The layout's locale, as Text breaks lines in it (#1155 review): the style's, else the screen's.
-                val configuration = LocalConfiguration.current
-                val locale =
-                    style.localeList?.firstOrNull()?.let { Locale.forLanguageTag(it.toLanguageTag()) }
-                        ?: configuration.locales[0]
-                val segments = remember(text, locale) { lineSegments(text, locale) }
-                val pieces = remember(segments) { segments.map { it.trim() }.filter { it.isNotEmpty() } }
-                val widthPx = with(density) { maxWidth.roundToPx() }
-                val size =
-                    remember(pieces, style, measurer, density, widthPx) {
-                        labelFontSize(style.fontSize, widthPx) { fontSize ->
-                            pieces.maxOfOrNull { measurer.measure(it, style.copy(fontSize = fontSize)).size.width } ?: 0
-                        }
-                    }
-                Column(Modifier.testTag(REPLY_STACKED), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(REPLY_ICON))
-                    if (size != null) {
-                        // Every piece fits at this size, so it wraps only where a line may break, never mid-word.
-                        Text(text, textAlign = TextAlign.Center, fontSize = size)
-                    } else {
-                        val cutSize = cutFontSize(style.fontSize)
-                        val lines =
-                            remember(segments, style, measurer, density, widthPx) {
-                                cutLabelLines(segments, widthPx) {
-                                    measurer.measure(it, style.copy(fontSize = cutSize)).size.width
-                                }
-                            }
-                        ShrunkLabel(text, lines, cutSize, onCut)
-                    }
-                }
-            }
-        }
+        IconButton(onClick = onClick) { Icon(painterResource(icon), contentDescription = text) }
     }
 }
 
@@ -1150,143 +1240,40 @@ private fun Modifier.messageShortcuts(
         true
     }
 
-/** A reply button's icon, and the space between it and its label side by side. */
+/** A reply button's icon, the space between it and its label, and the button's padding at each side. */
 private val REPLY_ICON = 18.dp
 private val REPLY_GAP = 8.dp
+private val REPLY_PADDING = 12.dp
 
-/** The test tag on a reply button whose icon is stacked above its label (#1050). */
-internal const val REPLY_STACKED = "reply-stacked"
+/** The reply bar's test tag (#1361). */
+internal const val REPLY_BAR = "reply-bar"
+
+/** The open message's header, its sender address line and its details toggle (#1361). */
+internal const val MESSAGE_HEADER = "message-header"
+internal const val SENDER_ADDRESS = "sender-address"
+internal const val HEADER_TOGGLE = "header-toggle"
+
+/** The open message's scrolling column: the header, the banners, the body and the attachments (#1361). */
+internal const val MESSAGE_SCROLL = "message-scroll"
+
+/** The most lines the compact header gives the subject (#1361). */
+private const val COLLAPSED_SUBJECT_LINES = 3
 
 /**
- * Whether a reply button stacks its icon above its label (#1050): when the label on one line, the icon and the gap
- * between them are wider than the button may be. In the reply bar's `FlowRow` that is a button wider than the whole
- * bar; one that merely doesn't fit beside the others moves to the next line instead.
+ * Whether the reply bar shows its icons and labels (#1361): when the three labelled buttons, whose labels are
+ * [labelWidths] wide on one line, fit side by side in [maxWidth]. Each is its padding, icon, gap and label, and at
+ * least a button's minimum width. Otherwise the bar shows icon buttons.
  */
-internal fun stacksIcon(
-    labelWidth: Dp,
+internal fun labelsFit(
+    labelWidths: List<Dp>,
     maxWidth: Dp,
-): Boolean = labelWidth + REPLY_ICON + REPLY_GAP > maxWidth
-
-/**
- * The pieces of [text] that can't be wrapped: what lies between its line-break opportunities in [locale] (spaces,
- * hyphens, between CJK characters), so a label is measured where Text would wrap it (#1127 self-review).
- */
-internal fun unbreakable(
-    text: String,
-    locale: Locale,
-): List<String> = lineSegments(text, locale).map { it.trim() }.filter { it.isNotEmpty() }
-
-/** [text] cut at its line-break opportunities in [locale], each segment with its trailing space or hyphen. */
-internal fun lineSegments(
-    text: String,
-    locale: Locale,
-): List<String> {
-    val breaks = BreakIterator.getLineInstance(locale).apply { setText(text) }
-    val segments = mutableListOf<String>()
-    var start = breaks.first()
-    var end = breaks.next()
-    while (end != BreakIterator.DONE) {
-        segments += text.substring(start, end)
-        start = end
-        end = breaks.next()
+): Boolean {
+    var total = 0.dp
+    for (label in labelWidths) {
+        total += maxOf(ButtonDefaults.MinWidth, REPLY_PADDING * 2 + REPLY_ICON + REPLY_GAP + label)
     }
-    return segments
+    return total <= maxWidth
 }
-
-/**
- * The lines a shortened label is drawn on (#1155 review): [segments] joined greedily while a line, measured by
- * [width] in px, fits in [widthPx]. A segment too wide on its own gets a line of its own, which is then ellipsized,
- * so only it is shortened and every other word stays whole ("Allen" / "antwo…", never "Allen a…").
- */
-internal fun cutLabelLines(
-    segments: List<String>,
-    widthPx: Int,
-    width: (String) -> Int,
-): List<String> {
-    val lines = mutableListOf<String>()
-    var line = ""
-    for (segment in segments) {
-        val longer = line + segment
-        if (line.isBlank() || width(longer.trim()) <= widthPx) {
-            line = longer
-        } else {
-            lines += line.trim()
-            line = segment
-        }
-    }
-    if (line.isNotBlank()) lines += line.trim()
-    return lines
-}
-
-/**
- * The size a shortened label is drawn at: [REPLY_MIN_FONT], or the theme's own size when that's already smaller or
- * not in sp, so cutting never draws a label larger than it was (#1155 review).
- */
-internal fun cutFontSize(full: TextUnit): TextUnit =
-    when {
-        full.isUnspecified -> REPLY_MIN_FONT
-        full.isSp && full.value > REPLY_MIN_FONT.value -> REPLY_MIN_FONT
-        else -> full
-    }
-
-/**
- * The size a stacked label is drawn at (#1127): [full], or a whole number of sp less, down to [REPLY_MIN_FONT], the
- * largest at which its widest unbreakable piece ([widest], in px at a size) fits in [widthPx]. Null when none fits
- * even at the smallest: the label is then shortened ([ShrunkLabel]). A size not in sp isn't stepped down.
- */
-internal fun labelFontSize(
-    full: TextUnit,
-    widthPx: Int,
-    widest: (TextUnit) -> Int,
-): TextUnit? {
-    if (!full.isSp) return full.takeIf { widest(it) <= widthPx }
-    var size = full.value
-    while (widest(size.sp) > widthPx) {
-        if (size <= REPLY_MIN_FONT.value) return null
-        size = maxOf(size - 1f, REPLY_MIN_FONT.value)
-    }
-    return size.sp
-}
-
-/**
- * A stacked label with a piece wider than its button even at [REPLY_MIN_FONT] (#1127: "Forward" in a 64 dp
- * button). It's drawn on [lines] ([cutLabelLines]), each on one line: only a piece too wide for any line is
- * shortened with an ellipsis, and the other words stay whole (#1155 review). [onCut] lets the button give the whole
- * label to TalkBack and a long-press ([ReplyButton]). Never broken mid-word ("Forwa / rd", #995).
- */
-@Composable
-internal fun ShrunkLabel(
-    text: String,
-    lines: List<String>,
-    fontSize: TextUnit,
-    onCut: (Boolean) -> Unit,
-) {
-    // Which lines are ellipsized: the label is cut while any is.
-    val ellipsized = remember(text, lines) { mutableStateMapOf<Int, Boolean>() }
-    var cut by remember(text, lines) { mutableStateOf(false) }
-    // Back to a label that fits (a rotation, a smaller font): the button's long-press goes with it.
-    DisposableEffect(text) { onDispose { onCut(false) } }
-    lines.forEachIndexed { i, line ->
-        Text(
-            line,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            fontSize = fontSize,
-            onTextLayout = { layout ->
-                ellipsized[i] = layout.lineCount > 0 && layout.isLineEllipsized(layout.lineCount - 1)
-                val now = ellipsized.values.any { it }
-                if (now != cut) {
-                    cut = now
-                    onCut(now)
-                }
-            },
-        )
-    }
-}
-
-/** The smallest a reply label shrinks to before it is shortened instead (#1127). */
-private val REPLY_MIN_FONT = 10.sp
 
 /** The longest body the unsubscribe dialog sends with one tap; a longer one goes through compose (#1089 review). */
 private const val MAX_DIRECT_BODY = 200
