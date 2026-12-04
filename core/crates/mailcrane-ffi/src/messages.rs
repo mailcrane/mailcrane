@@ -718,8 +718,7 @@ pub fn get_message(
         &store,
         &raw,
         d.from_addr.as_deref().unwrap_or_default(),
-    )
-    .map_err(|_| storage())?;
+    );
     detail.attachments = store
         .list_attachments(id)
         .map_err(|_| storage())?
@@ -1754,6 +1753,19 @@ b@example.net"
     }
 
     #[test]
+    fn unreadable_keys_never_stop_a_message_opening() {
+        let (_dir, path, folder) = setup();
+        let id = with_header_and_body(&path, &from_alice(folder, 1), &fixture("pgp", "signed.eml"));
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute_batch("DROP TABLE pgp_keys;")
+            .expect("drop");
+        let m = get_message(path, id, false).expect("still opens");
+        assert_eq!(m.crypto, None);
+        assert!(!matches!(m.body, MessageBody::NotDownloaded));
+    }
+
+    #[test]
     fn an_encrypted_message_says_why_it_is_not_opened() {
         use crate::crypto_status::{CannotDecryptReason, CryptoEncryption};
         let (_dir, path, folder) = setup();
@@ -1775,12 +1787,12 @@ b@example.net"
                 reason: CannotDecryptReason::NoSecretKey
             })
         );
-        // A secret key the FFI can't unwrap yet (#1425).
+        // A secret key the FFI can't unwrap yet (#1425): not "keys lost".
         with_alice_key(&path, true);
         assert_eq!(
             encryption(&path),
             Some(CryptoEncryption::CannotDecrypt {
-                reason: CannotDecryptReason::KeysUnavailable
+                reason: CannotDecryptReason::Unsupported
             })
         );
     }

@@ -6,19 +6,31 @@
 //! Signatures are checked against every key in `pgp_keys`. Nothing is decrypted here yet: the
 //! FFI has no way to unwrap the user's secret keys until the platform key wrap is installed
 //! (#1425), so an encrypted message reports why it can't be opened, and its body stays as it is.
+//! The body isn't split by coverage yet either (#526): see [`CryptoCoverage::Partial`].
 
 use mailcrane_core::pgp;
-use mailcrane_store::{Store, StoreError};
+use mailcrane_mime::protected::{self, Protection};
+use mailcrane_store::Store;
 
 /// The status of the stored message `raw` sent by `from`, or `None` if it has no OpenPGP
-/// protection. Reads only `pgp_keys`; nothing is decrypted, and the opened content is dropped
+/// protection or the status couldn't be worked out: it's extra, so the message opens either way.
+/// Plain mail never reads `pgp_keys`. Nothing is decrypted, and the opened content is dropped
 /// (zeroised) here.
-pub(crate) fn crypto_status_for(
-    store: &Store,
-    raw: &[u8],
-    from: &str,
-) -> Result<Option<CryptoStatus>, StoreError> {
-    let rows = store.pgp_keys()?;
+pub(crate) fn crypto_status_for(store: &Store, raw: &[u8], from: &str) -> Option<CryptoStatus> {
+    if matches!(
+        protected::protection(raw),
+        Ok(Protection::None) | Err(protected::ProtectionError::Mime(_))
+    ) {
+        return None;
+    }
+    let rows = match store.pgp_keys() {
+        Ok(rows) => rows,
+        Err(e) => {
+            // Error codes only (AGENTS.md §4.4).
+            tracing::warn!(error = %e, "keys unreadable: no crypto status");
+            return None;
+        }
+    };
     let keys: Vec<pgp::PublicKey<'_>> = rows
         .iter()
         .map(|row| pgp::PublicKey {
@@ -28,13 +40,14 @@ pub(crate) fn crypto_status_for(
         })
         .collect();
     let has_secret = rows.iter().any(|row| row.wrapped.is_some());
-    // Asked for only when the message is encrypted. No secret key: "not for you". A wrapped one
-    // can't be unwrapped here yet (#1425).
+    // Asked for only when the message is encrypted. No secret key: "not for you". With one, it
+    // can't be unwrapped here yet (#1425): `Unsupported`, not `KeysUnavailable`, which says the
+    // keys are lost.
     let mut secrets = || pgp::Secrets {
         keys: Vec::new(),
-        missing: has_secret.then_some(pgp::CannotDecrypt::KeysUnavailable),
+        missing: has_secret.then_some(pgp::CannotDecrypt::Unsupported),
     };
-    Ok(pgp::open_protected(raw, from, &keys, &mut secrets).map(|opened| opened.status.into()))
+    pgp::open_protected(raw, from, &keys, &mut secrets).map(|opened| opened.status.into())
 }
 
 /// The status of a protected message.
@@ -135,7 +148,9 @@ pub enum CryptoCoverage {
     /// All of it.
     Whole,
     /// Only part of it: other parts or text sit beside the protected part. Those must be shown
-    /// apart from it, never in the same document (EFAIL).
+    /// apart from it, never in the same document (EFAIL). Until the body is built from the
+    /// protected part (#526, before #529 shows any of this), `MessageDetail::body` still holds the
+    /// whole message, so no signature or encryption may be shown as covering it.
     Partial,
 }
 
