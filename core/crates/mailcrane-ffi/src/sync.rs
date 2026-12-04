@@ -1175,6 +1175,7 @@ impl SyncEngine {
                     &listener,
                     account,
                     self.now(),
+                    self.config,
                 )
                 .await;
             }

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.CoreEventListener
+import app.mailcrane.core.MailboxCore
 import app.mailcrane.core.OutboxFailure
 import app.mailcrane.core.OutboxStatus
 import app.mailcrane.core.SyncEngine
@@ -13,6 +14,7 @@ import app.mailcrane.core.databasePath
 import app.mailcrane.core.outboxAccounts
 import app.mailcrane.core.outboxNetworkBack
 import app.mailcrane.core.sendOutbox
+import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -28,6 +30,24 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
+ * Saves [accountId]'s sent copies to its Sent folder (M2-07) by replaying its queued actions on the app's
+ * [core] (#1417), so their events reach the lists the app shows: an open Sent list, or an Inbox a woken
+ * snooze landed in. Failures wait for the next sync or send. A "sent, but not saved to Sent" row may have
+ * left the outbox, so [changed] is told whatever happened (#1358).
+ */
+internal suspend fun saveSentCopies(
+    core: MailboxCore,
+    accountId: Long,
+    changed: (Long) -> Unit = OutboxChanges::changed,
+) {
+    try {
+        core.replayActionsNow(accountId)
+    } finally {
+        changed(accountId)
+    }
+}
+
+/**
  * Sends the outbox while the app runs (M2-06): on start-up, when the network comes back, after a
  * message is queued, and when the next retry is due. [OutboxWorker] does the same when the app is in
  * the background.
@@ -37,12 +57,12 @@ class OutboxSender
     @Inject
     constructor(
         @ApplicationContext private val context: Context,
+        private val mailbox: Lazy<MailboxCore>,
     ) {
         private val dbPath = databasePath(context)
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val loops = ConcurrentHashMap<Long, Job>()
         private val wakeups = ConcurrentHashMap<Long, Channel<Unit>>()
-        private val copies by lazy { SyncEngine(dbPath, NoEvents) }
 
         /** Call once from the Application: recovers interrupted sends, then starts sending. */
         fun start() {
@@ -136,15 +156,7 @@ class OutboxSender
                             null
                         }
                     if (status != null && status.remaining == 0u) {
-                        // Sent: save copies to the Sent folder (M2-07). Failures wait for the next sync.
-                        try {
-                            copies.replayActions(accountId)
-                        } catch (_: SyncFailure) {
-                            // Retried by the next sync or send.
-                        } finally {
-                            // A "sent, but not saved to Sent" row may have left the outbox (#1358).
-                            OutboxChanges.changed(accountId)
-                        }
+                        saveSentCopies(mailbox.get(), accountId)
                         break
                     }
                     val now = System.currentTimeMillis()
