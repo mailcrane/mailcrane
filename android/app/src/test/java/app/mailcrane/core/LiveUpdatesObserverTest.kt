@@ -198,9 +198,9 @@ class LiveUpdatesObserverTest {
         }
 
     @Test
-    fun anUnchangedListStartsAndStopsNothing() =
+    fun theSameAccountsAgainStartAndStopNothing() =
         runTest {
-            // A failed read hands back the list read before (#792): the same ids, so nothing changes.
+            // The same ids as before, as when a failed read hands back the last good list (#792): nothing changes.
             val engine = FakeEngine(listOf(1, 2))
             val observer = LiveUpdatesObserver(engine, this, StandardTestDispatcher(testScheduler))
             observer.onForeground()

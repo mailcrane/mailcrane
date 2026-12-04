@@ -883,14 +883,16 @@ impl SyncEngine {
 
     /// Removes an account (M4-01) and everything this engine runs for it
     /// (#1452): stops its live updates, then removes its secrets and stored
-    /// data as `remove_account_with` does, then closes its reused connection
-    /// and forgets its per-account state, so its live updates and reused
-    /// connection are closed. A start that races the removal ends at its
-    /// next connect, which finds no account. Blocks for up to
-    /// about 2 seconds while live updates stop, then for the removal.
+    /// data as `remove_account_with` does, then stops its background
+    /// download, closes its reused connection and forgets its per-account
+    /// state. A start that races the removal ends at its next connect, which
+    /// finds no account. Blocks for up to about 2 seconds while live updates
+    /// stop, then for the removal, then up to about 2 seconds while the
+    /// download stops.
     ///
-    /// On an error, nothing was removed, and live updates that were running
-    /// for the account start again.
+    /// On an error, nothing was removed from the database (the secrets may
+    /// already be gone), and live updates stay stopped: the app starts them
+    /// again for the accounts it still has, at its next foreground.
     pub fn remove_account(
         &self,
         account_id: i64,
@@ -1139,12 +1141,6 @@ impl SyncEngine {
         // A stop that runs over its limit leaves the thread marked as
         // stopping; it ends by itself at its next connect, which finds no
         // account (`NotFound` ends the loop).
-        let was_live = self
-            .live
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&account_id)
-            .is_some_and(|t| !t.stopping && !t.thread.is_finished());
         self.stop_live_updates(account_id);
         // Telling a JMAP server to stop pushing is network work: never on
         // the caller's stack (#462). A thread that can't start removed
@@ -1154,14 +1150,13 @@ impl SyncEngine {
             crate::account::remove_account_with(db_path, secrets, account_id)
         })
         .unwrap_or(Err(RemoveAccountFailure::Storage));
-        if let Err(e) = removed {
-            // Still saved, so its new mail keeps coming (#1452 review).
-            if was_live {
-                let _ = self.start_live_updates(account_id);
-            }
-            return Err(e);
-        }
+        // Not restarted here (#1489 review): the app may be in the
+        // background by now, and the secrets may already be gone.
+        removed?;
         let account = AccountId(account_id);
+        // Before the slot closes: a download's next batch would open it
+        // again. Its rows are gone, so nothing starts another.
+        self.prefetch.stop_account(account, self.stop_limit());
         self.pool
             .close_account(account, pool::CloseReason::Background);
         // A finished thread is joined; one still stopping is let go (its

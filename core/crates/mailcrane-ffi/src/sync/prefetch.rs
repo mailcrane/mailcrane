@@ -187,6 +187,8 @@ pub(crate) fn gate_for(
 /// A running download thread.
 struct Running {
     thread: JoinHandle<()>,
+    /// Set to stop this thread alone after its current batch (#1452).
+    cancel: Arc<AtomicBool>,
 }
 
 /// Background downloads of one engine: the conditions and the running
@@ -284,13 +286,52 @@ impl Prefetcher {
         }
         let account = job.account.0;
         let prefetcher = self.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
         let spawned =
             crate::worker::job_thread(format!("mailcrane-prefetch-{account}"), move || {
-                download(&prefetcher, &job)
+                download(&prefetcher, &job, &cancelled)
             });
         if let Ok(thread) = spawned {
-            running.insert(account, Running { thread });
+            running.insert(account, Running { thread, cancel });
         }
+    }
+
+    /// Stops the account's download, if one runs, after its current batch,
+    /// and waits up to `limit` for it to end (#1452). Returns whether no
+    /// download is left running for the account. One still running past
+    /// `limit` stays tracked, so [`Self::wait`] and the next start see it,
+    /// and ends after its batch by itself.
+    pub(crate) fn stop_account(&self, account: AccountId, limit: Duration) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            {
+                let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(left) = running.get(&account.0) else {
+                    return true;
+                };
+                left.cancel.store(true, Ordering::SeqCst);
+                if left.thread.is_finished() {
+                    if let Some(left) = running.remove(&account.0) {
+                        let _ = left.thread.join();
+                    }
+                    return true;
+                }
+            }
+            if started.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(GIVE_WAY_POLL);
+        }
+    }
+
+    /// Whether a download thread is held for `account` (tests).
+    #[cfg(test)]
+    pub(crate) fn holds(&self, account: AccountId) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&account.0)
     }
 
     /// Waits up to `limit` for every running download to finish. Returns
@@ -432,8 +473,8 @@ async fn connect<'a>(
 }
 
 /// The download thread: batch after batch until nothing is left, the
-/// conditions stop allowing it, or something fails.
-fn download(prefetcher: &Prefetcher, job: &PrefetchJob) {
+/// conditions stop allowing it, `cancel` is set, or something fails.
+fn download(prefetcher: &Prefetcher, job: &PrefetchJob, cancel: &AtomicBool) {
     let Ok(runtime) = runtime() else {
         return;
     };
@@ -448,7 +489,7 @@ fn download(prefetcher: &Prefetcher, job: &PrefetchJob) {
     let mut tried: HashSet<MessageId> = HashSet::new();
     let mut link: Option<Link<'_>> = None;
     loop {
-        if !prefetcher.allows() {
+        if cancel.load(Ordering::SeqCst) || !prefetcher.allows() {
             break;
         }
         // Give way: let every waiting call take the locks first.

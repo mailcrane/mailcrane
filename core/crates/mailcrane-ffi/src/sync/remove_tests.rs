@@ -2,14 +2,14 @@
 //! its reused connection closes, and nothing more is heard from it, while
 //! the other accounts keep running. Against the fake IMAP server.
 
-use super::prefetch_tests::{raws, runtime_for_fakes};
+use super::prefetch_tests::{imap_engine, on_wifi, raws, runtime_for_fakes};
 use super::tests::{Collect, Platform};
 use super::*;
 use crate::account::RemoveAccountFailure;
 use crate::secrets::{install_secret_store, PlatformSecretStore};
 use mailcrane_core::secrets::{Secret, SecretStore};
 use mailcrane_store::{NewAccount, NewFolder};
-use mailcrane_testkit::{FakeImap, MemorySecretStore};
+use mailcrane_testkit::{FakeImap, Fault, MemorySecretStore};
 use std::time::Instant;
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -292,17 +292,22 @@ fn a_failed_removal_keeps_the_account_and_its_connection() {
     assert_eq!(commands(&runtime, &imap, "LOGOUT"), logouts);
     assert!(!engine.holds_account(a.0).0, "none were started");
 
-    // With live updates running: they start again, as the account stays.
+    // With live updates running: they stay stopped, and nothing connects
+    // again. The app starts them at its next foreground (#1489 review).
     assert_eq!(engine.start_live_updates(a.0), Ok(()));
     wait_for("idle", || commands(&runtime, &imap, "IDLE") >= 1);
-    let logins = imap.connections_accepted();
     assert_eq!(
         engine.remove_account_using(&secrets, a.0),
         Err(RemoveAccountFailure::Storage)
     );
-    assert_eq!(engine.live_finished(a.0), Some(false));
-    wait_for("connected again", || imap.connections_accepted() > logins);
-    engine.stop_live_updates(a.0);
+    let logins = imap.connections_accepted();
+    assert!(!engine.holds_account(a.0).0, "live updates stay stopped");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        imap.connections_accepted(),
+        logins,
+        "nothing connected again"
+    );
 
     // An account with no live updates and no connection: removed all the
     // same, and nothing is left of it in the engine.
@@ -314,4 +319,52 @@ fn a_failed_removal_keeps_the_account_and_its_connection() {
         engine.remove_account_using(&secrets, a.0),
         Err(RemoveAccountFailure::NotFound)
     );
+}
+
+#[test]
+fn removing_an_account_stops_its_background_download() {
+    let runtime = runtime_for_fakes();
+    // Every command takes 60 ms: 200 bodies are 10 batches, so the download
+    // still runs when the removal comes.
+    let imap = runtime.block_on(async {
+        FakeImap::builder()
+            .user("alice@example.org", "pw")
+            .folder("INBOX", raws(300))
+            .fault(Fault::Delay(Duration::from_millis(60)))
+            .start()
+            .await
+            .expect("fake imap")
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, path, folder) = imap_engine(&dir, &imap);
+    let store = Store::open(&path).expect("store");
+    let account = store
+        .get_folder(folder)
+        .expect("read")
+        .expect("folder")
+        .details
+        .account_id;
+    assert_eq!(engine.sync_folder(folder.0), Ok(200));
+    let uid_fetches = || commands(&runtime, &imap, "UID FETCH");
+    let synced = uid_fetches();
+    engine.set_device_conditions(on_wifi());
+    engine.prefetch_after_sync(folder);
+    wait_for("the first batch", || uid_fetches() > synced);
+    assert!(engine.prefetch.holds(account));
+
+    let secrets = MemorySecretStore::new();
+    assert_eq!(engine.remove_account_using(&secrets, account.0), Ok(()));
+    assert!(
+        !engine.prefetch.holds(account),
+        "no download thread is left"
+    );
+    assert!(!engine.pool.has_slot(account), "and no slot");
+    assert_eq!(engine.holds_account(account.0), (false, false));
+    assert!(store.get_account(account).expect("read").is_none());
+    // No batch after the removal.
+    let fetches = uid_fetches();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(uid_fetches(), fetches);
+    assert!(!engine.pool.has_slot(account));
+    assert_eq!(engine.holds_account(account.0), (false, false));
 }
