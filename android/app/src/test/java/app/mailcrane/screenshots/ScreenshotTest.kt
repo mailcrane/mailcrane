@@ -32,6 +32,7 @@ import app.mailcrane.core.SettingsSource
 import app.mailcrane.core.ThreadSummary
 import app.mailcrane.settings.AccountColorContent
 import app.mailcrane.settings.AccountColorState
+import app.mailcrane.settings.LocalSwipePreviewNow
 import app.mailcrane.settings.RulesList
 import app.mailcrane.settings.RulesState
 import app.mailcrane.settings.SaveSentContent
@@ -61,6 +62,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import java.util.Locale
 import java.util.TimeZone
 
@@ -175,11 +179,14 @@ class ScreenshotTest {
             SettingsGroupScreen(SettingsScreenId.Appearance, GroupSettings(), GroupSections(), onBack = {})
         }
 
-    /** General's four sections (#1282). */
+    /** General's four sections (#1282), the swipe sample at a fixed time. */
     @Test
     fun settingsGeneral() =
         capture("settings_general") {
-            SettingsGroupScreen(SettingsScreenId.General, GroupSettings(), GroupSections(), onBack = {})
+            val sampleTime = ZonedDateTime.ofInstant(Instant.ofEpochSecond(DAY), ZoneOffset.UTC)
+            CompositionLocalProvider(LocalSwipePreviewNow provides sampleTime) {
+                SettingsGroupScreen(SettingsScreenId.General, GroupSettings(), GroupSections(), onBack = {})
+            }
         }
 
     @Test
