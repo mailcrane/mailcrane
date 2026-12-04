@@ -454,6 +454,10 @@ pub struct MessageDetail {
     /// top; `None` if it has none or the body isn't downloaded.
     #[uniffi(default = None)]
     pub invite: Option<crate::calendar::InviteCard>,
+    /// What its OpenPGP protection says (#526); `None` if it has none or the
+    /// body isn't downloaded. Shown only behind the crypto flag (#529).
+    #[uniffi(default = None)]
+    pub crypto: Option<crate::crypto_status::CryptoStatus>,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -705,10 +709,16 @@ pub fn get_message(
         images_allowed: false,
         image_trust_offer: None,
         invite: None,
+        crypto: None,
     };
     let Some(raw) = raw else {
         return Ok(detail);
     };
+    detail.crypto = crate::crypto_status::crypto_status_for(
+        &store,
+        &raw,
+        d.from_addr.as_deref().unwrap_or_default(),
+    );
     detail.attachments = store
         .list_attachments(id)
         .map_err(|_| storage())?
@@ -1652,6 +1662,139 @@ b@example.net"
         assert_eq!(m.attachments[0].name, "invoicefdp.exe");
         let list = list_messages(path, folder.0, 0, 10).expect("list");
         assert_eq!(list[0].subject, want);
+    }
+
+    /// alice's key in `pgp_keys`, secret too when `secret` (wrapped under a test key).
+    fn with_alice_key(path: &str, secret: bool) {
+        let store = Store::open(path).expect("store");
+        let name = if secret {
+            "alice.sec.asc"
+        } else {
+            "alice.pub.asc"
+        };
+        mailcrane_core::pgp::import(
+            &store,
+            &mailcrane_testkit::MemoryKeyWrap::new(),
+            &fixture("pgp", name),
+            None,
+            None,
+            mailcrane_core::secret_at_rest::WrapPolicy::Plain,
+            1_800_000_000,
+        )
+        .expect("import");
+    }
+
+    /// A row from alice, as the pgp fixtures are.
+    fn from_alice(folder: FolderId, uid: u32) -> NewMessageHeader {
+        let mut row = header(folder, uid, 1_000);
+        row.from_name = Some("Alice Example".into());
+        row.from_addr = Some("alice@example.org".into());
+        row
+    }
+
+    const ALICE: &str = "7C6021C9856002955781935A0392472B7828E123";
+
+    #[test]
+    fn a_plain_message_has_no_crypto_status() {
+        let (_dir, path, folder) = setup();
+        with_alice_key(&path, false);
+        let id = with_body(&path, folder, 1, &html_message("<p>hi</p>"));
+        assert_eq!(get_message(path, id, false).expect("message").crypto, None);
+    }
+
+    #[test]
+    fn a_signed_message_reports_its_signature() {
+        use crate::crypto_status::{
+            CryptoCoverage, CryptoEncryption, CryptoSignature, CryptoStatus,
+        };
+        let (_dir, path, folder) = setup();
+        let signed =
+            with_header_and_body(&path, &from_alice(folder, 1), &fixture("pgp", "signed.eml"));
+        let changed = with_header_and_body(
+            &path,
+            &from_alice(folder, 2),
+            &fixture("pgp", "signed-changed.eml"),
+        );
+        // No key yet: unknown signer.
+        let m = get_message(path.clone(), signed, false).expect("message");
+        assert!(
+            matches!(
+                m.crypto,
+                Some(CryptoStatus {
+                    encryption: CryptoEncryption::None,
+                    signature: CryptoSignature::UnknownKey { .. },
+                    coverage: CryptoCoverage::Whole,
+                })
+            ),
+            "{:?}",
+            m.crypto
+        );
+
+        with_alice_key(&path, false);
+        let m = get_message(path.clone(), signed, false).expect("message");
+        assert_eq!(
+            m.crypto,
+            Some(CryptoStatus {
+                encryption: CryptoEncryption::None,
+                signature: CryptoSignature::Valid {
+                    fingerprint: ALICE.into(),
+                    on_file_for_sender: true,
+                },
+                coverage: CryptoCoverage::Whole,
+            })
+        );
+        let m = get_message(path, changed, false).expect("message");
+        assert_eq!(
+            m.crypto.map(|c| c.signature),
+            Some(CryptoSignature::Bad {
+                fingerprint: ALICE.into()
+            })
+        );
+    }
+
+    #[test]
+    fn unreadable_keys_never_stop_a_message_opening() {
+        let (_dir, path, folder) = setup();
+        let id = with_header_and_body(&path, &from_alice(folder, 1), &fixture("pgp", "signed.eml"));
+        rusqlite::Connection::open(&path)
+            .expect("open")
+            .execute_batch("DROP TABLE pgp_keys;")
+            .expect("drop");
+        let m = get_message(path, id, false).expect("still opens");
+        assert_eq!(m.crypto, None);
+        assert!(!matches!(m.body, MessageBody::NotDownloaded));
+    }
+
+    #[test]
+    fn an_encrypted_message_says_why_it_is_not_opened() {
+        use crate::crypto_status::{CannotDecryptReason, CryptoEncryption};
+        let (_dir, path, folder) = setup();
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted.eml"),
+        );
+        let encryption = |path: &str| {
+            get_message(path.to_owned(), id, false)
+                .expect("message")
+                .crypto
+                .map(|c| c.encryption)
+        };
+        // No secret key: not for this user.
+        assert_eq!(
+            encryption(&path),
+            Some(CryptoEncryption::CannotDecrypt {
+                reason: CannotDecryptReason::NoSecretKey
+            })
+        );
+        // A secret key the FFI can't unwrap yet (#1425): not "keys lost".
+        with_alice_key(&path, true);
+        assert_eq!(
+            encryption(&path),
+            Some(CryptoEncryption::CannotDecrypt {
+                reason: CannotDecryptReason::Unsupported
+            })
+        );
     }
 
     #[test]

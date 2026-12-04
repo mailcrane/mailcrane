@@ -19,6 +19,7 @@ pub mod autoconfig;
 pub mod calendar;
 pub mod compose;
 pub mod contacts;
+pub mod crypto_status;
 pub mod drafts;
 #[cfg(feature = "debug-fixtures")]
 pub mod fixtures;

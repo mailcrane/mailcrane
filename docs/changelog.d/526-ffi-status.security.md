@@ -1,0 +1,1 @@
+OpenPGP in the app core: opening a signed or encrypted message now reports its signature and encryption status to the app (shown later, behind the crypto setting). Signatures are checked against your keys on file; encrypted messages say why they are not opened yet (#526).
