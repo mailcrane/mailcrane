@@ -735,7 +735,30 @@ fn store_body_parts(
     if !stored {
         return Err(SyncError::UnknownMessage);
     }
+    autocrypt_intake(store, message, raw, fetched_at);
     Ok(())
+}
+
+/// Autocrypt Level 1 "Updating Autocrypt Peer State" for a body just stored (#528): the account
+/// and folder role come from the message's row. Never fails the save: peer state is a hint, and a
+/// failure is logged by error code only.
+fn autocrypt_intake(store: &Store, message: MessageId, raw: &[u8], now: i64) {
+    let folder = match store.get_message_header(message) {
+        Ok(Some(header)) => store.get_folder(header.details.folder_id),
+        Ok(None) => return,
+        Err(e) => Err(e),
+    };
+    let folder = match folder {
+        Ok(Some(folder)) => folder.details,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::debug!(error = %e, "no Autocrypt intake");
+            return;
+        }
+    };
+    if let Err(e) = crate::pgp::autocrypt::intake(store, folder.account_id, folder.role, raw, now) {
+        tracing::debug!(error = %e, "Autocrypt intake failed");
+    }
 }
 
 /// Stores a downloaded message: the raw bytes, its snippet and attachment

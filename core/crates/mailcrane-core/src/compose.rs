@@ -343,6 +343,17 @@ pub(crate) fn build_with_calendar(
         attachments: all_attachments(store, draft)?,
         rich: draft.rich.clone(),
         calendar,
+        // Autocrypt Level 1 "The Autocrypt Header": on every message the account sends, when it
+        // has a key of its own (#528). It never stops a send.
+        autocrypt: crate::pgp::autocrypt::outgoing_header(
+            store,
+            draft.account_id,
+            crate::pgp::autocrypt::unix_now(),
+        )
+        .unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "no Autocrypt header");
+            None
+        }),
     })
     .map_err(|e| match e {
         BuildError::InvalidAddress { .. } => SendError::InvalidSender,

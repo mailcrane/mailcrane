@@ -11,7 +11,7 @@ use mailcrane_core::secret_at_rest::WrapPolicy;
 use mailcrane_mime::protected::{self, Protection};
 use mailcrane_mime::{Address, OutgoingMessage};
 use mailcrane_pgp::SecretKeyMaterial;
-use mailcrane_store::Store;
+use mailcrane_store::{AccountId, NewAccount, Security as TlsSecurity, Store};
 use mailcrane_testkit::MemoryKeyWrap;
 
 const NOW: i64 = 1_800_000_000;
@@ -66,6 +66,8 @@ struct World {
     _dir: tempfile::TempDir,
     store: Store,
     kw: MemoryKeyWrap,
+    /// alice's account, whose Autocrypt peers are the second source of keys (#528).
+    account: AccountId,
     others: Vec<SecretKeyMaterial>,
 }
 
@@ -73,6 +75,19 @@ fn world(others: &[&str]) -> World {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("m.db")).unwrap();
     let kw = MemoryKeyWrap::new();
+    let account = store
+        .insert_account(&NewAccount {
+            display_name: "Alice Example".into(),
+            email: "alice@example.org".into(),
+            imap_host: "imap.example.org".into(),
+            imap_port: 993,
+            imap_security: TlsSecurity::Tls,
+            smtp_host: "smtp.example.org".into(),
+            smtp_port: 465,
+            smtp_security: TlsSecurity::Tls,
+            username: "alice".into(),
+        })
+        .unwrap();
     pgp::import(
         &store,
         &kw,
@@ -96,12 +111,13 @@ fn world(others: &[&str]) -> World {
         _dir: dir,
         store,
         kw,
+        account,
         others,
     }
 }
 
 fn protect(w: &World, d: &OutgoingMessage, security: Security) -> Result<Protected, ProtectError> {
-    pgp::protect(&w.store, &w.kw, d, security, NOW).map(|p| p.unwrap())
+    pgp::protect(&w.store, &w.kw, w.account, d, security, NOW).map(|p| p.unwrap())
 }
 
 const BOTH: Security = Security {
@@ -231,6 +247,7 @@ fn neither_asked_is_none() {
     let plain = pgp::protect(
         &w.store,
         &w.kw,
+        w.account,
         &draft(&["x@example.net"], &[]),
         Security::default(),
         NOW,
@@ -431,7 +448,7 @@ fn import_public(w: &World, secret: &SecretKeyMaterial) {
 
 /// The fingerprint of the key [`pgp::encryption_keys`] picks for `address`.
 fn chosen(w: &World, address: &str) -> String {
-    let keys = pgp::encryption_keys(&w.store, &[address], NOW).unwrap();
+    let keys = pgp::encryption_keys(&w.store, w.account, &[address], NOW).unwrap();
     assert!(keys.missing.is_empty(), "{address}");
     mailcrane_pgp::public_key_info(&keys.found[0].1)
         .unwrap()

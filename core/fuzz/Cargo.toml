@@ -85,5 +85,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "autocrypt_header"
+path = "fuzz_targets/autocrypt_header.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

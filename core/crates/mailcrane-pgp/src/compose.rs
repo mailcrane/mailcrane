@@ -288,7 +288,7 @@ pub fn recipient_key_ids(message: &[u8]) -> Result<Vec<String>, crate::MessageEr
 /// owner revoked stays revoked whatever binding comes later or in the same
 /// second (RFC 9580 §5.2.1.11), so a merged or supplied update can't bring
 /// it back.
-fn live_binding(
+pub(crate) fn live_binding(
     signatures: &[Signature],
     verifies: impl Fn(&Signature) -> bool,
 ) -> Option<&Signature> {
@@ -306,14 +306,17 @@ fn live_binding(
 }
 
 /// Which of a public key's parts a message is encrypted to.
-enum Target<'k> {
+pub(crate) enum Target<'k> {
     Primary(&'k SignedPublicKey),
     Subkey(&'k SignedPublicKey, usize),
 }
 
 /// The part of `key` to encrypt to at `now`: the newest bound, unrevoked,
 /// unexpired subkey that may encrypt, else the primary key if it may.
-fn encryption_target(key: &SignedPublicKey, now: i64) -> Result<Target<'_>, ComposeError> {
+pub(crate) fn encryption_target(
+    key: &SignedPublicKey,
+    now: i64,
+) -> Result<Target<'_>, ComposeError> {
     let fingerprint = || hex_upper(key.primary_key.fingerprint().as_bytes());
     if u8::from(key.primary_key.version()) != 4 {
         // SEIPD v1 goes with v4 keys (ADR 0010); v6 keys need SEIPD v2.

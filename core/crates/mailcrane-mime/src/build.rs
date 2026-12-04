@@ -80,6 +80,33 @@ pub struct OutgoingMessage {
     /// reply (#263). With it, the body is `multipart/alternative` with the
     /// `text/calendar` part last (RFC 2046 §5.1.4: the richest version).
     pub calendar: Option<CalendarPart>,
+    /// A complete `Autocrypt` header field (#528, Autocrypt Level 1 "The Autocrypt Header"), as
+    /// `mailcrane_pgp::format_autocrypt` writes it: `Autocrypt: …`, folded, ending in CRLF. Written
+    /// among the outer headers, so a signed or encrypted message carries it too. A value that
+    /// isn't a well-formed `Autocrypt` field ([`is_autocrypt_field`]) is left out.
+    pub autocrypt: Option<String>,
+}
+
+/// Whether `field` is one well-formed `Autocrypt` header field to write as it is: the name, then
+/// printable ASCII, each line break a CRLF followed by a space or tab (a fold, RFC 5322 §2.2.3),
+/// no line over 998 characters (§2.1.1), and a final CRLF. So nothing given here can end the
+/// header block or add another field (AGENTS.md §4.6).
+pub fn is_autocrypt_field(field: &str) -> bool {
+    let Some(body) = field.strip_suffix("\r\n") else {
+        return false;
+    };
+    let named = body
+        .get(..10)
+        .is_some_and(|name| name.eq_ignore_ascii_case("Autocrypt:"));
+    named
+        && body.split("\r\n").enumerate().all(|(i, line)| {
+            line.len() <= 998
+                && (i == 0 || line.starts_with([' ', '\t']))
+                && !line.trim().is_empty()
+                && line
+                    .bytes()
+                    .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+        })
 }
 
 /// An iMIP calendar part (RFC 6047 §2.4).
@@ -448,6 +475,9 @@ fn build_parts_with(
             header(&mut out, "Importance", &["low".to_owned()]);
         }
         crate::Priority::Normal => {}
+    }
+    if let Some(field) = draft.autocrypt.as_deref().filter(|f| is_autocrypt_field(f)) {
+        out.extend_from_slice(field.as_bytes());
     }
     header(&mut out, "MIME-Version", &["1.0".to_owned()]);
     let headers = out;

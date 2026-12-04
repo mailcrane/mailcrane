@@ -8,9 +8,11 @@
 //!
 //! [`open_protected`] opens an encrypted or signed message with them when it's read (#526).
 //! [`protect`] signs and encrypts a message to send with them (#527).
+//! [`autocrypt`] keeps Autocrypt Level 1 peer state and writes the header on sent mail (#528).
 //!
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
 
+pub mod autocrypt;
 mod open;
 mod send;
 

@@ -13,7 +13,7 @@ use mailcrane_mime::{
     build_parts, pgp_encrypted_message, pgp_signed_message, BuildError, OutgoingMessage,
 };
 use mailcrane_pgp::{ComposeError, KeyInfo, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS, MAX_SIGN_BYTES};
-use mailcrane_store::{PgpKeyRow, Store};
+use mailcrane_store::{AccountId, PgpKeyRow, Store};
 
 use super::open::user_id_address;
 use super::{secret_key, PgpError};
@@ -152,32 +152,48 @@ impl std::fmt::Debug for EncryptionKeys {
 /// user ids name the address, compared whole and ignoring ASCII case as when a signature is checked
 /// against the sender, that [`mailcrane_pgp::encrypt`] takes at `now`
 /// ([`mailcrane_pgp::can_encrypt_to`]: the same rule, so a key chosen here is never refused when
-/// sending). Of several, the newest. This is the one place recipient keys are looked up, so a later
-/// source (Autocrypt, #528) plugs in here.
+/// sending). Of several, the newest. With none on file, the second source: `account`'s Autocrypt
+/// key for the address (#528, [`super::autocrypt`]), the peer's own or else a gossiped one, under
+/// the same rule. This is the one place recipient keys are looked up.
 pub fn encryption_keys(
     store: &Store,
+    account: AccountId,
     addresses: &[&str],
     now: i64,
 ) -> Result<EncryptionKeys, PgpError> {
-    Ok(lookup(&usable(store.pgp_keys()?, now), addresses))
+    lookup(
+        store,
+        account,
+        &usable(store.pgp_keys()?, now),
+        addresses,
+        now,
+    )
 }
 
 /// [`encryption_keys`] over rows already parsed.
-fn lookup(rows: &[Usable], addresses: &[&str]) -> EncryptionKeys {
+fn lookup(
+    store: &Store,
+    account: AccountId,
+    rows: &[Usable],
+    addresses: &[&str],
+    now: i64,
+) -> Result<EncryptionKeys, PgpError> {
     let rows: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
     let mut out = EncryptionKeys {
         found: Vec::new(),
         missing: Vec::new(),
     };
     for address in addresses {
-        match newest_for(&rows, address, false) {
-            Some(row) => out
-                .found
-                .push(((*address).to_owned(), row.public_key.clone())),
+        let key = match newest_for(&rows, address, false) {
+            Some(row) => Some(row.public_key.clone()),
+            None => super::autocrypt::peer_key(store, account, address, now)?,
+        };
+        match key {
+            Some(key) => out.found.push(((*address).to_owned(), key)),
             None => out.missing.push((*address).to_owned()),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Signs or encrypts `draft` as `security` asks, with the keys on file. `Ok(None)` when it asks
@@ -190,9 +206,17 @@ fn lookup(rows: &[Usable], addresses: &[&str]) -> EncryptionKeys {
 ///
 /// The Subject and the other outer headers are not encrypted (protected headers aren't part of
 /// this version).
+///
+/// Autocrypt (#528): recipient keys come from `account`'s Autocrypt peers when none is on file
+/// ([`encryption_keys`]). The message carries the account's `Autocrypt` header among its outer
+/// headers (the draft's own [`OutgoingMessage::autocrypt`], else one made here). An encrypted
+/// message to more than one To and Cc recipient carries an `Autocrypt-Gossip` field for each of
+/// them at the top of the encrypted entity, never outside it and never for a Bcc recipient (Level
+/// 1 "Key Gossip"; the Bcc copies hold the same entity).
 pub fn protect(
     store: &Store,
     kw: &dyn KeyWrap,
+    account: AccountId,
     draft: &OutgoingMessage,
     security: Security,
     now: i64,
@@ -225,8 +249,20 @@ pub fn protect(
         None
     };
 
+    let autocrypt = match draft.autocrypt {
+        Some(_) => None,
+        None => super::autocrypt::outgoing_header(store, account, now)?,
+    };
+    let parts_for = |draft: &OutgoingMessage| -> Result<_, ProtectError> {
+        let mut parts = build_parts(draft)?;
+        if let Some(field) = autocrypt.as_deref() {
+            parts.headers.extend_from_slice(field.as_bytes());
+        }
+        Ok(parts)
+    };
+
     if !security.encrypt {
-        let parts = build_parts(draft)?;
+        let parts = parts_for(draft)?;
         if parts.entity.len() > MAX_SIGN_BYTES {
             return Err(ComposeError::TooLarge {
                 max: MAX_SIGN_BYTES,
@@ -255,7 +291,7 @@ pub fn protect(
         .filter(|b| !visible.iter().any(|v| same_address(v, b)))
         .collect();
     let all: Vec<&str> = visible.iter().chain(&hidden).copied().collect();
-    let found = lookup(&rows, &all);
+    let found = lookup(store, account, &rows, &all, now)?;
     if !found.missing.is_empty() {
         let mut addresses: Vec<String> = Vec::new();
         for a in found.missing {
@@ -280,7 +316,21 @@ pub fn protect(
         }
     }
 
-    let parts = build_parts(draft)?;
+    let mut parts = parts_for(draft)?;
+    let mut visible_once: Vec<&str> = Vec::new();
+    for address in &visible {
+        if !visible_once.iter().any(|have| same_address(have, address)) {
+            visible_once.push(address);
+        }
+    }
+    if visible_once.len() > 1 {
+        let gossip: Vec<(&str, &[u8])> = visible_once
+            .iter()
+            .filter_map(|a| key_for(a).map(|k| (*a, k)))
+            .collect();
+        let fields = super::autocrypt::gossip_fields(&gossip, now);
+        parts.entity.splice(0..0, fields);
+    }
     let mut keys: Vec<&[u8]> = visible.iter().filter_map(|a| key_for(a)).collect();
     keys.push(&own.public_key);
     // What `encrypt` would refuse, and every copy holding the whole message: refuse before
@@ -325,11 +375,11 @@ pub fn protect(
 }
 
 /// A stored key with what it says about itself at `now`.
-struct Usable {
+pub(super) struct Usable {
     row: PgpKeyRow,
     info: KeyInfo,
     /// [`mailcrane_pgp::encrypt`] takes it as a recipient.
-    encrypt: bool,
+    pub(super) encrypt: bool,
     /// [`mailcrane_pgp::sign_detached`] could sign with it (given its secret).
     sign: bool,
 }
@@ -337,7 +387,7 @@ struct Usable {
 /// The rows whose public key parses and that can encrypt or sign at `now`. The
 /// validity rule is mailcrane-pgp's ([`mailcrane_pgp::can_encrypt_to`],
 /// [`mailcrane_pgp::can_sign_with`]), the one signing and encrypting apply.
-fn usable(rows: Vec<PgpKeyRow>, now: i64) -> Vec<Usable> {
+pub(super) fn usable(rows: Vec<PgpKeyRow>, now: i64) -> Vec<Usable> {
     rows.into_iter()
         .filter_map(|row| {
             let info = mailcrane_pgp::public_key_info_at(&row.public_key, now).ok()?;
@@ -357,7 +407,11 @@ fn usable(rows: Vec<PgpKeyRow>, now: i64) -> Vec<Usable> {
 /// own keys (those with a secret part). Encrypt-to-self takes an own key too, never a public one
 /// that merely names the user's address: that one could be anybody's, and would read every Sent
 /// copy.
-fn newest_for<'r>(rows: &[&'r Usable], address: &str, own: bool) -> Option<&'r PgpKeyRow> {
+pub(super) fn newest_for<'r>(
+    rows: &[&'r Usable],
+    address: &str,
+    own: bool,
+) -> Option<&'r PgpKeyRow> {
     let wanted = address.trim().to_ascii_lowercase();
     rows.iter()
         .filter(|u| !own || u.row.wrapped.is_some())

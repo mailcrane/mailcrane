@@ -9,6 +9,7 @@
 
 pub mod address;
 pub mod auth;
+pub mod autocrypt;
 pub mod bidi;
 pub mod build;
 pub mod calendar;
@@ -33,9 +34,9 @@ pub use address::{
 };
 pub use bidi::{is_bidi_control, strip_bidi};
 pub use build::{
-    build_message, build_parts, format_date, new_message_id, pgp_encrypted_message,
-    pgp_signed_message, AddressField, BuildError, CalendarPart, MessageParts, OutgoingAttachment,
-    OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
+    build_message, build_parts, format_date, is_autocrypt_field, new_message_id,
+    pgp_encrypted_message, pgp_signed_message, AddressField, BuildError, CalendarPart,
+    MessageParts, OutgoingAttachment, OutgoingMessage, TransferEncoding, MAX_ATTACHMENT_BYTES,
 };
 pub use filename::is_invisible;
 pub use filename::safe_filename;
