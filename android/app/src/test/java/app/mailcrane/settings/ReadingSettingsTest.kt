@@ -1,6 +1,7 @@
 package app.mailcrane.settings
 
 import android.app.Application
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -67,7 +68,8 @@ class ReadingSettingsTest {
         var afterMove by mutableStateOf(AfterMoveAction.LIST)
         compose.setContent {
             MailcraneTheme {
-                ReadingContent(markRead, { markRead = it }, afterMove, { afterMove = it })
+                // In a column, as on its screen: alone, the two rows would overlap and a tap would hit the top one.
+                Column { ReadingContent(markRead, { markRead = it }, afterMove, { afterMove = it }) }
             }
         }
         // Two rows, each with its current value (#1281).
