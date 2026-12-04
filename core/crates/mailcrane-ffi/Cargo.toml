@@ -37,6 +37,7 @@ tracing = "0.1"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 uniffi = { version = "0.32.2", features = ["tokio"] }
 url = "2.5.9"
+zeroize = "1.9.2"
 
 # Android's certificate checks go through the JVM; the app hands the core its
 # Context once at start-up (`android_tls`).

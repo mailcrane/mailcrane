@@ -23,6 +23,7 @@ pub mod drafts;
 #[cfg(feature = "debug-fixtures")]
 pub mod fixtures;
 pub mod folders;
+pub mod key_wrap;
 pub mod links;
 pub mod logging;
 pub mod messages;

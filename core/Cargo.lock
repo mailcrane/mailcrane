@@ -1728,6 +1728,7 @@ dependencies = [
  "tracing",
  "uniffi",
  "url",
+ "zeroize",
 ]
 
 [[package]]
