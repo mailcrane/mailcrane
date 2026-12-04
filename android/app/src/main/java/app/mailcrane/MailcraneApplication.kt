@@ -66,10 +66,18 @@ class MailcraneApplication : Application() {
         outbox.start()
         // The home-screen widget follows mail changes (M4-11).
         widgets.start()
-        // Attachments opened more than a day ago (M2-04).
+        // Attachments opened more than a day ago (M2-04), and every decrypted one (#526): a message
+        // left open when the app was stopped never deleted its own.
+        val startedAt = System.currentTimeMillis()
         Thread {
             app.mailcrane.ui.message
                 .clearOldAttachments(this)
+            app.mailcrane.ui.message
+                .clearProtectedAttachments(
+                    app.mailcrane.ui.message
+                        .attachmentCacheDir(this),
+                    startedAt,
+                )
         }.start()
     }
 }

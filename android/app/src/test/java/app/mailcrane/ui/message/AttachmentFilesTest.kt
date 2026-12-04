@@ -52,4 +52,52 @@ class AttachmentFilesTest {
         assertTrue(asksBeforeOpening("a.pdf", "a.pdf", "application/xhtml+xml"))
         assertFalse(asksBeforeOpening("report.pdf", "report.pdf", "application/pdf"))
     }
+
+    @Test
+    fun onlyDecryptedPartsAreProtected() {
+        assertTrue(isProtectedPart("pgp/1.2"))
+        assertFalse(isProtectedPart("1.2"))
+        assertFalse(isProtectedPart("2.pgp/1"))
+    }
+
+    @Test
+    fun startUpDeletesOnlyTheDecryptedFoldersLeftFromBefore() {
+        // #526: a message open when the app stopped left its folder; this run's are kept.
+        val cache =
+            kotlin.io.path
+                .createTempDirectory("attachments")
+                .toFile()
+        try {
+            val root = protectedAttachmentRoot(cache)
+            val left = java.io.File(root, "left").apply { mkdirs() }
+            java.io.File(left, "a.pdf").writeText("x")
+            left.setLastModified(1_000L)
+            val current = java.io.File(root, "current").apply { mkdirs() }
+            current.setLastModified(3_000L)
+            clearProtectedAttachments(cache, startedAt = 2_000L)
+            assertFalse(left.exists())
+            assertTrue(current.exists())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun theDayOldClearLeavesFolders() {
+        val cache =
+            kotlin.io.path
+                .createTempDirectory("attachments")
+                .toFile()
+        try {
+            val old = java.io.File(cache, "old.pdf").apply { writeText("x") }
+            old.setLastModified(0L)
+            val folder = protectedAttachmentRoot(cache).apply { mkdirs() }
+            folder.setLastModified(0L)
+            clearOldAttachments(cache, now = 2L * 24 * 60 * 60 * 1000)
+            assertFalse(old.exists())
+            assertTrue(folder.exists())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
 }

@@ -9,8 +9,37 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** Where opened attachments are written; cleared of files older than a day at start-up (M2-04). */
+/**
+ * Where opened attachments are written; cleared of files older than a day at start-up (M2-04). A decrypted
+ * message's attachments go to [protectedAttachmentRoot] instead, and never stay (#526).
+ */
 fun attachmentCacheDir(context: Context): File = File(context.cacheDir, "attachments")
+
+/** The part ids of a decrypted message's parts start with this (the core's `PROTECTED_PART_PREFIX`, #526). */
+const val PROTECTED_PART_PREFIX = "pgp/"
+
+/** Whether [partId] is a part of a decrypted message, whose saved file holds plaintext (#526). */
+fun isProtectedPart(partId: String): Boolean = partId.startsWith(PROTECTED_PART_PREFIX)
+
+/**
+ * Where decrypted attachments are written under [attachments]: one folder for each open message, deleted
+ * when the message closes ([MessageViewModel]) and all of them at start-up ([clearProtectedAttachments]).
+ */
+fun protectedAttachmentRoot(attachments: File): File = File(attachments, "protected")
+
+/**
+ * Deletes the decrypted attachments left from before [startedAt] (#526): a message open when the app was
+ * stopped never closed its own. Later ones belong to a message this run already opened. Call off the main
+ * thread.
+ */
+fun clearProtectedAttachments(
+    attachments: File,
+    startedAt: Long,
+) {
+    protectedAttachmentRoot(attachments).listFiles()?.forEach { f ->
+        if (f.lastModified() < startedAt) f.deleteRecursively()
+    }
+}
 
 /** How long a downloaded attachment is kept in the cache. */
 private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
@@ -19,9 +48,15 @@ private const val CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
 fun clearOldAttachments(
     context: Context,
     now: Long = System.currentTimeMillis(),
+) = clearOldAttachments(attachmentCacheDir(context), now)
+
+/** Deletes the files in [attachments] older than a day; folders (decrypted ones, #526) have their own rules. */
+fun clearOldAttachments(
+    attachments: File,
+    now: Long,
 ) {
-    attachmentCacheDir(context).listFiles()?.forEach { f ->
-        if (now - f.lastModified() > CACHE_MAX_AGE_MS) f.delete()
+    attachments.listFiles()?.forEach { f ->
+        if (f.isFile && now - f.lastModified() > CACHE_MAX_AGE_MS) f.delete()
     }
 }
 

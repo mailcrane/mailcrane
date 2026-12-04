@@ -333,8 +333,6 @@ pub fn install_key_wrap(key_wrap: Arc<dyn PlatformKeyWrap>) {
 /// Its calls may block, so an FFI entry point that unwraps runs them inside
 /// `tokio::task::spawn_blocking`, or is a sync export that Kotlin calls on `Dispatchers.IO`; never
 /// on an async worker or the main thread.
-// The first caller is #526's FFI open call, a later PR.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn key_wrap() -> Result<Arc<dyn KeyWrap>, WrapError> {
     read_from(&KEY_WRAP)
 }

@@ -1,7 +1,12 @@
 //! Saving attachments for the apps (M2-04).
 
 use mailcrane_core::attachments::{self, AttachmentError};
+use std::sync::Arc;
+
+use mailcrane_core::secret_at_rest::KeyWrap;
 use mailcrane_store::{MessageId, Store};
+
+use crate::messages::{decrypted_entity, PROTECTED_PART_PREFIX};
 
 /// Why an attachment couldn't be saved.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -27,6 +32,12 @@ impl From<AttachmentError> for AttachmentFailure {
 /// downloaded message into `dest_dir` (which must exist) under a safe name,
 /// never overwriting a file, and returns the file's path. Reads only the
 /// database.
+///
+/// A part inside an OpenPGP message's encrypted entity (#526) is decrypted
+/// again, in memory, and its plaintext is written to `dest_dir`, which is
+/// then on disk. The caller deletes it when it's done: the Android app
+/// writes these to their own cache folder, deleted when the message closes
+/// and at start-up. Unwrapping may block, so call this off the main thread.
 #[uniffi::export]
 pub fn save_attachment(
     db_path: String,
@@ -34,13 +45,29 @@ pub fn save_attachment(
     part_id: String,
     dest_dir: String,
 ) -> Result<String, AttachmentFailure> {
-    let store = Store::open(&db_path).map_err(|_| AttachmentFailure::Storage)?;
-    let path = attachments::save_attachment(
-        &store,
-        MessageId(message_id),
-        &part_id,
-        std::path::Path::new(&dest_dir),
-    )?;
+    let kw = crate::key_wrap::key_wrap().ok();
+    save_attachment_with(&db_path, message_id, &part_id, &dest_dir, kw.as_ref())
+}
+
+pub(crate) fn save_attachment_with(
+    db_path: &str,
+    message_id: i64,
+    part_id: &str,
+    dest_dir: &str,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<String, AttachmentFailure> {
+    let store = Store::open(db_path).map_err(|_| AttachmentFailure::Storage)?;
+    let id = MessageId(message_id);
+    let dest = std::path::Path::new(dest_dir);
+    let path = match part_id.strip_prefix(PROTECTED_PART_PREFIX) {
+        Some(inner) => {
+            let entity = decrypted_entity(&store, id, kw)
+                .map_err(|_| AttachmentFailure::Storage)?
+                .ok_or(AttachmentFailure::NotFound)?;
+            attachments::save_attachment_from(&entity.bytes, inner, dest)?
+        }
+        None => attachments::save_attachment(&store, id, part_id, dest)?,
+    };
     Ok(path.to_string_lossy().into_owned())
 }
 

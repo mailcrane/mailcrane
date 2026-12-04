@@ -69,7 +69,18 @@ pub fn save_attachment(
     dest_dir: &Path,
 ) -> Result<PathBuf, AttachmentError> {
     let raw = store.get_body(message)?.ok_or(AttachmentError::NotFound)?;
-    let part = mailcrane_mime::attachment_part(&raw, part_id)
+    save_attachment_from(&raw, part_id, dest_dir)
+}
+
+/// [`save_attachment`] from a message's bytes held in memory, such as an
+/// OpenPGP message's decrypted entity (#526): decrypted per request, never
+/// stored.
+pub fn save_attachment_from(
+    raw: &[u8],
+    part_id: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf, AttachmentError> {
+    let part = mailcrane_mime::attachment_part(raw, part_id)
         .map_err(|_| AttachmentError::Unreadable)?
         .ok_or(AttachmentError::NotFound)?;
     let name = sanitize_filename(part.filename.as_deref().unwrap_or("attachment"));

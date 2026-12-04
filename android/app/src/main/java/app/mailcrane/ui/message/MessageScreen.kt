@@ -173,6 +173,8 @@ fun MessageScreen(
         ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    // Decrypted attachments go when the message leaves the screen (#526), not when the mailbox does.
+    DisposableEffect(viewModel) { onDispose { viewModel.closeDecryptedAttachments() } }
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val resources = LocalResources.current

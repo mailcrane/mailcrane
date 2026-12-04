@@ -2,12 +2,14 @@
 //! page of a folder's message list, newest first; `get_message` returns one
 //! message ready to show, and `get_inline_part` the `cid:` images in it.
 
-use mailcrane_core::{phishing, trusted_images};
+use mailcrane_core::secret_at_rest::KeyWrap;
+use mailcrane_core::{pgp, phishing, trusted_images};
 use mailcrane_mime::{parse_message, sanitize_html, SanitizeOptions, TrackerHit, TrackerKind};
 use mailcrane_store::{
     BodyState, FolderId, MessageHeader, MessageId, Store, StoreError, ACCOUNT_COLOR_COUNT,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::sync::{SyncErrorKind, SyncFailure};
 
@@ -675,17 +677,40 @@ fn plain_text(text: &str) -> String {
         .collect()
 }
 
+/// What an OpenPGP message's [`AttachmentInfo::part_id`]s start with when the part is inside its
+/// protected entity (#526): the part is found in the entity, opened again per request, not in the
+/// stored body. A stored part id is a number, so it never starts with this.
+pub(crate) const PROTECTED_PART_PREFIX: &str = "pgp/";
+
 /// Returns one message, ready to show. HTML goes through the sanitiser and
 /// comes back as a complete document (see [`MessageBody::Html`]); remote
 /// images stay blocked unless `allow_remote`. A body that can't be parsed is
 /// shown as its raw text. Reads only the local database.
+///
+/// An OpenPGP message (#526) is opened in memory first. A decrypted one's
+/// body is built from the decrypted part alone, never with the unprotected
+/// parts beside it (EFAIL). One that can't be decrypted, and one that's only
+/// signed, are shown as received; a partly signed one has
+/// `CryptoCoverage::Partial`, as its signature doesn't cover all of it.
+/// Unwrapping a secret key may block, so call this off the main thread.
 #[uniffi::export]
 pub fn get_message(
     db_path: String,
     message_id: i64,
     allow_remote: bool,
 ) -> Result<MessageDetail, SyncFailure> {
-    let store = Store::open(&db_path).map_err(|_| storage())?;
+    let kw = crate::key_wrap::key_wrap().ok();
+    get_message_with(&db_path, message_id, allow_remote, kw.as_ref())
+}
+
+/// [`get_message`] with the key wrap to unwrap secret keys through (`None`: not installed).
+fn get_message_with(
+    db_path: &str,
+    message_id: i64,
+    allow_remote: bool,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<MessageDetail, SyncFailure> {
+    let store = Store::open(db_path).map_err(|_| storage())?;
     let id = MessageId(message_id);
     let header = store
         .get_message_header(id)
@@ -725,25 +750,59 @@ pub fn get_message(
     let Some(raw) = raw else {
         return Ok(detail);
     };
-    detail.crypto = crate::crypto_status::crypto_status_for(
+    let opened = crate::crypto_status::open_message(
         &store,
+        kw,
         &raw,
         d.from_addr.as_deref().unwrap_or_default(),
     );
-    detail.attachments = store
-        .list_attachments(id)
-        .map_err(|_| storage())?
-        .into_iter()
-        .map(|a| a.details)
-        // Inline images are shown in the body, not listed.
-        .filter(|a| !(a.is_inline && a.content_id.is_some() && a.mime_type.starts_with("image/")))
-        .map(|a| AttachmentInfo {
-            name: display_filename(a.filename.as_deref().unwrap_or_default()),
-            mime_type: one_line(&a.mime_type),
-            size: u64::try_from(a.size).unwrap_or(0),
-            part_id: a.part_id,
-        })
-        .collect();
+    detail.crypto = opened.as_ref().map(|o| o.status.clone().into());
+    let protected = Protected::of(opened.as_ref());
+    // Of a decrypted message's stored parts, only those beside the protected part are its own
+    // attachments: with whole coverage they're the encryption's (the control part and the
+    // ciphertext).
+    let stored = if protected.decrypted && protected.whole {
+        Vec::new()
+    } else {
+        store
+            .list_attachments(id)
+            .map_err(|_| storage())?
+            .into_iter()
+            .map(|a| a.details)
+            .filter(|a| {
+                !(a.is_inline && a.content_id.is_some() && a.mime_type.starts_with("image/"))
+            })
+            .map(|a| AttachmentInfo {
+                name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                mime_type: one_line(&a.mime_type),
+                size: u64::try_from(a.size).unwrap_or(0),
+                part_id: a.part_id,
+            })
+            .collect()
+    };
+    detail.attachments = stored;
+    // The decrypted entity's own, opened again per request (`save_attachment`).
+    if protected.decrypted {
+        if let Some(inner) = &protected.entity {
+            detail.attachments.extend(
+                inner
+                    .attachments
+                    .iter()
+                    // Inline images are shown in the body, not listed.
+                    .filter(|a| {
+                        !(a.disposition == mailcrane_mime::Disposition::Inline
+                            && a.content_id.is_some()
+                            && a.mime_type.starts_with("image/"))
+                    })
+                    .map(|a| AttachmentInfo {
+                        name: display_filename(a.filename.as_deref().unwrap_or_default()),
+                        mime_type: one_line(&a.mime_type),
+                        size: u64::try_from(a.size).unwrap_or(0),
+                        part_id: format!("{PROTECTED_PART_PREFIX}{}", a.part_id),
+                    }),
+            );
+        }
+    }
     detail.body = match parse_message(&raw) {
         Ok(parsed) => {
             let provider_id = store
@@ -775,6 +834,12 @@ pub fn get_message(
                 address: o.address,
                 domain: o.domain,
             });
+            if !matches!(protected.body, ProtectedBody::Unprotected) {
+                // A decrypted body never loads images without the tap (`protected_body`), so
+                // neither the trust nor the offer applies to it.
+                detail.images_allowed = false;
+                detail.image_trust_offer = None;
+            }
             // The card is extra: if it can't be read the message still opens,
             // without it.
             if let Some(invite) = parsed.invite {
@@ -791,68 +856,223 @@ pub fn get_message(
             }
             detail.to = parsed.to.into_iter().map(address).collect();
             detail.cc = parsed.cc.into_iter().map(address).collect();
-            // A trusted, authenticated sender's images load without the tap (#555), through the
-            // same sanitiser and CSP as the one-off load: `https:` only, trackers still removed.
-            let allow_remote = allow_remote || detail.images_allowed;
-            match parsed.text_html {
-                Some(html) => {
-                    let opts = SanitizeOptions {
-                        allow_remote_content: allow_remote,
-                        cid_url,
-                    };
-                    let clean = sanitize_html(&html, &opts);
-                    MessageBody::Html {
-                        html: html_document(&clean.html, allow_remote),
-                        remote_blocked: clean.remote_resources_blocked,
-                        trackers_removed: clean.trackers_removed,
-                        trackers: clean.trackers.into_iter().map(TrackerInfo::from).collect(),
-                        links: clean
-                            .links
-                            .into_iter()
-                            .map(|l| LinkText {
-                                href: l.href,
-                                text: one_line(&l.text),
-                            })
-                            .collect(),
-                    }
+            match protected.body {
+                ProtectedBody::Unprotected => {
+                    // A trusted, authenticated sender's images load without the tap (#555),
+                    // through the same sanitiser and CSP as the one-off load: `https:` only,
+                    // trackers still removed.
+                    let allow_remote = allow_remote || detail.images_allowed;
+                    render_body(parsed.text_html, parsed.text_plain, allow_remote)
                 }
-                None => MessageBody::Plain {
-                    text: plain_text(parsed.text_plain.as_deref().unwrap_or_default()),
-                },
+                body => protected_body(body, protected.entity, allow_remote),
             }
         }
-        // Better to show the source as text than nothing.
-        Err(_) => MessageBody::Plain {
-            text: plain_text(&String::from_utf8_lossy(&raw)),
+        Err(_) => match protected.body {
+            // Better to show the source as text than nothing.
+            ProtectedBody::Unprotected => MessageBody::Plain {
+                text: plain_text(&String::from_utf8_lossy(&raw)),
+            },
+            body => protected_body(body, protected.entity, allow_remote),
         },
     };
     Ok(detail)
+}
+
+/// What an OpenPGP message's body is built from (#526).
+struct Protected<'a> {
+    /// Decrypted, with its content.
+    decrypted: bool,
+    /// The protection covers everything shown.
+    whole: bool,
+    body: ProtectedBody<'a>,
+    /// The content as a parsed MIME entity, when it is one.
+    entity: Option<mailcrane_mime::ParsedMessage>,
+}
+
+enum ProtectedBody<'a> {
+    /// Nothing decrypted (only signed, not decrypted, or its protection couldn't be read): the
+    /// stored message, as usual. Nothing in it was decrypted, so there's nothing for unprotected
+    /// parts to exfiltrate, and ciphertext the app can't open stays there to copy elsewhere.
+    Unprotected,
+    /// The decrypted part, a MIME entity.
+    Entity(&'a [u8]),
+    /// The decrypted text of an inline block, shown as plain text only.
+    Text(&'a [u8]),
+}
+
+impl<'a> Protected<'a> {
+    fn of(opened: Option<&'a pgp::Opened>) -> Self {
+        let Some(opened) = opened else {
+            return Self {
+                decrypted: false,
+                whole: true,
+                body: ProtectedBody::Unprotected,
+                entity: None,
+            };
+        };
+        let whole = opened.status.coverage == pgp::Coverage::Whole;
+        let decrypted = opened.status.encryption == pgp::Encryption::Decrypted;
+        let body = match (&opened.content, opened.status.encryption) {
+            (Some(c), pgp::Encryption::Decrypted) if c.kind == pgp::ContentKind::Entity => {
+                ProtectedBody::Entity(&c.bytes)
+            }
+            (Some(c), pgp::Encryption::Decrypted) => ProtectedBody::Text(&c.bytes),
+            // Only signed, or not decrypted: shown as received (see `get_message`).
+            _ => ProtectedBody::Unprotected,
+        };
+        let entity = match body {
+            ProtectedBody::Entity(bytes) => parse_message(bytes).ok(),
+            _ => None,
+        };
+        Self {
+            decrypted,
+            whole,
+            body,
+            entity,
+        }
+    }
+}
+
+/// The body of an encrypted message: the decrypted part alone, never the unprotected parts beside
+/// it (EFAIL). A trusted sender's images aren't let in without the tap here: the trust
+/// is in the outer, unprotected headers.
+fn protected_body(
+    body: ProtectedBody<'_>,
+    entity: Option<mailcrane_mime::ParsedMessage>,
+    allow_remote: bool,
+) -> MessageBody {
+    match (body, entity) {
+        (ProtectedBody::Entity(_), Some(inner)) => {
+            render_body(inner.text_html, inner.text_plain, allow_remote)
+        }
+        (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => MessageBody::Plain {
+            text: plain_text(&String::from_utf8_lossy(bytes)),
+        },
+        (ProtectedBody::Unprotected, _) => MessageBody::Plain {
+            text: String::new(),
+        },
+    }
+}
+
+/// The body to show from a parsed message's text: HTML, sanitised into a document, else plain.
+fn render_body(
+    text_html: Option<mailcrane_mime::UnsanitisedHtml>,
+    text_plain: Option<String>,
+    allow_remote: bool,
+) -> MessageBody {
+    match text_html {
+        Some(html) => {
+            let opts = SanitizeOptions {
+                allow_remote_content: allow_remote,
+                cid_url,
+            };
+            let clean = sanitize_html(&html, &opts);
+            MessageBody::Html {
+                html: html_document(&clean.html, allow_remote),
+                remote_blocked: clean.remote_resources_blocked,
+                trackers_removed: clean.trackers_removed,
+                trackers: clean.trackers.into_iter().map(TrackerInfo::from).collect(),
+                links: clean
+                    .links
+                    .into_iter()
+                    .map(|l| LinkText {
+                        href: l.href,
+                        text: one_line(&l.text),
+                    })
+                    .collect(),
+            }
+        }
+        None => MessageBody::Plain {
+            text: plain_text(text_plain.as_deref().unwrap_or_default()),
+        },
+    }
+}
+
+/// A stored message, opened if it's OpenPGP-protected.
+struct Stored {
+    raw: Vec<u8>,
+    opened: Option<pgp::Opened>,
+}
+
+/// The stored message `id`, opened if it's OpenPGP-protected; `None` if its body isn't stored.
+fn stored_or_opened(
+    store: &Store,
+    id: MessageId,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<Option<Stored>, SyncFailure> {
+    let Some(raw) = store.get_body(id).map_err(|_| storage())? else {
+        return Ok(None);
+    };
+    let from = store
+        .get_message_header(id)
+        .map_err(|_| storage())?
+        .and_then(|h| h.details.from_addr)
+        .unwrap_or_default();
+    let opened = crate::crypto_status::open_message(store, kw, &raw, &from);
+    Ok(Some(Stored { raw, opened }))
 }
 
 /// Returns the inline image with Content-ID `content_id` from the stored
 /// body of the message, for the app's `mailcrane-cid:` handler. `None` if the
 /// body isn't downloaded, no part has that id, or the part is not a
 /// supported image type. Reads only the local database.
+///
+/// For an encrypted OpenPGP message (#526) only the decrypted entity is
+/// searched, decrypted again in memory: the body shows nothing else, so
+/// nothing else is asked for. Unwrapping may block, as for [`get_message`].
 #[uniffi::export]
 pub fn get_inline_part(
     db_path: String,
     message_id: i64,
     content_id: String,
 ) -> Result<Option<InlinePart>, SyncFailure> {
-    let store = Store::open(&db_path).map_err(|_| storage())?;
-    let Some(raw) = store
-        .get_body(MessageId(message_id))
-        .map_err(|_| storage())?
-    else {
+    let kw = crate::key_wrap::key_wrap().ok();
+    get_inline_part_with(&db_path, message_id, &content_id, kw.as_ref())
+}
+
+fn get_inline_part_with(
+    db_path: &str,
+    message_id: i64,
+    content_id: &str,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<Option<InlinePart>, SyncFailure> {
+    let store = Store::open(db_path).map_err(|_| storage())?;
+    let Some(Stored { raw, opened }) = stored_or_opened(&store, MessageId(message_id), kw)? else {
         return Ok(None);
     };
-    let part = mailcrane_mime::inline_part(&raw, &content_id).unwrap_or(None);
+    let source: &[u8] = match opened.as_ref().map(|o| (&o.content, o.status.encryption)) {
+        Some((Some(c), pgp::Encryption::Decrypted)) if c.kind == pgp::ContentKind::Entity => {
+            &c.bytes
+        }
+        // Inline text: no parts are shown.
+        Some((_, pgp::Encryption::Decrypted)) => return Ok(None),
+        // Nothing decrypted: shown as received.
+        _ => &raw,
+    };
+    let part = mailcrane_mime::inline_part(source, content_id).unwrap_or(None);
     Ok(part
         .filter(|p| INLINE_IMAGE_TYPES.contains(&p.mime_type.as_str()))
         .map(|p| InlinePart {
             mime_type: p.mime_type,
             bytes: p.bytes,
         }))
+}
+
+/// The decrypted entity of the stored message `id`, for a part inside it
+/// ([`PROTECTED_PART_PREFIX`]); `None` if it isn't stored or isn't decrypted
+/// now (the key is gone, say).
+pub(crate) fn decrypted_entity(
+    store: &Store,
+    id: MessageId,
+    kw: Option<&Arc<dyn KeyWrap>>,
+) -> Result<Option<pgp::Content>, SyncFailure> {
+    let Some(Stored { opened, .. }) = stored_or_opened(store, id, kw)? else {
+        return Ok(None);
+    };
+    Ok(opened
+        .filter(|o| o.status.encryption == pgp::Encryption::Decrypted)
+        .and_then(|o| o.content)
+        .filter(|c| c.kind == pgp::ContentKind::Entity))
 }
 
 #[cfg(test)]
@@ -1695,17 +1915,19 @@ b@example.net"
         assert_eq!(list[0].subject, want);
     }
 
-    /// alice's key in `pgp_keys`, secret too when `secret` (wrapped under a test key).
-    fn with_alice_key(path: &str, secret: bool) {
+    /// alice's key in `pgp_keys`, secret too when `secret`, wrapped under the test key wrap it
+    /// returns.
+    fn with_alice_key(path: &str, secret: bool) -> Arc<dyn KeyWrap> {
         let store = Store::open(path).expect("store");
         let name = if secret {
             "alice.sec.asc"
         } else {
             "alice.pub.asc"
         };
+        let kw: Arc<dyn KeyWrap> = Arc::new(mailcrane_testkit::MemoryKeyWrap::new());
         mailcrane_core::pgp::import(
             &store,
-            &mailcrane_testkit::MemoryKeyWrap::new(),
+            kw.as_ref(),
             &fixture("pgp", name),
             None,
             None,
@@ -1713,6 +1935,7 @@ b@example.net"
             1_800_000_000,
         )
         .expect("import");
+        kw
     }
 
     /// A row from alice, as the pgp fixtures are.
@@ -1805,8 +2028,9 @@ b@example.net"
             &from_alice(folder, 1),
             &fixture("pgp", "encrypted.eml"),
         );
+        // No key wrap installed (a call that raced start-up).
         let encryption = |path: &str| {
-            get_message(path.to_owned(), id, false)
+            get_message_with(path, id, false, None)
                 .expect("message")
                 .crypto
                 .map(|c| c.encryption)
@@ -1818,7 +2042,7 @@ b@example.net"
                 reason: CannotDecryptReason::NoSecretKey
             })
         );
-        // A secret key the FFI can't unwrap yet (#1425): not "keys lost".
+        // A secret key that can't be unwrapped without the key wrap: not "keys lost".
         with_alice_key(&path, true);
         assert_eq!(
             encryption(&path),
@@ -1892,5 +2116,201 @@ b@example.net"
             }]
         );
         assert_eq!(engine.mark_read(999), Err(message_gone()));
+    }
+    /// The database and its WAL after a checkpoint, as bytes: what's on disk.
+    fn on_disk(path: &str) -> Vec<u8> {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute_batch("PRAGMA wal_checkpoint(FULL);")
+            .expect("checkpoint");
+        let mut bytes = std::fs::read(path).expect("db");
+        bytes.extend(std::fs::read(format!("{path}-wal")).unwrap_or_default());
+        bytes
+    }
+
+    fn has(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+
+    #[test]
+    fn an_encrypted_message_opens_with_the_users_key() {
+        use crate::crypto_status::{
+            CryptoCoverage, CryptoEncryption, CryptoSignature, CryptoStatus,
+        };
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        for (uid, name, canary) in [
+            (1, "encrypted.eml", "canary-6f1c2a9e0d4b7e35"),
+            (2, "inline-encrypted.eml", "canary-1c8f07e4a29b6d53"),
+        ] {
+            let id = with_header_and_body(&path, &from_alice(folder, uid), &fixture("pgp", name));
+            let m = get_message_with(&path, id, false, Some(&kw)).expect("message");
+            assert_eq!(
+                m.crypto,
+                Some(CryptoStatus {
+                    encryption: CryptoEncryption::Decrypted,
+                    signature: CryptoSignature::None,
+                    coverage: CryptoCoverage::Whole,
+                }),
+                "{name}"
+            );
+            let MessageBody::Plain { text } = &m.body else {
+                panic!("{name}: {:?}", m.body);
+            };
+            assert!(text.contains(canary), "{name}");
+            // The encryption's own parts (the control part, the ciphertext) aren't attachments.
+            assert!(m.attachments.is_empty(), "{name}: {:?}", m.attachments);
+            // Decrypted in memory only.
+            assert!(!has(&on_disk(&path), canary), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_html_message_is_sanitised_and_its_cid_image_decrypted_per_request() {
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-cid.eml"),
+        );
+        let m = get_message_with(&path, id, false, Some(&kw)).expect("message");
+        let MessageBody::Html {
+            html,
+            remote_blocked,
+            ..
+        } = &m.body
+        else {
+            panic!("{:?}", m.body);
+        };
+        assert!(html.contains("canary-a83d5f10c2e97b64"));
+        assert!(html.contains(&cid_url("logo@example.org")));
+        assert!(*remote_blocked > 0, "remote images stay blocked");
+        // The inline image is shown in the body, not listed.
+        assert!(m.attachments.is_empty(), "{:?}", m.attachments);
+
+        let part = get_inline_part_with(&path, id, "logo@example.org", Some(&kw))
+            .expect("read")
+            .expect("found");
+        assert_eq!(part.mime_type, "image/png");
+        assert!(part.bytes.starts_with(b"\x89PNG"));
+        // Not decrypted now (no key wrap): nothing inside it is shown.
+        assert!(get_inline_part_with(&path, id, "logo@example.org", None)
+            .expect("read")
+            .is_none());
+        assert!(!has(&on_disk(&path), "canary-a83d5f10c2e97b64"));
+    }
+
+    #[test]
+    fn an_encrypted_part_between_unprotected_html_is_never_decrypted_into_it() {
+        // EFAIL direct exfiltration: `<img src="http://example.org/?` before the encrypted part
+        // and `">` after it. The part's plaintext must never land in the document.
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-in-mixed-efail.eml"),
+        );
+        for allow_remote in [false, true] {
+            let m = get_message_with(&path, id, allow_remote, Some(&kw)).expect("message");
+            assert_eq!(m.crypto, None, "not opened (a decryption oracle)");
+            let shown = format!("{:?}", m.body);
+            assert!(!shown.contains("canary-"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_the_decrypted_entity_is_saved_from_memory() {
+        use crate::attachments::{save_attachment_with, AttachmentFailure};
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-html-cid.eml"),
+        );
+        let inner = parse_message(&fixture("pgp", "encrypted-html-cid.inner.eml")).expect("parse");
+        let image = inner
+            .attachments
+            .iter()
+            .find(|a| a.content_id.is_some())
+            .expect("image");
+        let part_id = format!("{PROTECTED_PART_PREFIX}{}", image.part_id);
+        let dest = tempfile::tempdir().expect("dest");
+        let dest = dest.path().to_string_lossy().into_owned();
+        let saved = save_attachment_with(&path, id, &part_id, &dest, Some(&kw)).expect("saved");
+        assert!(std::fs::read(saved).expect("read").starts_with(b"\x89PNG"));
+        // Not decrypted now: not found, never the ciphertext.
+        assert_eq!(
+            save_attachment_with(&path, id, &part_id, &dest, None),
+            Err(AttachmentFailure::NotFound)
+        );
+    }
+
+    #[test]
+    fn an_encrypted_message_that_cannot_be_decrypted_is_shown_as_received() {
+        use crate::crypto_status::{CannotDecryptReason, CryptoEncryption};
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-other-key.eml"),
+        );
+        let m = get_message_with(&path, id, false, Some(&kw)).expect("message");
+        assert_eq!(
+            m.crypto.map(|c| c.encryption),
+            Some(CryptoEncryption::CannotDecrypt {
+                reason: CannotDecryptReason::NoSecretKey
+            })
+        );
+        // As before decryption: the ciphertext, to copy into another app.
+        assert_eq!(
+            m.body,
+            get_message_with(&path, id, false, None)
+                .expect("message")
+                .body
+        );
+        assert!(!format!("{:?}", m.body).contains("canary-"));
+        assert_eq!(m.from.email, "alice@example.org");
+    }
+
+    #[test]
+    fn a_partly_signed_message_is_shown_as_received() {
+        use crate::crypto_status::CryptoCoverage;
+        let (_dir, path, folder) = setup();
+        with_alice_key(&path, false);
+        // Nothing in it is secret: the unsigned text stays, and `Partial` says the signature
+        // doesn't cover it.
+        for (uid, name, signed, unsigned) in [
+            (
+                1,
+                "signed-with-footer.eml",
+                "A signed example from Alice.",
+                "example-list mailing list footer",
+            ),
+            (
+                2,
+                "inline-signed-partial.eml",
+                "Signed inline by Alice.",
+                "Unsigned footer after.",
+            ),
+        ] {
+            let id = with_header_and_body(&path, &from_alice(folder, uid), &fixture("pgp", name));
+            let m = get_message_with(&path, id, false, None).expect("message");
+            assert_eq!(
+                m.crypto.map(|c| c.coverage),
+                Some(CryptoCoverage::Partial),
+                "{name}"
+            );
+            let MessageBody::Plain { text } = &m.body else {
+                panic!("{name}: {:?}", m.body);
+            };
+            assert!(text.contains(signed), "{name}: {text}");
+            assert!(text.contains(unsigned), "{name}: {text}");
+        }
     }
 }
