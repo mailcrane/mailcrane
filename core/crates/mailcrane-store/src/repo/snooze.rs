@@ -310,13 +310,16 @@ const CURRENT_ROW: &str = concat!(
 
 /// Notice `n`'s message's visible row in the folder its wake moved it to
 /// (#1368), live first: its destination while that folder exists, else the
-/// account's Inbox by role.
+/// account's Inbox by role, else the folder named INBOX, as
+/// `wake_destination_sql!` falls back (#1417 review).
 const DESTINATION_ROW: &str = "(SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id \
      WHERE f.account_id = n.account_id AND m.message_id_header = n.message_id_header \
      AND m.hidden = 0 AND f.id = COALESCE( \
      (SELECT d.id FROM folders d WHERE d.id = n.destination_folder_id), \
      (SELECT i.id FROM folders i WHERE i.account_id = n.account_id AND i.role = 'inbox' \
-      ORDER BY i.remote_name LIMIT 1)) \
+      ORDER BY i.remote_name LIMIT 1), \
+     (SELECT i.id FROM folders i WHERE i.account_id = n.account_id \
+      AND lower(i.remote_name) = 'inbox' ORDER BY i.remote_name LIMIT 1)) \
      ORDER BY m.deleted, m.id DESC LIMIT 1)";
 
 /// What [`Store::snooze_messages`] did.
@@ -458,7 +461,11 @@ impl Store {
     /// it (#1350), and its message's row in the account's Snoozed folder, if
     /// there is one, is hidden until the move back. The notice keeps that
     /// row, and the subject and sender the snooze kept when it was made
-    /// (#1386), or that row's where the snooze kept none.
+    /// (#1386), or that row's where the snooze kept none. While a move or
+    /// delete of its message's Snoozed row is queued, the notice is held
+    /// back ([`Store::pending_snooze_notices`]): undone or refused, it is
+    /// delivered; done, the server wake finds the message gone and drops it
+    /// (#1417 review).
     pub fn take_due_snoozes(&self, now: i64) -> Result<Vec<DueSnooze>, StoreError> {
         let tx = self.write_tx()?;
         let due = {
@@ -557,12 +564,16 @@ impl Store {
             ),
             [],
         )?;
+        // Held back, neither delivered nor counted, while a move or delete
+        // of the message's Snoozed row is queued (#1417 review).
         let notices = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT n.id, n.account_id, n.message_id_header, \
                  COALESCE({CURRENT_ROW}, (SELECT k.id FROM messages k \
                  WHERE k.id = n.local_message_id)), \
                  n.woken_at, n.deliveries, n.subject, n.sender FROM snooze_notices n \
+                 WHERE NOT EXISTS (SELECT 1 FROM snoozes WHERE snoozes.account_id = n.account_id \
+                 AND snoozes.message_id_header = n.message_id_header AND EXISTS ({QUEUED_MOVE})) \
                  ORDER BY n.woken_at, n.id"
             ))?;
             let rows = stmt.query_map([], |r| {
@@ -579,7 +590,12 @@ impl Store {
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        tx.execute("UPDATE snooze_notices SET deliveries = deliveries + 1", [])?;
+        for n in &notices {
+            tx.execute(
+                "UPDATE snooze_notices SET deliveries = deliveries + 1 WHERE id = ?1",
+                params![n.id],
+            )?;
+        }
         tx.commit()?;
         Ok(notices)
     }
@@ -838,6 +854,66 @@ impl Store {
         let done = Self::guarded(&tx, &format!("DELETE FROM snoozes WHERE {SEEN}"), seen, &[])?;
         tx.commit()?;
         Ok(done)
+    }
+
+    /// [`Store::delete_snooze_if`] for a wake that found its message gone
+    /// from the server, moved or deleted out of Snoozed elsewhere (#1417
+    /// review): the "back from snooze" notices for it that the app hasn't
+    /// acknowledged go too, in the same transaction, so none is delivered
+    /// again for a message that isn't back.
+    pub fn delete_gone_snooze_if(
+        &self,
+        seen: &SnoozeSeen,
+        message: Option<MessageId>,
+    ) -> Result<bool, StoreError> {
+        let tx = self.write_tx()?;
+        let gone: Option<(i64, String)> = tx
+            .query_row(
+                &format!("SELECT account_id, message_id_header FROM snoozes WHERE {SEEN}"),
+                rusqlite::params_from_iter(seen_params(seen)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((account, header)) = gone else {
+            return Ok(false);
+        };
+        // The guarded delete first: if it applies nothing, nothing else
+        // goes either (the transaction rolls back when dropped).
+        if !Self::guarded(&tx, &format!("DELETE FROM snoozes WHERE {SEEN}"), seen, &[])? {
+            return Ok(false);
+        }
+        if let Some(m) = message {
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![m.0])?;
+        }
+        tx.execute(
+            "DELETE FROM snooze_notices WHERE account_id = ?1 AND message_id_header = ?2",
+            params![account, header],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Whether `account` has a visible copy of the message `header` names
+    /// in a folder other than its Snoozed folder, Trash, Junk or All Mail
+    /// (#1417 review): a wake that finds Snoozed empty takes that as the
+    /// message being back, wherever another install woke it to.
+    pub fn has_copy_outside_snoozed(
+        &self,
+        account: AccountId,
+        header: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            concat!(
+                "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id \
+                 WHERE f.account_id = ?1 AND m.message_id_header = ?2 AND m.hidden = 0 \
+                 AND m.deleted = 0 AND (f.role IS NULL OR f.role NOT IN ('trash', 'junk', 'all')) \
+                 AND NOT COALESCE(",
+                snoozed_folder_sql!(),
+                ", 0))"
+            ),
+            params![account.0, header],
+            |r| r.get(0),
+        )?)
     }
 
     /// Records step 1 (the target's UIDNEXT, just before the COPY or MOVE

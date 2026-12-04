@@ -62,13 +62,21 @@ class MailNotifier
                 val email = messages.first().accountEmail
                 val channel = ensureChannel(account, email)
                 val group = groupKey(account)
+                var postedHere = 0
+                var stopped = false
                 for (m in messages) {
                     if (!notify(notificationId(m.messageId), build(m, channel, group, hideContent))) {
-                        return posted
+                        stopped = true
+                        break
                     }
                     posted += m
+                    postedHere++
                 }
-                notify(summaryId(account), summary(account, email, channel, group, hideContent))
+                // What was posted before a stop still gets its group's summary (#1417 review).
+                if (postedHere > 0) {
+                    notify(summaryId(account), summary(account, email, channel, group, hideContent))
+                }
+                if (stopped) return posted
             }
             return posted
         }

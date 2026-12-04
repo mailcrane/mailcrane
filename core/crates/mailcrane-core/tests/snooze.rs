@@ -1838,3 +1838,110 @@ async fn a_wake_without_a_synced_snoozed_row_keeps_subject_and_sender() {
     assert_eq!(woken[0].from, "Bob");
     assert_eq!(woken[0].message_id, None);
 }
+
+/// #1417 review: the sync of the first folder a wake landed in fails with
+/// an error that may pass but isn't a dropped connection (the server
+/// refuses the header fetch): the syncs after it aren't tried either. On
+/// 1b13af9 only a network error stopped them, so Work was synced too.
+#[tokio::test]
+async fn a_refused_sync_after_the_wakes_stops_the_next_folders_sync() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .folder("Work", vec![raw("Plan", "plan@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    let work = folder(&store, account, "Work");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    snooze(&store, &visible(&store, work), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 2);
+    wake_acked(&store, WAKE);
+
+    let refusing = same_mailbox(
+        &imap,
+        vec![Fault::RefuseCommand {
+            folder: Some("INBOX".into()),
+            text: "BODYSTRUCTURE".into(),
+        }],
+    )
+    .await;
+    let report = run_sync(&refusing, &store, account, WAKE).await;
+    assert_eq!(report.woken, 2);
+    assert_eq!(imap.mailbox().messages("Work").await.len(), 1);
+    assert!(
+        visible(&store, inbox).is_empty(),
+        "the Inbox sync was refused"
+    );
+    assert!(visible(&store, work).is_empty(), "no sync after it");
+}
+
+/// A message snoozed from the Inbox and moved to Snoozed on the server,
+/// then woken locally with its notice not yet acknowledged.
+async fn woken_unacked(imap: &FakeImap, store: &Store) -> AccountId {
+    let account = setup(imap, store).await;
+    let inbox = folder(store, account, "INBOX");
+    snooze(store, &visible(store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(imap, store, account, NOW).await.snoozed, 1);
+    assert_eq!(imap.mailbox().messages("Snoozed").await.len(), 1);
+    account
+}
+
+/// #1417 review: the message was deleted from Snoozed on another device
+/// before the wake. The wake finds it in neither Snoozed nor its
+/// destination, so it ends the snooze and drops the notice the app hasn't
+/// acknowledged: it isn't delivered again. On 1b13af9 it was.
+#[tokio::test]
+async fn a_wake_that_finds_the_message_gone_drops_its_notice() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = woken_unacked(&imap, &store).await;
+    let uid = imap.mailbox().messages("Snoozed").await[0].uid;
+    imap.mailbox().expunge("Snoozed", uid).await;
+    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
+
+    run_sync(&imap, &store, account, WAKE).await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    assert!(imap.mailbox().messages("INBOX").await.is_empty());
+    assert!(
+        wake_due(&store, WAKE, &Quiet).expect("wake").is_empty(),
+        "the notice is dropped"
+    );
+}
+
+/// #1417 review, the other case: another install already woke it, so it is
+/// back in the Inbox. The wake ends the snooze and the notice stays.
+#[tokio::test]
+async fn a_wake_another_install_did_keeps_its_notice() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = woken_unacked(&imap, &store).await;
+    assert!(
+        imap.mailbox()
+            .move_messages("Snoozed", |_| true, "INBOX")
+            .await
+    );
+    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
+
+    run_sync(&imap, &store, account, WAKE).await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
+    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
+}

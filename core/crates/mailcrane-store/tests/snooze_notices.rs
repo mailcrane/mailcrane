@@ -696,3 +696,243 @@ fn two_accounts_with_one_message_id_stay_apart() -> R {
     assert_eq!(left[0].account_id, a);
     Ok(())
 }
+
+/// #1417 review, migration 0045 on data: a v44 database's snoozes and
+/// notices survive it. The snooze gets a blank subject and sender, so its
+/// wake takes them from the Snoozed row; the notice has no destination and
+/// is still delivered.
+#[test]
+fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("m.db");
+    let a = {
+        let store = Store::open(&path)?;
+        let a = account(&store)?;
+        snoozed(&store, a, "<m1@example.org>")?;
+        store.take_due_snoozes(WAKE)?;
+        let id = store
+            .snooze_message(&NewSnooze {
+                account_id: a,
+                message_id_header: "<m2@example.org>".into(),
+                original_folder_id: None,
+                hide_message: None,
+                snapshot_from: None,
+                wake_at: WAKE + 600,
+            })?
+            .ok_or("snooze refused")?;
+        store.finish_snooze(id, true)?;
+        snoozed_row(&store, a, "<m2@example.org>", Some("Bob"))?;
+        a
+    };
+    {
+        // Back to schema 44: 0045's columns go.
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "ALTER TABLE snoozes DROP COLUMN subject;
+             ALTER TABLE snoozes DROP COLUMN sender;
+             ALTER TABLE snooze_notices DROP COLUMN destination_folder_id;
+             PRAGMA user_version = 44;",
+        )?;
+    }
+    let store = Store::open(&path)?;
+    let destination: Option<i64> = rusqlite::Connection::open(&path)?.query_row(
+        "SELECT destination_folder_id FROM snooze_notices",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(destination, None);
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(headers(&notices), ["<m1@example.org>"]);
+    assert_eq!(notices[0].account_id, a);
+    let kept = store.get_snooze(a, "<m2@example.org>")?.ok_or("snooze")?;
+    assert_eq!((kept.subject.as_str(), kept.sender.as_str()), ("", ""));
+    assert_eq!(kept.wake_at, WAKE + 600);
+    store.take_due_snoozes(WAKE + 600)?;
+    let notices = store.pending_snooze_notices(WAKE + 600)?;
+    assert_eq!(headers(&notices), ["<m1@example.org>", "<m2@example.org>"]);
+    assert_eq!(notices[1].subject, "Lunch on Friday");
+    assert_eq!(notices[1].sender, "Bob");
+    Ok(())
+}
+
+/// A snooze made from the Inbox whose message is synced in Snoozed, with a
+/// delete of that row queued (#1417 review). Returns the Snoozed row and
+/// the queued op.
+fn deleted_in_snoozed(
+    store: &Store,
+    account: AccountId,
+) -> Result<(MessageId, OpId), Box<dyn std::error::Error>> {
+    snoozed_from_inbox(store, account, "<m1@example.org>", Some("Dev Mail"), None)?;
+    let row = snoozed_row(store, account, "<m1@example.org>", Some("Bob"))?;
+    let snoozed = folder(store, account, "Snoozed", None)?;
+    let op = store
+        .queue_op(
+            account,
+            OpKind::Expunge,
+            snoozed,
+            None,
+            &[OpMessage {
+                message_id: row,
+                uid: 7,
+            }],
+            WAKE - 60,
+        )?
+        .ok_or("nothing queued")?;
+    Ok((row, op))
+}
+
+/// #1417 review: deleting a snoozed message from Snoozed forgets the
+/// subject and sender its snooze kept, and while the delete is queued the
+/// wake's notice is held back, neither delivered nor counted. Refused (or
+/// undone) after the wake, the notice is delivered with the row's text. On
+/// 1b13af9 the wake's notice showed the deleted message's subject.
+#[test]
+fn a_queued_delete_in_snoozed_forgets_the_snapshot_and_holds_the_notice() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let (row, op) = deleted_in_snoozed(&store, a)?;
+    let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+    assert_eq!((kept.subject.as_str(), kept.sender.as_str()), ("", ""));
+    assert_eq!(store.take_due_snoozes(WAKE)?.len(), 1);
+    for _ in 0..4 {
+        assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "held");
+    }
+    store.fail_op(op)?;
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(notices.len(), 1, "delivered once the delete is refused");
+    assert_eq!(notices[0].deliveries, 1, "held calls don't count");
+    assert_eq!(notices[0].local_message_id, Some(row));
+    assert_eq!(notices[0].subject, "Lunch on Friday");
+    assert_eq!(notices[0].sender, "Bob");
+    Ok(())
+}
+
+/// #1417 review (self-review): moving a snoozed message from Snoozed to an
+/// ordinary folder keeps the subject and sender its snooze kept; a move to
+/// Trash forgets them.
+#[test]
+fn only_a_move_to_trash_forgets_the_snapshot() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let (_, inbox) = snoozed_from_inbox(&store, a, "<m1@example.org>", Some("Dev Mail"), None)?;
+    let row = snoozed_row(&store, a, "<m1@example.org>", Some("Bob"))?;
+    let snoozed = folder(&store, a, "Snoozed", None)?;
+    let trash = folder(&store, a, "Trash", Some(FolderRole::Trash))?;
+    let one = [OpMessage {
+        message_id: row,
+        uid: 7,
+    }];
+    let op = store
+        .queue_op(a, OpKind::Move, snoozed, Some(inbox), &one, WAKE - 60)?
+        .ok_or("nothing queued")?;
+    let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+    assert_eq!(kept.sender, "Dev Mail", "a move to the Inbox keeps it");
+    store.fail_op(op)?;
+    store
+        .queue_op(a, OpKind::Move, snoozed, Some(trash), &one, WAKE - 60)?
+        .ok_or("nothing queued")?;
+    let kept = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+    assert_eq!((kept.subject.as_str(), kept.sender.as_str()), ("", ""));
+    Ok(())
+}
+
+/// #1417 review (self-review): a wake that finds Snoozed empty counts the
+/// message as back when this device has a visible copy outside Snoozed,
+/// Trash, Junk and All Mail.
+#[test]
+fn a_copy_outside_snoozed_counts_as_back() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let h = "<m1@example.org>";
+    snoozed_row(&store, a, h, Some("Bob"))?;
+    let trash = folder(&store, a, "Trash", Some(FolderRole::Trash))?;
+    row_in(&store, trash, 1, h, "Lunch", None, None)?;
+    assert!(
+        !store.has_copy_outside_snoozed(a, h)?,
+        "Snoozed and Trash only"
+    );
+    let work = folder(&store, a, "Work", None)?;
+    row_in(&store, work, 1, h, "Lunch", None, None)?;
+    assert!(store.has_copy_outside_snoozed(a, h)?);
+    assert!(!store.has_copy_outside_snoozed(a, "<other@example.org>")?);
+    Ok(())
+}
+
+/// #1417 review: once the delete is done on the server, a wake that runs
+/// before the server's wake finds the message gone has neither subject nor
+/// sender to show.
+#[test]
+fn a_done_delete_in_snoozed_leaves_no_text_for_the_notice() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let (_, op) = deleted_in_snoozed(&store, a)?;
+    store.complete_op(op, true)?;
+    store.take_due_snoozes(WAKE)?;
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        (notices[0].subject.as_str(), notices[0].sender.as_str()),
+        ("", "")
+    );
+    Ok(())
+}
+
+/// #1417 review: a refused (or undone) delete puts the row back in
+/// Snoozed, and the notice takes its text from that row.
+#[test]
+fn a_refused_delete_in_snoozed_fills_the_notice_from_the_row() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let (row, op) = deleted_in_snoozed(&store, a)?;
+    store.fail_op(op)?;
+    store.take_due_snoozes(WAKE)?;
+    let notices = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].local_message_id, Some(row));
+    assert_eq!(notices[0].subject, "Lunch on Friday");
+    assert_eq!(notices[0].sender, "Bob");
+    Ok(())
+}
+
+/// #1417 review: a wake that finds its message gone from the server ends
+/// the snooze with its notices, so none is delivered again; a snooze
+/// changed meanwhile keeps them.
+#[test]
+fn a_gone_wake_drops_its_notices() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    snoozed(&store, a, "<m1@example.org>")?;
+    snoozed(&store, a, "<m2@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    let s = store.get_snooze(a, "<m1@example.org>")?.ok_or("snooze")?;
+    assert!(store.delete_gone_snooze_if(&s.seen(), None)?);
+    assert!(store.get_snooze(a, "<m1@example.org>")?.is_none());
+    let left = store.pending_snooze_notices(WAKE)?;
+    assert_eq!(headers(&left), ["<m2@example.org>"]);
+    let s2 = store.get_snooze(a, "<m2@example.org>")?.ok_or("snooze")?;
+    store.delete_snooze(s2.id, false)?;
+    assert!(!store.delete_gone_snooze_if(&s2.seen(), None)?);
+    assert_eq!(store.pending_snooze_notices(WAKE)?.len(), 1);
+    Ok(())
+}
+
+/// #1417 review: with no destination recorded, a notice finds its row in a
+/// folder named INBOX with no role, as the wake's destination falls back.
+/// On 1b13af9 it found no row, so the notice stayed once read.
+#[test]
+fn a_notice_falls_back_to_the_folder_named_inbox() -> R {
+    let store = Store::open_in_memory()?;
+    let a = account(&store)?;
+    let id = snoozed(&store, a, "<m1@example.org>")?;
+    store.take_due_snoozes(WAKE)?;
+    store.delete_snooze(id, false)?;
+    let inbox = folder(&store, a, "INBOX", None)?;
+    let row = row_in(&store, inbox, 1, "<m1@example.org>", "Lunch", None, None)?;
+    assert_eq!(
+        store.pending_snooze_notices(WAKE)?[0].local_message_id,
+        Some(row)
+    );
+    seen(&store, row)?;
+    assert!(store.pending_snooze_notices(WAKE)?.is_empty(), "read");
+    Ok(())
+}
