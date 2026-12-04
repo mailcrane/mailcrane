@@ -286,16 +286,26 @@ fn cleaned_away(c: char) -> bool {
 /// Then an encoded name that matches an unchanged sibling, or at the top
 /// level a role name, is encoded again (`Rec&IA4-eipts` to `Rec&-IA4-eipts`)
 /// until it matches neither. Each round adds a character, because a changed
-/// name's encoding always holds `&`, so it stops within siblings + 1
+/// name's encoding always holds `&`, so one row stops within siblings + 1
 /// rounds; two encoded names can't be equal, modified UTF-7 being one to
-/// one, and an unchanged row still never changes.
+/// one, and an unchanged row still never changes. A changed row left as it
+/// was that reads like an encoded row's final name is encoded too
+/// (#1487 review).
+///
+/// The rounds a name needs depend only on its key, so they're remembered per
+/// sibling group and key ([`rounds_for`]): many rows that share a key, or
+/// whose rounds pass through the same keys, walk the chain of matching
+/// siblings once between them, and `list_folders` stays near linear on a
+/// hostile list (#1487 review). Only a name cut at the length limit can end
+/// on a different key than its rounds predict; it's then encoded again one
+/// round at a time, within one budget shared by every row.
 fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
     let roles: HashSet<String> = role_names
         .iter()
         .map(|n| look_key(&folder_name_line(n)))
         .filter(|k| !k.is_empty())
         .collect();
-    let is_role = |look: &Look, key: &str| look.parent.is_empty() && roles.contains(key);
+    let is_role = |parent: &[String], key: &str| parent.is_empty() && roles.contains(key);
     let mut seen: HashMap<(&[String], &str), usize> = HashMap::new();
     for look in looks {
         let n = seen
@@ -303,37 +313,124 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
             .or_default();
         *n = n.saturating_add(1);
     }
-    let mut encoded_rows = Vec::new();
-    for (row, look) in rows.iter_mut().zip(looks) {
-        let Some(encoded) = look.encoded.as_ref() else {
-            continue;
-        };
-        let at = (look.parent.as_slice(), look.key.as_str());
-        if seen.get(&at).copied().unwrap_or(0) > 1 || is_role(look, &look.key) {
-            row.display_name.clone_from(encoded);
-            encoded_rows.push((row, look));
-        }
-    }
     let plain: HashSet<(&[String], &str)> = looks
         .iter()
         .filter(|l| l.encoded.is_none())
         .map(|l| (l.parent.as_slice(), l.key.as_str()))
         .collect();
-    for (row, look) in encoded_rows {
-        for _ in 0..=plain.len() {
-            let key = look_key(&row.display_name);
-            if !plain.contains(&(look.parent.as_slice(), key.as_str())) && !is_role(look, &key) {
-                break;
-            }
-            // `one_line` may cut a name at the length limit back to what it
-            // was; stop rather than go round.
-            let again = one_line(&mailcrane_imap::mutf7::encode(&row.display_name));
-            if again == row.display_name {
-                break;
-            }
-            row.display_name = again;
+    let taken =
+        |parent: &[String], key: &str| plain.contains(&(parent, key)) || is_role(parent, key);
+    let mut walk = Rounds {
+        memo: HashMap::new(),
+        budget: rows.len().saturating_add(plain.len()),
+    };
+    let mut finals: HashSet<(&[String], String)> = HashSet::new();
+    let mut left: Vec<(&mut FolderSummary, &Look)> = Vec::new();
+    for (row, look) in rows.iter_mut().zip(looks) {
+        let Some(encoded) = look.encoded.as_ref() else {
+            continue;
+        };
+        let parent = look.parent.as_slice();
+        if seen.get(&(parent, look.key.as_str())).copied().unwrap_or(0) > 1
+            || is_role(parent, &look.key)
+        {
+            row.display_name = walk.final_name(parent, encoded, &taken);
+            finals.insert((parent, look_key(&row.display_name)));
+        } else {
+            left.push((row, look));
         }
     }
+    for (row, look) in left {
+        let parent = look.parent.as_slice();
+        if let Some(encoded) = look.encoded.as_ref() {
+            if finals.contains(&(parent, look.key.clone())) {
+                row.display_name = walk.final_name(parent, encoded, &taken);
+            }
+        }
+    }
+}
+
+/// [`tell_apart`]'s second pass: how many rounds each key needs, and what's
+/// left of the shared budget for names cut at the length limit.
+struct Rounds<'a> {
+    memo: HashMap<&'a [String], HashMap<String, usize>>,
+    budget: usize,
+}
+
+impl<'a> Rounds<'a> {
+    /// `encoded`, encoded again until it matches no `taken` name.
+    fn final_name(
+        &mut self,
+        parent: &'a [String],
+        encoded: &str,
+        taken: &impl Fn(&[String], &str) -> bool,
+    ) -> String {
+        let rounds = self.rounds_for(parent, look_key(encoded), taken);
+        let mut name = one_line(&with_dashes(encoded, rounds));
+        while self.budget > 0 && taken(parent, &look_key(&name)) {
+            self.budget -= 1;
+            // `one_line` may cut a name at the length limit back to what it
+            // was; stop rather than go round.
+            let again = one_line(&mailcrane_imap::mutf7::encode(&name));
+            if again == name {
+                break;
+            }
+            name = again;
+        }
+        name
+    }
+
+    /// How many rounds `key` needs to match no `taken` name. A round turns
+    /// each `&` into `&-`, in the key as in the name (both are printable
+    /// ASCII, and folding case doesn't touch `&` or `-`), so the rounds are
+    /// counted on keys alone. Every key passed on the way is remembered with
+    /// its own count. A key with no `&` can't change and needs none.
+    fn rounds_for(
+        &mut self,
+        parent: &'a [String],
+        start: String,
+        taken: &impl Fn(&[String], &str) -> bool,
+    ) -> usize {
+        let memo = self.memo.entry(parent).or_default();
+        let mut passed: Vec<String> = Vec::new();
+        let mut key = start;
+        let mut after = 0;
+        loop {
+            if let Some(&n) = memo.get(&key) {
+                after = n;
+                break;
+            }
+            if !taken(parent, &key) {
+                break;
+            }
+            let next = key.replace('&', "&-");
+            if next == key {
+                break;
+            }
+            passed.push(std::mem::replace(&mut key, next));
+        }
+        memo.entry(key).or_insert(after);
+        let mut total = after;
+        for key in passed.into_iter().rev() {
+            total = total.saturating_add(1);
+            memo.insert(key, total);
+        }
+        total
+    }
+}
+
+/// `name` after `rounds` rounds of modified UTF-7 encoding, uncut: for
+/// printable ASCII, each round only turns `&` into `&-`.
+fn with_dashes(name: &str, rounds: usize) -> String {
+    let dashes = "-".repeat(rounds);
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        out.push(c);
+        if c == '&' {
+            out.push_str(&dashes);
+        }
+    }
+    out
 }
 
 /// The name `list_folders` shows for `folder` at its place: `name`
@@ -1431,5 +1528,116 @@ mod tests {
         let mut names = shown_names(&path, account);
         names.sort();
         assert_eq!(names, ["&2D3caCAN2D3caQ-", "\u{1F468}\u{1F469}"]);
+    }
+
+    fn row(id: i64, name: &str) -> FolderSummary {
+        FolderSummary {
+            id,
+            display_name: name.to_owned(),
+            role: None,
+            depth: 0,
+            unread_count: 0,
+            can_change: false,
+            can_take_moves: true,
+            can_hold_subfolders: true,
+        }
+    }
+
+    #[test]
+    fn many_look_alikes_over_a_chain_of_siblings_stay_fast() {
+        // #1487 review: 9,000 case variants of `abcdefghijklmn<U+200E>`
+        // share one key, and 900 unchanged siblings read like each round of
+        // their encoding. Walked row by row, that's 8.1M rounds.
+        let base = "abcdefghijklmn";
+        let mut rows = Vec::new();
+        let mut looks = Vec::new();
+        for i in 0..9_000_u32 {
+            let variant: String = base
+                .chars()
+                .enumerate()
+                .map(|(bit, c)| {
+                    if i >> bit & 1 == 1 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let shown = format!("{variant}&IA4-");
+            rows.push(row(i64::from(i), &variant));
+            looks.push(Look {
+                parent: Vec::new(),
+                key: base.to_owned(),
+                encoded: Some(shown),
+            });
+        }
+        for dashes in 0..900 {
+            let name = format!("{base}&{}IA4-", "-".repeat(dashes));
+            rows.push(row(100_000 + i64::try_from(dashes).expect("small"), &name));
+            looks.push(Look {
+                parent: Vec::new(),
+                key: look_key(&name),
+                encoded: None,
+            });
+        }
+        let started = std::time::Instant::now();
+        tell_apart(&mut rows, &looks, &[]);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        let want_tail = format!("&{}IA4-", "-".repeat(900));
+        let plain: HashSet<String> = looks
+            .iter()
+            .filter(|l| l.encoded.is_none())
+            .map(|l| l.key.clone())
+            .collect();
+        for r in rows.iter().take(9_000) {
+            assert!(r.display_name.ends_with(&want_tail), "{}", r.display_name);
+            assert!(!plain.contains(&look_key(&r.display_name)));
+        }
+    }
+
+    #[test]
+    fn rounds_are_the_same_as_encoding_one_at_a_time() {
+        // A row next to `Rec&IA4-eipts` and `Rec&-IA4-eipts` needs two rounds.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Receipts", "Receipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+            ("Rec&IA4-eipts", "Rec&-IA4-eipts", None),
+            ("Rec&-IA4-eipts", "Rec&--IA4-eipts", None),
+        ]);
+        let names = shown_names(&path, account);
+        assert!(names.contains(&"Rec&--IA4-eipts".to_owned()), "{names:?}");
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "Rec&-IA4-eipts")
+                .count(),
+            1,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_row_reading_like_an_encoded_one_is_encoded_too() {
+        // #1487 review nit: `Rec&IA4-eipts<U+200B>` cleans to the name the
+        // look-alike of `Receipts` is shown by.
+        let (_dir, path, account, _) = setup_remote(&[
+            ("Receipts", "Receipts", None),
+            ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
+            ("Rec&IA4-eipts\u{200B}", "Rec&-IA4-eipts&IAs-", None),
+        ]);
+        let names = shown_names(&path, account);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| n.as_str() == "Rec&IA4-eipts")
+                .count(),
+            1,
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"Rec&-IA4-eipts&IAs-".to_owned()),
+            "{names:?}"
+        );
     }
 }

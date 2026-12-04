@@ -213,6 +213,13 @@ val cargoNdkBuild by tasks.registering(Exec::class) {
     workingDir = coreDir.asFile
     inputs.dir(coreDir.dir("crates"))
     inputs.files(coreDir.file("Cargo.toml"), coreDir.file("Cargo.lock"))
+    // The core's build script reads the standard folder names from every
+    // language's strings (#1408), so a translation alone must rebuild it.
+    inputs.files(
+        fileTree("src/main/res") {
+            include("values*/strings*.xml")
+        },
+    )
     // Debug and release builds share the output folder; a change of profile or
     // features must rebuild the library.
     inputs.property("rustProfile", rustProfile)
