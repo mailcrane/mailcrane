@@ -578,6 +578,7 @@ fn waking(f: &Fixture, header: &str) -> Result<SnoozeId, Box<dyn std::error::Err
             message_id_header: header.into(),
             original_folder_id: Some(f.inbox),
             hide_message: None,
+            snapshot_from: None,
             wake_at: 1_795_600_000,
         })?
         .ok_or("waking")?;
@@ -744,6 +745,7 @@ fn waking_to(
             message_id_header: header.into(),
             original_folder_id: original,
             hide_message: None,
+            snapshot_from: None,
             wake_at: 1_795_600_000,
         })?
         .ok_or("waking")?;
@@ -1482,7 +1484,7 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
     {
         // Back to schema 38: one session per copy, 7 for `a`'s, none for `b`'s.
         // 0040's outbox columns go too, so its re-run doesn't add them twice, and 0041's
-        // table and trigger (#1156), which 0041 makes again, 0042's column (#1261), and 0043's table and triggers (#263), and 0044's (#1350).
+        // table and trigger (#1156), which 0041 makes again, 0042's column (#1261), and 0043's table and triggers (#263), and 0044's (#1350), and 0045's columns (#1386).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
             "DROP TRIGGER messages_local_colours;
@@ -1491,6 +1493,8 @@ fn migration_0039_gives_each_colour_its_copys_session() -> R {
              DROP TRIGGER outbox_invite_reply_deleted;
              DROP TABLE invite_replies;
              DROP TABLE snooze_notices;
+             ALTER TABLE snoozes DROP COLUMN subject;
+             ALTER TABLE snoozes DROP COLUMN sender;
              DROP INDEX idx_notified_pending;
              ALTER TABLE notified DROP COLUMN acked;
              ALTER TABLE notified DROP COLUMN deliveries;

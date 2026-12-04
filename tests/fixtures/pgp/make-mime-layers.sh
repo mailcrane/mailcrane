@@ -14,8 +14,6 @@ set -euo pipefail
 export GNUPGHOME
 GNUPGHOME="$(mktemp -d)"
 WORK="$(mktemp -d)"
-# Everything below is relative to this folder, wherever it's run from.
-cd "$(dirname "$0")"
 # Set before anything runs: the .entity files below are removed even if a step fails.
 trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME" "$WORK" encrypted.entity signed.entity' EXIT
 

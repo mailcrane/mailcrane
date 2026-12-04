@@ -292,7 +292,19 @@ fn apply_and_queue_in_tx(
         });
     }
     let mut kept: Vec<(OpMessage, bool, Option<String>, bool)> = Vec::new();
+    let deleting = match (kind, dest) {
+        (OpKind::Expunge, _) => true,
+        (OpKind::Move, Some(to)) => tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM folders WHERE id = ?1 AND role IN ('trash', 'junk'))",
+            params![to.0],
+            |r| r.get(0),
+        )?,
+        _ => false,
+    };
     for (m, (kept_here, kept_header, mirrored)) in messages.iter().zip(records) {
+        if deleting {
+            forget_snooze_snapshot(tx, account, *m)?;
+        }
         apply_local(tx, kind, folder, *m)?;
         if kind == OpKind::MarkRead {
             // Read after a wake was due: the read wins over the wake's
@@ -699,6 +711,33 @@ fn headers_of(
     args.extend(extra);
     let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// A delete of `m`'s row in its account's Snoozed folder (an expunge, or a
+/// move to Trash or Junk) is being queued (#1417 review): the snooze forgets
+/// the subject and sender it kept for its "back from snooze" notice (#1386),
+/// so a message the user deleted never shows its text in one. A move to any
+/// other folder keeps them. An Undo or a refusal leaves the row in Snoozed,
+/// which fills a notice as before the snapshot existed. Not a snooze still
+/// hiding a row elsewhere (`local_message_id`): that one is being made from
+/// another copy, which the user still has.
+fn forget_snooze_snapshot(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    m: OpMessage,
+) -> Result<(), StoreError> {
+    tx.execute(
+        concat!(
+            "UPDATE snoozes SET subject = '', sender = '' WHERE account_id = ?2 \
+             AND local_message_id IS NULL AND message_id_header = \
+             (SELECT msg.message_id_header FROM messages msg JOIN folders f \
+             ON f.id = msg.folder_id WHERE msg.id = ?1 AND f.account_id = ?2 AND ",
+            snoozed_folder_sql!(),
+            ")"
+        ),
+        params![m.message_id.0, account.0],
+    )?;
+    Ok(())
 }
 
 /// After this device's own expunge deleted rows of `headers` from `folder` (#1156): what was

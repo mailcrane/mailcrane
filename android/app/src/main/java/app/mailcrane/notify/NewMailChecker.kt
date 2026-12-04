@@ -38,7 +38,7 @@ class NewMailChecker internal constructor(
     private val events: Flow<CoreEvent>,
     private val core: NotificationsCore,
     private val settings: AppSettings,
-    private val post: (List<NewMailNotification>, Boolean) -> Unit,
+    private val post: (List<NewMailNotification>, Boolean) -> List<NewMailNotification>,
     private val inForeground: suspend () -> Boolean,
 ) {
     @Inject
@@ -90,19 +90,25 @@ class NewMailChecker internal constructor(
     }
 
     /**
-     * Shows [mail] unless the app is on screen or notifications are off, then acknowledges it either
-     * way. Cancelled before that, nothing is acknowledged and the next take returns it again.
+     * Shows [mail] unless the app is on screen or notifications are off, then acknowledges what was
+     * posted or deliberately skipped: mail a revoked permission kept from posting comes back on the
+     * next take (#1368). Cancelled before that, nothing is acknowledged and the next take returns it
+     * again.
      */
     suspend fun show(mail: List<NewMailNotification>) {
         if (mail.isEmpty()) return
-        if (settings.notificationsEnabled.first() && !inForeground()) {
-            val hide = settings.hideContentOutsideApp.first() || settings.appLockEnabled.first()
-            post(mail, hide)
-        }
+        val handled =
+            if (settings.notificationsEnabled.first() && !inForeground()) {
+                val hide = settings.hideContentOutsideApp.first() || settings.appLockEnabled.first()
+                post(mail, hide)
+            } else {
+                mail
+            }
+        if (handled.isEmpty()) return
         // Only the short ack is non-cancellable: posted (or deliberately skipped) means done.
         withContext(NonCancellable) {
             try {
-                core.ackNewMail(mail)
+                core.ackNewMail(handled)
             } catch (_: SyncFailure) {
                 // The database failed; the mail comes back on a later take, at most twice more.
             }

@@ -56,9 +56,16 @@ async fn sync_all(imap: &FakeImap, store: &Store, account: AccountId) {
 
 async fn run_sync(imap: &FakeImap, store: &Store, account: AccountId, now: i64) {
     let mut session = connect(imap).await;
-    Box::pin(sync_snoozes(store, &mut session, &Quiet, account, now))
-        .await
-        .expect("sync snoozes");
+    Box::pin(sync_snoozes(
+        store,
+        &mut session,
+        &Quiet,
+        account,
+        now,
+        SyncConfig::default(),
+    ))
+    .await
+    .expect("sync snoozes");
     session.logout().await;
 }
 

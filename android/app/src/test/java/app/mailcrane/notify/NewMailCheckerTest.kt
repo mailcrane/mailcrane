@@ -66,6 +66,9 @@ class NewMailCheckerTest {
     private val posts = mutableListOf<List<Long>>()
     private var foreground = false
 
+    /** When set, the notifier posts only these message ids, like a permission revoked partway. */
+    private var postable: Set<Long>? = null
+
     /** When set, the foreground check waits for it, as `show`'s main-thread hop can. */
     private var foregroundGate: CompletableDeferred<Unit>? = null
 
@@ -74,7 +77,11 @@ class NewMailCheckerTest {
             events = emptyFlow(),
             core = core,
             settings = settings,
-            post = { mail, _ -> posts += mail.map { it.messageId } },
+            post = { mail, _ ->
+                val handled = postable?.let { only -> mail.filter { it.messageId in only } } ?: mail
+                posts += handled.map { it.messageId }
+                handled
+            },
             inForeground = {
                 foregroundGate?.await()
                 foreground
@@ -120,6 +127,29 @@ class NewMailCheckerTest {
             checker.checkStored()
             assertEquals(listOf(listOf(7L)), posts)
             assertEquals(listOf(listOf(7L)), core.acks)
+        }
+
+    @Test
+    fun onlyMailThatWasPostedIsAcknowledged() =
+        runTest {
+            // #1368's sibling: the permission was revoked after the first post.
+            core.pending = listOf(mail(7), mail(8))
+            postable = setOf(7L)
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L)), core.acks)
+            // The rest comes back on the next take.
+            postable = null
+            checker.checkStored()
+            assertEquals(listOf(listOf(7L), listOf(8L)), core.acks)
+        }
+
+    @Test
+    fun nothingPostedMeansNoAck() =
+        runTest {
+            postable = emptySet()
+            checker.checkStored()
+            assertEquals(emptyList<List<Long>>(), core.acks)
+            assertEquals(listOf(mail(7)), core.takeNewMail())
         }
 
     @Test

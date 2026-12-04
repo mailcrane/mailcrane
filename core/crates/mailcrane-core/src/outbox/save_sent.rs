@@ -6,12 +6,19 @@
 //! ([`ServerQuirk::AutoSavesSent`]) are skipped under the `auto` setting.
 //! A failed copy is never a reason to send the message again: the message
 //! stays sent, with its copy marked failed for the user to retry.
+//!
+//! Once a copy is in the Sent folder (appended here, or filed by the server
+//! itself), that folder is synced on the same session, so the copy's row is
+//! stored and an open Sent list is told (#1417).
 
 use mailcrane_imap::{save_folders, AppendFlags, ImapError, ServerQuirk, Session};
-use mailcrane_store::{AccountId, FolderRole, OutboxMessage, SaveSentCopy, SentCopy, Store};
+use mailcrane_store::{
+    AccountId, FolderId, FolderRole, OutboxMessage, SaveSentCopy, SentCopy, Store,
+};
 
 use crate::actions::backoff_secs;
-use crate::sync::SyncError;
+use crate::events::{EventListener, SyncErrorKind};
+use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 
 /// The name used when the server has no Sent folder at all.
 pub const SENT_FOLDER_NAME: &str = "Sent";
@@ -29,21 +36,24 @@ pub struct SaveReport {
     pub remaining: usize,
 }
 
-/// The Sent folder's server name, creating `Sent` if the account has none.
+/// The account's Sent folder: its row id and server name.
+fn find_sent(store: &Store, account: AccountId) -> Result<Option<(FolderId, String)>, SyncError> {
+    Ok(store
+        .list_folders(account)?
+        .into_iter()
+        .find(|f| f.details.role == Some(FolderRole::Sent))
+        .map(|f| (f.id, f.details.remote_name)))
+}
+
+/// The Sent folder's row id and server name, creating `Sent` if the account
+/// has none.
 async fn sent_folder(
     store: &Store,
     session: &mut Session,
     account: AccountId,
-) -> Result<Option<String>, SyncError> {
-    let find = |store: &Store| -> Result<Option<String>, SyncError> {
-        Ok(store
-            .list_folders(account)?
-            .into_iter()
-            .find(|f| f.details.role == Some(FolderRole::Sent))
-            .map(|f| f.details.remote_name))
-    };
-    if let Some(name) = find(store)? {
-        return Ok(Some(name));
+) -> Result<Option<(FolderId, String)>, SyncError> {
+    if let Some(found) = find_sent(store, account)? {
+        return Ok(Some(found));
     }
     if session.create_folder(SENT_FOLDER_NAME).await.is_err() {
         return Ok(None);
@@ -51,21 +61,54 @@ async fn sent_folder(
     // List again so the new folder is saved, with its role from its name.
     let listed = session.list_folders().await?;
     save_folders(store, account, &listed)?;
-    find(store)
+    find_sent(store, account)
 }
 
 /// Uploads the account's pending sent copies that are due by `now`.
 /// Errors only for a local database failure or a failed folder listing.
+///
+/// Then, when a copy was saved, or skipped because the server files its own
+/// (`auto` with [`ServerQuirk::AutoSavesSent`]), syncs the Sent folder with
+/// `config`, so the copy's row is stored before that folder's
+/// `MessagesChanged` reaches `listener` (#1417). Without it, an open Sent
+/// list showed the copy only after the next sync of that folder. That sync
+/// is best effort: a failure is logged and the next sync brings the row. It
+/// is skipped after connection trouble in the uploads. Only a local
+/// database failure comes back as the error; the copies are recorded by
+/// then.
 pub async fn save_sent_copies(
+    store: &Store,
+    session: &mut Session,
+    listener: &dyn EventListener,
+    account: AccountId,
+    now: i64,
+    config: SyncConfig,
+) -> Result<SaveReport, SyncError> {
+    let (report, sent) = upload(store, session, account, now).await?;
+    if let Some(folder) = sent {
+        let mut syncer = FolderSyncer::new(store, session, listener, account, config);
+        if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
+            tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after saving a sent copy failed");
+            if e.kind() == SyncErrorKind::Storage {
+                return Err(e);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// [`save_sent_copies`] without the folder sync. Also returns the Sent
+/// folder to sync, when a copy reached it and the connection held.
+async fn upload(
     store: &Store,
     session: &mut Session,
     account: AccountId,
     now: i64,
-) -> Result<SaveReport, SyncError> {
+) -> Result<(SaveReport, Option<FolderId>), SyncError> {
     let mut report = SaveReport::default();
     let pending = store.pending_sent_copies(account, now)?;
     if pending.is_empty() {
-        return Ok(report);
+        return Ok((report, None));
     }
     let setting = store
         .save_sent_copy(account)?
@@ -80,12 +123,18 @@ pub async fn save_sent_copies(
             store.set_sent_copy(m.id, SentCopy::Skipped)?;
         }
         report.skipped = pending.len();
-        return Ok(report);
+        // `auto` skipped them because the server files its own copy: sync
+        // Sent to show it. Under `never` there is no copy to show.
+        let sent = match setting {
+            SaveSentCopy::Auto => find_sent(store, account)?.map(|(id, _)| id),
+            SaveSentCopy::Never | SaveSentCopy::Always => None,
+        };
+        return Ok((report, sent));
     }
-    let Some(folder) = sent_folder(store, session, account).await? else {
+    let Some((folder_id, folder)) = sent_folder(store, session, account).await? else {
         defer_all(store, &pending, now)?;
         report.remaining = pending.len();
-        return Ok(report);
+        return Ok((report, None));
     };
     match session.select(&folder).await {
         Ok(_) => {}
@@ -95,25 +144,29 @@ pub async fn save_sent_copies(
                 store.set_sent_copy(m.id, SentCopy::Failed)?;
             }
             report.failed = pending.len();
-            return Ok(report);
+            return Ok((report, None));
         }
         Err(ImapError::Store(e)) => return Err(SyncError::Store(e)),
         // Connection trouble: try again later.
         Err(_) => {
             defer_all(store, &pending, now)?;
             report.remaining = pending.len();
-            return Ok(report);
+            return Ok((report, None));
         }
     }
+    let mut sent = None;
     for (index, message) in pending.iter().enumerate() {
         match save_one(session, &folder, message).await {
             Ok(()) => {
                 store.set_sent_copy(message.id, SentCopy::Saved)?;
                 report.saved += 1;
+                sent = Some(folder_id);
             }
             Err(error) if error.is_transient() => {
                 defer_all(store, pending.get(index..).unwrap_or_default(), now)?;
                 report.remaining = pending.len().saturating_sub(index);
+                // The connection is likely gone: the sync would fail too.
+                sent = None;
                 break;
             }
             Err(mailcrane_imap::ChangeError::Imap(ImapError::Store(e))) => {
@@ -126,7 +179,7 @@ pub async fn save_sent_copies(
             }
         }
     }
-    Ok(report)
+    Ok((report, sent))
 }
 
 /// Appends one copy, unless it's there already (a retry after the copy was

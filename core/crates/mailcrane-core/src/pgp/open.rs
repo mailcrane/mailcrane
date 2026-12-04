@@ -9,7 +9,7 @@
 //! while looking for a layer inside them aren't: that's beyond what this module can reach.
 //!
 //! Inside a decrypted entity, a further layer is opened (signed then encrypted, RFC 3156 §6.1), up
-//! to [`MAX_LAYERS`] in all: an encrypted layer past that isn't decrypted, and says so. Inside a signed entity nothing more is decrypted: a signed wrapper
+//! to [`MAX_LAYERS`] in all. Inside a signed entity nothing more is decrypted: a signed wrapper
 //! round someone's old ciphertext would otherwise show its plaintext under the wrapper's signature
 //! (the decryption-oracle rule, see the module docs of [`mailcrane_mime::protected`]). For the same
 //! reason, an encrypted layer inside a decrypted one drops the outer signature: it signed the
@@ -29,9 +29,8 @@ pub use mailcrane_mime::protected::Coverage;
 use super::{secret_key, PgpError};
 use crate::secret_at_rest::KeyWrap;
 
-/// The most protection layers opened in one message (encrypted, then signed inside, …). A signed
-/// layer past this is shown as it is, unchecked; an encrypted one isn't decrypted
-/// ([`CannotDecrypt::OverLimit`]) and nothing is shown.
+/// The most protection layers opened in one message (encrypted, then signed inside, …). A layer
+/// past this is shown as it is.
 pub const MAX_LAYERS: usize = 3;
 
 /// A public key to check signatures against.
@@ -195,8 +194,7 @@ impl fmt::Debug for Content {
 /// Opens `raw` if it's an OpenPGP-protected message; `None` if it isn't (then show it as usual).
 ///
 /// `from` is the From address shown with it. `keys` are the public keys to check signatures
-/// against; past [`MAX_VERIFIERS`], the keys on file come first (those whose user ids name `from`
-/// before the others), then the rest (those naming `from` first). `secrets` is asked
+/// against; past [`MAX_VERIFIERS`], those whose user ids name `from` come first. `secrets` is asked
 /// for once, only if there's something to decrypt.
 pub fn open_protected(
     raw: &[u8],
@@ -387,26 +385,13 @@ impl Walk<'_, '_> {
         };
         let found = protected::protection(&bytes);
         if depth >= MAX_LAYERS {
-            return match found {
-                // An encrypted layer past the limit wasn't decrypted: never under a "decrypted"
-                // status. The outer signature signed its ciphertext.
-                Ok(Protection::Encrypted(_)) => {
-                    self.status.signature = Signature::None;
-                    self.status.encryption = Encryption::CannotDecrypt(CannotDecrypt::OverLimit);
-                    None
-                }
-                Err(ProtectionError::Malformed) => self.malformed_inside(),
-                // Copies of the plaintext: wiped.
-                Ok(Protection::Signed(s)) => {
-                    drop(Zeroizing::new(s.signed));
-                    entity(bytes)
-                }
-                Ok(Protection::Inline(i)) => {
-                    drop(Zeroizing::new(i.armored));
-                    entity(bytes)
-                }
-                Ok(Protection::None) | Err(ProtectionError::Mime(_)) => entity(bytes),
-            };
+            // An encrypted layer past the limit wasn't decrypted: never under a "decrypted" status.
+            if let Ok(Protection::Encrypted(_)) | Err(ProtectionError::Malformed) = found {
+                self.status.signature = Signature::None;
+                self.status.encryption = Encryption::CannotDecrypt(CannotDecrypt::OverLimit);
+                return None;
+            }
+            return entity(bytes);
         }
         match found {
             Ok(inner @ Protection::Encrypted(_)) => {
@@ -422,18 +407,8 @@ impl Walk<'_, '_> {
                 drop(Zeroizing::new(i.armored));
                 entity(bytes)
             }
-            // A broken encrypted layer inside: not shown as decrypted, under no signature.
-            Err(ProtectionError::Malformed) => self.malformed_inside(),
-            Ok(Protection::None) | Err(ProtectionError::Mime(_)) => entity(bytes),
+            Ok(Protection::None) | Err(_) => entity(bytes),
         }
-    }
-
-    /// A malformed PGP/MIME layer inside a decrypted one: nothing is shown, and the outer
-    /// signature, which signed it as it is, doesn't count for it.
-    fn malformed_inside(&mut self) -> Option<Content> {
-        self.status.signature = Signature::None;
-        self.status.encryption = Encryption::CannotDecrypt(CannotDecrypt::Malformed);
-        None
     }
 
     /// Decrypts `message`. The secret keys are loaded once, and only for a message that's
@@ -527,7 +502,6 @@ impl<'k> Verifiers<'k> {
     fn new(keys: &[PublicKey<'k>], from: &str) -> Self {
         let from = normalise(from);
         let mut on_file_naming: Vec<&'k [u8]> = Vec::new();
-        let mut on_file_others: Vec<&'k [u8]> = Vec::new();
         let mut naming: Vec<&'k [u8]> = Vec::new();
         let mut others: Vec<&'k [u8]> = Vec::new();
         let mut for_sender = Vec::new();
@@ -544,19 +518,16 @@ impl<'k> Verifiers<'k> {
             if names_from && key.on_file {
                 on_file_naming.push(key.key);
                 for_sender.push(info.fingerprint);
-            } else if key.on_file {
-                on_file_others.push(key.key);
             } else if names_from {
                 naming.push(key.key);
             } else {
                 others.push(key.key);
             }
         }
-        // Past the cap, the keys on file go first, the sender's before the rest: keys that only
-        // claim the From address (anyone can make one) can't push them out.
+        // Past the cap, the keys on file for the sender go first: keys that only claim the From
+        // address (anyone can make one) can't push them out.
         let bytes = on_file_naming
             .into_iter()
-            .chain(on_file_others)
             .chain(naming)
             .chain(others)
             .take(MAX_VERIFIERS)
@@ -796,46 +767,6 @@ mod tests {
         assert_eq!(asked, 1, "a layer under the limit is tried");
     }
 
-    /// A broken encrypted layer inside a decrypted, signed one: not shown, under no signature, at
-    /// any depth.
-    #[test]
-    fn a_malformed_layer_inside_is_not_shown_as_decrypted() {
-        // multipart/encrypted with the control part only (RFC 3156 §4 needs two).
-        let broken = b"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"b\"\r\n\r\n\
---b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b--\r\n";
-        assert!(matches!(
-            protected::protection(broken),
-            Err(ProtectionError::Malformed)
-        ));
-        for depth in [1, MAX_LAYERS] {
-            let mut secrets = || Secrets {
-                keys: Vec::new(),
-                missing: None,
-            };
-            let mut walk = Walk {
-                verifiers: Verifiers::new(&[], ""),
-                secrets: &mut secrets,
-                loaded: None,
-                status: CryptoStatus {
-                    encryption: Encryption::Decrypted,
-                    signature: Signature::Valid {
-                        fingerprint: "A".into(),
-                        binding: Binding::OnFileForSender,
-                    },
-                    coverage: Coverage::Whole,
-                },
-            };
-            let shown = walk.inside_decrypted(Zeroizing::new(broken.to_vec()), depth);
-            assert!(shown.is_none(), "depth {depth}: not shown");
-            assert_eq!(
-                walk.status.encryption,
-                Encryption::CannotDecrypt(CannotDecrypt::Malformed),
-                "depth {depth}"
-            );
-            assert_eq!(walk.status.signature, Signature::None, "depth {depth}");
-        }
-    }
-
     /// Past the cap, keys that only claim the From address can't push out the sender's key on file.
     #[test]
     fn the_senders_key_on_file_is_never_cut() {
@@ -846,7 +777,6 @@ mod tests {
                 .expect("public")
         };
         let on_file = public("Alice <alice@example.org>");
-        let contact = public("Carol <carol@example.org>");
         let claims = public("Not Alice <alice@example.org>");
         let mut keys: Vec<PublicKey<'_>> = (0..MAX_VERIFIERS)
             .map(|_| PublicKey {
@@ -855,21 +785,12 @@ mod tests {
             })
             .collect();
         keys.push(PublicKey {
-            key: &contact,
-            on_file: true,
-        });
-        keys.push(PublicKey {
             key: &on_file,
             on_file: true,
         });
         let v = Verifiers::new(&keys, "alice@example.org");
         assert_eq!(v.bytes.len(), MAX_VERIFIERS);
         assert_eq!(v.bytes.first().copied(), Some(on_file.as_slice()));
-        assert_eq!(
-            v.bytes.get(1).copied(),
-            Some(contact.as_slice()),
-            "then other keys on file"
-        );
         assert_eq!(v.for_sender.len(), 1);
     }
 

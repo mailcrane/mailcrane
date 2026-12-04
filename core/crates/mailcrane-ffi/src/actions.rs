@@ -500,6 +500,8 @@ impl SyncEngine {
         }
         // On the engine's clock (#1389), read as each step starts.
         let clock = self.clock();
+        // The folder sync after a snooze move uses the engine's settings (#1387).
+        let config = self.config;
         // JMAP accounts (M3-04): actions only. Drafts stay on this device and
         // snoozes are local until JMAP gets its own way to share them.
         if let Some(r) = self.run_jmap(account, |s| {
@@ -519,9 +521,17 @@ impl SyncEngine {
                 } else {
                     uploaded.remaining
                 };
-                let copies =
-                    mailcrane_core::outbox::save_sent_copies(store, session, account, clock.now())
-                        .await?;
+                // Syncs Sent after a copy is saved, so an open Sent list is
+                // told (#1417). Boxed, as the folder sync's future is large.
+                let copies = Box::pin(mailcrane_core::outbox::save_sent_copies(
+                    store,
+                    session,
+                    listener,
+                    account,
+                    clock.now(),
+                    config,
+                ))
+                .await?;
                 // Boxed: the snooze sync's future is large (#459 review).
                 let snoozes = Box::pin(mailcrane_core::snooze::sync_snoozes(
                     store,
@@ -529,6 +539,7 @@ impl SyncEngine {
                     listener,
                     account,
                     clock.now(),
+                    config,
                 ))
                 .await?;
                 Ok(replayed

@@ -124,9 +124,16 @@ async fn run_sync(
     let mut session = connect(imap).await;
     // Boxed: the snooze sync's future is large in debug builds, and these
     // tests run on the default 2 MB test thread.
-    let report = Box::pin(sync_snoozes(store, &mut session, &Quiet, account, now))
-        .await
-        .expect("sync snoozes");
+    let report = Box::pin(sync_snoozes(
+        store,
+        &mut session,
+        &Quiet,
+        account,
+        now,
+        SyncConfig::default(),
+    ))
+    .await
+    .expect("sync snoozes");
     session.logout().await;
     report
 }
@@ -1406,6 +1413,7 @@ async fn a_lost_original_after_the_copy_keeps_the_copy_with_the_new_keyword() {
             message_id_header: "lunch@example.net".into(),
             original_folder_id: None,
             hide_message: None,
+            snapshot_from: None,
             wake_at: later_wake,
         })
         .expect("new time");
@@ -1607,4 +1615,333 @@ async fn a_users_own_inbox_snoozed_folder_is_left_alone() {
         1,
         "untouched"
     );
+}
+
+/// Records, at each `MessagesChanged` for `folder`, whether the row with
+/// `header` is stored there yet, read through a connection of its own.
+struct RowAtEvent {
+    path: std::path::PathBuf,
+    folder: FolderId,
+    header: String,
+    seen: std::sync::Mutex<Vec<bool>>,
+}
+
+impl EventListener for RowAtEvent {
+    fn on_event(&self, event: CoreEvent) {
+        if let CoreEvent::MessagesChanged { folder_id } = event {
+            if folder_id == self.folder {
+                let store = Store::open(&self.path).expect("store");
+                let row = store
+                    .find_message_by_header(self.folder, &self.header)
+                    .expect("find");
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(row.is_some());
+            }
+        }
+    }
+}
+
+async fn run_sync_with(
+    imap: &FakeImap,
+    store: &Store,
+    account: AccountId,
+    now: i64,
+    listener: &dyn EventListener,
+) -> mailcrane_core::snooze::SnoozeReport {
+    let mut session = connect(imap).await;
+    let report = Box::pin(sync_snoozes(
+        store,
+        &mut session,
+        listener,
+        account,
+        now,
+        SyncConfig::default(),
+    ))
+    .await
+    .expect("sync snoozes");
+    session.logout().await;
+    report
+}
+
+/// #1387: each finished move syncs the folder it landed in, so the
+/// message's row is there at once: Snoozed after the snooze, the Inbox after
+/// the wake, with no folder sync in between, and the Inbox's last
+/// `MessagesChanged` comes once the row is stored.
+#[tokio::test]
+async fn a_finished_move_stores_the_row_where_it_landed() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("m.db");
+    let store = Store::open(&path).expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    let message = visible(&store, inbox)[0];
+    let header = store
+        .get_message_header(message)
+        .expect("header")
+        .and_then(|h| h.details.message_id_header)
+        .expect("Message-ID");
+
+    snooze(&store, &[message], WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 1);
+    let snoozed = folder(&store, account, "Snoozed");
+    assert_eq!(
+        visible(&store, snoozed).len(),
+        1,
+        "in Snoozed without a separate sync"
+    );
+
+    wake_acked(&store, WAKE);
+    let listener = RowAtEvent {
+        path: path.clone(),
+        folder: inbox,
+        header: header.clone(),
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    let report = run_sync_with(&imap, &store, account, WAKE, &listener).await;
+    assert_eq!(report.woken, 1);
+    assert!(
+        store
+            .find_message_by_header(inbox, &header)
+            .expect("find")
+            .is_some(),
+        "back in the Inbox without a folder sync"
+    );
+    assert_eq!(visible(&store, inbox).len(), 1);
+    assert!(visible(&store, snoozed).is_empty());
+    let seen = listener
+        .seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(seen.last(), Some(&true), "{seen:?}");
+}
+
+/// #1387: two wakes into the same Inbox in one run: the Inbox is synced
+/// once after the moves.
+#[tokio::test]
+async fn two_wakes_into_one_folder_sync_it_once() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder(
+            "INBOX",
+            vec![
+                raw("Lunch", "lunch@example.net"),
+                raw("Dinner", "dinner@example.net"),
+            ],
+        )
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 2);
+    wake_acked(&store, WAKE);
+
+    let before = imap.received_commands().await.len();
+    let selected_before = imap.selected_folders().await.len();
+    let report = run_sync(&imap, &store, account, WAKE).await;
+    assert_eq!(report.woken, 2);
+    assert_eq!(visible(&store, inbox).len(), 2);
+    // The folders selected after the last move's final step are the syncs
+    // that follow the moves.
+    let commands = imap.received_commands().await;
+    let during = commands.get(before..).unwrap_or_default();
+    let last_move = during
+        .iter()
+        .rposition(|c| c == "UID STORE")
+        .expect("the wakes stored flags");
+    let selects_before_end = during
+        .get(..last_move)
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| *c == "SELECT" || *c == "EXAMINE")
+        .count();
+    let selected = imap.selected_folders().await;
+    let after_moves = selected
+        .get(selected_before.saturating_add(selects_before_end)..)
+        .unwrap_or_default();
+    assert_eq!(after_moves, ["INBOX"], "{during:?} {selected:?}");
+}
+
+/// #1387: the folder sync after the moves fails (the connection drops on
+/// it): the wake still counts and its snooze row is still gone.
+#[tokio::test]
+async fn a_failed_sync_after_the_wake_keeps_the_report() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 1);
+    wake_acked(&store, WAKE);
+
+    let flaky = same_mailbox(
+        &imap,
+        vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
+    )
+    .await;
+    let report = run_sync(&flaky, &store, account, WAKE).await;
+    assert_eq!(report.woken, 1);
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
+    assert!(visible(&store, inbox).is_empty(), "the sync was cut off");
+    // The next sync brings the row.
+    sync_changes_all(&imap, &store, account).await;
+    assert_eq!(visible(&store, inbox).len(), 1);
+}
+
+/// #1386: the move to Snoozed finished, but the Snoozed folder was never
+/// synced (its sync is cut off), so no Snoozed row exists at the wake: the
+/// notice still has the subject and sender the message had when snoozed.
+#[tokio::test]
+async fn a_wake_without_a_synced_snoozed_row_keeps_subject_and_sender() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    let flaky = same_mailbox(
+        &imap,
+        vec![Fault::DropAfterCommandOnce("BODYSTRUCTURE".into())],
+    )
+    .await;
+    assert_eq!(run_sync(&flaky, &store, account, NOW).await.snoozed, 1);
+    let snoozed = folder(&store, account, "Snoozed");
+    assert!(visible(&store, snoozed).is_empty(), "Snoozed never synced");
+    assert!(visible(&store, inbox).is_empty());
+
+    let woken = wake_due(&store, WAKE, &Quiet).expect("wake");
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].subject, "Lunch");
+    assert_eq!(woken[0].from, "Bob");
+    assert_eq!(woken[0].message_id, None);
+}
+
+/// #1417 review: the sync of the first folder a wake landed in fails with
+/// an error that may pass but isn't a dropped connection (the server
+/// refuses the header fetch): the syncs after it aren't tried either. On
+/// 1b13af9 only a network error stopped them, so Work was synced too.
+#[tokio::test]
+async fn a_refused_sync_after_the_wakes_stops_the_next_folders_sync() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .folder("Work", vec![raw("Plan", "plan@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = setup(&imap, &store).await;
+    let inbox = folder(&store, account, "INBOX");
+    let work = folder(&store, account, "Work");
+    snooze(&store, &visible(&store, inbox), WAKE, &Quiet).expect("snooze");
+    snooze(&store, &visible(&store, work), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(&imap, &store, account, NOW).await.snoozed, 2);
+    wake_acked(&store, WAKE);
+
+    let refusing = same_mailbox(
+        &imap,
+        vec![Fault::RefuseCommand {
+            folder: Some("INBOX".into()),
+            text: "BODYSTRUCTURE".into(),
+        }],
+    )
+    .await;
+    let report = run_sync(&refusing, &store, account, WAKE).await;
+    assert_eq!(report.woken, 2);
+    assert_eq!(imap.mailbox().messages("Work").await.len(), 1);
+    assert!(
+        visible(&store, inbox).is_empty(),
+        "the Inbox sync was refused"
+    );
+    assert!(visible(&store, work).is_empty(), "no sync after it");
+}
+
+/// A message snoozed from the Inbox and moved to Snoozed on the server,
+/// then woken locally with its notice not yet acknowledged.
+async fn woken_unacked(imap: &FakeImap, store: &Store) -> AccountId {
+    let account = setup(imap, store).await;
+    let inbox = folder(store, account, "INBOX");
+    snooze(store, &visible(store, inbox), WAKE, &Quiet).expect("snooze");
+    assert_eq!(run_sync(imap, store, account, NOW).await.snoozed, 1);
+    assert_eq!(imap.mailbox().messages("Snoozed").await.len(), 1);
+    account
+}
+
+/// #1417 review: the message was deleted from Snoozed on another device
+/// before the wake. The wake finds it in neither Snoozed nor its
+/// destination, so it ends the snooze and drops the notice the app hasn't
+/// acknowledged: it isn't delivered again. On 1b13af9 it was.
+#[tokio::test]
+async fn a_wake_that_finds_the_message_gone_drops_its_notice() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = woken_unacked(&imap, &store).await;
+    let uid = imap.mailbox().messages("Snoozed").await[0].uid;
+    imap.mailbox().expunge("Snoozed", uid).await;
+    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
+
+    run_sync(&imap, &store, account, WAKE).await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    assert!(imap.mailbox().messages("INBOX").await.is_empty());
+    assert!(
+        wake_due(&store, WAKE, &Quiet).expect("wake").is_empty(),
+        "the notice is dropped"
+    );
+}
+
+/// #1417 review, the other case: another install already woke it, so it is
+/// back in the Inbox. The wake ends the snooze and the notice stays.
+#[tokio::test]
+async fn a_wake_another_install_did_keeps_its_notice() {
+    let imap = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .folder("INBOX", vec![raw("Lunch", "lunch@example.net")])
+        .start()
+        .await
+        .expect("imap");
+    let store = Store::open_in_memory().expect("store");
+    let account = woken_unacked(&imap, &store).await;
+    assert!(
+        imap.mailbox()
+            .move_messages("Snoozed", |_| true, "INBOX")
+            .await
+    );
+    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
+
+    run_sync(&imap, &store, account, WAKE).await;
+    assert!(list_snoozed(&store, Some(account))
+        .expect("list")
+        .is_empty());
+    assert_eq!(imap.mailbox().messages("INBOX").await.len(), 1);
+    assert_eq!(wake_due(&store, WAKE, &Quiet).expect("wake").len(), 1);
 }
