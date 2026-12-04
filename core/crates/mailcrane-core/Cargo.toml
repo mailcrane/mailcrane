@@ -47,5 +47,7 @@ mailcrane-testkit = { path = "../mailcrane-testkit" }
 proptest = "1"
 # The same rPGP build mailcrane-pgp uses, only to strip a test key's revocations (#525).
 pgp = { version = "0.21.1", default-features = false }
+# The RNG rPGP 0.21 takes (as in mailcrane-pgp), to build test keys with a set creation time.
+rand = "0.8.6"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tempfile = "3.27.0"

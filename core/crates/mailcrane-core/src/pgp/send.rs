@@ -1,0 +1,376 @@
+//! Signing and encrypting a message to send (#527, RFC 3156, ADR 0010).
+//!
+//! [`protect`] turns an [`OutgoingMessage`] into PGP/MIME: `multipart/signed` when it's only
+//! signed, `multipart/encrypted` (signed inside when asked, RFC 3156 §6.2) when it's encrypted.
+//! An encrypted message is always encrypted to the sender's own key too, so the Sent copy stays
+//! readable. Each Bcc recipient gets a copy of their own, encrypted to them and the sender only,
+//! so nobody can read a Bcc recipient's key id off the To and Cc copy.
+//!
+//! Signing unwraps the user's secret key, so it runs at enqueue with the user present, never in a
+//! background job (ADR 0010). Nothing here stores or logs the plaintext.
+
+use mailcrane_mime::{
+    build_parts, pgp_encrypted_message, pgp_signed_message, BuildError, OutgoingMessage,
+};
+use mailcrane_pgp::{ComposeError, KeyInfo, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS, MAX_SIGN_BYTES};
+use mailcrane_store::{PgpKeyRow, Store};
+
+use super::open::user_id_address;
+use super::{secret_key, PgpError};
+use crate::secret_at_rest::KeyWrap;
+
+/// What to do to a message before it's sent. Both off by default: a plain message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Security {
+    /// Sign it with the sender's own key.
+    pub sign: bool,
+    /// Encrypt it to every recipient and the sender.
+    pub encrypt: bool,
+}
+
+/// A message signed or encrypted for sending.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Protected {
+    /// The message for the To and Cc recipients, and the one to keep as the Sent copy (it's
+    /// encrypted to the sender too). When it's only signed, it's the copy for everyone, Bcc
+    /// included.
+    pub main: Vec<u8>,
+    /// One copy per Bcc recipient who isn't also in To or Cc, when encrypting: the same headers
+    /// and Message-ID, encrypted to that recipient and the sender only. Empty when only signing.
+    pub bcc: Vec<BccCopy>,
+}
+
+impl std::fmt::Debug for Protected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Sizes only: no message content and no addresses in logs (AGENTS.md §4.4).
+        f.debug_struct("Protected")
+            .field("main", &self.main.len())
+            .field("bcc", &self.bcc.len())
+            .finish()
+    }
+}
+
+/// The copy for one Bcc recipient.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BccCopy {
+    /// The recipient's address, as the draft gave it: send this copy to it alone.
+    pub address: String,
+    /// The message.
+    pub raw: Vec<u8>,
+}
+
+impl std::fmt::Debug for BccCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BccCopy")
+            .field("raw", &self.raw.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a message couldn't be protected. No variant carries message text or key material.
+#[derive(Debug, thiserror::Error)]
+pub enum ProtectError {
+    /// Encryption is on and no usable key is on file for these recipients (the addresses as the
+    /// draft gave them). The user removes them, imports their keys, or turns encryption off.
+    #[error("no usable OpenPGP key for {} recipient(s)", addresses.len())]
+    MissingKeys {
+        /// The recipients without a key, in draft order, each once.
+        addresses: Vec<String>,
+    },
+    /// No secret key of the user's is on file for the sender's address, or none that can be used
+    /// (revoked, expired, or it can't sign or encrypt as asked).
+    #[error("no usable OpenPGP key of your own for the sender's address")]
+    NoOwnKey,
+    /// The stored keys couldn't be read or unwrapped.
+    #[error(transparent)]
+    Pgp(#[from] PgpError),
+    /// Signing or encrypting failed.
+    #[error(transparent)]
+    Compose(#[from] ComposeError),
+    /// The message couldn't be built.
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    /// Making the encrypted copies (one for To and Cc, one per Bcc recipient) would hold more
+    /// than [`MAX_PROTECTED_BYTES`]: fewer Bcc recipients, or smaller attachments.
+    #[error("the encrypted copies would be larger than {max} bytes")]
+    TooLarge {
+        /// The limit.
+        max: usize,
+    },
+}
+
+/// The most bytes [`protect`] holds at once while encrypting: the plaintext entity, the copy of
+/// it the encryptor takes, every finished copy, and the armored text of the one being wrapped.
+/// Each Bcc recipient's copy holds the whole message again, so without this a large attachment
+/// sent to many Bcc recipients could take gigabytes, and on Android a failed allocation aborts the
+/// app (AGENTS.md §3). 128 MiB fits the largest message (23 MiB) to To/Cc alone, or a 15 MiB one
+/// with two Bcc recipients.
+pub const MAX_PROTECTED_BYTES: usize = 128 * 1024 * 1024;
+
+/// What one armored copy of an `entity`-byte message takes, at most: base64 grows by 4/3, armor
+/// lines and headers add a little, session key packets about 1 KiB per key.
+fn copy_bytes(entity: usize, keys: usize) -> usize {
+    entity
+        .saturating_mul(4)
+        .saturating_div(3)
+        .saturating_add(entity / 32)
+        .saturating_add(keys.saturating_mul(1024))
+        .saturating_add(8 * 1024)
+}
+
+/// What [`protect`] holds at its peak for an `entity`-byte message encrypted to `keys` keys and
+/// copied for `bcc` Bcc recipients: the entity twice (its own and the encryptor's copy), each
+/// finished copy, and the armored text of the last one while it's wrapped.
+fn peak_bytes(entity: usize, keys: usize, bcc: usize) -> usize {
+    let bcc_copy = copy_bytes(entity, 2);
+    entity
+        .saturating_mul(2)
+        .saturating_add(copy_bytes(entity, keys))
+        .saturating_add(bcc_copy.saturating_mul(bcc))
+        .saturating_add(copy_bytes(entity, keys.max(2)))
+}
+
+/// The keys found for a set of addresses.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncryptionKeys {
+    /// Each address that has a usable key, as given, with that key (binary).
+    pub found: Vec<(String, Vec<u8>)>,
+    /// The addresses with none, as given.
+    pub missing: Vec<String>,
+}
+
+impl std::fmt::Debug for EncryptionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptionKeys")
+            .field("found", &self.found.len())
+            .field("missing", &self.missing.len())
+            .finish()
+    }
+}
+
+/// The key to encrypt to for each address: a stored key (public, or one of the user's own) whose
+/// user ids name the address, compared whole and ignoring ASCII case as when a signature is checked
+/// against the sender, that [`mailcrane_pgp::encrypt`] takes at `now`
+/// ([`mailcrane_pgp::can_encrypt_to`]: the same rule, so a key chosen here is never refused when
+/// sending). Of several, the newest. This is the one place recipient keys are looked up, so a later
+/// source (Autocrypt, #528) plugs in here.
+pub fn encryption_keys(
+    store: &Store,
+    addresses: &[&str],
+    now: i64,
+) -> Result<EncryptionKeys, PgpError> {
+    Ok(lookup(&usable(store.pgp_keys()?, now), addresses))
+}
+
+/// [`encryption_keys`] over rows already parsed.
+fn lookup(rows: &[Usable], addresses: &[&str]) -> EncryptionKeys {
+    let rows: Vec<&Usable> = rows.iter().filter(|u| u.encrypt).collect();
+    let mut out = EncryptionKeys {
+        found: Vec::new(),
+        missing: Vec::new(),
+    };
+    for address in addresses {
+        match newest_for(&rows, address, false) {
+            Some(row) => out
+                .found
+                .push(((*address).to_owned(), row.public_key.clone())),
+            None => out.missing.push((*address).to_owned()),
+        }
+    }
+    out
+}
+
+/// Signs or encrypts `draft` as `security` asks, with the keys on file. `Ok(None)` when it asks
+/// for neither: send the plain message.
+///
+/// Encrypting needs a usable key for every To, Cc and Bcc recipient
+/// ([`ProtectError::MissingKeys`] lists who has none) and one of the user's own keys for the
+/// sender's address that can encrypt; signing needs one that can sign, and unwraps it, which may
+/// ask for the screen lock ([`PgpError::AuthenticationRequired`]).
+///
+/// The Subject and the other outer headers are not encrypted (protected headers aren't part of
+/// this version).
+pub fn protect(
+    store: &Store,
+    kw: &dyn KeyWrap,
+    draft: &OutgoingMessage,
+    security: Security,
+    now: i64,
+) -> Result<Option<Protected>, ProtectError> {
+    if !security.sign && !security.encrypt {
+        return Ok(None);
+    }
+    let rows = usable(store.pgp_keys().map_err(PgpError::from)?, now);
+    let own_for = |test: fn(&Usable) -> bool| {
+        let fit: Vec<&Usable> = rows.iter().filter(|u| test(u)).collect();
+        newest_for(&fit, &draft.from.email, true)
+    };
+    // Unwraps the signing key, which may ask for the screen lock: only once everything else
+    // that can refuse the send has been checked.
+    let signer = |row: Option<&PgpKeyRow>| -> Result<_, ProtectError> {
+        match row {
+            // Judged by the stored public row's signatures, the ones `can_sign_with` read: a
+            // renewed expiry imported as a public key only must not be refused here.
+            Some(row) => Ok(Some(
+                secret_key(store, kw, &row.fingerprint)?
+                    .with_public_signatures(&row.public_key)
+                    .map_err(PgpError::from)?,
+            )),
+            None => Ok(None),
+        }
+    };
+    let sign_row = if security.sign {
+        Some(own_for(|u| u.sign).ok_or(ProtectError::NoOwnKey)?)
+    } else {
+        None
+    };
+
+    if !security.encrypt {
+        let parts = build_parts(draft)?;
+        if parts.entity.len() > MAX_SIGN_BYTES {
+            return Err(ComposeError::TooLarge {
+                max: MAX_SIGN_BYTES,
+            }
+            .into());
+        }
+        let signer = signer(sign_row)?.ok_or(ProtectError::NoOwnKey)?;
+        let signature = mailcrane_pgp::sign_detached(&parts.entity, &signer, now)?;
+        return Ok(Some(Protected {
+            main: pgp_signed_message(&parts, signature.micalg, &signature.armored),
+            bcc: Vec::new(),
+        }));
+    }
+
+    let own = own_for(|u| u.encrypt).ok_or(ProtectError::NoOwnKey)?;
+    let visible: Vec<&str> = draft
+        .to
+        .iter()
+        .chain(&draft.cc)
+        .map(|a| a.email.as_str())
+        .collect();
+    let hidden: Vec<&str> = draft
+        .bcc
+        .iter()
+        .map(|a| a.email.as_str())
+        .filter(|b| !visible.iter().any(|v| same_address(v, b)))
+        .collect();
+    let all: Vec<&str> = visible.iter().chain(&hidden).copied().collect();
+    let found = lookup(&rows, &all);
+    if !found.missing.is_empty() {
+        let mut addresses: Vec<String> = Vec::new();
+        for a in found.missing {
+            if !addresses.iter().any(|have| same_address(have, &a)) {
+                addresses.push(a);
+            }
+        }
+        return Err(ProtectError::MissingKeys { addresses });
+    }
+    let key_for = |address: &str| {
+        found
+            .found
+            .iter()
+            .find(|(a, _)| same_address(a, address))
+            .map(|(_, key)| key.as_slice())
+    };
+
+    let mut hidden_once: Vec<&str> = Vec::new();
+    for address in hidden {
+        if !hidden_once.iter().any(|have| same_address(have, address)) {
+            hidden_once.push(address);
+        }
+    }
+
+    let parts = build_parts(draft)?;
+    let mut keys: Vec<&[u8]> = visible.iter().filter_map(|a| key_for(a)).collect();
+    keys.push(&own.public_key);
+    // What `encrypt` would refuse, and every copy holding the whole message: refuse before
+    // encrypting (or unwrapping) anything, rather than after the screen lock or past the limit.
+    if parts.entity.len() > MAX_ENCRYPT_BYTES {
+        return Err(ComposeError::TooLarge {
+            max: MAX_ENCRYPT_BYTES,
+        }
+        .into());
+    }
+    if keys.len() > MAX_RECIPIENT_KEYS {
+        return Err(ComposeError::RecipientCount {
+            max: MAX_RECIPIENT_KEYS,
+        }
+        .into());
+    }
+    if peak_bytes(parts.entity.len(), keys.len(), hidden_once.len()) > MAX_PROTECTED_BYTES {
+        return Err(ProtectError::TooLarge {
+            max: MAX_PROTECTED_BYTES,
+        });
+    }
+
+    let signer = signer(sign_row)?;
+    let main = {
+        let armored = mailcrane_pgp::encrypt(&parts.entity, &keys, signer.as_ref(), now)?;
+        pgp_encrypted_message(&parts, &armored)
+    };
+
+    let mut bcc: Vec<BccCopy> = Vec::new();
+    for address in hidden_once {
+        let key = key_for(address).ok_or_else(|| ProtectError::MissingKeys {
+            addresses: vec![address.to_owned()],
+        })?;
+        let armored =
+            mailcrane_pgp::encrypt(&parts.entity, &[key, &own.public_key], signer.as_ref(), now)?;
+        bcc.push(BccCopy {
+            address: address.to_owned(),
+            raw: pgp_encrypted_message(&parts, &armored),
+        });
+    }
+    Ok(Some(Protected { main, bcc }))
+}
+
+/// A stored key with what it says about itself at `now`.
+struct Usable {
+    row: PgpKeyRow,
+    info: KeyInfo,
+    /// [`mailcrane_pgp::encrypt`] takes it as a recipient.
+    encrypt: bool,
+    /// [`mailcrane_pgp::sign_detached`] could sign with it (given its secret).
+    sign: bool,
+}
+
+/// The rows whose public key parses and that can encrypt or sign at `now`. The
+/// validity rule is mailcrane-pgp's ([`mailcrane_pgp::can_encrypt_to`],
+/// [`mailcrane_pgp::can_sign_with`]), the one signing and encrypting apply.
+fn usable(rows: Vec<PgpKeyRow>, now: i64) -> Vec<Usable> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let info = mailcrane_pgp::public_key_info_at(&row.public_key, now).ok()?;
+            let encrypt = mailcrane_pgp::can_encrypt_to(&row.public_key, now);
+            let sign = mailcrane_pgp::can_sign_with(&row.public_key, now);
+            (encrypt || sign).then_some(Usable {
+                row,
+                info,
+                encrypt,
+                sign,
+            })
+        })
+        .collect()
+}
+
+/// The newest key (by creation time) whose user ids name `address`; with `own`, only the user's
+/// own keys (those with a secret part). Encrypt-to-self takes an own key too, never a public one
+/// that merely names the user's address: that one could be anybody's, and would read every Sent
+/// copy.
+fn newest_for<'r>(rows: &[&'r Usable], address: &str, own: bool) -> Option<&'r PgpKeyRow> {
+    let wanted = address.trim().to_ascii_lowercase();
+    rows.iter()
+        .filter(|u| !own || u.row.wrapped.is_some())
+        .filter(|u| {
+            u.info
+                .user_ids
+                .iter()
+                .any(|uid| user_id_address(uid).as_deref() == Some(wanted.as_str()))
+        })
+        .max_by_key(|u| (u.info.created_at, u.row.fingerprint.clone()))
+        .map(|u| &u.row)
+}
+
+fn same_address(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}

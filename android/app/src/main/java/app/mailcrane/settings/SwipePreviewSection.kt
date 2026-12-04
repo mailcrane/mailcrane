@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalResources
@@ -31,6 +32,12 @@ import java.time.ZonedDateTime
 internal const val SWIPE_PREVIEW_TAG = "swipe-preview"
 
 /**
+ * The sample row's time; null means now. Screenshot tests set it, so the golden doesn't change every minute
+ * (#1282).
+ */
+internal val LocalSwipePreviewNow = staticCompositionLocalOf<ZonedDateTime?> { null }
+
+/**
  * Settings' swipe section (#553): a made-up message row the user swipes to try each direction. A swipe runs
  * no mail action: the row springs back and the picker for that direction opens; picking saves the setting
  * and the sample shows it at once. A direction set to "none" can't be swiped, as in the list, so the two
@@ -43,10 +50,11 @@ internal fun SwipePreviewSection(swipe: SwipeSettings) {
     val resources = LocalResources.current
     val locale = LocalConfiguration.current.locales[0]
     // Made once: a new date on every recomposition would format the row's date again each time.
-    val now = remember { ZonedDateTime.now() }
+    val fixed = LocalSwipePreviewNow.current
+    val now = remember(fixed) { fixed ?: ZonedDateTime.now() }
     val sender = stringResource(R.string.swipe_preview_sender)
     val subject = stringResource(R.string.swipe_preview_subject)
-    val sample = remember(sender, subject) { sampleMessage(sender, subject, now) }
+    val sample = remember(sender, subject, now) { sampleMessage(sender, subject, now) }
     Column(Modifier.fillMaxWidth()) {
         Text(
             text = stringResource(R.string.swipe_preview_heading),

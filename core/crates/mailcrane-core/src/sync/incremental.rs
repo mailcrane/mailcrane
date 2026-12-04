@@ -578,6 +578,14 @@ impl FolderSyncer<'_> {
         modseq: u64,
         highest: u64,
     ) -> Result<SyncReport, SyncError> {
+        // A count of 0 (or none the server sent, or none we could read) over
+        // stored mail isn't evidence about any one UID: the scan below would
+        // find nothing and delete every stored message (#1496). `compare`
+        // deletes only UIDs that a complete `UID FETCH` answer leaves out,
+        // so a folder really emptied still empties.
+        if info.exists == 0 {
+            return self.compare(folder, cached, info).await;
+        }
         // An unchanged HIGHESTMODSEQ means no flag changed (§3.1.2.1).
         let fetched = if highest == modseq {
             FetchedFlags::default()

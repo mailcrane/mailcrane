@@ -6,11 +6,20 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.LocalSettingsHighlight
+import app.mailcrane.settings.groups.PER_ACCOUNT_NOTIFICATIONS_TAG
 import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -38,7 +47,50 @@ class SettingsGroupsTest {
             push = { Text("push") },
             appLock = { Text("app lock") },
             advanced = { Text("advanced") },
+            debugTools = { Text("debug tools") },
         )
+
+    /** The groups and the screens they open, by hand (#1282): every app-wide setting lives on one of them. */
+    private val screens = SETTINGS_GROUPS + SettingsScreenId.PushWakeUps
+
+    /**
+     * Where each app-wide setting lives after #1282, written by hand from the issue: a key that moves, or a new one
+     * the map doesn't name, fails here.
+     */
+    private val homes =
+        mapOf(
+            "group_by_conversation" to SettingsScreenId.General,
+            "mark_read_mode" to SettingsScreenId.General,
+            "after_move_action" to SettingsScreenId.General,
+            "start_view" to SettingsScreenId.General,
+            "undo_send_seconds" to SettingsScreenId.General,
+            "swipe_right" to SettingsScreenId.General,
+            "swipe_left" to SettingsScreenId.General,
+            "notifications_enabled" to SettingsScreenId.Notifications,
+            "always_on_sync" to SettingsScreenId.Notifications,
+            "unifiedpush.enabled" to SettingsScreenId.PushWakeUps,
+            "theme_mode" to SettingsScreenId.Appearance,
+            "dynamic_color" to SettingsScreenId.Appearance,
+            "dark_message_bodies" to SettingsScreenId.Appearance,
+            "mailbox_density" to SettingsScreenId.Appearance,
+            "contact_photos" to SettingsScreenId.Appearance,
+            "clean_links" to SettingsScreenId.PrivacyAndSecurity,
+            "confirm_links" to SettingsScreenId.PrivacyAndSecurity,
+            "hide_content_outside_app" to SettingsScreenId.PrivacyAndSecurity,
+            "app_lock_enabled" to SettingsScreenId.PrivacyAndSecurity,
+            "app_lock_timeout_seconds" to SettingsScreenId.PrivacyAndSecurity,
+            "app_lock_allow_screenshots" to SettingsScreenId.PrivacyAndSecurity,
+            "background_download" to SettingsScreenId.Advanced,
+        )
+
+    private val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+
+    private fun show(
+        screen: SettingsScreenId,
+        onOpen: (SettingsScreenId) -> Unit = {},
+    ) = compose.setContent {
+        MailcraneTheme { SettingsGroupScreen(screen, GroupSettings(), sections, onBack = {}, onOpen = onOpen) }
+    }
 
     @Test
     fun everyAppWideSettingIsOnItsRegistryScreenAndNoOther() {
@@ -53,16 +105,57 @@ class SettingsGroupsTest {
         }
         // About is its own screen, not a group.
         val appWide = settingsRegistry.filter { it.scope == SettingScope.App && it.screen != SettingsScreenId.About }
-        assertTrue(appWide.size > 10)
+        assertEquals("every app-wide key has a home", homes.keys, appWide.map { it.key }.toSet())
         for (entry in appWide) {
-            assertTrue("${entry.key}: ${entry.screen} isn't a group", entry.screen in SETTINGS_GROUPS)
+            assertEquals(entry.key, homes[entry.key], entry.screen)
+            assertTrue("${entry.key}: ${entry.screen} isn't shown", entry.screen in screens)
             key = entry.key
-            for (group in SETTINGS_GROUPS) {
-                screen = group
+            for (each in screens) {
+                screen = each
                 compose.waitForIdle()
                 val shown = compose.onAllNodesWithTag("settings-highlight").fetchSemanticsNodes().size
-                assertEquals("${entry.key} on $group", if (group == entry.screen) 1 else 0, shown)
+                assertEquals("${entry.key} on $each", if (each == entry.screen) 1 else 0, shown)
             }
         }
+    }
+
+    @Test
+    fun generalShowsItsFourSectionsInOrder() {
+        show(SettingsScreenId.General)
+        val tops =
+            listOf("Conversations", "Reading", "Writing", "Swipe actions").map { name ->
+                val nodes = compose.onAllNodes(hasText(name) and heading).fetchSemanticsNodes()
+                assertEquals("one $name heading", 1, nodes.size)
+                // Unclipped: headings below the fold would all read as the viewport's bottom edge.
+                nodes.single().positionInRoot.y
+            }
+        assertTrue("headings in order", tops.zipWithNext().all { (a, b) -> a < b })
+    }
+
+    @Test
+    fun notificationsPointsToEachAccountAndNoLongerShowsPush() {
+        show(SettingsScreenId.Notifications)
+        compose.onAllNodesWithText("push").assertCountEquals(0)
+        compose
+            .onNodeWithTag(PER_ACCOUNT_NOTIFICATIONS_TAG)
+            .assert(hasText("Sound and vibration are set per account", substring = true))
+    }
+
+    /** Three items only with Debug tools, which hides itself in release builds (2 items there: #1502). */
+    @Test
+    fun advancedShowsItsItemsAndOneOpensPushWakeUps() {
+        val opened = mutableListOf<SettingsScreenId>()
+        show(SettingsScreenId.Advanced, onOpen = { opened += it })
+        compose.onAllNodesWithText("advanced").assertCountEquals(1)
+        compose.onAllNodesWithText("debug tools").assertCountEquals(1)
+        compose.onNodeWithTag("group-PushWakeUps").assert(hasText("Push wake-ups")).performClick()
+        assertEquals(listOf(SettingsScreenId.PushWakeUps), opened)
+    }
+
+    @Test
+    fun pushWakeUpsShowsUnifiedPush() {
+        show(SettingsScreenId.PushWakeUps)
+        compose.onAllNodesWithText("push").assertCountEquals(1)
+        compose.onAllNodes(hasText("Push wake-ups") and heading).assertCountEquals(1)
     }
 }

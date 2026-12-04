@@ -896,3 +896,24 @@ async fn enabled_and_status_codes_add_up_to_the_command_total() {
         refused_and_in_step(session, &read, len, result).await;
     }
 }
+
+/// RFC 9051 §7.4.1: the count only drops through EXPUNGE or VANISHED, so a
+/// lower EXISTS during the scan must not stop it before sequence 1 (#1496).
+#[tokio::test]
+async fn a_lower_exists_mid_scan_still_scans_down_to_the_first_message() {
+    for exists in ["0", "100"] {
+        // 5,000 messages: windows 905:* and 1:904.
+        let (mut session, _) = Script::new()
+            .text("* SEARCH 5000 4999\r\n")
+            .text(&format!("* {exists} EXISTS\r\n"))
+            .text("A0001 OK done\r\n")
+            .text("* SEARCH 3 2\r\n")
+            .text("A0002 OK done\r\n")
+            .session();
+        let uids = session
+            .uid_search_newest(5_000, 1, 10_000, &[], usize::MAX)
+            .await
+            .expect("scanned");
+        assert_eq!(uids, [5000, 4999, 3, 2], "EXISTS {exists}");
+    }
+}

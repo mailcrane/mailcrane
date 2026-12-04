@@ -1,0 +1,27 @@
+Date: Tue, 24 Nov 2026 21:32:00 +0000
+From: =?UTF-8?B?Wm/DqyBFeGFtcGxl?= <zoe@example.org>
+To: bob@example.net
+Subject: =?UTF-8?B?R3LDvMOfZQ==?=
+Message-ID: <abababababababababababababababab@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="=_mce_abababababababababababababababab"
+
+This is an OpenPGP/MIME encrypted message (RFC 3156).
+--=_mce_abababababababababababababababab
+Content-Type: application/pgp-encrypted
+Content-Description: PGP/MIME version identification
+
+Version: 1
+
+--=_mce_abababababababababababababababab
+Content-Type: application/octet-stream; name="encrypted.asc"
+Content-Disposition: inline; filename="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+c3RhbmQtaW4=
+=AAAA
+-----END PGP MESSAGE-----
+
+--=_mce_abababababababababababababababab--

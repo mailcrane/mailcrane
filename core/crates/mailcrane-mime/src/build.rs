@@ -182,6 +182,203 @@ pub(crate) fn build_with(
     date: i64,
     random: &[u8; 16],
 ) -> Result<Vec<u8>, BuildError> {
+    let parts = build_parts_with(draft, date, random, BodyEncoding::Draft(draft.encoding))?;
+    let mut out = parts.headers;
+    out.extend_from_slice(&parts.entity);
+    Ok(out)
+}
+
+/// A message split for OpenPGP (RFC 3156): the outer RFC 5322 headers, and
+/// the MIME entity that gets signed or encrypted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MessageParts {
+    /// Date, From, To, Cc, Subject, Message-ID, In-Reply-To, References, the
+    /// priority headers and `MIME-Version`, each line ending in CRLF; no
+    /// Content-Type and no blank line after them.
+    pub headers: Vec<u8>,
+    /// The body entity: its own Content-Type and transfer encoding, a blank
+    /// line, then the body, CRLF line ends throughout, ending in CRLF.
+    pub entity: Vec<u8>,
+    /// Hex from the Message-ID randomness, for boundaries.
+    id: String,
+}
+
+impl std::fmt::Debug for MessageParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Message content stays out of logs: sizes only.
+        f.debug_struct("MessageParts")
+            .field("headers", &self.headers.len())
+            .field("entity", &self.entity.len())
+            .finish()
+    }
+}
+
+/// Builds the message as [`build_message`] does, split into its outer
+/// headers and its body entity, for signing or encrypting (RFC 3156).
+///
+/// The entity is 7-bit whatever [`OutgoingMessage::encoding`] says, as
+/// RFC 3156 §3 and §5 require of signed data: text is quoted-printable
+/// (trailing whitespace, and a `.` or `From ` starting a line, encoded so no
+/// relay changes them), attachments base64, lines within 76 characters,
+/// CRLF line ends.
+pub fn build_parts(draft: &OutgoingMessage) -> Result<MessageParts, BuildError> {
+    let date = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| BuildError::Random)?;
+    build_parts_with(draft, date, &random, BodyEncoding::SevenBit)
+}
+
+/// [`build_parts`] with a fixed date and randomness, for tests.
+#[cfg(test)]
+pub(crate) fn build_parts_fixed(
+    draft: &OutgoingMessage,
+    date: i64,
+    random: &[u8; 16],
+) -> Result<MessageParts, BuildError> {
+    build_parts_with(draft, date, random, BodyEncoding::SevenBit)
+}
+
+/// The `multipart/signed` message (RFC 3156 §5): `parts`' outer headers,
+/// its entity exactly as signed, then `signature` (armored, a detached
+/// signature over [`MessageParts::entity`]) as `application/pgp-signature`.
+/// `micalg` is the hash's name as RFC 3156 §5 gives it, such as `pgp-sha256`.
+pub fn pgp_signed_message(parts: &MessageParts, micalg: &str, signature: &str) -> Vec<u8> {
+    let boundary = format!("=_mcs_{}", parts.id);
+    let micalg: String = micalg
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect();
+    // An empty `micalg=` is invalid (RFC 3156 §5); SHA-256 is what we sign with.
+    let micalg = if micalg.is_empty() {
+        "pgp-sha256".to_owned()
+    } else {
+        micalg
+    };
+    let mut out =
+        Vec::with_capacity(parts.headers.len() + parts.entity.len() + signature.len() + 512);
+    out.extend_from_slice(&parts.headers);
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "multipart/signed;".to_owned(),
+            format!("micalg={micalg};"),
+            "protocol=\"application/pgp-signature\";".to_owned(),
+            format!("boundary=\"{boundary}\""),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    // The entity ends in CRLF and the CRLF before the next boundary belongs
+    // to the boundary (RFC 2046 §5.1.1), so the signed bytes are the
+    // entity's, with its last CRLF.
+    out.extend_from_slice(&parts.entity);
+    out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "application/pgp-signature;".to_owned(),
+            "name=\"signature.asc\"".to_owned(),
+        ],
+    );
+    header(
+        &mut out,
+        "Content-Disposition",
+        &[
+            "attachment;".to_owned(),
+            "filename=\"signature.asc\"".to_owned(),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    push_crlf_lines(&mut out, signature);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// The `multipart/encrypted` message (RFC 3156 §4): `parts`' outer headers,
+/// the `application/pgp-encrypted` part saying `Version: 1`, then `armored`
+/// (the OpenPGP message holding [`MessageParts::entity`]) as
+/// `application/octet-stream`. The entity itself is not written.
+pub fn pgp_encrypted_message(parts: &MessageParts, armored: &str) -> Vec<u8> {
+    let boundary = format!("=_mce_{}", parts.id);
+    let mut out = Vec::with_capacity(parts.headers.len() + armored.len() + 512);
+    out.extend_from_slice(&parts.headers);
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "multipart/encrypted;".to_owned(),
+            "protocol=\"application/pgp-encrypted\";".to_owned(),
+            format!("boundary=\"{boundary}\""),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(b"This is an OpenPGP/MIME encrypted message (RFC 3156).\r\n");
+    out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    header(
+        &mut out,
+        "Content-Type",
+        &["application/pgp-encrypted".to_owned()],
+    );
+    header(
+        &mut out,
+        "Content-Description",
+        &["PGP/MIME version identification".to_owned()],
+    );
+    out.extend_from_slice(b"\r\nVersion: 1\r\n");
+    out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+    header(
+        &mut out,
+        "Content-Type",
+        &[
+            "application/octet-stream;".to_owned(),
+            "name=\"encrypted.asc\"".to_owned(),
+        ],
+    );
+    header(
+        &mut out,
+        "Content-Disposition",
+        &[
+            "inline;".to_owned(),
+            "filename=\"encrypted.asc\"".to_owned(),
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+    push_crlf_lines(&mut out, armored);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// Armored text, each line ending in CRLF (armor is ASCII, RFC 9580 §6).
+fn push_crlf_lines(out: &mut Vec<u8>, text: &str) {
+    for line in body_lines(text.trim_end_matches(['\r', '\n'])) {
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// How body text is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyEncoding {
+    /// As the draft asks.
+    Draft(TransferEncoding),
+    /// Quoted-printable that survives any relay unchanged, for an entity
+    /// that's signed or encrypted (RFC 3156 §3).
+    SevenBit,
+}
+
+/// The message as outer headers and body entity, its text in `encoding`.
+fn build_parts_with(
+    draft: &OutgoingMessage,
+    date: i64,
+    random: &[u8; 16],
+    encoding: BodyEncoding,
+) -> Result<MessageParts, BuildError> {
     check_addresses(draft)?;
     if let Some(calendar) = &draft.calendar {
         let m = &calendar.method;
@@ -209,7 +406,7 @@ pub(crate) fn build_with(
         .unwrap_or_default();
     let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
 
-    let mut out = Vec::with_capacity(draft.body_text.len() + 1024);
+    let mut out = Vec::with_capacity(1024);
     header(&mut out, "Date", &[format_date(date)]);
     header(
         &mut out,
@@ -253,9 +450,16 @@ pub(crate) fn build_with(
         crate::Priority::Normal => {}
     }
     header(&mut out, "MIME-Version", &["1.0".to_owned()]);
+    let headers = out;
+
+    let mut out = Vec::with_capacity(draft.body_text.len() + 1024);
     if draft.attachments.is_empty() {
-        write_body(&mut out, draft, &id);
-        return Ok(out);
+        write_body(&mut out, draft, &id, encoding);
+        return Ok(MessageParts {
+            headers,
+            entity: out,
+            id,
+        });
     }
     // RFC 2046 §5.1.1. `=_` can't occur in quoted-printable or base64
     // output, so the boundary never appears inside a part.
@@ -270,13 +474,17 @@ pub(crate) fn build_with(
     );
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    write_body(&mut out, draft, &id);
+    write_body(&mut out, draft, &id, encoding);
     for attachment in &draft.attachments {
         out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
         write_attachment(&mut out, attachment);
     }
     out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    Ok(out)
+    Ok(MessageParts {
+        headers,
+        entity: out,
+        id,
+    })
 }
 
 /// One attached file: its headers, then base64 in 76-character lines
@@ -351,9 +559,9 @@ fn param(name: &str, value: &str) -> String {
 /// `multipart/alternative` of the plain text and then the HTML (RFC 2046
 /// §5.1.4: the preferred, richer version last). An
 /// [`OutgoingMessage::calendar`] goes last of all (RFC 6047 §2.4).
-fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
+fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str, encoding: BodyEncoding) {
     if draft.rich.is_none() && draft.calendar.is_none() {
-        write_text(out, "plain", &draft.body_text, draft.encoding);
+        write_text(out, "plain", &draft.body_text, encoding);
         return;
     }
     let boundary = format!("=_mca_{id}");
@@ -369,20 +577,15 @@ fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
     out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     match &draft.rich {
         Some(rich) => {
-            write_text(
-                out,
-                "plain",
-                &crate::richtext::to_plain(rich),
-                draft.encoding,
-            );
+            write_text(out, "plain", &crate::richtext::to_plain(rich), encoding);
             out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
             let html = format!(
                 "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body>\n{}</body></html>",
                 crate::richtext::to_html(rich)
             );
-            write_text(out, "html", &html, draft.encoding);
+            write_text(out, "html", &html, encoding);
         }
-        None => write_text(out, "plain", &draft.body_text, draft.encoding),
+        None => write_text(out, "plain", &draft.body_text, encoding),
     }
     if let Some(calendar) = &draft.calendar {
         out.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
@@ -396,7 +599,7 @@ fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
                 format!("method={method}"),
             ],
             &calendar.ics,
-            draft.encoding,
+            encoding,
         );
     }
     out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
@@ -404,7 +607,7 @@ fn write_body(out: &mut Vec<u8>, draft: &OutgoingMessage, id: &str) {
 
 /// One `text/<subtype>` part in UTF-8: its Content-Type and transfer
 /// encoding, then the text.
-fn write_text(out: &mut Vec<u8>, subtype: &str, text: &str, encoding: TransferEncoding) {
+fn write_text(out: &mut Vec<u8>, subtype: &str, text: &str, encoding: BodyEncoding) {
     write_text_part(
         out,
         &[format!("text/{subtype};"), "charset=utf-8".to_owned()],
@@ -415,16 +618,11 @@ fn write_text(out: &mut Vec<u8>, subtype: &str, text: &str, encoding: TransferEn
 
 /// A UTF-8 text part with this Content-Type (as header units): the
 /// headers, then the text in 8bit or quoted-printable.
-fn write_text_part(
-    out: &mut Vec<u8>,
-    content_type: &[String],
-    text: &str,
-    encoding: TransferEncoding,
-) {
+fn write_text_part(out: &mut Vec<u8>, content_type: &[String], text: &str, encoding: BodyEncoding) {
     header(out, "Content-Type", content_type);
 
     let lines = body_lines(text);
-    let eight_bit = encoding == TransferEncoding::EightBit
+    let eight_bit = encoding == BodyEncoding::Draft(TransferEncoding::EightBit)
         && lines
             .iter()
             .all(|l| l.len() <= MAX_LINE && !l.contains('\0'));
@@ -440,7 +638,7 @@ fn write_text_part(
             out.extend_from_slice(line.as_bytes());
             out.extend_from_slice(b"\r\n");
         } else {
-            quoted_printable_line(out, line.as_bytes());
+            quoted_printable_line(out, line.as_bytes(), encoding == BodyEncoding::SevenBit);
         }
     }
 }
@@ -617,18 +815,29 @@ fn body_lines(text: &str) -> Vec<&str> {
 
 /// One line of quoted-printable (RFC 2045 §6.7), with soft line breaks to
 /// keep each output line within 76 characters, ending in CRLF.
-fn quoted_printable_line(out: &mut Vec<u8>, line: &[u8]) {
+fn quoted_printable_line(out: &mut Vec<u8>, line: &[u8], strict: bool) {
     let mut len = 0;
     for (i, &b) in line.iter().enumerate() {
         let last = i + 1 == line.len();
         // Rule 3: whitespace at the end of a line must be encoded.
-        let literal = matches!(b, 33..=60 | 62..=126) || (matches!(b, b' ' | b'\t') && !last);
-        let width = if literal { 1 } else { 3 };
+        let mut literal = matches!(b, 33..=60 | 62..=126) || (matches!(b, b' ' | b'\t') && !last);
+        let mut width = if literal { 1 } else { 3 };
         // Leave room for the `=` of a soft break, unless this is the end.
         let limit = if last { QP_LINE } else { QP_LINE - 1 };
         if len + width > limit {
             out.extend_from_slice(b"=\r\n");
             len = 0;
+        }
+        // Strict (for signing): a `.` or `From ` at the start of an output
+        // line is encoded, so no SMTP or mbox step can change the line
+        // (RFC 3156 §3, RFC 2049 §3): signed text must arrive byte for byte.
+        let at_start = strict
+            && len == 0
+            && (b == b'.' || line.get(i..).is_some_and(|rest| rest.starts_with(b"From ")));
+        // At the start of a line the three bytes always fit.
+        if literal && at_start {
+            literal = false;
+            width = 3;
         }
         if literal {
             out.push(b);

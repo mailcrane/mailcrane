@@ -311,7 +311,11 @@ impl Session {
             for untagged in &done.untagged {
                 match untagged {
                     Untagged::Search(list) => window.extend_from_slice(list),
-                    Untagged::Exists(n) => exists = *n,
+                    // RFC 9051 §7.4.1: the count only drops through
+                    // EXPUNGE or VANISHED (below), so a lower EXISTS can't
+                    // cut the scan short (#1496). A higher one only
+                    // re-scans; `seen` drops the duplicates.
+                    Untagged::Exists(n) => exists = exists.max(*n),
                     Untagged::Expunge(_) => exists = exists.saturating_sub(1),
                     Untagged::Vanished {
                         earlier: false,
@@ -832,6 +836,30 @@ mod tests {
         assert_eq!(info.permanent_labels, [false, true, false, false, false]);
         assert!(info.keeps_keyword("$label2"));
         assert!(!info.keeps_keyword("$label1"));
+    }
+
+    /// #1496: a SELECT whose EXISTS number is too large to read (RFC 9051
+    /// §9) leaves the count unknown, never a read 0 (`Exists(0)`); sync
+    /// treats unknown like 0 and compares UIDs before deleting any.
+    #[test]
+    fn an_unreadable_exists_in_a_select_is_not_read_as_a_count() {
+        let raw = include_bytes!("../../../../tests/fixtures/imap/select-exists-unreadable.imap");
+        let mut untagged = Vec::new();
+        let mut rest: &[u8] = raw;
+        while !rest.is_empty() {
+            let (response, used) = crate::parser::parse_response(rest).expect("parses");
+            if let crate::parser::Response::Untagged(u) = response {
+                untagged.push(u);
+            }
+            rest = rest.get(used..).unwrap_or_default();
+        }
+        assert!(!untagged.iter().any(|u| matches!(u, Untagged::Exists(_))));
+        assert!(untagged.contains(&Untagged::Other {
+            name: "EXISTS".into()
+        }));
+        let info = select_info(&untagged).expect("info");
+        assert_eq!(info.exists, 0);
+        assert_eq!(info.uidnext, 4392);
     }
 
     #[test]

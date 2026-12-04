@@ -1,0 +1,7 @@
+* 4294967296 EXISTS
+* OK [UIDVALIDITY 3857529045] UIDs valid
+* OK [UIDNEXT 4392] Predicted next UID
+* OK [HIGHESTMODSEQ 90210] Highest
+* FLAGS (\Answered \Flagged \Deleted \Seen \Draft)
+* OK [PERMANENTFLAGS (\Deleted \Seen \*)] Limited
+a3 OK [READ-WRITE] SELECT completed

@@ -85,15 +85,21 @@ class SettingsStructureTest {
             MailcraneTheme {
                 SettingsContent(
                     onBack = {},
-                    status = SettingsStatus(theme = ThemeMode.DARK, density = MailboxDensity.COMPACT, appLockOn = true),
+                    status =
+                        SettingsStatus(
+                            grouped = false,
+                            undoSendSeconds = 20,
+                            theme = ThemeMode.DARK,
+                            density = MailboxDensity.COMPACT,
+                            appLockOn = true,
+                            backgroundDownload = BackgroundDownloadSetting.NEVER,
+                        ),
                 )
             }
         }
         val names =
             listOf(
-                "Inbox and reading",
-                "Writing",
-                "Swipe actions",
+                "General",
                 "Notifications",
                 "Appearance",
                 "Privacy and security",
@@ -103,8 +109,12 @@ class SettingsStructureTest {
         SETTINGS_GROUPS.zip(names).forEach { (group, name) ->
             compose.onNodeWithTag("group-${group.name}").performScrollTo().assert(hasText(name, substring = true))
         }
+        compose
+            .onNodeWithTag("group-General")
+            .assert(hasText("One row per message · Undo send: 20 seconds", substring = true))
         compose.onNodeWithTag("group-Appearance").assert(hasText("Dark · Compact", substring = true))
         compose.onNodeWithTag("group-PrivacyAndSecurity").assert(hasText("App lock on", substring = true))
+        compose.onNodeWithTag("group-Advanced").assert(hasText("Never", substring = true))
         compose.onNodeWithTag("group-About").performScrollTo().assertIsDisplayed()
     }
 
@@ -133,9 +143,9 @@ class SettingsStructureTest {
                 SettingsContent(onBack = {}, onOpenGroup = { opened += it }, onSearch = { searched = true })
             }
         }
-        compose.onNodeWithTag("group-Writing").performClick()
+        compose.onNodeWithTag("group-General").performClick()
         compose.onNodeWithContentDescription("Search settings").performClick()
-        assertEquals(listOf(SettingsScreenId.Writing), opened)
+        assertEquals(listOf(SettingsScreenId.General), opened)
         assertTrue(searched)
     }
 

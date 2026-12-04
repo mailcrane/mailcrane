@@ -1,0 +1,31 @@
+Date: Tue, 24 Nov 2026 21:32:00 +0000
+From: =?UTF-8?B?Wm/DqyBFeGFtcGxl?= <zoe@example.org>
+To: bob@example.net
+Subject: =?UTF-8?B?R3LDvMOfZQ==?=
+Message-ID: <abababababababababababababababab@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature";
+ boundary="=_mcs_abababababababababababababababab"
+
+--=_mcs_abababababababababababababababab
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Hi,
+
+=46rom now on: caf=C3=A9 =3D 3 =E2=82=AC. =20
+=2E
+Bye
+
+--=_mcs_abababababababababababababababab
+Content-Type: application/pgp-signature; name="signature.asc"
+Content-Disposition: attachment; filename="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+c3RhbmQtaW4=
+=AAAA
+-----END PGP SIGNATURE-----
+
+--=_mcs_abababababababababababababababab--
