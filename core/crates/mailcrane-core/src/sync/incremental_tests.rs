@@ -1732,8 +1732,8 @@ async fn a_condstore_sync_told_no_messages_deletes_nothing() {
         let liar = lying_about_exists(&imap, exists).await;
         let mut session = connect(&liar).await;
         let report = sync_changes(&store, &mut session, &events, account, folder).await;
-        assert_eq!(report.strategy, Strategy::Compare, "{exists:?}");
         assert_eq!(store_state(&store, folder).len(), 10, "{exists:?}");
+        assert_eq!(report.strategy, Strategy::Compare, "{exists:?}");
         assert_eq!(
             store_state(&store, folder),
             server_state(&imap).await,
