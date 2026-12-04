@@ -15,8 +15,10 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -27,16 +29,20 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.R
 import app.mailcrane.a11y.assertAccessible
+import app.mailcrane.core.AuthResult
+import app.mailcrane.core.AuthVerdict
 import app.mailcrane.core.MessageAddress
 import app.mailcrane.core.MessageBody
 import app.mailcrane.core.MessageDetail
 import app.mailcrane.core.Priority
 import app.mailcrane.core.ReplyKind
+import app.mailcrane.core.SenderCheck
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -146,7 +152,109 @@ class MessageHeaderLargeTextTest {
             width = w
             compose.waitForIdle()
             assertOneRow(w)
+            // At 120 dp the three 48 dp buttons overlap by design (IconButton keeps its minimum interactive
+            // size), so the check runs at the widths a phone has (#1367 review).
+            if (w >= 240.dp) compose.assertAccessible("reply bar at $w and 2.0", needsHeading = false)
         }
+    }
+
+    /**
+     * #1367 review: a long translation switches the bar to icons rather than wrapping it. German "Allen
+     * antworten" and "Weiterleiten" at 2.0 don't fit three labelled buttons across 320 dp, measured as the bar
+     * measures them. The app has no German strings yet, so the labels are measured directly.
+     */
+    @Test
+    fun aLongTranslationMakesTheBarIconOnly() {
+        var widths = emptyList<Dp>()
+        compose.setContent {
+            MailcraneTheme {
+                val style = MaterialTheme.typography.labelLarge
+                val measurer = rememberTextMeasurer()
+                val density = LocalDensity.current
+                widths =
+                    listOf("Antworten", "Allen antworten", "Weiterleiten").map {
+                        with(density) {
+                            measurer
+                                .measure(it, style, softWrap = false)
+                                .size.width
+                                .toDp()
+                        }
+                    }
+            }
+        }
+        compose.waitForIdle()
+        assertFalse("German labels at 2.0 don't fit 320 dp: $widths", labelsFit(widths, 320.dp))
+    }
+
+    /**
+     * #1367 review: a re-show reads the message again through the loading state; the expanded header stays
+     * expanded, and another message opens compact.
+     */
+    @Test
+    fun expandedHeaderSurvivesAReloadAndTheNextMessageOpensCompact() {
+        var state by mutableStateOf<MessageState>(MessageState.Ready(reference, remoteAllowed = false))
+        compose.setContent {
+            MailcraneTheme {
+                Box(Modifier.size(320.dp, 711.dp)) {
+                    MessageContent(
+                        state = state,
+                        onBack = {},
+                        onRetry = {},
+                        onLoadRemoteImages = {},
+                        inlinePart = { null },
+                        onOpenLink = {},
+                        onReply = {},
+                    )
+                }
+            }
+        }
+        val expanded = app.getString(R.string.message_header_details_expanded)
+        val collapsed = app.getString(R.string.message_header_details_collapsed)
+        compose.onNodeWithTag(HEADER_TOGGLE).performClick()
+        compose.onNodeWithTag(HEADER_TOGGLE).assert(hasStateDescription(expanded))
+        state = MessageState.Loading
+        compose.waitForIdle()
+        state = MessageState.Ready(reference, remoteAllowed = false)
+        compose.waitForIdle()
+        compose.onNodeWithTag(HEADER_TOGGLE).assert(hasStateDescription(expanded))
+        state = MessageState.Ready(reference.copy(id = 2), remoteAllowed = false)
+        compose.waitForIdle()
+        compose.onNodeWithTag(HEADER_TOGGLE).assert(hasStateDescription(collapsed))
+    }
+
+    /**
+     * #1367 review: a "Not verified" chip wraps under the sender's name rather than squeezing it to a few letters
+     * at 2.0.
+     */
+    @Test
+    fun theSenderCheckChipNeverSqueezesTheName() {
+        val check =
+            SenderCheck(
+                trusted = true,
+                verdict = AuthVerdict.NOT_VERIFIED,
+                spf = AuthResult.NONE,
+                spfDomain = null,
+                dkim = AuthResult.NONE,
+                dkimDomain = null,
+                dmarc = AuthResult.NONE,
+                dmarcDomain = null,
+            )
+        show(reference.copy(senderCheck = check))
+        compose.waitForIdle()
+        compose.onNodeWithTag("sender-auth-chip").assertExists()
+        val name = compose.onNodeWithText("Test Sender", substring = true, useUnmergedTree = true)
+        val layout = layoutOf(name)
+        for (i in 0 until layout.lineCount) assertFalse("line $i is not ellipsized", layout.isLineEllipsized(i))
+    }
+
+    /** #1367 review: a display name that is just the address shows once, whole, as the address. */
+    @Test
+    fun aNameThatIsTheAddressShowsOnce() {
+        show(reference.copy(from = MessageAddress("Sender@Example.org", "sender@example.org")))
+        compose.waitForIdle()
+        val line = compose.onNodeWithTag(SENDER_ADDRESS, useUnmergedTree = true)
+        assertEquals("From sender@example.org", text(line))
+        compose.onNodeWithText("Sender@Example.org", substring = true).assertDoesNotExist()
     }
 
     private fun assertOneRow(width: Dp) {

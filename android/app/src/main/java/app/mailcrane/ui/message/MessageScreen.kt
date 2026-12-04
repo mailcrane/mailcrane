@@ -429,6 +429,10 @@ fun MessageContent(
     /** Opens the folder the message was found to have moved to (#979). */
     onOpenFolder: (Long) -> Unit = {},
 ) {
+    // The message whose header is expanded (#1361), held here and not in the header: a re-show reads the
+    // message again through the loading state, which takes the header out (#1367 review). Kept across a
+    // rotation; the next message opens compact.
+    var expandedFor by rememberSaveable { mutableStateOf<Long?>(null) }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -500,6 +504,8 @@ fun MessageContent(
                 is MessageState.Ready ->
                     Message(
                         state,
+                        expandedFor == state.message.id,
+                        { id -> expandedFor = if (expandedFor == id) null else id },
                         onLoadRemoteImages,
                         inlinePart,
                         onOpenLink,
@@ -518,6 +524,8 @@ fun MessageContent(
 @Composable
 private fun Message(
     state: MessageState.Ready,
+    headerExpanded: Boolean,
+    onToggleHeader: (Long) -> Unit,
     onLoadRemoteImages: () -> Unit,
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
@@ -530,7 +538,7 @@ private fun Message(
 ) {
     val message = state.message
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
-        Headers(message)
+        Headers(message, headerExpanded) { onToggleHeader(message.id) }
         DisplayNameBanner(message.senderCheck?.displayNameWarning)
         state.unsubscribe?.let {
             UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
@@ -576,18 +584,21 @@ private fun Message(
 /**
  * The subject, sender, recipients and date. Compact at first (#1361), so at a large font size the header doesn't
  * fill the screen: the subject in at most three lines, the sender's name, To and Cc on one line each, all ellipsized
- * at their logical end, and the date, never cut (its time is at the end). The sender's address is on its own line
- * and never cut, in either form, so a
- * display name that copies a brand can't hide it. The toggle shows every field in full; it is kept per message
+ * at their logical end, and the date, never cut (its time is at the end). The sender's address is never cut: on
+ * its own line when compact, in `From Name <address>` when expanded, so a display name that copies a brand can't
+ * hide it. The toggle shows every field in full; it is kept per message
  * across a rotation, and the next message opens compact. TalkBack reads every field whole: an ellipsized Text keeps
  * its whole text in semantics.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Headers(message: MessageDetail) {
+private fun Headers(
+    message: MessageDetail,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
     val locale = LocalConfiguration.current.locales[0]
     val date = remember(message.date, locale) { formatFullDate(message.date, ZoneId.systemDefault(), locale) }
-    var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
     val lines = if (expanded) Int.MAX_VALUE else 1
     Column(
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp).testTag(MESSAGE_HEADER),
@@ -602,23 +613,7 @@ private fun Headers(message: MessageDetail) {
                 modifier = Modifier.semantics { heading() },
             )
         }
-        val toggle = @Composable { HeaderToggle(expanded) { expanded = !expanded } }
-        if (expanded) {
-            val sender = label(message.from).ifBlank { stringResource(R.string.message_unknown_sender) }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                FlowRow(
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    HeaderLine(stringResource(R.string.message_header_from), sender)
-                    SenderAuthChip(message.senderCheck)
-                }
-                toggle()
-            }
-        } else {
-            CompactSender(message, toggle)
-        }
+        SenderRow(message, expanded, onToggle)
         if (message.to.isNotEmpty()) {
             HeaderLine(
                 stringResource(R.string.message_header_to),
@@ -644,42 +639,52 @@ private fun Headers(message: MessageDetail) {
 }
 
 /**
- * The compact header's sender (#1361): "From" and the display name on one line, then the auth chip and [toggle],
- * and the address on its own line under them, wrapping and never ellipsized. With no display name the address takes
- * the name's place, still whole; with neither, "Unknown sender".
+ * The sender, its check chip and the toggle, which stays in one place in both forms so it keeps focus (#1367
+ * review). Compact: the name on one line and the address whole on its own line, never ellipsized; with no name
+ * the address takes its place, still whole; with neither, "Unknown sender". The chip wraps under the name rather
+ * than squeezing it. A name that is just the address counts as none.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CompactSender(
+private fun SenderRow(
     message: MessageDetail,
-    toggle: @Composable () -> Unit,
+    expanded: Boolean,
+    onToggle: () -> Unit,
 ) {
-    val name = message.from.name.trim()
     val email = message.from.email.trim()
-    Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                val from = stringResource(R.string.message_header_from)
-                Box(Modifier.weight(1f, fill = false)) {
-                    when {
-                        name.isNotEmpty() -> HeaderLine(from, name, maxLines = 1)
-                        email.isNotEmpty() -> HeaderLine(from, email, Modifier.testTag(SENDER_ADDRESS))
-                        else -> HeaderLine(from, stringResource(R.string.message_unknown_sender))
-                    }
+    val name =
+        message.from.name
+            .trim()
+            .takeUnless { it.equals(email, ignoreCase = true) }
+            .orEmpty()
+    val from = stringResource(R.string.message_header_from)
+    val unknown = stringResource(R.string.message_unknown_sender)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                when {
+                    expanded -> HeaderLine(from, label(message.from).ifBlank { unknown })
+                    name.isNotEmpty() -> HeaderLine(from, name, maxLines = 1)
+                    email.isNotEmpty() -> HeaderLine(from, email, Modifier.testTag(SENDER_ADDRESS))
+                    else -> HeaderLine(from, unknown)
                 }
-                Box(Modifier.padding(start = 8.dp)) { SenderAuthChip(message.senderCheck) }
+                SenderAuthChip(message.senderCheck)
             }
-            toggle()
-        }
-        if (name.isNotEmpty() && email.isNotEmpty()) {
-            SelectionContainer {
-                Text(
-                    text = email,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.testTag(SENDER_ADDRESS),
-                )
+            if (!expanded && name.isNotEmpty() && email.isNotEmpty()) {
+                SelectionContainer {
+                    Text(
+                        text = email,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag(SENDER_ADDRESS),
+                    )
+                }
             }
         }
+        HeaderToggle(expanded, onToggle)
     }
 }
 
