@@ -9,13 +9,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::AbortHandle;
 
+/// One user the server accepts, with the mailbox it sees after login.
+struct Account {
+    user: String,
+    password: String,
+    mailbox: Mailbox,
+}
+
 /// Per-server settings shared by every connection.
 struct Shared {
-    mailbox: Mailbox,
+    /// The users, the first one set by [`FakeImapBuilder::user`] and
+    /// [`FakeImapBuilder::mailbox`], then each [`FakeImapBuilder::account`]
+    /// (#1403). A connection uses the first one's mailbox until it logs in.
+    accounts: Vec<Account>,
     faults: Vec<Fault>,
     quirks: Vec<Quirk>,
-    user: (String, String),
-    /// The access token XOAUTH2 accepts for the user, if it's offered.
+    /// The access token XOAUTH2 accepts for the first user, if it's offered.
     xoauth2_token: Option<String>,
     special_use: Vec<(String, String)>,
     /// Folders listed as `\Noselect` parents (RFC 9051 §7.3.1).
@@ -37,6 +46,12 @@ use tokio::task::JoinHandle;
 struct ConnState {
     /// This connection's number, for keywords kept for its session only (#1112).
     id: u64,
+    /// The index in `Shared::accounts` of the mailbox this connection uses:
+    /// the first until a login picks another (#1403).
+    account: usize,
+    /// A `LOGIN` or `AUTHENTICATE` succeeded; another one is refused
+    /// (RFC 9051 §6.2), so a session never mixes two users' mailboxes.
+    logged_in: bool,
     selected: Option<String>,
     /// The literal sent with the current command, if any (RFC 9051 §4.3).
     literal: Option<Vec<u8>>,
@@ -56,6 +71,8 @@ pub struct FakeImap {
     starttls_addr: SocketAddr,
     root_cert_der: Vec<u8>,
     mailbox: Mailbox,
+    /// Every user's name with their mailbox, the first user first.
+    accounts: Vec<(String, Mailbox)>,
     received: Arc<Mutex<Vec<String>>>,
     selected: Arc<Mutex<Vec<String>>>,
     shutdown: Arc<RwLock<Option<JoinHandle<()>>>>,
@@ -65,6 +82,8 @@ pub struct FakeImap {
 
 pub struct FakeImapBuilder {
     user: Option<(String, String)>,
+    /// Further users, each with a mailbox of their own (#1403).
+    accounts: Vec<(String, String, Mailbox)>,
     xoauth2_token: Option<String>,
     folders: Vec<(String, Vec<Vec<u8>>)>,
     faults: Vec<Fault>,
@@ -144,6 +163,21 @@ impl FakeImapBuilder {
         self
     }
 
+    /// Adds a further user, who sees `mailbox` after `LOGIN` or
+    /// `AUTHENTICATE PLAIN` with exactly this name and password (#1403).
+    /// [`FakeImapBuilder::user`], [`FakeImapBuilder::mailbox`],
+    /// [`FakeImapBuilder::folder`] and XOAUTH2 keep meaning the first user.
+    pub fn account(
+        mut self,
+        username: impl Into<String>,
+        password: impl Into<String>,
+        mailbox: Mailbox,
+    ) -> Self {
+        self.accounts
+            .push((username.into(), password.into(), mailbox));
+        self
+    }
+
     /// A folder holding `messages`, each loaded as CRLF ([`crate::crlf`], #982).
     /// A test that needs exact bytes delivers them with `Mailbox::deliver`.
     pub fn folder(mut self, name: impl Into<String>, messages: Vec<Vec<u8>>) -> Self {
@@ -200,17 +234,33 @@ impl FakeImapBuilder {
                     .collect::<Vec<_>>(),
             )
         });
-        let mailbox_for_server = mailbox.clone();
-        let user = self
+        let (user, password) = self
             .user
             .unwrap_or_else(|| ("alice@example.org".into(), "password".into()));
+        let mut accounts = vec![Account {
+            user,
+            password,
+            mailbox: mailbox.clone(),
+        }];
+        accounts.extend(
+            self.accounts
+                .into_iter()
+                .map(|(user, password, mailbox)| Account {
+                    user,
+                    password,
+                    mailbox,
+                }),
+        );
+        let named_accounts = accounts
+            .iter()
+            .map(|a| (a.user.clone(), a.mailbox.clone()))
+            .collect();
         let received = Arc::new(Mutex::new(Vec::new()));
         let selected = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new(Shared {
-            mailbox: mailbox_for_server,
+            accounts,
             faults: self.faults,
             quirks: self.quirks,
-            user,
             xoauth2_token: self.xoauth2_token,
             special_use: self.special_use,
             noselect: self.noselect,
@@ -248,6 +298,7 @@ impl FakeImapBuilder {
             starttls_addr,
             root_cert_der: tls.cert_der,
             mailbox,
+            accounts: named_accounts,
             received,
             selected,
             shutdown: Arc::new(RwLock::new(Some(handle))),
@@ -261,6 +312,7 @@ impl FakeImap {
     pub fn builder() -> FakeImapBuilder {
         FakeImapBuilder {
             user: None,
+            accounts: Vec::new(),
             xoauth2_token: None,
             folders: Vec::new(),
             faults: Vec::new(),
@@ -287,6 +339,15 @@ impl FakeImap {
     }
     pub fn mailbox(&self) -> Mailbox {
         self.mailbox.clone()
+    }
+
+    /// The mailbox user `user` sees after login: the first user's or one
+    /// added with [`FakeImapBuilder::account`] (#1403).
+    pub fn mailbox_for(&self, user: &str) -> Option<Mailbox> {
+        self.accounts
+            .iter()
+            .find(|(name, _)| name == user)
+            .map(|(_, mailbox)| mailbox.clone())
     }
 
     /// The command names (upper case, without arguments) the server has
@@ -397,10 +458,21 @@ async fn handle_connection(
 ) -> Result<(), String> {
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-    let mailbox = shared.mailbox.clone();
-    mailbox.connection_opened().await;
-    let result = handle_connection_inner(stream, implicit_tls, tls_config, shared, id).await;
-    mailbox.end_session(id).await;
+    let mut state = ConnState {
+        id,
+        ..ConnState::default()
+    };
+    let first = shared.accounts.first().map(|a| a.mailbox.clone());
+    if let Some(mailbox) = &first {
+        mailbox.connection_opened().await;
+    }
+    let result =
+        handle_connection_inner(stream, implicit_tls, tls_config, shared.clone(), &mut state).await;
+    // The session ends on the mailbox it used: a login may have moved it
+    // off the first user's (#1403).
+    if let Some(account) = shared.accounts.get(state.account) {
+        account.mailbox.end_session(id).await;
+    }
     result
 }
 
@@ -409,7 +481,7 @@ async fn handle_connection_inner(
     implicit_tls: bool,
     tls_config: Arc<rustls::ServerConfig>,
     shared: Arc<Shared>,
-    id: u64,
+    state: &mut ConnState,
 ) -> Result<(), String> {
     let faults = &shared.faults;
     let command_count = Arc::new(AtomicUsize::new(0));
@@ -475,7 +547,7 @@ async fn handle_connection_inner(
                     &shared,
                     false,
                     &command_count,
-                    &mut ConnState::default(),
+                    state,
                 )
                 .await?;
             } else {
@@ -487,10 +559,6 @@ async fn handle_connection_inner(
         }
     };
 
-    let mut state = ConnState {
-        id,
-        ..ConnState::default()
-    };
     loop {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
@@ -534,7 +602,7 @@ async fn handle_connection_inner(
             &shared,
             true,
             &command_count,
-            &mut state,
+            state,
         )
         .await
         .is_err()
@@ -545,6 +613,33 @@ async fn handle_connection_inner(
     Ok(())
 }
 
+/// The account whose user name and password are exactly these bytes.
+fn account_index(shared: &Shared, name: &[u8], pass: &[u8]) -> Option<usize> {
+    shared
+        .accounts
+        .iter()
+        .position(|a| a.user.as_bytes() == name && a.password.as_bytes() == pass)
+}
+
+/// A login as account `index` succeeded: the connection uses its mailbox
+/// from now on, and is counted there instead of on the one it opened on.
+async fn log_in(shared: &Shared, state: &mut ConnState, index: usize) {
+    state.logged_in = true;
+    if index == state.account {
+        return;
+    }
+    if let (Some(old), Some(new)) = (
+        shared.accounts.get(state.account),
+        shared.accounts.get(index),
+    ) {
+        old.mailbox.connection_moved_away().await;
+        new.mailbox.connection_opened().await;
+    }
+    state.account = index;
+    state.selected = None;
+    state.view = None;
+}
+
 async fn handle_imap_command(
     stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     parts: &[&str],
@@ -553,12 +648,11 @@ async fn handle_imap_command(
     command_count: &AtomicUsize,
     state: &mut ConnState,
 ) -> Result<(), String> {
-    let (mailbox, faults, quirks, user) = (
-        &shared.mailbox,
-        &shared.faults,
-        &shared.quirks,
-        &shared.user,
-    );
+    let Some(account) = shared.accounts.get(state.account) else {
+        return Err("no account".into());
+    };
+    let (mailbox, faults, quirks) = (&account.mailbox, &shared.faults, &shared.quirks);
+    let first_user = shared.accounts.first().map_or("", |a| a.user.as_str());
     let count = command_count.fetch_add(1, Ordering::SeqCst) + 1;
     let tag = parts.first().copied().unwrap_or("*");
     let command = parts.get(1).copied().unwrap_or("").to_ascii_uppercase();
@@ -685,14 +779,19 @@ async fn handle_imap_command(
             }
             format!("* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n")
         }
+        "LOGIN" | "AUTHENTICATE" if state.logged_in => {
+            format!("{tag} BAD already authenticated\r\n")
+        }
         "LOGIN" => {
             let refusal = login_refusal(tag, &faults[..]);
-            let ok = refusal.is_none()
-                && parts.get(2).is_some_and(|name| *name == user.0)
-                && parts.get(3).is_some_and(|pass| *pass == user.1);
+            let found = match (parts.get(2), parts.get(3)) {
+                (Some(name), Some(pass)) => account_index(shared, name.as_bytes(), pass.as_bytes()),
+                _ => None,
+            };
             if let Some(no) = refusal {
                 no
-            } else if ok {
+            } else if let Some(index) = found {
+                log_in(shared, state, index).await;
                 format!("{tag} OK LOGIN completed\r\n")
             } else {
                 format!("{tag} NO authentication failed\r\n")
@@ -721,8 +820,9 @@ async fn handle_imap_command(
                 .map_err(|error| error.to_string())?;
             let line = String::from_utf8_lossy(response.get(..read).unwrap_or_default());
             let decoded = decode_base64(line.trim()).unwrap_or_default();
-            let want = format!("user={}\x01auth=Bearer {expected}\x01\x01", user.0);
+            let want = format!("user={first_user}\x01auth=Bearer {expected}\x01\x01");
             if decoded == want.as_bytes() && !faults.contains(&Fault::RejectLogin) {
+                log_in(shared, state, 0).await;
                 format!("{tag} OK AUTHENTICATE completed\r\n")
             } else {
                 // {"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}
@@ -760,9 +860,12 @@ async fn handle_imap_command(
                 let line = String::from_utf8_lossy(response.get(..read).unwrap_or_default());
                 let decoded = decode_base64(line.trim()).unwrap_or_default();
                 let mut fields = decoded.split(|byte| *byte == 0).skip(1);
-                let ok = fields.next() == Some(user.0.as_bytes())
-                    && fields.next() == Some(user.1.as_bytes());
-                if ok {
+                let found = match (fields.next(), fields.next()) {
+                    (Some(name), Some(pass)) => account_index(shared, name, pass),
+                    _ => None,
+                };
+                if let Some(index) = found {
+                    log_in(shared, state, index).await;
                     format!("{tag} OK AUTHENTICATE completed\r\n")
                 } else {
                     format!("{tag} NO [AUTHENTICATIONFAILED] authentication failed\r\n")
@@ -974,7 +1077,7 @@ async fn handle_imap_command(
                 format!("{tag} BAD IDLE disabled\r\n")
             } else {
                 let folder = state.selected.clone().unwrap_or_else(|| "INBOX".into());
-                idle(stream, tag, shared, &folder, &mut state.view).await?
+                idle(stream, tag, shared, mailbox, &folder, &mut state.view).await?
             }
         }
         _ => format!("{tag} BAD unknown command\r\n"),
@@ -1037,10 +1140,10 @@ async fn idle(
     stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     tag: &str,
     shared: &Shared,
+    mailbox: &Mailbox,
     folder: &str,
     view: &mut Option<Vec<(u32, u64)>>,
 ) -> Result<String, String> {
-    let mailbox = &shared.mailbox;
     stream
         .write_all(b"+ idling\r\n")
         .await
