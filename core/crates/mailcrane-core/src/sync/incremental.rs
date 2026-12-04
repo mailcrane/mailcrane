@@ -543,7 +543,8 @@ impl FolderSyncer<'_> {
             // bulk change later means the same cycle: one failed sync, then a
             // compare (#1510). A timeout counts too: on a slow link, reading
             // such an answer (or past it) outlasts `command_timeout` every
-            // time. A timeout for another reason costs one compare. Only this
+            // time. A timeout for another reason costs one compare, which
+            // the pool's retry on a new connection runs at once. Only this
             // answer: a later step over a cap keeps the mod-sequence, since
             // its changes are already applied or owed and its own commands
             // are windowed.

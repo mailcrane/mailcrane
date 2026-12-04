@@ -1957,7 +1957,7 @@ async fn a_qresync_select_that_times_out_falls_back_to_one_compare() {
         .start()
         .await
         .expect("slow imap starts");
-    let mut stalled = connect_within(&slow, Duration::from_millis(300)).await;
+    let mut stalled = connect(&slow).await;
     let failed = FolderSyncer::new(
         &store,
         &mut stalled,
@@ -1967,6 +1967,8 @@ async fn a_qresync_select_that_times_out_falls_back_to_one_compare() {
     )
     .sync_changes(folder)
     .await;
+    // The held SELECT is what timed out (its permit is kept).
+    hold.reached().await;
     hold.release();
     assert!(
         matches!(failed, Err(SyncError::Imap(ImapError::Timeout))),

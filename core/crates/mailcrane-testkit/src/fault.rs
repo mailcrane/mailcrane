@@ -68,10 +68,14 @@ pub enum Fault {
     /// each, to pass a per-command item cap with fewer responses. Only for
     /// commands whose reply has no literals: every line of the usual reply
     /// that starts with `* ` counts as a response, so message bytes would
-    /// be miscounted. Of the other faults, combine it only with
-    /// [`Fault::DropAfterCommandOnce`] on the same command (the extra
-    /// responses are sent, then the connection closes): it runs before the
-    /// other drop checks. Only once per server (#1510).
+    /// be miscounted. It runs after [`Fault::HoldOnce`] and [`Fault::Delay`],
+    /// and before the other drop checks: with [`Fault::DropAfterCommandOnce`]
+    /// on the same command, the extra responses are sent, then the
+    /// connection closes (with [`Fault::DropMidResponse`], after half the
+    /// usual reply).
+    /// A fault that answers the command instead ([`Fault::RefuseCommand`],
+    /// [`Fault::MalformedReplyOnce`]) keeps it from firing. Only once per
+    /// server (#1510).
     FloodBeforeTaggedOnce {
         text: String,
         count: usize,

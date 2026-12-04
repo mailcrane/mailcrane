@@ -1369,8 +1369,9 @@ async fn exchange_counted(
     }
 }
 
-/// Most untagged responses kept for one command. Public so tests that
-/// flood an answer (#1510) use the real value.
+/// Most untagged responses kept for one command. Public only so tests
+/// that flood an answer (#1510) use the real value; not a stable API.
+#[doc(hidden)]
 pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 
 /// Most list items kept across one command's untagged responses (#1497):
@@ -1383,7 +1384,9 @@ pub const MAX_COMMAND_RESPONSES: usize = 100_000;
 /// answer: a QRESYNC SELECT's flag changes (CONDSTORE fetches are
 /// windowed), up to the 100,000 responses [`MAX_COMMAND_RESPONSES`]
 /// allows, with 20 flags each
-/// (`the_largest_real_answers_fit_the_command_total`).
+/// (`the_largest_real_answers_fit_the_command_total`). Public only for
+/// tests in other crates (#1510); not a stable API.
+#[doc(hidden)]
 pub const MAX_COMMAND_ITEMS: usize = 2_500_000;
 
 /// How many items `u` counts for in [`MAX_COMMAND_ITEMS`].
