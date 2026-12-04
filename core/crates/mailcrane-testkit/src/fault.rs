@@ -63,13 +63,15 @@ pub enum Fault {
     /// IMAP: the first command (on any connection) whose line contains
     /// `text`, ignoring case, is carried out as usual, but extra untagged
     /// responses come before the usual reply, so the answer holds `count`
-    /// untagged responses in all (the usual reply's lines that start with
-    /// `* ` count, message bytes included). They are `* OK` lines, or with
-    /// `flags` above 0, `* 1 FETCH (FLAGS (...))` lines with that many
-    /// keywords each, to pass a per-command item cap with fewer responses.
-    /// With [`Fault::DropAfterCommandOnce`] on the same command, the extra
-    /// responses are sent, then the connection closes. Only once per server
-    /// (#1510).
+    /// untagged responses in all. They are `* OK` lines, or with `flags`
+    /// above 0, `* 1 FETCH (FLAGS (...))` lines with that many keywords
+    /// each, to pass a per-command item cap with fewer responses. Only for
+    /// commands whose reply has no literals: every line of the usual reply
+    /// that starts with `* ` counts as a response, so message bytes would
+    /// be miscounted. Of the other faults, combine it only with
+    /// [`Fault::DropAfterCommandOnce`] on the same command (the extra
+    /// responses are sent, then the connection closes): it runs before the
+    /// other drop checks. Only once per server (#1510).
     FloodBeforeTaggedOnce {
         text: String,
         count: usize,

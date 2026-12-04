@@ -541,15 +541,18 @@ impl FolderSyncer<'_> {
             // next sync compares in windows (`fetch_flags_windowed`), stores a
             // fresh one, and the one after that uses QRESYNC again. Another
             // bulk change later means the same cycle: one failed sync, then a
-            // compare (#1510). Only this answer: a later step over a cap
-            // keeps the mod-sequence, since its changes are already applied
-            // or owed and its own commands are windowed.
-            Err(ImapError::ResponseTooLarge) => {
+            // compare (#1510). A timeout counts too: on a slow link, reading
+            // such an answer (or past it) outlasts `command_timeout` every
+            // time. A timeout for another reason costs one compare. Only this
+            // answer: a later step over a cap keeps the mod-sequence, since
+            // its changes are already applied or owed and its own commands
+            // are windowed.
+            Err(e @ (ImapError::ResponseTooLarge | ImapError::Timeout)) => {
                 // A store write, so it holds even if the connection is gone.
-                if let Err(e) = self.store.forget_folder_modseq(folder) {
-                    tracing::warn!(folder = folder.0, error = %e, "mod-sequence not forgotten");
+                if let Err(forget) = self.store.forget_folder_modseq(folder) {
+                    tracing::warn!(folder = folder.0, error = %forget, "mod-sequence not forgotten");
                 }
-                return Err(SyncError::Imap(ImapError::ResponseTooLarge));
+                return Err(SyncError::Imap(e));
             }
             Err(e) => return Err(e.into()),
         };

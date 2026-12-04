@@ -6,12 +6,14 @@ use crate::events::{CoreEvent, EventListener};
 use crate::sync::convert::remote_flags;
 use crate::sync::SyncError;
 use crate::sync::{FolderSyncer, SyncConfig};
-use mailcrane_imap::{ImapConfig, ImapError, ImapSecurity, Secret, Session};
+use mailcrane_imap::{
+    ImapConfig, ImapError, ImapSecurity, Secret, Session, MAX_COMMAND_ITEMS, MAX_COMMAND_RESPONSES,
+};
 use mailcrane_store::{
     AccountId, ColourLabel, FolderId, NewAccount, NewFolder, OpKind, OpMessage, RemoteFlags,
     Security, Store,
 };
-use mailcrane_testkit::{FakeImap, Fault, Quirk};
+use mailcrane_testkit::{FakeImap, Fault, Hold, Quirk};
 use proptest::prelude::{
     any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, Just, ProptestConfig,
 };
@@ -1815,14 +1817,6 @@ async fn a_condstore_sync_of_a_really_emptied_folder_deletes_everything() {
     assert_eq!(server_state(&imap).await, []);
 }
 
-/// Untagged responses one command may keep; `mailcrane_imap::session`'s
-/// `MAX_COMMAND_RESPONSES` is private, so it is copied here (#1510).
-const MAX_COMMAND_RESPONSES: usize = 100_000;
-
-/// The items one command may keep, as `mailcrane_imap::session`'s
-/// `MAX_COMMAND_ITEMS` (#1497).
-const MAX_COMMAND_ITEMS: usize = 2_500_000;
-
 /// A server sharing `imap`'s mailbox whose first command matching `text`
 /// answers with `count` untagged responses in all (see
 /// [`Fault::FloodBeforeTaggedOnce`]), plus `extra` faults.
@@ -1934,6 +1928,63 @@ async fn a_qresync_answer_over_the_cap_falls_back_to_one_compare() {
             "{case}"
         );
     }
+}
+
+/// #1510 review: a QRESYNC SELECT whose answer doesn't come within the
+/// command timeout (on a slow link, an over-cap answer can't be read or
+/// skipped in time) forgets the mod-sequence the same way: the next sync
+/// compares, and the one after that uses QRESYNC again.
+#[tokio::test]
+async fn a_qresync_select_that_times_out_falls_back_to_one_compare() {
+    let imap = fake(10, None, &[]).await;
+    let (store, account, folder) = setup();
+    let events = Events::default();
+    let mut session = connect(&imap).await;
+    synced(&store, &mut session, &events, account, folder).await;
+    assert!(stored_modseq(&store, folder).is_some());
+    imap.mailbox().add_flag(INBOX, 2, FLAGGED).await;
+    let before = store_state(&store, folder);
+
+    // The answer is held until after the client gave up.
+    let hold = Hold::new();
+    let slow = FakeImap::builder()
+        .user(USER, PASSWORD)
+        .mailbox(imap.mailbox())
+        .fault(Fault::HoldOnce {
+            text: "(QRESYNC".into(),
+            hold: hold.clone(),
+        })
+        .start()
+        .await
+        .expect("slow imap starts");
+    let mut stalled = connect_within(&slow, Duration::from_millis(300)).await;
+    let failed = FolderSyncer::new(
+        &store,
+        &mut stalled,
+        &events,
+        account,
+        SyncConfig::default(),
+    )
+    .sync_changes(folder)
+    .await;
+    hold.release();
+    assert!(
+        matches!(failed, Err(SyncError::Imap(ImapError::Timeout))),
+        "{failed:?}"
+    );
+    assert_eq!(stored_modseq(&store, folder), None, "forgotten");
+    assert_eq!(store_state(&store, folder), before, "nothing applied");
+
+    let mut session = connect(&imap).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Compare);
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
+    assert!(stored_modseq(&store, folder).is_some(), "stored again");
+
+    imap.mailbox().add_flag(INBOX, 3, FLAGGED).await;
+    let report = sync_changes(&store, &mut session, &events, account, folder).await;
+    assert_eq!(report.strategy, Strategy::Qresync);
+    assert_eq!(store_state(&store, folder), server_state(&imap).await);
 }
 
 /// #1510: an answer of exactly the responses a command may keep is read as
