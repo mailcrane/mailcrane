@@ -6,9 +6,12 @@ import app.mailcrane.core.CoreLog
 import app.mailcrane.core.LiveUpdatesEngine
 import app.mailcrane.core.LiveUpdatesObserver
 import app.mailcrane.core.TlsSetup
+import app.mailcrane.core.installKeyWrap
 import app.mailcrane.core.installSecretStore
 import app.mailcrane.security.AppLock
+import app.mailcrane.security.GuardedKeyWrap
 import app.mailcrane.security.KeystoreSecretStore
+import app.mailcrane.security.KeystoreWrapKeys
 import app.mailcrane.work.OutboxSender
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +50,9 @@ class MailcraneApplication : Application() {
         appLock.start()
         // The core reads and writes credentials only through this store.
         installSecretStore(KeystoreSecretStore(this))
+        // The wrapping keys for secrets at rest (ADR 0010, #675). Installing makes no key: one is made only when
+        // a secret is first wrapped, and nothing in the app wraps one yet.
+        installKeyWrap(GuardedKeyWrap(KeystoreWrapKeys()))
         // New mail arrives within seconds while the app is in the foreground (IMAP IDLE); live
         // updates stop when it goes to the background.
         ProcessLifecycleOwner

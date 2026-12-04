@@ -16,15 +16,18 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * The platform's wrapping keys, one per [KeyWrapPolicy] (ADR 0010). The Keystore-backed one (its own
- * aliases, StrongBox, the screen-lock window) is #675's; tests use software keys.
+ * The platform's wrapping keys, one per [KeyWrapPolicy] (ADR 0010). The app's is [KeystoreWrapKeys] (its own
+ * aliases, StrongBox, the screen-lock window; #675); unit tests use software keys.
  *
  * Called only by [GuardedKeyWrap], off the main thread.
  */
 interface WrapKeys {
     /**
      * The policy's key, or null when it doesn't exist. A lookup that fails throws (a
-     * `KeyStoreException`, an `UnrecoverableKeyException`); it never returns null for that.
+     * `KeyStoreException`, an `UnrecoverableKeyException`); it never returns null for that. A key that's
+     * permanently invalidated either loads (and `Cipher.init` throws `KeyPermanentlyInvalidatedException`) or
+     * throws `KeyPermanentlyInvalidatedException` here, never a bare `UnrecoverableKeyException`, which maps to
+     * a transient `Failed` (#1484).
      */
     fun load(policy: KeyWrapPolicy): SecretKey?
 
