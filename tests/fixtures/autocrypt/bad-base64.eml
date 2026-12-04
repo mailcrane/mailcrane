@@ -1,0 +1,8 @@
+From: Alice <alice@example.org>
+To: bob@example.org
+Date: Tue, 1 Dec 2026 10:00:00 +0000
+Subject: hi
+Autocrypt: addr=alice@example.org; keydata=!!not base64==
+Content-Type: text/plain
+
+hello

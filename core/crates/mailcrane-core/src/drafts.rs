@@ -230,6 +230,8 @@ fn message_bytes(store: &Store, draft: &Draft) -> Result<Vec<u8>, ChangeError> {
         attachments: Vec::new(),
         rich: f.rich_json.as_deref().and_then(fields::rich_from_json),
         calendar: None,
+        // A draft isn't sent: the header goes on when it is (#528).
+        autocrypt: None,
     })
     // Too large or unbuildable: no retry will help.
     .map_err(|_| ChangeError::Refused { transient: false })

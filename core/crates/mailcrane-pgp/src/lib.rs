@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod autocrypt;
 mod compose;
 mod info;
 mod read;
@@ -30,6 +31,11 @@ use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Password, S2kParams, SecretParams, StringToKey, Tag};
 use zeroize::Zeroizing;
 
+pub use autocrypt::{
+    base64_decode, base64_encode, format_header as format_autocrypt, minimal_key,
+    parse_header as parse_autocrypt, AutocryptError, AutocryptHeader, HeaderKind, PreferEncrypt,
+    MAX_ADDR_BYTES, MAX_KEYDATA_BYTES,
+};
 pub use compose::{
     can_encrypt_to, can_sign_with, encrypt, recipient_key_ids, sign_detached, ComposeError,
     Detached, MAX_ENCRYPT_BYTES, MAX_RECIPIENT_KEYS, MAX_SIGN_BYTES,

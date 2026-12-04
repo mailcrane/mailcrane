@@ -26,6 +26,7 @@ fn draft() -> OutgoingMessage {
         attachments: Vec::new(),
         rich: None,
         calendar: None,
+        autocrypt: None,
     }
 }
 

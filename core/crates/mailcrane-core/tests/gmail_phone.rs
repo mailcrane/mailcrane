@@ -228,6 +228,8 @@ async fn a_v15_database_with_partial_gmail_rows_syncs_with_v16_code() {
         conn.execute_batch(
             "UPDATE folders SET uidvalidity = 1, uidnext = 5 WHERE remote_name = 'INBOX';
              UPDATE messages SET uid = uid + 100000 WHERE uid % 7 = 0;
+             DROP TABLE autocrypt_peers;
+             ALTER TABLE accounts DROP COLUMN autocrypt_prefer_encrypt;
              ALTER TABLE folders DROP COLUMN selectable;
              ALTER TABLE folders DROP COLUMN virtual_role;
              ALTER TABLE folders DROP COLUMN synced_at;

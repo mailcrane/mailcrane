@@ -2,6 +2,7 @@
 
 mod accounts;
 mod attachments;
+mod autocrypt;
 mod contacts;
 mod drafts;
 mod flags_owed;
@@ -23,6 +24,7 @@ mod snooze;
 mod threads;
 mod trusted_images;
 
+pub use autocrypt::{AutocryptPeer, AutocryptSeen, PeerUpdate, MAX_AUTOCRYPT_KEY_BYTES};
 pub use contacts::Correspondent;
 pub use drafts::{
     Draft, DraftAttachment, DraftFields, DraftId, DraftOrigin, ServerCopy,
