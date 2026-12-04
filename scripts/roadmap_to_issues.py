@@ -172,9 +172,16 @@ def decide(task_id: str, trusted, ignored):
     return "create", None
 
 
-def read_issues():
-    """(trusted, ignored) roadmap issues, as sync_roadmap reads them."""
-    return sync_roadmap.split_roadmap_issues(sync_roadmap.list_issues(), sync_roadmap.writers())
+def read_issues(reads=1):
+    """(trusted, ignored) roadmap issues, as sync_roadmap reads them. With
+    reads=2 the issue list is read twice and merged, so an issue that one
+    read skips (paging shifted by a delete) is still seen before --apply
+    creates anything."""
+    issues = {}
+    for _ in range(reads):
+        for issue in sync_roadmap.list_issues():
+            issues[issue["number"]] = issue
+    return sync_roadmap.split_roadmap_issues(list(issues.values()), sync_roadmap.writers())
 
 
 def gh(*args, capture=False):
@@ -199,11 +206,11 @@ def main():
         # outsider's "[M1-04] ..." issue must not stop the real one. An
         # error here stops the run: creating from a partial list would
         # duplicate issues.
-        trusted, ignored = read_issues()
+        trusted, ignored = read_issues(reads=2)
     else:
         try:
             trusted, ignored = read_issues()
-        except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
+        except (OSError, ValueError, subprocess.CalledProcessError, RuntimeError) as e:
             print(f"(can't read the issues, so every task is listed: {e})")
 
     for name, (colour, desc) in LABELS.items():

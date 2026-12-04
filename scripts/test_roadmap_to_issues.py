@@ -32,6 +32,10 @@ class HoldTest(unittest.TestCase):
     def run_main(self, issues, apply=True):
         """Run main() on ROADMAP with `issues` as the repo's issues; return
         (stdout, the titles `gh issue create` was called with)."""
+        return self.run_main_with(lambda: issues, apply)
+
+    def run_main_with(self, list_issues, apply=True):
+        """run_main, with `list_issues` answering each read of the issues."""
         created = []
 
         def gh(*args, capture=False):
@@ -50,7 +54,7 @@ class HoldTest(unittest.TestCase):
             patches = [
                 (roadmap_to_issues, "ROADMAP", path),
                 (roadmap_to_issues, "gh", gh),
-                (sync_roadmap, "list_issues", lambda: issues),
+                (sync_roadmap, "list_issues", list_issues),
                 (sync_roadmap, "writers", lambda: REAL_WRITERS(permission)),
                 (sys, "argv", ["roadmap_to_issues.py"] + (["--apply"] if apply else [])),
             ]
@@ -103,21 +107,37 @@ class HoldTest(unittest.TestCase):
         def fail():
             raise RuntimeError("no push access")
 
-        self.addCleanup(setattr, roadmap_to_issues, "read_issues", roadmap_to_issues.read_issues)
-        roadmap_to_issues.read_issues = fail
-        out, created = self.run_main([], apply=False)
+        out, created = self.run_main_with(fail, apply=False)
         self.assertEqual(created, [])
         self.assertIn("can't read the issues", out)
         self.assertIn("issue  [M3-02] Swipe actions", out)
+
+    def test_apply_reads_twice_so_an_issue_one_read_skipped_still_counts(self):
+        # A delete during the first read shifted the trusted [M3-02] issue
+        # past a page boundary; the second read sees it.
+        reads = iter([[], [issue(41, "[M3-02] Swipe actions", "maintainer")]])
+        out, created = self.run_main_with(lambda: next(reads))
+        self.assertEqual(created, ["[M3-01] Dark mode"])
+        self.assertIn("skip   [M3-02] already has an issue", out)
+
+    def test_the_held_line_names_a_repeated_issue_once(self):
+        out, _ = self.run_main([issue(40, "[M3-02] x", "stranger"), issue(40, "[M3-02] x", "stranger")])
+        self.assertEqual(out.count("#40"), 1)
+
+    def test_the_dry_run_lists_every_task_when_gh_prints_no_json(self):
+        def not_json():
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+        out, created = self.run_main_with(not_json, apply=False)
+        self.assertEqual(created, [])
+        self.assertIn("can't read the issues", out)
 
     def test_apply_stops_when_it_cant_read_the_issues(self):
         def fail():
             raise RuntimeError("no push access")
 
-        self.addCleanup(setattr, roadmap_to_issues, "read_issues", roadmap_to_issues.read_issues)
-        roadmap_to_issues.read_issues = fail
         with self.assertRaises(RuntimeError):
-            self.run_main([])
+            self.run_main_with(fail)
 
 
 if __name__ == "__main__":

@@ -147,17 +147,26 @@ def list_issues():
     requests: no fixed cap, so the oldest "[ID]" issues never drop out
     (#1384). A failure on any page (a rate limit, say) stops the run, as a
     partial list would untrack tasks and make roadmap_to_issues.py create
-    their issues again."""
+    their issues again.
+
+    Pages are by offset, oldest first, so an issue opened during the read
+    lands at the end and shifts nothing; one deleted or transferred during
+    the read can still shift a later one past a page boundary, which is why
+    roadmap_to_issues.py --apply reads twice. An issue seen twice is kept
+    once."""
     out = subprocess.run(
-        ["gh", "api", "--paginate", "repos/{owner}/{repo}/issues?state=all&per_page=100"],
+        ["gh", "api", "--paginate",
+         "repos/{owner}/{repo}/issues?state=all&sort=created&direction=asc&per_page=100"],
         check=True, text=True, encoding="utf-8", capture_output=True,
     ).stdout
-    issues = []
+    issues = {}
     for page in json_pages(out):
         if not isinstance(page, list):
             raise RuntimeError(f"unexpected answer from the issues API: {str(page)[:200]}")
-        issues += [from_rest(item) for item in page if "pull_request" not in item]
-    return issues
+        for item in page:
+            if "pull_request" not in item:
+                issues[item["number"]] = from_rest(item)
+    return list(issues.values())
 
 
 def fetch_issues():

@@ -163,7 +163,7 @@ class ListIssuesTest(unittest.TestCase):
         self.assertEqual([i["number"] for i in issues], expected)
         self.assertNotIn("--limit", self.calls[0])
         self.assertIn("--paginate", self.calls[0])
-        self.assertIn("state=all", " ".join(self.calls[0]))
+        self.assertIn("state=all&sort=created&direction=asc", " ".join(self.calls[0]))
 
     def test_a_task_whose_issue_is_on_the_last_page_still_ticks(self):
         text, _, _ = self.pages()
@@ -202,7 +202,8 @@ class ListIssuesTest(unittest.TestCase):
     def test_empty_last_page_and_a_repeated_issue_are_fine(self):
         page = [rest_issue(1, "[M1-04] x"), rest_issue(2, "y")]
         self.gh_prints(json.dumps(page) + json.dumps([page[1]]) + "[]\n")
-        self.assertEqual([i["number"] for i in sync_roadmap.list_issues()], [1, 2, 2])
+        # An issue repeated across pages is kept once.
+        self.assertEqual([i["number"] for i in sync_roadmap.list_issues()], [1, 2])
 
     def test_a_failure_on_any_page_stops_the_run(self):
         # A partial list would close the sync PR and make --apply create
