@@ -5,9 +5,9 @@
 //!
 //! Signatures are checked against every key in `pgp_keys`. An encrypted message is decrypted with
 //! the user's secret keys, unwrapped through the key wrap the app installed (#1425), in memory
-//! only: the opened content is shown and dropped (zeroised), never stored. The body is built from
-//! the protected part alone, so unprotected parts beside it never share its document (EFAIL); see
-//! [`CryptoCoverage::Partial`].
+//! only: the opened content is shown and dropped (zeroised), never stored. A decrypted body is
+//! built from the decrypted part alone, so unprotected parts beside it never share its document
+//! (EFAIL); see [`CryptoCoverage::Partial`].
 
 use std::sync::Arc;
 
@@ -171,10 +171,11 @@ pub enum CryptoSignature {
 pub enum CryptoCoverage {
     /// All of it.
     Whole,
-    /// Only part of it: other parts or text sit beside the protected part. `MessageDetail::body`
-    /// then holds the protected part alone; the unprotected text beside it isn't shown, and the
-    /// unprotected attachments are listed apart from the protected ones (EFAIL: never in the same
-    /// document).
+    /// Only part of it: other parts or text sit beside the protected part. A decrypted message's
+    /// `MessageDetail::body` holds the decrypted part alone (EFAIL: never in the same document as
+    /// the rest), and its unprotected attachments are listed beside the decrypted ones. A message
+    /// that's only signed is shown as received, so its signature must not be shown as covering the
+    /// body.
     Partial,
 }
 

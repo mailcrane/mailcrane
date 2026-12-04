@@ -471,12 +471,6 @@ pub struct MessageDetail {
     /// body isn't downloaded. Shown only behind the crypto flag (#529).
     #[uniffi(default = None)]
     pub crypto: Option<crate::crypto_status::CryptoStatus>,
-    /// With partial coverage (#526, `CryptoCoverage::Partial`): the message as
-    /// received, as plain text, nothing in it checked. `body` then holds the
-    /// protected part alone, so this is shown apart from it, never in the same
-    /// document (EFAIL). `None` otherwise.
-    #[uniffi(default = None)]
-    pub unprotected_text: Option<String>,
 }
 
 /// The result of one authentication method (RFC 8601).
@@ -693,9 +687,11 @@ pub(crate) const PROTECTED_PART_PREFIX: &str = "pgp/";
 /// images stay blocked unless `allow_remote`. A body that can't be parsed is
 /// shown as its raw text. Reads only the local database.
 ///
-/// An OpenPGP message (#526) is opened in memory first: its body is built
-/// from the protected part alone (decrypted, if the user's keys can), and an
-/// encrypted one that can't be decrypted shows no body. Unwrapping a secret
+/// An OpenPGP message (#526) is opened in memory first. A decrypted one's
+/// body is built from the decrypted part alone, never with the unprotected
+/// parts beside it (EFAIL); an encrypted one that can't be decrypted shows no
+/// body, only its headers. A message that's only signed is shown as received:
+/// with `CryptoCoverage::Partial`, its signature doesn't cover all of it. Unwrapping a secret
 /// key may block, so call this off the main thread.
 #[uniffi::export]
 pub fn get_message(
@@ -750,7 +746,6 @@ fn get_message_with(
         image_trust_offer: None,
         invite: None,
         crypto: None,
-        unprotected_text: None,
     };
     let Some(raw) = raw else {
         return Ok(detail);
@@ -863,12 +858,7 @@ fn get_message_with(
                     let allow_remote = allow_remote || detail.images_allowed;
                     render_body(parsed.text_html, parsed.text_plain, allow_remote)
                 }
-                body => {
-                    if !protected.whole {
-                        detail.unprotected_text = parsed.text_plain.as_deref().map(plain_text);
-                    }
-                    protected_body(body, protected.entity, allow_remote)
-                }
+                body => protected_body(body, protected.entity, allow_remote),
             }
         }
         Err(_) => match protected.body {
@@ -894,13 +884,14 @@ struct Protected<'a> {
 }
 
 enum ProtectedBody<'a> {
-    /// Not protected (or its protection couldn't be read): the stored message, as usual.
+    /// Not encrypted (only signed, or its protection couldn't be read): the stored message, as
+    /// usual. Nothing in it is secret, so there's nothing for unprotected parts to exfiltrate.
     Unprotected,
     /// Encrypted and not decrypted: nothing is shown, only the outer headers.
     Hidden,
-    /// The protected part, a MIME entity.
+    /// The decrypted part, a MIME entity.
     Entity(&'a [u8]),
-    /// The text of an inline block, shown as plain text only.
+    /// The decrypted text of an inline block, shown as plain text only.
     Text(&'a [u8]),
 }
 
@@ -917,11 +908,13 @@ impl<'a> Protected<'a> {
         let whole = opened.status.coverage == pgp::Coverage::Whole;
         let decrypted = opened.status.encryption == pgp::Encryption::Decrypted;
         let body = match (&opened.content, opened.status.encryption) {
-            (Some(c), _) if c.kind == pgp::ContentKind::Entity => ProtectedBody::Entity(&c.bytes),
-            (Some(c), _) => ProtectedBody::Text(&c.bytes),
-            (None, pgp::Encryption::CannotDecrypt(_)) => ProtectedBody::Hidden,
-            // A signed layer past the limits is shown as it is.
-            (None, _) => ProtectedBody::Unprotected,
+            (_, pgp::Encryption::CannotDecrypt(_)) => ProtectedBody::Hidden,
+            (Some(c), pgp::Encryption::Decrypted) if c.kind == pgp::ContentKind::Entity => {
+                ProtectedBody::Entity(&c.bytes)
+            }
+            (Some(c), pgp::Encryption::Decrypted) => ProtectedBody::Text(&c.bytes),
+            // Only signed: shown as received (see `get_message`).
+            _ => ProtectedBody::Unprotected,
         };
         let entity = match body {
             ProtectedBody::Entity(bytes) => parse_message(bytes).ok(),
@@ -936,9 +929,9 @@ impl<'a> Protected<'a> {
     }
 }
 
-/// The body of a protected message: the protected part alone, never the unprotected parts beside
-/// it (EFAIL). A trusted sender's images aren't let in without the tap here: the trust is in the
-/// outer, unprotected headers.
+/// The body of an encrypted message: the decrypted part alone, never the unprotected parts beside
+/// it (EFAIL), or nothing. A trusted sender's images aren't let in without the tap here: the trust
+/// is in the outer, unprotected headers.
 fn protected_body(
     body: ProtectedBody<'_>,
     entity: Option<mailcrane_mime::ParsedMessage>,
@@ -991,14 +984,18 @@ fn render_body(
     }
 }
 
-/// The stored message, opened if it's OpenPGP-protected: the bytes its parts are found in, and
-/// whether they are the protected entity. `None` if it isn't stored, or it's encrypted and can't be
-/// decrypted (nothing inside it is shown).
+/// A stored message, opened if it's OpenPGP-protected.
+struct Stored {
+    raw: Vec<u8>,
+    opened: Option<pgp::Opened>,
+}
+
+/// The stored message `id`, opened if it's OpenPGP-protected; `None` if its body isn't stored.
 fn stored_or_opened(
     store: &Store,
     id: MessageId,
     kw: Option<&Arc<dyn KeyWrap>>,
-) -> Result<Option<(Vec<u8>, Option<pgp::Opened>)>, SyncFailure> {
+) -> Result<Option<Stored>, SyncFailure> {
     let Some(raw) = store.get_body(id).map_err(|_| storage())? else {
         return Ok(None);
     };
@@ -1008,7 +1005,7 @@ fn stored_or_opened(
         .and_then(|h| h.details.from_addr)
         .unwrap_or_default();
     let opened = crate::crypto_status::open_message(store, kw, &raw, &from);
-    Ok(Some((raw, opened)))
+    Ok(Some(Stored { raw, opened }))
 }
 
 /// Returns the inline image with Content-ID `content_id` from the stored
@@ -1016,9 +1013,9 @@ fn stored_or_opened(
 /// body isn't downloaded, no part has that id, or the part is not a
 /// supported image type. Reads only the local database.
 ///
-/// For an OpenPGP message (#526) only the protected entity is searched,
-/// decrypted again in memory: the body shows nothing else, so nothing else is
-/// asked for. Unwrapping may block, as for [`get_message`].
+/// For an encrypted OpenPGP message (#526) only the decrypted entity is
+/// searched, decrypted again in memory: the body shows nothing else, so
+/// nothing else is asked for. Unwrapping may block, as for [`get_message`].
 #[uniffi::export]
 pub fn get_inline_part(
     db_path: String,
@@ -1036,17 +1033,19 @@ fn get_inline_part_with(
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<InlinePart>, SyncFailure> {
     let store = Store::open(db_path).map_err(|_| storage())?;
-    let Some((raw, opened)) = stored_or_opened(&store, MessageId(message_id), kw)? else {
+    let Some(Stored { raw, opened }) = stored_or_opened(&store, MessageId(message_id), kw)? else {
         return Ok(None);
     };
-    let source: &[u8] = match &opened {
-        None => &raw,
-        Some(o) => match (&o.content, o.status.encryption) {
-            (Some(c), _) if c.kind == pgp::ContentKind::Entity => &c.bytes,
-            // Inline text or nothing decrypted: no parts are shown.
-            (Some(_), _) | (None, pgp::Encryption::CannotDecrypt(_)) => return Ok(None),
-            (None, _) => &raw,
-        },
+    let source: &[u8] = match opened.as_ref().map(|o| (&o.content, o.status.encryption)) {
+        Some((Some(c), pgp::Encryption::Decrypted)) if c.kind == pgp::ContentKind::Entity => {
+            &c.bytes
+        }
+        // Inline text or nothing decrypted: no parts are shown.
+        Some((_, pgp::Encryption::Decrypted | pgp::Encryption::CannotDecrypt(_))) => {
+            return Ok(None)
+        }
+        // Not encrypted: shown as received.
+        _ => &raw,
     };
     let part = mailcrane_mime::inline_part(source, content_id).unwrap_or(None);
     Ok(part
@@ -1065,7 +1064,7 @@ pub(crate) fn decrypted_entity(
     id: MessageId,
     kw: Option<&Arc<dyn KeyWrap>>,
 ) -> Result<Option<pgp::Content>, SyncFailure> {
-    let Some((_, opened)) = stored_or_opened(store, id, kw)? else {
+    let Some(Stored { opened, .. }) = stored_or_opened(store, id, kw)? else {
         return Ok(None);
     };
     Ok(opened
@@ -2161,7 +2160,6 @@ b@example.net"
             assert!(text.contains(canary), "{name}");
             // The encryption's own parts (the control part, the ciphertext) aren't attachments.
             assert!(m.attachments.is_empty(), "{name}: {:?}", m.attachments);
-            assert_eq!(m.unprotected_text, None);
             // Decrypted in memory only.
             assert!(!has(&on_disk(&path), canary), "{name}");
         }
@@ -2201,6 +2199,25 @@ b@example.net"
             .expect("read")
             .is_none());
         assert!(!has(&on_disk(&path), "canary-a83d5f10c2e97b64"));
+    }
+
+    #[test]
+    fn an_encrypted_part_between_unprotected_html_is_never_decrypted_into_it() {
+        // EFAIL direct exfiltration: `<img src="http://example.org/?` before the encrypted part
+        // and `">` after it. The part's plaintext must never land in the document.
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let id = with_header_and_body(
+            &path,
+            &from_alice(folder, 1),
+            &fixture("pgp", "encrypted-in-mixed-efail.eml"),
+        );
+        for allow_remote in [false, true] {
+            let m = get_message_with(&path, id, allow_remote, Some(&kw)).expect("message");
+            assert_eq!(m.crypto, None, "not opened (a decryption oracle)");
+            let shown = format!("{:?}", m.body);
+            assert!(!shown.contains("canary-"), "{shown}");
+        }
     }
 
     #[test]
@@ -2258,10 +2275,12 @@ b@example.net"
     }
 
     #[test]
-    fn a_partly_signed_message_shows_the_signed_part_and_the_rest_apart() {
+    fn a_partly_signed_message_is_shown_as_received() {
         use crate::crypto_status::CryptoCoverage;
         let (_dir, path, folder) = setup();
         with_alice_key(&path, false);
+        // Nothing in it is secret: the unsigned text stays, and `Partial` says the signature
+        // doesn't cover it.
         for (uid, name, signed, unsigned) in [
             (
                 1,
@@ -2287,9 +2306,7 @@ b@example.net"
                 panic!("{name}: {:?}", m.body);
             };
             assert!(text.contains(signed), "{name}: {text}");
-            assert!(!text.contains(unsigned), "{name}: {text}");
-            let rest = m.unprotected_text.expect("shown apart");
-            assert!(rest.contains(unsigned), "{name}: {rest}");
+            assert!(text.contains(unsigned), "{name}: {text}");
         }
     }
 }
