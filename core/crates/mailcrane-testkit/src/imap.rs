@@ -1090,6 +1090,9 @@ async fn handle_imap_command(
             .write_all(flood.as_bytes())
             .await
             .map_err(|error| error.to_string())?;
+        // Flushed: a drop fault next closes the stream, which would lose
+        // what's still buffered.
+        stream.flush().await.map_err(|error| error.to_string())?;
     }
     if faults.contains(&Fault::DropMidResponse) {
         if let Some(split) = response.len().checked_div(2) {

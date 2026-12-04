@@ -534,7 +534,7 @@ impl FolderSyncer<'_> {
             .await
         {
             Ok(answer) => answer,
-            // §3.2.5: every change since `modseq` comes in this one answer,
+            // RFC 7162 §3.2.5: every change since `modseq` comes in this one answer,
             // which can't be asked for in windows. Over the per-command caps
             // (a bulk flag change over a big folder), the same SELECT would
             // fail on every sync, so the stored mod-sequence is forgotten: the
