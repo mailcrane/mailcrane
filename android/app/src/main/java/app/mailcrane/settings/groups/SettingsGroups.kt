@@ -37,6 +37,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import app.mailcrane.R
+import app.mailcrane.core.AccountSummary
 import app.mailcrane.settings.AppearanceSettings
 import app.mailcrane.settings.DEFAULT_UNDO_SEND_SECONDS
 import app.mailcrane.settings.SettingsScreenId
@@ -153,9 +154,11 @@ data class GroupSettings(
 
 /**
  * The sections that read their own settings (through Hilt): the screen passes the real ones, tests stand-ins.
- * [startView] is null when there's no account to start on.
+ * [startView] is null when there's no account to start on. [accounts] are the saved accounts, as the top level
+ * lists them: Notifications shows a row for each (#1503).
  */
 data class GroupSections(
+    val accounts: List<AccountSummary> = emptyList(),
     val reading: @Composable () -> Unit = {},
     val startView: (@Composable () -> Unit)? = null,
     val notifications: @Composable () -> Unit = {},

@@ -110,6 +110,16 @@ class SettingsRegistryTest {
     }
 
     @Test
+    fun soundAndVibrationLandOnNotifications() {
+        // #1503: each account's sound and vibration are rows on Notifications, under this entry's header.
+        for (query in listOf("sound", "vibration")) {
+            val result = search(query).firstOrNull { it.entry.key == "account_notifications" }
+            assertEquals(query, "Notifications", result?.breadcrumb)
+            assertEquals(query, SettingsScreenId.Notifications, result?.entry?.screen)
+        }
+    }
+
+    @Test
     fun theScreenIsSavedByNameAndARemovedNameOpensTheTopLevel() {
         // #1282: a config change restores General or Push wake-ups; a name an update removed doesn't fail.
         val scope = SaverScope { true }

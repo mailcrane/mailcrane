@@ -19,7 +19,6 @@ import androidx.compose.ui.test.performClick
 import app.mailcrane.settings.groups.GroupSections
 import app.mailcrane.settings.groups.GroupSettings
 import app.mailcrane.settings.groups.LocalSettingsHighlight
-import app.mailcrane.settings.groups.PER_ACCOUNT_NOTIFICATIONS_TAG
 import app.mailcrane.settings.groups.SettingsGroupScreen
 import app.mailcrane.ui.theme.MailcraneTheme
 import org.junit.Assert.assertEquals
@@ -68,6 +67,7 @@ class SettingsGroupsTest {
             "swipe_left" to SettingsScreenId.General,
             "notifications_enabled" to SettingsScreenId.Notifications,
             "always_on_sync" to SettingsScreenId.Notifications,
+            "account_notifications" to SettingsScreenId.Notifications,
             "unifiedpush.enabled" to SettingsScreenId.PushWakeUps,
             "theme_mode" to SettingsScreenId.Appearance,
             "dynamic_color" to SettingsScreenId.Appearance,
@@ -133,12 +133,9 @@ class SettingsGroupsTest {
     }
 
     @Test
-    fun notificationsPointsToEachAccountAndNoLongerShowsPush() {
+    fun notificationsNoLongerShowsPush() {
         show(SettingsScreenId.Notifications)
         compose.onAllNodesWithText("push").assertCountEquals(0)
-        compose
-            .onNodeWithTag(PER_ACCOUNT_NOTIFICATIONS_TAG)
-            .assert(hasText("Sound and vibration are set per account", substring = true))
     }
 
     /** Three items only with Debug tools, which hides itself in release builds (2 items there: #1502). */

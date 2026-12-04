@@ -297,6 +297,8 @@ fun SettingsScreen(
             )
         val sections =
             GroupSections(
+                // The same list as the account rows at the top level, so Notifications lists them in that order.
+                accounts = accounts,
                 reading = { ReadingSection() },
                 startView = if (accounts.isNotEmpty()) ({ StartViewSection(accounts) }) else null,
                 // The group's title already names them (#873 review).

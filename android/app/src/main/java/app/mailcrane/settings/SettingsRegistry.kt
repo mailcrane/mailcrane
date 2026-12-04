@@ -167,6 +167,12 @@ val settingsRegistry: List<SettingEntry> =
             SettingsScreenId.Notifications,
             available = { it.notificationsOn },
         ),
+        // Each account's sound and vibration, in the phone's settings, one row per account (#1503).
+        SettingEntry(
+            "account_notifications",
+            R.string.settings_notifications_per_account,
+            screen = SettingsScreenId.Notifications,
+        ),
         SettingEntry(
             "unifiedpush.enabled",
             R.string.push_title,
