@@ -204,7 +204,9 @@ fn normalise_addr(addr: &str) -> Result<String, AutocryptError> {
     if !ok {
         return Err(AutocryptError::BadAddress);
     }
-    Ok(addr.to_lowercase())
+    // ASCII case only, as every address the core compares with (From, To, Cc, lookups). IDNA
+    // and Unicode case mapping wait for a shared normalisation (#528 follow-up).
+    Ok(addr.to_ascii_lowercase())
 }
 
 /// The key to send in a header for `addr` (Level 1 "The Autocrypt Header": "the minimal

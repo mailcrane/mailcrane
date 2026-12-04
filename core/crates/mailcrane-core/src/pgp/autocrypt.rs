@@ -72,10 +72,10 @@ fn own_address(store: &Store, account: AccountId) -> Result<Option<String>, PgpE
         .map(|a| a.details.email.trim().to_ascii_lowercase()))
 }
 
-/// Level 1 "Updating Autocrypt Peer State": the message's date, but never later than `now`, so a
-/// future Date can't pin a key (tricky input 2). No Date: `now`.
-fn effective_date(date: Option<i64>, now: i64) -> i64 {
-    date.map_or(now, |d| d.min(now))
+/// Level 1 "Updating Autocrypt Peer State": the message's date, but never later than when it was
+/// `received`, so a future Date can't pin a key (tricky input 2). No Date: `received`.
+fn effective_date(date: Option<i64>, received: i64) -> i64 {
+    date.map_or(received, |d| d.min(received))
 }
 
 /// The header that counts for `from`, if one does (Level 1 "The Autocrypt Header" and "Updating
@@ -119,13 +119,17 @@ fn fingerprint(key: &[u8], now: i64) -> Option<String> {
 /// Nothing happens for spam, Sent, Drafts or a `multipart/report`, without exactly one From
 /// address, or for the user's own address. Otherwise `last_seen` moves forward, and the one valid
 /// `Autocrypt` header for the From address, if there is one, sets the key. Returns the key change,
-/// if its key replaced a different one (it's also logged, by fingerprint).
+/// if its key replaced a different one (logged without fingerprints).
+///
+/// `received` is when the message arrived (its IMAP INTERNALDATE or JMAP `receivedAt`), never
+/// later than now: Level 1's effective date is the Date header, or the time of receipt if that
+/// date is in the future, so a message downloaded late can't pin a key with a forged Date.
 pub fn intake(
     store: &Store,
     account: AccountId,
     role: Option<FolderRole>,
     raw: &[u8],
-    now: i64,
+    received: i64,
 ) -> Result<Option<KeyChange>, PgpError> {
     let fields = match autocrypt_fields(raw) {
         Ok(f) => f,
@@ -147,7 +151,10 @@ pub fn intake(
     if from == own || from.len() < 3 || from.len() > mailcrane_pgp::MAX_ADDR_BYTES {
         return Ok(None);
     }
-    let effective = effective_date(fields.date, now);
+    let effective = effective_date(fields.date, received);
+    // Keys are checked at the current time, not at receipt: a sender's clock a little ahead of
+    // the server's mustn't make a fresh key look not yet valid.
+    let now = unix_now();
     let header = counted_header(&fields, &from, now);
     let seen = header.as_ref().map(|h| AutocryptSeen {
         key: &h.keydata,
@@ -161,11 +168,8 @@ pub fn intake(
         old_fingerprint: fingerprint(&old, now),
         new_fingerprint: fingerprint(&header.keydata, now).unwrap_or_default(),
     };
-    tracing::info!(
-        old = change.old_fingerprint.as_deref().unwrap_or("unreadable"),
-        new = %change.new_fingerprint,
-        "Autocrypt peer key changed"
-    );
+    // No fingerprints in the log (AGENTS.md §4.4): the caller gets them in the `KeyChange`.
+    tracing::info!("Autocrypt peer key changed");
     Ok(Some(change))
 }
 
@@ -173,14 +177,14 @@ pub fn intake(
 /// decrypted MIME entity, each `Autocrypt-Gossip` header in that entity's own header, for an
 /// address in the outer To or Cc, updates that peer's `gossip_key`. Gossip outside the encrypted
 /// part is never read (tricky input 6), and nothing touches a peer's own `public_key`. Returns how
-/// many gossip keys were stored. The plaintext isn't kept.
+/// many gossip keys were stored. The plaintext isn't kept. `received` is as for [`intake`].
 pub fn gossip_intake(
     store: &Store,
     account: AccountId,
     role: Option<FolderRole>,
     outer_raw: &[u8],
     opened: &Opened,
-    now: i64,
+    received: i64,
 ) -> Result<usize, PgpError> {
     let Some(content) = opened.content.as_ref() else {
         return Ok(0);
@@ -204,7 +208,8 @@ pub fn gossip_intake(
         .chain(&outer.cc)
         .map(|a| a.email.trim().to_ascii_lowercase())
         .collect();
-    let effective = effective_date(outer.date, now);
+    let effective = effective_date(outer.date, received);
+    let now = unix_now();
     let mut stored = 0;
     for value in &inner.gossip {
         let header = match parse_autocrypt(HeaderKind::Gossip, value) {
@@ -296,6 +301,10 @@ pub fn recommend(
     let mut overall = Recommendation::Encrypt;
     for address in recipients {
         let address = address.trim().to_ascii_lowercase();
+        if address == own {
+            // A copy to self is encrypted to the own key, checked above; no peer row is kept.
+            continue;
+        }
         let peer = store.autocrypt_peer(account, &address)?;
         overall = overall.min(for_peer(peer.as_ref(), own_mutual, reply_to_encrypted, now));
     }

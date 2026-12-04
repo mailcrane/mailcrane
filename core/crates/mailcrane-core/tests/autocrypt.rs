@@ -292,6 +292,30 @@ fn a_future_date_cant_pin_a_key() {
     assert_eq!(bob(&s, a).public_key.as_deref(), Some(keys()[1].as_slice()));
 }
 
+/// Level 1's effective date is capped at the time of receipt, not of download: an old message
+/// with a forged future Date, downloaded today, stays older than a real message from last week.
+#[test]
+fn a_late_download_cant_pin_a_key() {
+    let (s, a) = ann();
+    let n = now();
+    let real = message(
+        "bob@example.org",
+        Some(n - 7 * DAY),
+        &[header("bob@example.org", &keys()[0], false)],
+    );
+    intake(&s, a, None, &real, n - 7 * DAY).unwrap();
+    let forged = message(
+        "bob@example.org",
+        Some(n + 365 * DAY),
+        &[header("bob@example.org", &keys()[1], false)],
+    );
+    // Arrived a year ago (its INTERNALDATE), downloaded now.
+    intake(&s, a, None, &forged, n - 365 * DAY).unwrap();
+    let p = bob(&s, a);
+    assert_eq!(p.public_key.as_deref(), Some(keys()[0].as_slice()));
+    assert_eq!(p.autocrypt_timestamp, Some(n - 7 * DAY));
+}
+
 /// Tricky inputs 1 and 7: B (newer, K2) then A (older, K1) ends with K2, as A then B does; and a
 /// newer key replacing an older one is a key change, by fingerprint.
 #[test]
@@ -523,6 +547,11 @@ fn the_recommendation_from_received_mail() {
         recommend(s, a, &["bob@example.org", "carol@example.org"], false, n).unwrap(),
         Recommendation::Disable,
         "the weakest"
+    );
+    assert_eq!(
+        recommend(s, a, &["bob@example.org", "Alice@example.org"], false, n).unwrap(),
+        Recommendation::Encrypt,
+        "a copy to self never weakens it: it's encrypted to the own key"
     );
     // The account without a key of its own can't encrypt at all.
     let (s2, a2) = ann();

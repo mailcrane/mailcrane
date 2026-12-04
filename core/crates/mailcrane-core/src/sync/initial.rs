@@ -599,6 +599,10 @@ pub(crate) fn save_opened_body(
         OPENED_SAVES.with(|s| s.borrow_mut().push(store.urgent_here()));
         store_body_parts(store, message, Some(identity), raw, &parsed)
     });
+    if saved.is_ok() {
+        // After the urgent mark: key parsing and the peer write never hold up other writers.
+        autocrypt_intake(store, message, raw);
+    }
     match saved {
         Err(SyncError::UnknownMessage) => {
             tracing::debug!(
@@ -735,28 +739,39 @@ fn store_body_parts(
     if !stored {
         return Err(SyncError::UnknownMessage);
     }
-    autocrypt_intake(store, message, raw, fetched_at);
     Ok(())
 }
 
 /// Autocrypt Level 1 "Updating Autocrypt Peer State" for a body just stored (#528): the account
-/// and folder role come from the message's row. Never fails the save: peer state is a hint, and a
-/// failure is logged by error code only.
-fn autocrypt_intake(store: &Store, message: MessageId, raw: &[u8], now: i64) {
-    let folder = match store.get_message_header(message) {
-        Ok(Some(header)) => store.get_folder(header.details.folder_id),
+/// and folder role come from the message's row, and the time of receipt from its internal date
+/// (never later than now). Never fails the save: peer state is a hint, and a failure is logged by
+/// error code only.
+fn autocrypt_intake(store: &Store, message: MessageId, raw: &[u8]) {
+    let now = crate::pgp::autocrypt::unix_now();
+    let row = match store.get_message_header(message) {
+        Ok(Some(header)) => {
+            let received = match header.details.internal_date {
+                d if d > 0 => d.min(now),
+                _ => now,
+            };
+            store
+                .get_folder(header.details.folder_id)
+                .map(|f| f.map(|f| (f.details, received)))
+        }
         Ok(None) => return,
         Err(e) => Err(e),
     };
-    let folder = match folder {
-        Ok(Some(folder)) => folder.details,
+    let (folder, received) = match row {
+        Ok(Some(row)) => row,
         Ok(None) => return,
         Err(e) => {
             tracing::debug!(error = %e, "no Autocrypt intake");
             return;
         }
     };
-    if let Err(e) = crate::pgp::autocrypt::intake(store, folder.account_id, folder.role, raw, now) {
+    if let Err(e) =
+        crate::pgp::autocrypt::intake(store, folder.account_id, folder.role, raw, received)
+    {
         tracing::debug!(error = %e, "Autocrypt intake failed");
     }
 }
@@ -773,7 +788,9 @@ pub(crate) fn save_body(
     raw: &[u8],
 ) -> Result<(), SyncError> {
     let parsed = parse_body(message, raw);
-    store_body_parts(store, message, identity, raw, &parsed)
+    store_body_parts(store, message, identity, raw, &parsed)?;
+    autocrypt_intake(store, message, raw);
+    Ok(())
 }
 
 #[cfg(test)]

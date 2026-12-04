@@ -249,9 +249,19 @@ pub fn protect(
         None
     };
 
-    let autocrypt = match draft.autocrypt {
-        Some(_) => None,
-        None => super::autocrypt::outgoing_header(store, account, now)?,
+    // A draft's own header counts only if `build_parts` will write it. Making one never stops a
+    // send: the header is a hint (Level 1), as in `compose::build_with_calendar`.
+    let autocrypt = if draft
+        .autocrypt
+        .as_deref()
+        .is_some_and(mailcrane_mime::is_autocrypt_field)
+    {
+        None
+    } else {
+        super::autocrypt::outgoing_header(store, account, now).unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "no Autocrypt header on a protected message");
+            None
+        })
     };
     let parts_for = |draft: &OutgoingMessage| -> Result<_, ProtectError> {
         let mut parts = build_parts(draft)?;

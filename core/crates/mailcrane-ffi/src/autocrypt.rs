@@ -1,9 +1,10 @@
-//! Autocrypt Level 1 for the apps (#528): the account's `prefer-encrypt` setting and the
-//! recommendation the compose screen shows. Nothing here reaches the UI yet: it stays behind the
-//! crypto flag (#529).
+//! Autocrypt Level 1 for the apps (#528): the account's `prefer-encrypt` setting, the
+//! recommendation the compose screen shows, and gossip read when a message decrypts. Peer state is
+//! kept for every account (Level 1 builds it from all received mail, and it stays on the device);
+//! what the app shows of it stays behind the crypto flag (#529).
 
 use mailcrane_core::pgp::autocrypt::{self, Recommendation};
-use mailcrane_store::{AccountId, Store};
+use mailcrane_store::{AccountId, FolderId, Store};
 
 use crate::settings::SettingsFailure;
 
@@ -90,6 +91,45 @@ pub fn autocrypt_recommendation(
     })
 }
 
+/// Level 1 "Key Gossip": reads the `Autocrypt-Gossip` fields of a message that just decrypted
+/// (#526) into the peers' gossip state. `internal_date` is when it arrived, the time of receipt
+/// its effective date can't pass. Never fails the open: errors are logged as codes only.
+pub(crate) fn gossip_on_open(
+    store: &Store,
+    folder: FolderId,
+    internal_date: i64,
+    outer_raw: &[u8],
+    opened: &mailcrane_core::pgp::Opened,
+) {
+    let folder = match store.get_folder(folder) {
+        Ok(Some(folder)) => folder,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::debug!(error = %e, "no folder: Autocrypt gossip skipped");
+            return;
+        }
+    };
+    if let Err(e) = autocrypt::gossip_intake(
+        store,
+        folder.details.account_id,
+        folder.details.role,
+        outer_raw,
+        opened,
+        received(internal_date, unix_now()),
+    ) {
+        tracing::debug!(error = %e, "Autocrypt gossip not read");
+    }
+}
+
+/// The time of receipt for Level 1's effective date: the internal date, never later than `now`.
+fn received(internal_date: i64, now: i64) -> i64 {
+    if internal_date > 0 {
+        internal_date.min(now)
+    } else {
+        now
+    }
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -102,6 +142,13 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use mailcrane_store::{NewAccount, Security};
+
+    #[test]
+    fn receipt_is_never_after_now() {
+        assert_eq!(received(100, 200), 100);
+        assert_eq!(received(300, 200), 200);
+        assert_eq!(received(0, 200), 200);
+    }
 
     fn account(path: &str) -> i64 {
         Store::open(path)

@@ -38,6 +38,18 @@ fn a_level_1_header_parses() {
     assert_eq!(header.keydata, b"key bytes");
 }
 
+/// ASCII case only, as the core folds From, To and Cc: a Unicode upper-case letter stays, so
+/// `JÖRG@example.org` in a header matches the From address the core sees (#528 review).
+#[test]
+fn addr_folds_ascii_case_only() {
+    let value = format!(
+        "addr=J\u{d6}RG@Example.org; keydata={}",
+        base64_encode(b"k")
+    );
+    let header = parse_header(HeaderKind::Autocrypt, &value).unwrap();
+    assert_eq!(header.addr, "j\u{d6}rg@example.org");
+}
+
 #[test]
 fn folded_keydata_and_a_trailing_semicolon_parse() {
     let value = "addr=a@example.org;\r\n keydata=a2V5\r\n IGJ5\r\n dGVz;";

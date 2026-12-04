@@ -757,6 +757,9 @@ fn get_message_with(
         d.from_addr.as_deref().unwrap_or_default(),
     );
     detail.crypto = opened.as_ref().map(|o| o.status.clone().into());
+    if let Some(opened) = opened.as_ref() {
+        crate::autocrypt::gossip_on_open(&store, d.folder_id, d.internal_date, &raw, opened);
+    }
     let protected = Protected::of(opened.as_ref());
     // Of a decrypted message's stored parts, only those beside the protected part are its own
     // attachments: with whole coverage they're the encryption's (the control part and the
@@ -2132,6 +2135,136 @@ b@example.net"
         haystack
             .windows(needle.len())
             .any(|w| w == needle.as_bytes())
+    }
+
+    /// Autocrypt Level 1 "Key Gossip" (#528): opening an encrypted message to alice and carol
+    /// stores carol's gossiped key, and only the gossip state.
+    #[test]
+    fn opening_an_encrypted_message_reads_its_gossip() {
+        use mailcrane_core::pgp;
+        use mailcrane_core::secret_at_rest::WrapPolicy;
+        use mailcrane_mime::{Address, OutgoingMessage};
+        let (_dir, path, folder) = setup();
+        let kw = with_alice_key(&path, true);
+        let now = 1_900_000_000;
+
+        // Bob writes to alice and carol from his own store, with their public keys on file.
+        let bob = Store::open_in_memory().expect("store");
+        let bob_kw = mailcrane_testkit::MemoryKeyWrap::new();
+        let bob_account = bob
+            .insert_account(&NewAccount {
+                display_name: "Bob".into(),
+                email: "bob@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "bob".into(),
+            })
+            .expect("account");
+        pgp::generate(
+            &bob,
+            &bob_kw,
+            "Bob <bob@example.org>",
+            Some(bob_account),
+            WrapPolicy::Plain,
+            now - 60,
+        )
+        .expect("bob's key");
+        let carol_store = Store::open_in_memory().expect("store");
+        let carol_fingerprint = pgp::generate(
+            &carol_store,
+            &bob_kw,
+            "Carol <carol@example.org>",
+            None,
+            WrapPolicy::Plain,
+            now - 60,
+        )
+        .expect("carol's key");
+        let carol = pgp::export_public(&carol_store, &carol_fingerprint)
+            .expect("export")
+            .into_bytes();
+        for key in [fixture("pgp", "alice.pub.asc"), carol.clone()] {
+            pgp::import(&bob, &bob_kw, &key, None, None, WrapPolicy::Plain, now - 60)
+                .expect("import");
+        }
+        let mail = OutgoingMessage {
+            from: Address {
+                name: None,
+                email: "bob@example.org".into(),
+            },
+            to: vec![Address {
+                name: None,
+                email: "alice@example.org".into(),
+            }],
+            cc: vec![Address {
+                name: None,
+                email: "carol@example.org".into(),
+            }],
+            subject: "group".into(),
+            body_text: "hello".into(),
+            ..OutgoingMessage::default()
+        };
+        let security = pgp::Security {
+            sign: false,
+            encrypt: true,
+        };
+        let sent = pgp::protect(&bob, &bob_kw, bob_account, &mail, security, now)
+            .expect("protect")
+            .expect("encrypted");
+
+        let mut row = header(folder, 1, 1_000);
+        row.from_addr = Some("bob@example.org".into());
+        let id = with_header_and_body(&path, &row, &sent.main);
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .get_folder(folder)
+            .expect("folder")
+            .expect("exists")
+            .details
+            .account_id;
+        assert_eq!(
+            store
+                .autocrypt_peer(account, "carol@example.org")
+                .expect("read"),
+            None
+        );
+
+        let m = get_message_with(&path, id, false, Some(&kw)).expect("message");
+        assert_eq!(
+            m.crypto.map(|c| c.encryption),
+            Some(crate::crypto_status::CryptoEncryption::Decrypted)
+        );
+        let peer = store
+            .autocrypt_peer(account, "carol@example.org")
+            .expect("read")
+            .expect("carol gossiped");
+        // The gossiped key is carol's: importing it gives her fingerprint.
+        let scratch = Store::open_in_memory().expect("store");
+        let gossiped = pgp::import(
+            &scratch,
+            &bob_kw,
+            peer.gossip_key.as_deref().expect("gossip key"),
+            None,
+            None,
+            WrapPolicy::Plain,
+            now,
+        )
+        .expect("the gossiped key parses");
+        assert_eq!(gossiped, [carol_fingerprint]);
+        assert_eq!(
+            peer.public_key, None,
+            "gossip never sets the peer's own key"
+        );
+        assert_eq!(
+            store
+                .autocrypt_peer(account, "alice@example.org")
+                .expect("read"),
+            None,
+            "the account's own address is never kept"
+        );
     }
 
     #[test]
