@@ -324,8 +324,10 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
         memo: HashMap::new(),
         budget: rows.len().saturating_add(plain.len()),
     };
-    let mut finals: HashSet<(&[String], String)> = HashSet::new();
-    let mut left: Vec<(&mut FolderSummary, &Look)> = Vec::new();
+    // The final names shown so far, still to check the changed rows left
+    // as they were against.
+    let mut finals: Vec<(&[String], String)> = Vec::new();
+    let mut left: LeftAsTheyWere = HashMap::new();
     for (row, look) in rows.iter_mut().zip(looks) {
         let Some(encoded) = look.encoded.as_ref() else {
             continue;
@@ -335,20 +337,29 @@ fn tell_apart(rows: &mut [FolderSummary], looks: &[Look], role_names: &[&str]) {
             || is_role(parent, &look.key)
         {
             row.display_name = walk.final_name(parent, encoded, &taken);
-            finals.insert((parent, look_key(&row.display_name)));
+            finals.push((parent, look_key(&row.display_name)));
         } else {
-            left.push((row, look));
+            left.entry((parent, look.key.clone()))
+                .or_default()
+                .push((row, encoded.as_str()));
         }
     }
-    for (row, look) in left {
-        let parent = look.parent.as_slice();
-        if let Some(encoded) = look.encoded.as_ref() {
-            if finals.contains(&(parent, look.key.clone())) {
-                row.display_name = walk.final_name(parent, encoded, &taken);
-            }
+    // Each row leaves `left` when it's encoded, so this ends within one pass
+    // over the rows, whatever their names.
+    while let Some((parent, key)) = finals.pop() {
+        let Some(matching) = left.remove(&(parent, key)) else {
+            continue;
+        };
+        for (row, encoded) in matching {
+            row.display_name = walk.final_name(parent, encoded, &taken);
+            finals.push((parent, look_key(&row.display_name)));
         }
     }
 }
+
+/// Changed rows [`tell_apart`] left as they were, by sibling group and key,
+/// with their encoded names.
+type LeftAsTheyWere<'a> = HashMap<(&'a [String], String), Vec<(&'a mut FolderSummary, &'a str)>>;
 
 /// [`tell_apart`]'s second pass: how many rounds each key needs, and what's
 /// left of the shared budget for names cut at the length limit.
@@ -1625,6 +1636,12 @@ mod tests {
             ("Receipts", "Receipts", None),
             ("Rec\u{200E}eipts", "Rec&IA4-eipts", None),
             ("Rec&IA4-eipts\u{200B}", "Rec&-IA4-eipts&IAs-", None),
+            // And one that reads like that row's new name, in turn.
+            (
+                "Rec&-IA4-eipts&IAs-\u{200C}",
+                "Rec&--IA4-eipts&-IAs-&IAw-",
+                None,
+            ),
         ]);
         let names = shown_names(&path, account);
         assert_eq!(
@@ -1637,6 +1654,10 @@ mod tests {
         );
         assert!(
             names.contains(&"Rec&-IA4-eipts&IAs-".to_owned()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&"Rec&--IA4-eipts&-IAs-&IAw-".to_owned()),
             "{names:?}"
         );
     }
