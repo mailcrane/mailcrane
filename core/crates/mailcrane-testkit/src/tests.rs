@@ -661,6 +661,37 @@ mod suite {
         no_tls.shutdown().await;
     }
 
+    /// The first SELECT reports the fault's count, or none; the next one
+    /// the real count (#1496).
+    #[tokio::test]
+    async fn select_exists_once_changes_only_the_first_select() {
+        for (fault, first) in [(Some("0".to_owned()), Some("* 0 EXISTS")), (None, None)] {
+            let server = FakeImap::builder()
+                .user("a@example.org", "p")
+                .folder(
+                    "INBOX",
+                    vec![b"From: x@example.com\r\nSubject: A\r\n\r\nA".to_vec()],
+                )
+                .fault(Fault::SelectExistsOnce(fault))
+                .start()
+                .await
+                .expect("server starts");
+            let (mut stream, reply) = imap_login(&server, "a@example.org", "p").await;
+            assert!(reply.starts_with("l1 OK"), "{reply}");
+            let exists = |reply: &str| {
+                reply
+                    .lines()
+                    .find(|l| l.ends_with(" EXISTS"))
+                    .map(str::to_owned)
+            };
+            let one = imap_exchange(&mut stream, "s1", b"s1 SELECT INBOX\r\n").await;
+            assert!(one.contains("s1 OK"), "{one}");
+            assert_eq!(exists(&one).as_deref(), first, "{one}");
+            let two = imap_exchange(&mut stream, "s2", b"s2 SELECT INBOX\r\n").await;
+            assert_eq!(exists(&two).as_deref(), Some("* 1 EXISTS"), "{two}");
+        }
+    }
+
     #[test]
     fn faults_and_quirks_are_constructible() {
         let _ = [

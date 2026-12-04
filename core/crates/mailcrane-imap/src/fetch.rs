@@ -311,7 +311,11 @@ impl Session {
             for untagged in &done.untagged {
                 match untagged {
                     Untagged::Search(list) => window.extend_from_slice(list),
-                    Untagged::Exists(n) => exists = *n,
+                    // RFC 9051 §7.4.1: the count only drops through
+                    // EXPUNGE or VANISHED (below), so a lower EXISTS can't
+                    // cut the scan short (#1496). A higher one only
+                    // re-scans; `seen` drops the duplicates.
+                    Untagged::Exists(n) => exists = exists.max(*n),
                     Untagged::Expunge(_) => exists = exists.saturating_sub(1),
                     Untagged::Vanished {
                         earlier: false,

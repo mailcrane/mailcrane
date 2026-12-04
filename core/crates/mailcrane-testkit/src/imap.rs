@@ -35,8 +35,8 @@ struct Shared {
     received: Arc<Mutex<Vec<String>>>,
     /// The folder names SELECT and EXAMINE asked for, in order.
     selected: Arc<Mutex<Vec<String>>>,
-    /// The `DropAfterCommandOnce` and `MalformedReplyOnce` faults that have
-    /// fired.
+    /// The `DropAfterCommandOnce`, `MalformedReplyOnce` and
+    /// `SelectExistsOnce` faults that have fired.
     fired: std::sync::Mutex<Vec<String>>,
 }
 use tokio::task::JoinHandle;
@@ -935,7 +935,8 @@ async fn handle_imap_command(
             } else {
                 state.selected = Some(folder.to_string());
                 state.view = Some(snapshot(mailbox, folder).await);
-                select_response(mailbox, quirks, folder, qresync, tag, &command).await
+                let reply = select_response(mailbox, quirks, folder, qresync, tag, &command).await;
+                select_exists_fault(shared, faults, reply)
             }
         }
         "UID" => {
@@ -1261,6 +1262,32 @@ fn qresync_params(text: &str) -> Option<QresyncParams> {
         modseq,
         known,
     })
+}
+
+/// Applies [`Fault::SelectExistsOnce`] to a successful SELECT's `reply`,
+/// whose first line is the EXISTS count.
+fn select_exists_fault(shared: &Shared, faults: &[Fault], reply: String) -> String {
+    let Some(Fault::SelectExistsOnce(text)) = faults
+        .iter()
+        .find(|f| matches!(f, Fault::SelectExistsOnce(_)))
+    else {
+        return reply;
+    };
+    let key = "select-exists".to_string();
+    let first = match shared.fired.lock() {
+        Ok(mut fired) if !fired.contains(&key) => {
+            fired.push(key);
+            true
+        }
+        _ => false,
+    };
+    let Some((_, rest)) = reply.split_once("\r\n").filter(|_| first) else {
+        return reply;
+    };
+    match text {
+        Some(text) => format!("* {text} EXISTS\r\n{rest}"),
+        None => rest.to_string(),
+    }
 }
 
 async fn select_response(

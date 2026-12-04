@@ -55,6 +55,11 @@ pub enum Fault {
     /// text, ignoring case, is answered with bytes that aren't IMAP instead
     /// of its reply, and not carried out. Only once per server.
     MalformedReplyOnce(String),
+    /// IMAP: the first SELECT or EXAMINE (on any connection) that succeeds
+    /// reports `* <text> EXISTS` in place of the real count; `None` leaves
+    /// the EXISTS line out. The mailbox itself is unchanged. Only once per
+    /// server (#1496).
+    SelectExistsOnce(Option<String>),
     /// IMAP: the first command whose line contains `text`, ignoring case;
     /// JMAP: the first API request whose body contains `text`. The server
     /// waits on `hold` (see [`Hold`]), then carries it out as usual. Only
