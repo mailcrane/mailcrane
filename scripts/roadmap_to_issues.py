@@ -7,7 +7,12 @@ Usage:
 
 Needs the GitHub CLI (`gh`), logged in with access to the repo.
 Safe to re-run: tasks that already have an issue (matched by "[ID]" in the
-title) are skipped, and existing labels are left alone.
+title, opened by someone who can write to the repository) are skipped, and
+existing labels are left alone. A task with an open "[ID]" issue from
+someone who can't write (an outsider, or a helper who lost access) is held:
+no second issue is opened, and the held issue is printed so a maintainer can
+close it or transfer it to a writer (#1384). The dry run checks the same
+when it can read the issues.
 """
 
 import json
@@ -146,6 +151,32 @@ Want this? Comment `/claim`. See [CONTRIBUTING.md](../blob/main/CONTRIBUTING.md)
 """
 
 
+def decide(task_id: str, trusted, ignored):
+    """What to do with task `task_id`, given the trusted and ignored
+    roadmap issues as (task ID, issue) lists: ("skip", line) when a trusted
+    issue exists, in any state; ("held", lines) when only open ignored ones
+    do; otherwise ("create", None). A closed ignored issue holds nothing:
+    ticked tasks are never created, so an open task with one needs its
+    issue."""
+    tag = f"[{task_id}]"
+    if any(tid == task_id for tid, _ in trusted):
+        return "skip", [f"skip   {tag} already has an issue"]
+    holding = [i for tid, i in ignored if tid == task_id and i.get("state") == "OPEN"]
+    if holding:
+        return "held", [
+            f"held   {tag} #{i['number']} by @{sync_roadmap.author_login(i) or 'ghost'} "
+            "(can't write to the repository): close it, or transfer it to a writer, "
+            "to create the task's issue"
+            for i in holding
+        ]
+    return "create", None
+
+
+def read_issues():
+    """(trusted, ignored) roadmap issues, as sync_roadmap reads them."""
+    return sync_roadmap.split_roadmap_issues(sync_roadmap.list_issues(), sync_roadmap.writers())
+
+
 def gh(*args, capture=False):
     result = subprocess.run(["gh", *args], check=True, text=True,
                             capture_output=capture)
@@ -156,7 +187,7 @@ def main():
     apply = "--apply" in sys.argv
     tasks = parse_roadmap(ROADMAP.read_text(encoding="utf-8"))
 
-    existing_titles = set()
+    trusted, ignored = [], []
     existing_labels = set()
     milestones = set()
     if apply:
@@ -165,9 +196,15 @@ def main():
         existing_labels = {l["name"] for l in json.loads(
             gh("label", "list", "--limit", "200", "--json", "name", capture=True))}
         # Only issues opened by someone with write access count (#1378): an
-        # outsider's "[M1-04] ..." issue must not stop the real one.
-        existing_titles = {i["title"] for _, i in sync_roadmap.roadmap_issues(
-            sync_roadmap.list_issues("number,title,author"), sync_roadmap.writers())}
+        # outsider's "[M1-04] ..." issue must not stop the real one. An
+        # error here stops the run: creating from a partial list would
+        # duplicate issues.
+        trusted, ignored = read_issues()
+    else:
+        try:
+            trusted, ignored = read_issues()
+        except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
+            print(f"(can't read the issues, so every task is listed: {e})")
 
     for name, (colour, desc) in LABELS.items():
         if name in existing_labels:
@@ -178,8 +215,9 @@ def main():
 
     for task in tasks:
         tag = f"[{task['id']}]"
-        if any(t.startswith(tag) for t in existing_titles):
-            print(f"skip   {tag} already has an issue")
+        action, lines = decide(task["id"], trusted, ignored)
+        if action != "create":
+            print("\n".join(lines))
             continue
         title = f"{tag} {task['title']}"
         print(f"issue  {title}  ({', '.join(task['labels'])})")

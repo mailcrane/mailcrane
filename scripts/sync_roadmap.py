@@ -19,6 +19,8 @@ Only issues opened by someone with write access to the repository count
 themselves, and the sync PR merges with no review, so an outsider's
 "[M1-04] ..." issue must not tick or untick M1-04.
 
+Every issue is read, page by page, however many the repository has (#1384).
+
 Only the box on task lines changes; every other byte of the file is kept.
 """
 
@@ -81,10 +83,12 @@ def author_login(issue) -> str:
     return author.get("login") or ""
 
 
-def roadmap_issues(issues, can_write):
-    """The issues with an "[ID]" title opened by someone who can write, as
-    (task ID, issue), oldest first. Others are reported on stderr."""
-    found = []
+def split_roadmap_issues(issues, can_write):
+    """The issues with an "[ID]" title as two lists of (task ID, issue),
+    oldest first: those opened by someone who can write, and the ignored
+    rest, each reported on stderr. roadmap_to_issues.py holds a task that
+    has an open ignored issue rather than open a second one (#1384)."""
+    trusted, ignored = [], []
     for issue in sorted(issues, key=lambda i: i["number"]):
         m = ISSUE_ID.match(issue["title"])
         if not m:
@@ -92,9 +96,16 @@ def roadmap_issues(issues, can_write):
         if not can_write(author_login(issue)):
             print(f"ignored #{issue['number']}: its author can't write to the repository",
                   file=sys.stderr)
+            ignored.append((m["id"], issue))
             continue
-        found.append((m["id"], issue))
-    return found
+        trusted.append((m["id"], issue))
+    return trusted, ignored
+
+
+def roadmap_issues(issues, can_write):
+    """The issues with an "[ID]" title opened by someone who can write, as
+    (task ID, issue), oldest first. Others are reported on stderr."""
+    return split_roadmap_issues(issues, can_write)[0]
 
 
 def issues_by_id(issues, can_write):
@@ -106,17 +117,52 @@ def issues_by_id(issues, can_write):
     }
 
 
-def list_issues(fields: str):
+def from_rest(item):
+    """A REST issue as the dict `gh issue list --json` gave: number, title,
+    state and stateReason upper-cased ("" when null), author login."""
+    return {
+        "number": item["number"],
+        "title": item.get("title") or "",
+        "state": (item.get("state") or "").upper(),
+        "stateReason": (item.get("state_reason") or "").upper(),
+        "author": {"login": (item.get("user") or {}).get("login") or ""},
+    }
+
+
+def json_pages(text: str):
+    """The JSON values in `text`, which `gh api --paginate` prints one page
+    after another with nothing or whitespace between them."""
+    decoder, at, values = json.JSONDecoder(), 0, []
+    while True:
+        while at < len(text) and text[at].isspace():
+            at += 1
+        if at == len(text):
+            return values
+        value, at = decoder.raw_decode(text, at)
+        values.append(value)
+
+
+def list_issues():
+    """Every issue in the repository, open and closed, without pull
+    requests: no fixed cap, so the oldest "[ID]" issues never drop out
+    (#1384). A failure on any page (a rate limit, say) stops the run, as a
+    partial list would untrack tasks and make roadmap_to_issues.py create
+    their issues again."""
     out = subprocess.run(
-        ["gh", "issue", "list", "--state", "all", "--limit", "1000", "--json", fields],
-        check=True, text=True, capture_output=True,
+        ["gh", "api", "--paginate", "repos/{owner}/{repo}/issues?state=all&per_page=100"],
+        check=True, text=True, encoding="utf-8", capture_output=True,
     ).stdout
-    return json.loads(out)
+    issues = []
+    for page in json_pages(out):
+        if not isinstance(page, list):
+            raise RuntimeError(f"unexpected answer from the issues API: {str(page)[:200]}")
+        issues += [from_rest(item) for item in page if "pull_request" not in item]
+    return issues
 
 
 def fetch_issues():
     """Return {task ID: (state, state_reason)} from the repo's issues."""
-    return issues_by_id(list_issues("number,title,state,stateReason,author"), writers())
+    return issues_by_id(list_issues(), writers())
 
 
 def wanted_box(current: str, issue) -> str:
