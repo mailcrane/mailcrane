@@ -130,7 +130,9 @@ class GuardedKeyWrap(
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw KeyWrapException.Invalidated()
         } catch (e: UnrecoverableKeyException) {
-            throw KeyWrapException.Invalidated()
+            // Failed, not Invalidated (spec amended by the lead, 4 Dec): KeyStore.getKey also throws it
+            // when the key store is briefly unreachable, and Invalidated lets the core clear secrets for good.
+            throw KeyWrapException.Failed(reasonOf(e))
         } catch (e: UserNotAuthenticatedException) {
             throw KeyWrapException.AuthenticationRequired()
         } catch (e: AEADBadTagException) {

@@ -187,16 +187,19 @@ class GuardedKeyWrapTest {
 
         fake.loadThrows = KeyPermanentlyInvalidatedException(MARKER)
         calls.forEach { assertThrowsKw<KeyWrapException.Invalidated>(it) }
-        fake.loadThrows = UnrecoverableKeyException(MARKER)
-        calls.forEach { assertThrowsKw<KeyWrapException.Invalidated>(it) }
 
-        fake.loadThrows = KeyStoreException(MARKER)
-        for (call in calls) {
-            val e = assertThrowsKw<KeyWrapException.Failed>(call)
-            assertEquals("KeyStoreException", e.reason)
-            assertFalse(e.message.orEmpty().contains(MARKER))
-            assertFalse(e.toString().contains(MARKER))
-            assertNull(e.cause)
+        // A key store that can't be reached right now is Failed, never Invalidated: Invalidated lets the
+        // core clear secret keys for good (UnrecoverableKeyException: spec amended by the lead, 4 Dec).
+        val transient = listOf(KeyStoreException(MARKER), UnrecoverableKeyException(MARKER))
+        for (thrown in transient) {
+            fake.loadThrows = thrown
+            for (call in calls) {
+                val e = assertThrowsKw<KeyWrapException.Failed>(call)
+                assertEquals(thrown.javaClass.simpleName, e.reason)
+                assertFalse(e.message.orEmpty().contains(MARKER))
+                assertFalse(e.toString().contains(MARKER))
+                assertNull(e.cause)
+            }
         }
         // A lookup that throws is never Missing.
         fake.loadThrows = IllegalStateException(MARKER)
