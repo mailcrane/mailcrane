@@ -3,6 +3,7 @@ package app.mailcrane.settings
 import android.app.Application
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -50,7 +51,7 @@ class AdvancedSectionTest {
         }
 
     @Test
-    fun theSectionShowsTheThreeChoicesAndReportsATap() {
+    fun theSectionIsOneRowWhoseListReportsAPick() {
         var chosen: BackgroundDownloadSetting? = null
         compose.setContent {
             MailcraneTheme {
@@ -58,10 +59,14 @@ class AdvancedSectionTest {
             }
         }
         compose.onNodeWithText("Advanced").assertIsDisplayed()
-        compose.onNodeWithText("Download messages in the background").assertIsDisplayed()
-        compose.onNodeWithText("On Wi-Fi only").assertIsSelected()
-        compose.onNodeWithText("Never").assertIsDisplayed()
-        compose.onNodeWithText("Always (also on mobile data)").performClick()
+        // One row with the current value; the choices show only once it is tapped (#1281).
+        compose.choiceRow("Download messages in the background").assertTextContains("On Wi-Fi only")
+        compose.onNodeWithText("Never").assertDoesNotExist()
+        compose.choiceRow("Download messages in the background").performClick()
+        compose.choice("On Wi-Fi only").assertIsSelected()
+        compose.choice("Never").assertIsDisplayed()
+        compose.choice("Always (also on mobile data)").performClick()
         assertEquals(BackgroundDownloadSetting.ALWAYS, chosen)
+        compose.onNodeWithText("Cancel").assertDoesNotExist()
     }
 }

@@ -10,10 +10,15 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteractionCollection
+import androidx.compose.ui.test.and
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import app.mailcrane.notify.MailNotifier
@@ -69,8 +74,20 @@ class SettingsLoadGateTest {
     private fun swipeRows(): SemanticsNodeInteractionCollection =
         compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
 
-    /** Taps every radio and switch through its click action, as TalkBack would, even when scrolled away. */
+    /** Choice rows a tap opens: none until the setting is read (#1281). */
+    private fun openableChoices(): SemanticsNodeInteractionCollection =
+        compose.onAllNodes(hasTestTag(CHOICE_ROW_TAG) and hasClickAction())
+
+    /**
+     * Taps every choice row, then the first choice in its list, and every radio and switch, through its click
+     * action, as TalkBack would, even when scrolled away.
+     */
     private fun tapEverything() {
+        val rows = openableChoices()
+        repeat(rows.fetchSemanticsNodes().size) {
+            rows[it].performSemanticsAction(SemanticsActions.OnClick)
+            compose.onAllNodes(radios)[0].performSemanticsAction(SemanticsActions.OnClick)
+        }
         for (matcher in listOf(radios, isToggleable())) {
             val nodes = compose.onAllNodes(matcher)
             repeat(nodes.fetchSemanticsNodes().size) { nodes[it].performSemanticsAction(SemanticsActions.OnClick) }
@@ -151,6 +168,7 @@ class SettingsLoadGateTest {
             selected().assertCountEquals(0)
             toggles().assertCountEquals(0)
             swipeRows().assertCountEquals(0)
+            openableChoices().assertCountEquals(0)
             tapEverything()
             assertEquals("$group changed nothing", emptyList<Any>(), changes)
         }
@@ -173,7 +191,13 @@ class SettingsLoadGateTest {
             shown = group to groupSettings(read = true, changes)
             compose.waitForIdle()
             val (choices, switches) = expected.getValue(group)
-            if (choices) assertTrue("$group selects its value", selected().fetchSemanticsNodes().isNotEmpty())
+            if (choices) {
+                // Its value is chosen in the list a row opens (#1281).
+                openableChoices()[0].performSemanticsAction(SemanticsActions.OnClick)
+                assertTrue("$group selects its value", selected().fetchSemanticsNodes().isNotEmpty())
+                compose.onNodeWithText("Cancel").performClick()
+                compose.onAllNodes(radios).assertCountEquals(0)
+            }
             if (switches) assertTrue("$group shows its switches", toggles().fetchSemanticsNodes().isNotEmpty())
             tapEverything()
             assertTrue("$group took a tap", changes.isNotEmpty())
@@ -202,6 +226,7 @@ class SettingsLoadGateTest {
             }
         }
         selected().assertCountEquals(0)
+        openableChoices().assertCountEquals(0)
         tapEverything()
         assertEquals(emptyList<Any>(), changes)
     }

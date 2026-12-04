@@ -1,17 +1,18 @@
 package app.mailcrane.settings
 
 import android.app.Application
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.and
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import app.mailcrane.core.AccountSummary
 import app.mailcrane.ui.theme.MailcraneTheme
 import kotlinx.coroutines.Dispatchers
@@ -61,48 +62,38 @@ class StartViewSettingsTest {
 
     @Test
     fun picksAChoice() {
-        var picked: StartView = StartView.Last
-        compose.setContent {
-            MailcraneTheme {
-                // Scrollable, as in Settings, in case the rows don't fit the test screen.
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    StartViewContent(listOf(ann, bob), picked) { picked = it }
-                }
-            }
-        }
-        compose.onNodeWithText("Last used").performScrollTo().assertIsSelected()
-        compose.onNodeWithText("bob@example.com inbox").performScrollTo().performClick()
+        var picked: StartView by mutableStateOf(StartView.Last)
+        compose.setContent { MailcraneTheme { StartViewContent(listOf(ann, bob), picked) { picked = it } } }
+        compose.choiceRow("Open the app on").assertTextContains("Last used").performClick()
+        // The same choices in the same order as before #1281.
+        val labels = listOf("All inboxes", "ann@example.org inbox", "bob@example.com inbox", "Last used")
+        assertEquals(labels, compose.choiceLabels())
+        compose.choice("Last used").assertIsSelected()
+        compose.choice("bob@example.com inbox").performClick()
         assertEquals(StartView.Account(2), picked)
-        compose.onNodeWithText("All inboxes").performScrollTo().performClick()
+        compose.choiceRow("Open the app on").assertTextContains("bob@example.com inbox").performClick()
+        compose.choice("All inboxes").performClick()
         assertEquals(StartView.Unified, picked)
     }
 
     @Test
     fun aRemovedAccountShowsAsLastUsed() {
         compose.setContent { MailcraneTheme { StartViewContent(listOf(ann), StartView.Account(2)) {} } }
-        compose.onNodeWithText("Last used").assertIsSelected()
+        compose.choiceRow("Open the app on").assertTextContains("Last used").performClick()
+        // Not one of the choices, so none is chosen in the list.
+        compose.onAllNodes(isRadioButton and isSelected()).assertCountEquals(0)
     }
 
     @Test
-    fun beforeTheSettingIsReadNoChoiceIsSelectedAndATapPicksNothing() {
+    fun beforeTheSettingIsReadTheRowShowsNoValueAndATapOpensNothing() {
         // #581: "Last used" showed selected until DataStore's first value, then flipped to the stored choice.
         var picked: StartView? = null
-        compose.setContent {
-            MailcraneTheme {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    StartViewContent(listOf(ann, bob), null) { picked = it }
-                }
-            }
-        }
-        for (row in listOf("All inboxes", "ann@example.org inbox", "bob@example.com inbox", "Last used")) {
-            compose
-                .onNodeWithText(row)
-                .performScrollTo()
-                .assertIsNotSelected()
-                // Enabled, so the rows don't flash grey on every visit (#684 review).
-                .assertIsEnabled()
-        }
-        compose.onNodeWithText("Last used").performClick()
+        compose.setContent { MailcraneTheme { StartViewContent(listOf(ann, bob), null) { picked = it } } }
+        compose.onNodeWithText("Last used").assertDoesNotExist()
+        // Enabled, so the row doesn't flash grey on every visit (#684 review).
+        compose.choiceRow("Open the app on").assertIsEnabled().performClick()
+        compose.onNodeWithText("Cancel").assertDoesNotExist()
+        compose.onAllNodes(isRadioButton).assertCountEquals(0)
         assertNull(picked)
     }
 
