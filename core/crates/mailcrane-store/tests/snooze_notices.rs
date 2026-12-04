@@ -728,7 +728,11 @@ fn migration_0045_keeps_existing_snoozes_and_notices() -> R {
         // Back to schema 44: 0045's columns go, and 0046's table and triggers (#1364), and 0047's table and column (#528).
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(
-            "DROP TABLE autocrypt_peers;
+            "DROP TRIGGER outbox_bcc_copies_outbox_deleted;
+             DROP TRIGGER outbox_bcc_copies_held_deleted;
+             DROP TABLE outbox_bcc_copies;
+             ALTER TABLE outbox DROP COLUMN encrypted;
+             DROP TABLE autocrypt_peers;
              ALTER TABLE accounts DROP COLUMN autocrypt_prefer_encrypt;
              DROP TRIGGER outbox_deleted_invite_reply_purged;
              DROP TABLE outbox_deleted;

@@ -116,8 +116,12 @@ fn outbox_deleted_holds_every_outbox_column() -> R {
             .query_map([], |r| r.get(1))?
             .collect()
     };
+    // `deleted_at` is the table's own column; a later `ALTER TABLE .. ADD
+    // COLUMN` (0048's `encrypted`) lands after it, so it is found by name.
     let mut held = columns("outbox_deleted")?;
-    assert_eq!(held.pop().as_deref(), Some("deleted_at"));
+    let at = held.iter().position(|c| c == "deleted_at");
+    assert!(at.is_some(), "outbox_deleted has deleted_at");
+    held.remove(at.unwrap_or_default());
     assert_eq!(held, columns("outbox")?);
     Ok(())
 }

@@ -259,7 +259,7 @@ const COLS: &str = "id, account_id, raw, envelope_from, envelope_to, message_id_
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, schedule_mode, priority, rich_json, draft_message_id, draft_server_folder_id, \
-    draft_server_uid";
+    draft_server_uid, encrypted";
 
 /// Every column of `outbox`, which `outbox_deleted` holds too (#1364): a
 /// deleted message moves there and back with nothing lost. A column added
@@ -268,7 +268,7 @@ const MOVED_COLS: &str = "id, account_id, raw, envelope_from, envelope_to, messa
     to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, state, attempts, \
     next_attempt_at, not_before, last_error, rejected, created_at, sent_at, sent_copy, \
     copy_attempts, copy_next_attempt_at, schedule_mode, priority, rich_json, draft_message_id, \
-    draft_server_folder_id, draft_server_uid";
+    draft_server_folder_id, draft_server_uid, encrypted";
 
 fn from_row(r: &Row<'_>) -> Result<OutboxMessage, StoreError> {
     let references: String = r.get(12)?;
@@ -382,42 +382,40 @@ fn insert_row(
     encrypted: bool,
     now: i64,
 ) -> Result<OutboxId, StoreError> {
-    {
-        let f = &m.fields;
-        conn.execute(
-            "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
+    let f = &m.fields;
+    conn.execute(
+        "INSERT INTO outbox (account_id, raw, envelope_from, envelope_to, message_id_header, \
              to_list, cc_list, bcc_list, subject, body, in_reply_to, references_list, \
              next_attempt_at, not_before, created_at, schedule_mode, priority, rich_json, \
-             draft_message_id, draft_server_folder_id, draft_server_uid) \
+             draft_message_id, draft_server_folder_id, draft_server_uid, encrypted) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21)",
-            params![
-                m.account_id.0,
-                m.raw,
-                m.envelope_from,
-                lines(&m.envelope_to),
-                m.message_id_header,
-                lines(&f.to),
-                lines(&f.cc),
-                lines(&f.bcc),
-                f.subject,
-                f.body,
-                f.in_reply_to,
-                f.references.join(" "),
-                now.max(m.not_before),
-                m.not_before,
-                now,
-                if m.scheduled { "pending" } else { "none" },
-                f.priority.as_str(),
-                f.rich_json,
-                m.draft_message_id,
-                m.draft_server_copy.map(|c| c.folder.0),
-                m.draft_server_copy.map(|c| c.uid),
-                encrypted
-            ],
-        )?;
-        Ok(OutboxId(conn.last_insert_rowid()))
-    }
+             ?18, ?19, ?20, ?21, ?22)",
+        params![
+            m.account_id.0,
+            m.raw,
+            m.envelope_from,
+            lines(&m.envelope_to),
+            m.message_id_header,
+            lines(&f.to),
+            lines(&f.cc),
+            lines(&f.bcc),
+            f.subject,
+            f.body,
+            f.in_reply_to,
+            f.references.join(" "),
+            now.max(m.not_before),
+            m.not_before,
+            now,
+            if m.scheduled { "pending" } else { "none" },
+            f.priority.as_str(),
+            f.rich_json,
+            m.draft_message_id,
+            m.draft_server_copy.map(|c| c.folder.0),
+            m.draft_server_copy.map(|c| c.uid),
+            encrypted
+        ],
+    )?;
+    Ok(OutboxId(conn.last_insert_rowid()))
 }
 
 impl Store {
