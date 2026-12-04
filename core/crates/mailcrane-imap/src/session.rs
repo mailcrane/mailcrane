@@ -625,7 +625,29 @@ impl Session {
         let result = within(limit, exchange(&mut self.conn, cmd.tag, cmd.segments, wipe)).await;
         // A timeout leaves the command's reply still to come (#614).
         self.conn.note_within(&result);
+        self.poison_unless_read_only(command_label(name, args), &result);
         result?
+    }
+
+    /// After an answer over a limit that `exchange` read past, so the
+    /// connection is in step, poisons the session unless the command is on
+    /// [`READ_ONLY_COMMANDS`] (#1512). The caller gets an error and treats
+    /// the command as not done, but the server may have done it (the reply
+    /// was dropped with the rest, `OK` or not): after `ENABLE QRESYNC` it
+    /// sends `VANISHED` (RFC 7162 §3.2.10, RFC 5161 §3.1), after `SELECT` it
+    /// has the folder selected (RFC 9051 §6.3.2), after `LOGIN` or
+    /// `AUTHENTICATE` the session may be logged in (§6.2). A session kept
+    /// with the wrong state is worse than a reconnect, which re-reads it.
+    fn poison_unless_read_only(
+        &mut self,
+        label: &str,
+        result: &Result<Result<Done, ImapError>, ImapError>,
+    ) {
+        if matches!(result, Ok(Err(ImapError::ResponseTooLarge)))
+            && !READ_ONLY_COMMANDS.contains(&label)
+        {
+            self.conn.poison();
+        }
     }
 
     pub(crate) async fn run_command(
@@ -678,7 +700,11 @@ impl Session {
     /// RFC 4616), otherwise `LOGIN` (§6.2.3) unless `LOGINDISABLED` is
     /// advertised. With a token: `AUTHENTICATE XOAUTH2`, which the server
     /// must offer.
-    async fn login(&mut self, username: &str, auth: &ImapAuth) -> Result<(), crate::LoginFailure> {
+    pub(crate) async fn login(
+        &mut self,
+        username: &str,
+        auth: &ImapAuth,
+    ) -> Result<(), crate::LoginFailure> {
         let password = match auth {
             ImapAuth::Password(password) => password,
             ImapAuth::XOAuth2(token) => {
@@ -759,8 +785,10 @@ impl Session {
         )
         .await;
         // A timeout, or a refusal that broke off mid-exchange, leaves the
-        // session in an unknown state (#614).
+        // session in an unknown state (#614); so does an answer over a limit
+        // that was read past: the server may have logged us in (#1512).
         self.conn.note_within(&result);
+        self.poison_unless_read_only("AUTHENTICATE", &result);
         result?
     }
 
@@ -790,6 +818,8 @@ impl Session {
         )
         .await;
         self.conn.note_within(&result);
+        // As for XOAUTH2: the server may have logged us in (#1512).
+        self.poison_unless_read_only("AUTHENTICATE", &result);
         result?
     }
 
@@ -1097,6 +1127,35 @@ pub fn save_folder_list(
     Ok(SavedFolders { ids, removed })
 }
 
+/// The commands whose answer over a limit, once read past, keeps the
+/// session usable (#1512): the server's state doesn't change, and the
+/// session tracks nothing from their untagged data, so dropping that data
+/// loses nothing but this command's result, which the caller sees as an
+/// error. Labels as [`command_label`] gives them, so `UID FETCH`, not `UID`.
+/// Every other command poisons the session instead.
+///
+/// - `FETCH`, `UID FETCH`: the fetch paths ask for `BODY.PEEK[]` and
+///   `BODY.PEEK[HEADER...]`, which don't set `\Seen` (RFC 9051 §6.4.5); a
+///   flag change a non-peek fetch made would be re-read on the next sync.
+///   Header batches are halved and prefetch batches skipped on this error
+///   (`fetch.rs`), which needs the session kept.
+/// - `SEARCH`, `UID SEARCH` (§6.4.4), `LIST` (§6.3.9), `STATUS` (§6.3.11),
+///   `NAMESPACE` (§6.3.10): reads only.
+///
+/// Not on it, among others: `NOOP` (its `EXISTS` and `EXPUNGE` are what it
+/// is for), `CAPABILITY` (its answer drives what the session does next),
+/// `SELECT`, `EXAMINE`, `ENABLE`, `LOGIN`, `AUTHENTICATE`, and every command
+/// that changes mail, whose callers already treat an error as "unknown".
+pub(crate) const READ_ONLY_COMMANDS: &[&str] = &[
+    "FETCH",
+    "UID FETCH",
+    "SEARCH",
+    "UID SEARCH",
+    "LIST",
+    "STATUS",
+    "NAMESPACE",
+];
+
 /// A fixed label for a command, safe to log: the command name, and for `UID`
 /// its subcommand, e.g. `"UID FETCH"`. Never an argument. A name not in the
 /// list becomes `"OTHER"`, so nothing that came from data can reach a log.
@@ -1312,22 +1371,42 @@ async fn exchange_counted(
     }
     for segment in segments {
         loop {
-            match conn.read_response_unnoted().await? {
-                Response::Continuation { .. } => break,
-                Response::Untagged(u) => push_untagged(&mut untagged, &mut items_kept, u)?,
+            let kept = match conn.read_response_unnoted().await {
+                Ok(Response::Continuation { .. }) => break,
+                Ok(Response::Untagged(u)) => push_untagged(&mut untagged, &mut items_kept, u),
                 // The server refused before we sent the rest.
-                Response::Tagged {
+                Ok(Response::Tagged {
                     tag: t,
                     status,
                     text,
-                } if t == tag => {
+                }) if t == tag => {
                     return Ok(Done {
                         untagged,
                         status,
                         text,
                     })
                 }
-                Response::Tagged { .. } => return Err(ImapError::Protocol),
+                Ok(Response::Tagged { .. }) => return Err(ImapError::Protocol),
+                Err(e) => Err(e),
+            };
+            match kept {
+                Ok(()) => {}
+                // Over a limit while the server waits for our continuation
+                // data (#1511): the next part of an AUTHENTICATE exchange,
+                // or the bytes of a synchronizing literal for APPEND or a
+                // literal argument. Unlike the final loop below, there is no
+                // tagged reply to read past to: the server sends none until
+                // it has our data (RFC 9051 §7.5), so a skip would only wait
+                // out the command timeout. The rest of the command (the
+                // credentials, the message) is never sent to a server that
+                // broke the rules, `in_step` stays false and `exchange`
+                // poisons the session at once. Not chosen: cancelling an
+                // AUTHENTICATE with `*` and reading to its tagged `BAD`
+                // (RFC 9051 §6.2.2). It would get back in step, but the
+                // session would still not be logged in, so every caller
+                // drops it, and it is a path only a hostile server reaches.
+                Err(ImapError::ResponseTooLarge) => return Err(ImapError::ResponseTooLarge),
+                Err(e) => return Err(e),
             }
         }
         conn.write(segment).await?;
@@ -1370,7 +1449,7 @@ async fn exchange_counted(
 }
 
 /// Most untagged responses kept for one command.
-const MAX_COMMAND_RESPONSES: usize = 100_000;
+pub(crate) const MAX_COMMAND_RESPONSES: usize = 100_000;
 
 /// Most list items kept across one command's untagged responses (#1497):
 /// each response counts 1, plus its capability atoms, LIST attributes,
@@ -1458,6 +1537,21 @@ mod label_tests {
         assert_eq!(command_label("UID", &[Arg::Raw("THREAD")]), "UID");
         assert_eq!(command_label("UID", &[Arg::Str(b"FETCH")]), "UID");
         assert_eq!(command_label("UID", &[]), "UID");
+    }
+
+    /// #1512: a label on the read-only list that `command_label` can never
+    /// return (a typo) would silently poison every such command.
+    #[test]
+    fn every_read_only_label_is_one_command_label_returns() {
+        for &label in super::READ_ONLY_COMMANDS {
+            let got = match label.strip_prefix("UID ") {
+                Some(sub) => command_label("UID", &[Arg::Raw(sub)]),
+                None => command_label(label, &[]),
+            };
+            assert_eq!(got, label);
+            assert_ne!(got, "UID");
+            assert_ne!(got, "OTHER");
+        }
     }
 
     #[test]

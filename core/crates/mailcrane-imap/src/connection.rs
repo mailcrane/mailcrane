@@ -140,6 +140,14 @@ impl Connection {
         }
     }
 
+    /// Marks the connection unusable whatever the last result was: for an
+    /// answer that was read past, so the connection is in step, to a command
+    /// that may have changed the session's state on the server while the
+    /// client kept nothing of its reply (#1512).
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     /// [`Connection::note`] for a command wrapped in [`within`]: its timeout
     /// (#614). The command's own error, such as a reply with the wrong tag,
     /// was noted by the exchange that ran it, which knows whether an answer
