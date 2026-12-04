@@ -1,0 +1,1 @@
+An encrypted message no longer leaves a preview or search text made from its ciphertext, and a test checks that its decrypted text never reaches the database or its write-ahead log (#526, part 2b-iii).
