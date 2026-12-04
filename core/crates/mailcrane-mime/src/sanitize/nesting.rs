@@ -588,6 +588,7 @@ impl Depth {
                         .unwrap_or_default();
                     self.in_text = self.in_text.saturating_add(tags_in(text));
                     self.check(0)?;
+                    self.count_text_work(text)?;
                     let Some(end) = end else {
                         return ControlFlow::Continue(());
                     };
@@ -644,11 +645,12 @@ impl Depth {
             // it. With an SVG or MathML element open, html5ever may not read
             // it as text at all, so its tags count for good.
             if self.foreign_open > 0 {
-                let text = content.get(..close.unwrap_or(content.len()));
-                self.in_text = self
-                    .in_text
-                    .saturating_add(tags_in(text.unwrap_or_default()));
+                let text = content
+                    .get(..close.unwrap_or(content.len()))
+                    .unwrap_or_default();
+                self.in_text = self.in_text.saturating_add(tags_in(text));
                 self.check(0)?;
+                self.count_text_work(text)?;
             }
             let Some(close) = close else {
                 return ControlFlow::Continue(());
@@ -688,6 +690,21 @@ impl Depth {
     /// the scan once that's over the budget (#1530).
     fn count_work(&mut self) -> Flow {
         self.work = self.work.saturating_add(self.depth());
+        if self.work > self.max_work {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Adds the work of text the scan skips but html5ever may read as
+    /// markup (a CDATA section, raw text with an SVG or MathML element open):
+    /// each start or end tag in it at the depth now, which already counts
+    /// its start tags. Otherwise a run of `</p>` there would walk the whole
+    /// stack in html5ever each and cost nothing here (#1530 self-review).
+    fn count_text_work(&mut self, text: &str) -> Flow {
+        let cost = markup_in(text).saturating_mul(self.depth());
+        self.work = self.work.saturating_add(cost);
         if self.work > self.max_work {
             ControlFlow::Break(())
         } else {
@@ -1843,6 +1860,24 @@ fn tags_in(text: &str) -> usize {
         .count()
 }
 
+/// How many start and end tags `text` has: `<` or `</` before a letter.
+fn markup_in(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(at, &b)| {
+            let next = at.saturating_add(1);
+            let name = if bytes.get(next) == Some(&b'/') {
+                next.saturating_add(1)
+            } else {
+                next
+            };
+            b == b'<' && bytes.get(name).is_some_and(u8::is_ascii_alphabetic)
+        })
+        .count()
+}
+
 /// Whether `text` has `</name` at `at`, followed by what ends a tag name.
 fn closer_at(text: &str, at: usize, name: &str) -> bool {
     let bytes = text.as_bytes();
@@ -2146,6 +2181,37 @@ mod tests {
         assert_eq!(work(&"<br>".repeat(1_000_000)), 0);
     }
 
+    /// #1530 self-review: text the scan skips but html5ever may read as
+    /// markup, a `<style>` html5ever keeps in MathML or a CDATA section, is
+    /// charged for its tags too, end tags included, at the depth there.
+    #[test]
+    fn skipped_foreign_text_is_charged_its_tags() {
+        // `<style>` under an `annotation-xml` whose encoding html5ever
+        // doesn't decode: raw text to the scan, markup to html5ever.
+        let style = format!(
+            "{}<math><annotation-xml encoding=\"&amp;\"><style>{}",
+            "<div>".repeat(1000),
+            "</p>".repeat(1_000_000)
+        );
+        assert!(!too_deep(&style, 1024), "the depth alone doesn't decide");
+        assert!(too_deep_or_costly(&style, 1024, 30_000_000));
+        let cdata = format!(
+            "{}<svg><![CDATA[{}]]>",
+            "<div>".repeat(1000),
+            "</p>".repeat(1_000_000)
+        );
+        assert!(!too_deep(&cdata, 1024));
+        assert!(too_deep_or_costly(&cdata, 1024, 30_000_000));
+        // Hand-computed: depth 2 at `<style>` (math, annotation-xml) is
+        // charged 2; its text `<b></b>` adds one level to `in_text`, so with
+        // the `<style>` the depth is 4, times its two tags.
+        assert_eq!(
+            work("<math><annotation-xml encoding=\"&amp;\"><style><b></b>"),
+            1 + 2 + 4 * 2
+        );
+        assert_eq!(markup_in("a<b>c</d> < </ <1 </e"), 3);
+    }
+
     /// #1530: every fixture that isn't meant to be deep stays far under the
     /// sanitiser's work budget, a hundred times over, and so does a large
     /// newsletter made of the layout fixtures repeated to about 1 MB.
@@ -2189,8 +2255,8 @@ mod tests {
         bodies.push(("layout fixtures to 1 MB".to_owned(), big));
         let budget = super::super::MAX_NESTING_WORK;
         for (name, html) in &bodies {
-            if too_deep(html, super::super::MAX_NESTING) {
-                // Deep on purpose (deep-*.html and the like).
+            if too_deep(html, super::super::MAX_NESTING) || name.contains("costly-") {
+                // Deep or costly on purpose (deep-*.html, costly-*.html).
                 continue;
             }
             let work = work(html);
