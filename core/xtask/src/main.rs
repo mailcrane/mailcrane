@@ -472,6 +472,8 @@ fn design(ctx: &Ctx) -> Result<Outcome, Error> {
             "scripts/test_check_migrations.py",
             "scripts/test_pr_checks.py",
             "scripts/test_release_tag_check.py",
+            "scripts/test_sync_roadmap.py",
+            "scripts/test_roadmap_to_issues.py",
         ],
     ]
     .concat();
@@ -479,7 +481,8 @@ fn design(ctx: &Ctx) -> Result<Outcome, Error> {
     Ok(outcome(
         ok,
         "python -m unittest scripts/test_release_notes.py scripts/test_prune_test_builds.py \
-         scripts/test_check_migrations.py scripts/test_pr_checks.py scripts/test_release_tag_check.py",
+         scripts/test_check_migrations.py scripts/test_pr_checks.py scripts/test_release_tag_check.py \
+         scripts/test_sync_roadmap.py scripts/test_roadmap_to_issues.py",
     ))
 }
 

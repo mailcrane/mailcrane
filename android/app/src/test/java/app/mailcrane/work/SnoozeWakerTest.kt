@@ -1,5 +1,6 @@
 package app.mailcrane.work
 
+import androidx.work.ListenableWorker
 import app.mailcrane.core.CoreEvent
 import app.mailcrane.core.FolderSummary
 import app.mailcrane.core.MailboxCore
@@ -19,24 +20,45 @@ import org.junit.Test
 private fun woken(notice: Long) = WokenMessage(1, 10 + notice, "Lunch", "Ana", notice)
 
 /** Like the core (#1350): a notice comes back on every wake until it is acknowledged. */
-private class FakeSnoozes : MailboxCore {
+internal class FakeSnoozes : MailboxCore {
     var pending = listOf(woken(5))
     val acks = mutableListOf<List<Long>>()
+
+    /** Every call the worker makes, in order. */
+    val calls = mutableListOf<String>()
+
+    /** What [replayActionsNow] returns: actions left to retry. */
+    var left = 0u
 
     /** When set, [wakeDueSnoozes] waits for it, so a test can cancel the caller mid-call. */
     var gate: CompletableDeferred<Unit>? = null
 
     override suspend fun wakeDueSnoozes(): List<WokenMessage> {
         gate?.await()
+        calls += "wake"
+        return pending
+    }
+
+    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> {
+        calls += "wake without replay"
         return pending
     }
 
     override suspend fun ackWokenSnoozes(noticeIds: List<Long>) {
+        calls += "ack $noticeIds"
         acks += noticeIds
         pending = pending.filterNot { it.noticeId in noticeIds }
     }
 
-    override suspend fun nextSnoozeWake(): Long? = 2_000
+    override suspend fun replayActionsNow(accountId: Long): UInt {
+        calls += "replay $accountId"
+        return left
+    }
+
+    override suspend fun nextSnoozeWake(): Long? {
+        calls += "next"
+        return 2_000
+    }
 
     override val events = MutableSharedFlow<CoreEvent>()
 
@@ -88,8 +110,13 @@ class SnoozeWakerTest {
     private val core = FakeSnoozes()
     private val posted = mutableListOf<List<Long>>()
     private val scheduled = mutableListOf<Long?>()
-    private val waker =
-        SnoozeWaker(core, { w -> posted += w.map { it.noticeId } }, { scheduled += it })
+    private val waker = SnoozeWaker(core, ::post, { scheduled += it })
+
+    private fun post(woken: List<WokenMessage>): List<Long> {
+        val ids = woken.map { it.noticeId }
+        posted += ids
+        return ids
+    }
 
     @Test
     fun aWakeCancelledMidCallIsNotAcknowledgedAndTheNextWakePostsIt() =
@@ -117,8 +144,8 @@ class SnoozeWakerTest {
     @Test
     fun aNoticeNotPostedBecauseNotificationsAreOffIsStillAcknowledged() =
         runTest {
-            // SnoozeNotifier.notify returns without posting when notifications aren't allowed.
-            val quiet = SnoozeWaker(core, {}, {})
+            // SnoozeNotifier.notify returns every id, unposted, when notifications aren't allowed.
+            val quiet = SnoozeWaker(core, { w -> w.map { it.noticeId } }, {})
             quiet.wake()
             assertEquals(listOf(listOf(5L)), core.acks)
         }
@@ -131,7 +158,10 @@ class SnoozeWakerTest {
             val left =
                 wakeInBackground(
                     wake = { core.wakeDueSnoozes() },
-                    notify = { order += "notify" },
+                    notify = { w ->
+                        order += "notify"
+                        w.map { it.noticeId }
+                    },
                     ack = {
                         order += "ack"
                         core.ackWokenSnoozes(it)
@@ -156,7 +186,7 @@ class SnoozeWakerTest {
                 launch {
                     wakeInBackground(
                         wake = { core.wakeDueSnoozes() },
-                        notify = { w -> posted += w.map { it.noticeId } },
+                        notify = ::post,
                         ack = { core.ackWokenSnoozes(it) },
                         replay = { 0u },
                     )
@@ -174,6 +204,42 @@ class SnoozeWakerTest {
         }
 
     @Test
+    fun onlyTheNoticesPostedAreAcknowledged() =
+        runTest {
+            // #1368: the permission was revoked after notice 5 was posted.
+            notifyAndAck(listOf(woken(5), woken(6)), { listOf(5L) }, { core.ackWokenSnoozes(it) })
+            assertEquals(listOf(listOf(5L)), core.acks)
+        }
+
+    @Test
+    fun nothingPostedMeansNoAck() =
+        runTest {
+            var acked = false
+            notifyAndAck(listOf(woken(5), woken(6)), { emptyList() }, { acked = true })
+            assertEquals(false, acked)
+        }
+
+    @Test
+    fun theWorkerWorksOnTheCoreItIsGiven() =
+        runTest {
+            // #1387: the app's core, so the events reach the lists it shows. Its wake doesn't start the
+            // app's own replay loop: the worker replays each account once and WorkManager retries.
+            val result = snoozeWork(core, ::post) { scheduled += it }
+            assertEquals(listOf("wake without replay", "ack [5]", "replay 1", "next"), core.calls)
+            assertEquals(listOf<Long?>(2_000), scheduled)
+            assertEquals(ListenableWorker.Result.success(), result)
+        }
+
+    @Test
+    fun theWorkerRetriesWhileActionsAreLeft() =
+        runTest {
+            core.left = 1u
+            assertEquals(ListenableWorker.Result.retry(), snoozeWork(core, ::post) {})
+            // Acknowledged all the same: the notice isn't posted again.
+            assertEquals(listOf(listOf(5L)), core.acks)
+        }
+
+    @Test
     fun aWorkerCancelledMidWakeIsNotAcknowledged() =
         runTest {
             val gate = CompletableDeferred<Unit>()
@@ -182,7 +248,7 @@ class SnoozeWakerTest {
                 launch {
                     wakeInBackground(
                         wake = { core.wakeDueSnoozes() },
-                        notify = { w -> posted += w.map { it.noticeId } },
+                        notify = ::post,
                         ack = { core.ackWokenSnoozes(it) },
                         replay = { 0u },
                     )

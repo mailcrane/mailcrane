@@ -770,7 +770,7 @@ impl Store {
         )
         .map_err(StoreError::from)?;
         // The invite-reply trigger sees the row in `outbox_deleted` and keeps
-        // the answer (migration 0045).
+        // the answer (migration 0046).
         tx.execute("DELETE FROM outbox WHERE id = ?1", params![id.0])
             .map_err(StoreError::from)?;
         tx.commit().map_err(StoreError::from)?;

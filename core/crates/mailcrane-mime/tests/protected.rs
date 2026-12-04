@@ -144,6 +144,15 @@ fn table() -> Vec<(&'static str, Want)> {
             "inline-bom-encrypted.eml",
             Want::Inline(InlineKind::Encrypted, Whole),
         ),
+        // Layers (#526 self-review): what's inside is open_protected's to judge.
+        ("encrypted-in-signed-encrypted.eml", Want::Encrypted),
+        ("partial-signed-in-encrypted.eml", Want::Encrypted),
+        ("combined-around-unknown-signed.eml", Want::Encrypted),
+        // Only signed, but a PGP MESSAGE block all the same.
+        (
+            "inline-signed-only.eml",
+            Want::Inline(InlineKind::Encrypted, Whole),
+        ),
     ]
 }
 
@@ -219,6 +228,18 @@ fn the_ciphertext_decrypts_to_the_committed_entity() {
         (
             "signed-then-encrypted.eml",
             "signed-then-encrypted.inner.eml",
+        ),
+        (
+            "encrypted-in-signed-encrypted.eml",
+            "encrypted-in-signed-encrypted.inner.eml",
+        ),
+        (
+            "partial-signed-in-encrypted.eml",
+            "partial-signed-in-encrypted.inner.eml",
+        ),
+        (
+            "combined-around-unknown-signed.eml",
+            "combined-around-unknown-signed.inner.eml",
         ),
     ] {
         let decrypted =

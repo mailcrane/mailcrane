@@ -1,0 +1,17 @@
+Content-Type: multipart/signed; micalg=pgp-sha256; protocol="application/pgp-signature"; boundary="sig-b1"
+
+--sig-b1
+Content-Type: text/plain; charset=utf-8
+
+canary-b5c2e8019d7a4f63, signed by trent inside.
+--sig-b1
+Content-Type: application/pgp-signature
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYIAB0WIQQWkLDNJ41bHHP5voVbHqHWd6+00AUCaxIaHAAKCRBbHqHWd6+0
+0CeHAP9WScqMBABzBDaKYilikvAiRqsuTTg9ZOcMlZDgetc2ugEAnUbulcMaDYaO
+vDNX7hH8LgK5typ5rdfh8dSLtcJ8Jwk=
+=L+Rj
+-----END PGP SIGNATURE-----
+--sig-b1--

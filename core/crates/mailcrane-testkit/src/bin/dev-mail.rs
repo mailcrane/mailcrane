@@ -19,7 +19,12 @@ use mailcrane_testkit::{DevCertificates, FakeImap, FakeSmtp, Mailbox, TestTls};
 
 /// The account the emulator signs in with.
 const USER: &str = "test@example.org";
+/// A second account with its own mailbox, for checks that need two (#1403).
+const USER2: &str = "test2@example.org";
+/// Both users' password.
 const PASSWORD: &str = "password";
+/// The users, in the order the banner lists them.
+const USERS: [&str; 2] = [USER, USER2];
 /// The names the certificate is valid for: 127.0.0.1, which the emulator
 /// reaches through `adb reverse`; localhost; and 10.0.2.2, the host as the
 /// emulator sees it (its route doesn't work for the app on API 37, #404).
@@ -227,22 +232,88 @@ fn uidvalidity(started: u64) -> u32 {
     u32::try_from(started).unwrap_or(u32::MAX).max(1)
 }
 
-/// A small synthetic message for `--new-mail-every`. It is dated `now`
-/// (RFC 5322 §3.3), so it sorts above the fixtures. Its Message-ID includes
-/// the run's start time, so it is unique across runs (RFC 5322 §3.6.4).
+/// A small synthetic message for `--new-mail-every`, for the first user,
+/// as the tests from before #1403 call it.
+#[cfg(test)]
 fn new_message(run: u64, n: u64, now: u64) -> Vec<u8> {
+    new_message_to(USER, run, n, now)
+}
+
+/// A small synthetic message for `--new-mail-every`, to `user`. It is dated
+/// `now` (RFC 5322 §3.3), so it sorts above the fixtures. Its Message-ID
+/// includes the run's start time, so it is unique across runs (RFC 5322
+/// §3.6.4), and the second user's has a `-2-` the first user's never has,
+/// so two messages dripped in the same tick don't share one (#1403). The
+/// second user's subject is "Dev Mail 2 · n", encoded (RFC 2047 §4.2).
+fn new_message_to(user: &str, run: u64, n: u64, now: u64) -> Vec<u8> {
     let date = mailcrane_mime::format_date(i64::try_from(now).unwrap_or(i64::MAX));
+    let (subject, id, text) = if user == USER {
+        (
+            format!("Test message {n}"),
+            format!("dev-mail-{run}-{n}"),
+            format!("Test message {n}"),
+        )
+    } else {
+        (
+            format!("=?utf-8?Q?Dev_Mail_2_=C2=B7_{n}?="),
+            format!("dev-mail-{run}-2-{n}"),
+            format!("Dev Mail 2 message {n}"),
+        )
+    };
     format!(
         "From: Dev Mail <sender@example.com>\r\n\
-         To: {USER}\r\n\
-         Subject: Test message {n}\r\n\
-         Message-ID: <dev-mail-{run}-{n}@example.com>\r\n\
+         To: {user}\r\n\
+         Subject: {subject}\r\n\
+         Message-ID: <{id}@example.com>\r\n\
          Date: {date}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          \r\n\
-         Test message {n} from cargo xtask dev-mail.\r\n"
+         {text} from cargo xtask dev-mail.\r\n"
     )
     .into_bytes()
+}
+
+/// The second user's Inbox at start: one plain message, so the two Inboxes
+/// are told apart at a glance (#1403).
+fn welcome_message(run: u64) -> Vec<u8> {
+    let date = mailcrane_mime::format_date(i64::try_from(run).unwrap_or(i64::MAX));
+    format!(
+        "From: Dev Mail <sender@example.com>\r\n\
+         To: {USER2}\r\n\
+         Subject: Welcome to the second dev account\r\n\
+         Message-ID: <dev-mail-{run}-2-welcome@example.com>\r\n\
+         Date: {date}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         \r\n\
+         This is {USER2}, the second account cargo xtask dev-mail serves.\r\n"
+    )
+    .into_bytes()
+}
+
+/// The users whose Inbox gets a copy of a message sent to `envelope_to`:
+/// each listed user once, matched without regard to case; anyone else is
+/// dropped.
+fn recipients_for(envelope_to: &[String]) -> Vec<&'static str> {
+    USERS
+        .into_iter()
+        .filter(|user| envelope_to.iter().any(|to| to.eq_ignore_ascii_case(user)))
+        .collect()
+}
+
+/// A mailbox with the folders both users have, SPECIAL-USE marked in
+/// [`run`], and a UIDVALIDITY from the start time.
+fn dev_mailbox(inbox: Messages, sent: Messages, started: u64) -> Mailbox {
+    let mailbox = Mailbox::new(&[
+        ("INBOX", inbox),
+        ("Sent", sent),
+        ("Drafts", Vec::new()),
+        ("Archive", Vec::new()),
+        ("Junk", Vec::new()),
+        ("Trash", Vec::new()),
+    ]);
+    // Set before the server listens, so no client sees the default.
+    mailbox.set_uidvalidity(uidvalidity(started));
+    mailbox
 }
 
 async fn run(args: Args) -> Result<(), String> {
@@ -263,20 +334,13 @@ async fn run(args: Args) -> Result<(), String> {
     let count = inbox.len();
     let sent_count = sent.len();
     let started = now_secs();
-    let mailbox = Mailbox::new(&[
-        ("INBOX", inbox),
-        ("Sent", sent),
-        ("Drafts", Vec::new()),
-        ("Archive", Vec::new()),
-        ("Junk", Vec::new()),
-        ("Trash", Vec::new()),
-    ]);
-    // Set before the server listens, so no client sees the default.
-    mailbox.set_uidvalidity(uidvalidity(started));
+    let mailbox = dev_mailbox(inbox, sent, started);
+    let second = dev_mailbox(vec![welcome_message(started)], Vec::new(), started);
 
     let imap = FakeImap::builder()
         .user(USER, PASSWORD)
         .mailbox(mailbox)
+        .account(USER2, PASSWORD, second)
         .special_use("Sent", "\\Sent")
         .special_use("Drafts", "\\Drafts")
         .special_use("Archive", "\\Archive")
@@ -294,12 +358,12 @@ async fn run(args: Args) -> Result<(), String> {
 
     let ca = args.state.join(CA_FILE);
     println!(
-        "dev-mail: fake IMAP and SMTP running: {count} messages in the Inbox, {sent_count} in Sent."
+        "dev-mail: fake IMAP and SMTP running: {count} messages in {USER}'s Inbox, {sent_count} in Sent; 1 in {USER2}'s Inbox."
     );
     println!();
     println!("  On the emulator (cargo xtask dev-mail forwards the ports with adb reverse),");
-    println!("  add a manual account:");
-    println!("    email / user   {USER}");
+    println!("  add a manual account (or two):");
+    println!("    email / user   {USER} or {USER2}, typed exactly so");
     // AGENTS.md §4.4 says never log credentials. This one is the fake
     // server's own synthetic password, published in docs/dev-mail.md, and
     // you need it to sign in. It guards nothing real.
@@ -317,7 +381,7 @@ async fn run(args: Args) -> Result<(), String> {
     if new {
         println!("  This CA is NEW: install it on each emulator again (docs/dev-mail.md).");
     }
-    println!("  Mail sent to {USER} arrives in the Inbox. Ctrl+C stops.");
+    println!("  Mail sent to {USER} or {USER2} arrives in that user's Inbox. Ctrl+C stops.");
 
     let mut delivered = 0usize;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -332,8 +396,10 @@ async fn run(args: Args) -> Result<(), String> {
             _ = tick.tick() => {
                 let sent = smtp.sent().await;
                 for message in sent.iter().skip(delivered) {
-                    if message.envelope_to.iter().any(|to| to.eq_ignore_ascii_case(USER)) {
-                        imap.mailbox().deliver("INBOX", message.data.clone()).await;
+                    for user in recipients_for(&message.envelope_to) {
+                        if let Some(mailbox) = imap.mailbox_for(user) {
+                            mailbox.deliver("INBOX", message.data.clone()).await;
+                        }
                     }
                 }
                 delivered = sent.len();
@@ -345,9 +411,14 @@ async fn run(args: Args) -> Result<(), String> {
                 }
             } => {
                 dripped = dripped.saturating_add(1);
-                imap.mailbox()
-                    .deliver("INBOX", new_message(started, dripped, now_secs()))
-                    .await;
+                let now = now_secs();
+                for user in USERS {
+                    if let Some(mailbox) = imap.mailbox_for(user) {
+                        mailbox
+                            .deliver("INBOX", new_message_to(user, started, dripped, now))
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -444,6 +515,67 @@ mod tests {
             new_message(2, 1, now),
             "same number, different run"
         );
+    }
+
+    /// #1403: mail reaches each listed user's Inbox once, whatever the
+    /// case, and nobody else's.
+    #[test]
+    fn sent_mail_is_routed_to_each_listed_user() {
+        let to = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(recipients_for(&to(&["test2@example.org"])), vec![USER2]);
+        assert_eq!(
+            recipients_for(&to(&["test2@example.org", "test@example.org"])),
+            vec![USER, USER2]
+        );
+        assert_eq!(recipients_for(&to(&["TEST2@Example.ORG"])), vec![USER2]);
+        assert_eq!(recipients_for(&to(&["test@example.org"])), vec![USER]);
+        assert!(recipients_for(&to(&["other@example.org"])).is_empty());
+        assert!(recipients_for(&to(&["test3@example.org", "xtest2@example.org"])).is_empty());
+        assert_eq!(
+            recipients_for(&to(&["test2@example.org", "Test2@example.org"])),
+            vec![USER2],
+            "one copy each"
+        );
+    }
+
+    /// #1403: the two users' dripped messages differ in subject, To and
+    /// Message-ID, even in the same tick of the same run.
+    #[test]
+    fn each_user_gets_their_own_dripped_message() {
+        let now = 1_795_000_000;
+        let first = new_message_to(USER, 1_794_999_000, 1, now);
+        let second = new_message_to(USER2, 1_794_999_000, 1, now);
+        assert_eq!(first, new_message(1_794_999_000, 1, now));
+        let one = mailcrane_mime::parse_message(&first).expect("parses");
+        let two = mailcrane_mime::parse_message(&second).expect("parses");
+        assert_eq!(one.subject.as_deref(), Some("Test message 1"));
+        assert_eq!(two.subject.as_deref(), Some("Dev Mail 2 \u{b7} 1"));
+        let text = String::from_utf8(second).expect("utf-8");
+        assert!(text.is_ascii(), "{text}");
+        assert!(text.contains("\r\nTo: test2@example.org\r\n"), "{text}");
+        assert!(
+            text.contains("\r\nMessage-ID: <dev-mail-1794999000-2-1@example.com>\r\n"),
+            "{text}"
+        );
+        assert_ne!(one.message_id, two.message_id);
+        // The second user's ids never meet the first user's, whatever n.
+        assert_ne!(
+            new_message_to(USER2, 7, 1, now),
+            new_message_to(USER, 7, 21, now)
+        );
+    }
+
+    /// #1403: the second user starts with one plain message to them, and
+    /// their mailbox gets a new UIDVALIDITY on restart too.
+    #[test]
+    fn the_second_inbox_starts_with_a_welcome() {
+        let text = String::from_utf8(welcome_message(1_795_000_000)).expect("utf-8");
+        assert!(text.is_ascii());
+        assert!(text.contains("\r\nTo: test2@example.org\r\n"));
+        assert!(text.contains("\r\nSubject: Welcome to the second dev account\r\n"));
+        let a = dev_mailbox(vec![welcome_message(1)], Vec::new(), 1_795_000_000);
+        let b = dev_mailbox(vec![welcome_message(1)], Vec::new(), 1_795_000_060);
+        assert_ne!(a.uidvalidity(), b.uidvalidity());
     }
 
     /// The certificate files are saved whole and read back as a working

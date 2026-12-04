@@ -92,8 +92,8 @@
 
 use super::{format_keyword, snoozed_folder, KEYWORD_PREFIX};
 use crate::actions::backoff_secs;
-use crate::events::{CoreEvent, EventListener};
-use crate::sync::SyncError;
+use crate::events::{CoreEvent, EventListener, SyncErrorKind};
+use crate::sync::{FolderSyncer, SyncConfig, SyncError};
 use mailcrane_imap::{save_folders, ChangeError, ImapError, Session, SystemFlag};
 use mailcrane_store::{AccountId, Folder, FolderId, Snooze, SnoozeState, Store, StoreError};
 
@@ -134,24 +134,52 @@ pub struct SnoozeReport {
 /// wake-time keyword when allowed) and woken ones back, unread. Failures
 /// that may pass are retried later with back-off; refusals undo the snooze
 /// locally. Only a local database failure comes back as an error.
+///
+/// Then syncs each folder a finished move landed in (a wake's destination,
+/// a snooze's Snoozed folder) with `config`, once each, so the moved
+/// message's row is stored before that folder's `MessagesChanged` (#1387).
+/// That sync is best effort: a failure is logged and the next sync brings
+/// the row. A failure of that one folder (gone, renumbered, a message gone)
+/// lets the next folder sync; any other failure that may pass (network, TLS,
+/// timeout, a refused command) ends them, whether in the moves or in an
+/// earlier folder's sync, as the connection is likely gone (#1417 review).
+/// A local database failure, a busy one included, comes back as the error:
+/// the moves are recorded, and the caller tries the sync again.
 pub async fn sync_snoozes(
     store: &Store,
     session: &mut Session,
     listener: &dyn EventListener,
     account: AccountId,
     now: i64,
+    config: SyncConfig,
 ) -> Result<SnoozeReport, SyncError> {
     let work: Vec<Snooze> = store
         .list_snoozes(Some(account))?
         .into_iter()
         .filter(|s| s.state != SnoozeState::Snoozed && s.next_attempt_at <= now)
         .collect();
-    sync_snooze_rows(store, session, listener, now, work).await
+    let (report, landed) = move_rows(store, session, listener, now, work).await?;
+    for folder in landed {
+        let mut syncer = FolderSyncer::new(store, session, listener, account, config);
+        if let Err(e) = Box::pin(syncer.sync_changes(folder)).await {
+            tracing::warn!(folder = folder.0, kind = ?e.kind(), "sync after a snooze move failed");
+            match e.kind() {
+                SyncErrorKind::Storage => return Err(e),
+                SyncErrorKind::NotFound
+                | SyncErrorKind::MessageGone
+                | SyncErrorKind::FolderReset => {}
+                _ => break,
+            }
+        }
+    }
+    Ok(report)
 }
 
-/// [`sync_snoozes`] on `work`, the rows as the caller read them. The fault
-/// table (#459) reads them, lets the user change one, then hands the old
-/// copy here: the race between a sync's read and its writes.
+/// [`sync_snoozes`] on `work`, the rows as the caller read them, without
+/// the folder syncs after it. The fault table (#459) reads them, lets the
+/// user change one, then hands the old copy here: the race between a
+/// sync's read and its writes.
+#[cfg(test)]
 pub(crate) async fn sync_snooze_rows(
     store: &Store,
     session: &mut Session,
@@ -159,9 +187,23 @@ pub(crate) async fn sync_snooze_rows(
     now: i64,
     work: Vec<Snooze>,
 ) -> Result<SnoozeReport, SyncError> {
+    Ok(move_rows(store, session, listener, now, work).await?.0)
+}
+
+/// Carries out `work`. Returns the report and the folders a finished move
+/// landed in, each once (#1387); none after a failure that may pass, which
+/// ends the run on a connection that's likely gone.
+async fn move_rows(
+    store: &Store,
+    session: &mut Session,
+    listener: &dyn EventListener,
+    now: i64,
+    work: Vec<Snooze>,
+) -> Result<(SnoozeReport, Vec<FolderId>), SyncError> {
     let mut report = SnoozeReport::default();
+    let mut landed: Vec<FolderId> = Vec::new();
     if work.is_empty() {
-        return Ok(report);
+        return Ok((report, landed));
     }
     for (index, s) in work.iter().enumerate() {
         if s.state == SnoozeState::Snoozed {
@@ -225,9 +267,25 @@ pub(crate) async fn sync_snooze_rows(
                         .get_snooze_by_id(s.id)?
                         .is_none_or(|now| now.seen() != cur.seen()) => {}
             Ok(Some(changed)) => {
-                match s.state {
-                    SnoozeState::ToSnooze => report.snoozed += 1,
-                    _ => report.woken += 1,
+                // Where the message is now on the server; its row there
+                // comes with that folder's sync (#1387).
+                let into = match s.state {
+                    SnoozeState::ToSnooze => {
+                        report.snoozed += 1;
+                        // The move is done: a failed lookup only skips
+                        // the sync after it, as for a wake (#1417 review).
+                        snoozed_folder(store, s.account_id)
+                            .ok()
+                            .flatten()
+                            .map(|f| f.id)
+                    }
+                    _ => {
+                        report.woken += 1;
+                        wake_destination(store, &cur).ok().map(|f| f.id)
+                    }
+                };
+                if let Some(folder) = into.filter(|f| !landed.contains(f)) {
+                    landed.push(folder);
                 }
                 for folder_id in changed {
                     listener.on_event(CoreEvent::MessagesChanged { folder_id });
@@ -252,6 +310,7 @@ pub(crate) async fn sync_snooze_rows(
                 report.remaining = report
                     .remaining
                     .saturating_add(work.len().saturating_sub(index));
+                landed.clear();
                 break;
             }
             Err(_) if cur.step == STEP_ROLLBACK => {
@@ -300,7 +359,7 @@ pub(crate) async fn sync_snooze_rows(
             }
         }
     }
-    Ok(report)
+    Ok((report, landed))
 }
 
 #[cfg(test)]
@@ -878,6 +937,33 @@ async fn unsnooze_copy(
     Ok(())
 }
 
+/// Whether `s`'s message is back where a wake puts it: a visible copy on
+/// this device in a folder that isn't Snoozed, Trash, Junk or All Mail
+/// (another install may have woken it into a folder this one doesn't know
+/// as its original), else live in its wake destination on the server. An
+/// empty Snoozed with no move of this install's then means another install
+/// woke it; neither means the user moved or deleted it out of Snoozed
+/// elsewhere (#1417 review). Any failure, a refused SELECT included (it
+/// carries no response code to tell a gone folder from a passing one),
+/// comes back as the error, so the wake is tried again rather than taken
+/// as gone.
+async fn back_in_destination(
+    store: &Store,
+    session: &mut Session,
+    s: &Snooze,
+) -> Result<bool, ChangeError> {
+    if store
+        .has_copy_outside_snoozed(s.account_id, &s.message_id_header)
+        .map_err(store_err)?
+    {
+        return Ok(true);
+    }
+    let dest = wake_destination(store, s)?;
+    session.select(&dest.details.remote_name).await?;
+    let found = session.uid_search_message_id(&s.message_id_header).await?;
+    Ok(!live_uids(session, found).await?.is_empty())
+}
+
 /// Where a wake puts the message back: its original folder, else the Inbox.
 fn wake_destination(store: &Store, s: &Snooze) -> Result<Folder, ChangeError> {
     let folders = store.list_folders(s.account_id).map_err(store_err)?;
@@ -1092,7 +1178,21 @@ async fn wake_one(
         // empty Snoozed with no step of ours means another install woke it,
         // or the user moved it, and its copy isn't ours to change. At step
         // 1 `unsnooze_copy` leaves \Seen alone (#450).
-        if s.target_uidnext.is_some() && s.step >= STEP_COPY_STARTED {
+        let ours = s.target_uidnext.is_some() && s.step >= STEP_COPY_STARTED;
+        // Not ours and not back in its destination: the user moved or
+        // deleted it out of Snoozed, so no "back from snooze" notice is
+        // delivered for it again (#1417 review).
+        let gone = !ours && !Box::pin(back_in_destination(store, session, s)).await?;
+        if gone {
+            if !store
+                .delete_gone_snooze_if(&s.seen(), local)
+                .map_err(store_err)?
+            {
+                return Ok(Vec::new());
+            }
+            return Ok(changed);
+        }
+        if ours {
             best_effort(s, strip_original_keywords(session, s, &snoozed).await)?;
             if !flagged.is_empty() && session.supports_uid_expunge() {
                 session.select(&snoozed.details.remote_name).await?;

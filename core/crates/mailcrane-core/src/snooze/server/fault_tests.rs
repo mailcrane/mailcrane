@@ -264,6 +264,7 @@ async fn push(imap: &FakeImap, store: &Store, account: AccountId, now: i64) {
         &Quiet,
         account,
         now,
+        SyncConfig::default(),
     ))
     .await;
     session.logout().await;

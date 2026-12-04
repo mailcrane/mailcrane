@@ -13,10 +13,12 @@ cargo xtask dev-mail --new-mail-every 60   # also deliver a new message every 60
 
 It prints the account settings and keeps running until you press Ctrl+C.
 
+It serves two users, each with a mailbox of their own, on the same ports (#1403). `test@example.org` has the fixtures. `test2@example.org` starts with one message, "Welcome to the second dev account", so you can tell the two Inboxes apart. Add one or both, for checks that need two accounts (unified inbox, switching accounts, removing one of two).
+
 | Setting | Value |
 |---|---|
-| Email and user name | `test@example.org` |
-| Password | `password` |
+| Email and user name | `test@example.org` or `test2@example.org` (type it exactly as shown: the user name is case-sensitive) |
+| Password | `password` (both users) |
 | IMAP server | `127.0.0.1`, port `1993` (SSL/TLS) or `1143` (STARTTLS) |
 | SMTP server | `127.0.0.1`, port `1465` (SSL/TLS) or `1587` (STARTTLS) |
 
@@ -24,7 +26,7 @@ It prints the account settings and keeps running until you press Ctrl+C.
 
 Don't use `10.0.2.2`, the emulator's usual name for your computer. On API 37 the app's connections to it never arrive (#404), though `adb shell` can reach it. The cause isn't known yet.
 
-Mail sent to `test@example.org` arrives in its Inbox, so you can test sending to yourself. Mail to any other address is accepted and dropped. Nothing ever leaves your machine.
+Mail sent to `test@example.org` or `test2@example.org` arrives in that user's Inbox (a message to both arrives in both, as separate copies), so you can test sending to yourself or to the other account. Mail to any other address is accepted and dropped. With `--new-mail-every`, each user gets a new message at every interval: "Test message n" for `test@example.org`, "Dev Mail 2 · n" for `test2@example.org`. Nothing ever leaves your machine.
 
 ## Trusting its certificate (once per emulator)
 
@@ -42,6 +44,6 @@ The emulator remembers the CA, so you only do this once per emulator. The certif
 
 ## What it can't do
 
-- One account, password sign-in only (no OAuth).
+- Two accounts, password sign-in only (no OAuth).
 - The servers are the test fakes in `mailcrane-testkit`, so they support what the app's tests need, not every IMAP extension.
-- State is in memory: stopping the server forgets moves, flags and sent mail. The next run starts from the fixtures again, with a new UIDVALIDITY, so the app drops what it synced and fetches the Inbox afresh.
+- State is in memory: stopping the server forgets moves, flags and sent mail. The next run starts from the fixtures (and the second user's welcome message) again, with a new UIDVALIDITY for both users, so the app drops what it synced and fetches the Inbox afresh.

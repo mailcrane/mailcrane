@@ -48,20 +48,37 @@ class MailNotifier
             return manager.areNotificationsEnabled()
         }
 
+        /**
+         * Posts [mail] and returns what it handled, to acknowledge: all of it when notifications aren't
+         * allowed (deliberately skipped), else what was posted before a revoked permission stopped it.
+         */
         fun post(
             mail: List<NewMailNotification>,
             hideContent: Boolean,
-        ) {
-            if (mail.isEmpty() || !allowed()) return
+        ): List<NewMailNotification> {
+            if (mail.isEmpty() || !allowed()) return mail
+            val posted = mutableListOf<NewMailNotification>()
             for ((account, messages) in mail.groupBy { it.accountId }) {
                 val email = messages.first().accountEmail
                 val channel = ensureChannel(account, email)
                 val group = groupKey(account)
+                var postedHere = 0
+                var stopped = false
                 for (m in messages) {
-                    notify(notificationId(m.messageId), build(m, channel, group, hideContent))
+                    if (!notify(notificationId(m.messageId), build(m, channel, group, hideContent))) {
+                        stopped = true
+                        break
+                    }
+                    posted += m
+                    postedHere++
                 }
-                notify(summaryId(account), summary(account, email, channel, group, hideContent))
+                // What was posted before a stop still gets its group's summary (#1417 review).
+                if (postedHere > 0) {
+                    notify(summaryId(account), summary(account, email, channel, group, hideContent))
+                }
+                if (stopped) return posted
             }
+            return posted
         }
 
         /** Removes the message's notification (after a notification action, or when it's opened). */
@@ -195,17 +212,18 @@ class MailNotifier
             email: String,
         ): String = ensureChannel(context, account, email)
 
+        /** Posts [notification]; false if the permission was revoked between the check and now. */
         @Suppress("MissingPermission") // allowed() is checked before every post
         private fun notify(
             id: Int,
             notification: android.app.Notification,
-        ) {
+        ): Boolean =
             try {
                 manager.notify(id, notification)
+                true
             } catch (_: SecurityException) {
-                // The permission was revoked between the check and now.
+                false
             }
-        }
 
         companion object {
             const val ACTION_ARCHIVE = "app.mailcrane.notify.ARCHIVE"

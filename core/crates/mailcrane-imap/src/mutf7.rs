@@ -120,6 +120,15 @@ mod tests {
     }
 
     #[test]
+    fn bidi_and_control_characters_decode_as_they_are() {
+        // Kept, so the name still round-trips to the server; the apps get it
+        // without them (`folder_name_line` in mailcrane-ffi, #1397).
+        assert_eq!(decode("&IC4-XOBNI").as_deref(), Ok("\u{202E}XOBNI"));
+        assert_eq!(encode("\u{202E}XOBNI"), "&IC4-XOBNI");
+        assert_eq!(decode("a&AAk-b").as_deref(), Ok("a\tb"));
+    }
+
+    #[test]
     fn invalid_names_are_errors() {
         for bad in [
             "&",         // unterminated

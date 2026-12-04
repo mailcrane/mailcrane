@@ -208,7 +208,7 @@
     <string name="folders_delete_explain">The folder and every message in it are deleted from the server too. This can’t be undone. Rules that move mail into it stop doing so.</string>
     <string name="folders_error_empty">Enter a name.</string>
     <string name="folders_error_too_long">The name is too long (at most 100 characters).</string>
-    <string name="folders_error_bad_character" formatted="false">The name can’t contain %, * or control characters.</string>
+    <string name="folders_error_bad_character" formatted="false">The name can’t contain %, *, or hidden or control characters.</string>
     <string name="folders_error_separator">The name can’t contain “%1$s”: this server uses it to separate folder levels.</string>
     <string name="folders_error_reserved">That name is reserved. Choose another.</string>
     <string name="folders_error_system">Standard folders, and folders that contain them, can’t be changed.</string>

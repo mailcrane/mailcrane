@@ -89,19 +89,9 @@ pub fn run_on_existing(
     listener: &dyn EventListener,
 ) -> Result<RulesReport, StoreError> {
     let mut report = RulesReport::default();
-    let Some(rule) = store.get_rule(rule)? else {
+    let Some(rule) = rule_for_folder(store, rule, folder)? else {
         return Ok(report);
     };
-    let Some(f) = store.get_folder(folder)? else {
-        return Ok(report);
-    };
-    if rule
-        .rule
-        .account_id
-        .is_some_and(|a| a != f.details.account_id)
-    {
-        return Ok(report);
-    }
     let rules = [rule];
     for (header, list_id) in store.folder_messages_with_list_id(folder)? {
         report.checked += 1;
@@ -121,6 +111,53 @@ pub fn run_on_existing(
         }
     }
     Ok(report)
+}
+
+/// How many messages now in `folder` the rule matches, enabled or not: what
+/// [`run_on_existing`] would look at and match, so the app can ask before a
+/// run (#1369). Counts matches, not changes (a Mark read rule matches
+/// messages already read). Writes nothing. 0 for a rule or folder that
+/// doesn't exist, or a rule tied to another account.
+pub fn count_matches_on_existing(
+    store: &Store,
+    rule: RuleId,
+    folder: FolderId,
+    now: i64,
+) -> Result<u32, StoreError> {
+    let Some(rule) = rule_for_folder(store, rule, folder)? else {
+        return Ok(0);
+    };
+    let mut count = 0u32;
+    for (header, list_id) in store.folder_messages_with_list_id(folder)? {
+        let facts = MessageFacts::new(&header, list_id.as_deref(), now, false);
+        if evaluate(&rule.rule, &facts) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// The rule, if it and `folder` exist and the rule may run there (it is for
+/// every account or for the folder's).
+fn rule_for_folder(
+    store: &Store,
+    rule: RuleId,
+    folder: FolderId,
+) -> Result<Option<Rule>, StoreError> {
+    let Some(rule) = store.get_rule(rule)? else {
+        return Ok(None);
+    };
+    let Some(f) = store.get_folder(folder)? else {
+        return Ok(None);
+    };
+    if rule
+        .rule
+        .account_id
+        .is_some_and(|a| a != f.details.account_id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(rule))
 }
 
 /// Whether `folder` is a virtual folder (#390), which nothing moves into.

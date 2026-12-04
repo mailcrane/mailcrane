@@ -97,6 +97,28 @@ private class FakeMailbox : MailboxCore {
     override val events = MutableSharedFlow<CoreEvent>()
     val synced = mutableListOf<Long>()
 
+    /** What [countRuleMatches] answers, and the calls it and [runRuleOnExisting] got (#1369). */
+    var matches = 50
+    val counted = mutableListOf<Pair<Long, Long>>()
+    val ran = mutableListOf<Pair<Long, Long>>()
+
+    override suspend fun countRuleMatches(
+        ruleId: Long,
+        folderId: Long,
+    ): Int {
+        counted += ruleId to folderId
+        return matches
+    }
+
+    override suspend fun runRuleOnExisting(
+        ruleId: Long,
+        folderId: Long,
+        accountId: Long,
+    ): Int {
+        ran += ruleId to folderId
+        return matches
+    }
+
     override suspend fun listMessages(
         folderId: Long,
         offset: Int,
@@ -152,6 +174,68 @@ class RulesViewModelTest {
 
     @After
     fun tearDown() = Dispatchers.resetMain()
+
+    @Test
+    fun runOnTheInboxAsksWithTheCountBeforeAnythingRuns() =
+        runTest {
+            // #1369: "Run on the inbox now" counts first and runs only once the user confirms.
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(1)
+            assertEquals(RunConfirm(ruleId = 1, folderId = 10, ruleName = "Rule 1", count = 50), vm.runConfirm.value)
+            assertEquals(listOf(1L to 10L), mailbox.counted)
+            assertTrue("nothing runs before the confirm", mailbox.ran.isEmpty())
+            // A second tap while the dialog shows neither counts again nor stacks a dialog.
+            vm.previewRunOnInbox(1)
+            assertEquals(1, mailbox.counted.size)
+            vm.confirmRun()
+            assertEquals(listOf(1L to 10L), mailbox.ran)
+            assertNull(vm.runConfirm.value)
+            assertEquals(R.plurals.rules_ran to 50, vm.results.first())
+            // A confirm with nothing waiting (a double tap on Run) runs nothing more.
+            vm.confirmRun()
+            assertEquals(1, mailbox.ran.size)
+        }
+
+    @Test
+    fun cancellingTheRunChangesNothing() =
+        runTest {
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(2)
+            assertNotNull(vm.runConfirm.value)
+            vm.cancelRun()
+            assertNull(vm.runConfirm.value)
+            vm.confirmRun()
+            assertTrue(mailbox.ran.isEmpty())
+        }
+
+    /** #1369 review: leaving Rules with the question open doesn't ask it again on a later visit. */
+    @Test
+    fun leavingTheScreenDropsTheQuestion() =
+        runTest {
+            val mailbox = FakeMailbox()
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.screenAttached(true)
+            vm.previewRunOnInbox(2)
+            assertNotNull(vm.runConfirm.value)
+            vm.screenAttached(false)
+            vm.screenAttached(true)
+            assertNull(vm.runConfirm.value)
+            vm.confirmRun()
+            assertTrue(mailbox.ran.isEmpty())
+        }
+
+    @Test
+    fun aRuleMatchingNothingSaysSoWithoutAsking() =
+        runTest {
+            val mailbox = FakeMailbox().apply { matches = 0 }
+            val vm = RulesViewModel(FakeRules(), mailbox, 7)
+            vm.previewRunOnInbox(1)
+            assertNull(vm.runConfirm.value)
+            assertEquals(R.string.rules_run_none to -1, vm.results.first())
+            assertTrue(mailbox.ran.isEmpty())
+        }
 
     @Test
     fun aRemovedFolderShowsUpInTheOpenRulesScreen() =

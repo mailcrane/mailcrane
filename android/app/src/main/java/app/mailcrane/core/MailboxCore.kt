@@ -151,6 +151,12 @@ interface MailboxCore {
     suspend fun wakeDueSnoozes(): List<WokenMessage> = emptyList()
 
     /**
+     * [wakeDueSnoozes] without starting the app's own replay of the woken accounts: for a caller that
+     * replays them itself and retries ([app.mailcrane.work.SnoozeWorker]), so each is replayed once.
+     */
+    suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> = wakeDueSnoozes()
+
+    /**
      * Acknowledges "back from snooze" notices ([WokenMessage.noticeId]) once they are posted, or
      * deliberately not: [wakeDueSnoozes] doesn't return them again. @throws SnoozeFailure
      */
@@ -176,6 +182,15 @@ interface MailboxCore {
         ruleId: Long,
         folderId: Long,
         accountId: Long,
+    ): Int = 0
+
+    /**
+     * How many messages now in [folderId] the rule matches, so the app can ask before [runRuleOnExisting]
+     * (#1369). Changes nothing. @throws RulesFailure
+     */
+    suspend fun countRuleMatches(
+        ruleId: Long,
+        folderId: Long,
     ): Int = 0
 
     /** Conversations with messages in the folder, newest first (M4-02). */
@@ -206,6 +221,13 @@ interface MailboxCore {
 
     /** The next time a snoozed message wakes (Unix seconds), or null. @throws SnoozeFailure */
     suspend fun nextSnoozeWake(): Long? = null
+
+    /**
+     * Sends [accountId]'s queued actions (snoozes and wakes included) to the server now, once, and
+     * returns how many are left to retry; 1 when the sync failed. For [app.mailcrane.work.SnoozeWorker],
+     * which retries itself (#1387).
+     */
+    suspend fun replayActionsNow(accountId: Long): UInt = 0u
 }
 
 /** The folder id the apps use for the Unified Inbox, every account's inbox together (M4-01). */
@@ -425,9 +447,20 @@ class UniffiMailboxCore(
         return woken
     }
 
+    override suspend fun wakeDueSnoozesWithoutReplay(): List<WokenMessage> = withContext(io) { engine.wakeDueSnoozes() }
+
     override suspend fun ackWokenSnoozes(noticeIds: List<Long>) = withContext(io) { engine.ackWokenSnoozes(noticeIds) }
 
     override suspend fun nextSnoozeWake(): Long? = withContext(io) { engine.nextSnoozeWake() }
+
+    override suspend fun replayActionsNow(accountId: Long): UInt =
+        withContext(io) {
+            try {
+                engine.replayActions(accountId)
+            } catch (_: SyncFailure) {
+                1u
+            }
+        }
 
     override suspend fun listUnifiedInbox(
         offset: Int,
@@ -491,6 +524,11 @@ class UniffiMailboxCore(
         if (changed > 0) replaySoon(accountId)
         return changed
     }
+
+    override suspend fun countRuleMatches(
+        ruleId: Long,
+        folderId: Long,
+    ): Int = withContext(io) { engine.countRuleMatches(ruleId, folderId).toInt() }
 
     override suspend fun listThreads(
         folderId: Long,

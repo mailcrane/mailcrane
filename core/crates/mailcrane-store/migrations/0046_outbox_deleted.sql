@@ -1,4 +1,4 @@
--- Schema v45: Undo for Outbox Delete (#1364).
+-- Schema v46: Undo for Outbox Delete (#1364).
 --
 -- Delete moves the message here, every column and its id unchanged, in one
 -- transaction, and Undo moves it back. A row here is in no outbox query, so

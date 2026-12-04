@@ -516,10 +516,70 @@ async fn many_header_responses_are_taken_once_quickly() {
     assert_eq!(got.messages.len(), 99_990);
     assert_eq!(
         got.messages.first().and_then(|m| m.size),
-        None,
-        "first copy wins"
+        Some(9),
+        "the repeat fills what the first copy lacked (#1396)"
     );
     assert!(got.messages.iter().all(|m| m.uid != Some(100_000)));
+}
+
+// ---- #1396: one message answered in several FETCH responses -------------
+
+const FULL_42: &str = "* 12 FETCH (UID 42 FLAGS () INTERNALDATE \"24-Nov-2026 10:46:51 +0000\" \
+     RFC822.SIZE 120 ENVELOPE (\"Wed, 24 Nov 2026 10:46:51 +0000\" \"Hi\" \
+     ((\"A\" NIL \"a\" \"example.org\")) NIL NIL ((NIL NIL \"b\" \"example.net\")) \
+     NIL NIL NIL \"<1@example.org>\"))\r\n";
+const FLAGS_42: &str = "* 12 FETCH (UID 42 MODSEQ (7) FLAGS (\\Seen))\r\n";
+
+async fn fetch_42(first: &str, second: &str) -> crate::parser::FetchData {
+    let (mut session, _) = Script::new()
+        .text(first)
+        .text(second)
+        .text("A0001 OK done\r\n")
+        .session();
+    let got = session.uid_fetch_headers(&[42]).await.expect("fetched");
+    assert!(got.skipped.is_empty());
+    let [only] = <[_; 1]>::try_from(got.messages).expect("one message");
+    only
+}
+
+#[tokio::test]
+async fn a_flag_update_before_the_full_answer_keeps_the_message() {
+    let m = fetch_42(FLAGS_42, FULL_42).await;
+    assert_eq!(
+        m.envelope.as_ref().map(|e| e.message_id.is_some()),
+        Some(true)
+    );
+    assert_eq!(m.size, Some(120));
+    assert!(m.internal_date.is_some());
+    // The full answer came last: its FLAGS are the newest, and the MODSEQ
+    // that went with the old flags goes with them.
+    assert_eq!(m.flags.as_deref(), Some(&[][..]));
+    assert_eq!(m.modseq, None);
+}
+
+#[tokio::test]
+async fn a_repeat_cannot_change_a_message_already_taken() {
+    let other = "* 12 FETCH (UID 42 RFC822.SIZE 999 ENVELOPE (NIL \"Spoof\" \
+         ((\"M\" NIL \"m\" \"example.com\")) NIL NIL NIL NIL NIL NIL NIL) \
+         BODY[HEADER.FIELDS (LIST-ID)] {12}\r\nList-Id: x\r\n)\r\n";
+    let m = fetch_42(FULL_42, other).await;
+    assert_eq!(m.size, Some(120));
+    let envelope = m.envelope.expect("envelope");
+    assert_eq!(envelope.subject.as_deref(), Some(&b"Hi"[..]));
+    assert_eq!(
+        envelope.message_id.as_deref(),
+        Some(&b"<1@example.org>"[..])
+    );
+    assert_eq!(m.header_fields.as_deref(), Some(&b"List-Id: x\r\n"[..]));
+}
+
+#[tokio::test]
+async fn a_flag_update_after_the_full_answer_updates_its_flags() {
+    let m = fetch_42(FULL_42, FLAGS_42).await;
+    assert!(m.envelope.is_some());
+    assert_eq!(m.size, Some(120));
+    assert_eq!(m.flags, Some(vec!["\\Seen".to_owned()]));
+    assert_eq!(m.modseq, Some(7));
 }
 
 // ---- #1287: braces at the end of status text ---------------------------
@@ -552,4 +612,120 @@ async fn status_lines_ending_in_braces_frame_alone() {
         conn.read_response().await,
         Ok(Response::Untagged(Untagged::Exists(1)))
     ));
+}
+
+// ---- #1395: reading past an over-limit answer is linear and yields ------
+
+/// Limits whose frame cap (`max_literal` + `max_line`) is about 4 MiB.
+const SKIP_LIMITS: Limits = Limits {
+    max_line: 1024,
+    max_literal: 4 * 1024 * 1024,
+    max_command_bytes: 128 * 1024 * 1024,
+};
+
+/// `* 1 FETCH (A ` and then `unit` repeated until `total` bytes, closed by
+/// `)`: one response past `SKIP_LIMITS`' frame cap, all of it continuation
+/// lines after literals.
+fn past_the_frame_cap(first: &str, unit: &str, total: usize) -> Script {
+    let mut bytes = format!("* 1 FETCH (A {first}").into_bytes();
+    bytes.extend(unit.repeat(total / unit.len() + 1).into_bytes());
+    bytes.extend_from_slice(b")\r\n");
+    let mut script = Script::new();
+    script.parts.push_back(Part::Bytes(bytes, 0));
+    script
+}
+
+/// Runs `script` on its own thread: NOOP, then NOOP again. Gives the two
+/// results and whether the session was poisoned in between, or `None` if it
+/// took over 30 s (a skip that never yields can't be stopped by a tokio
+/// timeout, so the test waits on a channel instead). A linear skip takes
+/// well under a second even in a debug build; the old one took hours.
+#[allow(clippy::type_complexity)]
+fn two_noops_in_time(
+    script: Script,
+    limits: Limits,
+) -> Option<(Result<(), ImapError>, bool, Result<(), ImapError>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let out = runtime.block_on(async {
+            let (mut session, _) = script.session_with(limits);
+            let first = session.noop().await;
+            let poisoned = session.is_poisoned();
+            (first, poisoned, session.noop().await)
+        });
+        let _ = tx.send(out);
+    });
+    rx.recv_timeout(Duration::from_secs(30)).ok()
+}
+
+#[test]
+fn millions_of_empty_literals_past_the_cap_are_read_past_quickly() {
+    // About 840,000 five-byte lines, all buffered by the framer before it
+    // gives up: dropping each off the front of the buffer took hours.
+    let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 4 * 1024 * 1024 + 4096)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n");
+    let (first, poisoned, second) = two_noops_in_time(script, SKIP_LIMITS).expect("done in time");
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(!poisoned, "read past, in step");
+    assert!(second.is_ok(), "{second:?}");
+}
+
+#[test]
+fn one_byte_literals_past_the_cap_are_read_past_quickly() {
+    // `{1}\r\nX {1}\r\nX ...`: the literals' bytes are stepped over too.
+    let script = past_the_frame_cap("{1}\r\n", "X {1}\r\n", 4 * 1024 * 1024 + 4096)
+        .text("A0001 OK done\r\n")
+        .text("A0002 OK done\r\n");
+    let (first, poisoned, second) = two_noops_in_time(script, SKIP_LIMITS).expect("done in time");
+    assert!(
+        matches!(first, Err(ImapError::ResponseTooLarge)),
+        "{first:?}"
+    );
+    assert!(!poisoned, "read past, in step");
+    assert!(second.is_ok(), "{second:?}");
+}
+
+#[test]
+fn reading_past_an_answer_yields_to_the_runtime() {
+    use std::future::Future;
+    let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 100_000 * 5).text("A0001 OK done\r\n");
+    let mut conn = Connection::new(Box::new(script), SKIP_LIMITS);
+    let mut skip = Box::pin(conn.skip_to_tagged("A0001"));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut pending = 0usize;
+    // `Script` never returns Pending, so each Pending is a yield.
+    let result = loop {
+        match skip.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => break result,
+            Poll::Pending => pending += 1,
+        }
+    };
+    assert!(result.is_ok(), "{result:?}");
+    assert!(pending > 0, "yielded");
+}
+
+#[tokio::test]
+async fn reading_past_a_buffered_answer_moves_little() {
+    // The framer gives up with a frame cap's worth buffered; the skip must
+    // not move what's left of it at every yield (#1395 review).
+    let script = past_the_frame_cap("{0}\r\n", "{0}\r\n", 8 << 20).text("A0001 OK done\r\n");
+    let mut conn = Connection::new(Box::new(script), SKIP_LIMITS);
+    let framed = conn.read_response_unnoted().await;
+    assert!(
+        matches!(framed, Err(ImapError::ResponseTooLarge)),
+        "{framed:?}"
+    );
+    assert!(conn.has_buffered());
+    conn.skip_to_tagged("A0001").await.expect("in step");
+    // Less than a line per read; moving the rest at each yield was
+    // hundreds of MiB here.
+    assert!(conn.skip_moved < 1 << 20, "moved {}", conn.skip_moved);
 }

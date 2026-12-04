@@ -1016,6 +1016,164 @@ mod suite {
         );
         server.shutdown().await;
     }
+
+    /// Two users on one server (#1403): a user named with `user` and one
+    /// added with `account`, each with a mailbox of their own.
+    async fn two_user_server() -> (FakeImap, crate::Mailbox) {
+        let second = crate::Mailbox::new(&[("INBOX", Vec::new()), ("Archive", Vec::new())]);
+        let server = FakeImap::builder()
+            .user("a@example.org", "p")
+            .folder(
+                "INBOX",
+                vec![b"From: x@example.com\r\nSubject: A\r\n\r\nA".to_vec()],
+            )
+            .account("b@example.org", "q", second.clone())
+            .start()
+            .await
+            .expect("server starts");
+        (server, second)
+    }
+
+    /// Opens a session and logs in; returns it with the tagged LOGIN reply.
+    async fn imap_login(
+        server: &FakeImap,
+        user: &str,
+        pass: &str,
+    ) -> (tokio_rustls::client::TlsStream<TcpStream>, String) {
+        let mut stream = open_tls(server.addr(), server.root_cert_der()).await;
+        let _ = imap_read_line(&mut stream).await;
+        let reply = imap_exchange(
+            &mut stream,
+            "l1",
+            format!("l1 LOGIN {user} {pass}\r\n").as_bytes(),
+        )
+        .await;
+        (stream, reply)
+    }
+
+    /// #1403: each user logs in to their own mailbox; what one appends or
+    /// flags the other never sees; a wrong password, an unknown user and a
+    /// second login are refused.
+    #[tokio::test]
+    async fn a_second_account_has_its_own_mailbox() {
+        let (server, second) = two_user_server().await;
+        let (mut a, reply) = imap_login(&server, "a@example.org", "p").await;
+        assert!(reply.starts_with("l1 OK"), "{reply}");
+        let (mut b, reply) = imap_login(&server, "b@example.org", "q").await;
+        assert!(reply.starts_with("l1 OK"), "{reply}");
+        assert_eq!(server.mailbox().live_connections().await, 1);
+        assert_eq!(
+            second.live_connections().await,
+            1,
+            "counted where it logged in"
+        );
+
+        let selected = imap_exchange(&mut a, "s1", b"s1 SELECT INBOX\r\n").await;
+        assert!(selected.contains("* 1 EXISTS\r\n"), "{selected}");
+        let selected = imap_exchange(&mut b, "s1", b"s1 SELECT INBOX\r\n").await;
+        assert!(selected.contains("* 0 EXISTS\r\n"), "{selected}");
+
+        let raw = b"From: y@example.com\r\nSubject: B\r\n\r\nB";
+        b.write_all(format!("p1 APPEND INBOX {{{}}}\r\n", raw.len()).as_bytes())
+            .await
+            .expect("append");
+        assert!(imap_read_line(&mut b).await.starts_with('+'));
+        let appended = imap_exchange(&mut b, "p1", &[&raw[..], b"\r\n"].concat()).await;
+        assert!(appended.contains("p1 OK"), "{appended}");
+        assert_eq!(second.messages("INBOX").await.len(), 1);
+        assert_eq!(server.mailbox().messages("INBOX").await.len(), 1);
+        let flagged = imap_exchange(&mut b, "f1", b"f1 UID STORE 1 +FLAGS (\\Flagged)\r\n").await;
+        assert!(flagged.contains("f1 OK"), "{flagged}");
+        assert!(second.messages("INBOX").await[0]
+            .flags
+            .contains(&"\\Flagged".to_owned()));
+        assert!(server.mailbox().messages("INBOX").await[0].flags.is_empty());
+        let moved = imap_exchange(&mut b, "m1", b"m1 UID MOVE 1 Archive\r\n").await;
+        assert!(moved.contains("m1 OK"), "{moved}");
+        assert_eq!(second.messages("Archive").await.len(), 1);
+        assert_eq!(server.mailbox().messages("INBOX").await.len(), 1);
+        let selected = imap_exchange(&mut a, "s2", b"s2 SELECT INBOX\r\n").await;
+        assert!(selected.contains("* 1 EXISTS\r\n"), "{selected}");
+
+        let again = imap_exchange(&mut b, "l2", b"l2 LOGIN a@example.org p\r\n").await;
+        assert!(again.starts_with("l2 BAD"), "{again}");
+        let (_, wrong) = imap_login(&server, "b@example.org", "p").await;
+        assert!(wrong.starts_with("l1 NO"), "{wrong}");
+        let (_, unknown) = imap_login(&server, "c@example.org", "q").await;
+        assert!(unknown.starts_with("l1 NO"), "{unknown}");
+        let (_, case) = imap_login(&server, "B@example.org", "q").await;
+        assert!(case.starts_with("l1 NO"), "exact match, as before: {case}");
+
+        assert!(server.mailbox_for("b@example.org").is_some());
+        assert!(server.mailbox_for("a@example.org").is_some());
+        assert!(server.mailbox_for("c@example.org").is_none());
+        server
+            .mailbox_for("b@example.org")
+            .expect("b")
+            .deliver("INBOX", b"From: z@example.com\r\n\r\nZ".to_vec())
+            .await;
+        assert_eq!(second.messages("INBOX").await.len(), 1, "the same mailbox");
+        server.shutdown().await;
+    }
+
+    /// #1403: `AUTHENTICATE PLAIN` picks the account the same way.
+    #[tokio::test]
+    async fn authenticate_plain_picks_the_second_account() {
+        let (server, second) = two_user_server().await;
+        let mut stream = open_tls(server.addr(), server.root_cert_der()).await;
+        let _ = imap_read_line(&mut stream).await;
+        stream
+            .write_all(b"a1 AUTHENTICATE PLAIN\r\n")
+            .await
+            .expect("authenticate");
+        assert!(imap_read_line(&mut stream).await.starts_with('+'));
+        // "\0b@example.org\0q"
+        let reply = imap_exchange(&mut stream, "a1", b"AGJAZXhhbXBsZS5vcmcAcQ==\r\n").await;
+        assert!(reply.starts_with("a1 OK"), "{reply}");
+        assert_eq!(second.live_connections().await, 1);
+        let selected = imap_exchange(&mut stream, "s1", b"s1 SELECT INBOX\r\n").await;
+        assert!(selected.contains("* 0 EXISTS\r\n"), "{selected}");
+        server.shutdown().await;
+    }
+
+    /// #1403: mail delivered to the second user wakes only their IDLE, and
+    /// a session dropped mid-IDLE ends on their mailbox.
+    #[tokio::test]
+    async fn idle_wakes_only_the_users_own_session() {
+        let (server, second) = two_user_server().await;
+        let (mut a, _) = imap_login(&server, "a@example.org", "p").await;
+        let (mut b, _) = imap_login(&server, "b@example.org", "q").await;
+        for stream in [&mut a, &mut b] {
+            let _ = imap_exchange(stream, "s1", b"s1 SELECT INBOX\r\n").await;
+            stream.write_all(b"i1 IDLE\r\n").await.expect("idle");
+            assert!(imap_read_line(stream).await.contains("idling"));
+        }
+        second
+            .deliver("INBOX", b"From: z@example.com\r\n\r\nZ".to_vec())
+            .await;
+        let woken = tokio::time::timeout(Duration::from_secs(60), imap_read_line(&mut b))
+            .await
+            .expect("EXISTS pushed during IDLE");
+        assert_eq!(woken, "* 1 EXISTS\r\n");
+        assert_eq!(
+            imap_read_line_bounded(&mut a).await,
+            None,
+            "not user a's mail"
+        );
+
+        drop(b);
+        let mut ended = false;
+        for _ in 0..600 {
+            if second.live_connections().await == 0 {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ended, "the dropped session ended on user b's mailbox");
+        assert_eq!(server.mailbox().live_connections().await, 1);
+        server.shutdown().await;
+    }
 }
 
 /// #982: only bare LFs become CRLF; CRLF and 8-bit bytes are kept.

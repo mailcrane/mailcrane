@@ -444,6 +444,13 @@ impl Mailbox {
         inner.live_connections = inner.live_connections.saturating_add(1);
     }
 
+    /// A connection opened here logged in as another user, whose mailbox
+    /// counts it from now on (#1403).
+    pub(crate) async fn connection_moved_away(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.live_connections = inner.live_connections.saturating_sub(1);
+    }
+
     /// Adds `flag` for connection `conn`'s session only, to the messages of
     /// `folder` that `selected` picks and don't have it (#1112).
     pub(crate) async fn store_session_keyword(

@@ -147,10 +147,40 @@ impl From<RuleAction> for RuleActionInfo {
     }
 }
 
+/// A typed rule name as stored (#1399): without bidi controls or invisible
+/// characters, except a joiner inside a word
+/// ([`mailcrane_core::folder_admin::joiner_in_word`]), with every other
+/// control or blank as a space, trimmed, on one line.
+fn rule_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let at = |j: Option<usize>| j.and_then(|j| chars.get(j)).copied();
+    let kept: String = chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            let hidden = mailcrane_mime::is_bidi_control(c) || mailcrane_mime::is_invisible(c);
+            !hidden
+                || mailcrane_core::folder_admin::joiner_in_word(
+                    at(i.checked_sub(1)),
+                    c,
+                    at(i.checked_add(1)),
+                )
+        })
+        .map(|(_, &c)| {
+            if c.is_control() || (c.is_whitespace() && c != '\u{3000}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    crate::messages::one_line(kept.trim()).trim().to_owned()
+}
+
 fn to_store(input: &RuleInput) -> Result<NewRule, RulesFailure> {
     let rule = NewRule {
         account_id: input.account_id.map(AccountId),
-        name: crate::messages::one_line(input.name.trim()),
+        name: rule_name(&input.name),
         enabled: input.enabled,
         match_all: input.match_all,
         stop_processing: input.stop_processing,
@@ -207,7 +237,9 @@ pub fn list_rules(db_path: String) -> Result<Vec<RuleInfo>, RulesFailure> {
                     .map(RuleActionInfo::from)
                     .collect(),
             },
-            missing_folder: r.missing_folder.map(|n| crate::messages::one_line(&n)),
+            missing_folder: r
+                .missing_folder
+                .map(|n| crate::folders::folder_name_line(&n)),
         })
         .collect())
 }
@@ -407,12 +439,103 @@ impl SyncEngine {
         .map_err(|_| RulesFailure::Storage)?;
         Ok(u32::try_from(report.matched).unwrap_or(u32::MAX))
     }
+
+    /// How many messages now in `folder_id` the rule matches, so the app
+    /// can ask before `run_rule_on_existing` (#1369). Writes nothing. 0 for
+    /// a rule or folder that is gone, or a rule tied to another account.
+    pub fn count_rule_matches(&self, rule_id: i64, folder_id: i64) -> Result<u32, RulesFailure> {
+        let store = self.open_store().map_err(|_| RulesFailure::Storage)?;
+        rules::count_matches_on_existing(&store, RuleId(rule_id), FolderId(folder_id), now())
+            .map_err(|_| RulesFailure::Storage)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mailcrane_store::{NewAccount, Security};
+    use crate::sync::{CoreEvent, CoreEventListener};
+    use mailcrane_store::{Flags, NewAccount, NewFolder, NewMessageHeader, Security};
+
+    struct Quiet;
+    impl CoreEventListener for Quiet {
+        fn on_event(&self, _event: CoreEvent) {}
+    }
+
+    /// #1369: the count the app shows before a run agrees with what the run
+    /// then reports, and queues nothing.
+    #[test]
+    fn count_rule_matches_agrees_with_the_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let inbox = store
+            .upsert_folder(&NewFolder {
+                account_id: account,
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        for (uid, subject) in [(1, "Invoice 1"), (2, "Lunch"), (3, "Your invoice")] {
+            store
+                .upsert_message_header(&NewMessageHeader {
+                    folder_id: inbox,
+                    uid,
+                    message_id_header: Some(format!("m{uid}@example.net")),
+                    in_reply_to: None,
+                    references_json: "[]".into(),
+                    thread_id: None,
+                    subject: subject.into(),
+                    from_name: Some("Ana".into()),
+                    from_addr: Some("ana@example.net".into()),
+                    to_json: "[]".into(),
+                    cc_json: "[]".into(),
+                    date: 1_000,
+                    internal_date: 1_000,
+                    size: 100,
+                    flags: Flags::default(),
+                    keywords_json: "[]".into(),
+                    has_attachments: false,
+                    snippet: "Hello".into(),
+                })
+                .expect("message");
+        }
+        drop(store);
+        let rule = save_rule(path.clone(), None, input("Invoices")).expect("save");
+        let engine = SyncEngine::new(path.clone(), std::sync::Arc::new(Quiet));
+        let ops = || {
+            Store::open(&path)
+                .expect("store")
+                .count_pending_ops(account)
+                .expect("ops")
+        };
+
+        assert_eq!(engine.count_rule_matches(rule, inbox.0), Ok(2));
+        assert_eq!(ops(), 0, "counting queues nothing");
+        assert_eq!(engine.count_rule_matches(rule + 1000, inbox.0), Ok(0));
+        assert_eq!(engine.count_rule_matches(rule, inbox.0 + 1000), Ok(0));
+        assert_eq!(engine.run_rule_on_existing(rule, inbox.0), Ok(2));
+    }
 
     fn input(name: &str) -> RuleInput {
         RuleInput {
@@ -552,6 +675,88 @@ mod tests {
         // And when it's incomplete too (a name the core trims to nothing).
         r.name = "\u{85}".into();
         assert_eq!(save_rule(path, Some(id), r), Err(RulesFailure::RuleGone));
+    }
+
+    #[test]
+    fn a_rule_name_loses_bidi_and_invisible_characters() {
+        // #1399.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        drop(Store::open(&path).expect("store"));
+        save_rule(path.clone(), None, input("\u{202E}XOBNI")).expect("saved");
+        save_rule(path.clone(), None, input("Bills\u{200B}\u{2028}2026")).expect("saved");
+        let names: Vec<String> = list_rules(path.clone())
+            .expect("list")
+            .into_iter()
+            .map(|r| r.rule.name)
+            .collect();
+        assert_eq!(names, ["XOBNI", "Bills 2026"]);
+        // Nothing visible left is no name; blanks left at the ends go.
+        assert_eq!(
+            save_rule(path.clone(), None, input("\u{202E}\u{200B}")),
+            Err(RulesFailure::Invalid)
+        );
+        assert_eq!(
+            save_rule(path.clone(), None, input("\u{200B}\u{A0}\u{200B}")),
+            Err(RulesFailure::Invalid)
+        );
+        // Joiners inside a word are the user's text and stay.
+        save_rule(path.clone(), None, input("\u{200B} Bills")).expect("saved");
+        save_rule(path.clone(), None, input("👨\u{200D}👩\u{200D}👧 Family")).expect("saved");
+        let names: Vec<String> = list_rules(path)
+            .expect("list")
+            .into_iter()
+            .map(|r| r.rule.name)
+            .skip(2)
+            .collect();
+        assert_eq!(names, ["Bills", "👨\u{200D}👩\u{200D}👧 Family"]);
+    }
+
+    #[test]
+    fn a_missing_folder_name_loses_bidi_and_control_characters() {
+        // #1397: the name a deleted folder leaves on its rules is shown as
+        // the folder list shows it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m.db").to_string_lossy().into_owned();
+        let store = Store::open(&path).expect("store");
+        let account = store
+            .insert_account(&NewAccount {
+                display_name: "A".into(),
+                email: "a@example.org".into(),
+                imap_host: "imap.example.org".into(),
+                imap_port: 993,
+                imap_security: Security::Tls,
+                smtp_host: "smtp.example.org".into(),
+                smtp_port: 465,
+                smtp_security: Security::Tls,
+                username: "a@example.org".into(),
+            })
+            .expect("account");
+        let name = "\u{202E}XOBNI\tOld\u{200B}";
+        let gone = store
+            .upsert_folder(&mailcrane_store::NewFolder {
+                account_id: account,
+                remote_name: "&IC4-XOBNI&AAk-Old&IAs-".into(),
+                display_name: name.into(),
+                delimiter: Some("/".into()),
+                role: None,
+                uidvalidity: None,
+                uidnext: None,
+                highestmodseq: None,
+                is_subscribed: true,
+                selectable: true,
+                virtual_role: None,
+            })
+            .expect("folder");
+        drop(store);
+        let mut r = input("Into it");
+        r.actions = vec![RuleActionInfo::Move { folder_id: gone.0 }];
+        save_rule(path.clone(), None, r).expect("saved");
+        let store = Store::open(&path).expect("store");
+        store.delete_folder(gone).expect("deleted");
+        drop(store);
+        let listed = list_rules(path).expect("list");
+        assert_eq!(listed[0].missing_folder.as_deref(), Some("XOBNI Old"));
     }
 
     #[test]

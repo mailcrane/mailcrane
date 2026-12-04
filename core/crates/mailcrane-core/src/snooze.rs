@@ -55,7 +55,7 @@ pub struct Woken {
     /// The notice to acknowledge once it is posted ([`ack_woken`], #1350).
     pub notice_id: i64,
     pub account_id: AccountId,
-    /// Its local row in the Snoozed folder when it woke, if synced.
+    /// The message's current row; `None` if none is known (#1368).
     pub message_id: Option<MessageId>,
     pub subject: String,
     pub from: String,
@@ -98,6 +98,7 @@ pub fn snooze(
                 message_id_header: mid,
                 original_folder_id: (!in_snoozed).then_some(folder.id),
                 hide_message: (!in_snoozed).then_some(*id),
+                snapshot_from: Some(*id),
                 wake_at,
             },
             folder.id,
@@ -175,7 +176,7 @@ pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, S
         let Some(wake_at) = m.keywords.iter().filter_map(|k| parse_keyword(k)).min() else {
             continue;
         };
-        if store.learn_snooze(account, mid, wake_at)? {
+        if store.learn_snooze(account, mid, wake_at, Some(m.id))? {
             learnt += 1;
         }
     }
@@ -188,8 +189,9 @@ pub fn learn_from_keywords(store: &Store, account: AccountId) -> Result<usize, S
 ///
 /// Returns every "back from snooze" notice the app hasn't acknowledged yet,
 /// these included, for a notification (#1350): each comes back on every
-/// call until [`ack_woken`], at most 3 times, with the subject and sender
-/// its message had when it woke (empty if it wasn't synced).
+/// call until [`ack_woken`], at most 3 times, while it still applies
+/// (#1368), with the subject and sender its message had when it was
+/// snoozed (#1386).
 pub fn wake_due(
     store: &Store,
     now: i64,
@@ -198,31 +200,30 @@ pub fn wake_due(
     for account in store.list_accounts()? {
         learn_from_keywords(store, account.id)?;
     }
-    for s in store.take_due_snoozes(now)? {
-        let folder = snoozed_folder(store, s.account_id)?;
-        let row = match &folder {
-            Some(f) => store.find_message_by_header(f.id, &s.message_id_header)?,
-            None => None,
-        };
-        if let (Some(id), Some(f)) = (row, &folder) {
-            store.set_message_hidden(id, true)?;
-            store.set_snooze_notice_message(s.account_id, &s.message_id_header, id)?;
-            listener.on_event(CoreEvent::MessagesChanged { folder_id: f.id });
+    // The rows are hidden and the notices filled in the same transaction
+    // (#1368).
+    let mut changed: Vec<FolderId> = Vec::new();
+    for due in store.take_due_snoozes(now)? {
+        if let Some(folder) = due.hidden_in {
+            if !changed.contains(&folder) {
+                changed.push(folder);
+            }
         }
     }
-    let mut woken = Vec::new();
-    for notice in store.pending_snooze_notices(now)? {
-        // Subject and sender were copied when it woke (#1350): the row may
-        // be moved back or gone by a later delivery.
-        let row = notice.local_message_id;
-        woken.push(Woken {
+    for folder_id in changed {
+        listener.on_event(CoreEvent::MessagesChanged { folder_id });
+    }
+    let woken = store
+        .pending_snooze_notices(now)?
+        .into_iter()
+        .map(|notice| Woken {
             notice_id: notice.id,
             account_id: notice.account_id,
-            message_id: row,
+            message_id: notice.local_message_id,
             subject: notice.subject,
             from: notice.sender,
-        });
-    }
+        })
+        .collect();
     Ok(woken)
 }
 
