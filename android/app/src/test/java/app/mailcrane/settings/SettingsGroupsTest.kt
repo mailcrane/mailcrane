@@ -141,8 +141,9 @@ class SettingsGroupsTest {
             .assert(hasText("Sound and vibration are set per account", substring = true))
     }
 
+    /** Three items only with Debug tools, which hides itself in release builds (2 items there: #1502). */
     @Test
-    fun advancedHasThreeItemsOneOpeningPushWakeUps() {
+    fun advancedShowsItsItemsAndOneOpensPushWakeUps() {
         val opened = mutableListOf<SettingsScreenId>()
         show(SettingsScreenId.Advanced, onOpen = { opened += it })
         compose.onAllNodesWithText("advanced").assertCountEquals(1)

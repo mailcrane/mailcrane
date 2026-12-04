@@ -251,7 +251,7 @@ fun SettingsScreen(
     val swipeLeft by viewModel.swipeLeft.collectAsStateWithLifecycle()
     if (screen != SettingsScreenId.Top) {
         val back = {
-            screen = screen.parent ?: SettingsScreenId.Top
+            screen = settingsBack(screen)
             highlight = null
         }
         BackHandler(onBack = back)

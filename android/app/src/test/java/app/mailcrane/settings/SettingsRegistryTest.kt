@@ -125,6 +125,18 @@ class SettingsRegistryTest {
     }
 
     @Test
+    fun backFromPushWakeUpsGoesToAdvancedThenTheTopLevel() {
+        // #1282 criterion 4: the step SettingsScreen's Back (arrow and system Back) takes.
+        var screen = SettingsScreenId.PushWakeUps
+        screen = settingsBack(screen)
+        assertEquals(SettingsScreenId.Advanced, screen)
+        screen = settingsBack(screen)
+        assertEquals(SettingsScreenId.Top, screen)
+        assertEquals(SettingsScreenId.Top, settingsBack(SettingsScreenId.Top))
+        for (group in SETTINGS_GROUPS) assertEquals(group.name, SettingsScreenId.Top, settingsBack(group))
+    }
+
+    @Test
     fun aConfigChangeRestoresGeneralAndPushWakeUps() {
         val restorer = StateRestorationTester(compose)
         var screen: MutableState<SettingsScreenId>? = null

@@ -43,6 +43,9 @@ enum class SettingsScreenId(
             }
 }
 
+/** Where Back goes from [screen]: its parent, so Push wake-ups › Advanced › Top (#1282); the top level stays put. */
+internal fun settingsBack(screen: SettingsScreenId): SettingsScreenId = screen.parent ?: SettingsScreenId.Top
+
 /**
  * Saves the screen by its name, so a config change restores it, and a name an update removed opens the top level
  * instead of failing (#1282).
