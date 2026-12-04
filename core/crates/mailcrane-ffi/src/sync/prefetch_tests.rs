@@ -9,7 +9,7 @@ use mailcrane_store::{BodyState, NewAccount, NewFolder};
 use mailcrane_testkit::{FakeImap, Fault};
 use std::time::Instant;
 
-fn on_wifi() -> DeviceConditions {
+pub(super) fn on_wifi() -> DeviceConditions {
     DeviceConditions {
         setting: BackgroundDownload::WifiOnly,
         unmetered: true,

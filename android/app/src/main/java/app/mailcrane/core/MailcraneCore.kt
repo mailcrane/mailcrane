@@ -80,9 +80,6 @@ interface MailcraneCore {
         accountId: Long,
         password: String,
     ): Unit = throw AddAccountException.NotReady()
-
-    /** Removes an account, its password and all its mail from this device. @throws RemoveAccountFailure */
-    suspend fun removeAccount(accountId: Long) {}
 }
 
 /**
@@ -145,11 +142,6 @@ class UniffiMailcraneCore(
     override suspend fun listAccounts(): List<AccountSummary> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             app.mailcrane.core.listAccounts(dbPath)
-        }
-
-    override suspend fun removeAccount(accountId: Long) =
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            app.mailcrane.core.removeAccount(dbPath, accountId)
         }
 }
 

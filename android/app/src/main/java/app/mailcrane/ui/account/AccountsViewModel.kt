@@ -3,7 +3,9 @@ package app.mailcrane.ui.account
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.mailcrane.StartLog
+import app.mailcrane.core.AccountRemoval
 import app.mailcrane.core.AccountSummary
+import app.mailcrane.core.AccountsChanged
 import app.mailcrane.core.MailcraneCore
 import app.mailcrane.core.RemoveAccountFailure
 import app.mailcrane.core.SyncFailure
@@ -91,6 +93,10 @@ class AccountsViewModel
     constructor(
         private val core: MailcraneCore,
         private val settings: AppSettings,
+        // Removes through the engine that runs live updates, so they stop with the account (#1452).
+        private val removal: AccountRemoval,
+        // Live updates start for an account added, and stop for one removed, without a relaunch (#1422).
+        private val accountsChanged: AccountsChanged,
     ) : ViewModel() {
         private val _state = MutableStateFlow(AccountsState())
         val state: StateFlow<AccountsState> = _state.asStateFlow()
@@ -140,6 +146,8 @@ class AccountsViewModel
                 pendingAdded = null
                 if (added != null) {
                     reload(preferred = added, listed = accounts)
+                    // Its live updates, which the failed read held back (#1422).
+                    accountsChanged.accountsChanged()
                     return
                 }
                 // In the same state update as the account, so no frame shows the inbox first (#373 review).
@@ -205,6 +213,7 @@ class AccountsViewModel
         /** Something about the accounts changed, such as a colour (M4-20): load them again. */
         fun refresh() {
             viewModelScope.launch { reload(preferred = _state.value.currentId) }
+            accountsChanged.accountsChanged()
         }
 
         /**
@@ -226,6 +235,7 @@ class AccountsViewModel
                         }
                     }
                 reload(preferred = id, listed = accounts)
+                accountsChanged.accountsChanged()
             }
         }
 
@@ -233,7 +243,8 @@ class AccountsViewModel
         fun remove(id: Long) {
             viewModelScope.launch {
                 try {
-                    core.removeAccount(id)
+                    removal.remove(id)
+                    accountsChanged.accountsChanged()
                     _state.update { it.copy(removeFailed = false) }
                     // The account the app opened on is gone, or the Unified Inbox no longer is offered
                     // (fewer than two accounts left): "Last used" from now on.

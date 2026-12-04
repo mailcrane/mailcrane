@@ -77,6 +77,8 @@ struct Mock {
     idle: bool,
     idle_plan: RefCell<VecDeque<IdlePlan>>,
     close_hangs: bool,
+    /// The account was removed (#1452).
+    gone: Cell<bool>,
 }
 
 impl Mock {
@@ -90,6 +92,7 @@ impl Mock {
             idle: true,
             idle_plan: RefCell::new(VecDeque::new()),
             close_hangs: false,
+            gone: Cell::new(false),
         }
     }
 
@@ -121,6 +124,10 @@ struct MockConn(Rc<Mock>);
 
 impl Source for MockSource {
     type Conn = MockConn;
+
+    fn account_gone(&self) -> bool {
+        self.0.gone.get()
+    }
 
     async fn connect(&mut self) -> Result<MockConn, SyncErrorKind> {
         if Mock::take(&self.0.connect_failures) {
@@ -298,6 +305,44 @@ async fn a_reconnect_after_a_refused_login_does_not_revive_the_loop() {
     let mock = Rc::new(Mock::new());
     mock.connect_failures.set(usize::MAX);
     mock.connect_error.set(SyncErrorKind::Auth);
+    let (returned, events) = run_mock_reconnecting(&mock, exact(), 10 * MINUTE, &[MINUTE]).await;
+    assert_eq!(mock.times(Ev::ConnectFailed), [Duration::ZERO]);
+    assert_eq!(events.sync_errors(), 1);
+    assert_eq!(returned, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_account_is_reported_once_and_not_retried() {
+    // The account was removed while its loop ran (#1452).
+    let mock = Rc::new(Mock::new());
+    mock.connect_failures.set(usize::MAX);
+    mock.connect_error.set(SyncErrorKind::NotFound);
+    mock.gone.set(true);
+    let (returned, events) = run_mock(&mock, exact(), 60 * MINUTE).await;
+    assert_eq!(mock.times(Ev::ConnectFailed), [Duration::ZERO]);
+    assert!(mock.times(Ev::Connect).is_empty());
+    assert_eq!(events.sync_errors(), 1);
+    assert_eq!(returned, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_found_for_an_account_still_saved_keeps_backing_off() {
+    // A LIST that left out the inbox, say: the next one may have it.
+    let mock = Rc::new(Mock::new());
+    mock.connect_failures.set(2);
+    mock.connect_error.set(SyncErrorKind::NotFound);
+    let (_, events) = run_mock(&mock, exact(), 60 * MINUTE).await;
+    assert_eq!(mock.times(Ev::ConnectFailed).len(), 2);
+    assert!(!mock.times(Ev::Connect).is_empty(), "connected in the end");
+    assert_eq!(events.sync_errors(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_account_a_reconnect_does_not_revive_the_loop() {
+    let mock = Rc::new(Mock::new());
+    mock.connect_failures.set(usize::MAX);
+    mock.connect_error.set(SyncErrorKind::NotFound);
+    mock.gone.set(true);
     let (returned, events) = run_mock_reconnecting(&mock, exact(), 10 * MINUTE, &[MINUTE]).await;
     assert_eq!(mock.times(Ev::ConnectFailed), [Duration::ZERO]);
     assert_eq!(events.sync_errors(), 1);

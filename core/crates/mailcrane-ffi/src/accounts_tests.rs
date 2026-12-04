@@ -1,7 +1,7 @@
 //! Multiple accounts (M4-01): the Unified Inbox, removing an account, and
 //! per-account sync locks.
 
-use crate::account::{remove_account, RemoveAccountFailure};
+use crate::account::RemoveAccountFailure;
 use crate::compose::list_accounts;
 use crate::messages::{account_color, list_unified_inbox, unified_unread_count};
 use crate::secrets::{install_secret_store, PlatformSecretStore, SecretStoreError};
@@ -13,6 +13,12 @@ use mailcrane_store::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+struct Quiet;
+
+impl crate::sync::CoreEventListener for Quiet {
+    fn on_event(&self, _event: crate::sync::CoreEvent) {}
+}
 
 #[derive(Default)]
 struct Platform(Mutex<HashMap<String, Vec<u8>>>);
@@ -165,7 +171,9 @@ fn removing_an_account_deletes_its_secrets_and_data() {
         .put(format!("account/{}/password", b.0), b"other".to_vec())
         .expect("put");
 
-    remove_account(path.clone(), a.0).expect("remove");
+    // Through the engine, the only way the app can remove one (#1452).
+    let engine = crate::sync::SyncEngine::new(path.clone(), Arc::new(Quiet));
+    engine.remove_account(a.0).expect("remove");
 
     let store = Store::open(&path).expect("store");
     assert!(store.get_account(a).expect("get").is_none());
@@ -187,7 +195,7 @@ fn removing_an_account_deletes_its_secrets_and_data() {
         .expect("get")
         .is_some());
     assert_eq!(
-        remove_account(path, a.0),
+        engine.remove_account(a.0),
         Err(RemoveAccountFailure::NotFound)
     );
 }
@@ -240,10 +248,6 @@ fn removing_account_1_elsewhere_keeps_this_databases_oauth_token() {
 
 #[test]
 fn each_account_has_its_own_sync_lock() {
-    struct Quiet;
-    impl crate::sync::CoreEventListener for Quiet {
-        fn on_event(&self, _event: crate::sync::CoreEvent) {}
-    }
     let engine = crate::sync::SyncEngine::new("unused.db".into(), Arc::new(Quiet));
     let one = engine.account_lock(AccountId(1));
     let again = engine.account_lock(AccountId(1));
