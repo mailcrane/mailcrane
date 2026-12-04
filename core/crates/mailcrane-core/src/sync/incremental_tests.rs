@@ -799,10 +799,11 @@ async fn condstore_reads_a_big_folders_changes_in_windows() {
         initial_count: count,
         ..SyncConfig::default()
     };
-    FolderSyncer::new(&store, &mut session, &events, account, all)
-        .sync_folder(folder)
-        .await
-        .expect("first sync");
+    let mut syncer = FolderSyncer::new(&store, &mut session, &events, account, all);
+    syncer.sync_folder(folder).await.expect("first sync");
+    // The first refresh compares and stores the mod-sequence (as `synced`).
+    let settled = syncer.sync_changes(folder).await.expect("settles");
+    assert_eq!(settled.strategy, Strategy::Compare);
     assert_eq!(store.list_uids(folder).expect("uids").len(), count);
 
     imap.mailbox().add_flag(INBOX, 7, "\\Flagged").await;
