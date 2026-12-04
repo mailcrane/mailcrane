@@ -1,0 +1,36 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Signed part beside an unsigned one, encrypted
+Message-ID: <partial-signed-in-encrypted@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="enc-b1"
+
+--enc-b1
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdA/C2UU0/P7HkVqMIUct/lCjkAndmOs6VUHuMOletm5mUw
+JFnsfJbtJ0p5mDjDOU8bOX67eRtPCGdLKj87wGarNRYqnlnIqzS60HOYP6bOsrrs
+0ukBHIUDfFLyrB9jM9zqwGOAIU8+y9/v2v9zO5pfel8krD5WTpKgr91eaBPYCvJx
+8cvrNcYelC9n6FAGvnljFSJzUknmsKWAx1rqUr41KpiVhDQRIGndUDbRZB8x97jy
+0YV6TftSwxNXqgzthf/bwQ9hQOOSVgUPK7ESPRe1TRAGh6FDxMSpjUo8yopTvXJ0
+j3DHNCzocet27ZLHBnc8Wk7unP6dntCMXap7BJcYwvGm/9H9EwX7tkM8SUDo2DId
+3KZf0F5mrCHYephlkoRbylvMlGYdYFyGTgGwNWYShrSDkWpPtfbLGPoNEfKDuaE8
+qWv2uTLlpprSiQMoyaTbsKfl6hzvkB239U0Gdy8MMWFTd7KA3V4AFeSIvO8E6p58
+RFdol5Om5nbz6bRF5wfCQsrEq4beneZgcaGbDsm/d4PF9dP9ISs23U94DQ+X15XL
+eEDHJAm+sM8tTVjsLVbHaddM7X1gbXfDoZYp4JdeURuAntmjVu0dlzV2P7g1FDmk
+HgAgasgztsMvUAjmR3P+ah0IZVh7YUKb2nMEze+p2coUGjucqLS6lpUW0MGG45+V
+iICJ/XnobnqJWw+RfHxSA0z9KJaN2WiE/pKAIhhylLzajvfsKLuce92b5ONbtDyI
+rUBS1jsV/1T5bVSIC8lK+YW7o8DpsL7Q6zxltFMiTCJjsjapF7SIN21EZolnzqSu
+EiJvgCZPr/v3JNY17QunzLV4MaxQosMdVaE4bVA6myXmY26vzarz/IA=
+=pH6c
+-----END PGP MESSAGE-----
+
+--enc-b1--
