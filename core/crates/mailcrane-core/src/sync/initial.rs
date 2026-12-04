@@ -621,24 +621,47 @@ pub(crate) struct ParsedBody {
 
 /// Parses `raw` for storing. A message that can't be parsed is still kept
 /// (as source), with no snippet, parts or text. CPU work, no writes.
+///
+/// An OpenPGP-encrypted message gets no snippet and no search text (#526):
+/// its text is ciphertext or armor, and what it says is only ever decrypted
+/// in memory when it's opened ([`crate::pgp::open_protected`]), never here.
+/// That includes an encrypted block anywhere in its text, even one it can't
+/// be opened for (text around it, or beside an HTML part).
 pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
     match mailcrane_mime::parse_message(raw) {
-        Ok(parsed) => ParsedBody {
-            attachments: parsed
-                .attachments
-                .into_iter()
-                .map(|a| NewAttachment {
-                    part_id: a.part_id,
-                    filename: a.filename,
-                    mime_type: a.mime_type,
-                    size: i64::try_from(a.size).unwrap_or(i64::MAX),
-                    content_id: a.content_id,
-                    is_inline: a.disposition == Disposition::Inline,
-                })
-                .collect(),
-            snippet: parsed.snippet,
-            body_text: parsed.text_plain.unwrap_or_default(),
-        },
+        Ok(parsed) => {
+            let encrypted = is_encrypted(raw)
+                || parsed.snippet.contains(ARMOR_MESSAGE)
+                || parsed
+                    .text_plain
+                    .as_deref()
+                    .is_some_and(|t| t.contains(ARMOR_MESSAGE));
+            ParsedBody {
+                // An encrypted message's parts are its outer, encrypted ones.
+                attachments: parsed
+                    .attachments
+                    .into_iter()
+                    .map(|a| NewAttachment {
+                        part_id: a.part_id,
+                        filename: a.filename,
+                        mime_type: a.mime_type,
+                        size: i64::try_from(a.size).unwrap_or(i64::MAX),
+                        content_id: a.content_id,
+                        is_inline: a.disposition == Disposition::Inline,
+                    })
+                    .collect(),
+                snippet: if encrypted {
+                    String::new()
+                } else {
+                    parsed.snippet
+                },
+                body_text: if encrypted {
+                    String::new()
+                } else {
+                    parsed.text_plain.unwrap_or_default()
+                },
+            }
+        }
         Err(error) => {
             tracing::warn!(message = message.0, %error, "message could not be parsed");
             ParsedBody {
@@ -647,6 +670,25 @@ pub(crate) fn parse_body(message: MessageId, raw: &[u8]) -> ParsedBody {
                 body_text: String::new(),
             }
         }
+    }
+}
+
+/// The armor header of an OpenPGP message (RFC 9580 §6.2).
+pub(crate) const ARMOR_MESSAGE: &str = "-----BEGIN PGP MESSAGE-----";
+
+/// Whether `raw` is an OpenPGP-encrypted message: PGP/MIME (RFC 3156 §4), an
+/// inline encrypted block, or one whose PGP/MIME structure is malformed.
+fn is_encrypted(raw: &[u8]) -> bool {
+    use mailcrane_mime::protected::{protection, InlineKind, Protection, ProtectionError};
+    // Every one of these says "pgp" somewhere (a content type or the armor):
+    // without it, skip parsing the message a second time.
+    if !raw.windows(3).any(|w| w.eq_ignore_ascii_case(b"pgp")) {
+        return false;
+    }
+    match protection(raw) {
+        Ok(Protection::Encrypted(_)) | Err(ProtectionError::Malformed) => true,
+        Ok(Protection::Inline(inline)) => inline.kind == InlineKind::Encrypted,
+        Ok(Protection::None | Protection::Signed(_)) | Err(ProtectionError::Mime(_)) => false,
     }
 }
 

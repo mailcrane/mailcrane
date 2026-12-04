@@ -297,6 +297,10 @@ pub(crate) fn jmap_header_row(folder: FolderId, e: &mailcrane_jmap::JmapEmail) -
 /// `text/html` body, so the list never shows tags (#1232). Any other
 /// preview is kept, less control characters, to 200 characters.
 fn jmap_snippet(preview: &str) -> String {
+    // An encrypted message's preview is its armor or ciphertext (#526).
+    if preview.contains(super::initial::ARMOR_MESSAGE) {
+        return String::new();
+    }
     if preview_starts_with_a_tag(preview) {
         return mailcrane_mime::html_snippet(preview);
     }
@@ -352,6 +356,20 @@ mod tests {
     /// #1232 review: a preview that opens with any HTML tag is cleaned, not
     /// only `<html`, `<body` or `<!doctype`; text that starts with `<` but
     /// no tag is kept.
+    #[test]
+    fn an_encrypted_jmap_preview_gives_no_snippet() {
+        for preview in [
+            "-----BEGIN PGP MESSAGE----- hQEMA1b2c3d4",
+            "Hi Bob, -----BEGIN PGP MESSAGE----- hF4DNEMT",
+        ] {
+            assert_eq!(jmap_snippet(preview), "", "{preview:?}");
+        }
+        assert_eq!(
+            jmap_snippet("-----BEGIN PGP SIGNED MESSAGE----- Hi"),
+            "-----BEGIN PGP SIGNED MESSAGE----- Hi"
+        );
+    }
+
     #[test]
     fn a_jmap_preview_opening_with_any_tag_is_cleaned() {
         for (preview, want) in [

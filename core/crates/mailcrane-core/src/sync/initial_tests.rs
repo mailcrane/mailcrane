@@ -1004,3 +1004,186 @@ fn jmap_401_asks_to_sign_in_again_and_403_is_the_providers() {
     );
     assert_eq!(SyncError::from(J::Network).kind(), SyncErrorKind::Network);
 }
+
+/// The encrypted fixtures and the token in each one's plaintext (`tests/fixtures/pgp/README.md`).
+const PGP_CANARIES: &[(&str, &str)] = &[
+    ("encrypted.eml", "canary-6f1c2a9e0d4b7e35"),
+    ("encrypted-html-cid.eml", "canary-a83d5f10c2e97b64"),
+    ("signed-then-encrypted.eml", "canary-90e3c6a1b5d27f48"),
+    ("signed-encrypted-combined.eml", "canary-d4096be1735fa2c8"),
+    ("inline-encrypted.eml", "canary-1c8f07e4a29b6d53"),
+    ("partial-signed-in-encrypted.eml", "canary-3e7b90d14a6f2c58"),
+    (
+        "combined-around-unknown-signed.eml",
+        "canary-b5c2e8019d7a4f63",
+    ),
+];
+
+fn pgp_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../../../tests/fixtures/pgp/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// A platform key that "wraps" by copying: enough to store and unwrap alice's key here.
+struct PassThrough(Mutex<bool>);
+
+impl crate::secret_at_rest::KeyWrap for PassThrough {
+    fn key_state(
+        &self,
+        _: crate::secret_at_rest::WrapPolicy,
+    ) -> Result<crate::secret_at_rest::KeyState, crate::secret_at_rest::WrapError> {
+        Ok(if *self.0.lock().expect("lock") {
+            crate::secret_at_rest::KeyState::Present
+        } else {
+            crate::secret_at_rest::KeyState::Missing
+        })
+    }
+    fn create_key(
+        &self,
+        _: crate::secret_at_rest::WrapPolicy,
+    ) -> Result<(), crate::secret_at_rest::WrapError> {
+        *self.0.lock().expect("lock") = true;
+        Ok(())
+    }
+    fn delete_key(
+        &self,
+        _: crate::secret_at_rest::WrapPolicy,
+    ) -> Result<(), crate::secret_at_rest::WrapError> {
+        *self.0.lock().expect("lock") = false;
+        Ok(())
+    }
+    fn wrap(
+        &self,
+        _: crate::secret_at_rest::WrapPolicy,
+        _: &[u8],
+        plaintext: &[u8],
+    ) -> Result<crate::secret_at_rest::Wrapped, crate::secret_at_rest::WrapError> {
+        Ok(crate::secret_at_rest::Wrapped {
+            nonce: vec![0; 12],
+            ciphertext: plaintext.to_vec(),
+        })
+    }
+    fn unwrap(
+        &self,
+        _: crate::secret_at_rest::WrapPolicy,
+        _: &[u8],
+        _: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, crate::secret_at_rest::WrapError> {
+        Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
+    }
+}
+
+fn holds(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The message's indexed search text.
+fn search_text(dir: &tempfile::TempDir, id: MessageId) -> String {
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.query_row(
+        "SELECT body_text FROM messages_fts WHERE rowid = ?1",
+        [id.0],
+        |row| row.get(0),
+    )
+    .expect("indexed")
+}
+
+/// #526's canary on disk: an encrypted message is saved and opened the app's way (keys from
+/// the store), and its plaintext is in neither the database nor its WAL, before or after a
+/// checkpoint. No snippet and no search text from its armor or ciphertext either.
+#[test]
+fn decrypted_text_never_reaches_the_database() {
+    let (dir, store, _account, folder) = setup_reusing_unsynced();
+    let kw = PassThrough(Mutex::new(false));
+    crate::pgp::import(
+        &store,
+        &kw,
+        &pgp_fixture("alice.sec.asc"),
+        None,
+        None,
+        crate::secret_at_rest::WrapPolicy::Plain,
+        1_800_000_000,
+    )
+    .expect("alice's key");
+    for (uid, (name, canary)) in (1..).zip(PGP_CANARIES) {
+        let raw = pgp_fixture(name);
+        let id = stored_header(&store, folder, uid);
+        super::save_body(&store, id, None, &raw).expect("saved");
+        let opened = crate::pgp::open_stored(&store, &kw, &raw, USER)
+            .expect("opens")
+            .expect("protected");
+        let content = opened.content.expect(name);
+        assert!(
+            holds(&content.bytes, canary.as_bytes()),
+            "{name}: the canary is in what's shown"
+        );
+        let header = store.get_message_header(id).expect("read").expect("row");
+        assert_eq!(header.details.snippet, "", "{name}: no snippet");
+        assert_eq!(search_text(&dir, id), "", "{name}: no search text");
+    }
+    // Encrypted to someone else: saved, never opened.
+    let other = stored_header(&store, folder, 100);
+    super::save_body(&store, other, None, &pgp_fixture("encrypted-other-key.eml")).expect("saved");
+
+    let canaries = PGP_CANARIES
+        .iter()
+        .map(|(_, canary)| *canary)
+        .chain(["canary-2b7e41d09f6c3a85"]);
+    let scan = |when: &str| {
+        for file in ["m.db", "m.db-wal"] {
+            let path = dir.path().join(file);
+            // The WAL is gone once checkpointed; the database never is.
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if file == "m.db-wal" && e.kind() == std::io::ErrorKind::NotFound => {
+                    Vec::new()
+                }
+                Err(e) => panic!("{file}: {e}"),
+            };
+            for canary in canaries.clone() {
+                assert!(
+                    !holds(&bytes, canary.as_bytes()),
+                    "{canary} in {file} {when}"
+                );
+            }
+        }
+    };
+    scan("before the checkpoint");
+    let conn = rusqlite::Connection::open(dir.path().join("m.db")).expect("open");
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .expect("checkpoint");
+    drop(conn);
+    scan("after the checkpoint");
+}
+
+/// An encrypted block that can't be opened (text around it, or beside an HTML part) still
+/// gives no snippet and no search text; a signed-only message keeps both.
+#[test]
+fn any_encrypted_block_gives_no_snippet_or_search_text() {
+    let alternative = b"From: alice@example.org\r\nTo: bob@example.org\r\nSubject: s\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/plain\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nhQEMA1b2c3d4e5f6\r\n\
+-----END PGP MESSAGE-----\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>hQEMA1b2c3d4e5f6</p>\r\n--b--\r\n"
+        .to_vec();
+    for (name, raw) in [
+        (
+            "inline-encrypted-partial.eml",
+            pgp_fixture("inline-encrypted-partial.eml"),
+        ),
+        ("alternative", alternative),
+    ] {
+        let parsed = super::parse_body(MessageId(1), &raw);
+        assert_eq!(parsed.snippet, "", "{name}: no snippet");
+        assert_eq!(parsed.body_text, "", "{name}: no search text");
+    }
+    let signed = super::parse_body(MessageId(1), &pgp_fixture("inline-signed.eml"));
+    assert!(
+        !signed.snippet.is_empty(),
+        "a signed message keeps its snippet"
+    );
+    assert!(!signed.body_text.is_empty(), "and its search text");
+}
