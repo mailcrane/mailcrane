@@ -695,18 +695,40 @@ class MessageViewModel
 
         /**
          * Writes an attachment into [dir] (created if needed) and returns the file, or null if it couldn't
-         * be written (M2-04).
+         * be written (M2-04). A decrypted message's attachment goes to this screen's own folder under
+         * [protectedAttachmentRoot] instead, deleted when the message closes (#526).
          */
         suspend fun attachmentFile(
             partId: String,
             dir: java.io.File,
         ): java.io.File? =
             try {
-                dir.mkdirs()
-                java.io.File(core.saveAttachment(messageId, partId, dir.path))
+                val target =
+                    if (isProtectedPart(partId)) {
+                        java.io.File(protectedAttachmentRoot(dir), decryptedFolderName).also { decryptedDir = it }
+                    } else {
+                        dir
+                    }
+                target.mkdirs()
+                java.io.File(core.saveAttachment(messageId, partId, target.path))
             } catch (_: app.mailcrane.core.AttachmentFailure) {
                 null
             }
+
+        // This screen's folder of decrypted attachments (#526), its own so that closing it never deletes
+        // a file another open copy of the message is showing.
+        private val decryptedFolderName = java.util.UUID.randomUUID().toString()
+
+        @Volatile private var decryptedDir: java.io.File? = null
+
+        /** Deletes the decrypted attachments this screen wrote (#526). Blocking. */
+        internal fun deleteDecryptedAttachments() {
+            decryptedDir?.deleteRecursively()
+        }
+
+        override fun onCleared() {
+            if (decryptedDir != null) Thread { deleteDecryptedAttachments() }.start()
+        }
 
         /** Sets ([on]) or clears colour flag [flag] (#262); the screen shows the new state at once. */
         fun setColourFlag(

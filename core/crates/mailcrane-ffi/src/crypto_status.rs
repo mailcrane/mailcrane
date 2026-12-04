@@ -171,11 +171,8 @@ pub enum CryptoSignature {
 pub enum CryptoCoverage {
     /// All of it.
     Whole,
-    /// Only part of it: other parts or text sit beside the protected part. A decrypted message's
-    /// `MessageDetail::body` holds the decrypted part alone (EFAIL: never in the same document as
-    /// the rest), and its unprotected attachments are listed beside the decrypted ones. A message
-    /// that's only signed is shown as received, so its signature must not be shown as covering the
-    /// body.
+    /// Only part of it: other parts or text sit beside the protected part. A message that's partly
+    /// signed is shown as received, so its signature must not be shown as covering the body.
     Partial,
 }
 

@@ -128,6 +128,13 @@ private class FakeMessageCore(
     var remoteBlocked: UInt = 2u,
     var plain: Boolean = false,
 ) : MessageCore {
+    // Writes a real file, as the core does (#526).
+    override suspend fun saveAttachment(
+        messageId: Long,
+        partId: String,
+        destDir: String,
+    ): String = java.io.File(destDir, partId.substringAfterLast('/') + ".txt").apply { writeText("text") }.path
+
     override val events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 8)
 
     val calls = mutableListOf<String>()
@@ -1470,5 +1477,43 @@ class MessageViewModelTest {
             vm.dismissLinkPreview()
             vm.onLinkTapped("mailto:a@example.org")
             assertEquals(MessageEffect.OpenLink("mailto:a@example.org"), vm.effects.first())
+        }
+
+    @Test
+    fun decryptedAttachmentsAreDeletedWhenTheMessageCloses() =
+        runTest {
+            // #526: a decrypted part's file holds plaintext, so it never stays in the cache.
+            val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+            try {
+                val vm = messageViewModel()
+                val plain = vm.attachmentFile("2", cache)!!
+                val decrypted = vm.attachmentFile("pgp/2", cache)!!
+                assertEquals(cache, plain.parentFile)
+                assertEquals(protectedAttachmentRoot(cache), decrypted.parentFile!!.parentFile)
+                assertTrue(decrypted.exists())
+
+                vm.deleteDecryptedAttachments()
+                assertFalse(decrypted.exists())
+                assertFalse(decrypted.parentFile!!.exists())
+                assertTrue("an ordinary attachment keeps its 24 h", plain.exists())
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun closingOneCopyOfAMessageKeepsTheOthersDecryptedFiles() =
+        runTest {
+            val cache = kotlin.io.path.createTempDirectory("attachments").toFile()
+            try {
+                val first = messageViewModel()
+                val second = messageViewModel()
+                val kept = second.attachmentFile("pgp/2", cache)!!
+                first.attachmentFile("pgp/2", cache)!!
+                first.deleteDecryptedAttachments()
+                assertTrue(kept.exists())
+            } finally {
+                cache.deleteRecursively()
+            }
         }
 }

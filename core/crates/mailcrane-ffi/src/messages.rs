@@ -689,10 +689,10 @@ pub(crate) const PROTECTED_PART_PREFIX: &str = "pgp/";
 ///
 /// An OpenPGP message (#526) is opened in memory first. A decrypted one's
 /// body is built from the decrypted part alone, never with the unprotected
-/// parts beside it (EFAIL); an encrypted one that can't be decrypted shows no
-/// body, only its headers. A message that's only signed is shown as received:
-/// with `CryptoCoverage::Partial`, its signature doesn't cover all of it. Unwrapping a secret
-/// key may block, so call this off the main thread.
+/// parts beside it (EFAIL). One that can't be decrypted, and one that's only
+/// signed, are shown as received; a partly signed one has
+/// `CryptoCoverage::Partial`, as its signature doesn't cover all of it.
+/// Unwrapping a secret key may block, so call this off the main thread.
 #[uniffi::export]
 pub fn get_message(
     db_path: String,

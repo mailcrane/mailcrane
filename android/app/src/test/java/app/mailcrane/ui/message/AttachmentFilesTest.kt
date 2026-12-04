@@ -52,4 +52,11 @@ class AttachmentFilesTest {
         assertTrue(asksBeforeOpening("a.pdf", "a.pdf", "application/xhtml+xml"))
         assertFalse(asksBeforeOpening("report.pdf", "report.pdf", "application/pdf"))
     }
+
+    @Test
+    fun onlyDecryptedPartsAreProtected() {
+        assertTrue(isProtectedPart("pgp/1.2"))
+        assertFalse(isProtectedPart("1.2"))
+        assertFalse(isProtectedPart("2.pgp/1"))
+    }
 }

@@ -34,8 +34,10 @@ impl From<AttachmentError> for AttachmentFailure {
 /// database.
 ///
 /// A part inside an OpenPGP message's encrypted entity (#526) is decrypted
-/// again, in memory, to write it: only the file the user asked for holds it.
-/// Unwrapping may block, so call this off the main thread.
+/// again, in memory, and its plaintext is written to `dest_dir`, which is
+/// then on disk. The caller deletes it when it's done: the Android app
+/// writes these to their own cache folder, deleted when the message closes
+/// and at start-up. Unwrapping may block, so call this off the main thread.
 #[uniffi::export]
 pub fn save_attachment(
     db_path: String,
