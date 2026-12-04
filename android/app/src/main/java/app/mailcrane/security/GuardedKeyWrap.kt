@@ -56,7 +56,11 @@ class GuardedKeyWrap(
             // Missing only when the lookup itself answered; a lookup that threw is mapped by guard.
             val key = keys.load(policy) ?: return@guard KeyWrapState.MISSING
             try {
-                Cipher.getInstance(TRANSFORMATION).init(Cipher.ENCRYPT_MODE, key)
+                val probe = Cipher.getInstance(TRANSFORMATION)
+                probe.init(Cipher.ENCRYPT_MODE, key)
+                // init starts a Keystore operation: finish it (an empty input, so only a tag) rather than
+                // leave it open until GC, where it counts against the app's operation limit.
+                probe.doFinal()
             } catch (e: UserNotAuthenticatedException) {
                 // The key is there; asking for its state never needs the screen lock.
             }
@@ -72,7 +76,11 @@ class GuardedKeyWrap(
             }
         }
 
-    override fun deleteKey(policy: KeyWrapPolicy): Unit = guard { keys.delete(policy) }
+    // Under the same lock as createKey, so a delete never lands between another call's check and create.
+    override fun deleteKey(policy: KeyWrapPolicy): Unit =
+        guard {
+            synchronized(CREATE_LOCK) { keys.delete(policy) }
+        }
 
     override fun wrap(
         policy: KeyWrapPolicy,

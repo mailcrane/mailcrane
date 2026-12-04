@@ -1,1 +1,1 @@
-The app can now hand the core its keystore-held wrapping keys, the groundwork for unlocking your OpenPGP secret keys on the phone to decrypt mail. A key store that can't be reached is never mistaken for a lost key, so your secret keys aren't cleared by a passing failure.
+Groundwork for unlocking your OpenPGP secret keys on the phone: the core can now use wrapping keys held in the Android key store, once the app installs them (a later change). A key store that can't be reached is never mistaken for a lost key, so a passing failure won't clear your secret keys.
