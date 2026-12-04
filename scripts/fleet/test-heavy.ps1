@@ -120,7 +120,7 @@ if (`$args -contains '--stop') { exit 0 }
 Set-Content -Path '$built' -Value built
 "@ | Set-Content -Encoding utf8 $fakeGradlew
 Remove-Item -Force $built, $outLog -ErrorAction SilentlyContinue
-'5000' | Set-Content $freeFile
+'3500' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_FREE_MB_FILE = $freeFile
 $env:MAILCRANE_HEAVY_MEMORY_POLL_SECONDS = '1'
 $run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $outLog -ArgumentList @(
@@ -128,16 +128,16 @@ $run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -RedirectStand
     'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fakeGradlew, 'assembleDebug'
 )
 Start-Sleep -Seconds 4
-$waiting = (Test-Path $outLog) -and ((Get-Content -Raw $outLog) -match 'waiting for memory: 5000 MB available')
-Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while within 1 GB under its 5.5 GB gate, and says so'
-# 6000 MB available: over Gradle's 5.5 GB.
+$waiting = (Test-Path $outLog) -and ((Get-Content -Raw $outLog) -match 'waiting for memory: 3500 MB available')
+Check ($waiting -and -not (Test-Path $built) -and -not $run.HasExited) 'gradle waits while within 1 GB under its 4 GB gate, and says so'
+# 6000 MB available: over Gradle's 4 GB.
 '6000' | Set-Content $freeFile
 $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
-Check ($run.HasExited -and (Test-Path $built)) 'gradle starts once 5.5 GB is available'
+Check ($run.HasExited -and (Test-Path $built)) 'gradle starts once 4 GB is available'
 $started = Get-Date
 '2000' | Set-Content $freeFile
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -Command 'exit 0'
-Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 15) 'a non-Gradle command does not wait at 2000 MB available (above its 1.5 GB floor; under Gradle''s 5.5 GB)'
+Check ($LASTEXITCODE -eq 0 -and ((Get-Date) - $started).TotalSeconds -lt 15) 'a non-Gradle command does not wait at 2000 MB available (above its 1.5 GB floor; under Gradle''s 4 GB)'
 # Under the 1 GB floor, every heavy command waits (#763).
 '1000' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
@@ -145,9 +145,9 @@ $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powersh
 Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory \(1000 MB available, the floor is 1536 MB\)') "a cargo-style command under the 1.5 GB floor waits, then exits 3 (exit $LASTEXITCODE)"
 Remove-Item Env:\MAILCRANE_HEAVY_MAX_WAIT_SECONDS
 '1000' | Set-Content $freeFile
-# 5. Waiting for memory doesn't hold the mutex: another command runs meanwhile (#649). 5000 MB is within
-#    1 GB under Gradle's 5.5 GB (so it waits, #809) and over the 1.5 GB floor the other command needs.
-'5000' | Set-Content $freeFile
+# 5. Waiting for memory doesn't hold the mutex: another command runs meanwhile (#649). 3500 MB is within
+#    1 GB under Gradle's 4 GB (so it waits, #809) and over the 1.5 GB floor the other command needs.
+'3500' | Set-Content $freeFile
 Remove-Item -Force $built -ErrorAction SilentlyContinue
 $run = Start-Process powershell.exe -PassThru -WindowStyle Hidden -ArgumentList @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $heavy,
@@ -166,10 +166,10 @@ $run | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
 $started = Get-Date
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fakeGradlew assembleDebug) -join "`n"
 $took = ((Get-Date) - $started).TotalSeconds
-$refused = (Test-Path $env:MAILCRANE_HEAVY_REFUSALS_FILE) -and ((Get-Content -Raw $env:MAILCRANE_HEAVY_REFUSALS_FILE) -match ',gradle,3000,5632')
+$refused = (Test-Path $env:MAILCRANE_HEAVY_REFUSALS_FILE) -and ((Get-Content -Raw $env:MAILCRANE_HEAVY_REFUSALS_FILE) -match ',gradle,3000,4096')
 Check $refused 'a refusal is logged with seat, kind, available and needed MB'
-Check ($LASTEXITCODE -eq 3 -and $took -lt 15 -and $out -match 'not enough memory for a local build \(2\.9 GB available, needs 5\.5\): push and let CI compile') "far below the gate, Gradle exits 3 at once (exit $LASTEXITCODE, $([int]$took) s)"
-'5000' | Set-Content $freeFile
+Check ($LASTEXITCODE -eq 3 -and $took -lt 15 -and $out -match 'not enough memory for a local build \(2\.9 GB available, needs 4\.0\): push and let CI compile') "far below the gate, Gradle exits 3 at once (exit $LASTEXITCODE, $([int]$took) s)"
+'3500' | Set-Content $freeFile
 $env:MAILCRANE_HEAVY_MAX_WAIT_SECONDS = '3'
 $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $heavy powershell.exe -NoProfile -ExecutionPolicy Bypass -File $fakeGradlew assembleDebug) -join "`n"
 Check ($LASTEXITCODE -eq 3 -and $out -match 'busy: memory') "within 1 GB of the gate it waits, then ends in exit 3, 'busy: memory' (exit $LASTEXITCODE)"
