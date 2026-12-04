@@ -255,6 +255,32 @@ fn every_fixture_gets_its_status() {
             status(Encryption::None, valid_on_file(), Partial),
             Shows::Any(ContentKind::Text),
         ),
+        // Alice's signature was on the ciphertext inside, not on what it decrypts to.
+        (
+            "encrypted-in-signed-encrypted.eml",
+            status(Decrypted, Signature::None, Whole),
+            Shows::Entity(fixture("encrypted.inner.eml")),
+        ),
+        // Shown whole; the signed part beside the HTML doesn't vouch for it.
+        (
+            "partial-signed-in-encrypted.eml",
+            status(Decrypted, Signature::None, Whole),
+            Shows::Entity(fixture("partial-signed-in-encrypted.inner.eml")),
+        ),
+        // Alice's signature on the whole stands over an unknown key's inside.
+        (
+            "combined-around-unknown-signed.eml",
+            status(Decrypted, valid_on_file(), Whole),
+            Shows::Entity(signed_part(&fixture(
+                "combined-around-unknown-signed.inner.eml",
+            ))),
+        ),
+        // Signed only: not read here, shown as it came, never "cannot decrypt".
+        (
+            "inline-signed-only.eml",
+            status(Encryption::None, Signature::Unreadable, Whole),
+            Shows::Any(ContentKind::Text),
+        ),
     ];
     for (name, want, shows) in &protected_rows {
         let opened = open_as_alice(name, FROM, &[]).unwrap_or_else(|| panic!("{name}: not opened"));
@@ -352,6 +378,20 @@ fn secret_keys_are_asked_for_only_to_decrypt() {
     };
     open_protected(&fixture("signed.eml"), FROM, &keys, &mut secrets).unwrap();
     open_protected(&fixture("inline-signed.eml"), FROM, &keys, &mut secrets).unwrap();
+    // A PGP MESSAGE block that's only signed, or that isn't OpenPGP at all.
+    let only_signed = open_protected(
+        &fixture("inline-signed-only.eml"),
+        FROM,
+        &keys,
+        &mut secrets,
+    )
+    .unwrap();
+    assert_eq!(only_signed.status.encryption, Encryption::None);
+    let garbage = open_protected(GARBAGE_BLOCK, FROM, &keys, &mut secrets).unwrap();
+    assert_eq!(
+        garbage.status.encryption,
+        Encryption::CannotDecrypt(CannotDecrypt::Malformed)
+    );
     assert_eq!(asked.get(), 0);
     open_protected(
         &fixture("signed-then-encrypted.eml"),
@@ -361,6 +401,31 @@ fn secret_keys_are_asked_for_only_to_decrypt() {
     )
     .unwrap();
     assert_eq!(asked.get(), 1);
+}
+
+const GARBAGE_BLOCK: &[u8] = b"From: alice@example.org\r\nContent-Type: text/plain\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nbm90IG9wZW5wZ3A=\r\n-----END PGP MESSAGE-----\r\n";
+
+/// A cleartext-signed text whose signature can't be read isn't encrypted: its text is still shown.
+#[test]
+fn an_unreadable_cleartext_signature_keeps_the_text() {
+    let raw = b"From: alice@example.org\r\nContent-Type: text/plain\r\n\r\n-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA256\r\n\r\nStill readable.\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\nbm90IGEgc2lnbmF0dXJl\r\n-----END PGP SIGNATURE-----\r\n";
+    let alice = public("alice.pub.asc");
+    let keys = [PublicKey {
+        key: &alice,
+        on_file: true,
+    }];
+    let mut secrets = || panic!("nothing to decrypt");
+    let opened = open_protected(raw, FROM, &keys, &mut secrets).unwrap();
+    assert_eq!(
+        opened.status,
+        status(Encryption::None, Signature::Unreadable, Coverage::Whole)
+    );
+    let content = opened.content.unwrap();
+    assert_eq!(content.kind, ContentKind::Text);
+    assert!(content
+        .bytes
+        .windows(b"Still readable.".len())
+        .any(|w| w == b"Still readable."));
 }
 
 /// Tricky input 9: the platform key is gone. Encrypted mail says so; signatures still check.

@@ -1,0 +1,42 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Old ciphertext, signed and encrypted
+Message-ID: <encrypted-in-signed-encrypted@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="enc-b1"
+
+--enc-b1
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdAf8Dt0Wt4L1JKBdYrD6OgkB6MDnM3LXF0RrY0n2yaNV8w
+x1bCTCqSwwYH40ivWNjVLdZkH7HJewJcFDn3gUtSTFhancgf5Wab64PL5UREox9u
+0ukBuu4G9sjEjg57spctXr+j6MsLAzqPM7WIl5tHpieQW39ljw4YP5A8WVYA6P6V
+JWILS12R6dU4X6PqqBdrh9AjYhflTOzPHBD+1n3kPL+wwWGoSv5ee1UTnrugKz9S
+jScsk8o2UH+kizARaW1dK2SaZhx6ERePxSTyPe0seEAH3qxXUghubzzjq4CsMHAP
+YY8Xz9fBF3DMfoqQDYGaRoMRQpP/qrtztoLM0NwZmHTx4TnynAPcheZy+spbHPN6
+yYJ2JO9Jl2nzMVcjs6u3DicNkBoW0oa/d2p7wqQvhfGCJMB2ZufhE6wp47Ry47fo
+xv2/o316hNvlWz/nuw9aMlfEG1nGjczvJLzb2ZGKm02nOsZx9lTFOZlZTa5KSA5J
+IHAek/cgZFymp05Tgc2abvOU4AdPzY2RicHhd0pcanmvuxhWfkW52vkzXwfwBkbI
+G5o9uDbg0zZX3cVWrQ2ZzkQYPFaV66ODJN9WbeZaLGHflCWDwQwdJF6KKYNtcDJc
+dNQ23zHCTFKGXYvKut/klY2BvUkDre8NcIM332OZiF9lGSdimGFXFEIum20cEhPo
+FEUTfQn/wiZ+Z5xFkKpcVJ6vpkYiGcnInJwPaVKiWSFH05OFBwHd4xUy8lAadSYi
+uEnYEd6NVH0UElmKLNwN58eF2LC2mi392j5kqlrlK7K2WMCHFMxe67XYr9Bqz9bG
+LazUy4u2Oy5sXgBfJmU49Hx40Eb5L9QQfzHUMnkReSpUcyg+2ea1dp4BP1ULEbP4
+lSYwUF0idBqVx8uvRhwFwP42MBlpweprXKqHAuwwL9tHWz5kv+V5VwuVaAAk87Sb
+o5eMzgPZ24d5DgNlyJnv7766e7zfO7rodzCLR8uiSv08a9A97wm0RNzeW3nmekze
+FTgBj5fg/X8w4YX2DNNUYPnG6gfrWpRT2liliv6u1gRTmuVfojT+NrfmKhFj55sU
+WXvuYZMPMAgCdEjTG+zjnI6ypbpjl5FzJ147Oif+LoeVdJVqQ/dAJcdH9tsHSAQb
+JLxHcOxuvWaUrkBvymC3GAE/flRaXDiA+2q1LgL3SsjE/4oO3PVdmGHUhtLH7Omv
+KreAirDWfj3eZAF/JpWuyJKe3ANwmX2dLvEd
+=OxWb
+-----END PGP MESSAGE-----
+
+--enc-b1--

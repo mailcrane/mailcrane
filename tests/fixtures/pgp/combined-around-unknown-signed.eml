@@ -1,0 +1,37 @@
+From: Alice Example <alice@example.org>
+To: Bob Example <bob@example.org>
+Date: Thu, 03 Dec 2026 12:00:00 +0000
+MIME-Version: 1.0
+Subject: Combined around an unknown signature
+Message-ID: <combined-around-unknown-signed@example.org>
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted"; boundary="enc-b1"
+
+--enc-b1
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--enc-b1
+Content-Type: application/octet-stream
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DNEMTGLicjloSAQdAeANEB7pPBq7o0ZQMrocpvGYvg5AWIqcz1zPjxwmV1RIw
+dtU82jgXqow0NsNGlJp7sgybU1GVib0iZbZzqKWXJGZ7DyA/LILl8yH4QjrY2/5s
+0ukBkFffZbU9V1jVhbsBN5IwC/Le7PyW6rNySI6wVfH36c7Ev3T0O00NdPyismGX
+ubC0PmFoR9xNzLAkiRRwZW4nvBkwEC9TtwEYKEdHzp/1YxFDch+e1YwGgJMVZ9Jj
+yZ3MOh/6g+14iFJT5tKtuO/xV83vGvD8mUjJipy3NG6RpHjdZlHpB9WhR9xLBmiE
+/N3Wnw5ThVoDNq9A0EKm5ksBu/C9ZBUIqAbKfGTD09Hn5ieoNlaKErwMQMZhhpqK
+J2L4zTHavy2wFzZ7T5OemngVgbMxAITKHi75BXXUBVRwvYPYdDC82PQqxogT1muW
+sGiOm4JFjcj3HDCsSteY8bTQSUgxKNyA5xMhnZo2jf0UmHDyN2bIX3hl9hfgmh/W
+VCx3avbW55Fv0Sn/WjKNEneHjw0Z/XsJ6psqh8AF88bM31q7iws/KCiwSlwZRknv
+AzWBjJhToO5AWPCUe3x8vnhySmoJFlEp8ZU/PVgUCzF+3k+y2oX1SnEdThrG2GHt
+NaZoECFFGJFWMzC7GZtzp2GQHd41hZI9iYKNq/kB8cVqdfNFWI0G6oqHlw3K2pr/
+CAxtUhUyKDdoaKY8sQYghSFmDgjV6e1DWxafns4xmQhqWwyZ5CjtQ2At1RMpOL7l
+cta9AopD4K7D91FT7XGD8M9K8sE0skxPwAezKuqp9vgG5F/P8fmfv5EJFvpOB5Se
+HlgKg233Q3MgsPGs/MuWBokFmPrTA9Ew2FGx9xRqP8Ythd87G2vCnNoRz71xzL5E
+mdHhKc9agASTmkPsncHWx8u4vddbxYOVMulnOqi0TWkxVg==
+=n5WJ
+-----END PGP MESSAGE-----
+
+--enc-b1--

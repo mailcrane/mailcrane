@@ -8,7 +8,8 @@ They are shared by the `mailcrane-pgp` and `mailcrane-mime` tests and the
 - `*.asc`, `fingerprints.txt`: the keys, from `make-fixtures.sh`.
 - `messages/`: bare OpenPGP messages and signatures, from `messages/make-messages.sh`.
 - `*.eml`: whole messages in RFC 3156 PGP/MIME or with inline armor, from
-  `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`). Each `X.inner.eml` (or
+  `make-mime.sh` (GnuPG 2.4, see `gpg-version.txt`), and the layered ones
+  from `make-mime-layers.sh`, which reuses `make-mime.sh`'s output. Each `X.inner.eml` (or
   `.inner.txt`) is what `X.eml` holds encrypted, the test oracle: the
   decrypted bytes must equal it exactly.
 
@@ -56,3 +57,7 @@ it too fails if a new `.eml` has no row.
 | `inline-quoted-then-signed.eml` | Inline signed, partial | valid; the quoted encrypted block before it is passed over, not opened |
 | `inline-cut-off-then-signed.eml` | Inline signed, partial | valid; a cut-off BEGIN before the block isn't joined to its END |
 | `inline-bom-encrypted.eml` | Inline encrypted, whole | a byte-order mark before the block is blank; decrypts to `inline-encrypted.inner.txt` |
+| `inline-signed-only.eml` | Inline encrypted, whole | a `PGP MESSAGE` block that's only signed: not decrypted, shown as it came, signature unreadable |
+| `encrypted-in-signed-encrypted.eml` | Encrypted | signed by alice around `encrypted.eml`'s old ciphertext: decrypts to `encrypted.inner.eml`, no signature |
+| `partial-signed-in-encrypted.eml` | Encrypted | decrypts to a `multipart/mixed` of alice's signed part and an HTML part: shown whole, no signature |
+| `combined-around-unknown-signed.eml` | Encrypted | signed by alice (§6.2) around a `multipart/signed` by an unknown key: valid by alice |

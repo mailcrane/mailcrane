@@ -5,12 +5,15 @@
 //! top-level structure ([`mailcrane_mime::protected`]), decrypts it with the user's secret keys and
 //! checks its signatures against the stored public keys. The result's [`Content`] then goes through
 //! the normal MIME parser and sanitiser, like any body. Nothing here writes to disk or logs message
-//! content, and decrypted bytes are held as `Zeroizing`.
+//! content. The decrypted bytes this module holds are `Zeroizing`. The copies mail-parser makes
+//! while looking for a layer inside them aren't: that's beyond what this module can reach.
 //!
 //! Inside a decrypted entity, a further layer is opened (signed then encrypted, RFC 3156 §6.1), up
 //! to [`MAX_LAYERS`] in all. Inside a signed entity nothing more is decrypted: a signed wrapper
 //! round someone's old ciphertext would otherwise show its plaintext under the wrapper's signature
-//! (the decryption-oracle rule, see the module docs of [`mailcrane_mime::protected`]).
+//! (the decryption-oracle rule, see the module docs of [`mailcrane_mime::protected`]). For the same
+//! reason, an encrypted layer inside a decrypted one drops the outer signature: it signed the
+//! ciphertext, not what's shown.
 //!
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
 
@@ -117,6 +120,9 @@ pub enum CannotDecrypt {
     OverLimit,
     /// It uses something this version doesn't support.
     Unsupported,
+    /// None of the user's keys that could be read decrypts it, and one of them is damaged (its
+    /// stored copy can't be unwrapped or read).
+    KeyDamaged,
 }
 
 /// What the message's signature says.
@@ -258,8 +264,9 @@ pub fn open_stored(
                     out.missing = Some(CannotDecrypt::AuthenticationRequired);
                 }
                 Err(e) => {
-                    // The error names no key material; the fingerprint isn't secret.
-                    tracing::warn!(fingerprint = %row.fingerprint, error = %e, "secret key skipped");
+                    // Error codes only (AGENTS.md §4.4): the error names no key.
+                    tracing::warn!(error = %e, "secret key skipped");
+                    out.missing.get_or_insert(CannotDecrypt::KeyDamaged);
                 }
             }
         }
@@ -280,15 +287,18 @@ impl Walk<'_, '_> {
     fn open(&mut self, protection: Protection, depth: usize) -> Option<Content> {
         match protection {
             Protection::None => None,
-            Protection::Encrypted(e) => {
-                let bytes = self.decrypt(&e.ciphertext)?;
-                self.inside_decrypted(bytes, depth)
-            }
+            Protection::Encrypted(e) => match self.decrypt(&e.ciphertext) {
+                Ok(bytes) => self.inside_decrypted(bytes, depth),
+                Err(e) => {
+                    self.refuse(e);
+                    None
+                }
+            },
             Protection::Signed(s) => {
                 self.cover(s.coverage);
                 // Moved, not copied: inside a decrypted layer it's plaintext.
                 let signed = Zeroizing::new(s.signed);
-                self.status.signature = match mailcrane_pgp::verify_detached_signature(
+                let found = match mailcrane_pgp::verify_detached_signature(
                     &signed,
                     &s.signature,
                     &self.verifiers.bytes,
@@ -296,6 +306,7 @@ impl Walk<'_, '_> {
                     Ok(sigs) => self.verifiers.judge(&sigs),
                     Err(_) => Signature::Unreadable,
                 };
+                self.sign(found);
                 Some(Content {
                     bytes: signed,
                     kind: ContentKind::Entity,
@@ -304,26 +315,37 @@ impl Walk<'_, '_> {
             Protection::Inline(i) => {
                 self.cover(i.coverage);
                 let armored = Zeroizing::new(i.armored);
+                let text = |bytes| {
+                    Some(Content {
+                        bytes,
+                        kind: ContentKind::Text,
+                    })
+                };
                 match i.kind {
-                    InlineKind::Encrypted => {
-                        let bytes = self.decrypt(&armored)?;
-                        Some(Content {
-                            bytes,
-                            kind: ContentKind::Text,
-                        })
-                    }
+                    InlineKind::Encrypted => match self.decrypt(&armored) {
+                        Ok(bytes) => text(bytes),
+                        // A PGP MESSAGE block that's only signed (`gpg --sign --armor`): not
+                        // read here, so shown as it is, with a signature that can't be checked.
+                        Err(MessageError::NotEncrypted) => {
+                            self.sign(Signature::Unreadable);
+                            text(armored)
+                        }
+                        Err(e) => {
+                            self.refuse(e);
+                            None
+                        }
+                    },
                     InlineKind::Signed => {
                         match mailcrane_pgp::verify_cleartext(&armored, &self.verifiers.bytes) {
                             Ok(v) => {
-                                self.status.signature = self.verifiers.judge(&v.signatures);
-                                Some(Content {
-                                    bytes: Zeroizing::new(v.text.into_bytes()),
-                                    kind: ContentKind::Text,
-                                })
+                                let found = self.verifiers.judge(&v.signatures);
+                                self.sign(found);
+                                text(Zeroizing::new(v.text.into_bytes()))
                             }
+                            // It isn't encrypted: the text is still readable as it came.
                             Err(_) => {
-                                self.status.signature = Signature::Unreadable;
-                                None
+                                self.sign(Signature::Unreadable);
+                                text(armored)
                             }
                         }
                     }
@@ -332,9 +354,11 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// A decrypted entity: opens a whole signed or encrypted layer inside it. A partial one (other
-    /// parts beside it, all of them encrypted) is verified, and the whole entity is shown with
-    /// [`Coverage::Partial`], so no decrypted part is dropped. An inline block inside is left as it is.
+    /// A decrypted entity: opens a whole signed or encrypted layer inside it. The outer signature
+    /// signed an encrypted layer's ciphertext, not its plaintext, so it's dropped before opening
+    /// one. A partially signed entity inside (other parts beside it, all of them encrypted) is shown
+    /// whole and its signature isn't counted: it would vouch for the parts beside it. An inline
+    /// block inside is left as it is.
     ///
     /// `None` when an encrypted layer inside doesn't decrypt.
     fn inside_decrypted(&mut self, bytes: Zeroizing<Vec<u8>>, depth: usize) -> Option<Content> {
@@ -348,54 +372,96 @@ impl Walk<'_, '_> {
             return entity(bytes);
         }
         match protected::protection(&bytes) {
-            Ok(inner @ Protection::Encrypted(_)) => self.open(inner, depth + 1),
+            Ok(inner @ Protection::Encrypted(_)) => {
+                self.status.signature = Signature::None;
+                self.open(inner, depth + 1)
+            }
             Ok(Protection::Signed(s)) if s.coverage == Coverage::Partial => {
-                let _verified_part = self.open(Protection::Signed(s), depth + 1);
+                drop(Zeroizing::new(s.signed));
                 entity(bytes)
             }
             Ok(inner @ Protection::Signed(_)) => self.open(inner, depth + 1),
-            _ => entity(bytes),
+            Ok(Protection::Inline(i)) => {
+                drop(Zeroizing::new(i.armored));
+                entity(bytes)
+            }
+            Ok(Protection::None) | Err(_) => entity(bytes),
         }
     }
 
-    fn decrypt(&mut self, message: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let secrets = match &self.loaded {
-            Some(s) => s,
-            None => self.loaded.insert((self.secrets)()),
-        };
-        let keys: Vec<&SecretKeyMaterial> = secrets.keys.iter().collect();
-        let missing = secrets.missing;
-        match mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes) {
-            Ok(d) => {
-                self.status.encryption = Encryption::Decrypted;
-                if !d.signatures().is_empty() {
-                    self.status.signature = self.verifiers.judge(d.signatures());
+    /// Decrypts `message`. The secret keys are loaded once, and only for a message that's
+    /// encrypted and readable: a signed-only or damaged block never raises a screen-lock prompt.
+    fn decrypt(&mut self, message: &[u8]) -> Result<Zeroizing<Vec<u8>>, MessageError> {
+        let decrypted = match &self.loaded {
+            Some(secrets) => {
+                let keys: Vec<&SecretKeyMaterial> = secrets.keys.iter().collect();
+                mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes)
+            }
+            None => match mailcrane_pgp::decrypt(message, &[], &self.verifiers.bytes) {
+                Err(MessageError::NoKey) => {
+                    let secrets = self.loaded.insert((self.secrets)());
+                    let keys: Vec<&SecretKeyMaterial> = secrets.keys.iter().collect();
+                    mailcrane_pgp::decrypt(message, &keys, &self.verifiers.bytes)
                 }
-                Some(Zeroizing::new(d.plaintext().to_vec()))
-            }
-            Err(e) => {
-                let reason = match e {
-                    MessageError::NoKey => missing.unwrap_or(CannotDecrypt::NoSecretKey),
-                    MessageError::Integrity => CannotDecrypt::NotIntegrityProtected,
-                    MessageError::TooLarge { .. }
-                    | MessageError::PlaintextTooLarge { .. }
-                    | MessageError::TooDeep
-                    | MessageError::TooManyKeys { .. } => CannotDecrypt::OverLimit,
-                    MessageError::Unsupported { .. } => CannotDecrypt::Unsupported,
-                    MessageError::Malformed | MessageError::NotEncrypted => {
-                        CannotDecrypt::Malformed
-                    }
-                };
-                self.status.encryption = Encryption::CannotDecrypt(reason);
-                None
-            }
+                other => other,
+            },
+        }?;
+        self.status.encryption = Encryption::Decrypted;
+        if !decrypted.signatures().is_empty() {
+            let found = self.verifiers.judge(decrypted.signatures());
+            self.sign(found);
         }
+        Ok(Zeroizing::new(decrypted.plaintext().to_vec()))
+    }
+
+    /// Records why a layer didn't decrypt.
+    fn refuse(&mut self, e: MessageError) {
+        let missing = self.loaded.as_ref().and_then(|s| s.missing);
+        let reason = match e {
+            MessageError::NoKey => missing.unwrap_or(CannotDecrypt::NoSecretKey),
+            MessageError::Integrity => CannotDecrypt::NotIntegrityProtected,
+            MessageError::TooLarge { .. }
+            | MessageError::PlaintextTooLarge { .. }
+            | MessageError::TooDeep
+            | MessageError::TooManyKeys { .. } => CannotDecrypt::OverLimit,
+            MessageError::Unsupported { .. } => CannotDecrypt::Unsupported,
+            MessageError::Malformed | MessageError::NotEncrypted => CannotDecrypt::Malformed,
+        };
+        self.status.encryption = Encryption::CannotDecrypt(reason);
+    }
+
+    /// Records a layer's signature, [`combined`] with the one an outer layer already gave.
+    fn sign(&mut self, inner: Signature) {
+        let outer = std::mem::replace(&mut self.status.signature, Signature::None);
+        self.status.signature = combined(outer, inner);
     }
 
     fn cover(&mut self, coverage: Coverage) {
         if coverage == Coverage::Partial {
             self.status.coverage = Coverage::Partial;
         }
+    }
+}
+
+/// The status of an outer signature and one inside it, on what's shown. A bad outer signature
+/// stays (something was changed). A valid outer one stays unless the inner one is valid too, and
+/// then the sender's key wins. Otherwise the inner one says more about what's shown.
+fn combined(outer: Signature, inner: Signature) -> Signature {
+    match (&outer, &inner) {
+        (_, Signature::None) | (Signature::Bad { .. }, _) => outer,
+        (
+            Signature::Valid {
+                binding: Binding::OnFileForSender,
+                ..
+            },
+            Signature::Valid {
+                binding: Binding::NotOnFileForSender,
+                ..
+            },
+        ) => outer,
+        (Signature::Valid { .. }, Signature::Valid { .. }) => inner,
+        (Signature::Valid { .. }, _) => outer,
+        _ => inner,
     }
 }
 
@@ -575,6 +641,28 @@ mod tests {
                 binding: Binding::NotOnFileForSender
             }
         );
+    }
+
+    #[test]
+    fn an_outer_signature_is_combined_with_an_inner_one() {
+        let valid = |binding| Signature::Valid {
+            fingerprint: "A".into(),
+            binding,
+        };
+        let on_file = valid(Binding::OnFileForSender);
+        let elsewhere = valid(Binding::NotOnFileForSender);
+        let bad = Signature::Bad {
+            fingerprint: "A".into(),
+        };
+        let unknown = Signature::UnknownKey { key_id: None };
+        assert_eq!(combined(Signature::None, unknown.clone()), unknown);
+        assert_eq!(combined(on_file.clone(), unknown.clone()), on_file);
+        assert_eq!(combined(on_file.clone(), Signature::Unreadable), on_file);
+        assert_eq!(combined(on_file.clone(), elsewhere.clone()), on_file);
+        assert_eq!(combined(elsewhere.clone(), on_file.clone()), on_file);
+        assert_eq!(combined(bad.clone(), on_file.clone()), bad);
+        assert_eq!(combined(unknown.clone(), on_file.clone()), on_file);
+        assert_eq!(combined(on_file.clone(), Signature::None), on_file);
     }
 
     #[test]
