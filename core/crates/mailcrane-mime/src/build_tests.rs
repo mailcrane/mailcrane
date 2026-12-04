@@ -602,3 +602,139 @@ fn calendar_part_counts_toward_the_size_limit() {
     };
     assert_eq!(build_with(&d, DATE, &RANDOM), Err(BuildError::TooLarge));
 }
+
+// OpenPGP (#527, RFC 3156): the split into headers and entity, and the two
+// wrappers. The armored text here is a stand-in: crate mailcrane-pgp makes
+// the real thing, and mailcrane-core's tests open what it makes.
+
+const ARMORED_SIGNATURE: &str =
+    "-----BEGIN PGP SIGNATURE-----\n\nc3RhbmQtaW4=\n=AAAA\n-----END PGP SIGNATURE-----\n";
+const ARMORED_MESSAGE: &str =
+    "-----BEGIN PGP MESSAGE-----\n\nc3RhbmQtaW4=\n=AAAA\n-----END PGP MESSAGE-----\n";
+
+fn parts(d: &OutgoingMessage) -> MessageParts {
+    build_parts_fixed(d, DATE, &RANDOM).expect("builds")
+}
+
+#[test]
+fn the_parts_put_together_are_the_plain_message() {
+    let mut d = draft();
+    d.attachments = vec![OutgoingAttachment {
+        filename: "a.txt".into(),
+        mime_type: "text/plain".into(),
+        bytes: b"attached".to_vec(),
+    }];
+    let p = build_parts_with(&d, DATE, &RANDOM, BodyEncoding::Draft(d.encoding)).expect("builds");
+    let mut joined = p.headers.clone();
+    joined.extend_from_slice(&p.entity);
+    assert_eq!(joined, build(&d));
+    assert!(!text(&p.headers).contains("Content-Type"));
+    assert!(text(&p.entity).starts_with("Content-Type: multipart/mixed;"));
+}
+
+#[test]
+fn the_entity_is_seven_bit_whatever_the_draft_asks() {
+    let mut d = draft();
+    d.encoding = TransferEncoding::EightBit;
+    d.body_text = "Grüße  \nFrom here on\n.\n.. two dots\nend".into();
+    let p = parts(&d);
+    assert!(p.entity.iter().all(|b| *b < 0x80), "{}", text(&p.entity));
+    assert_wire_format(&p.entity);
+    let entity = text(&p.entity);
+    assert!(entity.contains("Content-Transfer-Encoding: quoted-printable"));
+    assert!(entity.contains("\r\nGr=C3=BC=C3=9Fe =20\r\n"), "{entity}");
+    assert!(entity.contains("\r\n=46rom here on\r\n"), "{entity}");
+    assert!(entity.contains("\r\n=2E\r\n"), "{entity}");
+    assert!(entity.contains("\r\n=2E. two dots\r\n"), "{entity}");
+    // The plain path is unchanged: a lone dot stays a dot there.
+    d.encoding = TransferEncoding::QuotedPrintable;
+    assert!(text(&build(&d)).contains("\r\n.\r\n"));
+}
+
+#[test]
+fn a_from_after_a_soft_line_break_is_encoded_too() {
+    let mut d = draft();
+    d.body_text = format!("{}From x", "a".repeat(75));
+    let entity = text(&parts(&d).entity);
+    assert!(entity.contains("=\r\n=46rom x\r\n"), "{entity}");
+}
+
+#[test]
+fn the_signed_message_carries_the_entity_byte_for_byte() {
+    let mut d = draft();
+    d.bcc = vec![addr(None, "hidden@example.org")];
+    let p = parts(&d);
+    let raw = pgp_signed_message(&p, "pgp-sha256", ARMORED_SIGNATURE);
+    assert_wire_format(&raw);
+    assert!(!header_block(&raw).to_ascii_lowercase().contains("\r\nbcc"));
+    let crate::protected::Protection::Signed(signed) =
+        crate::protected::protection(&raw).expect("parses")
+    else {
+        panic!("not signed: {}", text(&raw));
+    };
+    assert_eq!(signed.signed, p.entity);
+    assert_eq!(signed.micalg.as_deref(), Some("pgp-sha256"));
+    assert!(text(&signed.signature).starts_with("-----BEGIN PGP SIGNATURE-----"));
+    let parsed = parse_message(&raw).expect("parses");
+    assert_eq!(parsed.subject.as_deref(), Some("Lunch"));
+}
+
+#[test]
+fn the_encrypted_message_has_the_version_part_and_the_ciphertext_only() {
+    let mut d = draft();
+    d.body_text = "CANARY-527".into();
+    let p = parts(&d);
+    let raw = pgp_encrypted_message(&p, ARMORED_MESSAGE);
+    assert_wire_format(&raw);
+    assert!(!text(&raw).contains("CANARY-527"));
+    let crate::protected::Protection::Encrypted(encrypted) =
+        crate::protected::protection(&raw).expect("parses")
+    else {
+        panic!("not encrypted: {}", text(&raw));
+    };
+    let ciphertext = text(&encrypted.ciphertext).replace("\r\n", "\n");
+    assert_eq!(ciphertext.trim_end(), ARMORED_MESSAGE.trim_end());
+}
+
+#[test]
+fn a_hostile_micalg_cant_break_the_header() {
+    let raw = pgp_signed_message(
+        &parts(&draft()),
+        "pgp-sha256\r\nBcc: x\"",
+        ARMORED_SIGNATURE,
+    );
+    let headers = header_block(&raw);
+    assert!(headers.contains("micalg=pgp-sha256Bccx;"), "{headers}");
+    assert!(!headers.to_ascii_lowercase().contains("\r\nbcc"));
+}
+
+/// The wrappers' output for a fixed draft, kept as fixtures so changes to
+/// the wire format show up in review (`MAILCRANE_BLESS=1` rewrites them).
+#[test]
+fn pgp_wrappers_match_golden_fixtures() {
+    let mut d = draft();
+    d.from = addr(Some("Zoë Example"), "zoe@example.org");
+    d.subject = "Grüße".into();
+    d.body_text = "Hi,\n\nFrom now on: café = 3 €.  \n.\nBye\n".into();
+    let p = parts(&d);
+    for (name, built) in [
+        (
+            "composed-pgp-signed.eml",
+            pgp_signed_message(&p, "pgp-sha256", ARMORED_SIGNATURE),
+        ),
+        (
+            "composed-pgp-encrypted.eml",
+            pgp_encrypted_message(&p, ARMORED_MESSAGE),
+        ),
+    ] {
+        let path = format!(
+            "{}/../../../tests/fixtures/mime/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if std::env::var_os("MAILCRANE_BLESS").is_some() {
+            std::fs::write(&path, &built).expect("write fixture");
+        }
+        let want = std::fs::read(&path).expect("fixture exists");
+        assert_eq!(text(&built), text(&want), "{name}");
+    }
+}

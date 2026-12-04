@@ -7,14 +7,19 @@
 //! and [`remove_unusable_secret_keys`] clears them so a new platform key can be made.
 //!
 //! [`open_protected`] opens an encrypted or signed message with them when it's read (#526).
+//! [`protect`] signs and encrypts a message to send with them (#527).
 //!
 //! Nothing here reaches the app yet: it stays behind the crypto flag (#529).
 
 mod open;
+mod send;
 
 pub use open::{
     open_protected, open_stored, Binding, CannotDecrypt, Content, ContentKind, Coverage,
     CryptoStatus, Encryption, Opened, PublicKey, Secrets, Signature, MAX_LAYERS,
+};
+pub use send::{
+    encryption_keys, protect, BccCopy, EncryptionKeys, ProtectError, Protected, Security,
 };
 
 use std::collections::BTreeMap;

@@ -603,7 +603,7 @@ impl<'k> Verifiers<'k> {
 
 /// The address in a user id: inside its last `<…>`, else the whole user id if it's a bare address.
 /// Lower-case, for comparing.
-fn user_id_address(user_id: &[u8]) -> Option<String> {
+pub(super) fn user_id_address(user_id: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(user_id).ok()?;
     let address = match (text.rfind('<'), text.rfind('>')) {
         (Some(open), Some(close)) if open < close => text.get(open + 1..close)?,
