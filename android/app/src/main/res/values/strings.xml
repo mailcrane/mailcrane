@@ -831,9 +831,6 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <!-- Under an account in the account list when it must sign in again (#663). -->
     <string name="account_needs_sign_in">Sign in again</string>
     <!-- Settings search (#772 part 1) -->
-    <string name="settings_screen_inbox_reading">Inbox and reading</string>
-    <string name="settings_screen_writing">Writing</string>
-    <string name="settings_screen_swipe_actions">Swipe actions</string>
     <string name="settings_screen_privacy_security">Privacy and security</string>
     <string name="settings_screen_encryption">Encryption</string>
     <string name="settings_screen_account">Account</string>
@@ -909,7 +906,6 @@ Mailcrane uses the connection only to wait for new mail, so the extra battery us
     <string name="settings_status_grouped">Grouped by conversation</string>
     <string name="settings_status_not_grouped">One row per message</string>
     <string name="settings_status_undo_send">Undo send: %1$s</string>
-    <string name="settings_status_swipe">Right: %1$s · Left: %2$s</string>
     <string name="settings_status_on">On</string>
     <string name="settings_status_off">Off</string>
     <string name="settings_status_pair">%1$s · %2$s</string>

@@ -127,7 +127,7 @@ class ChoiceRowTest {
         compose.setContent {
             MailcraneTheme {
                 SettingsGroupScreen(
-                    SettingsScreenId.Writing,
+                    SettingsScreenId.General,
                     GroupSettings(undoSendSeconds = seconds, onUndoSendChange = { seconds = it }),
                     GroupSections(),
                     onBack = {},

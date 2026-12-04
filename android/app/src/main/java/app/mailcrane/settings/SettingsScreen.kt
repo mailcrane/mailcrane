@@ -171,7 +171,7 @@ fun SettingsScreen(
 ) {
     // Made before the pages below replace the list, so Back from them lands where the user was.
     val listScroll = rememberScrollState()
-    var screen by rememberSaveable { mutableStateOf(SettingsScreenId.Top) }
+    var screen by rememberSaveable(stateSaver = settingsScreenIdSaver) { mutableStateOf(SettingsScreenId.Top) }
     var highlight by rememberSaveable { mutableStateOf<String?>(null) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var allAccounts by rememberSaveable { mutableStateOf(false) }
@@ -251,7 +251,7 @@ fun SettingsScreen(
     val swipeLeft by viewModel.swipeLeft.collectAsStateWithLifecycle()
     if (screen != SettingsScreenId.Top) {
         val back = {
-            screen = SettingsScreenId.Top
+            screen = screen.parent ?: SettingsScreenId.Top
             highlight = null
         }
         BackHandler(onBack = back)
@@ -307,7 +307,11 @@ fun SettingsScreen(
                 debugTools = { DebugToolsSection(onAccountsChanged) },
             )
         CompositionLocalProvider(LocalSettingsHighlight provides highlight) {
-            SettingsGroupScreen(screen, settings, sections, onBack = back)
+            // Advanced opens Push wake-ups, whose Back returns to Advanced (#1282).
+            SettingsGroupScreen(screen, settings, sections, onBack = back, onOpen = {
+                screen = it
+                highlight = null
+            })
         }
         return
     }
@@ -329,8 +333,6 @@ fun SettingsScreen(
             SettingsStatus(
                 grouped = grouped,
                 undoSendSeconds = undoSend,
-                swipeRight = swipeRight,
-                swipeLeft = swipeLeft,
                 notificationsOn = notificationsEnabled,
                 notificationsAllowed = notificationsAllowed,
                 theme = themeMode,
@@ -363,8 +365,6 @@ data class SettingsStatus(
     // for previews and tests only.
     val grouped: Boolean? = true,
     val undoSendSeconds: Int? = DEFAULT_UNDO_SEND_SECONDS,
-    val swipeRight: SwipeAction? = DEFAULT_SWIPE_RIGHT,
-    val swipeLeft: SwipeAction? = DEFAULT_SWIPE_LEFT,
     val notificationsOn: Boolean? = true,
     /** Whether Android lets the app notify; switched on but blocked reads as blocked, not On. */
     val notificationsAllowed: Boolean = true,
@@ -380,9 +380,7 @@ data class SettingsStatus(
  */
 val SETTINGS_GROUPS =
     listOf(
-        SettingsScreenId.InboxAndReading,
-        SettingsScreenId.Writing,
-        SettingsScreenId.SwipeActions,
+        SettingsScreenId.General,
         SettingsScreenId.Notifications,
         SettingsScreenId.Appearance,
         SettingsScreenId.PrivacyAndSecurity,
@@ -456,30 +454,25 @@ internal fun groupStatus(
     // Empty until the group's values are read, rather than a default as if it were the user's (#921).
     val grouped = s.grouped
     val undoSend = s.undoSendSeconds
-    val right = s.swipeRight
-    val left = s.swipeLeft
     val notificationsOn = s.notificationsOn
     val theme = s.theme
     val density = s.density
     val appLockOn = s.appLockOn
     val backgroundDownload = s.backgroundDownload
     return when (group) {
-        SettingsScreenId.InboxAndReading ->
-            when (grouped) {
-                null -> ""
-                true -> stringResource(R.string.settings_status_grouped)
-                false -> stringResource(R.string.settings_status_not_grouped)
-            }
-        SettingsScreenId.Writing ->
-            if (undoSend == null) "" else stringResource(R.string.settings_status_undo_send, undoSendLabel(undoSend))
-        SettingsScreenId.SwipeActions ->
-            if (right == null || left == null) {
+        // "Grouped by conversation · Undo send: 10 seconds" (#1282).
+        SettingsScreenId.General ->
+            if (grouped == null || undoSend == null) {
                 ""
             } else {
+                val conversations =
+                    stringResource(
+                        if (grouped) R.string.settings_status_grouped else R.string.settings_status_not_grouped,
+                    )
                 stringResource(
-                    R.string.settings_status_swipe,
-                    stringResource(swipeLabel(right)),
-                    stringResource(swipeLabel(left)),
+                    R.string.settings_status_pair,
+                    conversations,
+                    stringResource(R.string.settings_status_undo_send, undoSendLabel(undoSend)),
                 )
             }
         SettingsScreenId.Notifications ->
@@ -508,6 +501,7 @@ internal fun groupStatus(
         SettingsScreenId.Advanced ->
             if (backgroundDownload == null) "" else stringResource(backgroundDownloadLabel(backgroundDownload))
         SettingsScreenId.Encryption,
+        SettingsScreenId.PushWakeUps,
         SettingsScreenId.Top,
         SettingsScreenId.About,
         SettingsScreenId.Account,

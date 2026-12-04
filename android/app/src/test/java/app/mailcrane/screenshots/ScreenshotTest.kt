@@ -175,6 +175,13 @@ class ScreenshotTest {
             SettingsGroupScreen(SettingsScreenId.Appearance, GroupSettings(), GroupSections(), onBack = {})
         }
 
+    /** General's four sections (#1282). */
+    @Test
+    fun settingsGeneral() =
+        capture("settings_general") {
+            SettingsGroupScreen(SettingsScreenId.General, GroupSettings(), GroupSections(), onBack = {})
+        }
+
     @Test
     fun accountSettings() =
         capture("account_settings") {

@@ -165,22 +165,33 @@ data class GroupSections(
     val debugTools: @Composable () -> Unit = {},
 )
 
-/** The screen of group [screen]; Top, About and Account aren't groups and show nothing here. */
+/**
+ * The screen of group [screen], or of a screen a group opens (Push wake-ups, through [onOpen]); Top, About and
+ * Account aren't groups and show nothing here.
+ */
 @Composable
 fun SettingsGroupScreen(
     screen: SettingsScreenId,
     settings: GroupSettings,
     sections: GroupSections,
     onBack: () -> Unit,
+    onOpen: (SettingsScreenId) -> Unit = {},
 ) {
     when (screen) {
-        SettingsScreenId.InboxAndReading -> InboxAndReadingScreen(settings.appearance, sections, onBack)
-        SettingsScreenId.Writing -> WritingScreen(settings.undoSendSeconds, settings.onUndoSendChange, onBack)
-        SettingsScreenId.SwipeActions -> SwipeActionsScreen(settings.swipe, onBack)
+        SettingsScreenId.General ->
+            GeneralScreen(
+                settings.appearance,
+                settings.swipe,
+                settings.undoSendSeconds,
+                settings.onUndoSendChange,
+                sections,
+                onBack,
+            )
         SettingsScreenId.Notifications -> NotificationsScreen(sections, onBack)
         SettingsScreenId.Appearance -> AppearanceScreen(settings.appearance, onBack)
         SettingsScreenId.PrivacyAndSecurity -> PrivacyAndSecurityScreen(settings, sections, onBack)
-        SettingsScreenId.Advanced -> AdvancedScreen(sections, onBack)
+        SettingsScreenId.Advanced -> AdvancedScreen(sections, onOpen, onBack)
+        SettingsScreenId.PushWakeUps -> PushWakeUpsScreen(sections, onBack)
         SettingsScreenId.Encryption,
         SettingsScreenId.Top,
         SettingsScreenId.About,

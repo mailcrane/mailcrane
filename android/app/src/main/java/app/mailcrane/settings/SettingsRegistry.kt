@@ -1,30 +1,69 @@
 package app.mailcrane.settings
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.saveable.Saver
 import app.mailcrane.R
 import java.text.Normalizer
 
 /**
- * The screens settings live on in the redesigned Settings (#772): the top level, its groups, and each account's
- * page. Parts 2 and 3 navigate by these ids.
+ * The screens settings live on in the redesigned Settings (#772): the top level, its groups, the screens a group
+ * opens, and each account's page. Parts 2 and 3 navigate by these ids; the screen shown is saved by its name
+ * ([settingsScreenIdSaver]).
  */
 enum class SettingsScreenId(
     /** The screen's name in a breadcrumb. */
     @StringRes val title: Int,
 ) {
     Top(R.string.settings_title),
-    InboxAndReading(R.string.settings_screen_inbox_reading),
-    Writing(R.string.settings_screen_writing),
-    SwipeActions(R.string.settings_screen_swipe_actions),
+    General(R.string.settings_screen_general),
     Notifications(R.string.settings_notifications_header),
     Appearance(R.string.settings_appearance_header),
     PrivacyAndSecurity(R.string.settings_screen_privacy_security),
     Encryption(R.string.settings_screen_encryption),
     Advanced(R.string.settings_advanced_header),
+
+    /** UnifiedPush, opened from Advanced (#1282). */
+    PushWakeUps(R.string.settings_screen_push_wake_ups),
     About(R.string.about_title),
 
     /** One account's page; a breadcrumb names the account instead. */
     Account(R.string.settings_screen_account),
+    ;
+
+    /**
+     * The screen Back returns to, and the first part of a breadcrumb when it isn't the top level: Advanced for Push
+     * wake-ups (#1282), the top level for every other screen, none for the top level itself.
+     */
+    val parent: SettingsScreenId?
+        get() =
+            when (this) {
+                Top -> null
+                PushWakeUps -> Advanced
+                else -> Top
+            }
+}
+
+/**
+ * Saves the screen by its name, so a config change restores it, and a name an update removed opens the top level
+ * instead of failing (#1282).
+ */
+val settingsScreenIdSaver: Saver<SettingsScreenId, String> =
+    Saver(
+        save = { it.name },
+        restore = { name -> SettingsScreenId.entries.firstOrNull { it.name == name } ?: SettingsScreenId.Top },
+    )
+
+/** Where [screen] lives, as search shows it: "Advanced › Push wake-ups" below a group, else the screen's name. */
+fun settingsBreadcrumb(
+    screen: SettingsScreenId,
+    text: (Int) -> String,
+): String {
+    val parent = screen.parent
+    return if (parent == null || parent == SettingsScreenId.Top) {
+        text(screen.title)
+    } else {
+        text(R.string.settings_breadcrumb).format(text(parent.title), text(screen.title))
+    }
 }
 
 /** Whether a setting applies to the whole app or to each account separately. */
@@ -62,52 +101,52 @@ data class SettingEntry(
  */
 val settingsRegistry: List<SettingEntry> =
     listOf(
-        // Inbox and reading.
+        // General: conversations and reading.
         SettingEntry(
             "group_by_conversation",
             R.string.settings_group_threads,
             R.string.settings_group_threads_summary,
             listOf(R.string.search_syn_threads),
-            SettingsScreenId.InboxAndReading,
+            SettingsScreenId.General,
         ),
         SettingEntry(
             "mark_read_mode",
             R.string.settings_mark_read,
             synonyms = listOf(R.string.search_syn_unread),
-            screen = SettingsScreenId.InboxAndReading,
+            screen = SettingsScreenId.General,
         ),
         SettingEntry(
             "after_move_action",
             R.string.settings_after_move,
             synonyms = listOf(R.string.search_syn_next_message),
-            screen = SettingsScreenId.InboxAndReading,
+            screen = SettingsScreenId.General,
         ),
         SettingEntry(
             "start_view",
             R.string.settings_start_view,
             synonyms = listOf(R.string.search_syn_open_app),
-            screen = SettingsScreenId.InboxAndReading,
+            screen = SettingsScreenId.General,
             available = { it.accountCount > 0 },
         ),
-        // Writing.
+        // General: writing.
         SettingEntry(
             "undo_send_seconds",
             R.string.settings_undo_send_header,
             synonyms = listOf(R.string.search_syn_delay),
-            screen = SettingsScreenId.Writing,
+            screen = SettingsScreenId.General,
         ),
-        // Swipe actions.
+        // General: swipe actions.
         SettingEntry(
             "swipe_right",
             R.string.settings_swipe_right,
             synonyms = listOf(R.string.search_syn_gesture),
-            screen = SettingsScreenId.SwipeActions,
+            screen = SettingsScreenId.General,
         ),
         SettingEntry(
             "swipe_left",
             R.string.settings_swipe_left,
             synonyms = listOf(R.string.search_syn_gesture),
-            screen = SettingsScreenId.SwipeActions,
+            screen = SettingsScreenId.General,
         ),
         // Notifications.
         SettingEntry(
@@ -130,7 +169,7 @@ val settingsRegistry: List<SettingEntry> =
             R.string.push_title,
             R.string.push_summary,
             listOf(R.string.search_syn_push),
-            SettingsScreenId.Notifications,
+            SettingsScreenId.PushWakeUps,
         ),
         // Appearance.
         SettingEntry(
@@ -347,7 +386,7 @@ fun searchSettings(
             val title = text(entry.title)
             when (entry.scope) {
                 // The place only, not the setting again (#816 review).
-                SettingScope.App -> listOf(SettingsSearchResult(entry, title, text(entry.screen.title)))
+                SettingScope.App -> listOf(SettingsSearchResult(entry, title, settingsBreadcrumb(entry.screen, text)))
                 SettingScope.Account -> accounts.map { SettingsSearchResult(entry, title, it.name, it.id) }
             }
         }

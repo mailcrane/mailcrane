@@ -8,7 +8,7 @@ Mailcrane has three ways to learn about new mail when it isn't on screen:
 | Always-on sync | A foreground service keeps an IMAP IDLE connection open | Under a minute | A permanent notification and an open connection |
 | Push wake-ups (optional) | A [UnifiedPush](https://unifiedpush.org) distributor app wakes Mailcrane, which then checks | Seconds: JMAP servers push by themselves; IMAP needs a gateway | No connection of Mailcrane's own |
 
-Push wake-ups are off by default and sit under Settings → Notifications. The periodic check keeps running beside them, so nothing is missed if the gateway is down.
+Push wake-ups are off by default and sit under Settings → Advanced → Push wake-ups. The periodic check keeps running beside them, so nothing is missed if the gateway is down.
 
 ## What the app does
 

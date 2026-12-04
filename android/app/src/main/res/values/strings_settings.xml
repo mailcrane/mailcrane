@@ -30,4 +30,16 @@
     <!-- #1281: a multiple-choice setting is one row that opens a list of its choices. TalkBack reads "Double-tap to open the list". -->
     <string name="settings_choice_open">open the list</string>
     <string name="settings_choice_cancel">Cancel</string>
+    <!-- #1282: the top level regrouped. General holds what Inbox and reading, Writing and Swipe actions had. -->
+    <string name="settings_screen_general">General</string>
+    <string name="settings_section_conversations">Conversations</string>
+    <string name="settings_section_reading">Reading</string>
+    <string name="settings_section_writing">Writing</string>
+    <!-- #1282: UnifiedPush moves from Notifications to its own screen, opened from Advanced. -->
+    <string name="settings_screen_push_wake_ups">Push wake-ups</string>
+    <string name="settings_push_wake_ups_row_summary">Let a UnifiedPush distributor app wake Mailcrane to check for mail</string>
+    <!-- #1282: where a search result lives when it's a screen below a group, for example "Advanced › Push wake-ups". -->
+    <string name="settings_breadcrumb">%1$s › %2$s</string>
+    <!-- #1282: on Notifications, pointing to the settings each account has on its own page. -->
+    <string name="settings_notifications_per_account">Sound and vibration are set per account, on each account’s page.</string>
 </resources>
