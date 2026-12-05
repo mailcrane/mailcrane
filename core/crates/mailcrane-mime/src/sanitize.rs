@@ -50,6 +50,85 @@ const MAX_NESTING: usize = 1024;
 /// of a flat 4 MB of `<br>` (0.64 s), which is no work at all here.
 const MAX_NESTING_WORK: usize = 30_000_000;
 
+/// Most attributes on one tag that is sanitised as HTML (#1533).
+/// html5ever's tokenizer compares each new attribute's name with every
+/// earlier one on the tag, so one tag of 100,000 attributes took 3.1 s in
+/// a release build on a desktop, and the time grows with the square of the
+/// count. Real mail has a few attributes a tag, about 20 at most; no
+/// fixture has more than 8. At this cap one tag costs about 1 ms, and the
+/// work budget charges each tag for its attributes, so many tags just
+/// under it fall back too.
+const MAX_ATTRS_PER_TAG: usize = 2_000;
+
+/// Most escape work that is sanitised as HTML (#1534): for each text node
+/// and attribute value, the `&`s and the bytes `0xC2` (U+0080 to U+00BF,
+/// `&nbsp;` among them) in it, times its length. At each of those,
+/// html5ever's serialiser looks over all the rest of the text for the next
+/// `<` or `>` (`write_escaped` in html5ever 0.40's `serialize/mod.rs`), so
+/// one long text node full of references took time growing with the
+/// square of its size: `&amp;` 1,000,000 times in one `<p>` (5 MB) took
+/// 13 s in a release build on a desktop. A reference, a bare `&` and a
+/// literal U+00A0 cost the same, so all count.
+///
+/// One unit is about 2.6 ps on a desktop for `&amp;` (the scan counts its
+/// five input bytes, the serialiser walks one), up to about 13 ps when
+/// every input byte stays in the text, so the cap is up to about 0.26 s,
+/// as for [`MAX_NESTING_WORK`]. Real mail is far below it: short text
+/// nodes between tags, each with a few references: no fixture passes
+/// 80,000, the layout fixtures repeated to 1 MB included. One text node of
+/// 1 MB with an `&` every 100 bytes comes to 10,000,000,000 and stays HTML.
+const MAX_CHAR_REF_WORK: u64 = 20_000_000_000;
+
+/// Largest ammonia output that goes on to the passes after it (#1531): a
+/// backstop for any growth the pre-scan's budgets miss, so `drop_hidden`,
+/// `process_images` and `collect_links` never walk, and copy, more than
+/// this. Twice the largest input.
+const MAX_SANITIZED_BYTES: usize = 2 * crate::limits::MAX_INPUT_BYTES;
+
+/// Most times larger than its input ammonia's output may be (#1531): under
+/// [`MAX_SANITIZED_BYTES`], the backstop for a small message that grows.
+/// Real mail comes out of ammonia smaller than it went in (styles and
+/// scripts go) or a little larger: `&amp;` for a bare `&` is 5 times, `rel`
+/// on a short link about 3. The #1531 case grew 400 times (164 KB to
+/// 70 MB).
+const MAX_SANITIZED_GROWTH: usize = 8;
+
+/// Output that is always allowed, whatever the growth: small messages never
+/// fall back for it.
+const SANITIZED_FLOOR: usize = 1 << 20;
+
+/// What [`sanitize_html`] may spend on a message before it shows it as
+/// plain text.
+struct Limits {
+    budget: nesting::Budget,
+    /// The most bytes of ammonia output.
+    output: usize,
+    /// Ammonia output up to this is allowed, whatever the input.
+    floor: usize,
+    /// Past the floor, the most times larger than the input it may be.
+    growth: usize,
+}
+
+impl Limits {
+    /// The most bytes of ammonia output for an input of `len` bytes.
+    fn output_for(&self, len: usize) -> usize {
+        self.output
+            .min(self.floor.max(len.saturating_mul(self.growth)))
+    }
+}
+
+const LIMITS: Limits = Limits {
+    budget: nesting::Budget {
+        depth: MAX_NESTING,
+        work: MAX_NESTING_WORK,
+        attrs_per_tag: MAX_ATTRS_PER_TAG,
+        escapes: MAX_CHAR_REF_WORK,
+    },
+    output: MAX_SANITIZED_BYTES,
+    floor: SANITIZED_FLOOR,
+    growth: MAX_SANITIZED_GROWTH,
+};
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,20 +218,33 @@ impl std::fmt::Debug for SanitizedHtml {
 
 /// Sanitises message HTML. Never panics.
 pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> SanitizedHtml {
+    sanitize_within(html, opts, &LIMITS)
+}
+
+/// The message as plain text, for one too costly to sanitise as HTML: one
+/// line per block, as in `text_plain` (#391, #446).
+fn plain_fallback(html: &UnsanitisedHtml) -> SanitizedHtml {
+    let text = crate::snippet::html_to_lines(html.as_unsanitised_str());
+    SanitizedHtml {
+        html: format!("<pre>{}</pre>", escape(&text)),
+        remote_resources_blocked: 0,
+        trackers_removed: 0,
+        trackers: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
+fn sanitize_within(
+    html: &UnsanitisedHtml,
+    opts: &SanitizeOptions,
+    limits: &Limits,
+) -> SanitizedHtml {
     // `ammonia` slows down sharply on very deep nesting, and the work at
     // each tag grows with the depth there, so a hostile message could freeze
     // the app. Show a message too deep, or too much work, as plain text
-    // instead (#1266, #1530).
-    if nesting::too_deep_or_costly(html.as_unsanitised_str(), MAX_NESTING, MAX_NESTING_WORK) {
-        // One line per block, as in `text_plain` (#391, #446).
-        let text = crate::snippet::html_to_lines(html.as_unsanitised_str());
-        return SanitizedHtml {
-            html: format!("<pre>{}</pre>", escape(&text)),
-            remote_resources_blocked: 0,
-            trackers_removed: 0,
-            trackers: Vec::new(),
-            links: Vec::new(),
-        };
+    // instead (#1266, #1530, #1531, #1533, #1534).
+    if nesting::over_budget(html.as_unsanitised_str(), &limits.budget) {
+        return plain_fallback(html);
     }
     // The internal URL prefix `cid:` references become. Used again below so a
     // second pass leaves already-rewritten images alone.
@@ -195,6 +287,9 @@ pub fn sanitize_html(html: &UnsanitisedHtml, opts: &SanitizeOptions) -> Sanitize
         })
         .clean(html.as_unsanitised_str())
         .to_string();
+    if cleaned.len() > limits.output_for(html.as_unsanitised_str().len()) {
+        return plain_fallback(html);
+    }
 
     // Hidden subtrees go before the image stage, so nothing in them loads (#1188).
     let cleaned = hidden::drop_hidden(&cleaned, !unhides.load(Ordering::Relaxed));
@@ -1180,6 +1275,218 @@ mod tests {
             );
             assert!(out.html == want, "{label}");
             assert!(out.links.is_empty() && out.trackers.is_empty(), "{label}");
+        }
+    }
+
+    /// The plain-text fallback for `html`, built as the sanitiser builds it.
+    fn fallback(html: &str) -> String {
+        format!(
+            "<pre>{}</pre>",
+            escape(&crate::snippet::html_to_lines(html))
+        )
+    }
+
+    /// No limits: what the sanitiser made of a message before the budgets.
+    const UNLIMITED: Limits = Limits {
+        budget: nesting::Budget {
+            depth: usize::MAX,
+            work: usize::MAX,
+            attrs_per_tag: usize::MAX,
+            escapes: u64::MAX,
+        },
+        output: usize::MAX,
+        floor: usize::MAX,
+        growth: usize::MAX,
+    };
+
+    fn run_unlimited(html: &str) -> SanitizedHtml {
+        sanitize_within(
+            &UnsanitisedHtml::new(html.to_owned()),
+            &opts(true),
+            &UNLIMITED,
+        )
+    }
+
+    /// Sanitised as HTML, and just as without the budgets.
+    fn assert_unchanged(label: &str, html: &str) {
+        let out = run(html, true);
+        assert!(!out.html.starts_with("<pre>"), "{label}");
+        assert!(out.html == run_unlimited(html).html, "{label}");
+    }
+
+    /// #1533: one tag with 100,000 attributes (3.1 s in a release build
+    /// before) is shown as plain text.
+    #[test]
+    fn a_tag_with_100k_attributes_falls_back() {
+        let attrs: String = (0..100_000).map(|i| format!(" a{i}")).collect();
+        let html = format!("<p{attrs}>x</p>");
+        let out = run(&html, true);
+        assert!(out.html == fallback(&html));
+        assert!(out.links.is_empty());
+    }
+
+    /// #1533: a tag with [`MAX_ATTRS_PER_TAG`] attributes stays HTML; one
+    /// more falls back.
+    #[test]
+    fn the_attribute_cap_is_the_boundary() {
+        let tag = |n: usize| {
+            let attrs: String = (0..n).map(|i| format!(" a{i}")).collect();
+            format!("<p{attrs}>x</p>")
+        };
+        assert_eq!(run(&tag(MAX_ATTRS_PER_TAG), true).html, "<p>x</p>");
+        let over = tag(MAX_ATTRS_PER_TAG + 1);
+        assert!(run(&over, true).html == fallback(&over));
+    }
+
+    /// #1533: many tags with a few attributes each are linear work.
+    #[test]
+    fn many_tags_with_a_few_attributes_stay_html() {
+        let html = "<p class=\"a\" id=\"b\" title=\"c\" dir=\"ltr\">x</p>".repeat(20_000);
+        assert_unchanged("20,000 tags", &html);
+    }
+
+    /// #1534: a million references, or bare `&`s, in one text node or one
+    /// attribute value (13 to 26 s in a release build before) are shown as
+    /// plain text.
+    #[test]
+    fn a_million_references_in_one_run_fall_back() {
+        let n = 1_000_000;
+        for (label, html) in [
+            ("&amp;", format!("<p>x{}</p>", "&amp;".repeat(n))),
+            ("&nbsp;", format!("<p>x{}</p>", "&nbsp;".repeat(n))),
+            ("&#38;", format!("<p>x{}</p>", "&#38;".repeat(n))),
+            ("&", format!("<p>x{}</p>", "& ".repeat(n))),
+            ("value", format!("<p title=\"{}\">x</p>", "&amp;".repeat(n))),
+        ] {
+            let out = run(&html, true);
+            assert!(out.html == fallback(&html), "{label}");
+        }
+    }
+
+    /// #1534: the same references in short text nodes are linear work, and
+    /// a text of 1 MB with an `&` every 100 bytes is under the budget.
+    #[test]
+    fn references_in_short_runs_stay_html() {
+        assert_unchanged("short runs", &"<p>a&amp;b&nbsp;c</p>".repeat(50_000));
+        let line = format!("{}&amp;", "x".repeat(95));
+        assert_unchanged("1 MB", &format!("<div>{}</div>", line.repeat(10_000)));
+    }
+
+    /// #1531: 500 different `<b>`s, then 20,000 paragraphs: html5ever opens
+    /// all 500 again in each (70 MB of output and 11 s in a release build
+    /// before). Shown as plain text.
+    #[test]
+    fn reopened_formatting_elements_fall_back() {
+        let bs: String = (0..500).map(|i| format!("<b x={i}>")).collect();
+        let html = format!("<p>{bs}</p>{}", "<p>x</p>".repeat(20_000));
+        assert!(run(&html, true).html == fallback(&html));
+    }
+
+    /// #1531: a few unclosed formatting tags before many paragraphs, as in
+    /// real mail, stay HTML.
+    #[test]
+    fn a_few_unclosed_formatting_tags_stay_html() {
+        let html = format!(
+            "<p><font face=\"Arial\" color=\"#333\"><b><i>Hello</p>{}",
+            "<p>x</p>".repeat(5_000)
+        );
+        assert_unchanged("5,000 paragraphs", &html);
+    }
+
+    /// #1531: past the output cap, the passes after ammonia don't run: the
+    /// message is shown as plain text.
+    #[test]
+    fn output_over_the_cap_falls_back() {
+        let html = "<p>hello <a href=\"https://example.org/\">world</a></p>";
+        let message = UnsanitisedHtml::new(html.to_owned());
+        let small = Limits {
+            output: 20,
+            ..UNLIMITED
+        };
+        let out = sanitize_within(&message, &opts(true), &small);
+        assert!(out.html == fallback(html));
+        assert!(out.links.is_empty());
+        let roomy = Limits {
+            output: 1000,
+            ..UNLIMITED
+        };
+        let out = sanitize_within(&message, &opts(true), &roomy);
+        assert!(out.html.starts_with("<p>"));
+        assert_eq!(out.links.len(), 1);
+    }
+
+    /// #1531 self-review: past the floor, output more times larger than
+    /// the input than the growth allows falls back too, under the cap.
+    #[test]
+    fn output_grown_past_the_limit_falls_back() {
+        // A bare `&` comes out as `&amp;`: 5 times.
+        let html = "&".repeat(1000);
+        let message = UnsanitisedHtml::new(html.clone());
+        let grows = |growth| Limits {
+            floor: 0,
+            growth,
+            ..UNLIMITED
+        };
+        let out = sanitize_within(&message, &opts(true), &grows(4));
+        assert!(out.html == fallback(&html));
+        let out = sanitize_within(&message, &opts(true), &grows(5));
+        assert_eq!(out.html, "&amp;".repeat(1000));
+        // Under the floor, any growth is allowed.
+        let floored = Limits {
+            floor: 5000,
+            growth: 1,
+            ..UNLIMITED
+        };
+        let out = sanitize_within(&message, &opts(true), &floored);
+        assert_eq!(out.html, "&amp;".repeat(1000));
+    }
+
+    /// #1531, #1533, #1534: every fixture, and the layout fixtures repeated
+    /// to 1 MB, sanitise as HTML with the same output as without the
+    /// budgets.
+    #[test]
+    fn the_fixtures_sanitise_as_before() {
+        let root = format!("{}/../../../tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+        let mut bodies = Vec::new();
+        for dir in ["html", "html/trackers", "mime"] {
+            let Ok(entries) = std::fs::read_dir(format!("{root}/{dir}")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.display().to_string();
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let html = if name.ends_with(".eml") {
+                    crate::parse_message(&bytes)
+                        .ok()
+                        .and_then(|m| m.text_html)
+                        .map(UnsanitisedHtml::into_unsanitised_string)
+                } else if name.ends_with(".html") {
+                    String::from_utf8(bytes).ok()
+                } else {
+                    None
+                };
+                if let Some(html) = html {
+                    bodies.push((name, html));
+                }
+            }
+        }
+        assert!(bodies.len() > 50, "only {} fixtures", bodies.len());
+        let layout: String = bodies
+            .iter()
+            .filter(|(name, _)| name.contains("layout-"))
+            .map(|(_, html)| html.as_str())
+            .collect();
+        let big = layout.repeat((1 << 20) / layout.len().max(1) + 1);
+        bodies.push(("layout fixtures to 1 MB".to_owned(), big));
+        for (name, html) in &bodies {
+            // Costly or deep on purpose: covered by their own tests.
+            if name.contains("costly-") || nesting::too_deep(html, MAX_NESTING) {
+                continue;
+            }
+            assert_unchanged(name, html);
         }
     }
 

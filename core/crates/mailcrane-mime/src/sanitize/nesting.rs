@@ -35,10 +35,38 @@
 //! the estimate a few levels per repeat while html5ever stays shallow: that
 //! falls back to plain text, never the other way.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::BuildHasher;
 use std::ops::ControlFlow;
 
 type Flow = ControlFlow<()>;
+
+/// What the sanitiser may spend on a message before it falls back to plain
+/// text. Each limit is explained where `sanitize.rs` sets it.
+pub(super) struct Budget {
+    /// The deepest nesting.
+    pub(super) depth: usize,
+    /// The most [`Depth::work`] (#1530).
+    pub(super) work: usize,
+    /// The most attributes on one tag (#1533).
+    pub(super) attrs_per_tag: usize,
+    /// The most escape work: see [`Depth::escapes`] (#1534). A `u64`, as
+    /// it's a product of two sizes.
+    pub(super) escapes: u64,
+}
+
+/// How many attribute pairs html5ever compares for one step of
+/// [`Depth::work`]. Its tokenizer checks each new attribute's name against
+/// every earlier one on the same tag (`finish_attribute` in html5ever 0.40's
+/// `tokenizer/mod.rs`), so a tag with `n` attributes costs `n(n-1)/2` name
+/// comparisons. One comparison of two interned names takes about 0.6 ns in a
+/// release build on a desktop (100,000 attributes: 3.1 s), and a step of the
+/// work budget about 3 to 8 ns, so 8 pairs make a step. Real tags have a few
+/// attributes and add nothing; a message of many tags each just under
+/// [`Budget::attrs_per_tag`] is charged for them, so the cap on one tag
+/// isn't a cap per byte of input that a long message multiplies (#1533).
+const ATTR_PAIRS_PER_STEP: usize = 8;
 
 /// Whether html5ever would nest `html` deeper than `max`, by the estimate.
 #[cfg(test)]
@@ -46,20 +74,47 @@ pub(super) fn too_deep(html: &str, max: usize) -> bool {
     too_deep_or_costly(html, max, usize::MAX)
 }
 
-/// Whether html5ever would nest `html` deeper than `max_depth`, by the
-/// estimate, or the sanitiser would do more than `max_work` steps on it
-/// (#1530). The work is the estimated open depth summed over every start
-/// and end tag the scan reads as markup: what walks over the stack at each
-/// tag (ammonia's tree builder, the link pass) costs about that much. Tags
-/// in raw text, scripts, styles and comments aren't read as tags, so they
-/// add nothing. One addition per tag, so the scan stays linear.
+/// [`over_budget`] with only the depth and the work limited.
+#[cfg(test)]
 pub(super) fn too_deep_or_costly(html: &str, max_depth: usize, max_work: usize) -> bool {
+    over_budget(
+        html,
+        &Budget {
+            depth: max_depth,
+            work: max_work,
+            attrs_per_tag: usize::MAX,
+            escapes: u64::MAX,
+        },
+    )
+}
+
+/// Whether html5ever would nest `html` deeper than `budget.depth`, by the
+/// estimate, or the sanitiser would do more than `budget.work` steps on it
+/// (#1530), or more than `budget.escapes` of escape work (#1534), or a tag
+/// has more than `budget.attrs_per_tag` attributes (#1533).
+///
+/// The work is the estimated open depth summed over every start and end
+/// tag the scan reads as markup: what walks over the stack at each tag
+/// (ammonia's tree builder, the link pass) costs about that much. On top
+/// of that come the formatting elements html5ever opens again at each
+/// point where it reconstructs them (#1531), and the attribute comparisons
+/// of tags with many attributes (#1533). Tags in raw text, scripts, styles
+/// and comments aren't read as tags, so they add nothing. A constant number
+/// of additions per tag or per byte, so the scan stays linear.
+pub(super) fn over_budget(html: &str, budget: &Budget) -> bool {
     // The estimate counts elements; a text leaf under the deepest one adds
     // a level.
-    let mut depth = Depth::new(max_depth.saturating_sub(1), max_work);
+    let mut depth = Depth::new(budget.depth.saturating_sub(1), budget.work);
+    depth.max_attrs = budget.attrs_per_tag;
+    depth.max_escapes = budget.escapes;
     // The peak too: an end tag that makes html5ever insert an element
-    // records its depth without stopping the scan.
-    depth.scan(html).is_break() || depth.peak > depth.max
+    // records its depth without stopping the scan. The work and the escape
+    // work too: charges made between tags are checked at the next tag, or
+    // here at the end.
+    depth.scan(html).is_break()
+        || depth.peak > depth.max
+        || depth.work > depth.max_work
+        || depth.escapes() > depth.max_escapes
 }
 
 /// The deepest the estimate gets on `html`.
@@ -70,12 +125,71 @@ pub(super) fn estimate(html: &str) -> usize {
     depth.peak
 }
 
-/// The work [`too_deep_or_costly`] counts on `html`.
+/// The work [`over_budget`] counts on `html`.
 #[cfg(test)]
 pub(super) fn work(html: &str) -> usize {
     let mut depth = Depth::new(usize::MAX, usize::MAX);
     let _ = depth.scan(html);
     depth.work
+}
+
+/// The escape work [`over_budget`] counts on `html`.
+#[cfg(test)]
+pub(super) fn escape_work(html: &str) -> u64 {
+    let mut depth = Depth::new(usize::MAX, usize::MAX);
+    let _ = depth.scan(html);
+    depth.escapes()
+}
+
+/// The most attributes [`over_budget`] sees on one tag of `html`.
+#[cfg(test)]
+pub(super) fn most_attrs(html: &str) -> usize {
+    let mut depth = Depth::new(usize::MAX, usize::MAX);
+    let _ = depth.scan(html);
+    depth.most_attrs
+}
+
+/// Text that html5ever keeps as one text node or one attribute value, as
+/// far as the scan follows it, for the escape work (#1534).
+#[derive(Clone, Copy, Default)]
+struct Run {
+    /// Bytes that make the serialiser stop and look again: `&` (a
+    /// character reference or a literal ampersand) and `0xC2` (the first
+    /// byte of U+0080 to U+00BF, `&nbsp;` among them).
+    escapes: usize,
+    /// Its length in the tree, at most: the input's, with 3 bytes for each
+    /// NUL, which html5ever turns into U+FFFD in attribute values and
+    /// RCDATA.
+    bytes: usize,
+}
+
+impl Run {
+    fn of(text: &[u8]) -> Self {
+        let mut run = Self::default();
+        run.add(text);
+        run
+    }
+
+    fn add(&mut self, text: &[u8]) {
+        let nuls = text.iter().filter(|&&b| b == 0).count();
+        self.escapes = self.escapes.saturating_add(escapes_in(text));
+        self.bytes = self
+            .bytes
+            .saturating_add(text.len())
+            .saturating_add(nuls.saturating_mul(2));
+    }
+
+    /// What serialising it costs, at most: every stop scans on to the end.
+    fn cost(self) -> u64 {
+        let escapes = u64::try_from(self.escapes).unwrap_or(u64::MAX);
+        let bytes = u64::try_from(self.bytes).unwrap_or(u64::MAX);
+        escapes.saturating_mul(bytes)
+    }
+}
+
+/// The bytes of `text` that start an escape point: see [`Run::escapes`].
+fn escapes_in(text: &[u8]) -> usize {
+    text.iter().filter(|&&b| b == b'&' || b == 0xC2).count()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,6 +329,31 @@ fn special(name: &str) -> bool {
             | "ul"
             | "wbr"
             | "xmp"
+    )
+}
+
+/// Elements html5ever inserts without pushing: each ends the text node
+/// before it, for the escape work (#1534).
+fn void(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "br"
+            | "embed"
+            | "hr"
+            | "image"
+            | "img"
+            | "input"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -381,6 +520,12 @@ struct Tag {
     /// The first `type` attribute is `hidden`, which keeps a table's
     /// `<input>` out of the in-body rules.
     hidden: bool,
+    /// How many attributes it has, duplicates included (#1533).
+    attrs: usize,
+    /// The escape work of its attribute values, each its own run (#1534).
+    value_cost: u64,
+    /// Its attributes, in any order: see [`attr_sig`].
+    sig: u64,
 }
 
 /// What the scan reads as text after the element it just opened.
@@ -407,6 +552,10 @@ struct Elem {
     /// A form `</form>` removed from the middle of the stack: still counted,
     /// but nothing sees it.
     dead: bool,
+    /// Its attribute count: html5ever's copies carry the attributes.
+    attrs: usize,
+    /// Its attributes, for the Noah's Ark clause: see [`attr_sig`].
+    sig: u64,
 }
 
 impl Elem {
@@ -421,10 +570,53 @@ struct Segment {
     /// Where in the stack it starts: just above its marker.
     start: usize,
     /// Formatting elements popped while still on the list, which html5ever
-    /// may open again: by name, (opened, popped) [`Depth::seq`]s.
-    pending: HashMap<String, BinaryHeap<(u64, u64)>>,
+    /// may open again: by name, (opened, popped) [`Depth::seq`]s, the
+    /// [`weight`] charged for it and its [`attr_sig`].
+    pending: HashMap<String, BinaryHeap<Pending>>,
     count: usize,
+    /// The [`weight`]s of the pending elements summed: what opening them all
+    /// again costs (#1531).
+    weight: usize,
+    /// How many pending elements of each name and attributes are charged.
+    /// html5ever keeps at most [`NOAHS_ARK`] of them on the list (the Noah's
+    /// Ark clause), which the model doesn't follow: past that, an element
+    /// is pending at no weight, so a tag left open in every paragraph
+    /// doesn't cost the square of their count.
+    ark: HashMap<(String, u64), usize>,
 }
+
+/// A pending formatting element: (opened, popped) [`Depth::seq`]s, the
+/// [`weight`] charged and the [`attr_sig`].
+type Pending = (u64, u64, usize, u64);
+
+/// Most entries of one name and attributes that html5ever keeps on the list
+/// of active formatting elements after a marker.
+const NOAHS_ARK: usize = 3;
+
+/// A signature of one attribute, summed over a tag's attributes so their
+/// order doesn't matter, as html5ever compares them for the Noah's Ark
+/// clause. The keys are random for each process, so a sender can't make two
+/// different tags collide; a reference html5ever decodes counts as
+/// different, which errs high.
+fn attr_sig(name: &[u8], value: &[u8]) -> u64 {
+    static KEYS: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(RandomState::new);
+    keys.hash_one((name.to_ascii_lowercase(), value))
+}
+
+/// What html5ever's reconstruct point does for one formatting element it
+/// opens again: a new element, and a copy of each attribute (#1531).
+fn weight(attrs: usize) -> usize {
+    attrs.saturating_add(1)
+}
+
+/// Steps of [`Depth::work`] for one unit of [`weight`]. Each copy is a new
+/// node in ammonia's tree that it then cleans and serialises, and the
+/// passes after it read: 500 `<b x=N>` opened again in each of 10,000
+/// paragraphs (5,000,000 copies of an element and an attribute) took
+/// 5.3 s in a release build on a desktop, about 0.5 us a unit, where a step
+/// of the work budget is about 8 ns.
+const STEPS_PER_COPY: usize = 64;
 
 impl Segment {
     fn new(id: u64, start: usize) -> Self {
@@ -433,6 +625,40 @@ impl Segment {
             start,
             pending: HashMap::new(),
             count: 0,
+            weight: 0,
+            ark: HashMap::new(),
+        }
+    }
+
+    /// Puts a popped formatting element on the pending list, charged its
+    /// [`weight`] unless [`NOAHS_ARK`] of the same are charged already.
+    fn add_pending(&mut self, elem: &Elem, popped: u64) {
+        let charged = self.ark.entry((elem.key.clone(), elem.sig)).or_default();
+        let w = if *charged < NOAHS_ARK {
+            *charged = charged.saturating_add(1);
+            weight(elem.attrs)
+        } else {
+            0
+        };
+        self.pending
+            .entry(elem.key.clone())
+            .or_default()
+            .push((elem.seq, popped, w, elem.sig));
+        self.count = self.count.saturating_add(1);
+        self.weight = self.weight.saturating_add(w);
+    }
+
+    /// Takes the latest pending element named `name` off the list.
+    fn take_pending(&mut self, name: &str) {
+        let Some((_, _, w, sig)) = self.pending.get_mut(name).and_then(BinaryHeap::pop) else {
+            return;
+        };
+        self.count = self.count.saturating_sub(1);
+        self.weight = self.weight.saturating_sub(w);
+        if w > 0 {
+            if let Some(charged) = self.ark.get_mut(&(name.to_owned(), sig)) {
+                *charged = charged.saturating_sub(1);
+            }
         }
     }
 }
@@ -445,8 +671,26 @@ struct Depth {
     peak: usize,
     /// The most [`Depth::work`] before the scan stops.
     max_work: usize,
-    /// The estimated depth summed over the tags read so far (#1530).
+    /// The estimated depth summed over the tags read so far (#1530), with
+    /// the formatting elements opened again (#1531) and attribute pairs
+    /// (#1533).
     work: usize,
+    /// The most attributes on one tag before the scan stops (#1533).
+    max_attrs: usize,
+    /// The most attributes seen on one tag.
+    most_attrs: usize,
+    /// The most [`Depth::escapes`] before the scan stops (#1534).
+    max_escapes: u64,
+    /// The escape work of the text nodes and attribute values done with.
+    escapes_done: u64,
+    /// The text node html5ever is adding to where the scan is, as far as
+    /// the scan can tell: it ends at a start tag that inserts an element
+    /// or at a comment, and goes on past end tags and tags html5ever
+    /// ignores, which errs high.
+    run: Run,
+    /// The text html5ever moves in front of a table (foster parenting). It
+    /// may join text fostered from anywhere in the table, so it never ends.
+    fostered: Run,
     open: Vec<Elem>,
     /// Where in `open` each name is, innermost last.
     at: HashMap<String, Vec<usize>>,
@@ -509,6 +753,12 @@ impl Depth {
             peak: 0,
             max_work,
             work: 0,
+            max_attrs: usize::MAX,
+            most_attrs: 0,
+            max_escapes: u64::MAX,
+            escapes_done: 0,
+            run: Run::default(),
+            fostered: Run::default(),
             in_text: 0,
             foreign_open: 0,
             inert: Vec::new(),
@@ -537,20 +787,14 @@ impl Depth {
             let lt = i.saturating_add(rel);
             let after = lt.saturating_add(1);
             if rel > 0 {
-                let mut text = lower.get(i..lt).unwrap_or_default();
-                if self.lf_at.take() == Some(i) {
-                    text = text
-                        .strip_prefix("\r\n")
-                        .or_else(|| text.strip_prefix(['\r', '\n']))
-                        .unwrap_or(text);
-                }
-                if !text.is_empty() {
-                    self.text_gap(text);
-                }
+                self.text_between(&lower, i, lt);
             }
             self.lf_at = None;
             let rest = lower.get(lt..).unwrap_or_default();
             if rest.starts_with("<!--") {
+                // A comment node ends the text node before it. ammonia
+                // drops it, but the text on either side stays two nodes.
+                self.end_run();
                 // `<!-->` and `<!--->` end at once.
                 let body = lt.saturating_add(4);
                 let tail = lower.get(body..).unwrap_or_default();
@@ -589,6 +833,8 @@ impl Depth {
                     self.in_text = self.in_text.saturating_add(tags_in(text));
                     self.check(0)?;
                     self.count_text_work(text)?;
+                    self.hedge_markup(text)?;
+                    self.run.add(text.as_bytes());
                     let Some(end) = end else {
                         return ControlFlow::Continue(());
                     };
@@ -624,12 +870,25 @@ impl Depth {
                 return ControlFlow::Continue(());
             };
             i = tag.end;
+            self.read_attrs(&tag, !closing)?;
             self.count_work()?;
             if closing {
+                // html5ever reads `</br>` as `<br>`.
+                if name == "br" {
+                    self.end_run();
+                }
                 self.end(name);
                 continue;
             }
+            let seq = self.seq;
             self.start(name, &tag)?;
+            // A void element html5ever inserted without the model pushing
+            // anything still ends the text node. In a table it may go in
+            // front of the table instead, which ends nothing the scan
+            // follows: the fostered text there never ends.
+            if self.seq == seq && void(name) {
+                self.end_run();
+            }
             let Some(text) = self.text.take() else {
                 continue;
             };
@@ -651,6 +910,15 @@ impl Depth {
                 self.in_text = self.in_text.saturating_add(tags_in(text));
                 self.check(0)?;
                 self.count_text_work(text)?;
+                self.hedge_markup(text)?;
+            }
+            // The text stays in the tree unless ammonia drops the element
+            // with its content, and its references are decoded there.
+            if !super::policy::CLEAN_CONTENT_TAGS.contains(&name) {
+                let text = content
+                    .get(..close.unwrap_or(content.len()))
+                    .unwrap_or_default();
+                self.run.add(text.as_bytes());
             }
             let Some(close) = close else {
                 return ControlFlow::Continue(());
@@ -665,9 +933,29 @@ impl Depth {
             let Some(closer) = tag_end(bytes, closer_name_end) else {
                 return ControlFlow::Continue(());
             };
+            self.read_attrs(&closer, false)?;
             i = closer.end;
         }
+        // Text after the last tag reconstructs too (#1531), and goes on the
+        // last text node (#1534).
+        if i < lower.len() {
+            self.text_between(&lower, i, lower.len());
+        }
         ControlFlow::Continue(())
+    }
+
+    /// The text of `lower[from..to]`, between two tags or after the last.
+    fn text_between(&mut self, lower: &str, from: usize, to: usize) {
+        let mut text = lower.get(from..to).unwrap_or_default();
+        if self.lf_at.take() == Some(from) {
+            text = text
+                .strip_prefix("\r\n")
+                .or_else(|| text.strip_prefix(['\r', '\n']))
+                .unwrap_or(text);
+        }
+        if !text.is_empty() {
+            self.text_gap(text);
+        }
     }
 
     /// The estimated depth now.
@@ -688,9 +976,10 @@ impl Depth {
 
     /// Adds the depth at a tag, before it's handled, to the work, and stops
     /// the scan once that's over the budget (#1530).
+    /// The escape work too (#1534): what text added since the last tag cost.
     fn count_work(&mut self) -> Flow {
         self.work = self.work.saturating_add(self.depth());
-        if self.work > self.max_work {
+        if self.work > self.max_work || self.escapes() > self.max_escapes {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -706,6 +995,50 @@ impl Depth {
         let cost = markup_in(text).saturating_mul(self.depth());
         self.work = self.work.saturating_add(cost);
         if self.work > self.max_work {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Charges the attributes of the tags in text the scan skips but
+    /// html5ever may read as markup, as [`Depth::read_attrs`] does for the
+    /// tags it reads, and all of the text as one text node for the escape
+    /// work: html5ever may leave SVG or MathML there and keep it, even in
+    /// an element ammonia otherwise drops with its content (#1533, #1534
+    /// self-review). Each tag is read once, so this stays linear.
+    fn hedge_markup(&mut self, text: &str) -> Flow {
+        self.escapes_done = self
+            .escapes_done
+            .saturating_add(Run::of(text.as_bytes()).cost());
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while let Some(rel) = bytes
+            .get(i..)
+            .and_then(|r| r.iter().position(|&b| b == b'<'))
+        {
+            let mut name_start = i.saturating_add(rel).saturating_add(1);
+            if bytes.get(name_start) == Some(&b'/') {
+                name_start = name_start.saturating_add(1);
+            }
+            if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+                i = name_start;
+                continue;
+            }
+            let mut name_end = name_start;
+            while bytes
+                .get(name_end)
+                .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'/' | b'>'))
+            {
+                name_end = name_end.saturating_add(1);
+            }
+            let Some(tag) = tag_end(bytes, name_end) else {
+                break;
+            };
+            self.read_attrs(&tag, true)?;
+            i = tag.end;
+        }
+        if self.work > self.max_work || self.escapes() > self.max_escapes {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -761,11 +1094,21 @@ impl Depth {
     /// A point that may reconstruct (text where the model doesn't follow
     /// html5ever's mode): the copies may be on top, and may still wait to
     /// be opened again, which errs high both ways.
+    ///
+    /// Each time it opens them, html5ever makes a new copy of each with its
+    /// attributes, however many times the same element was opened before:
+    /// that's charged to the work (#1531). The copies end the text node
+    /// html5ever was adding to.
     fn maybe_reopen_at_top(&mut self) {
         if self.not_yet && self.segments.last().is_some_and(|s| s.count > 0) {
             let len = self.open.len();
             if self.reopened.last().is_none_or(|&r| r < len) {
                 self.reopened.push(len);
+                let weight = self.segments.last().map_or(0, |s| s.weight);
+                self.work = self
+                    .work
+                    .saturating_add(weight.saturating_mul(STEPS_PER_COPY));
+                self.end_run();
             }
         }
     }
@@ -774,21 +1117,66 @@ impl Depth {
     /// character, whitespace too, and so do cells, captions and templates,
     /// and the table modes for text they foster parent. Whitespace in a
     /// table, and text in SVG or MathML, may not.
+    ///
+    /// The text then goes on the text node html5ever is adding to, or on
+    /// the text it fosters in front of the table, for the escape work
+    /// (#1534).
     fn text_gap(&mut self, text: &str) {
-        if !self.not_yet {
-            return;
-        }
         let body = matches!(
             self.mode(),
             Mode::Body | Mode::Cell | Mode::Caption | Mode::Template
         );
         let fostered = matches!(self.mode(), Mode::Table | Mode::TableBody | Mode::Row)
-            && text.bytes().any(|b| !b.is_ascii_whitespace());
-        if !self.foreign() && (body || fostered) {
-            self.reopen_at_top();
-        } else {
-            self.maybe_reopen_at_top();
+            && text.bytes().any(|b| !b.is_ascii_whitespace())
+            && !self.foreign();
+        if self.not_yet {
+            if !self.foreign() && (body || fostered) {
+                self.reopen_at_top();
+            } else {
+                self.maybe_reopen_at_top();
+            }
         }
+        if fostered {
+            self.fostered.add(text.as_bytes());
+        } else {
+            self.run.add(text.as_bytes());
+        }
+    }
+
+    /// Ends the text node html5ever is adding to where the scan is: an
+    /// element went in, or the current node changed.
+    fn end_run(&mut self) {
+        self.escapes_done = self.escapes_done.saturating_add(self.run.cost());
+        self.run = Run::default();
+    }
+
+    /// The escape work so far: for each text node and attribute value, the
+    /// bytes that make html5ever's serialiser stop, times its length
+    /// (#1534). At each stop, `write_escaped` (html5ever 0.40's
+    /// `serialize/mod.rs`) looks for the next `<`, `>` or quote over all
+    /// the rest of the text before it looks for the next `&` or `0xC2`, so
+    /// a long text full of them costs their number times its length.
+    fn escapes(&self) -> u64 {
+        self.escapes_done
+            .saturating_add(self.run.cost())
+            .saturating_add(self.fostered.cost())
+    }
+
+    /// The attributes of a tag the scan reads as markup: stops the scan past
+    /// [`Depth::max_attrs`], and charges what html5ever's tokenizer spends
+    /// comparing their names (#1533). A start tag's attribute values go to
+    /// the escape work (#1534); an end tag's are dropped.
+    fn read_attrs(&mut self, tag: &Tag, start: bool) -> Flow {
+        self.most_attrs = self.most_attrs.max(tag.attrs);
+        if tag.attrs > self.max_attrs {
+            return ControlFlow::Break(());
+        }
+        let pairs = tag.attrs.saturating_mul(tag.attrs.saturating_sub(1)) / 2;
+        self.work = self.work.saturating_add(pairs / ATTR_PAIRS_PER_STEP);
+        if start {
+            self.escapes_done = self.escapes_done.saturating_add(tag.value_cost);
+        }
+        ControlFlow::Continue(())
     }
 
     fn top_inert(&self) -> bool {
@@ -823,6 +1211,7 @@ impl Depth {
     }
 
     fn push(&mut self, name: &str, ns: Ns, tag: &Tag) -> Flow {
+        self.end_run();
         let index = self.open.len();
         let (key, classes, ip) = match ns {
             Ns::Html => (name.to_owned(), html_classes(name), Ip::None),
@@ -876,6 +1265,8 @@ impl Depth {
             seq: self.seq,
             entry,
             dead: false,
+            attrs: tag.attrs,
+            sig: tag.sig,
         });
         self.seq = self.seq.saturating_add(1);
         self.check(0)
@@ -897,6 +1288,13 @@ impl Depth {
         let Some(elem) = self.open.pop() else {
             return;
         };
+        self.end_run();
+        // Text fostered in front of a table joins only the text in front of
+        // that table.
+        if elem.is_html("table") {
+            self.escapes_done = self.escapes_done.saturating_add(self.fostered.cost());
+            self.fostered = Run::default();
+        }
         if elem.ns != Ns::Html {
             self.foreign_open = self.foreign_open.saturating_sub(1);
         }
@@ -933,12 +1331,7 @@ impl Depth {
         // list may be opened again.
         if let Some((at, id)) = elem.entry {
             if let Some(segment) = self.segments.get_mut(at).filter(|s| s.id == id) {
-                segment
-                    .pending
-                    .entry(elem.key)
-                    .or_default()
-                    .push((elem.seq, self.seq));
-                segment.count = segment.count.saturating_add(1);
+                segment.add_pending(&elem, self.seq);
                 self.pending = self.pending.saturating_add(1);
                 self.not_yet = true;
             }
@@ -1449,7 +1842,7 @@ impl Depth {
         let cloned = self.adopt("a");
         match (open, pending) {
             (Some(_), _) if cloned => {}
-            (Some((index, seq)), p) if p.is_none_or(|(opened, _)| opened < seq) => {
+            (Some((index, seq)), p) if p.is_none_or(|(opened, ..)| opened < seq) => {
                 if let Some(elem) = self.open.get_mut(index).filter(|e| e.seq == seq) {
                     elem.entry = None;
                     self.make_inert(index, index.saturating_add(1));
@@ -1457,10 +1850,9 @@ impl Depth {
             }
             (_, Some(latest)) => {
                 if let Some(segment) = self.segments.last_mut() {
-                    if let Some(heap) = segment.pending.get_mut("a") {
+                    if let Some(heap) = segment.pending.get("a") {
                         if heap.peek() == Some(&latest) {
-                            heap.pop();
-                            segment.count = segment.count.saturating_sub(1);
+                            segment.take_pending("a");
                             self.pending = self.pending.saturating_sub(1);
                             // Its copy may hold elements still open: it
                             // counts until they close. The lowest copy
@@ -1504,11 +1896,9 @@ impl Depth {
             let Some((at, id)) = elem.entry.take() else {
                 continue;
             };
-            let key = elem.key.clone();
-            let opened = elem.seq;
+            let elem = &*elem;
             if let Some(segment) = self.segments.get_mut(at).filter(|s| s.id == id) {
-                segment.pending.entry(key).or_default().push((opened, seq));
-                segment.count = segment.count.saturating_add(1);
+                segment.add_pending(elem, seq);
                 self.pending = self.pending.saturating_add(1);
             }
         }
@@ -1530,7 +1920,7 @@ impl Depth {
             .last()
             .and_then(|s| s.pending.get(name))
             .and_then(|h| h.peek().copied());
-        if let Some((opened, popped)) = latest_pending {
+        if let Some((opened, popped, ..)) = latest_pending {
             if open_seq.is_none_or(|s| s < opened) {
                 // Not in the stack, unless html5ever opened it again. Then
                 // it's gone from the list if nothing special has opened
@@ -1547,10 +1937,7 @@ impl Depth {
                     let from = self.open.partition_point(|e| e.seq < popped);
                     self.popped_inert(from);
                     if let Some(segment) = self.segments.last_mut() {
-                        if let Some(heap) = segment.pending.get_mut(name) {
-                            heap.pop();
-                        }
-                        segment.count = segment.count.saturating_sub(1);
+                        segment.take_pending(name);
                         self.pending = self.pending.saturating_sub(1);
                     }
                 }
@@ -2031,6 +2418,10 @@ fn tag_end(bytes: &[u8], mut i: usize) -> Option<Tag> {
                 }
             }
         }
+        // Duplicates too: html5ever compares them before it drops them.
+        tag.attrs = tag.attrs.saturating_add(1);
+        tag.value_cost = tag.value_cost.saturating_add(Run::of(value).cost());
+        tag.sig = tag.sig.wrapping_add(attr_sig(name, value));
         if [&b"color"[..], b"face", b"size"]
             .iter()
             .any(|n| name.eq_ignore_ascii_case(n))
@@ -2148,8 +2539,9 @@ mod tests {
         // each one at 2 under two `<div>`s.
         assert_eq!(work("<div><div></p></p></p>"), 1 + 3 * 2);
         // A `<b>` popped by `</div>` still counts while it's pending:
-        // <div> 0, <b> 1, </div> 2, then `<i>` at 1 (the pending `<b>`).
-        assert_eq!(work("<div><b></div><i>"), 4);
+        // <div> 0, <b> 1, </div> 2, then `<i>` at 1 (the pending `<b>`),
+        // and 64 for opening the `<b>` again under the `<i>` (#1531).
+        assert_eq!(work("<div><b></div><i>"), 4 + 64);
         // The sum saturates instead of overflowing.
         let mut depth = Depth::new(usize::MAX, usize::MAX);
         depth.work = usize::MAX - 1;
@@ -2254,21 +2646,222 @@ mod tests {
         let big = layout.repeat((1 << 20) / layout.len() + 1);
         bodies.push(("layout fixtures to 1 MB".to_owned(), big));
         let budget = super::super::MAX_NESTING_WORK;
+        let escape_budget = super::super::MAX_CHAR_REF_WORK;
+        let attrs_cap = super::super::MAX_ATTRS_PER_TAG;
         for (name, html) in &bodies {
+            let (work, escapes, attrs) = (work(html), escape_work(html), most_attrs(html));
             if name.contains("costly-") {
-                // Costly on purpose: clearly over the budget, so the fallback
-                // test still tests the budget if it's tuned.
-                let work = work(html);
-                assert!(work > budget * 2, "{name}: {work}");
+                // Costly on purpose: clearly over a budget, so the fallback
+                // test still tests it if it's tuned.
+                assert!(
+                    work > budget * 2 || escapes > escape_budget * 2 || attrs > attrs_cap * 2,
+                    "{name}: {work}, {escapes}, {attrs}"
+                );
                 continue;
             }
+            // Real mail has a few attributes a tag, and short text nodes.
+            assert!(attrs < attrs_cap / 50, "{name}: {attrs} attributes");
+            assert!(escapes < escape_budget / 100, "{name}: {escapes}");
             if too_deep(html, super::super::MAX_NESTING) {
                 // Deep on purpose (deep-*.html and the like).
                 continue;
             }
-            let work = work(html);
             assert!(work < budget / 100, "{name}: {work}");
         }
+    }
+
+    /// #1533: attributes are name tokens, quoted or not, with or without a
+    /// value, duplicates too; text in values, scripts, styles and comments
+    /// isn't counted.
+    #[test]
+    fn attributes_are_counted_per_tag() {
+        assert_eq!(most_attrs("<p a b='c d e' f=g/ h i=\"j k\" a>x</p>"), 6);
+        assert_eq!(most_attrs("<p/a/b/c>"), 3);
+        assert_eq!(most_attrs("<p title=\"a b c d e f\">x</p>"), 1);
+        assert_eq!(
+            most_attrs("<p>x<script>var s = '<p a b c d>';</script></p>"),
+            0
+        );
+        assert_eq!(most_attrs("<style>p a b c d { }</style><p>x</p>"), 0);
+        assert_eq!(most_attrs("<!-- <p a b c d> --><p>x</p>"), 0);
+        assert_eq!(most_attrs("<p a b>x</p c d e>"), 3);
+        // Cut off by the end of the input: dropped, as html5ever drops it.
+        assert_eq!(most_attrs("<p a>x<p a b c d"), 1);
+        // A raw text element's closer is read with its attributes.
+        assert_eq!(most_attrs("<textarea>x</textarea a b c d>"), 4);
+    }
+
+    /// #1533: a tag with the cap's attributes passes, one more doesn't.
+    #[test]
+    fn the_attribute_cap_is_inclusive() {
+        let budget = |attrs_per_tag| Budget {
+            depth: usize::MAX,
+            work: usize::MAX,
+            attrs_per_tag,
+            escapes: u64::MAX,
+        };
+        assert!(!over_budget("<p a b c>x</p>", &budget(3)));
+        assert!(over_budget("<p a b c d>x</p>", &budget(3)));
+        assert!(over_budget("<p>x</p a b c d>", &budget(3)));
+    }
+
+    /// #1533: a tag with many attributes is charged for comparing them, so
+    /// many tags just under the cap add up. Ten attributes are 45 pairs, 5
+    /// steps at 8 pairs a step; `<p>` itself is at depth 0. Three
+    /// attributes are 3 pairs: no step.
+    #[test]
+    fn attribute_pairs_are_charged_to_the_work() {
+        let ten: String = (0..10).map(|i| format!(" a{i}")).collect();
+        assert_eq!(work(&format!("<p{ten}>x")), 5);
+        assert_eq!(work("<p a b c>x"), 0);
+    }
+
+    /// #1531: the formatting elements opened again at a reconstruct point
+    /// are charged, one copy for each and one for each attribute, at
+    /// [`STEPS_PER_COPY`] a copy.
+    ///
+    /// `<p>` at depth 0, `<b x=1>` at 1, `<i>` at 2, `</p>` at 3: 6, as
+    /// before. `</p>` pops `<i>` and `<b>`, which stay on the list, so the
+    /// text after it opens both again: `<b x=1>` is 2 copies (itself and
+    /// `x`), `<i>` 1, so 3 x 64 = 192 more, 198 in all. A second text right
+    /// after adds nothing: they're open again. A `<p>` doesn't open them,
+    /// the text in it does: 6, `<p>` at 2 (the two pending), 192, then
+    /// `</p>` at 3.
+    #[test]
+    fn reopened_formatting_elements_are_charged() {
+        assert_eq!(work("<p><b x=1><i></p>"), 6);
+        assert_eq!(work("<p><b x=1><i></p>x"), 198);
+        assert_eq!(work("<p><b x=1><i></p>x<!---->y"), 198);
+        assert_eq!(work("<p><b x=1><i></p><p>x</p>"), 6 + 2 + 192 + 3);
+    }
+
+    /// #1531: formatting closed out of order: `<b>` at 0, `<i>` at 1,
+    /// `</b>` at 2. The adoption agency pops `<i>` with `<b>`, and `<i>`
+    /// stays on the list; `</i>` at 1 (the pending `<i>`) takes it off.
+    /// Nothing is pending at the text, and nothing went negative.
+    #[test]
+    fn formatting_closed_out_of_order_is_not_charged() {
+        assert_eq!(work("<b><i></b></i>x"), 4);
+        assert_eq!(work("<b><i></b></i>x</i></b></i>y"), 4);
+    }
+
+    /// #1534: the escape work is each text node's `&`s and `0xC2` bytes
+    /// times its length, worked out by hand below.
+    #[test]
+    fn escape_work_is_per_text_node() {
+        // "a&amp;b&amp;": 2 escapes, 12 bytes.
+        assert_eq!(escape_work("<p>a&amp;b&amp;</p>"), 24);
+        // A `<br>` ends the text node: 2 x 10, then 1 x 5.
+        assert_eq!(escape_work("<p>&amp;&amp;<br>&amp;</p>"), 25);
+        // Without it, one node: 3 x 15.
+        assert_eq!(escape_work("<p>&amp;&amp;&amp;</p>"), 45);
+        // So does a comment, and an element.
+        assert_eq!(escape_work("<p>&amp;&amp;<!---->&amp;</p>"), 25);
+        assert_eq!(escape_work("<p>&amp;&amp;<i>&amp;</i></p>"), 25);
+        // A literal U+00A0 (0xC2 0xA0) is one: 1 x 3 ("a" and two bytes).
+        assert_eq!(escape_work("<p>a\u{a0}</p>"), 3);
+        // A bare `&`: 1 x 2.
+        assert_eq!(escape_work("<p>& </p>"), 2);
+        // A start tag's attribute value is its own run: 2 x 10; an end
+        // tag's attributes are dropped.
+        assert_eq!(
+            escape_work("<a title=\"&amp;&amp;\">x</a title=\"&amp;\">"),
+            20
+        );
+        // Text fostered in front of a table goes on one node however much
+        // of the table is between: 2 x 10.
+        assert_eq!(
+            escape_work("<table>&amp;<tr><td>x</td></tr>&amp;</table>"),
+            20
+        );
+        // A script's content is dropped with it; a textarea's stays.
+        assert_eq!(escape_work("<script>a && b && c</script>"), 0);
+        assert_eq!(escape_work("<textarea>&amp;&amp;</textarea>"), 20);
+    }
+
+    /// #1534: many short text nodes with a few references each are linear
+    /// work, one long one isn't: 4 times the input is 4 times the work, or
+    /// 16 times.
+    #[test]
+    fn escape_work_grows_with_the_longest_text_node() {
+        let short = |n: usize| escape_work(&"<p>a&amp;b</p>".repeat(n));
+        assert_eq!(short(4_000), 4 * short(1_000));
+        let long = |n: usize| escape_work(&format!("<p>{}</p>", "&amp;".repeat(n)));
+        assert_eq!(long(4_000), 16 * long(1_000));
+    }
+
+    /// #1534: an escape budget is checked at the end too, for text after
+    /// the last tag.
+    #[test]
+    fn the_escape_budget_counts_text_after_the_last_tag() {
+        let budget = |escapes| Budget {
+            depth: usize::MAX,
+            work: usize::MAX,
+            attrs_per_tag: usize::MAX,
+            escapes,
+        };
+        assert!(!over_budget("<p>&amp;&amp;&amp;", &budget(45)));
+        assert!(over_budget("<p>&amp;&amp;&amp;", &budget(44)));
+    }
+
+    /// #1531 self-review: the same formatting tag left open in every
+    /// paragraph is charged at most [`NOAHS_ARK`] times a reconstruct, as
+    /// html5ever keeps at most three of them on the list, so the work stays
+    /// linear. Different attributes are different elements, all charged.
+    #[test]
+    fn identical_pending_elements_are_charged_three_times() {
+        let font = |n: usize| work(&"<p><font face=\"Arial\">Text</p>".repeat(n));
+        assert!(font(200) < 3 * font(100), "{} {}", font(100), font(200));
+        assert!(
+            font(700) < super::super::MAX_NESTING_WORK / 10,
+            "{}",
+            font(700)
+        );
+        let b = |n: usize| work(&"<p><b>x</p>".repeat(n));
+        assert!(b(1000) < super::super::MAX_NESTING_WORK / 10, "{}", b(1000));
+        // The attributes in any order are the same element.
+        let swapped = |n: usize| {
+            work(&"<p><font face=a color=b>x</p><p><font color=b face=a>x</p>".repeat(n))
+        };
+        assert!(swapped(200) < 3 * swapped(100));
+        // Different values: each one pending is charged at each paragraph.
+        let distinct = |n: usize| {
+            let opened: String = (0..n).map(|i| format!("<b x={i}>")).collect();
+            work(&format!("<p>{opened}</p>{}", "<p>x</p>".repeat(n)))
+        };
+        assert!(distinct(200) > 3 * distinct(100));
+    }
+
+    /// #1533, #1534 self-review: in text the scan skips but html5ever may
+    /// read as markup, the tags' attributes count, and the text counts for
+    /// the escape work even in an element ammonia drops with its content.
+    #[test]
+    fn text_html5ever_may_read_as_markup_is_charged() {
+        let open = "<math><annotation-xml encoding=\"text/html\"><style>";
+        assert_eq!(most_attrs(&format!("{open}<p a b c d e>x</style>")), 5);
+        assert_eq!(most_attrs("<svg><![CDATA[<p a b c d>]]></svg>"), 4);
+        assert_eq!(escape_work(&format!("{open}&&&&</style>")), 16);
+        // Without SVG or MathML open, the style's text is gone.
+        assert_eq!(most_attrs("<style><p a b c d e>x</style>"), 0);
+        assert_eq!(escape_work("<style>&&&&</style>"), 0);
+    }
+
+    /// #1534 self-review: the text fostered in front of one table doesn't
+    /// join the text in front of the next.
+    #[test]
+    fn fostered_text_ends_with_its_table() {
+        let table = "<table>&nbsp;<tr><td>x</td></tr></table>";
+        let one = escape_work(table);
+        assert!(one > 0);
+        assert_eq!(escape_work(&table.repeat(1000)), 1000 * one);
+    }
+
+    /// #1534 self-review: a NUL counts 3 bytes, the U+FFFD html5ever puts
+    /// in its place in an attribute value.
+    #[test]
+    fn a_nul_counts_three_bytes() {
+        assert_eq!(escape_work("<p title=\"&\0\0\0\">x</p>"), 10);
+        assert_eq!(escape_work("<p title=\"&abc\">x</p>"), 4);
     }
 
     /// #1273 round 2: the end of a comment is found in one forward pass;

@@ -284,6 +284,42 @@ fn sanitize_many_tags_under_deep_nesting_falls_back() -> R {
     Ok(())
 }
 
+/// #1531, #1533, #1534: formatting elements html5ever would open again in
+/// every paragraph, a tag with too many attributes, and one long text full
+/// of ampersands fall back to plain text, with no links.
+#[test]
+fn sanitize_costly_formatting_and_attributes_fall_back() -> R {
+    for (fixture, text) in [
+        ("costly-reopened-formatting.html", "reopened text"),
+        ("costly-attributes-on-one-tag.html", "attribute text"),
+        (
+            "costly-references-in-one-text.html",
+            "reference text &amp;&amp;",
+        ),
+    ] {
+        let html = read_fixture(fixture)?;
+        let out = run(&html, false);
+        assert!(
+            out.html.starts_with("<pre>"),
+            "{fixture}: {}",
+            out.html.get(..80).unwrap_or_default()
+        );
+        assert!(out.html.contains(text), "{fixture}");
+        assert!(out.links.is_empty(), "{fixture}");
+    }
+    Ok(())
+}
+
+/// #1534: one text node of a million character references falls back to
+/// plain text; the same references in short paragraphs stay HTML.
+#[test]
+fn sanitize_long_runs_of_references_fall_back() {
+    let out = run(&format!("<p>x{}</p>", "&amp;".repeat(1_000_000)), false);
+    assert!(out.html.starts_with("<pre>x&amp;&amp;"));
+    let out = run(&"<p>a&amp;b</p>".repeat(100_000), false);
+    assert!(out.html.starts_with("<p>a&amp;b</p>"));
+}
+
 /// #1530: the sanitiser itself grows about linearly on the hostile shapes,
 /// a thousand levels and then cheap tags, in HTML and in text html5ever
 /// may read as markup: 16 times the bytes take at most 64 times as long.
