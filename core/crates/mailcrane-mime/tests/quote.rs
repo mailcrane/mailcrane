@@ -63,14 +63,18 @@ fn html_gmail_quote_folds() -> R {
     assert!(!rest.contains("gmail_quote"), "{rest}");
     let quote = quote.ok_or("folded")?;
     assert!(
-        quote.starts_with(r#"<div class="gmail_quote gmail_quote_container">"#),
+        quote.contains(r#"<div class="gmail_quote gmail_quote_container">"#),
+        "{quote}"
+    );
+    assert!(
+        !quote.contains("Thanks!") && !quote.contains("track.example.com"),
         "{quote}"
     );
     assert!(
         quote.contains("wrote:") && quote.contains("track.example.net"),
         "{quote}"
     );
-    assert!(quote.trim_end().ends_with("</blockquote></div>"), "{quote}");
+    assert!(quote.contains("</blockquote></div>"), "{quote}");
     Ok(())
 }
 
@@ -79,13 +83,15 @@ fn html_apple_cite_folds() -> R {
     let (rest, quote) = html("quote-html-apple-cite.eml")?;
     assert!(rest.contains("Thanks!"), "{rest}");
     assert!(rest.contains("<div><br></div><br></body></html>"), "{rest}");
-    assert_eq!(
-        quote.as_deref(),
-        Some(concat!(
+    let quote = quote.ok_or("folded")?;
+    assert!(
+        quote.contains(concat!(
             r#"<blockquote type="cite"><div>On 1 Dec 2026, at 09:00, Ben &lt;ben@example.org&gt; wrote:</div>"#,
             r#"<br class="Apple-interchange-newline"><div><div>line 1</div></div></blockquote>"#,
-        ))
+        )),
+        "{quote}"
     );
+    assert!(!quote.contains("Thanks!"), "{quote}");
     Ok(())
 }
 
@@ -96,14 +102,16 @@ fn html_thunderbird_folds_with_its_cite_prefix() -> R {
         rest.contains("<p>Thanks!</p>") && !rest.contains("moz-cite-prefix"),
         "{rest}"
     );
-    assert_eq!(
-        quote.map(|q| q.replace("\r\n", "\n")).as_deref(),
-        Some(concat!(
+    let quote = quote.ok_or("folded")?.replace("\r\n", "\n");
+    assert!(
+        quote.contains(concat!(
             r#"<div class="moz-cite-prefix">On 01/12/2026 09:00, Ben wrote:<br></div>"#,
             "\n",
             r#"<blockquote type="cite" cite="mid:ben-1@example.org">line 1</blockquote>"#,
-        ))
+        )),
+        "{quote}"
     );
+    assert!(!quote.contains("Thanks!"), "{quote}");
     Ok(())
 }
 

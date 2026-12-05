@@ -1079,6 +1079,12 @@ fn tracker_hit(attrs: &[(&str, &str)]) -> Option<TrackerHit> {
     Some(TrackerHit { domain, kind })
 }
 
+/// Whether an image with these attributes is tracker-sized or hidden, as the
+/// tracker test reads them: the quote split doesn't count it as content (#1376).
+pub(crate) fn is_tracker_sized(attrs: &[(&str, &str)]) -> bool {
+    size_or_visibility(attrs).is_some()
+}
+
 fn size_or_visibility(attrs: &[(&str, &str)]) -> Option<TrackerKind> {
     #[allow(clippy::cast_precision_loss)]
     let max = policy::TRACKER_MAX_PX as f32;

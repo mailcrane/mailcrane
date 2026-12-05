@@ -1,11 +1,12 @@
 //! Runs the HTML sanitiser on arbitrary input. The sanitiser only accepts HTML
 //! that came out of the MIME parser, so the input is wrapped in a minimal
-//! `text/html` message first. Any panic or hang is a finding.
+//! `text/html` message first. The reader's quote split runs on it too. Any
+//! panic or hang is a finding.
 #![no_main]
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
-use mailcrane_mime::{parse_message, sanitize_html, SanitizeOptions};
+use mailcrane_mime::{parse_message, sanitize_html, split_html_quote, SanitizeOptions};
 
 const HEADER: &[u8] = b"Content-Type: text/html; charset=utf-8\r\n\r\n";
 
@@ -30,5 +31,11 @@ fuzz_target!(|data: &[u8]| {
             cid_url,
         };
         let _ = sanitize_html(html, &opts);
+        // The reader's quote split (#1376), and each part sanitised on its own.
+        let (rest, quote) = split_html_quote(html);
+        let _ = sanitize_html(&rest, &opts);
+        if let Some(quote) = quote {
+            let _ = sanitize_html(&quote, &opts);
+        }
     }
 });

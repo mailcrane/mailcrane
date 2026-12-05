@@ -17,8 +17,9 @@ use crate::UnsanitisedHtml;
 /// that line ends with `:` (an attribution such as "On Tue, Ben wrote:", in
 /// any language). Text after the quote, a `-- ` signature included, means
 /// there's no trailing quote. Both parts lose their trailing whitespace.
-/// Returns the text unchanged and `None` when there's no quote, or nothing
-/// but a quote.
+/// Returns the text unchanged and `None` when there's no quote, nothing but a
+/// quote, or the quote is a forwarded message ([`is_forward`]): a forward's
+/// note is not the point of it.
 pub fn split_plain_quote(text: &str) -> (String, Option<String>) {
     let mut lines: Vec<(usize, &str)> = Vec::new();
     let mut at = 0;
@@ -28,30 +29,61 @@ pub fn split_plain_quote(text: &str) -> (String, Option<String>) {
     }
     let is_blank = |l: &str| l.trim().is_empty();
     let is_quote = |l: &str| l.starts_with('>');
+    let line = |i: usize| lines.get(i).map_or("", |&(_, l)| l);
 
     // The run of blank and quoted lines that reaches the end.
     let mut first = lines.len();
-    while first > 0 && (is_blank(lines[first - 1].1) || is_quote(lines[first - 1].1)) {
-        first -= 1;
+    while let Some(prev) = first.checked_sub(1) {
+        if !(is_blank(line(prev)) || is_quote(line(prev))) {
+            break;
+        }
+        first = prev;
     }
     // Its first quoted line: blank lines before it stay with the new text.
-    let Some(quote) = (first..lines.len()).find(|&i| is_quote(lines[i].1)) else {
+    let Some(&(mut start, _)) = lines
+        .get(first..)
+        .and_then(|run| run.iter().find(|&&(_, l)| is_quote(l)))
+    else {
         return (text.to_owned(), None);
     };
-    let mut start = lines[quote].0;
     // Line `first - 1` is neither blank nor quoted: the attribution, if it
     // ends with a colon.
-    if first > 0 && ends_with_colon(lines[first - 1].1) {
-        start = lines[first - 1].0;
+    if let Some(&(at, l)) = first.checked_sub(1).and_then(|i| lines.get(i)) {
+        if ends_with_colon(l) {
+            start = at;
+        }
     }
-    let new_text = text[..start].trim_end();
-    if new_text.is_empty() {
+    let (Some(new_text), Some(quote)) = (text.get(..start), text.get(start..)) else {
+        return (text.to_owned(), None);
+    };
+    let new_text = new_text.trim_end();
+    if new_text.is_empty() || is_forward(quote) {
         return (text.to_owned(), None);
     }
-    (
-        new_text.to_owned(),
-        Some(text[start..].trim_end().to_owned()),
-    )
+    (new_text.to_owned(), Some(quote.trim_end().to_owned()))
+}
+
+/// Whether a quote starts as a forwarded message does: Gmail's "----------
+/// Forwarded message ---------" (dashed in every language), Apple Mail's
+/// "Begin forwarded message:" and its common translations. Only the start is
+/// read, so a long quote costs nothing more.
+fn is_forward(quote: &str) -> bool {
+    let mut n = quote.len().min(2048);
+    while !quote.is_char_boundary(n) {
+        n -= 1;
+    }
+    let head = quote.get(..n).unwrap_or_default().to_lowercase();
+    [
+        "forwarded message",
+        "----------",
+        "weitergeleitete",
+        "message transféré",
+        "mensaje reenviado",
+        "messaggio inoltrato",
+        "doorgestuurd bericht",
+    ]
+    .iter()
+    .any(|m| head.contains(m))
 }
 
 /// Whether an attribution line ends with a colon (ASCII or full-width),
@@ -66,30 +98,70 @@ fn ends_with_colon(line: &str) -> bool {
 /// elements with no text or image don't count) when it is a `<blockquote>`,
 /// a Gmail `<div class="gmail_quote">`, or a Thunderbird
 /// `<div class="moz-cite-prefix">` followed by a `<blockquote>`. The element
-/// just before a trailing `<blockquote>` goes with it when its text ends with
-/// `:` (the attribution). A `<div>` wrapping the quote at the end (Apple Mail)
-/// is looked into; a table cell, list or other element isn't, so a quote
-/// there stays shown.
+/// (or text) just before a trailing `<blockquote>` goes with it when its text
+/// ends with `:` (the attribution). A `<div>` wrapping the quote at the end
+/// (Apple Mail) is looked into; a table cell, list or other element isn't, so
+/// a quote there stays shown.
+///
+/// The new text is the source less the quote. The quote's document is the
+/// source less everything else around it: the elements wrapping it, `<head>`
+/// and `<style>` stay, so it renders and is sanitised as it would be in place
+/// (text a wrapper hides stays hidden, a wrapper's `dir` still applies).
 ///
 /// Returns the HTML unchanged and `None` when there's no trailing quote,
-/// nothing but a quote, or the HTML is too costly to sanitise (it's shown as
-/// plain text whole).
+/// nothing but a quote, a forwarded message ([`is_forward`]), or the HTML is
+/// too costly to sanitise (it's shown as plain text whole).
 pub fn split_html_quote(html: &UnsanitisedHtml) -> (UnsanitisedHtml, Option<UnsanitisedHtml>) {
     let src = html.as_unsanitised_str();
     if crate::sanitize::too_costly(src) {
         return (html.clone(), None);
     }
     let tree = Tree::parse(src);
-    let Some((start, end)) = tree.trailing_quote() else {
+    let Some(found) = tree.trailing_quote() else {
         return (html.clone(), None);
     };
-    let mut rest = String::with_capacity(src.len() - (end - start));
-    rest.push_str(&src[..start]);
-    rest.push_str(&src[end..]);
+    let (Some(before), Some(quote), Some(after)) = (
+        src.get(..found.start),
+        src.get(found.start..found.end),
+        src.get(found.end..),
+    ) else {
+        return (html.clone(), None);
+    };
+    if is_forward(&visible_text_start(quote)) {
+        return (html.clone(), None);
+    }
+    let mut quoted = String::with_capacity(src.len());
+    let mut at = 0;
+    for (start, end) in found.around {
+        let Some(kept) = src.get(at..start) else {
+            return (html.clone(), None);
+        };
+        quoted.push_str(kept);
+        at = end;
+    }
+    quoted.push_str(src.get(at..).unwrap_or_default());
     (
-        UnsanitisedHtml::new(rest),
-        Some(UnsanitisedHtml::new(src[start..end].to_owned())),
+        UnsanitisedHtml::new(format!("{before}{after}")),
+        Some(UnsanitisedHtml::new(quoted)),
     )
+}
+
+/// The start of the text in `html`, tags left out, enough for [`is_forward`].
+fn visible_text_start(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars().take(8192) {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// How deep the search goes through `<div>`s wrapping the quote.
@@ -109,6 +181,18 @@ struct Node {
     visible: bool,
     /// The last visible character in it, whitespace aside.
     last_char: Option<char>,
+    /// An image the sanitiser takes for a tracker (tiny or hidden): not content.
+    tracker: bool,
+}
+
+/// A trailing quote found in the tree.
+struct Found {
+    /// Byte range of the quote and its attribution.
+    start: usize,
+    end: usize,
+    /// The ranges the quote's document leaves out, in order: the content
+    /// around the quote at every level down to it.
+    around: Vec<(usize, usize)>,
 }
 
 /// The source as a rough tree: enough to find the top-level blocks of
@@ -145,6 +229,8 @@ const SHOWN_RAW_TEXT: &[&str] = &["textarea", "xmp", "plaintext"];
 const MEDIA: &[&str] = &[
     "img", "video", "audio", "svg", "canvas", "object", "embed", "picture", "input", "iframe",
 ];
+/// Elements that style or set up the document: kept around the quote.
+const SETUP: &[&str] = &["head", "style", "meta", "link", "base"];
 /// Elements never shown.
 const HIDDEN: &[&str] = &[
     "head", "title", "style", "script", "template", "meta", "link", "base", "noscript",
@@ -191,6 +277,8 @@ struct Tag {
     class: String,
     end_tag: bool,
     self_closing: bool,
+    /// `width`, `height` and `style`, raw, for the tracker test.
+    sizing: Vec<(String, String)>,
     /// Past the `>`.
     next: usize,
 }
@@ -206,14 +294,14 @@ impl Tree {
         let mut stack: Vec<usize> = Vec::new();
         let mut i = 0;
         let mut text_from = 0;
-        while i < bytes.len() {
-            if bytes[i] != b'<' {
+        while let Some(&b) = bytes.get(i) {
+            if b != b'<' {
                 i += 1;
                 continue;
             }
             let markup = i;
-            let next = if lower[i..].starts_with("<!--") {
-                Some(find_or_end(&lower, i + 4, "-->", 3))
+            let next = if lower.get(i..).is_some_and(|r| r.starts_with("<!--")) {
+                Some(comment_end(&lower, i))
             } else if matches!(bytes.get(i + 1), Some(b'!' | b'?')) {
                 Some(find_or_end(&lower, i + 1, ">", 1))
             } else if bytes.get(i + 1) == Some(&b'/') && !is_alpha(bytes.get(i + 2)) {
@@ -278,6 +366,14 @@ impl Tree {
                 _ => {}
             }
             let n = tree.open(tag.name, tag.class, markup, &stack);
+            if tree.nodes[n].name == "img" {
+                let attrs: Vec<(&str, &str)> = tag
+                    .sizing
+                    .iter()
+                    .map(|(a, v)| (a.as_str(), v.as_str()))
+                    .collect();
+                tree.nodes[n].tracker = crate::sanitize::is_tracker_sized(&attrs);
+            }
             let foreign = stack
                 .iter()
                 .any(|&s| matches!(tree.nodes[s].name.as_str(), "svg" | "math"));
@@ -318,6 +414,7 @@ impl Tree {
             children: Vec::new(),
             visible: false,
             last_char: None,
+            tracker: false,
         });
         match stack.last() {
             Some(&parent) => self.nodes[parent].children.push(n),
@@ -332,7 +429,7 @@ impl Tree {
         let (visible, last_char) = if HIDDEN.contains(&name) {
             (false, None)
         } else {
-            let media = MEDIA.contains(&name);
+            let media = MEDIA.contains(&name) && !self.nodes[n].tracker;
             let children = &self.nodes[n].children;
             let visible = media || children.iter().any(|&c| self.nodes[c].visible);
             let last = children.iter().rev().find_map(|&c| self.nodes[c].last_char);
@@ -361,6 +458,7 @@ impl Tree {
             children: Vec::new(),
             visible: true,
             last_char: Some(last_char),
+            tracker: false,
         });
         match stack.last() {
             Some(&parent) => self.nodes[parent].children.push(n),
@@ -368,10 +466,12 @@ impl Tree {
         }
     }
 
-    /// The byte range of the trailing quote and its attribution, if any.
-    fn trailing_quote(&self) -> Option<(usize, usize)> {
+    /// The trailing quote and its attribution, if any.
+    fn trailing_quote(&self) -> Option<Found> {
         let mut children = &self.root;
         let mut before = false;
+        // Every node beside the path down to the quote.
+        let mut beside: Vec<usize> = Vec::new();
         for _ in 0..=MAX_WRAPPERS {
             let shown: Vec<usize> = children
                 .iter()
@@ -379,6 +479,7 @@ impl Tree {
                 .filter(|&c| self.nodes[c].visible)
                 .collect();
             let (&last, earlier) = shown.split_last()?;
+            beside.extend(children.iter().copied().filter(|&c| c != last));
             let node = &self.nodes[last];
             let gmail = node.name == "div" && has_class(&node.class, "gmail_quote");
             if node.name == "blockquote" || gmail {
@@ -387,9 +488,9 @@ impl Tree {
                 if node.name == "blockquote" {
                     if let Some((&prev, rest)) = earlier.split_last() {
                         let p = &self.nodes[prev];
-                        let attribution = !p.name.is_empty()
-                            && (has_class(&p.class, "moz-cite-prefix")
-                                || matches!(p.last_char, Some(':' | '\u{FF1A}')));
+                        // An element or bare text ("Ben wrote:<br><blockquote>").
+                        let attribution = has_class(&p.class, "moz-cite-prefix")
+                            || matches!(p.last_char, Some(':' | '\u{FF1A}'));
                         if attribution {
                             start = p.start;
                             earlier = rest;
@@ -400,7 +501,17 @@ impl Tree {
                 if !before && earlier.is_empty() {
                     return None;
                 }
-                return Some((start, node.end));
+                let end = node.end;
+                let mut around: Vec<(usize, usize)> = beside
+                    .iter()
+                    .map(|&c| &self.nodes[c])
+                    .filter(|c| {
+                        !SETUP.contains(&c.name.as_str()) && (c.end <= start || c.start >= end)
+                    })
+                    .map(|c| (c.start, c.end))
+                    .collect();
+                around.sort_unstable();
+                return Some(Found { start, end, around });
             }
             if node.name != "div" {
                 return None;
@@ -423,9 +534,28 @@ fn is_alpha(b: Option<&u8>) -> bool {
 
 /// Past the first `pat` at or after `from`, or the end of the source.
 fn find_or_end(lower: &str, from: usize, pat: &str, len: usize) -> usize {
-    lower[from..]
-        .find(pat)
+    lower
+        .get(from..)
+        .and_then(|r| r.find(pat))
         .map_or(lower.len(), |at| from + at + len)
+}
+
+/// Past the end of the comment that starts at `at` (`<!--`), as the HTML
+/// tokenizer reads it: `<!-->` and `<!--->` end at once, and `--!>` ends one
+/// as `-->` does. Unclosed, it runs to the end of the source.
+fn comment_end(lower: &str, at: usize) -> usize {
+    let close = lower
+        .get(at + 2..)
+        .and_then(|r| r.find("-->"))
+        .map(|p| at + 2 + p + 3);
+    let bang = lower
+        .get(at + 4..)
+        .and_then(|r| r.find("--!>"))
+        .map(|p| at + 4 + p + 4);
+    match (close, bang) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or(lower.len()),
+    }
 }
 
 /// Where the content of raw-text element `name` that starts at `from` ends:
@@ -472,6 +602,7 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
     }
     let name = lower[name_start..i].to_owned();
     let mut class = String::new();
+    let mut sizing = Vec::new();
     let mut self_closing = false;
     loop {
         while i < bytes.len() && matches!(bytes[i], b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
@@ -533,8 +664,12 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
                 (from, i)
             }
         };
+        let value = src.get(value_start..value_end).unwrap_or_default();
         if attr == "class" && class.is_empty() && !end_tag {
-            class = src[value_start..value_end].to_owned();
+            class = value.to_owned();
+        }
+        if matches!(attr, "width" | "height" | "style") && !end_tag {
+            sizing.push((attr.to_owned(), value.to_owned()));
         }
     }
     Some(Tag {
@@ -542,6 +677,7 @@ fn read_tag(src: &str, lower: &str, at: usize) -> Option<Tag> {
         class,
         end_tag,
         self_closing,
+        sizing,
         next: i,
     })
 }
@@ -671,8 +807,8 @@ mod tests {
         assert_eq!(
             quote.as_deref(),
             Some(concat!(
-                r#"<div class="gmail_quote gmail_quote_container"><div class="gmail_attr">On Tue, Ben wrote:<br></div>"#,
-                r#"<blockquote class="gmail_quote">line 1</blockquote></div>"#,
+                r#"<html><body><div class="gmail_quote gmail_quote_container"><div class="gmail_attr">On Tue, Ben wrote:<br></div>"#,
+                r#"<blockquote class="gmail_quote">line 1</blockquote></div></body></html>"#,
             ))
         );
     }
@@ -687,11 +823,14 @@ mod tests {
             rest,
             r#"<html><head><style>p{}</style></head><body>Thanks!<br><div><br></div><br></body></html>"#
         );
+        // The quote keeps the head and its wrapper; the new text and the
+        // line breaks around it go.
         assert_eq!(
             quote.as_deref(),
-            Some(
-                r#"<blockquote type="cite"><div>On 4 Dec, Ben wrote:</div><div>line 1</div></blockquote>"#
-            )
+            Some(concat!(
+                r#"<html><head><style>p{}</style></head><body><div>"#,
+                r#"<blockquote type="cite"><div>On 4 Dec, Ben wrote:</div><div>line 1</div></blockquote></div></body></html>"#,
+            ))
         );
     }
 
@@ -706,8 +845,9 @@ mod tests {
         assert_eq!(
             quote.as_deref(),
             Some(concat!(
+                "\n",
                 r#"<div class="moz-cite-prefix">On 12/4/26 10:00, Ben wrote:<br></div>"#,
-                "\n<blockquote type=\"cite\">line 1</blockquote>",
+                "\n<blockquote type=\"cite\">line 1</blockquote>\n",
             ))
         );
     }
@@ -739,6 +879,17 @@ mod tests {
             "<p>a</p><script>'<blockquote>q</blockquote>'</script>",
             "<p>a</p><textarea><blockquote>q</blockquote></textarea>",
             r#"<p>a</p><img alt="<blockquote>q</blockquote>">"#,
+            // A short comment or `--!>` ends the comment, so the text after the
+            // quote shows (self-review).
+            "<p>a</p><blockquote>q<!--></blockquote><p>my reply</p>",
+            "<p>a</p><blockquote>q<!---></blockquote><p>my reply</p>",
+            "<p>a</p><blockquote>q<!-- x --!></blockquote><p>my reply</p>",
+            // A forward with a note: the forwarded message is the point.
+            concat!(
+                r#"<div dir="ltr">FYI<br><div class="gmail_quote"><div class="gmail_attr">"#,
+                "---------- Forwarded message ---------<br>From: Ben</div><div>details</div></div></div>",
+            ),
+            "<p>FYI</p><blockquote type=\"cite\"><div>Begin forwarded message:</div><div>x</div></blockquote>",
             // No quote.
             "",
             "plain text",
@@ -757,7 +908,10 @@ mod tests {
             rest,
             "<p>a</p><p>&nbsp;</p><div><br></div><style>x{}</style> "
         );
-        assert_eq!(quote.as_deref(), Some("<blockquote>q</blockquote>"));
+        assert_eq!(
+            quote.as_deref(),
+            Some("<blockquote>q</blockquote><style>x{}</style> ")
+        );
     }
 
     #[test]
@@ -776,6 +930,58 @@ mod tests {
     }
 
     #[test]
+    fn plain_forward_is_not_split() {
+        let src = "FYI\n\nBegin forwarded message:\n\n> From: Ben\n> details\n";
+        assert_eq!(plain(src), (src.to_owned(), None));
+    }
+
+    #[test]
+    fn html_a_wrapper_that_hides_the_quote_still_hides_it() {
+        // Cut out alone, the quote would lose the `display:none` around it
+        // and show (self-review). It keeps its wrappers.
+        let (rest, quote) =
+            html(r#"<div style="display:none"><p>x</p><blockquote>hidden</blockquote></div>"#);
+        assert_eq!(rest, r#"<div style="display:none"><p>x</p></div>"#);
+        assert_eq!(
+            quote.as_deref(),
+            Some(r#"<div style="display:none"><blockquote>hidden</blockquote></div>"#)
+        );
+        let (_, quote) = html(r#"<div dir="rtl">شكرا<blockquote>q</blockquote></div>"#);
+        assert_eq!(
+            quote.as_deref(),
+            Some(r#"<div dir="rtl"><blockquote>q</blockquote></div>"#)
+        );
+    }
+
+    #[test]
+    fn html_bare_text_attribution_goes_with_the_quote() {
+        let (rest, quote) =
+            html("Thanks!<br><br>On Tue, Ben wrote:<br><blockquote type=cite>q</blockquote>");
+        assert_eq!(rest, "Thanks!<br><br>");
+        assert_eq!(
+            quote.as_deref(),
+            Some("On Tue, Ben wrote:<br><blockquote type=cite>q</blockquote>")
+        );
+    }
+
+    #[test]
+    fn html_a_tracking_pixel_after_the_quote_is_not_content() {
+        let (rest, quote) = html(concat!(
+            "<p>Thanks</p><blockquote>q</blockquote>",
+            r#"<img src="https://t.example.com/o.gif" width="1" height="1">"#,
+        ));
+        assert_eq!(
+            rest,
+            r#"<p>Thanks</p><img src="https://t.example.com/o.gif" width="1" height="1">"#
+        );
+        // The pixel stays with the new text only, so it is counted once.
+        assert_eq!(quote.as_deref(), Some("<blockquote>q</blockquote>"));
+        // A real image after the quote is content: not split.
+        let src = r#"<p>Thanks</p><blockquote>q</blockquote><img src="cid:a" width="300">"#;
+        assert_eq!(html(src), (src.to_owned(), None));
+    }
+
+    #[test]
     fn html_one_megabyte_quote() {
         let mut src = String::from("<p>New</p><blockquote>");
         while src.len() < 1_000_000 {
@@ -785,5 +991,87 @@ mod tests {
         let (rest, quote) = html(&src);
         assert_eq!(rest, "<p>New</p>");
         assert_eq!(quote.map(|q| q.len()), Some(src.len() - "<p>New</p>".len()));
+    }
+
+    /// Pieces the split reacts to, so random messages hit its edge cases.
+    const PIECES: &[&str] = &[
+        "<p>",
+        "</p>",
+        "<div>",
+        "</div>",
+        "<blockquote>",
+        "</blockquote>",
+        r#"<div class="gmail_quote">"#,
+        r#"<div class="moz-cite-prefix">"#,
+        "<!--",
+        "-->",
+        "<!-->",
+        "--!>",
+        "<script>",
+        "</script>",
+        "<style>",
+        "</style>",
+        r#"<img width="1">"#,
+        "<img>",
+        "<br>",
+        "<body>",
+        "</body>",
+        "<",
+        ">",
+        "\"",
+        "'",
+        "=",
+        "text",
+        " ",
+        "\n",
+        "\r\n",
+        ":",
+        "wrote:",
+        "> ",
+        ">",
+        "-- \n",
+        "é",
+        "\u{FF1A}",
+        "&nbsp;",
+        "----------",
+    ];
+
+    fn message() -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(PIECES), 0..80).prop_map(|p| p.concat())
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        // AGENTS.md §3: the split reads hostile bodies.
+        #[test]
+        fn plain_split_keeps_the_text_in_order(text in prop_oneof![message(), any::<String>()]) {
+            let (new_text, quote) = split_plain_quote(&text);
+            match quote {
+                None => prop_assert_eq!(new_text, text),
+                Some(quote) => {
+                    prop_assert!(!new_text.is_empty() && !quote.is_empty());
+                    prop_assert!(text.starts_with(&new_text));
+                    prop_assert!(text.get(new_text.len()..).is_some_and(|r| r.contains(&quote)));
+                }
+            }
+        }
+
+        #[test]
+        fn html_split_cuts_one_range_and_never_grows(src in prop_oneof![message(), any::<String>()]) {
+            let (rest, quote) = html(&src);
+            match quote {
+                None => prop_assert_eq!(rest, src),
+                Some(quote) => {
+                    prop_assert!(!quote.is_empty() && quote.len() < src.len());
+                    prop_assert!(rest.len() < src.len());
+                    // The new text is the source less one range.
+                    let cut = src.len() - rest.len();
+                    let (s, r) = (src.as_bytes(), rest.as_bytes());
+                    let p = s.iter().zip(r).take_while(|(a, b)| a == b).count();
+                    prop_assert_eq!(s.get(p + cut..), r.get(p..));
+                }
+            }
+        }
     }
 }

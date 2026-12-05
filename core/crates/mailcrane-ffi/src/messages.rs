@@ -1004,10 +1004,12 @@ fn protected_body(
         (ProtectedBody::Entity(_), Some(inner)) => {
             render_body(inner.html_or_plain_html(), inner.text_plain, allow_remote)
         }
-        (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => MessageBody::Plain {
-            text: plain_text(&String::from_utf8_lossy(bytes)),
-            quoted: None,
-        },
+        (ProtectedBody::Entity(bytes) | ProtectedBody::Text(bytes), _) => {
+            // Folded as an unencrypted reply is (#1376).
+            let (text, quoted) =
+                mailcrane_mime::split_plain_quote(&plain_text(&String::from_utf8_lossy(bytes)));
+            MessageBody::Plain { text, quoted }
+        }
         (ProtectedBody::Unprotected, _) => MessageBody::Plain {
             text: String::new(),
             quoted: None,
