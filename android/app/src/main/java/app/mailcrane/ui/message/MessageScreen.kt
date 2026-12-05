@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -248,18 +249,7 @@ fun MessageScreen(
             MessageEffect.Close -> back()
             is MessageEffect.Left -> left(effect.messageId)
             is MessageEffect.ActionRefused ->
-                snackbar.showSnackbar(
-                    resources.getString(
-                        when (effect.reason) {
-                            ActionRefusal.NO_ARCHIVE_FOLDER -> R.string.action_no_archive_folder
-                            ActionRefusal.ALREADY_ARCHIVED -> R.string.conversation_already_archived
-                            ActionRefusal.CANNOT_SNOOZE -> R.string.snooze_no_message_id
-                            ActionRefusal.WAKING -> R.string.snooze_waking_try_again
-                            ActionRefusal.LEAVING_WHILE_WAKING -> R.string.action_waking
-                            ActionRefusal.FAILED -> R.string.action_not_applied
-                        },
-                    ),
-                )
+                snackbar.showSnackbar(resources.getString(actionRefusalText(effect.reason)))
             is MessageEffect.ComposeUnsubscribe -> onComposeTo(effect.prefill)
             is MessageEffect.OpenAttachment ->
                 if (!openAttachment(context, effect.file, effect.mimeType)) {
@@ -278,55 +268,7 @@ fun MessageScreen(
         }
     }
     // Attachments (M2-04): open in another app (asking first for risky types) or save a copy.
-    val scope = rememberCoroutineScope()
-    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
-    // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
-    // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
-    val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
-    val createDocument =
-        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-            val a = saving
-            saving = null
-            if (uri != null && a != null) {
-                scope.launch {
-                    val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
-                    val ok = file != null && copyToDocument(context, file, uri)
-                    snackbar.showSnackbar(
-                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
-                    )
-                }
-            }
-        }
-    // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
-    val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
-    pendingOpen?.let { pending ->
-        AlertDialog(
-            // Not opened: the view model deletes the copy written for the check.
-            onDismissRequest = { viewModel.cancelOpen() },
-            title = { Text(stringResource(R.string.attachment_risky_title)) },
-            // The saved name, which is what the other app sees, not the sender's disguise (#1258); the sender's
-            // own name too when it differs, so the disguise shows (#1264).
-            text = {
-                Column {
-                    Text(stringResource(R.string.attachment_risky_text, pending.file.name))
-                    if (sentAsDiffers(pending.senderName, pending.file.name)) {
-                        Text(
-                            stringResource(R.string.attachment_risky_sent_as, pending.senderName),
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.confirmOpen() }) {
-                    Text(stringResource(R.string.attachment_open_anyway))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.cancelOpen() }) { Text(stringResource(R.string.unsubscribe_cancel)) }
-            },
-        )
-    }
+    val attachments = rememberAttachmentHandlers(viewModel, snackbar)
     val linkPreview by viewModel.linkPreview.collectAsStateWithLifecycle()
     linkPreview?.let { preview ->
         LinkPreviewDialog(
@@ -362,11 +304,8 @@ fun MessageScreen(
         state = state,
         onBack = onBack,
         onUnsnooze = viewModel::unsnooze,
-        onOpenAttachment = openChecked,
-        onSaveAttachment = { a ->
-            saving = a
-            createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
-        },
+        onOpenAttachment = attachments.open,
+        onSaveAttachment = attachments.save,
         snackbar = snackbar,
         folders = folders,
         onOpenFolder = onOpenFolder,
@@ -432,6 +371,8 @@ fun MessageContent(
     // message again through the loading state, which takes the header out (#1367 review). Kept across a
     // rotation; the next message opens compact.
     var expandedFor by rememberSaveable { mutableStateOf<Long?>(null) }
+    // The message whose quoted text is shown (#1376), held here for the same reason (#1603 QA).
+    var quoteShownFor by rememberSaveable { mutableStateOf<Long?>(null) }
     Scaffold(
         modifier =
             Modifier.messageShortcuts(
@@ -505,6 +446,8 @@ fun MessageContent(
                         state,
                         expandedFor == state.message.id,
                         { id -> expandedFor = if (expandedFor == id) null else id },
+                        quoteShownFor == state.message.id,
+                        { id -> quoteShownFor = if (quoteShownFor == id) null else id },
                         onLoadRemoteImages,
                         inlinePart,
                         onOpenLink,
@@ -525,6 +468,50 @@ private fun Message(
     state: MessageState.Ready,
     headerExpanded: Boolean,
     onToggleHeader: (Long) -> Unit,
+    quoteShown: Boolean,
+    onToggleQuote: (Long) -> Unit,
+    onLoadRemoteImages: () -> Unit,
+    inlinePart: (String) -> InlinePart?,
+    onOpenLink: (Uri) -> Unit,
+    onUnsubscribe: () -> Unit,
+    unsubscribeEmail: UnsubscribeEmail?,
+    unsubscribeSending: Boolean,
+    onUnsnooze: () -> Unit,
+    onOpenAttachment: (AttachmentInfo) -> Unit = {},
+    onSaveAttachment: (AttachmentInfo) -> Unit = {},
+) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
+        MessageBodyContent(
+            state,
+            headerExpanded,
+            onToggleHeader,
+            quoteShown,
+            onToggleQuote,
+            onLoadRemoteImages,
+            inlinePart,
+            onOpenLink,
+            onUnsubscribe,
+            unsubscribeEmail,
+            unsubscribeSending,
+            onUnsnooze,
+            onOpenAttachment,
+            onSaveAttachment,
+        )
+    }
+}
+
+/**
+ * A message's header, banners, body and attachments, as the reader shows them; shared with a conversation's
+ * expanded messages (#1383). It never scrolls by itself: the reader wraps it in a scrolling column, and inside a
+ * conversation's lazy list a scroll of its own would be measured with an infinite height and throw.
+ */
+@Composable
+internal fun MessageBodyContent(
+    state: MessageState.Ready,
+    headerExpanded: Boolean,
+    onToggleHeader: (Long) -> Unit,
+    quoteShown: Boolean,
+    onToggleQuote: (Long) -> Unit,
     onLoadRemoteImages: () -> Unit,
     inlinePart: (String) -> InlinePart?,
     onOpenLink: (Uri) -> Unit,
@@ -536,48 +523,57 @@ private fun Message(
     onSaveAttachment: (AttachmentInfo) -> Unit = {},
 ) {
     val message = state.message
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag(MESSAGE_SCROLL)) {
-        Headers(message, headerExpanded) { onToggleHeader(message.id) }
-        DisplayNameBanner(message.senderCheck?.displayNameWarning)
-        state.unsubscribe?.let {
-            UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
+    Headers(message, headerExpanded) { onToggleHeader(message.id) }
+    DisplayNameBanner(message.senderCheck?.displayNameWarning)
+    state.unsubscribe?.let {
+        UnsubscribeAction(it, state.unsubscribing, onUnsubscribe, unsubscribeEmail, unsubscribeSending)
+    }
+    state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
+    val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
+    if (trackers.isNotEmpty()) TrackersIndicator(trackers)
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    if (state.showRemoteBanner) RemoteImagesBanner(onLoadRemoteImages)
+    when (val body = message.body) {
+        is MessageBody.Plain -> {
+            PlainBody(body.text, onOpenLink)
+            QuotedPart(body.quoted, quoteShown, { onToggleQuote(message.id) }) {
+                PlainBody(it, onOpenLink, MESSAGE_QUOTED_PLAIN)
+            }
         }
-        state.snooze?.let { SnoozedBanner(it, onUnsnooze) }
-        val trackers = (message.body as? MessageBody.Html)?.trackers.orEmpty()
-        if (trackers.isNotEmpty()) TrackersIndicator(trackers)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (state.showRemoteBanner) RemoteImagesBanner(onLoadRemoteImages)
-        when (val body = message.body) {
-            is MessageBody.Plain -> PlainBody(body.text, onOpenLink)
-            is MessageBody.Html -> {
-                val dark = LocalDarkTheme.current
-                val darken = darkenMessageBody()
-                val webView = @Composable { m: Modifier ->
-                    SafeWebView(
-                        html = body.html,
-                        allowRemote = state.remoteAllowed,
-                        inlinePart = inlinePart,
-                        onOpenLink = onOpenLink,
-                        modifier = m.fillMaxWidth().testTag("message-html"),
-                        darken = darken,
-                    )
-                }
+        is MessageBody.Html -> {
+            val dark = LocalDarkTheme.current
+            val darken = darkenMessageBody()
+            val webView = @Composable { html: String, tag: String, m: Modifier ->
+                SafeWebView(
+                    html = html,
+                    allowRemote = state.remoteAllowed,
+                    inlinePart = inlinePart,
+                    onOpenLink = onOpenLink,
+                    modifier = m.fillMaxWidth().testTag(tag),
+                    darken = darken,
+                )
+            }
+            val document = @Composable { html: String, tag: String ->
                 if (dark && !darken) {
                     // Most HTML mail assumes a white page: show it on a light "paper" card in dark mode.
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = androidx.compose.ui.graphics.Color.White,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                    ) { webView(Modifier.padding(4.dp)) }
+                    ) { webView(html, tag, Modifier.padding(4.dp)) }
                 } else {
-                    webView(Modifier)
+                    webView(html, tag, Modifier)
                 }
             }
-            // The view model downloads the body before showing the message.
-            MessageBody.NotDownloaded -> {}
+            document(body.html, "message-html")
+            QuotedPart(body.quotedHtml, quoteShown, { onToggleQuote(message.id) }) {
+                document(it, MESSAGE_QUOTED_HTML)
+            }
         }
-        if (message.attachments.isNotEmpty()) Attachments(message.attachments, onOpenAttachment, onSaveAttachment)
+        // The view model downloads the body before showing the message.
+        MessageBody.NotDownloaded -> {}
     }
+    if (message.attachments.isNotEmpty()) Attachments(message.attachments, onOpenAttachment, onSaveAttachment)
 }
 
 /**
@@ -591,7 +587,7 @@ private fun Message(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Headers(
+internal fun Headers(
     message: MessageDetail,
     expanded: Boolean,
     onToggle: () -> Unit,
@@ -928,10 +924,38 @@ private fun MeasureScope.bannerLayout(
     }
 }
 
+/**
+ * The quoted tail of a reply, folded behind "Show quoted text" (#1376) so the new text comes first. Nothing when
+ * there's no [quoted] part. The screen holds [shown], so it's kept across a rotation, which reads the message again
+ * through the loading state (#1603 QA); the next message opens folded.
+ */
+@Composable
+private fun QuotedPart(
+    quoted: String?,
+    shown: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable (String) -> Unit,
+) {
+    if (quoted == null) return
+    TextButton(
+        onClick = onToggle,
+        modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).testTag(MESSAGE_QUOTED_TOGGLE),
+    ) {
+        Text(stringResource(if (shown) R.string.message_hide_quoted else R.string.message_show_quoted))
+    }
+    if (shown) content(quoted)
+}
+
+/** Test tags of the quoted part (#1376). */
+internal const val MESSAGE_QUOTED_TOGGLE = "message-quoted-toggle"
+internal const val MESSAGE_QUOTED_PLAIN = "message-quoted-plain"
+internal const val MESSAGE_QUOTED_HTML = "message-quoted-html"
+
 @Composable
 private fun PlainBody(
     text: String,
     onOpenLink: (Uri) -> Unit,
+    tag: String = "message-plain",
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val annotated =
@@ -944,7 +968,7 @@ private fun PlainBody(
         Text(
             text = annotated,
             style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.padding(16.dp).testTag("message-plain"),
+            modifier = Modifier.padding(16.dp).testTag(tag),
         )
     }
 }
@@ -1312,7 +1336,7 @@ private val GONE_KINDS =
 
 /** "Delete this message for good?" for the open message (#1068): it's in Trash, so nothing can undo it. */
 @Composable
-private fun DeleteThisForGoodDialog(
+internal fun DeleteThisForGoodDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1328,3 +1352,89 @@ private fun DeleteThisForGoodDialog(
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.message_move_cancel)) } },
     )
 }
+
+/** What a message's attachment buttons do (M2-04): open in another app, asking first for risky types, or save. */
+internal class AttachmentHandlers(
+    val open: (AttachmentInfo) -> Unit,
+    val save: (AttachmentInfo) -> Unit,
+)
+
+/**
+ * The attachment handling of [viewModel]'s message, shared by the reader and a conversation's expanded messages
+ * (#1383): the save-as picker, and the "Open this file?" dialog for risky types, which this composes.
+ */
+@Composable
+internal fun rememberAttachmentHandlers(
+    viewModel: MessageViewModel,
+    snackbar: SnackbarHostState,
+): AttachmentHandlers {
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf<AttachmentInfo?>(null) }
+    // The view model writes the file first and the core checks it on its own name: safe_filename can turn a
+    // harmless-looking `update.apk.` into `update.apk`, and that's what the other app sees (#1258, #1264).
+    val openChecked: (AttachmentInfo) -> Unit = { a -> viewModel.openAttachment(a, attachmentCacheDir(context)) }
+    val createDocument =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            val a = saving
+            saving = null
+            if (uri != null && a != null) {
+                scope.launch {
+                    val file = viewModel.attachmentFile(a.partId, attachmentCacheDir(context))
+                    val ok = file != null && copyToDocument(context, file, uri)
+                    snackbar.showSnackbar(
+                        resources.getString(if (ok) R.string.attachment_saved else R.string.attachment_cant_save),
+                    )
+                }
+            }
+        }
+    // The pending check lives in the view model, so a rotation keeps the dialog and its file (#1264).
+    val pendingOpen by viewModel.pendingOpen.collectAsStateWithLifecycle()
+    pendingOpen?.let { pending ->
+        AlertDialog(
+            // Not opened: the view model deletes the copy written for the check.
+            onDismissRequest = { viewModel.cancelOpen() },
+            title = { Text(stringResource(R.string.attachment_risky_title)) },
+            // The saved name, which is what the other app sees, not the sender's disguise (#1258); the sender's
+            // own name too when it differs, so the disguise shows (#1264).
+            text = {
+                Column {
+                    Text(stringResource(R.string.attachment_risky_text, pending.file.name))
+                    if (sentAsDiffers(pending.senderName, pending.file.name)) {
+                        Text(
+                            stringResource(R.string.attachment_risky_sent_as, pending.senderName),
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.confirmOpen() }) {
+                    Text(stringResource(R.string.attachment_open_anyway))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.cancelOpen() }) { Text(stringResource(R.string.unsubscribe_cancel)) }
+            },
+        )
+    }
+    return AttachmentHandlers(
+        open = openChecked,
+        save = { a ->
+            saving = a
+            createDocument.launch(sanitizeFilename(a.name.ifBlank { "attachment" }))
+        },
+    )
+}
+
+/** What a refused action says (#1383: the reader and a conversation's expanded messages). */
+internal fun actionRefusalText(reason: ActionRefusal): Int =
+    when (reason) {
+        ActionRefusal.NO_ARCHIVE_FOLDER -> R.string.action_no_archive_folder
+        ActionRefusal.ALREADY_ARCHIVED -> R.string.conversation_already_archived
+        ActionRefusal.CANNOT_SNOOZE -> R.string.snooze_no_message_id
+        ActionRefusal.WAKING -> R.string.snooze_waking_try_again
+        ActionRefusal.LEAVING_WHILE_WAKING -> R.string.action_waking
+        ActionRefusal.FAILED -> R.string.action_not_applied
+    }
